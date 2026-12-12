@@ -3,7 +3,7 @@
 //! `terrane`: `init`, `status`, `commit`, `checkout`, `fork`, `merge`, `fold`,
 //! `tag`, `delete`, `promote`, `endorse`, `recall *`, and `restore`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,15 +20,16 @@ use terrane_core::history::MergeBaseResult;
 use terrane_core::ident::{format_digest, hex_encode};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace};
 use terrane_core::tree::Node;
-use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
+use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme, decode_commit};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
-use terrane_format::manifest::{read_file, store_file};
+use terrane_format::manifest::{decode_manifest, read_file, store_file};
+use terrane_format::node::{StoredEntry, StoredNode, decode_node};
 use terrane_format::records::{
     RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
 };
 use terrane_jobs::pack_cache::GatewayPackCache;
-use terrane_pack::{PackBody, PackCodec, index_of};
+use terrane_pack::{PackBody, PackCodec};
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
 use terrane_store::model::{CreateOutcome, OpenMode, SwapOutcome};
 use terrane_store::probe::probe_store;
@@ -792,38 +793,89 @@ pub(super) async fn cmd_promote(
     )
     .await?;
 
-    // Copy committed packs from `from_domain` into `into_domain` (data packs first).
-    let src_packs = store.list_packs(&from_domain).await?;
-    let dst_existing: BTreeSet<Digest> = store
-        .list_packs(&into_domain)
-        .await?
-        .into_iter()
-        .map(|(id, _)| id)
-        .collect();
-    let mut data_packs = Vec::new();
-    let mut meta_packs = Vec::new();
-    for (id, bytes) in src_packs {
-        if dst_existing.contains(&id) {
-            continue;
-        }
-        let is_data = index_of(&bytes)
-            .ok()
-            .and_then(|idx| {
-                idx.rows
-                    .first()
-                    .map(|r| matches!(r.kind, Kind::Chunk | Kind::Manifest))
-            })
-            .unwrap_or(false);
-        if is_data {
-            data_packs.push(bytes);
-        } else {
-            meta_packs.push(bytes);
+    // Enforce tag immutability on target domain before copying any objects.
+    if target_ref.space() == terrane_core::refs::RefSpace::Tags
+        && let Some(existing) = store
+            .resolve_ref(&into_domain, &target_ref, None, None)
+            .await?
+        && existing != commit_id
+    {
+        return Err(CliError::new(
+            Failure::Conflict,
+            format!(
+                "tag {} already exists in destination domain pointing to {}",
+                target_ref.render(),
+                format_digest(&existing)
+            ),
+        ));
+    }
+
+    // Walk ONLY the transitive object closure reachable from `commit_id` so
+    // unrelated objects from `from_domain` are NEVER disclosed to `into_domain`.
+    let closure_ids = collect_commit_closure(&objects, commit_id)?;
+
+    // Reject promotion if `commit_id` or any object in its closure is recalled
+    // in either the source or destination domain.
+    let from_recalls = store.load_recalls(&from_domain).await?;
+    let into_recalls = store.load_recalls(&into_domain).await?;
+    for id in &closure_ids {
+        let recalled_src = from_recalls.entries.iter().any(|r| {
+            matches!(
+                r.target,
+                RecallTarget::ContentDigest(d) | RecallTarget::UnsignedPayload(d) if d == *id
+            )
+        });
+        let recalled_dst = into_recalls.entries.iter().any(|r| {
+            matches!(
+                r.target,
+                RecallTarget::ContentDigest(d) | RecallTarget::UnsignedPayload(d) if d == *id
+            )
+        });
+        if recalled_src || recalled_dst {
+            return Err(CliError::new(
+                Failure::Refused,
+                format!(
+                    "cannot promote {}: object {} is recalled",
+                    format_digest(&commit_id),
+                    format_digest(id)
+                ),
+            ));
         }
     }
-    let mut packs_copied = 0usize;
-    for pack in data_packs.into_iter().chain(meta_packs) {
-        let _ = store.put_raw_pack(&into_domain, pack).await?;
-        packs_copied += 1;
+
+    // Repack ONLY closure objects missing from `into_domain` (data packs before
+    // metadata packs).
+    let dst_objects = store.load_all_objects(&into_domain).await?;
+    let mut missing_bodies = Vec::new();
+    for id in &closure_ids {
+        if dst_objects.contains_key(id) {
+            continue;
+        }
+        let Some((kind, raw)) = objects.get(id) else {
+            return Err(CliError::new(
+                Failure::Corrupt,
+                format!(
+                    "missing reachable object {} in source domain",
+                    format_digest(id)
+                ),
+            ));
+        };
+        missing_bodies.push(PackBody {
+            kind: *kind,
+            id: *id,
+            codec: PackCodec::Raw,
+            stored: raw.clone(),
+        });
+    }
+    let has_data = missing_bodies
+        .iter()
+        .any(|b| matches!(b.kind, Kind::Chunk | Kind::Manifest));
+    let has_meta = missing_bodies
+        .iter()
+        .any(|b| !matches!(b.kind, Kind::Chunk | Kind::Manifest));
+    let packs_copied = usize::from(has_data) + usize::from(has_meta);
+    if !missing_bodies.is_empty() {
+        store.write_bodies(&into_domain, missing_bodies).await?;
     }
 
     let now = SystemClock.realtime_secs();
@@ -864,6 +916,74 @@ pub(super) async fn cmd_promote(
             target_ref.render()
         ))
     }
+}
+
+/// Walks ONLY the transitive TRNPACK object closure reachable from `root_commit`
+/// (commits, parents, Prolly nodes, file manifests, and inline/chunked chunks)
+/// so cross-domain promotion never discloses unrelated objects from the source
+/// domain.
+fn collect_commit_closure(
+    objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
+    root_commit: Digest,
+) -> Result<Vec<Digest>, CliError> {
+    let mut visited: BTreeSet<Digest> = BTreeSet::new();
+    let mut queue: VecDeque<Digest> = VecDeque::new();
+    visited.insert(root_commit);
+    queue.push_back(root_commit);
+
+    while let Some(id) = queue.pop_front() {
+        let Some((kind, raw)) = objects.get(&id) else {
+            return Err(CliError::new(
+                Failure::Corrupt,
+                format!(
+                    "missing reachable object {} while walking promotion closure",
+                    format_digest(&id)
+                ),
+            ));
+        };
+        let children: Vec<Digest> = match kind {
+            Kind::Commit => {
+                let commit = decode_commit(raw)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                let mut kids = commit.parents;
+                kids.push(commit.tree);
+                kids
+            }
+            Kind::Node => {
+                let node = decode_node(raw)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                match node {
+                    StoredNode::Leaf(items) => items
+                        .into_iter()
+                        .filter_map(|(_, entry)| match entry {
+                            StoredEntry::File {
+                                content: ContentRef::Inline(d) | ContentRef::Chunked(d),
+                                ..
+                            }
+                            | StoredEntry::Dir(d) => Some(d),
+                            StoredEntry::Symlink(_) => None,
+                        })
+                        .collect(),
+                    StoredNode::Inner { children, .. } => {
+                        children.into_iter().map(|c| c.id).collect()
+                    }
+                }
+            }
+            Kind::Manifest => {
+                let m = decode_manifest(raw)
+                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                m.chunks.into_iter().map(|(d, _)| d).collect()
+            }
+            Kind::Chunk | Kind::Token | Kind::Pack => Vec::new(),
+        };
+        for child in children {
+            if visited.insert(child) {
+                queue.push_back(child);
+            }
+        }
+    }
+
+    Ok(visited.into_iter().collect())
 }
 
 pub(super) async fn cmd_endorse(
@@ -1094,8 +1214,21 @@ pub(super) async fn cmd_recall_token(
     }
 
     let token_expiry = match inv.flag_value("expires") {
-        Some(raw) => parse_number(raw)
-            .ok_or_else(|| CliError::new(Failure::Usage, format!("invalid --expires: {raw}")))?,
+        Some(raw) => {
+            let parsed = parse_number(raw).ok_or_else(|| {
+                CliError::new(Failure::Usage, format!("invalid --expires: {raw}"))
+            })?;
+            if parsed != root_bundle.token.root.expiry {
+                return Err(CliError::new(
+                    Failure::Refused,
+                    format!(
+                        "--expires ({parsed}) must match root token expiry ({})",
+                        root_bundle.token.root.expiry
+                    ),
+                ));
+            }
+            parsed
+        }
         None => root_bundle.token.root.expiry,
     };
     let reason = inv

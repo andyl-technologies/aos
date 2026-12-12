@@ -17,6 +17,8 @@
 //! Var (optional):    TERRANE_SNAPSHOT_KEYS        (comma-separated 64-hex-char Ed25519 pubkeys)
 //! Var (optional):    TERRANE_TS_KEYS              (comma-separated 64-hex-char Ed25519 pubkeys)
 //! Var (optional):    TERRANE_MIN_FRESHNESS        (positive decimal seconds ceiling)
+//! Var (optional):    TERRANE_DEFAULT_SELECTOR     (unpadded base64url canonical CBOR Selector)
+//! Var (optional):    TERRANE_QUORUM_RULES         (semicolon-separated `key=val:threshold:hex64,...`)
 //! Var (optional):    TERRANE_S3_REGION            (default "auto")
 //! Var (optional):    TERRANE_S3_PATH_STYLE        ("true" / "false", default "true")
 //! Secret/Var:        TERRANE_S3_ACCESS_KEY_ID     (R2/S3 access key ID)
@@ -25,9 +27,11 @@
 //! ```
 
 use js_sys::{Array, Date, Function, Object, Promise, Reflect, Uint8Array};
-use terrane_authz::KEY_SIZE;
+use terrane_authz::{KEY_SIZE, parse_selector_header_bytes};
+use terrane_catalog::{QuorumPolicy, decode_selector};
 use terrane_format::records::STORE_UUID_LEN;
 use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
+use terrane_wire::errors::Outcome;
 use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
@@ -47,6 +51,8 @@ const VAR_CATALOG_ID: &str = "TERRANE_CATALOG_ID";
 const VAR_SNAPSHOT_KEYS: &str = "TERRANE_SNAPSHOT_KEYS";
 const VAR_TS_KEYS: &str = "TERRANE_TS_KEYS";
 const VAR_MIN_FRESHNESS: &str = "TERRANE_MIN_FRESHNESS";
+const VAR_DEFAULT_SELECTOR: &str = "TERRANE_DEFAULT_SELECTOR";
+const VAR_QUORUM_RULES: &str = "TERRANE_QUORUM_RULES";
 const VAR_S3_ENDPOINT: &str = "TERRANE_S3_ENDPOINT";
 const VAR_S3_BUCKET: &str = "TERRANE_S3_BUCKET";
 const VAR_S3_REGION: &str = "TERRANE_S3_REGION";
@@ -279,6 +285,51 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
         }
     }
 
+    if let Ok(raw_sel) = env.var(VAR_DEFAULT_SELECTOR) {
+        let s = raw_sel.to_string();
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            let cbor_bytes = parse_selector_header_bytes(trimmed.as_bytes()).map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_DEFAULT_SELECTOR}`: {err}"))
+            })?;
+            let sel = decode_selector(&cbor_bytes).map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_DEFAULT_SELECTOR}` CBOR: {err}"))
+            })?;
+            config.default_selector = sel;
+        }
+    }
+    if let Ok(raw_rules) = env.var(VAR_QUORUM_RULES) {
+        let s = raw_rules.to_string();
+        for rule_raw in s.split(';') {
+            let trimmed = rule_raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = trimmed.splitn(3, ':').collect();
+            if parts.len() != 3 {
+                return Err(worker::Error::RustError(format!(
+                    "invalid `{VAR_QUORUM_RULES}` entry `{trimmed}` (expected key=value:threshold:hex64,...)"
+                )));
+            }
+            let Some((k, v)) = parts[0].split_once('=') else {
+                return Err(worker::Error::RustError(format!(
+                    "invalid `{VAR_QUORUM_RULES}` label `{}` (expected key=value)",
+                    parts[0]
+                )));
+            };
+            let threshold = parts[1].trim().parse::<u64>().map_err(|err| {
+                worker::Error::RustError(format!("invalid `{VAR_QUORUM_RULES}` threshold: {err}"))
+            })?;
+            let endorsers = parse_key_list(VAR_QUORUM_RULES, parts[2])?;
+            config.policies.push(QuorumPolicy {
+                label_key: k.trim().as_bytes().to_vec(),
+                label_value: v.trim().as_bytes().to_vec(),
+                authorized_endorsers: endorsers,
+                threshold,
+            });
+        }
+    }
+
     Ok(config)
 }
 
@@ -320,18 +371,18 @@ fn parse_content_length(raw: &str) -> Option<usize> {
     trimmed.parse::<usize>().ok()
 }
 
-fn plain_error_response(
-    status: u16,
-    body: &'static str,
-    is_private: bool,
-) -> WorkerResult<Response> {
+fn cbor_error_response(outcome: Outcome, is_private: bool) -> WorkerResult<Response> {
     let headers = Headers::new();
-    headers.set("Content-Type", "text/plain; charset=utf-8")?;
+    headers.set("Content-Type", "application/cbor")?;
     if is_private {
         headers.set("Cache-Control", PRIVATE_CACHE_CONTROL)?;
     }
-    Ok(Response::from_bytes(body.as_bytes().to_vec())?
-        .with_status(status)
+    if let Outcome::Unavailable(secs) = outcome {
+        headers.set("Retry-After", &secs.to_string())?;
+    }
+    let body = outcome.encode_body().ok().flatten().unwrap_or_default();
+    Ok(Response::from_bytes(body)?
+        .with_status(outcome.status())
         .with_headers(headers))
 }
 
@@ -422,10 +473,10 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
     let is_private = raw_target_is_private(&raw_target);
 
     let Ok(config) = build_config(&env) else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let Ok(bucket) = env.bucket(TERRANE_BUCKET_BINDING) else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let adapter = WorkerR2Bucket {
         bucket: bucket.as_ref().clone(),
@@ -438,22 +489,22 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
         .get("authorization")
         .map(|v| v.map(String::into_bytes))
     else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let Ok(terrane_proof) = req_headers
         .get("terrane-proof")
         .map(|v| v.map(String::into_bytes))
     else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let Ok(terrane_selector) = req_headers
         .get("terrane-selector")
         .map(|v| v.map(String::into_bytes))
     else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let Ok(raw_range) = req_headers.get("range") else {
-        return plain_error_response(500, "internal error", is_private);
+        return cbor_error_response(Outcome::Unavailable(5), is_private);
     };
     let (range, invalid_range) = match raw_range {
         None => (None, false),
@@ -469,26 +520,26 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
     );
     let body = if needs_body {
         let Ok(content_length_hdr) = req_headers.get("content-length") else {
-            return plain_error_response(500, "internal error", is_private);
+            return cbor_error_response(Outcome::Unavailable(5), is_private);
         };
         if let Some(raw_len) = content_length_hdr {
             match parse_content_length(&raw_len) {
                 Some(len) if len <= MAX_EDGE_REQUEST_BODY_BYTES => {}
                 Some(_) => {
-                    return plain_error_response(413, "payload too large", is_private);
+                    return cbor_error_response(Outcome::TooLarge, is_private);
                 }
                 None => {
-                    return plain_error_response(400, "bad request", is_private);
+                    return cbor_error_response(Outcome::Invalid, is_private);
                 }
             }
         }
         match read_body_bounded(&req, MAX_EDGE_REQUEST_BODY_BYTES).await {
             Ok(bytes) => bytes,
             Err(BodyReadError::TooLarge) => {
-                return plain_error_response(413, "payload too large", is_private);
+                return cbor_error_response(Outcome::TooLarge, is_private);
             }
             Err(BodyReadError::ReadFailed) => {
-                return plain_error_response(400, "bad request", is_private);
+                return cbor_error_response(Outcome::Invalid, is_private);
             }
         }
     } else {
@@ -509,11 +560,8 @@ async fn fetch(req: Request, env: Env, _ctx: Context) -> WorkerResult<Response> 
     let now = current_unix_secs();
     let edge_resp = match runtime.handle(now, &edge_req).await {
         Ok(resp) => resp,
-        Err(EdgeError::Bucket { .. }) => {
-            return plain_error_response(503, "service unavailable", is_private);
-        }
         Err(_) => {
-            return plain_error_response(500, "internal error", is_private);
+            return cbor_error_response(Outcome::Unavailable(5), is_private);
         }
     };
 

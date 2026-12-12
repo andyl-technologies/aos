@@ -768,6 +768,11 @@ impl<C: CacheClient + 'static> FuseServer<C> {
             }
         }
 
+        // Drain any remaining open handles and passthrough backings if the
+        // server exited via `ENODEV` or `request_shutdown()` without receiving
+        // `FUSE_DESTROY`, so `terrane-cached` draining quota is always freed.
+        self.drain_open_handles(fd.as_fd());
+
         match first_err {
             Some(err) => Err(err),
             None => Ok(()),
@@ -1399,6 +1404,33 @@ impl<C: CacheClient + 'static> FuseServer<C> {
         encode_reply(unique, &Reply::Ok, false).unwrap_or_else(|| encode_errno(unique, Errno::Io))
     }
 
+    /// Drains all remaining open handles and passthrough backings, releasing
+    /// every unique `terrane-cached` descriptor idempotently.
+    fn drain_open_handles(&self, fuse_fd: BorrowedFd<'_>) -> bool {
+        let Ok(mut guard) = self.live.lock() else {
+            return false;
+        };
+        let drained = guard.fuse.destroy();
+        for (_, backing) in drained.backings {
+            if let Ok(id_u32) = u32::try_from(backing.backing_id) {
+                let _ = backing_close(fuse_fd, id_u32);
+            }
+        }
+        let fds = std::mem::take(&mut guard.open_fds);
+        drop(guard);
+        drop(fds);
+
+        let mut closed_descriptors = BTreeSet::new();
+        for (_, handle) in drained.handles {
+            if let Handle::File { descriptor, .. } = handle
+                && closed_descriptors.insert(descriptor)
+            {
+                let _ = self.cache.close_handle(descriptor);
+            }
+        }
+        true
+    }
+
     /// Handles `FUSE_DESTROY`, draining all remaining open handles, closing
     /// all active backing registrations, and waking peer workers.
     ///
@@ -1407,30 +1439,8 @@ impl<C: CacheClient + 'static> FuseServer<C> {
     /// released at most once only after all in-flight RPCs and worker threads
     /// drop.
     fn handle_destroy(&self, fuse_fd: BorrowedFd<'_>, unique: u64) -> Vec<u8> {
-        let (handles, fds) = {
-            let mut guard = match self.live.lock() {
-                Ok(g) => g,
-                Err(_) => return encode_errno(unique, Errno::Io),
-            };
-            let drained = guard.fuse.destroy();
-            for (_, backing) in drained.backings {
-                if let Ok(id_u32) = u32::try_from(backing.backing_id) {
-                    let _ = backing_close(fuse_fd, id_u32);
-                }
-            }
-            let fds = std::mem::take(&mut guard.open_fds);
-            (drained.handles, fds)
-        };
-
-        drop(fds);
-
-        let mut closed_descriptors = BTreeSet::new();
-        for (_, handle) in handles {
-            if let Handle::File { descriptor, .. } = handle
-                && closed_descriptors.insert(descriptor)
-            {
-                let _ = self.cache.close_handle(descriptor);
-            }
+        if !self.drain_open_handles(fuse_fd) {
+            return encode_errno(unique, Errno::Io);
         }
 
         self.request_shutdown();

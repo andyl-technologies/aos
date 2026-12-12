@@ -144,20 +144,23 @@ where
     entries
         .iter()
         .filter(|e| selector(e.place))
-        .map(Entry::size)
-        .sum()
+        .fold(0u64, |acc, e| acc.saturating_add(e.size()))
 }
 
 /// Sums byte sizes of all quarantined objects.
 #[must_use]
 pub fn quarantined_bytes<K>(quarantined: &[Quarantined<K>]) -> u64 {
-    quarantined.iter().map(|q| q.size).sum()
+    quarantined
+        .iter()
+        .fold(0u64, |acc, q| acc.saturating_add(q.size))
 }
 
 /// Sums byte amounts of all open reservations.
 #[must_use]
 pub fn reserved_bytes(reservations: &[(u64, u64)]) -> u64 {
-    reservations.iter().map(|(_, amount)| *amount).sum()
+    reservations
+        .iter()
+        .fold(0u64, |acc, (_, amount)| acc.saturating_add(*amount))
 }
 
 /// Recomputes the exact [`Ledger`] from active entries, quarantined objects,

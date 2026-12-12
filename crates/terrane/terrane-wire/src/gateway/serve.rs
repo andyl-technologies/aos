@@ -384,6 +384,7 @@ fn serve_catalog_scan<R: GatewayReader>(
             body: GatewayBody::None,
         };
     };
+    let effective_limit = limit.min(reader.max_scan_limit());
     let cached = shelves.shelf(domain);
     let shelf1 = match backing {
         None => cached,
@@ -392,7 +393,7 @@ fn serve_catalog_scan<R: GatewayReader>(
     if let Some(pairs) = scan_on_shelf(
         reader, &shelf1, now, token, proof, request, &sel, domain, ns, prefix, false,
     ) {
-        return paginate_scan(pairs, limit, after);
+        return paginate_scan(pairs, effective_limit, after);
     }
     if shelf_has_wal_gap(reader, &shelf1, now, proof, request, domain)
         && let Some(b) = backing
@@ -402,7 +403,7 @@ fn serve_catalog_scan<R: GatewayReader>(
         if let Some(pairs) = scan_on_shelf(
             reader, &refreshed, now, token, proof, request, &sel, domain, ns, prefix, true,
         ) {
-            return paginate_scan(pairs, limit, after);
+            return paginate_scan(pairs, effective_limit, after);
         }
     }
     GatewayResponse::absent()

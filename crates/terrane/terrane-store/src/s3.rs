@@ -384,10 +384,14 @@ impl S3Store {
         etag_header: Option<&str>,
         operation: &'static str,
     ) -> Result<String, StoreError> {
-        if self.gcs_interop
-            && let Some(generation) = capture.generation()
-        {
-            return Ok(generation);
+        if self.gcs_interop {
+            return capture
+                .generation()
+                .ok_or_else(|| StoreError::InvalidResponse {
+                    message: format!(
+                        "{operation} response missing required x-goog-generation header in GCS interop mode"
+                    ),
+                });
         }
         require_etag(etag_header, operation)
     }
@@ -690,15 +694,16 @@ impl ObjectStore for S3Store {
         let full_key = self.full_key(key);
         let result = if self.gcs_interop {
             let expected_gen = expected_etag.trim();
-            if expected_gen == "0" {
-                // In GCS XML API, `x-goog-if-generation-match: 0` means
-                // "create if absent", which would turn a swap into a create.
+            // In GCS XML API, `x-goog-if-generation-match: 0` (or any variant
+            // that GCS parses as 0, e.g. `"00"` or `"+0"`) means "create if
+            // absent", which would turn a swap into a create. Require a
+            // strictly positive canonical decimal u64 generation.
+            let valid_positive_gen = !expected_gen.is_empty()
+                && !expected_gen.starts_with('0')
+                && expected_gen.bytes().all(|b| b.is_ascii_digit())
+                && expected_gen.parse::<u64>().is_ok_and(|g| g > 0);
+            if !valid_positive_gen {
                 return Ok(SwapOutcome::Mismatch);
-            }
-            if expected_gen.is_empty() || http::HeaderValue::from_str(expected_gen).is_err() {
-                return Err(StoreError::InvalidResponse {
-                    message: "invalid GCS generation header value for conditional swap".to_owned(),
-                });
             }
             let expected_gen_owned = expected_gen.to_owned();
             self.client

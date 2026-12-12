@@ -213,24 +213,27 @@ testing.mkVMTest {
     status_before = json.loads(
         run_terrane("status", "--store", store_url, "--ref", "heads/main", "--json").stdout
     )
-    assert status_before["record"] is None, status_before
+    assert status_before["target"] is None and status_before["heads"] == [], status_before
 
-    run_terrane(
-        "commit",
-        "--store",
-        store_url,
-        "--ref",
-        "heads/main",
-        "--message",
-        "vm-test",
-        str(SRC_TREE),
-        "--json",
+    c1 = json.loads(
+        run_terrane(
+            "commit",
+            "--store",
+            store_url,
+            "--ref",
+            "heads/main",
+            "--message",
+            "vm-test",
+            str(SRC_TREE),
+            "--json",
+        ).stdout
     )
+    assert c1["seq"] == 1 and c1["commit"].startswith("blake3:"), c1
 
     status_after = json.loads(
         run_terrane("status", "--store", store_url, "--ref", "heads/main", "--json").stdout
     )
-    assert status_after["record"] is not None and status_after["record"]["seq"] == 1, status_after
+    assert status_after["target"] == c1["commit"] and status_after["heads"] == [c1["commit"]], status_after
 
     run_terrane("checkout", "--store", store_url, "heads/main", str(CHECKOUT_TREE))
     assert (CHECKOUT_TREE / "hello.txt").read_bytes() == payload

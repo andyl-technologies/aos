@@ -16,7 +16,7 @@ use terrane_catalog::{
     merkle_root, segment_preimage,
 };
 use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::ident::{file_id, object_id};
+use terrane_core::ident::object_id;
 use terrane_format::domain::Domain;
 use terrane_format::keys::NONCE_BYTES;
 use terrane_format::manifest::store_file;
@@ -299,7 +299,7 @@ pub(super) fn build_surface_wal_effects(
                     entries.push(WalEntry {
                         ns: NIX_NAMESPACE.to_vec(),
                         key: entry.store_path.hash.clone(),
-                        content_id: entry.content_id,
+                        content_id: GENESIS_HASH,
                         metadata: Vec::new(),
                         attested_at: entry.deleted_at.unwrap_or(now),
                         kind: EntryKind::Tombstone,
@@ -371,7 +371,7 @@ pub(super) fn build_surface_wal_effects(
                 entries.push(WalEntry {
                     ns: REAPI_CAS_NAMESPACE.to_vec(),
                     key,
-                    content_id: file_id(bytes),
+                    content_id: terrane_surfaces::reapi::cas_blob_content_id(bytes),
                     metadata: meta,
                     attested_at: now,
                     kind: EntryKind::Live,
@@ -397,7 +397,7 @@ pub(super) fn build_surface_wal_effects(
                 entries.push(WalEntry {
                     ns: REAPI_AC_NAMESPACE.to_vec(),
                     key,
-                    content_id: file_id(bytes),
+                    content_id: terrane_surfaces::reapi::action_result_content_id(bytes),
                     metadata: meta,
                     attested_at: now,
                     kind: EntryKind::Live,
@@ -562,7 +562,7 @@ pub(super) fn build_surface_wal_effects(
                 entries.push(WalEntry {
                     ns: ACTIONS_NAMESPACE.to_vec(),
                     key: actions_key(version, norm_key),
-                    content_id: file_id(archive),
+                    content_id: terrane_surfaces::actions::actions_archive_content_id(archive),
                     metadata: meta,
                     attested_at: *stamp,
                     kind: EntryKind::Live,

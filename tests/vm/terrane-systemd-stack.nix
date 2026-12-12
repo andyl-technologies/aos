@@ -281,13 +281,30 @@ in
               test "$(systemctl show -p UMask --value terrane-cached.service)" = "0007"
               test "$(systemctl show -p UMask --value terrane-compact.service)" = "0007"
 
-              grep -q $'^Seccomp:\t2$' "/proc/$seal_pid/status"
-              for st in /proc/"$cached_pid"/task/*/status; do
-                grep -q $'^Seccomp:\t2$' "$st"
-              done
-              for st in /proc/"$compact_pid"/task/*/status; do
-                grep -q $'^Seccomp:\t2$' "$st"
-              done
+              # Poll for Type=simple daemons to install TSYNC seccomp filters, bind IPC
+              # sockets, and open the TLS gateway listener without boot-timing races.
+              wait_seccomp() {
+                pid="$1"
+                for _ in $(seq 1 60); do
+                  ok=1
+                  for st in /proc/"$pid"/task/*/status; do
+                    if ! grep -q $'^Seccomp:\t2$' "$st" 2>/dev/null; then
+                      ok=0
+                      break
+                    fi
+                  done
+                  if [ "$ok" = "1" ]; then
+                    return 0
+                  fi
+                  sleep 0.25
+                done
+                echo "timed out waiting for Seccomp: 2 on pid $pid" >&2
+                return 1
+              }
+
+              wait_seccomp "$seal_pid"
+              wait_seccomp "$cached_pid"
+              wait_seccomp "$compact_pid"
 
               # Signing key isolation: only UID 425 (terrane-compact) may read Snapshot/Timestamp seeds.
               test "$(stat -c '%u:%g:%a' /var/lib/terrane/keys/snapshot.key)" = "425:425:400"
@@ -297,8 +314,22 @@ in
                 exit 1
               fi
 
-              test -S /run/terrane/seal.sock
-              test -S /run/terrane/cache.sock
+              for sock in /run/terrane/seal.sock /run/terrane/cache.sock; do
+                for _ in $(seq 1 60); do
+                  if [ -S "$sock" ]; then
+                    break
+                  fi
+                  sleep 0.25
+                done
+                test -S "$sock"
+              done
+              for _ in $(seq 1 60); do
+                if curl -sf --cacert /var/lib/terrane/tls/ca.pem https://127.0.0.1:8443/healthz >/dev/null 2>&1; then
+                  break
+                fi
+                sleep 0.25
+              done
+              curl -sf --cacert /var/lib/terrane/tls/ca.pem https://127.0.0.1:8443/healthz >/dev/null
               test -d /run/terrane-mount
               test "$(stat -c '%u:%g:%a' /run/terrane-mount)" = "424:424:755"
               test "$(stat -c '%u:%g:%a' /var/cache/terrane/staging)" = "423:422:2700"

@@ -702,7 +702,7 @@ impl HttpGatewayClient {
             // non-credential headers such as Range.
             let mut req = self.client.get(next_url.clone());
             for (name, val) in extra_headers {
-                if *name != AUTHORIZATION && name.as_str() != PROOF_HEADER {
+                if *name != AUTHORIZATION && !name.as_str().eq_ignore_ascii_case(PROOF_HEADER) {
                     req = req.header(name, val);
                 }
             }

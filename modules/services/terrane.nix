@@ -235,13 +235,18 @@
       tsKeys = ${renderStringArray cfg.catalog.tsKeys}
       compactLeaseTerm = ${toString cfg.catalog.compactLeaseTerm}
       compactLeaseMargin = ${toString cfg.catalog.compactLeaseMargin}
-      ${lib.optionalString (cfg.catalog.minFreshness != null) "minFreshness = ${builtins.toJSON cfg.catalog.minFreshness}\n"}''
+      ${lib.optionalString (cfg.catalog.minFreshness != null) "minFreshness = ${toString cfg.catalog.minFreshness}\n"}''
     + lib.optionalString (cfg.catalog.quorumRules != []) (
       "\n" + lib.concatStringsSep "\n" (map renderQuorumRule cfg.catalog.quorumRules)
     )
     + lib.optionalString (cfg.catalog.routes != []) (
       "\n" + lib.concatStringsSep "\n" (map renderCatalogRoute cfg.catalog.routes)
     ));
+
+  effectiveGcSweepSeconds =
+    if cfg.collector.intervalSecs != null
+    then cfg.collector.intervalSecs
+    else cfg.gc.sweepSeconds;
 
   compactorBlock = lib.optionalString cfg.compactor.enable ''
 
@@ -261,7 +266,7 @@
     holder = ${builtins.toJSON cfg.gc.holder}
     leaseTerm = ${toString cfg.gc.leaseTerm}
     leaseMargin = ${toString cfg.gc.leaseMargin}
-    sweepSeconds = ${toString cfg.gc.sweepSeconds}
+    sweepSeconds = ${toString effectiveGcSweepSeconds}
   '';
 
   renderedConfig = ''
@@ -624,9 +629,9 @@ in {
       };
 
       minFreshness = lib.mkOption {
-        type = lib.types.nullOr lib.types.str;
+        type = lib.types.nullOr lib.types.int;
         default = null;
-        description = "Optional minimum snapshot freshness floor (`monotonic` or `strict:<seconds>`).";
+        description = "Optional minimum positive strict snapshot freshness ceiling in seconds (`Terrane.Config.CatalogConfig.minFreshness`).";
       };
 
       quorumRules = lib.mkOption {
@@ -764,9 +769,9 @@ in {
       };
 
       intervalSecs = lib.mkOption {
-        type = lib.types.int;
-        default = 300;
-        description = "Sleep interval in seconds between `terrane-gc` collection cycles.";
+        type = lib.types.nullOr lib.types.int;
+        default = null;
+        description = "Optional legacy override for `aos.terrane.gc.sweepSeconds` (sleep interval in seconds between `terrane-gc` collection cycles).";
       };
     };
 
@@ -838,8 +843,8 @@ in {
   config = lib.mkIf cfg.enable {
     assertions = [
       {
-        assertion = isCleanAbsolutePath cfg.ipcDir;
-        message = "aos.terrane.ipcDir must be a clean absolute path";
+        assertion = isNonRootCleanAbsolutePath cfg.ipcDir;
+        message = "aos.terrane.ipcDir must be a clean non-root absolute path";
       }
       {
         assertion = storeLocationMatchesKind;
@@ -870,20 +875,20 @@ in {
         message = "aos.terrane.gateway.tlsCert and tlsKey must be configured together";
       }
       {
-        assertion = cfg.gateway.tlsCert == null || isCleanAbsolutePath cfg.gateway.tlsCert;
-        message = "aos.terrane.gateway.tlsCert must be a clean absolute path";
+        assertion = cfg.gateway.tlsCert == null || isNonRootCleanAbsolutePath cfg.gateway.tlsCert;
+        message = "aos.terrane.gateway.tlsCert must be a clean non-root absolute path";
       }
       {
-        assertion = cfg.gateway.tlsKey == null || isCleanAbsolutePath cfg.gateway.tlsKey;
-        message = "aos.terrane.gateway.tlsKey must be a clean absolute path";
+        assertion = cfg.gateway.tlsKey == null || isNonRootCleanAbsolutePath cfg.gateway.tlsKey;
+        message = "aos.terrane.gateway.tlsKey must be a clean non-root absolute path";
       }
       {
         assertion = cfg.gateway.maxPack > 0;
         message = "aos.terrane.gateway.maxPack must be positive";
       }
       {
-        assertion = !cfg.collector.enable || cfg.collector.intervalSecs > 0;
-        message = "aos.terrane.collector.intervalSecs must be positive";
+        assertion = !cfg.collector.enable || effectiveGcSweepSeconds > 0;
+        message = "aos.terrane.gc.sweepSeconds (and optional collector.intervalSecs override) must be positive";
       }
       {
         assertion =
@@ -896,8 +901,7 @@ in {
         assertion =
           !cfg.cache.enable
           || (
-            isCleanAbsolutePath cfg.cache.directory
-            && cfg.cache.directory != "/"
+            isNonRootCleanAbsolutePath cfg.cache.directory
             && cfg.cache.limit > 0
             && cfg.cache.grace >= 0
             && cfg.cache.projectId > 0
@@ -918,18 +922,18 @@ in {
       {
         assertion =
           !cfg.fuseMount.enable
-          || (cfg.fuseMount.indexPath != null && isCleanAbsolutePath cfg.fuseMount.indexPath);
-        message = "aos.terrane.fuseMount.indexPath must be a clean absolute path when fuseMount is enabled";
+          || (cfg.fuseMount.indexPath != null && isNonRootCleanAbsolutePath cfg.fuseMount.indexPath);
+        message = "aos.terrane.fuseMount.indexPath must be a clean non-root absolute path when fuseMount is enabled";
       }
       {
         assertion =
           !cfg.fuseMount.enable
-          || (cfg.fuseMount.mountpoint != null && isCleanAbsolutePath cfg.fuseMount.mountpoint);
-        message = "aos.terrane.fuseMount.mountpoint must be a clean absolute path when fuseMount is enabled";
+          || (cfg.fuseMount.mountpoint != null && isNonRootCleanAbsolutePath cfg.fuseMount.mountpoint);
+        message = "aos.terrane.fuseMount.mountpoint must be a clean non-root absolute path when fuseMount is enabled";
       }
       {
-        assertion = cfg.environmentFile == null || isCleanAbsolutePath cfg.environmentFile;
-        message = "aos.terrane.environmentFile must be a clean absolute path";
+        assertion = cfg.environmentFile == null || isNonRootCleanAbsolutePath cfg.environmentFile;
+        message = "aos.terrane.environmentFile must be a clean non-root absolute path";
       }
       {
         assertion = builtins.all (tier: locationMatchesKind tier.kind tier.location) cfg.extraTiers;
@@ -956,11 +960,11 @@ in {
           builtins.all (
             exp:
               if isMountedSurface exp.surface
-              then isCleanAbsolutePath exp.endpoint
+              then isNonRootCleanAbsolutePath exp.endpoint
               else exp.endpoint != ""
           )
           cfg.exposures;
-        message = "every entry in aos.terrane.exposures must have a clean absolute endpoint for mount/image surfaces or a non-empty endpoint for protocol surfaces";
+        message = "every entry in aos.terrane.exposures must have a clean non-root absolute endpoint for mount/image surfaces or a non-empty endpoint for protocol surfaces";
       }
       {
         assertion =
@@ -969,8 +973,8 @@ in {
         message = "aos.terrane.exposures endpoints must be unique";
       }
       {
-        assertion = builtins.all (exp: isCleanAbsolutePath exp.tokenFile) cfg.exposures;
-        message = "every entry in aos.terrane.exposures must specify a clean absolute tokenFile path";
+        assertion = builtins.all (exp: isNonRootCleanAbsolutePath exp.tokenFile) cfg.exposures;
+        message = "every entry in aos.terrane.exposures must specify a clean non-root absolute tokenFile path";
       }
       {
         assertion = builtins.all (exp: exp.surface != "image" || exp.writer == null) cfg.exposures;
@@ -979,6 +983,15 @@ in {
       {
         assertion = builtins.all (exp: !(isMountedSurface exp.surface) || cfg.cache.enable) cfg.exposures;
         message = "mount and image exposures in aos.terrane.exposures require aos.terrane.cache.enable";
+      }
+      {
+        assertion = let
+          mountedDomains = lib.unique (
+            map (exp: exp.domain) (builtins.filter (exp: isMountedSurface exp.surface) cfg.exposures)
+          );
+        in
+          !cfg.cache.enable || builtins.length mountedDomains <= 1;
+        message = "single legacy [cache] in aos.terrane cannot serve mounted exposures across multiple domains (Terrane.Config.Problem.legacyCacheMultiDomain)";
       }
       {
         assertion =
@@ -1068,8 +1081,8 @@ in {
         assertion =
           !cfg.catalog.enable
           || cfg.catalog.minFreshness == null
-          || isValidFreshness cfg.catalog.minFreshness;
-        message = "aos.terrane.catalog.minFreshness must be `monotonic` or `strict:<positive-int>`";
+          || cfg.catalog.minFreshness > 0;
+        message = "aos.terrane.catalog.minFreshness must be null or a positive integer";
       }
       {
         assertion =
@@ -1088,10 +1101,32 @@ in {
         message = "every entry in aos.terrane.catalog.quorumRules must have non-empty labelKey/labelValue, unique 64-hex endorsers, and 1 <= threshold <= len(authorizedEndorsers)";
       }
       {
+        assertion = let
+          ruleKeys = map (rule: builtins.toJSON [rule.labelKey rule.labelValue]) cfg.catalog.quorumRules;
+        in
+          !cfg.catalog.enable
+          || builtins.length (lib.unique ruleKeys) == builtins.length ruleKeys;
+        message = "aos.terrane.catalog.quorumRules (labelKey, labelValue) pairs must be unique";
+      }
+      {
         assertion =
           !cfg.catalog.enable
-          || builtins.all (route: route.cred != "" && route.bucket != "") cfg.catalog.routes;
-        message = "every entry in aos.terrane.catalog.routes must have non-empty cred and bucket";
+          || builtins.all (
+            route:
+              (route.prefix == "" || lib.hasSuffix "/" route.prefix)
+              && route.cred != ""
+              && route.bucket != ""
+          )
+          cfg.catalog.routes;
+        message = "every entry in aos.terrane.catalog.routes must have a boundary-valid prefix (empty or ending with `/`) and non-empty cred and bucket";
+      }
+      {
+        assertion = let
+          prefixes = map (route: route.prefix) cfg.catalog.routes;
+        in
+          !cfg.catalog.enable
+          || builtins.length (lib.unique prefixes) == builtins.length prefixes;
+        message = "aos.terrane.catalog.routes prefixes must be unique";
       }
       {
         assertion =
@@ -1297,7 +1332,7 @@ in {
               ReadWritePaths = [localStorePath];
             };
           script = ''
-            exec ${pkgs.terrane}/bin/terrane-gc --config /etc/terrane/config.toml ${collectorArgs} --interval-secs ${toString cfg.collector.intervalSecs}
+            exec ${pkgs.terrane}/bin/terrane-gc --config /etc/terrane/config.toml ${collectorArgs}
           '';
         };
       })

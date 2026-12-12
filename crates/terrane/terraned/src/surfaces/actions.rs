@@ -105,7 +105,18 @@ impl SurfaceRegistry {
                 self.handle_twirp_create(is_proto, body, auth.now)
             }
             "/twirp/github.actions.results.api.v1.CacheService/FinalizeCacheEntryUpload" => {
-                self.handle_twirp_finalize(is_proto, body, auth.now, restored_upload_out)
+                let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
+                let origin_claims: Vec<(Vec<u8>, Vec<u8>)> = writer_out
+                    .as_ref()
+                    .map_or_else(Vec::new, |w| w.origin_claims.clone());
+                self.handle_twirp_finalize(
+                    is_proto,
+                    body,
+                    auth.now,
+                    writer_token_id,
+                    &origin_claims,
+                    restored_upload_out,
+                )
             }
             "/twirp/github.actions.results.api.v1.CacheService/GetCacheEntryDownloadURL" => {
                 self.handle_twirp_get_download_url(is_proto, body, auth.now)
@@ -179,11 +190,8 @@ impl SurfaceRegistry {
         let Some(entry) = self.actions_downloads.get(&id) else {
             return status_response(StatusCode::NOT_FOUND, "application/json", Vec::new());
         };
-        match self
-            .actions_state
-            .get_archive(&entry.version, &entry.norm_key)
-        {
-            Some(bytes) => {
+        match actions::live_entry(&self.actions_state, &entry.version, &entry.norm_key) {
+            Some((bytes, _)) => {
                 let len = bytes.len();
                 let body = if *method == Method::HEAD {
                     Vec::new()
@@ -373,6 +381,8 @@ impl SurfaceRegistry {
         is_proto: bool,
         body: &[u8],
         now: u64,
+        writer_token_id: terrane_core::base::Digest,
+        origin_claims: &[(Vec<u8>, Vec<u8>)],
         restored_upload_out: &mut Option<(u64, ActionsUploadSession)>,
     ) -> Response<Body> {
         let (key, version, size_bytes) = if is_proto {
@@ -402,7 +412,7 @@ impl SurfaceRegistry {
         let Some(upload_id) = found_id else {
             return twirp_error(StatusCode::NOT_FOUND, "not_found", "upload not found");
         };
-        let Some(session) = self.actions_uploads.remove(&upload_id) else {
+        let Some(session) = self.actions_uploads.get(&upload_id) else {
             return twirp_error(StatusCode::NOT_FOUND, "not_found", "upload not found");
         };
         let block_list = session
@@ -422,10 +432,18 @@ impl SurfaceRegistry {
                 "missing staged blocks or size mismatch",
             );
         };
-        match actions::apply(&commit_op, now, &self.actions_state, GENESIS_HASH, &[]) {
+        match actions::apply(
+            &commit_op,
+            now,
+            &self.actions_state,
+            writer_token_id,
+            origin_claims,
+        ) {
             Ok(next_state) => {
                 self.actions_state = next_state;
-                *restored_upload_out = Some((upload_id, session));
+                if let Some(removed) = self.actions_uploads.remove(&upload_id) {
+                    *restored_upload_out = Some((upload_id, removed));
+                }
                 if is_proto {
                     let msg = TwirpFinalizeCacheEntryResponse {
                         ok: true,

@@ -542,6 +542,7 @@ testing.mkVMTest {
                 f"{TERRANE_BIN}/terrane-compact",
                 "--store", store_url,
                 "--domain", "public",
+                "--issuer-key", issuer_pub_hex,
                 "--snapshot-key-file", str(snapshot_seed),
                 "--ts-key-file", str(ts_seed),
                 "--once",

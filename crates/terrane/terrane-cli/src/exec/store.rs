@@ -12,12 +12,18 @@ use terrane_authz::{
     Ed25519TokenScheme, Envelope, Grant, Pattern, Proof, RootBlock, Token, Verb,
     WRITER_ID_CLAIM_KEY, issue_token_ed25519, valid_writer_id,
 };
-use terrane_catalog::hotcache::Hotcache;
+use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
 use terrane_catalog::multimap::{
     Manifest, Record, decode_shard, overlay_attributed, resolve_latest_manifest_keyed,
+    shard_digest, shard_tree_root,
 };
-use terrane_catalog::provenance::{Endorsement, ScopedLabel, Selector, TrustScope, Variant};
-use terrane_catalog::recall::{RecallEntry, RecallSet, canonicalize_recalls, is_recalled};
+use terrane_catalog::provenance::{
+    Endorsement, ScopedLabel, Selector, TierOutcome, TrustScope, Variant, select_tiered,
+    sort_tiers_desc,
+};
+use terrane_catalog::recall::{
+    RecallEntry, RecallSet, Snapshot, canonicalize_recalls, is_recalled,
+};
 use terrane_catalog::refs::{
     RefBinding, active_heads, pick_earliest_variant, resolve_branch_from_tiers,
 };
@@ -418,25 +424,34 @@ impl StoreHandle {
                 let eff_sel = selector
                     .cloned()
                     .unwrap_or_else(default_permissive_selector);
+                let ordered_tiers = sort_tiers_desc(&eff_sel.tiers);
 
                 if name.space() == RefSpace::Tags {
-                    let live: Vec<Variant> = named
-                        .iter()
-                        .filter(|b| {
-                            matches!(b.op, RefOp::Advance { .. })
-                                && b.variant.kind == EntryKind::Live
-                                && !is_recalled(&recalls, &b.variant)
-                                && eff_sel
-                                    .tiers
-                                    .iter()
-                                    .any(|t| b.variant.satisfies_tier(&eff_sel.required_local, t))
-                        })
-                        .map(|b| b.variant.clone())
-                        .collect();
-                    return Ok(pick_earliest_variant(&live)
-                        .into_iter()
-                        .map(|v| v.content_id)
-                        .collect());
+                    let chosen = select_tiered(
+                        |tier| {
+                            let tier_all: Vec<Variant> = named
+                                .iter()
+                                .filter(|b| {
+                                    matches!(b.op, RefOp::Advance { .. })
+                                        && b.variant.kind == EntryKind::Live
+                                        && b.variant.satisfies_tier(&eff_sel.required_local, tier)
+                                })
+                                .map(|b| b.variant.clone())
+                                .collect();
+                            let tier_admitted: Vec<Variant> = tier_all
+                                .iter()
+                                .filter(|v| !is_recalled(&recalls, v))
+                                .cloned()
+                                .collect();
+                            match pick_earliest_variant(&tier_admitted) {
+                                Some(win) => TierOutcome::Selected(win),
+                                None if tier_all.is_empty() => TierOutcome::Missed,
+                                None => TierOutcome::Recalled,
+                            }
+                        },
+                        &ordered_tiers,
+                    );
+                    return Ok(chosen.into_iter().map(|v| v.content_id).collect());
                 }
 
                 let owned_objects;
@@ -452,15 +467,15 @@ impl StoreHandle {
                     ancestors.get(cid).cloned().unwrap_or_default()
                 };
 
-                // Primary head via tier-scoped branch resolution, plus any
-                // concurrent antichain heads from the winning tier.
+                // Primary head via tier-scoped branch resolution (tombstones
+                // filtered before `active_heads`), plus concurrent antichain heads.
                 let primary = resolve_branch_from_tiers(
                     &eff_sel.required_local,
                     &recalls,
                     &ancestors_of,
                     &all_variants,
                     &named,
-                    &eff_sel.tiers,
+                    &ordered_tiers,
                 );
                 let Some(win) = primary else {
                     return Ok(Vec::new());
@@ -776,25 +791,49 @@ impl StoreHandle {
         self.append_catalog_wal(domain, creds, vec![entry]).await
     }
 
+    /// Loads the effective active [`RecallSet`] for `domain` (global, domain,
+    /// and latest snapshot recalls in direct mode; empty in gateway mode where
+    /// the gateway enforces recalls authoritatively).
+    pub(super) async fn load_recalls(&self, domain: &Domain) -> Result<RecallSet, CliError> {
+        match self {
+            Self::Direct(store) => {
+                let (_, recalls) = load_direct_merged_records(store, domain).await?;
+                Ok(recalls)
+            }
+            Self::Gateway { .. } => Ok(RecallSet::empty()),
+        }
+    }
+
     /// Publishes a signed provenance [`Endorsement`].
     pub(super) async fn put_endorsement(
         &self,
         domain: &Domain,
         endorsement: &Endorsement,
     ) -> Result<Digest, CliError> {
-        let encoded = endorsement
-            .encode()
+        let effect = Effect::PutEndorsement {
+            domain: domain.clone(),
+            endorsement: endorsement.clone(),
+        };
+        let ops = effect
+            .operations()
             .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-        let id = object_id(Kind::Node, &encoded);
+        let id = ops
+            .iter()
+            .find_map(|op| match op {
+                StoreOperation::CreateCatalog {
+                    key: CatalogKey::Endorsement { id, .. },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                CliError::new(
+                    Failure::Corrupt,
+                    "endorsement effect did not produce an endorsement key",
+                )
+            })?;
         match self {
             Self::Direct(store) => {
-                let effect = Effect::PutEndorsement {
-                    domain: domain.clone(),
-                    endorsement: endorsement.clone(),
-                };
-                let ops = effect
-                    .operations()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
                 for op in ops {
                     if let StoreOperation::CreateCatalog { key, value } = op {
                         let rendered = key
@@ -826,25 +865,36 @@ impl StoreHandle {
         root: Option<&RootBlock>,
         global: bool,
     ) -> Result<Digest, CliError> {
-        let encoded = entry
-            .encode()
+        let effect = if global {
+            Effect::PutGlobalRecall {
+                entry: entry.clone(),
+            }
+        } else {
+            Effect::PutRecall {
+                domain: domain.clone(),
+                entry: entry.clone(),
+            }
+        };
+        let ops = effect
+            .operations()
             .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-        let id = object_id(Kind::Node, &encoded);
+        let id = ops
+            .iter()
+            .find_map(|op| match op {
+                StoreOperation::CreateCatalog {
+                    key: CatalogKey::Recall { id, .. } | CatalogKey::GlobalRecall { id },
+                    ..
+                } => Some(*id),
+                _ => None,
+            })
+            .ok_or_else(|| {
+                CliError::new(
+                    Failure::Corrupt,
+                    "recall effect did not produce a recall key",
+                )
+            })?;
         match self {
             Self::Direct(store) => {
-                let effect = if global {
-                    Effect::PutGlobalRecall {
-                        entry: entry.clone(),
-                    }
-                } else {
-                    Effect::PutRecall {
-                        domain: domain.clone(),
-                        entry: entry.clone(),
-                    }
-                };
-                let ops = effect
-                    .operations()
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
                 for op in ops {
                     if let StoreOperation::CreateCatalog { key, value } = op {
                         let rendered = key
@@ -1105,6 +1155,24 @@ async fn load_latest_direct_manifest(
     let dom_str = domain
         .render()
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let snap_prefix = format!("{dom_str}/provenance/snapshots/");
+    let snap_entries = store
+        .list_prefix(&snap_prefix)
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+    let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for entry in snap_entries {
+        if let Ok(CatalogKey::Snapshot {
+            domain: snap_dom,
+            epoch,
+            seq,
+        }) = CatalogKey::parse(&entry.key)
+            && &snap_dom == domain
+        {
+            snapshot_slots.insert((epoch, seq));
+        }
+    }
+
     let prefix = format!("{dom_str}/manifests/");
     let entries = store
         .list_prefix(&prefix)
@@ -1143,7 +1211,7 @@ async fn load_latest_direct_manifest(
     Ok(resolve_latest_manifest_keyed(
         &catalog_id,
         domain,
-        |_| true,
+        |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
         None,
         &keyed,
     ))
@@ -1157,7 +1225,21 @@ async fn load_direct_merged_records(
         .render()
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
 
-    // 1. Load active recalls (global + domain).
+    let store_key = StoreKey::Store
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+    let catalog_id = match store
+        .get(&store_key)
+        .await
+        .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+    {
+        Some(got) => StoreRecord::decode(&got.value)
+            .map(|r| r.catalog_id().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    // 1. Load active recalls (global + domain + latest snapshot).
     let mut recall_entries = Vec::new();
     for prefix in [
         "provenance/recalls/".to_owned(),
@@ -1178,46 +1260,89 @@ async fn load_direct_merged_records(
             }
         }
     }
-    let recalls = RecallSet {
-        entries: canonicalize_recalls(&recall_entries),
-    };
 
-    // 2. Load L1 records from the latest accepted manifest's Hotcache shards.
+    // 2. Load and cryptographically verify L1 records + snapshot recalls from
+    //    the latest accepted manifest.
     let mut l1_records: Vec<Record> = Vec::new();
     let latest_manifest = load_latest_direct_manifest(store, domain).await?;
     if let Some(manifest) = &latest_manifest {
+        let snap_key = CatalogKey::Snapshot {
+            domain: domain.clone(),
+            epoch: manifest.compactor_epoch,
+            seq: manifest.seq,
+        }
+        .render()
+        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        if let Some(snap_got) = store
+            .get(&snap_key)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+            && let Ok(snap) = Snapshot::decode(&snap_got.value)
+        {
+            recall_entries.extend(snap.recalls.entries);
+        }
+
         let hc_key = CatalogKey::Hotcache {
             domain: domain.clone(),
             digest: manifest.hotcache_hash,
         }
         .render()
         .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-        if let Some(got) = store
+        let got = store
             .get(&hc_key)
             .await
             .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-            && let Ok(hc) = Hotcache::decode(&got.value)
+            .ok_or_else(|| {
+                CliError::new(
+                    Failure::Corrupt,
+                    format!("manifest hotcache `{hc_key}` missing"),
+                )
+            })?;
+        let hc = Hotcache::decode(&got.value)
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+        if hotcache_digest(&hc).ok() != Some(manifest.hotcache_hash)
+            || hc.root != manifest.tree_root
+            || shard_tree_root(&hc.shards).ok() != Some(manifest.tree_root)
         {
-            for sh in &hc.shards {
-                let sh_key = CatalogKey::HotcacheShard {
-                    domain: domain.clone(),
-                    node_id: sh.node_id,
-                }
-                .render()
-                .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                if let Some(sh_got) = store
-                    .get(&sh_key)
-                    .await
-                    .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
-                    && let Ok(recs) = decode_shard(&sh_got.value)
-                {
-                    l1_records.extend(recs);
-                }
+            return Err(CliError::new(
+                Failure::Corrupt,
+                format!("manifest hotcache `{hc_key}` failed digest/root verification"),
+            ));
+        }
+        for sh in &hc.shards {
+            let sh_key = CatalogKey::HotcacheShard {
+                domain: domain.clone(),
+                node_id: sh.node_id,
             }
+            .render()
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+            let sh_got = store
+                .get(&sh_key)
+                .await
+                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+                .ok_or_else(|| {
+                    CliError::new(
+                        Failure::Corrupt,
+                        format!("hotcache shard `{sh_key}` missing"),
+                    )
+                })?;
+            let recs = decode_shard(&sh_got.value)
+                .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+            if shard_digest(&recs).ok() != Some(sh.node_id) {
+                return Err(CliError::new(
+                    Failure::Corrupt,
+                    format!("hotcache shard `{sh_key}` failed digest verification"),
+                ));
+            }
+            l1_records.extend(recs);
         }
     }
 
-    // 3. Scan L0 WAL segments above the manifest watermark per writer.
+    let recalls = RecallSet {
+        entries: canonicalize_recalls(&recall_entries),
+    };
+
+    // 3. Scan & verify L0 WAL segments above the manifest watermark per writer.
     let wal_prefix = format!("{dom_str}/wal/");
     let wal_entries = store
         .list_prefix(&wal_prefix)
@@ -1237,10 +1362,13 @@ async fn load_direct_merged_records(
     for (writer, slots) in by_writer {
         let wm = latest_manifest
             .as_ref()
-            .map_or(0, |m| m.watermark_of(&writer).seq);
-        let mut expected_seq = wm.saturating_add(1);
+            .map_or(terrane_catalog::wal::Watermark::EMPTY, |m| {
+                m.watermark_of(&writer)
+            });
+        let mut expected_seq = wm.seq.saturating_add(1);
+        let mut expected_prev_hash = wm.wal_hash;
         for (seq, (key, modified)) in slots {
-            if seq <= wm {
+            if seq <= wm.seq {
                 continue;
             }
             if seq != expected_seq {
@@ -1256,6 +1384,22 @@ async fn load_direct_merged_records(
             let Ok(seg) = WalSegment::decode(&got.value) else {
                 break;
             };
+            // Verify segment catalog/domain/writer/chain/merkle/signature invariants.
+            let header_ok = seg.header.catalog_id == catalog_id
+                && &seg.header.domain == domain
+                && seg.header.writer_id == writer
+                && seg.header.seq == seq
+                && seg.header.prev_wal_hash == expected_prev_hash
+                && merkle_root(&seg.entries).ok() == Some(seg.header.segment_merkle_root)
+                && segment_preimage(&seg.header).is_ok_and(|pre| {
+                    Ed25519StrictScheme.verify(&seg.header.signer, &pre, &seg.header.signature)
+                });
+            if !header_ok {
+                break;
+            }
+            let Ok(next_hash) = segment_hash(&seg) else {
+                break;
+            };
             let ps = PulledSegment {
                 key_seq: seq,
                 segment: seg,
@@ -1263,6 +1407,7 @@ async fn load_direct_merged_records(
             };
             attributed.extend(attribute_segment(&ps));
             expected_seq = expected_seq.saturating_add(1);
+            expected_prev_hash = next_hash;
         }
     }
 
@@ -1409,6 +1554,16 @@ fn unpack_into(
                 .map_err(|err| CliError::new(Failure::Corrupt, format!("decompress: {err}")))?,
         };
         let id = object_id(frame.kind, &raw);
+        if id != frame.id {
+            return Err(CliError::new(
+                Failure::Corrupt,
+                format!(
+                    "pack frame digest mismatch: header {} != computed {}",
+                    format_digest(&frame.id),
+                    format_digest(&id)
+                ),
+            ));
+        }
         out.insert(id, (frame.kind, raw));
     }
     Ok(())

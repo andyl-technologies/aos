@@ -37,7 +37,9 @@ pub struct Queues<K> {
 /// Sums the byte charges of a slice of queue items.
 #[must_use]
 pub fn items_bytes<K>(items: &[QueueItem<K>]) -> u64 {
-    items.iter().map(|i| i.size).sum()
+    items
+        .iter()
+        .fold(0u64, |acc, item| acc.saturating_add(item.size))
 }
 
 /// Returns whether `items` contains at least one entry that is not pinned.

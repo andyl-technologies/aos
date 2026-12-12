@@ -364,7 +364,9 @@ fn select_quota_victims(
     let Some(quota) = (pol.by_ns)(ns).quota_bytes else {
         return Vec::new();
     };
-    let mut total: u64 = ns_live.iter().map(|v| (pol.size_of)(v)).sum();
+    let mut total: u64 = ns_live
+        .iter()
+        .fold(0u64, |acc, v| acc.saturating_add((pol.size_of)(v)));
     if total <= quota {
         return Vec::new();
     }

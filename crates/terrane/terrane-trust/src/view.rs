@@ -173,6 +173,64 @@ where
         && verify_commit(scheme, &wire).unwrap_or(false)
 }
 
+/// Memoized DFS computing the exact minimum verification depth (`1`-based:
+/// `1` for a root commit, `1 + max(parent_depths)` for a commit with parents),
+/// returning `None` if `id` or any reachable ancestor is missing, fails
+/// [`commit_verified`], lies on a cycle, or has depth exceeding `max_depth`.
+fn min_verified_depth<T, S, F>(
+    scheme: &S,
+    tree_id: &F,
+    raw: &BTreeMap<Digest, Commit<T, Digest>>,
+    max_depth: usize,
+    id: &Digest,
+    visiting: &mut BTreeSet<Digest>,
+    memo: &mut BTreeMap<Digest, Option<usize>>,
+) -> Option<usize>
+where
+    S: SignatureScheme,
+    F: Fn(&T) -> Result<Digest, TrustError>,
+{
+    if max_depth == 0 {
+        return None;
+    }
+    if let Some(&cached) = memo.get(id) {
+        return cached.filter(|&d| d <= max_depth);
+    }
+    if !visiting.insert(*id) {
+        return None;
+    }
+
+    let result = (|| {
+        let commit = raw.get(id)?;
+        if !commit_verified(scheme, tree_id, id, commit) {
+            return None;
+        }
+        let mut max_parent = 0usize;
+        for parent in &commit.parents {
+            let pd = min_verified_depth(
+                scheme,
+                tree_id,
+                raw,
+                max_depth.saturating_sub(1),
+                parent,
+                visiting,
+                memo,
+            )?;
+            max_parent = max_parent.max(pd);
+        }
+        let depth = max_parent.checked_add(1)?;
+        (depth <= max_depth).then_some(depth)
+    })();
+
+    visiting.remove(id);
+    // Cache only results that are independent of remaining call-site depth
+    // (a valid exact depth, or a failure observed at the top-level budget).
+    if let Some(d) = result {
+        memo.insert(*id, Some(d));
+    }
+    result
+}
+
 /// Returns whether `id` and every ancestor reachable from `id` within `fuel`
 /// steps exist in `raw` and pass [`commit_verified`]
 /// (`Terrane.Trust.allAncestorsVerified`).
@@ -191,19 +249,9 @@ where
     S: SignatureScheme,
     F: Fn(&T) -> Result<Digest, TrustError>,
 {
-    if fuel == 0 {
-        return false;
-    }
-    let Some(commit) = raw.get(id) else {
-        return false;
-    };
-    if !commit_verified(scheme, tree_id, id, commit) {
-        return false;
-    }
-    commit
-        .parents
-        .iter()
-        .all(|parent| all_ancestors_verified(scheme, tree_id, raw, fuel - 1, parent))
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    min_verified_depth(scheme, tree_id, raw, fuel, id, &mut visiting, &mut memo).is_some()
 }
 
 /// Filters a raw commit map to keep only commits whose signer is non-empty,
@@ -221,19 +269,17 @@ where
     S: SignatureScheme,
     F: Fn(&T) -> Result<Digest, TrustError>,
 {
-    // Compute verified commits and their minimum valid depth `r < fuel` so we
-    // can insert them parent-first into `History`.
+    // Compute verified commits and their exact minimum verification depth in
+    // one memoized O(V + E) pass so parents are always inserted before children.
+    let mut memo: BTreeMap<Digest, Option<usize>> = BTreeMap::new();
+    let mut visiting: BTreeSet<Digest> = BTreeSet::new();
     let mut ranked: Vec<(usize, Digest)> = Vec::new();
     for id in raw.keys() {
-        if all_ancestors_verified(scheme, &tree_id, raw, fuel, id) {
-            let mut min_depth = fuel;
-            for d in 1..=fuel {
-                if all_ancestors_verified(scheme, &tree_id, raw, d, id) {
-                    min_depth = d;
-                    break;
-                }
-            }
-            ranked.push((min_depth, *id));
+        let depth = min_verified_depth(scheme, &tree_id, raw, fuel, id, &mut visiting, &mut memo);
+        if let Some(d) = depth {
+            ranked.push((d, *id));
+        } else {
+            memo.insert(*id, None);
         }
     }
     ranked.sort();

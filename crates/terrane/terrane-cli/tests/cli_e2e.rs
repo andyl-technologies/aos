@@ -533,8 +533,49 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
     let del_json = run_cli_json(&["delete", "heads/feat", "--store", &store_url, "--json"]).await?;
     assert_eq!(del_json["deleted"], Value::String("heads/feat".to_owned()));
 
-    // 16b. compact (L0 WAL -> L1 manifest) + verify status reports manifest!
-    let compact_dry = run_cli_json(&[
+    // 16b. compact fails closed without authority signing/issuer keys, then
+    // succeeds when explicit Snapshot, Timestamp, and Issuer keys are supplied!
+    assert!(
+        run_cli_json(&["compact", "--dry-run", "--store", &store_url, "--json"])
+            .await
+            .is_err(),
+        "terrane compact must fail closed without TERRANE_SNAPSHOT_KEY_FILE / TERRANE_TS_KEY_FILE / TERRANE_ISSUER_KEYS"
+    );
+    let snap_key_path = tmp.path().join("snapshot.key");
+    let ts_key_path = tmp.path().join("timestamp.key");
+    fs::write(&snap_key_path, [0x71u8; 32])?;
+    fs::write(&ts_key_path, [0x72u8; 32])?;
+    let issuer_pub_hex = hex_encode(
+        SigningKey::from_bytes(&issuer_seed)
+            .verifying_key()
+            .as_bytes(),
+    );
+    let terrane_bin = std::env::var("TERRANE_BIN")
+        .or_else(|_| {
+            option_env!("CARGO_BIN_EXE_terrane-cli")
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .map_err(|_| "TERRANE_BIN or CARGO_BIN_EXE_terrane-cli must be set")?;
+    let run_compact_bin = |args: &[&str]| -> Result<Value, Box<dyn std::error::Error>> {
+        let out = std::process::Command::new(&terrane_bin)
+            .args(args)
+            .env("TERRANE_SNAPSHOT_KEY_FILE", &snap_key_path)
+            .env("TERRANE_TS_KEY_FILE", &ts_key_path)
+            .env("TERRANE_ISSUER_KEYS", &issuer_pub_hex)
+            .output()?;
+        if !out.status.success() {
+            return Err(format!(
+                "terrane compact failed ({:?}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            )
+            .into());
+        }
+        Ok(serde_json::from_slice(&out.stdout)?)
+    };
+
+    let compact_dry = run_compact_bin(&[
         "compact",
         "--dry-run",
         "--age",
@@ -542,11 +583,10 @@ async fn full_lifecycle_against_real_fs_store() -> Result<(), Box<dyn std::error
         "--store",
         &store_url,
         "--json",
-    ])
-    .await?;
+    ])?;
     assert_eq!(compact_dry["dryRun"], Value::Bool(true));
 
-    let compact_real = run_cli_json(&["compact", "--store", &store_url, "--json"]).await?;
+    let compact_real = run_compact_bin(&["compact", "--store", &store_url, "--json"])?;
     assert_eq!(compact_real["compacted"], Value::Bool(true));
     assert_eq!(compact_real["manifestSeq"], Value::from(1));
 
@@ -678,17 +718,43 @@ async fn push_pull_retain_and_jobs_against_real_fs_stores() -> Result<(), Box<dy
     assert_eq!(pull_json["action"], Value::String("pull".to_owned()));
     assert_eq!(pull_json["refsUpdated"], Value::from(1));
 
-    // Compact dry-run with retention age on local store.
-    let compact_dry = run_cli_json(&[
-        "compact",
-        "--age",
-        "86400",
-        "--dry-run",
-        "--store",
-        &local_url,
-        "--json",
-    ])
-    .await?;
+    // Compact dry-run with retention age on local store using explicit keys.
+    let snap_key_path = tmp.path().join("snapshot.key");
+    let ts_key_path = tmp.path().join("timestamp.key");
+    fs::write(&snap_key_path, [0x81u8; 32])?;
+    fs::write(&ts_key_path, [0x82u8; 32])?;
+    let issuer_pub_hex = hex_encode(
+        SigningKey::from_bytes(&[0x33u8; 32])
+            .verifying_key()
+            .as_bytes(),
+    );
+    let terrane_bin = std::env::var("TERRANE_BIN")
+        .or_else(|_| {
+            option_env!("CARGO_BIN_EXE_terrane-cli")
+                .map(str::to_owned)
+                .ok_or(std::env::VarError::NotPresent)
+        })
+        .map_err(|_| "TERRANE_BIN or CARGO_BIN_EXE_terrane-cli must be set")?;
+    let compact_out = std::process::Command::new(&terrane_bin)
+        .args([
+            "compact",
+            "--age",
+            "86400",
+            "--dry-run",
+            "--store",
+            &local_url,
+            "--json",
+        ])
+        .env("TERRANE_SNAPSHOT_KEY_FILE", &snap_key_path)
+        .env("TERRANE_TS_KEY_FILE", &ts_key_path)
+        .env("TERRANE_ISSUER_KEYS", &issuer_pub_hex)
+        .output()?;
+    assert!(
+        compact_out.status.success(),
+        "compact dry-run failed: {}",
+        String::from_utf8_lossy(&compact_out.stderr)
+    );
+    let compact_dry: Value = serde_json::from_slice(&compact_out.stdout)?;
     assert_eq!(compact_dry["dryRun"], Value::Bool(true));
 
     // Run a sharded job and check `job status`.

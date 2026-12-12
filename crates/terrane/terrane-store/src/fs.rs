@@ -4,17 +4,15 @@
 //!
 //! ```text
 //! <root>/
-//!   objects/   logical keys encoded with `d_<dir>/.../f_<leaf>.<ext>`
-//!              and 24-byte metadata sidecars `m_<leaf>.<ext>`
+//!   objects/   logical keys encoded with `d_<dir>/.../f_<leaf>.obj`
+//!              and 24-byte metadata sidecars `m_<leaf>.obj`
 //!   locks/     bounded 256-shard `flock` table (`00.lock` .. `ff.lock`)
 //!   tmp/       staging files for atomic `linkat` / `rename`
 //! ```
 //!
 //! Prefixing every intermediate directory segment with `d_` and every leaf file
-//! with `f_<leaf>.<ext>` (using `.ref` for refs, `.log` for ref logs, and
-//! `.obj` for all other keys) guarantees a collision-free bijection on POSIX
-//! filesystems: `public/refs/heads/a` and `public/refs/heads/a/b` (or even
-//! `public/refs/heads/a.ref` and `public/refs/heads/a.ref/b`) never collide as
+//! with `f_<leaf>.obj` guarantees a collision-free bijection on POSIX
+//! filesystems: a key and a nested key sharing it as a prefix never collide as
 //! file versus directory.
 //!
 //! # Atomicity and durability
@@ -361,17 +359,8 @@ impl ObjectMeta {
     }
 }
 
-fn leaf_extension(parts: &[&str]) -> &'static str {
-    let area = match parts {
-        ["public", area, ..] => Some(*area),
-        ["private", _, area, ..] => Some(*area),
-        _ => None,
-    };
-    match area {
-        Some("refs") => "ref",
-        Some("logs") => "log",
-        _ => "obj",
-    }
+fn leaf_extension(_parts: &[&str]) -> &'static str {
+    "obj"
 }
 
 /// Validated, collision-free on-disk components for one logical store key.
@@ -420,12 +409,8 @@ fn encode_key(key: &str) -> Result<EncodedKey, StoreError> {
 
 fn decode_leaf_name(name: &str) -> Option<(&str, &str)> {
     let rest = name.strip_prefix("f_")?;
-    for ext in ["ref", "log", "obj"] {
-        if let Some(leaf) = rest.strip_suffix(&format!(".{ext}")) {
-            return Some((leaf, ext));
-        }
-    }
-    None
+    let leaf = rest.strip_suffix(".obj")?;
+    Some((leaf, "obj"))
 }
 
 fn format_etag(hash: &blake3::Hash, generation: u64) -> String {

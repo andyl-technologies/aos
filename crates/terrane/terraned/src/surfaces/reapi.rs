@@ -435,7 +435,22 @@ impl SurfaceRegistry {
         };
         let action_result = req.action_result.unwrap_or_default();
         let encoded_ar = action_result.encode_to_vec();
-        match reapi::update_action_result(&self.reapi_state, &action, &encoded_ar) {
+        let store = self.reapi_state.to_store();
+        match reapi::update_action_result_checked(
+            &self.reapi_state,
+            &|raw_ar| {
+                extract_action_result_outputs_bytes(alg, raw_ar, &store).map(|direct_blobs| {
+                    terrane_surfaces::reapi::ActionOutputs {
+                        direct_blobs,
+                        output_trees: Vec::new(),
+                    }
+                })
+            },
+            &|_| None,
+            0,
+            &action,
+            &encoded_ar,
+        ) {
             Ok(next_state) => {
                 self.reapi_state = next_state;
                 grpc_ok(&action_result)
@@ -598,9 +613,9 @@ impl SurfaceRegistry {
             );
         }
 
-        let removed_session = self.reapi_uploads.remove(&resource_name);
-        let uploaded = removed_session
-            .as_ref()
+        let uploaded = self
+            .reapi_uploads
+            .get(&resource_name)
             .map_or_else(Vec::new, |s| s.data.clone());
         let raw = if zstd_compressed {
             let Ok(decoder) = zstd::stream::read::Decoder::new(uploaded.as_slice()) else {
@@ -624,7 +639,7 @@ impl SurfaceRegistry {
         match reapi::write_blob(&self.reapi_state, &digest, &raw) {
             Ok(next_state) => {
                 self.reapi_state = next_state;
-                if let Some(sess) = removed_session {
+                if let Some(sess) = self.reapi_uploads.remove(&resource_name) {
                     *restored_upload_out = Some((resource_name, sess));
                 }
                 grpc_ok(&WriteResponse { committed_size })

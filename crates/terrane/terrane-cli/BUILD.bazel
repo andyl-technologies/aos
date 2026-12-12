@@ -82,6 +82,10 @@ rust_test(
 rust_test(
     name = "cli_e2e_test",
     srcs = ["tests/cli_e2e.rs"],
+    data = [":terrane"],
+    env = {
+        "TERRANE_BIN": "$(rootpath :terrane)",
+    },
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = [
         ":terrane_cli",

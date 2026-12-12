@@ -182,14 +182,14 @@ in
       assert pub1["domain"] == "public", pub1
       assert pub1["commit"].startswith("blake3:"), pub1
 
-      # Verify byte-for-byte FsStore interoperability with `terrane status` AND ref log written!
+      # Verify byte-for-byte FsStore interoperability with `terrane status` AND L0 WAL segment written!
       tstat1 = json.loads(vm.succeed(
           "terrane status --store file:///var/lib/terrane/store --ref heads/artifacts --json"
       ))
       assert tstat1["domain"] == "public", tstat1
-      assert tstat1["record"]["seq"] == 1, tstat1
-      assert tstat1["record"]["target"] == pub1["commit"], (tstat1, pub1)
-      vm.succeed("test -f /var/lib/terrane/store/objects/d_public/d_logs/d_heads/d_artifacts/f_00000000000000000001.log")
+      assert tstat1["target"] == pub1["commit"], (tstat1, pub1)
+      assert tstat1["heads"] == [pub1["commit"]], (tstat1, pub1)
+      vm.succeed("test -f /var/lib/terrane/store/objects/d_public/d_wal/d_aos-sandbox/f_00000000000000000001.wal.obj")
 
       # Publish into canonical private domain `private/alice`.
       pub_priv = json.loads(run_as(

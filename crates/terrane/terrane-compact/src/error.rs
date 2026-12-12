@@ -70,4 +70,13 @@ pub enum CompactError {
         /// Manifest sequence number.
         seq: u64,
     },
+
+    /// Existing L1 catalog state failed cryptographic or structural
+    /// verification (e.g. manifest equivocation, missing hotcache/shard, or
+    /// digest mismatch); compaction aborts fail-closed.
+    #[error("existing L1 catalog state failed verification: {detail}")]
+    CorruptCatalogState {
+        /// Diagnostic failure detail.
+        detail: String,
+    },
 }

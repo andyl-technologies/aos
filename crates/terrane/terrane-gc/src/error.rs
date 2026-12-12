@@ -80,4 +80,14 @@ pub enum GcError {
         /// Digest text of the missing object.
         id: String,
     },
+
+    /// A listed catalog or collector metadata object was missing, corrupt, or
+    /// failed digest verification during mark; collection aborts fail-closed.
+    #[error("corrupt or missing store object `{key}` during mark: {detail}")]
+    CorruptStoreObject {
+        /// Canonical store key that failed verification.
+        key: String,
+        /// Diagnostic failure detail.
+        detail: String,
+    },
 }

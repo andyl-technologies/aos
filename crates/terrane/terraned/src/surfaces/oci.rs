@@ -117,13 +117,26 @@ impl SurfaceRegistry {
             return self.handle_oci_referrers(method, repo, digest);
         }
 
+        let writer_token_id = writer_out.as_ref().map_or(GENESIS_HASH, |w| w.token_id);
+        let origin_claims: Vec<(Vec<u8>, Vec<u8>)> = writer_out
+            .as_ref()
+            .map_or_else(Vec::new, |w| w.origin_claims.clone());
+
         // Blob upload initiation: POST /v2/<repo>/blobs/uploads/ (or /blobs/uploads)
         if let Some(repo) = rest
             .strip_suffix("/blobs/uploads/")
             .or_else(|| rest.strip_suffix("/blobs/uploads"))
         {
-            return self
-                .handle_oci_blob_upload_start(method, repo, raw_query, body, auth.now, auth.nonce);
+            return self.handle_oci_blob_upload_start(
+                method,
+                repo,
+                raw_query,
+                body,
+                auth.now,
+                auth.nonce,
+                writer_token_id,
+                &origin_claims,
+            );
         }
 
         // Active upload session operations: PATCH / PUT / GET / DELETE /v2/<repo>/blobs/uploads/<uuid>
@@ -134,18 +147,28 @@ impl SurfaceRegistry {
                 uuid,
                 raw_query,
                 body,
+                writer_token_id,
+                &origin_claims,
                 restored_upload_out,
             );
         }
 
         // Blob access: GET | HEAD | DELETE /v2/<repo>/blobs/<digest>
         if let Some((repo, digest)) = rest.rsplit_once("/blobs/") {
-            return self.handle_oci_blob(method, repo, digest);
+            return self.handle_oci_blob(method, repo, digest, writer_token_id, &origin_claims);
         }
 
         // Manifest operations: GET | HEAD | PUT | DELETE /v2/<repo>/manifests/<ref>
         if let Some((repo, reference)) = rest.rsplit_once("/manifests/") {
-            return self.handle_oci_manifest(method, repo, reference, headers, body);
+            return self.handle_oci_manifest(
+                method,
+                repo,
+                reference,
+                headers,
+                body,
+                writer_token_id,
+                &origin_claims,
+            );
         }
 
         oci_error_response(StatusCode::NOT_FOUND, "NAME_UNKNOWN", "unknown OCI route")
@@ -233,6 +256,7 @@ impl SurfaceRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_oci_blob_upload_start(
         &mut self,
         method: &Method,
@@ -241,6 +265,8 @@ impl SurfaceRegistry {
         body: &[u8],
         now: u64,
         nonce: [u8; 16],
+        writer_token_id: terrane_core::base::Digest,
+        origin_claims: &[(Vec<u8>, Vec<u8>)],
     ) -> Response<Body> {
         if *method != Method::POST {
             return oci_error_response(
@@ -265,7 +291,7 @@ impl SurfaceRegistry {
                     digest: mount_digest.as_bytes().to_vec(),
                 },
             };
-            let (resp, _) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
+            let (resp, _) = oci::serve(&call, &self.oci_state, writer_token_id, origin_claims);
             return match resp {
                 OciResponse::Mounted => {
                     let mut r =
@@ -298,7 +324,8 @@ impl SurfaceRegistry {
                     bytes: body.to_vec(),
                 },
             };
-            let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
+            let (resp, next_state) =
+                oci::serve(&call, &self.oci_state, writer_token_id, origin_claims);
             return match resp {
                 OciResponse::Created(created) => {
                     self.oci_state = next_state;
@@ -326,6 +353,7 @@ impl SurfaceRegistry {
         self.start_oci_upload_session(repo, now, nonce)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_oci_blob_upload_session(
         &mut self,
         method: &Method,
@@ -333,6 +361,8 @@ impl SurfaceRegistry {
         uuid: &str,
         raw_query: &str,
         body: &[u8],
+        writer_token_id: terrane_core::base::Digest,
+        origin_claims: &[(Vec<u8>, Vec<u8>)],
         restored_upload_out: &mut Option<(String, OciUploadSession)>,
     ) -> Response<Body> {
         if !OciNames::valid_repo(repo.as_bytes()) {
@@ -406,7 +436,7 @@ impl SurfaceRegistry {
                         "missing required digest query parameter",
                     );
                 };
-                let Some(session) = self.oci_uploads.remove(uuid) else {
+                let Some(session) = self.oci_uploads.get(uuid) else {
                     return oci_error_response(
                         StatusCode::NOT_FOUND,
                         "BLOB_UPLOAD_UNKNOWN",
@@ -414,7 +444,6 @@ impl SurfaceRegistry {
                     );
                 };
                 if session.repo != repo {
-                    self.oci_uploads.insert(uuid.to_owned(), session);
                     return oci_error_response(
                         StatusCode::NOT_FOUND,
                         "BLOB_UPLOAD_UNKNOWN",
@@ -422,7 +451,6 @@ impl SurfaceRegistry {
                     );
                 }
                 if session.data.len().saturating_add(body.len()) > self.max_pack {
-                    self.oci_uploads.insert(uuid.to_owned(), session);
                     return oci_error_response(
                         StatusCode::PAYLOAD_TOO_LARGE,
                         "SIZE_INVALID",
@@ -438,11 +466,14 @@ impl SurfaceRegistry {
                         bytes: combined,
                     },
                 };
-                let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
+                let (resp, next_state) =
+                    oci::serve(&call, &self.oci_state, writer_token_id, origin_claims);
                 match resp {
                     OciResponse::Created(created) => {
                         self.oci_state = next_state;
-                        *restored_upload_out = Some((uuid.to_owned(), session));
+                        if let Some(removed) = self.oci_uploads.remove(uuid) {
+                            *restored_upload_out = Some((uuid.to_owned(), removed));
+                        }
                         let digest_str = String::from_utf8_lossy(&created);
                         let mut r =
                             status_response(StatusCode::CREATED, "application/json", Vec::new());
@@ -493,7 +524,14 @@ impl SurfaceRegistry {
         }
     }
 
-    fn handle_oci_blob(&mut self, method: &Method, repo: &str, digest: &str) -> Response<Body> {
+    fn handle_oci_blob(
+        &mut self,
+        method: &Method,
+        repo: &str,
+        digest: &str,
+        writer_token_id: terrane_core::base::Digest,
+        origin_claims: &[(Vec<u8>, Vec<u8>)],
+    ) -> Response<Body> {
         let request = match *method {
             Method::HEAD => OciRequest::HeadBlob {
                 digest: digest.as_bytes().to_vec(),
@@ -516,7 +554,7 @@ impl SurfaceRegistry {
             repo: repo.as_bytes().to_vec(),
             request,
         };
-        let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
+        let (resp, next_state) = oci::serve(&call, &self.oci_state, writer_token_id, origin_claims);
         match resp {
             OciResponse::Found(size) => {
                 let mut r = status_response(StatusCode::OK, "application/octet-stream", Vec::new());
@@ -552,6 +590,7 @@ impl SurfaceRegistry {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_oci_manifest(
         &mut self,
         method: &Method,
@@ -559,6 +598,8 @@ impl SurfaceRegistry {
         reference: &str,
         headers: &HeaderMap,
         body: &[u8],
+        writer_token_id: terrane_core::base::Digest,
+        origin_claims: &[(Vec<u8>, Vec<u8>)],
     ) -> Response<Body> {
         let is_digest = OciNames::parse_digest(reference.as_bytes()).is_some();
         let oci_ref = if is_digest {
@@ -615,7 +656,7 @@ impl SurfaceRegistry {
             repo: repo.as_bytes().to_vec(),
             request,
         };
-        let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
+        let (resp, next_state) = oci::serve(&call, &self.oci_state, writer_token_id, origin_claims);
         match resp {
             OciResponse::ManifestHead {
                 digest,

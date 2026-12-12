@@ -194,6 +194,10 @@ struct Cli {
     #[arg(long)]
     ts_key_file: Option<PathBuf>,
 
+    /// Trusted 64-char hex Ed25519 token issuer public key (repeatable; merged with `issuers` in `--config`).
+    #[arg(long = "issuer-key")]
+    issuer_key: Vec<String>,
+
     /// Polling interval in seconds between compaction/timestamp-refresh ticks.
     #[arg(long)]
     poll_seconds: Option<u64>,
@@ -528,10 +532,23 @@ fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, Str
         .or_else(|| cfg_cat.map(|c| c.compact_lease_margin))
         .unwrap_or(DEFAULT_LEASE_MARGIN_SECS);
 
-    let issuer_keys = loaded
+    let mut issuer_keys = loaded
         .as_ref()
         .map(|c| c.issuers.clone())
         .unwrap_or_default();
+    for raw in &cli.issuer_key {
+        let trimmed = raw.trim();
+        let bytes = hex_decode(trimmed)
+            .map_err(|err| format!("invalid --issuer-key `{trimmed}`: {err}"))?;
+        if bytes.len() != 32 {
+            return Err(format!(
+                "invalid --issuer-key `{trimmed}`: expected 32-byte Ed25519 public key (64 hex chars)"
+            ));
+        }
+        if !issuer_keys.contains(&bytes) {
+            issuer_keys.push(bytes);
+        }
+    }
 
     let mut trusted_touch_writers = std::collections::BTreeSet::new();
     if let Some(c) = cfg_comp {

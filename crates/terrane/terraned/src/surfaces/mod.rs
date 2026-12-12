@@ -160,6 +160,8 @@ pub struct SurfaceWriter {
     pub token_id: Digest,
     /// UTF-8 subject recorded on the authorizing token's root block.
     pub author: String,
+    /// Origin claims carried by the authorizing token's root block.
+    pub origin_claims: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 /// Snapshot of pre-mutation surface state used both to compute exact WAL

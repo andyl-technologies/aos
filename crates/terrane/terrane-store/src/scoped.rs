@@ -262,6 +262,13 @@ where
     async fn list_prefix(&self, prefix: &str) -> Result<Vec<ListEntry>, StoreError> {
         let mut combined = BTreeMap::new();
         for (bucket_id, backend) in &self.backends {
+            let overlaps = self.routes.iter().any(|route| {
+                &route.bucket == bucket_id
+                    && (route.prefix.starts_with(prefix) || prefix.starts_with(&route.prefix))
+            });
+            if !overlaps {
+                continue;
+            }
             let entries = backend.list_prefix(prefix).await?;
             for entry in entries {
                 if let Some(route) = self.match_route(&entry.key)

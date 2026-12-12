@@ -18,7 +18,7 @@ use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, valid_writer_name};
 
 use crate::error::CatalogError;
-use crate::multimap::{MULTIMAP_NATURAL_LEVELS, MULTIMAP_SHARD_LIMIT, prolly_boundary, prolly_cut};
+use crate::multimap::{MULTIMAP_SHARD_LIMIT, prolly_boundary, prolly_cut};
 use crate::wal::{digest_from_cbor, domain_hash};
 
 /// Domain-separation prefix for `pack-dir` Prolly leaf shards.
@@ -279,20 +279,25 @@ pub struct PackDirShardMeta {
     pub max_id: Digest,
     /// Content-addressed [`pack_dir_shard_digest`] of this shard.
     pub node_id: Digest,
+    /// Number of `(obj_id, PackDirEntry)` rows in this shard.
+    pub row_count: u64,
 }
 
 impl PackDirShardMeta {
-    /// Converts this shard metadata into its canonical 3-item [`CborValue`].
+    /// Converts this shard metadata into its canonical 4-item [`CborValue`]
+    /// (`packDirShardMetaToValue`).
     #[must_use]
     pub fn to_cbor(&self) -> CborValue {
         CborValue::Array(vec![
             CborValue::Bytes(self.min_id.as_bytes().to_vec()),
             CborValue::Bytes(self.max_id.as_bytes().to_vec()),
             CborValue::Bytes(self.node_id.as_bytes().to_vec()),
+            CborValue::Uint(self.row_count),
         ])
     }
 
-    /// Decodes a [`PackDirShardMeta`] from canonical 3-item CBOR.
+    /// Decodes a [`PackDirShardMeta`] from canonical 4-item CBOR
+    /// (`packDirShardMetaFromValue`).
     ///
     /// # Errors
     ///
@@ -301,15 +306,19 @@ impl PackDirShardMeta {
         let items = value.as_array().ok_or(CatalogError::InvalidLayout {
             kind: "pack_dir_shard_meta",
         })?;
-        if items.len() != 3 {
+        if items.len() != 4 {
             return Err(CatalogError::InvalidLayout {
                 kind: "pack_dir_shard_meta",
             });
         }
+        let row_count = items[3].as_uint().ok_or(CatalogError::InvalidLayout {
+            kind: "pack_dir_shard_meta",
+        })?;
         Ok(Self {
             min_id: digest_from_cbor(&items[0], "pack_dir_shard_meta")?,
             max_id: digest_from_cbor(&items[1], "pack_dir_shard_meta")?,
             node_id: digest_from_cbor(&items[2], "pack_dir_shard_meta")?,
+            row_count,
         })
     }
 }
@@ -450,11 +459,13 @@ pub fn prolly_pack_dir_shards(
                 }
             }
             let node_id = pack_dir_shard_digest(&chunk)?;
+            let row_count = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
             out.push((
                 PackDirShardMeta {
                     min_id,
                     max_id,
                     node_id,
+                    row_count,
                 },
                 chunk,
             ));
@@ -463,101 +474,18 @@ pub fn prolly_pack_dir_shards(
     Ok(out)
 }
 
-fn hash_pack_dir_inner(
-    domain: &[u8],
-    level: u64,
-    children: &[(Digest, Digest)],
-) -> Result<Digest, CatalogError> {
-    let child_vals: Vec<CborValue> = children
-        .iter()
-        .map(|(k, d)| {
-            CborValue::Array(vec![
-                CborValue::Bytes(k.as_bytes().to_vec()),
-                CborValue::Bytes(d.as_bytes().to_vec()),
-            ])
-        })
-        .collect();
-    let encoded = cbor_encode(&CborValue::Array(vec![
-        CborValue::Uint(level),
-        CborValue::Array(child_vals),
-    ]))?;
-    Ok(domain_hash(domain, &encoded))
-}
-
-/// Computes the canonical Prolly Merkle root over `pack-dir` shard metadata
-/// (`Terrane.Multimap.packDirTreeRoot`).
+/// Computes the canonical root digest over a `pack-dir` shard metadata index
+/// (`Terrane.Multimap.packDirIndexRootWith` / `packDirTreeRoot`).
+///
+/// Authenticates every `(min_id, max_id, node_id, row_count)` tuple directly
+/// via `BLAKE3(PACK_DIR_ROOT_DOMAIN || 0x00 || packDirIndexLayout.encode(shards))`.
 ///
 /// # Errors
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn pack_dir_tree_root(shards: &[PackDirShardMeta]) -> Result<Digest, CatalogError> {
-    if shards.is_empty() {
-        let encoded = cbor_encode(&CborValue::Array(vec![
-            CborValue::Uint(0),
-            CborValue::Array(Vec::new()),
-        ]))?;
-        return Ok(domain_hash(PACK_DIR_ROOT_DOMAIN, &encoded));
-    }
-
-    let leaf_chunks = prolly_cut(
-        MULTIMAP_SHARD_LIMIT,
-        |z: &PackDirShardMeta| prolly_boundary(1, z.max_id.as_bytes()),
-        shards,
-    );
-    if leaf_chunks.len() == 1 {
-        let children: Vec<(Digest, Digest)> = leaf_chunks[0]
-            .iter()
-            .map(|z| (z.max_id, z.node_id))
-            .collect();
-        return hash_pack_dir_inner(PACK_DIR_ROOT_DOMAIN, 1, &children);
-    }
-
-    let mut cur_nodes: Vec<(Digest, Digest)> = Vec::with_capacity(leaf_chunks.len());
-    for chunk in &leaf_chunks {
-        let children: Vec<(Digest, Digest)> = chunk.iter().map(|z| (z.max_id, z.node_id)).collect();
-        if let Some(last) = chunk.last() {
-            let digest = hash_pack_dir_inner(PACK_DIR_INNER_DOMAIN, 1, &children)?;
-            cur_nodes.push((last.max_id, digest));
-        }
-    }
-
-    let mut level: u64 = 2;
-    let max_steps = usize::from(MULTIMAP_NATURAL_LEVELS) + shards.len().min(128);
-    for _ in 0..max_steps {
-        if cur_nodes.len() <= 1 {
-            break;
-        }
-        let level_u8 = u8::try_from(level).unwrap_or(u8::MAX);
-        let chunks = prolly_cut(
-            MULTIMAP_SHARD_LIMIT,
-            |node: &(Digest, Digest)| {
-                if level <= u64::from(MULTIMAP_NATURAL_LEVELS) {
-                    prolly_boundary(level_u8, node.0.as_bytes())
-                } else {
-                    false
-                }
-            },
-            &cur_nodes,
-        );
-        if chunks.len() == 1 {
-            return hash_pack_dir_inner(PACK_DIR_ROOT_DOMAIN, level, &chunks[0]);
-        }
-        let mut next_nodes = Vec::with_capacity(chunks.len());
-        for chunk in &chunks {
-            if let Some(last) = chunk.last() {
-                let digest = hash_pack_dir_inner(PACK_DIR_INNER_DOMAIN, level, chunk)?;
-                next_nodes.push((last.0, digest));
-            }
-        }
-        cur_nodes = next_nodes;
-        level = level.saturating_add(1);
-    }
-
-    if cur_nodes.len() == 1 {
-        Ok(cur_nodes[0].1)
-    } else {
-        hash_pack_dir_inner(PACK_DIR_ROOT_DOMAIN, level, &cur_nodes)
-    }
+    let encoded = encode_pack_dir_index(shards)?;
+    Ok(domain_hash(PACK_DIR_ROOT_DOMAIN, &encoded))
 }
 
 /// Authenticates a `pack-dir` shard against `expected_root` and looks up

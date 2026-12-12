@@ -5,9 +5,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use terrane_authz::{Envelope, Proof, TokenBundle, WireScheme, verify_ed25519_strict};
 use terrane_catalog::{
-    Budget, EntryKind, GENESIS_HASH, OverlayResult, QuorumPolicy, RecallSet, Record, ScopedLabel,
-    Selector, TrustScope, Variant, is_recalled, merge_records, normalize_records,
-    pull_writer_slots, record_of_attributed, scan_writer_slots, tombstone_supersedes,
+    Budget, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult, QuorumPolicy, RecallSet, Record,
+    RouterEnv, ScopedLabel, Selector, TrustScope, Variant, check_freshness, is_recalled,
+    merge_records, normalize_records, pull_writer_slots, record_of_attributed, scan_writer_slots,
+    select_from_tiers, sort_tiers_desc, tombstone_supersedes, variant_of_record,
 };
 use terrane_config::{
     Exposure, Rev, SurfaceKind, parse_freshness, parse_selector_spec, parse_view,
@@ -141,6 +142,9 @@ pub struct TerranedState {
     /// Monotonic counter incremented on every local write so a concurrent
     /// `refresh_from_store` never evicts newly written packs or WAL segments.
     pub(super) local_write_epoch: u64,
+    /// Monotonic counter incremented whenever `merge_store_delta` finishes so
+    /// surface persistence knows when a concurrent refresh merged remote state.
+    pub(super) store_refresh_epoch: u64,
     /// Local main-pack uploads keyed by `(domain, pack_id) -> epoch`.
     pub(super) local_added_packs: BTreeMap<(Domain, Digest), u64>,
     /// Local WAL delta-pack uploads keyed by `(domain, writer, pack_id) -> epoch`.
@@ -150,12 +154,27 @@ pub struct TerranedState {
 }
 
 impl TerranedState {
-    /// Returns the combined active recall set (global + domain + snapshot) for `domain`.
+    /// Returns the combined active recall set (global + domain + verified
+    /// snapshot) for `domain`. Snapshot recalls are included only when the
+    /// snapshot passes cryptographic `check_freshness` under `config.snapshot_keys`.
     #[must_use]
-    pub fn active_recalls_for(&self, domain: &Domain) -> RecallSet {
+    pub fn active_recalls_for(&self, domain: &Domain, config: &TerranedConfig) -> RecallSet {
         let mut entries = self.global_recalls.entries.clone();
         if let Some(shelf) = self.gateway.store.get_shelf(domain) {
-            if let Some(snap) = &shelf.catalog.snapshot {
+            if let Some(snap) = &shelf.catalog.snapshot
+                && check_freshness(
+                    &Ed25519StrictScheme,
+                    &config.snapshot_keys,
+                    &[],
+                    &config.catalog_id(),
+                    domain,
+                    FreshnessMode::Monotonic,
+                    0,
+                    0,
+                    snap,
+                    None,
+                )
+            {
                 entries.extend_from_slice(&snap.recalls.entries);
             }
             entries.extend_from_slice(&shelf.catalog.recalls.entries);
@@ -357,6 +376,10 @@ impl GatewayReader for WireAdapter<'_> {
     fn global_recalls(&self) -> RecallSet {
         self.global_recalls.clone()
     }
+
+    fn max_scan_limit(&self) -> u64 {
+        u64::try_from(self.config.max_scan_limit).unwrap_or(u64::MAX)
+    }
 }
 
 impl GatewayConfig for WireAdapter<'_> {
@@ -511,19 +534,46 @@ fn record_to_basic_variant(rec: &Record) -> Variant {
     }
 }
 
-/// Computes the effective live catalog records for `domain` by overlaying
+/// Computes the effective live catalog records for `domain` under an optional
+/// per-exposure provenance [`Selector`] and [`FreshnessMode`], overlaying
 /// cryptographically validated L0 WAL segments onto L1 records, filtering
-/// superseded tombstones and active recalls.
-fn effective_live_records_for_domain(
+/// recalled tombstones, superseded entries, and active recalls, and returning
+/// `(winner, all_live_cosigners_for_winner)` per `(ns, key)`.
+fn effective_live_records_for_exposure(
     state: &TerranedState,
     config: &TerranedConfig,
     domain: &Domain,
-) -> Vec<Record> {
+    exposure_selector: Option<&Selector>,
+    exposure_freshness: Option<FreshnessMode>,
+    now: u64,
+) -> Vec<(Record, Vec<Digest>)> {
     let Some(shelf) = state.gateway.store.get_shelf(domain) else {
         return Vec::new();
     };
     let catalog_id = config.catalog_id();
-    let active_recalls = state.active_recalls_for(domain);
+
+    // Enforce exposure freshness requirement when explicitly configured.
+    if let Some(freshness) = exposure_freshness {
+        let fresh_ok = shelf.catalog.snapshot.as_ref().is_some_and(|snap| {
+            check_freshness(
+                &Ed25519StrictScheme,
+                &config.snapshot_keys,
+                &config.ts_keys,
+                &catalog_id,
+                domain,
+                freshness,
+                0,
+                now,
+                snap,
+                shelf.catalog.timestamp.as_ref(),
+            )
+        });
+        if !fresh_ok {
+            return Vec::new();
+        }
+    }
+
+    let active_recalls = state.active_recalls_for(domain, config);
     let stub_proof = Proof {
         timestamp: 0,
         nonce: Vec::new(),
@@ -558,7 +608,9 @@ fn effective_live_records_for_domain(
     let l0_norm = normalize_records(&l0_records);
     let merged = merge_records(&shelf.catalog.l1, &l0_norm);
 
-    // Group by `(ns, key)` and remove live entries superseded by tombstones or recalled.
+    // Group by `(ns, key)`, drop recalled tombstones, derive endorsement labels
+    // under `config.policies`, and apply either the exposure's `Selector` or
+    // default latest-live winner while preserving distinct co-signer token IDs.
     let mut by_key: BTreeMap<(Vec<u8>, Vec<u8>), Vec<Record>> = BTreeMap::new();
     for rec in merged {
         by_key
@@ -567,37 +619,101 @@ fn effective_live_records_for_domain(
             .push(rec);
     }
 
+    let router_env = RouterEnv {
+        sig_scheme: &Ed25519StrictScheme,
+        auth_scheme: &auth_scheme,
+        issuers: &config.issuers,
+        snapshot_keys: &config.snapshot_keys,
+        ts_keys: &config.ts_keys,
+        catalog_id: &catalog_id,
+        domain: domain.clone(),
+        min_freshness: config.min_freshness,
+        now,
+    };
+
     let mut live_out = Vec::new();
     for (_nk, recs) in by_key {
-        let tomb_variants: Vec<Variant> = recs
-            .iter()
-            .filter(|r| r.val.kind == EntryKind::Tombstone)
-            .map(record_to_basic_variant)
-            .collect();
-        let mut best_live: Option<&Record> = None;
+        let mut all_variants: Vec<(&Record, Variant)> = Vec::with_capacity(recs.len());
         for r in &recs {
+            let v = if !config.policies.is_empty() && !shelf.catalog.endorsements.is_empty() {
+                variant_of_record(
+                    &router_env,
+                    &config.policies,
+                    |_| Vec::new(),
+                    &shelf.catalog.endorsements,
+                    |_| None,
+                    r,
+                )
+            } else {
+                record_to_basic_variant(r)
+            };
+            all_variants.push((r, v));
+        }
+
+        let tomb_variants: Vec<&Variant> = all_variants
+            .iter()
+            .filter(|(r, v)| r.val.kind == EntryKind::Tombstone && !is_recalled(&active_recalls, v))
+            .map(|(_, v)| v)
+            .collect();
+
+        let mut candidate_pairs: Vec<(&Record, &Variant)> = Vec::new();
+        for (r, v) in &all_variants {
             if r.val.kind != EntryKind::Live {
                 continue;
             }
-            let r_var = record_to_basic_variant(r);
-            if is_recalled(&active_recalls, &r_var) {
+            if is_recalled(&active_recalls, v) {
                 continue;
             }
-            if tomb_variants
-                .iter()
-                .any(|t| tombstone_supersedes(t, &r_var))
-            {
+            if tomb_variants.iter().any(|t| tombstone_supersedes(t, v)) {
                 continue;
             }
-            let replace = best_live.is_none_or(|cur| {
-                (r.val.attested_at, r.rkey.variant_id) > (cur.val.attested_at, cur.rkey.variant_id)
-            });
-            if replace {
-                best_live = Some(r);
-            }
+            candidate_pairs.push((*r, v));
         }
-        if let Some(winner) = best_live {
-            live_out.push(winner.clone());
+
+        if candidate_pairs.is_empty() {
+            continue;
+        }
+
+        let winner_rec: Option<&Record> = if let Some(sel) = exposure_selector {
+            let key_variants: Vec<Variant> = all_variants.iter().map(|(_, v)| v.clone()).collect();
+            let ordered = sort_tiers_desc(&sel.tiers);
+            select_from_tiers(
+                &sel.required_local,
+                &active_recalls,
+                &key_variants,
+                &ordered,
+            )
+            .and_then(|chosen| {
+                candidate_pairs
+                    .iter()
+                    .find(|(r, _)| r.rkey.variant_id == chosen.variant_id)
+                    .map(|(r, _)| *r)
+            })
+        } else {
+            candidate_pairs
+                .iter()
+                .max_by(|(a, _), (b, _)| {
+                    a.val.attested_at.cmp(&b.val.attested_at).then_with(|| {
+                        b.rkey
+                            .variant_id
+                            .as_bytes()
+                            .cmp(a.rkey.variant_id.as_bytes())
+                    })
+                })
+                .map(|(r, _)| *r)
+        };
+
+        if let Some(winner) = winner_rec {
+            let mut cosigners: Vec<Digest> = Vec::new();
+            for (r, _) in &candidate_pairs {
+                if r.val.content_id == winner.val.content_id
+                    && r.val.writer_token_id != winner.val.writer_token_id
+                    && !cosigners.contains(&r.val.writer_token_id)
+                {
+                    cosigners.push(r.val.writer_token_id);
+                }
+            }
+            live_out.push((winner.clone(), cosigners));
         }
     }
 
@@ -608,17 +724,21 @@ fn effective_live_records_for_domain(
 /// catalog records and verified pack blobs in `state`.
 pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedConfig, now: u64) {
     let codec = HardenedZstdCodec::default();
-    let mut domain_records: BTreeMap<Domain, Vec<Record>> = BTreeMap::new();
 
     for surface in SurfaceId::ALL {
         let policy = state.surfaces.policy(surface).clone();
         if !policy.enabled {
             continue;
         }
-        let records = domain_records
-            .entry(policy.domain.clone())
-            .or_insert_with(|| effective_live_records_for_domain(state, config, &policy.domain));
-        let active_recalls = state.active_recalls_for(&policy.domain);
+        let records = effective_live_records_for_exposure(
+            state,
+            config,
+            &policy.domain,
+            policy.selector.as_ref(),
+            policy.freshness,
+            now,
+        );
+        let active_recalls = state.active_recalls_for(&policy.domain, config);
 
         match surface {
             SurfaceId::Nix => {
@@ -627,7 +747,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                 let mut next = NixServeState::empty(256, 256 * 1024, policy.domain.clone());
                 next.now = now;
                 next.recalls = active_recalls.entries;
-                for rec in records.iter().filter(|r| r.rkey.ns == NIX_NAMESPACE) {
+                for (rec, cosigners) in records.iter().filter(|(r, _)| r.rkey.ns == NIX_NAMESPACE) {
                     let Some(wal_meta) = NixBindingWalMeta::decode(&rec.val.metadata) else {
                         continue;
                     };
@@ -673,7 +793,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                         refs: payload.refs,
                         payload_hashes: vec![rec.val.unsigned_payload_hash],
                         writer_token_id: rec.val.writer_token_id,
-                        cosigner_token_ids: Vec::new(),
+                        cosigner_token_ids: cosigners.clone(),
                         deleted: false,
                         deleted_at: None,
                     });
@@ -687,7 +807,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                     now,
                     ..ReapiCatalogState::default()
                 };
-                for rec in records {
+                for (rec, _) in &records {
                     if rec.rkey.ns == REAPI_CAS_NAMESPACE {
                         if let Some(bd) = parse_action_key(&rec.rkey.key)
                             && let Some(cref) = decode_reapi_blob_meta(&rec.val.metadata)
@@ -722,7 +842,7 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                 next.domain = policy.domain.clone();
                 next.now = now;
                 next.recalls = active_recalls;
-                for rec in records.iter().filter(|r| r.rkey.ns == OCI_NAMESPACE) {
+                for (rec, _) in records.iter().filter(|(r, _)| r.rkey.ns == OCI_NAMESPACE) {
                     let Some(oci_key) = OciKey::decode(&rec.rkey.key) else {
                         continue;
                     };
@@ -775,7 +895,10 @@ pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedC
                 let mut next = ActionsCatalogState::empty();
                 next.domain = policy.domain.clone();
                 next.recalls = active_recalls;
-                for rec in records.iter().filter(|r| r.rkey.ns == ACTIONS_NAMESPACE) {
+                for (rec, _) in records
+                    .iter()
+                    .filter(|(r, _)| r.rkey.ns == ACTIONS_NAMESPACE)
+                {
                     if let Some((version, norm_key)) = decode_actions_key(&rec.rkey.key)
                         && let Some(cref) = decode_actions_meta(&rec.val.metadata)
                         && let Some(archive) = read_content_ref(

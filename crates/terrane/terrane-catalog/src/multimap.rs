@@ -646,6 +646,15 @@ pub fn prolly_leaf_shards(
     Ok(out)
 }
 
+fn hash_shard_level1(domain: &[u8], shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError> {
+    let vals: Vec<CborValue> = shards.iter().map(ZoneShardMeta::to_cbor).collect();
+    let encoded = cbor_encode(&CborValue::Array(vec![
+        CborValue::Uint(1),
+        CborValue::Array(vals),
+    ]))?;
+    Ok(domain_hash(domain, &encoded))
+}
+
 fn hash_shard_inner(
     domain: &[u8],
     level: u64,
@@ -682,28 +691,21 @@ pub fn shard_tree_root(shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError>
         return Ok(domain_hash(MULTIMAP_ROOT_DOMAIN, &encoded));
     }
 
-    // Level 1: group leaf shards into level-1 inner nodes (each carrying `(max_key, node_id)`).
+    // Level 1: group leaf shards into level-1 summary nodes authenticating each
+    // full `ZoneShardMeta` (`[min_key, max_key, node_id]`).
     let leaf_chunks = prolly_cut(
         MULTIMAP_SHARD_LIMIT,
         |z: &ZoneShardMeta| prolly_boundary(1, &z.max_key),
         shards,
     );
     if leaf_chunks.len() == 1 {
-        let children: Vec<(Vec<u8>, Digest)> = leaf_chunks[0]
-            .iter()
-            .map(|z| (z.max_key.clone(), z.node_id))
-            .collect();
-        return hash_shard_inner(MULTIMAP_ROOT_DOMAIN, 1, &children);
+        return hash_shard_level1(MULTIMAP_ROOT_DOMAIN, &leaf_chunks[0]);
     }
 
     let mut cur_nodes: Vec<(Vec<u8>, Digest)> = Vec::with_capacity(leaf_chunks.len());
     for chunk in &leaf_chunks {
-        let children: Vec<(Vec<u8>, Digest)> = chunk
-            .iter()
-            .map(|z| (z.max_key.clone(), z.node_id))
-            .collect();
         if let Some(last) = chunk.last() {
-            let digest = hash_shard_inner(MULTIMAP_INNER_DOMAIN, 1, &children)?;
+            let digest = hash_shard_level1(MULTIMAP_INNER_DOMAIN, chunk)?;
             cur_nodes.push((last.max_key.clone(), digest));
         }
     }
@@ -718,7 +720,7 @@ pub fn shard_tree_root(shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError>
         let chunks = prolly_cut(
             MULTIMAP_SHARD_LIMIT,
             |node: &(Vec<u8>, Digest)| {
-                if level <= u64::from(MULTIMAP_NATURAL_LEVELS) {
+                if level < u64::from(MULTIMAP_NATURAL_LEVELS) {
                     prolly_boundary(level_u8, &node.0)
                 } else {
                     false
@@ -823,6 +825,7 @@ impl Manifest {
         self.catalog_id.len() == STORE_UUID_LEN
             && self.domain.is_valid()
             && self.seq > 0
+            && self.compactor_epoch > 0
             && manifest_prev_link_valid(self.seq, self.prev_seq, self.prev_manifest_hash)
             && watermarks_sorted(&self.watermarks)
             && self

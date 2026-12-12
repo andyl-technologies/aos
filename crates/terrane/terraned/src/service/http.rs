@@ -173,7 +173,7 @@ async fn handle_surface_request(
         };
         let mut state = service.inner.state.write().await;
         let domain = state.surfaces.policy(surface_hint).domain.clone();
-        let active_recalls = state.active_recalls_for(&domain);
+        let active_recalls = state.active_recalls_for(&domain, &service.inner.config);
         let dispatch = {
             let TerranedState {
                 gateway, surfaces, ..
@@ -209,7 +209,7 @@ async fn handle_surface_request(
         let prepared = {
             let mut state = service.inner.state.write().await;
             let domain = state.surfaces.policy(surface_hint).domain.clone();
-            let active_recalls = state.active_recalls_for(&domain);
+            let active_recalls = state.active_recalls_for(&domain, &service.inner.config);
             let dispatch = {
                 let TerranedState {
                     gateway, surfaces, ..
@@ -256,10 +256,11 @@ async fn handle_surface_request(
                 }
                 return persistence_failure_response(dispatch.surface, &surface_domain);
             };
-            (dispatch, surface_domain, effects)
+            let start_refresh_epoch = state.store_refresh_epoch;
+            (dispatch, surface_domain, effects, start_refresh_epoch)
         };
 
-        let (dispatch, surface_domain, effects) = prepared;
+        let (dispatch, surface_domain, effects, start_refresh_epoch) = prepared;
 
         if effects.is_empty() {
             return dispatch.response;
@@ -270,6 +271,9 @@ async fn handle_surface_request(
             Ok(()) => {
                 let mut state = service.inner.state.write().await;
                 apply_effects_to_state(&mut state, now, &effects);
+                if state.store_refresh_epoch != start_refresh_epoch {
+                    hydrate_all_surfaces(&mut state, &service.inner.config, now);
+                }
                 service.inner.metrics.sync_public_gauges(&state);
                 return dispatch.response;
             }
@@ -344,21 +348,34 @@ async fn emit_access_touches_if_configured(
             _ => return,
         };
     let _ = ns;
-    let _persist_guard = service.inner.persist_mutex.lock().await;
     let catalog_id = service.inner.config.catalog_id();
-    let effect_opt = {
-        let state = service.inner.state.read().await;
-        build_access_touch_effect(&state, &catalog_id, domain, bundle, &touches, now)
-    };
-    if let Ok(Some(effect)) = effect_opt {
+    for attempt in 0..2 {
+        let effect_opt = {
+            let _persist_guard = service.inner.persist_mutex.lock().await;
+            let state = service.inner.state.read().await;
+            build_access_touch_effect(&state, &catalog_id, domain, bundle, &touches, now)
+        };
+        let Ok(Some(effect)) = effect_opt else {
+            return;
+        };
         let effects = [effect];
-        if persist_effects(&service.inner.store, &effects)
-            .await
-            .is_ok()
-        {
-            let mut state = service.inner.state.write().await;
-            apply_effects_to_state(&mut state, now, &effects);
-            service.inner.metrics.sync_public_gauges(&state);
+        match persist_effects(&service.inner.store, &effects).await {
+            Ok(()) => {
+                let mut state = service.inner.state.write().await;
+                apply_effects_to_state(&mut state, now, &effects);
+                service.inner.metrics.sync_public_gauges(&state);
+                return;
+            }
+            Err(err) if err.outcome == Outcome::Conflict && attempt == 0 => {
+                let _ = service.refresh_from_store().await;
+            }
+            Err(err) => {
+                tracing::warn!(
+                    outcome = ?err.outcome,
+                    "access touch WAL emission failed; skipping without wedging reader"
+                );
+                return;
+            }
         }
     }
 }
@@ -435,9 +452,11 @@ async fn handle_raw_http(
         .and_then(cache_control_header)
         .or(fallback_cc);
 
-    let Ok(selector_bytes) = parse_selector_header(&headers) else {
-        return empty_error_response(Outcome::Invalid, cache_control, now);
-    };
+    // Parse Terrane-Selector lazily after authentication + revocation so
+    // unauthenticated or revoked callers never observe a 400 validation oracle.
+    let selector_parse = parse_selector_header(&headers);
+    let selector_malformed = selector_parse.is_err();
+    let selector_bytes = selector_parse.unwrap_or_default();
 
     let token = headers
         .get(header::AUTHORIZATION)
@@ -523,6 +542,13 @@ async fn handle_raw_http(
         (response, effects, fetched_pack)
     };
 
+    if selector_malformed {
+        if response.outcome == Outcome::Absent {
+            return empty_error_response(Outcome::Absent, cache_control, now);
+        }
+        return empty_error_response(Outcome::Invalid, cache_control, now);
+    }
+
     // Phase 2: persist accepted immutable effects to TypedStore with NO `state` lock held.
     if !effects.is_empty() {
         match persist_effects(&service.inner.store, &effects).await {
@@ -533,6 +559,7 @@ async fn handle_raw_http(
                     matches!(
                         e,
                         Effect::PutWal { .. }
+                            | Effect::PutEndorsement { .. }
                             | Effect::PutRecall { .. }
                             | Effect::PutGlobalRecall { .. }
                     )

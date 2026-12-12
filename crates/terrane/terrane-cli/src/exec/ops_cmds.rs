@@ -292,6 +292,12 @@ pub(super) fn cmd_token_attenuate(inv: &Invocation) -> Result<String, CliError> 
     let existing = read_token_bundle(Path::new(input_path))
         .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
     let current_holder = SigningKey::from_bytes(&existing.holder_privkey);
+    if current_holder.verifying_key().to_bytes().as_slice() != existing.token.holder() {
+        return Err(CliError::new(
+            Failure::Refused,
+            "bundle holder private key does not match token's current holder public key",
+        ));
+    }
 
     let next_holder = match inv.flag_value("holder") {
         Some(path) => read_holder_key(path)?,
@@ -478,32 +484,57 @@ pub(super) fn cmd_token_show(inv: &Invocation) -> Result<String, CliError> {
     }
 }
 
-fn load_or_generate_compactor_keys() -> Result<CompactorKeys, CliError> {
-    if let (Some(snap_path), Some(ts_path)) = (
-        std::env::var_os("TERRANE_SNAPSHOT_KEY_FILE"),
-        std::env::var_os("TERRANE_TS_KEY_FILE"),
-    ) {
-        return CompactorKeys::from_files(Path::new(&snap_path), Path::new(&ts_path))
-            .map_err(|err| CliError::new(Failure::Usage, err.to_string()));
+fn load_compactor_keys() -> Result<CompactorKeys, CliError> {
+    let snap_path = std::env::var_os("TERRANE_SNAPSHOT_KEY_FILE").ok_or_else(|| {
+        CliError::new(
+            Failure::Usage,
+            "TERRANE_SNAPSHOT_KEY_FILE must be set for `terrane compact`",
+        )
+    })?;
+    let ts_path = std::env::var_os("TERRANE_TS_KEY_FILE").ok_or_else(|| {
+        CliError::new(
+            Failure::Usage,
+            "TERRANE_TS_KEY_FILE must be set for `terrane compact`",
+        )
+    })?;
+    CompactorKeys::from_files(Path::new(&snap_path), Path::new(&ts_path))
+        .map_err(|err| CliError::new(Failure::Usage, err.to_string()))
+}
+
+fn load_compactor_issuer_keys() -> Result<Vec<Vec<u8>>, CliError> {
+    let raw = std::env::var("TERRANE_ISSUER_KEYS").map_err(|_| {
+        CliError::new(
+            Failure::Usage,
+            "TERRANE_ISSUER_KEYS (comma-separated 64-hex Ed25519 issuer public keys) must be set for `terrane compact`",
+        )
+    })?;
+    let mut keys = Vec::new();
+    for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let decoded = terrane_core::ident::hex_decode(trimmed).map_err(|err| {
+            CliError::new(
+                Failure::Usage,
+                format!("invalid hex in TERRANE_ISSUER_KEYS: {err}"),
+            )
+        })?;
+        if decoded.len() != 32 {
+            return Err(CliError::new(
+                Failure::Usage,
+                format!("TERRANE_ISSUER_KEYS entry `{trimmed}` must be 32 bytes (64 hex chars)"),
+            ));
+        }
+        keys.push(decoded);
     }
-    let gen_seed = || -> Result<[u8; 32], CliError> {
-        let n1 = OsNonceSource
-            .next_nonce()
-            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-        let n2 = OsNonceSource
-            .next_nonce()
-            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
-        let mut seed = [0u8; 32];
-        seed[..16].copy_from_slice(&n1);
-        seed[16..].copy_from_slice(&n2);
-        Ok(seed)
-    };
-    let snap = gen_seed()?;
-    let mut ts = gen_seed()?;
-    if ts == snap {
-        ts[0] ^= 0xFF;
+    if keys.is_empty() {
+        return Err(CliError::new(
+            Failure::Usage,
+            "TERRANE_ISSUER_KEYS must contain at least one 64-hex Ed25519 public key",
+        ));
     }
-    CompactorKeys::new(snap, ts).map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))
+    Ok(keys)
 }
 
 pub(super) async fn cmd_compact(
@@ -516,8 +547,10 @@ pub(super) async fn cmd_compact(
     let handle = StoreHandle::open(raw_url, &creds, pack_cache).await?;
     let raw_store = handle.require_direct("compact")?;
 
-    let keys = load_or_generate_compactor_keys()?;
+    let keys = load_compactor_keys()?;
+    let issuer_keys = load_compactor_issuer_keys()?;
     let mut cfg = CompactorConfig::with_defaults("terrane-cli-compact", domain.clone(), keys);
+    cfg.issuer_keys = issuer_keys;
     cfg.dry_run = inv.has_flag("dry-run");
     if let Some(age_raw) = inv.flag_value("age") {
         let age = parse_number(age_raw)

@@ -241,7 +241,9 @@ pub struct SystemState<I: Ord> {
 /// Sums bytes currently in the draining class (`Terrane.Host.System.drainingBytes`).
 #[must_use]
 pub fn draining_bytes(draining: &[(u64, u64)]) -> u64 {
-    draining.iter().map(|(_, bytes)| *bytes).sum()
+    draining
+        .iter()
+        .fold(0u64, |acc, (_, bytes)| acc.saturating_add(*bytes))
 }
 
 fn staging_owner(name: u64, staging_res: &[(u64, u64)]) -> Option<u64> {

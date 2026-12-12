@@ -40,7 +40,7 @@ use terrane_authz::{Ed25519TokenScheme, Envelope};
 use terrane_catalog::hotcache::{Hotcache, build_hotcache_with_shards, hotcache_digest};
 use terrane_catalog::multimap::{
     CompactLease, Manifest, Record, decode_shard, encode_shard, manifest_hash, overlay_attributed,
-    renew_lease, resolve_latest_manifest_keyed, takeover_lease,
+    renew_lease, resolve_latest_manifest_keyed, shard_digest, shard_tree_root, takeover_lease,
 };
 use terrane_catalog::pack_dir::{
     PackDirEntry, PackLocation, encode_pack_dir_index, encode_pack_dir_shard, normalize_pack_dir,
@@ -190,8 +190,7 @@ pub struct CompactorConfig {
     /// Distinct Ed25519 signing seeds for `Snapshot` and `Timestamp`.
     pub keys: CompactorKeys,
     /// Trusted token issuer public keys used to cryptographically validate WAL
-    /// segment capability tokens (when empty, structural/merkle/chain checks
-    /// still run; production deployments always configure issuer keys).
+    /// segment capability tokens (required; non-empty 32-byte Ed25519 keys).
     pub issuer_keys: Vec<Vec<u8>>,
     /// Trusted `ns = "access"` touch writer token IDs allowed to refresh LRU
     /// `last_used` timestamps during retention planning.
@@ -262,6 +261,11 @@ impl CompactorConfig {
         if self.lease_term_secs == 0 || self.lease_margin_secs >= self.lease_term_secs {
             return Err(CompactError::InvalidConfig {
                 reason: "lease_margin_secs must be strictly less than lease_term_secs",
+            });
+        }
+        if self.issuer_keys.is_empty() || self.issuer_keys.iter().any(|k| k.len() != 32) {
+            return Err(CompactError::InvalidConfig {
+                reason: "issuer_keys must contain at least one 32-byte Ed25519 public key",
             });
         }
         Ok(())
@@ -638,26 +642,49 @@ impl<B: ObjectStore> Compactor<B> {
         let dom_str = self.config.domain.render()?;
         let catalog_id = lease.store_record.catalog_id().to_vec();
 
-        // 1. Resolve latest accepted L1 manifest for this domain.
+        // 1. Resolve latest accepted L1 manifest for this domain, requiring a
+        //    companion Snapshot object and failing closed on equivocation.
         let manifest_prefix = format!("{dom_str}/manifests/");
         let manifest_entries = self.store.list_prefix(&manifest_prefix).await?;
+        let snapshot_prefix = format!("{dom_str}/provenance/snapshots/");
+        let snapshot_entries = self.store.list_prefix(&snapshot_prefix).await?;
+        let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for entry in &snapshot_entries {
+            if let Ok(CatalogKey::Snapshot { domain, epoch, seq }) = CatalogKey::parse(&entry.key)
+                && domain == self.config.domain
+            {
+                snapshot_slots.insert((epoch, seq));
+            }
+        }
         let mut keyed_manifests: Vec<(Vec<u8>, Manifest)> = Vec::new();
         for entry in &manifest_entries {
             if let Ok(CatalogKey::Manifest { domain, .. }) = CatalogKey::parse(&entry.key)
                 && domain == self.config.domain
-                && let Some(res) = self.store.backend().get(&entry.key).await?
-                && let Ok(m) = Manifest::decode(&res.value)
             {
+                let res = self.store.backend().get(&entry.key).await?.ok_or_else(|| {
+                    CompactError::CorruptCatalogState {
+                        detail: format!("listed manifest `{}` vanished before load", entry.key),
+                    }
+                })?;
+                let m = Manifest::decode(&res.value)?;
                 keyed_manifests.push((entry.key.as_bytes().to_vec(), m));
             }
         }
         let latest_manifest = resolve_latest_manifest_keyed(
             &catalog_id,
             &self.config.domain,
-            |_| true,
+            |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
             None,
             &keyed_manifests,
         );
+        if !keyed_manifests.is_empty() && latest_manifest.is_none() {
+            return Err(CompactError::CorruptCatalogState {
+                detail: format!(
+                    "domain `{dom_str}` has {} manifest(s) but none could be resolved (equivocation or missing snapshots)",
+                    keyed_manifests.len()
+                ),
+            });
+        }
 
         // 2. Scan per-writer L0 WAL slots sequentially after each writer's watermark.
         let wal_prefix = format!("{dom_str}/wal/");
@@ -796,9 +823,9 @@ impl<B: ObjectStore> Compactor<B> {
             && prev.recall_root == recalls.root()
         {
             report.manifest_seq = prev.seq;
-            self.refresh_timestamp_for_manifest(lease, &catalog_id, prev, &recalls)
+            report.timestamp_refreshed = self
+                .refresh_timestamp_for_manifest(lease, &catalog_id, prev, &recalls)
                 .await?;
-            report.timestamp_refreshed = true;
             return Ok(report);
         }
 
@@ -815,15 +842,19 @@ impl<B: ObjectStore> Compactor<B> {
 
         // 5. Run compaction-driven retention (server-clamped `ns = "access"`
         //    touches strictly from `trusted_touch_writers`, TTL, priority-LRU).
+        //    Include prior L1 `access` touch records as well as newly folded
+        //    WAL touches so LRU recency survives across compaction ticks.
         let store_now = self.verify_store_uuid(lease).await?;
-        let touch_pairs: Vec<(Variant, u64)> = new_attributed
+        let mut touch_pairs: Vec<(Variant, u64)> = prev_records
             .iter()
-            .filter_map(|attr| {
-                terrane_catalog::multimap::record_of_attributed(&auth_scheme, attr)
-                    .ok()
-                    .map(|rec| (record_to_variant(&rec), attr.server_created_at))
-            })
+            .filter(|rec| rec.rkey.ns.as_slice() == b"access")
+            .map(|rec| (record_to_variant(rec), rec.val.attested_at))
             .collect();
+        touch_pairs.extend(new_attributed.iter().filter_map(|attr| {
+            terrane_catalog::multimap::record_of_attributed(&auth_scheme, attr)
+                .ok()
+                .map(|rec| (record_to_variant(&rec), attr.server_created_at))
+        }));
         let trusted_writers = &self.config.trusted_touch_writers;
         let touches = extract_access_touches(
             |v| trusted_writers.contains(&v.writer_token_id),
@@ -861,10 +892,11 @@ impl<B: ObjectStore> Compactor<B> {
             .collect();
         report.records_retained = retained_records.len();
 
-        // 6. Build consolidated `pack-dir` shards covering main packs & newly
-        //    compacted WAL delta packs.
+        // 6. Build consolidated `pack-dir` shards covering main packs & all
+        //    live WAL delta packs under `<domain>/wal/`.
+        let _ = &newly_compacted_deltas;
         let pack_dir_rows = self
-            .build_pack_dir_rows(&dom_str, &wal_delta_index_keys, &newly_compacted_deltas)
+            .build_pack_dir_rows(&dom_str, &wal_delta_index_keys)
             .await?;
         let pack_dir_shards = prolly_pack_dir_shards(&pack_dir_rows)?;
         let pack_dir_metas: Vec<_> = pack_dir_shards.iter().map(|(m, _)| m.clone()).collect();
@@ -1033,40 +1065,29 @@ impl<B: ObjectStore> Compactor<B> {
                 .await?;
         }
 
-        self.write_timestamp_cas(lease, Bytes::from(ts_bytes))
+        let ts_written = self
+            .write_timestamp_cas(lease, Bytes::from(ts_bytes))
             .await?;
         self.write_latest_hint_best_effort(lease, Bytes::from(manifest_bytes))
             .await?;
 
         report.compacted = true;
-        report.timestamp_refreshed = true;
+        report.timestamp_refreshed = ts_written;
         Ok(report)
     }
 
     fn validate_pulled_segment(&self, catalog_id: &[u8], ps: &PulledSegment) -> bool {
-        if !self.config.issuer_keys.is_empty() {
-            let dummy_env = empty_envelope();
-            let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
-            return validate_segment(
-                &Ed25519StrictScheme,
-                &auth_scheme,
-                &self.config.issuer_keys,
-                self.config.wal_budget,
-                catalog_id,
-                &self.config.domain,
-                ps,
-            );
-        }
-        // Structural + Merkle + catalog/domain/seq binding check when no issuer
-        // keys were configured (e.g. local single-node dev tests).
-        let h = &ps.segment.header;
-        h.catalog_id == catalog_id
-            && h.domain == self.config.domain
-            && h.seq == ps.key_seq
-            && h.seq > 0
-            && terrane_catalog::wal::within_budget(self.config.wal_budget, &ps.segment)
-            && terrane_catalog::wal::merkle_root(&ps.segment.entries)
-                .is_ok_and(|mr| mr == h.segment_merkle_root)
+        let dummy_env = empty_envelope();
+        let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+        validate_segment(
+            &Ed25519StrictScheme,
+            &auth_scheme,
+            &self.config.issuer_keys,
+            self.config.wal_budget,
+            catalog_id,
+            &self.config.domain,
+            ps,
+        )
     }
 
     async fn load_active_recalls(&self, dom_str: &str) -> Result<RecallSet, CompactError> {
@@ -1098,10 +1119,22 @@ impl<B: ObjectStore> Compactor<B> {
             digest: manifest.hotcache_hash,
         })
         .render()?;
-        let Some(hc_res) = self.store.backend().get(&hc_key).await? else {
-            return Ok(Vec::new());
-        };
+        let hc_res = self.store.backend().get(&hc_key).await?.ok_or_else(|| {
+            CompactError::CorruptCatalogState {
+                detail: format!("prior manifest hotcache `{hc_key}` is missing"),
+            }
+        })?;
         let hc = Hotcache::decode(&hc_res.value)?;
+        if hotcache_digest(&hc)? != manifest.hotcache_hash {
+            return Err(CompactError::CorruptCatalogState {
+                detail: format!("hotcache `{hc_key}` digest mismatch"),
+            });
+        }
+        if hc.root != manifest.tree_root || shard_tree_root(&hc.shards)? != manifest.tree_root {
+            return Err(CompactError::CorruptCatalogState {
+                detail: format!("hotcache `{hc_key}` shard tree root mismatch"),
+            });
+        }
         let mut records = Vec::new();
         for meta in &hc.shards {
             let sh_key = (CatalogKey::HotcacheShard {
@@ -1109,9 +1142,18 @@ impl<B: ObjectStore> Compactor<B> {
                 node_id: meta.node_id,
             })
             .render()?;
-            if let Some(sh_res) = self.store.backend().get(&sh_key).await? {
-                records.extend(decode_shard(&sh_res.value)?);
+            let sh_res = self.store.backend().get(&sh_key).await?.ok_or_else(|| {
+                CompactError::CorruptCatalogState {
+                    detail: format!("prior manifest shard `{sh_key}` is missing"),
+                }
+            })?;
+            let shard_records = decode_shard(&sh_res.value)?;
+            if shard_digest(&shard_records)? != meta.node_id {
+                return Err(CompactError::CorruptCatalogState {
+                    detail: format!("prior manifest shard `{sh_key}` digest mismatch"),
+                });
             }
+            records.extend(shard_records);
         }
         Ok(records)
     }
@@ -1120,7 +1162,6 @@ impl<B: ObjectStore> Compactor<B> {
         &self,
         dom_str: &str,
         wal_delta_index_keys: &BTreeMap<(Vec<u8>, Digest, [u8; NONCE_BYTES]), String>,
-        newly_compacted_deltas: &[(Vec<u8>, Digest, [u8; NONCE_BYTES])],
     ) -> Result<Vec<(Digest, PackDirEntry)>, CompactError> {
         let mut rows: Vec<(Digest, PackDirEntry)> = Vec::new();
 
@@ -1150,10 +1191,10 @@ impl<B: ObjectStore> Compactor<B> {
             }
         }
 
-        // Newly compacted WAL delta packs.
-        for (writer, id, nonce) in newly_compacted_deltas {
-            if let Some(idx_key) = wal_delta_index_keys.get(&(writer.clone(), *id, *nonce))
-                && let Some(res) = self.store.backend().get(idx_key).await?
+        // All live WAL delta packs under `<domain>/wal/` (preserving packs
+        // compacted on earlier ticks until GC removes their `.idx`).
+        for ((writer, id, nonce), idx_key) in wal_delta_index_keys {
+            if let Some(res) = self.store.backend().get(idx_key).await?
                 && let Ok(idx) = decode_index(&res.value)
             {
                 let loc = PackLocation::WalDelta {
@@ -1184,7 +1225,7 @@ impl<B: ObjectStore> Compactor<B> {
         catalog_id: &[u8],
         manifest: &Manifest,
         recalls: &RecallSet,
-    ) -> Result<(), CompactError> {
+    ) -> Result<bool, CompactError> {
         let store_now = self.verify_store_uuid(lease).await?;
         let snap_key = (CatalogKey::Snapshot {
             domain: self.config.domain.clone(),
@@ -1223,36 +1264,38 @@ impl<B: ObjectStore> Compactor<B> {
             signature: Vec::new(),
         };
         sign_timestamp(&sig_scheme, &self.config.keys.timestamp_seed, &mut ts)?;
-        if !self.config.dry_run {
-            self.write_timestamp_cas(lease, Bytes::from(ts.encode()?))
-                .await?;
+        if self.config.dry_run {
+            return Ok(true);
         }
-        Ok(())
+        self.write_timestamp_cas(lease, Bytes::from(ts.encode()?))
+            .await
     }
 
     async fn write_timestamp_cas(
         &self,
         lease: &ActiveCompactLease,
         bytes: Bytes,
-    ) -> Result<(), CompactError> {
+    ) -> Result<bool, CompactError> {
         let _ = self.verify_store_uuid(lease).await?;
         let ts_key = (CatalogKey::Timestamp {
             domain: self.config.domain.clone(),
         })
         .render()?;
         match self.store.backend().get(&ts_key).await? {
-            None => {
-                let _ = self.store.backend().create(&ts_key, bytes).await?;
-            }
-            Some(existing) => {
-                let _ = self
-                    .store
-                    .backend()
-                    .swap(&ts_key, &existing.etag, bytes)
-                    .await?;
-            }
+            None => match self.store.backend().create(&ts_key, bytes).await? {
+                CreateOutcome::Created { .. } => Ok(true),
+                CreateOutcome::Taken => Ok(false),
+            },
+            Some(existing) => match self
+                .store
+                .backend()
+                .swap(&ts_key, &existing.etag, bytes)
+                .await?
+            {
+                SwapOutcome::Swapped { .. } => Ok(true),
+                SwapOutcome::Mismatch => Ok(false),
+            },
         }
-        Ok(())
     }
 
     async fn write_latest_hint_best_effort(

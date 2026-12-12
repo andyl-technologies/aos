@@ -161,6 +161,7 @@ pub(super) fn check_auth(
     *writer_out = Some(SurfaceWriter {
         token_id: Digest::new(*token_id.as_bytes()),
         author,
+        origin_claims: token.root.claims,
     });
     Ok(())
 }

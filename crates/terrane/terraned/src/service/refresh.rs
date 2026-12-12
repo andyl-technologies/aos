@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use terrane_catalog::{
     Endorsement, Hotcache, ListedWalObject, Manifest, PulledSegment, RecallEntry, Record, Snapshot,
     Timestamp, WalSegment, decode_shard, hotcache_digest, normalize_records,
-    resolve_latest_manifest_keyed, shard_tree_root,
+    resolve_latest_manifest_keyed, shard_digest, shard_tree_root,
 };
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
@@ -32,9 +32,9 @@ use super::{DynStore, TerranedConfig, TerranedError, TerranedService, TerranedSt
 #[derive(Default)]
 pub(super) struct KnownStoreKeys {
     pub(super) packs: BTreeSet<(Domain, Digest)>,
-    pub(super) indexes: BTreeSet<(Domain, Digest)>,
+    pub(super) indexes: BTreeSet<(Domain, Digest, [u8; NONCE_BYTES])>,
     pub(super) wal_packs: BTreeSet<(Domain, Vec<u8>, Digest)>,
-    pub(super) wal_indexes: BTreeSet<(Domain, Vec<u8>, Digest)>,
+    pub(super) wal_indexes: BTreeSet<(Domain, Vec<u8>, Digest, [u8; NONCE_BYTES])>,
     pub(super) wals: BTreeSet<(Domain, Vec<u8>, u64)>,
     pub(super) shards: BTreeMap<(Domain, Digest), Vec<Record>>,
     pub(super) start_write_epoch: u64,
@@ -48,8 +48,8 @@ type WalTombstoneEntry = (Vec<u8>, Digest, [u8; NONCE_BYTES], u64);
 /// Complete delta fetched from the backing object store during Phase 2 with
 /// no state lock held.
 pub(super) struct ScannedStoreDelta {
-    live_main_packs: BTreeSet<(Domain, Digest)>,
-    live_wal_packs: BTreeSet<(Domain, Vec<u8>, Digest)>,
+    live_main_packs: BTreeSet<(Domain, Digest, [u8; NONCE_BYTES])>,
+    live_wal_packs: BTreeSet<(Domain, Vec<u8>, Digest, [u8; NONCE_BYTES])>,
     live_wals: BTreeSet<(Domain, Vec<u8>, u64)>,
     new_packs: Vec<(Domain, Digest, [u8; NONCE_BYTES], Vec<u8>)>,
     new_indexes: Vec<(Domain, Digest, [u8; NONCE_BYTES], PackIndex)>,
@@ -85,10 +85,6 @@ pub(super) async fn scan_store_delta(
             _ => None,
         })
         .collect();
-    let live_main_packs: BTreeSet<(Domain, Digest)> = indexed_main_pairs
-        .iter()
-        .map(|(domain, id, _)| (domain.clone(), *id))
-        .collect();
 
     let indexed_wal_pairs: BTreeSet<(Domain, Vec<u8>, Digest, [u8; NONCE_BYTES])> = entries
         .iter()
@@ -102,14 +98,10 @@ pub(super) async fn scan_store_delta(
             _ => None,
         })
         .collect();
-    let live_wal_packs: BTreeSet<(Domain, Vec<u8>, Digest)> = indexed_wal_pairs
-        .iter()
-        .map(|(domain, writer, id, _)| (domain.clone(), writer.clone(), *id))
-        .collect();
 
     let mut delta = ScannedStoreDelta {
-        live_main_packs,
-        live_wal_packs,
+        live_main_packs: indexed_main_pairs.clone(),
+        live_wal_packs: indexed_wal_pairs.clone(),
         live_wals: BTreeSet::new(),
         new_packs: Vec::new(),
         new_indexes: Vec::new(),
@@ -157,7 +149,7 @@ pub(super) async fn scan_store_delta(
                     }
                 }
                 StoreKey::Index { domain, id, nonce } => {
-                    if !known.indexes.contains(&(domain.clone(), id))
+                    if !known.indexes.contains(&(domain.clone(), id, nonce))
                         && let Some(res) = store
                             .get(&StoreKey::Index {
                                 domain: domain.clone(),
@@ -250,7 +242,7 @@ pub(super) async fn scan_store_delta(
                 } => {
                     if !known
                         .wal_indexes
-                        .contains(&(domain.clone(), writer.clone(), id))
+                        .contains(&(domain.clone(), writer.clone(), id, nonce))
                         && let Some(res) = backend.get(&entry.key).await?
                         && let Ok(index) = decode_index(&res.value)
                     {
@@ -433,14 +425,17 @@ pub(super) fn merge_store_delta(
     let local_wals = &state.local_added_wals;
 
     state.packs.retain(|(domain, pack_id), _| {
-        let in_main = delta.live_main_packs.contains(&(domain.clone(), *pack_id))
+        let in_main = delta
+            .live_main_packs
+            .iter()
+            .any(|(d, pid, _)| d == domain && pid == pack_id)
             || local_packs
                 .get(&(domain.clone(), *pack_id))
                 .is_some_and(|&ep| ep > start_write_epoch);
         let in_wal = delta
             .live_wal_packs
             .iter()
-            .any(|(d, _, pid)| d == domain && pid == pack_id)
+            .any(|(d, _, pid, _)| d == domain && pid == pack_id)
             || local_wal_packs
                 .iter()
                 .any(|((d, _, pid), &ep)| d == domain && pid == pack_id && ep > start_write_epoch);
@@ -448,18 +443,20 @@ pub(super) fn merge_store_delta(
     });
 
     for (domain, shelf) in &mut shelves {
-        shelf.packs.retain(|((pack_id, _), _)| {
-            let key = (domain.clone(), *pack_id);
-            delta.live_main_packs.contains(&key)
+        shelf.packs.retain(|((pack_id, nonce), _)| {
+            delta
+                .live_main_packs
+                .contains(&(domain.clone(), *pack_id, *nonce))
                 || local_packs
-                    .get(&key)
+                    .get(&(domain.clone(), *pack_id))
                     .is_some_and(|&ep| ep > start_write_epoch)
         });
-        shelf.wal_packs.retain(|((writer, pack_id, _), _)| {
-            let key = (domain.clone(), writer.clone(), *pack_id);
-            delta.live_wal_packs.contains(&key)
+        shelf.wal_packs.retain(|((writer, pack_id, nonce), _)| {
+            delta
+                .live_wal_packs
+                .contains(&(domain.clone(), writer.clone(), *pack_id, *nonce))
                 || local_wal_packs
-                    .get(&key)
+                    .get(&(domain.clone(), writer.clone(), *pack_id))
                     .is_some_and(|&ep| ep > start_write_epoch)
         });
         for (writer, objs) in &mut shelf.catalog.wals {
@@ -480,7 +477,11 @@ pub(super) fn merge_store_delta(
     }
     for (domain, id, nonce, index) in delta.new_indexes {
         let shelf = shelves.entry(domain).or_default();
-        if !shelf.packs.iter().any(|((pid, _), _)| *pid == id) {
+        if !shelf
+            .packs
+            .iter()
+            .any(|((pid, n), _)| *pid == id && *n == nonce)
+        {
             shelf.packs.push(((id, nonce), index));
         }
     }
@@ -494,7 +495,7 @@ pub(super) fn merge_store_delta(
         if !shelf
             .wal_packs
             .iter()
-            .any(|((w, pid, _), _)| w == &writer && *pid == id)
+            .any(|((w, pid, n), _)| w == &writer && *pid == id && *n == nonce)
         {
             shelf.wal_packs.push(((writer, id, nonce), index));
         }
@@ -554,7 +555,9 @@ pub(super) fn merge_store_delta(
         }
     }
 
-    // Resolve latest L1 manifest, snapshot, timestamp, hotcache, and L1 records per domain.
+    // Resolve latest L1 manifest, snapshot, timestamp, hotcache, and L1 records
+    // per domain. Require a companion Snapshot and cryptographically verify
+    // hotcache, shard tree root, and every shard digest before advancing L1!
     for (domain, shelf) in &mut shelves {
         let listed = delta
             .manifests_listed
@@ -562,14 +565,19 @@ pub(super) fn merge_store_delta(
             .map(Vec::as_slice)
             .unwrap_or(&[]);
         let latest_hint = delta.manifests_latest.get(domain);
-        if let Some(latest) =
-            resolve_latest_manifest_keyed(&catalog_id, domain, |_| true, latest_hint, listed)
-        {
-            shelf.catalog.snapshot = delta
-                .snapshots
-                .get(&(domain.clone(), latest.compactor_epoch, latest.seq))
-                .cloned();
-            shelf.catalog.timestamp = delta.timestamps.get(domain).cloned();
+        if let Some(latest) = resolve_latest_manifest_keyed(
+            &catalog_id,
+            domain,
+            |m| {
+                delta
+                    .snapshots
+                    .contains_key(&(domain.clone(), m.compactor_epoch, m.seq))
+            },
+            latest_hint,
+            listed,
+        ) {
+            type VerifiedL1Snapshot = (Hotcache, Vec<(Digest, Vec<Record>)>, Vec<Record>);
+            let mut verified_l1: Option<VerifiedL1Snapshot> = None;
             if let Some(hc) = delta
                 .hotcaches
                 .get(&(domain.clone(), latest.hotcache_hash))
@@ -577,24 +585,35 @@ pub(super) fn merge_store_delta(
             {
                 let mut shard_pairs = Vec::new();
                 let mut all_records = Vec::new();
-                let mut all_present = true;
+                let mut all_valid = true;
                 for meta in &hc.shards {
-                    if let Some(recs) = delta.shards.get(&(domain.clone(), meta.node_id)) {
+                    if let Some(recs) = delta.shards.get(&(domain.clone(), meta.node_id))
+                        && shard_digest(recs).ok() == Some(meta.node_id)
+                    {
                         shard_pairs.push((meta.node_id, recs.clone()));
                         all_records.extend(recs.iter().cloned());
                     } else {
-                        all_present = false;
+                        all_valid = false;
                         break;
                     }
                 }
-                let root_ok = shard_tree_root(&hc.shards).ok() == Some(latest.tree_root);
+                let root_ok = hc.root == latest.tree_root
+                    && shard_tree_root(&hc.shards).ok() == Some(latest.tree_root);
                 let hc_ok = hotcache_digest(&hc).ok() == Some(latest.hotcache_hash);
-                if all_present && root_ok && hc_ok {
-                    shelf.catalog.l1 = normalize_records(&all_records);
-                    shelf.catalog.hotcache = Some((hc, shard_pairs));
+                if all_valid && root_ok && hc_ok {
+                    verified_l1 = Some((hc, shard_pairs, normalize_records(&all_records)));
                 }
             }
-            shelf.catalog.manifest = Some(latest);
+            if let Some((hc, shard_pairs, l1)) = verified_l1 {
+                shelf.catalog.snapshot = delta
+                    .snapshots
+                    .get(&(domain.clone(), latest.compactor_epoch, latest.seq))
+                    .cloned();
+                shelf.catalog.timestamp = delta.timestamps.get(domain).cloned();
+                shelf.catalog.l1 = l1;
+                shelf.catalog.hotcache = Some((hc, shard_pairs));
+                shelf.catalog.manifest = Some(latest);
+            }
         }
         shelf.catalog.cache_fresh = true;
     }
@@ -613,6 +632,7 @@ pub(super) fn merge_store_delta(
         state.gateway.store.insert_shelf(domain, shelf);
     }
 
+    state.store_refresh_epoch = state.store_refresh_epoch.saturating_add(1);
     hydrate_all_surfaces(state, config, now);
 }
 
@@ -637,16 +657,19 @@ impl TerranedService {
             };
             for domain in &state.known_domains {
                 if let Some(shelf) = state.gateway.store.get_shelf(domain) {
-                    for ((pack_id, _), _) in &shelf.packs {
-                        known.indexes.insert((domain.clone(), *pack_id));
+                    for ((pack_id, nonce), _) in &shelf.packs {
+                        known.indexes.insert((domain.clone(), *pack_id, *nonce));
                     }
-                    for ((writer, pack_id, _), _) in &shelf.wal_packs {
+                    for ((writer, pack_id, nonce), _) in &shelf.wal_packs {
                         known
                             .wal_packs
                             .insert((domain.clone(), writer.clone(), *pack_id));
-                        known
-                            .wal_indexes
-                            .insert((domain.clone(), writer.clone(), *pack_id));
+                        known.wal_indexes.insert((
+                            domain.clone(),
+                            writer.clone(),
+                            *pack_id,
+                            *nonce,
+                        ));
                     }
                     for (writer, objs) in &shelf.catalog.wals {
                         for obj in objs {

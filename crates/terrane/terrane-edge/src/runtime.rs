@@ -237,19 +237,11 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&GatewayResponse::absent(), cache_control);
         };
 
-        let selector_bytes = match req.terrane_selector.as_deref() {
-            None => Vec::new(),
+        let (selector_bytes, selector_malformed) = match req.terrane_selector.as_deref() {
+            None => (Vec::new(), false),
             Some(hdr) => match parse_selector_header_bytes(hdr) {
-                Ok(raw) => raw,
-                Err(_) => {
-                    return render_response(
-                        &GatewayResponse {
-                            outcome: Outcome::Invalid,
-                            body: GatewayBody::None,
-                        },
-                        cache_control,
-                    );
-                }
+                Ok(raw) => (raw, false),
+                Err(_) => (Vec::new(), true),
             },
         };
 
@@ -266,7 +258,8 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         };
 
         // Pre-verify credentials strictly BEFORE touching the bucket so
-        // unauthenticated callers cannot trigger bucket read amplification.
+        // unauthenticated callers cannot trigger bucket read amplification or
+        // observe 400 validation oracles.
         if !preverify_credentials(
             &self.config.issuers,
             now,
@@ -282,9 +275,47 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&GatewayResponse::absent(), cache_control);
         }
 
-        // Reject syntactically malformed Range headers on PackGet after authz
-        // to match Gateway `400 invalid` parity.
-        if req.invalid_range && matches!(route, Route::PackGet(_, _)) {
+        // Resolve catalog_id (configured or from STORE record).
+        let catalog_id = if !self.config.catalog_id.is_empty() {
+            self.config.catalog_id.clone()
+        } else if let Some(store_bytes) = self.bucket.get_object("STORE").await? {
+            StoreRecord::decode(&store_bytes)
+                .map(|r| r.catalog_id().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Always load global, domain, and snapshot recalls and check active
+        // caller token revocation BEFORE returning any 400 Invalid error!
+        let global_recalls = self.load_recalls("provenance/recalls/").await?;
+        let mut shelf = GatewayShelf::empty();
+        let dom_prefix = domain.render()?;
+        shelf.catalog.recalls = self
+            .load_recalls(&format!("{dom_prefix}/provenance/recalls/"))
+            .await?;
+
+        self.load_latest_manifest_and_snapshot(&catalog_id, domain, &mut shelf)
+            .await?;
+
+        let reader = EdgeWireReader {
+            config: &self.config,
+            catalog_id: catalog_id.clone(),
+            global_recalls: global_recalls.clone(),
+            now,
+            store_info: Vec::new(),
+            sign_error: RefCell::new(None),
+        };
+        let active_recalls = shelf.catalog.active_recalls(&reader, domain);
+        if token.id().is_err_and(|_| true)
+            || token
+                .id()
+                .is_ok_and(|tid| active_recalls.is_token_revoked(tid))
+        {
+            return render_response(&GatewayResponse::absent(), cache_control);
+        }
+
+        if selector_malformed {
             return render_response(
                 &GatewayResponse {
                     outcome: Outcome::Invalid,
@@ -295,7 +326,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         }
 
         // Decode `/presign` once and reject malformed or oversized batches
-        // before listing any bucket prefixes.
+        // after authz + revocation, before listing pack prefixes.
         let presign_ranges: Option<Vec<PresignRange>> = if matches!(route, Route::Presign(_)) {
             let Ok(ranges) = decode_presign_request(&req.body) else {
                 return render_response(
@@ -320,46 +351,29 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             None
         };
 
-        // Resolve catalog_id (configured or from STORE record).
-        let catalog_id = if !self.config.catalog_id.is_empty() {
-            self.config.catalog_id.clone()
-        } else if let Some(store_bytes) = self.bucket.get_object("STORE").await? {
-            StoreRecord::decode(&store_bytes)
-                .map(|r| r.catalog_id().to_vec())
-                .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
-
-        // Always load global and domain recalls so active caller token
-        // revocation is enforced across EVERY served route.
-        let global_recalls = self.load_recalls("provenance/recalls/").await?;
-        let mut shelf = GatewayShelf::empty();
-        let dom_prefix = domain.render()?;
-        shelf.catalog.recalls = self
-            .load_recalls(&format!("{dom_prefix}/provenance/recalls/"))
-            .await?;
-
-        // Load latest manifest + snapshot (needed for both snapshot recalls
-        // and CatalogManifest / CatalogGet).
-        self.load_latest_manifest_and_snapshot(&catalog_id, domain, &mut shelf)
-            .await?;
-
         // Load route-specific objects strictly within `domain`.
         self.load_route_objects(domain, &route, presign_ranges.as_deref(), &mut shelf)
             .await?;
 
+        // On PackGet, check pack existence (`404 absent`) BEFORE rejecting a
+        // malformed `Range` header (`400 invalid`) to match Gateway parity.
+        if let Route::PackGet(_, pack) = &route
+            && req.invalid_range
+        {
+            if shelf.find_readable_pack(pack).is_none() {
+                return render_response(&GatewayResponse::absent(), cache_control);
+            }
+            return render_response(
+                &GatewayResponse {
+                    outcome: Outcome::Invalid,
+                    body: GatewayBody::None,
+                },
+                cache_control,
+            );
+        }
+
         let mut store = GatewayStore::empty();
         store.insert_shelf(domain.clone(), shelf);
-
-        let reader = EdgeWireReader {
-            config: &self.config,
-            catalog_id,
-            global_recalls,
-            now,
-            store_info: Vec::new(),
-            sign_error: RefCell::new(None),
-        };
 
         wire_req.token = Some(token);
         wire_req.proof = Some(proof);
@@ -424,10 +438,26 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 _ => {}
             }
         }
+        let snap_keys = self
+            .bucket
+            .list_prefix(&format!("{dom_prefix}/provenance/snapshots/"))
+            .await?;
+        let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
+        for key_str in snap_keys {
+            if let Ok(CatalogKey::Snapshot {
+                domain: parsed_dom,
+                epoch,
+                seq,
+            }) = CatalogKey::parse(&key_str)
+                && &parsed_dom == domain
+            {
+                snapshot_slots.insert((epoch, seq));
+            }
+        }
         let Some(latest) = resolve_latest_manifest_keyed(
             catalog_id,
             domain,
-            |_| true,
+            |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
             latest_hint.as_ref(),
             &listed,
         ) else {
@@ -568,6 +598,27 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         let dom_prefix = domain.render()?;
         let id_hex = hex_encode(pack.as_bytes());
         let fan = &id_hex[..2];
+
+        // Load main pack tombstones for this pack so `find_readable_pack` /
+        // `find_live_pack` prefers live non-tombstoned uploads over tombstoned ones.
+        let main_trash_prefix = format!("gc/trash/{dom_prefix}/{id_hex}-");
+        for key_str in self.bucket.list_prefix(&main_trash_prefix).await? {
+            if let Ok(StoreKey::Tombstone {
+                domain: parsed_domain,
+                id,
+                nonce,
+            }) = StoreKey::parse(&key_str)
+                && &parsed_domain == domain
+                && id == pack
+                && let Some(raw) = self.bucket.get_object(&key_str).await?
+                && let Ok(tomb) = terrane_format::records::Tombstone::decode(&raw)
+            {
+                let written = tomb.written;
+                shelf.tombstones.push(((id, nonce), tomb, written));
+            }
+        }
+
+        // Load ALL matching main pack indexes (do not stop at a tombstoned copy).
         let prefix = format!("{dom_prefix}/packs/{fan}/{id_hex}-");
         for key_str in self.bucket.list_prefix(&prefix).await? {
             if let Ok(StoreKey::Index {
@@ -581,7 +632,42 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                 && let Ok(index) = decode_index(&raw)
             {
                 shelf.packs.push(((pack, nonce), index));
-                return Ok(());
+            }
+        }
+
+        // Load WAL delta pack tombstones & live L0 WAL delta pack indexes so
+        // edge workers can also serve live L0 WAL delta packs.
+        let wal_trash_prefix = format!("gc/trash-wal/{dom_prefix}/");
+        for key_str in self.bucket.list_prefix(&wal_trash_prefix).await? {
+            if let Ok(StoreKey::WalTombstone {
+                domain: parsed_domain,
+                writer,
+                id,
+                nonce,
+            }) = StoreKey::parse(&key_str)
+                && &parsed_domain == domain
+                && id == pack
+                && let Some(raw) = self.bucket.get_object(&key_str).await?
+                && let Ok(tomb) = terrane_format::records::Tombstone::decode(&raw)
+            {
+                shelf.wal_tombstones.push((writer, id, nonce, tomb.written));
+            }
+        }
+
+        let wal_prefix = format!("{dom_prefix}/wal/");
+        for key_str in self.bucket.list_prefix(&wal_prefix).await? {
+            if let Ok(WalKey::DeltaIndex {
+                domain: parsed_domain,
+                writer,
+                id,
+                nonce,
+            }) = WalKey::parse(&key_str)
+                && &parsed_domain == domain
+                && id == pack
+                && let Some(raw) = self.bucket.get_object(&key_str).await?
+                && let Ok(index) = decode_index(&raw)
+            {
+                shelf.wal_packs.push(((writer, pack, nonce), index));
             }
         }
         Ok(())

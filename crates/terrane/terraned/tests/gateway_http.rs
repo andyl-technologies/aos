@@ -327,6 +327,20 @@ async fn seed_genesis_l1_in_fs(
         panic!("open fs for genesis l1");
     };
     let (manifest, snap, ts) = build_genesis_l1(catalog_id, domain.clone(), snap_sk, ts_sk, now);
+    let empty: Vec<terrane_catalog::Record> = Vec::new();
+    let Ok((hc, _)) = build_hotcache_with_shards(&empty, 64) else {
+        panic!("empty hotcache");
+    };
+    let Ok(hc_key) = CatalogKey::Hotcache {
+        domain: domain.clone(),
+        digest: manifest.hotcache_hash,
+    }
+    .render() else {
+        panic!("hc_key");
+    };
+    let Ok(hc_enc) = hc.encode() else {
+        panic!("hc_enc");
+    };
     let Ok(m_key) = CatalogKey::Manifest {
         domain: domain.clone(),
         epoch: 1,
@@ -355,6 +369,7 @@ async fn seed_genesis_l1_in_fs(
     let Ok(t_enc) = ts.encode() else {
         panic!("t_enc");
     };
+    let _ = fs.create(&hc_key, Bytes::from(hc_enc)).await;
     let _ = fs.create(&m_key, Bytes::from(m_enc)).await;
     let _ = fs.create(&s_key, Bytes::from(s_enc)).await;
     let _ = fs.create(&t_key, Bytes::from(t_enc)).await;

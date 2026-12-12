@@ -38,16 +38,18 @@ use std::sync::Arc;
 
 use bytes::Bytes;
 use terrane_authz::{Ed25519TokenScheme, Envelope};
-use terrane_catalog::hotcache::Hotcache;
+use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
 use terrane_catalog::multimap::{
-    Manifest, Record, decode_shard, max_compactor_epoch, record_of_attributed,
+    Manifest, Record, decode_shard, max_compactor_epoch, record_of_attributed, shard_digest,
+    shard_tree_root,
 };
-use terrane_catalog::pack_dir::decode_pack_dir_index;
+use terrane_catalog::pack_dir::{decode_pack_dir_index, pack_dir_tree_root};
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
 use terrane_catalog::recall::{DrainState, RecallEntry, RecallTarget, may_prune_tombstone};
 use terrane_catalog::wal::{GENESIS_HASH, PulledSegment, WalSegment, attribute_segment};
 use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::ident::object_id;
+use terrane_core::ident::{hex_encode, object_id};
+use terrane_core::refs::{REFS_NAMESPACE, RefOp, decode_ref_op};
 use terrane_format::commit::decode_commit;
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
@@ -66,7 +68,7 @@ use terrane_store::{
 };
 
 use crate::error::GcError;
-use crate::protocol::CatalogTiming;
+use crate::protocol::{CatalogTiming, catalog_variant_objects};
 
 /// Configuration for [`Collector`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -686,28 +688,22 @@ impl<B: ObjectStore> Collector<B> {
                     }
                     StoreKey::Tombstone { domain, id, nonce } => {
                         domains.insert(domain.clone());
-                        if let Some(res) = self
-                            .store
-                            .get(&StoreKey::Tombstone {
-                                domain: domain.clone(),
-                                id,
-                                nonce,
-                            })
-                            .await?
-                            && let Ok(tomb) = Tombstone::decode(&res.value)
-                        {
-                            pack_tombstones.insert(
-                                PackIdent::Main {
-                                    domain: domain.clone(),
-                                    id,
-                                    nonce,
-                                },
-                                (
-                                    StoreKey::Tombstone { domain, id, nonce },
-                                    tomb.since(entry.modified),
-                                ),
-                            );
-                        }
+                        let tkey = StoreKey::Tombstone {
+                            domain: domain.clone(),
+                            id,
+                            nonce,
+                        };
+                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: entry.key.clone(),
+                                detail: "listed pack tombstone missing during mark".to_owned(),
+                            }
+                        })?;
+                        let tomb = Tombstone::decode(&res.value)?;
+                        pack_tombstones.insert(
+                            PackIdent::Main { domain, id, nonce },
+                            (tkey, tomb.since(entry.modified)),
+                        );
                     }
                     StoreKey::WalTombstone {
                         domain,
@@ -722,33 +718,45 @@ impl<B: ObjectStore> Collector<B> {
                             id,
                             nonce,
                         };
-                        if let Some(res) = self.store.get(&tkey).await?
-                            && let Ok(tomb) = Tombstone::decode(&res.value)
-                        {
-                            pack_tombstones.insert(
-                                PackIdent::WalDelta {
-                                    domain,
-                                    writer,
-                                    id,
-                                    nonce,
-                                },
-                                (tkey, tomb.since(entry.modified)),
-                            );
-                        }
+                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: entry.key.clone(),
+                                detail: "listed WAL pack tombstone missing during mark".to_owned(),
+                            }
+                        })?;
+                        let tomb = Tombstone::decode(&res.value)?;
+                        pack_tombstones.insert(
+                            PackIdent::WalDelta {
+                                domain,
+                                writer,
+                                id,
+                                nonce,
+                            },
+                            (tkey, tomb.since(entry.modified)),
+                        );
                     }
                     StoreKey::MetaTombstone { domain, id } => {
                         domains.insert(domain.clone());
                         let tkey = StoreKey::MetaTombstone { domain, id };
-                        if let Some(res) = self.store.get(&tkey).await?
-                            && let Ok(tomb) = MetaTombstone::decode(&res.value)
-                            && let Ok(target_key) = String::from_utf8(tomb.target_key)
-                        {
-                            meta_tombstones.push(LoadedMetaTombstone {
-                                tombstone_key: tkey,
-                                target_key,
-                                since: tomb.written.max(entry.modified),
-                            });
-                        }
+                        let res = self.store.get(&tkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: entry.key.clone(),
+                                detail: "listed metadata tombstone missing during mark".to_owned(),
+                            }
+                        })?;
+                        let tomb = MetaTombstone::decode(&res.value)?;
+                        let target_key = String::from_utf8(tomb.target_key).map_err(|_| {
+                            GcError::CorruptStoreObject {
+                                key: entry.key.clone(),
+                                detail: "metadata tombstone target key is not valid UTF-8"
+                                    .to_owned(),
+                            }
+                        })?;
+                        meta_tombstones.push(LoadedMetaTombstone {
+                            tombstone_key: tkey,
+                            target_key,
+                            since: tomb.written.max(entry.modified),
+                        });
                     }
                     StoreKey::WalQuarantine {
                         domain,
@@ -761,14 +769,18 @@ impl<B: ObjectStore> Collector<B> {
                             writer: writer.clone(),
                             seq,
                         };
-                        if let Some(res) = self.store.get(&qkey).await?
-                            && let Ok(q) = WalQuarantine::decode(&res.value)
-                        {
-                            wal_quarantines.insert(
-                                (domain, writer, seq),
-                                (qkey, q.quarantined_at.max(entry.modified)),
-                            );
-                        }
+                        let res = self.store.get(&qkey).await?.ok_or_else(|| {
+                            GcError::CorruptStoreObject {
+                                key: entry.key.clone(),
+                                detail: "listed WAL quarantine record missing during mark"
+                                    .to_owned(),
+                            }
+                        })?;
+                        let q = WalQuarantine::decode(&res.value)?;
+                        wal_quarantines.insert(
+                            (domain, writer, seq),
+                            (qkey, q.quarantined_at.max(entry.modified)),
+                        );
                     }
                     StoreKey::Probe { .. } => {
                         probe_entries.push((entry.key.clone(), entry.modified));
@@ -875,11 +887,13 @@ impl<B: ObjectStore> Collector<B> {
 
         report.domains_scanned = domains.len();
 
-        // Sweep orphan pack tombstones whose `.idx` is already absent before
-        // building the complete-pack inventory.
+        // Sweep orphan pack tombstones whose `.idx` is already absent and whose
+        // tombstone has aged past `grace` before building the complete-pack inventory.
         let mut swept_idents = Vec::new();
-        for (ident, (tkey, _)) in &pack_tombstones {
-            if !idx_born.contains_key(ident) {
+        for (ident, (tkey, since)) in &pack_tombstones {
+            if !idx_born.contains_key(ident)
+                && since.saturating_add(self.config.timing.grace) <= mark_taken
+            {
                 swept_idents.push((ident.clone(), tkey.clone()));
             }
         }
@@ -896,85 +910,112 @@ impl<B: ObjectStore> Collector<B> {
             report.orphan_tombstones_swept += 1;
         }
 
-        // Load L1 manifests per domain.
+        // Load L1 manifests per domain (fail-closed on any missing or corrupt
+        // manifest, hotcache, shard, or pack-dir index so GC never under-marks).
         let mut loaded_manifests: Vec<LoadedManifest> = Vec::new();
         for (domain, epoch, seq, key, modified) in manifest_entries {
-            let Some(res) = self.store.backend().get(&key).await? else {
-                continue;
-            };
-            let Ok(manifest) = Manifest::decode(&res.value) else {
-                continue;
-            };
+            let res = self.store.backend().get(&key).await?.ok_or_else(|| {
+                GcError::CorruptStoreObject {
+                    key: key.clone(),
+                    detail: "listed L1 manifest missing during mark".to_owned(),
+                }
+            })?;
+            let manifest = Manifest::decode(&res.value)?;
             let mut meta_artifacts = Vec::new();
             let mut root_digests = Vec::new();
             let mut variants = Vec::new();
 
             // Record matching Snapshot key as a metadata artifact of this manifest.
-            if let Ok(snap_key) = (CatalogKey::Snapshot {
+            let snap_key = (CatalogKey::Snapshot {
                 domain: domain.clone(),
                 epoch,
                 seq,
             })
-            .render()
-            {
-                meta_artifacts.push(snap_key);
-            }
+            .render()?;
+            meta_artifacts.push(snap_key);
 
-            // Record pack-dir root + any referenced pack-dir shard keys.
-            if let Ok(pd_root_key) = (CatalogKey::PackDir {
+            // Record and verify pack-dir root + any referenced pack-dir shard keys.
+            let pd_root_key = (CatalogKey::PackDir {
                 domain: domain.clone(),
                 node_id: manifest.pack_dir_root,
             })
-            .render()
-            {
-                meta_artifacts.push(pd_root_key.clone());
-                if let Some(pd_res) = self.store.backend().get(&pd_root_key).await?
-                    && let Ok(pd_metas) = decode_pack_dir_index(&pd_res.value)
-                {
-                    for sm in pd_metas {
-                        if let Ok(sh_key) = (CatalogKey::PackDir {
-                            domain: domain.clone(),
-                            node_id: sm.node_id,
-                        })
-                        .render()
-                        {
-                            meta_artifacts.push(sh_key);
-                        }
-                    }
+            .render()?;
+            meta_artifacts.push(pd_root_key.clone());
+            if let Some(pd_res) = self.store.backend().get(&pd_root_key).await? {
+                let pd_metas = decode_pack_dir_index(&pd_res.value)?;
+                if pack_dir_tree_root(&pd_metas)? != manifest.pack_dir_root {
+                    return Err(GcError::CorruptStoreObject {
+                        key: pd_root_key,
+                        detail: "pack-dir root index digest mismatch".to_owned(),
+                    });
                 }
+                for sm in pd_metas {
+                    let sh_key = (CatalogKey::PackDir {
+                        domain: domain.clone(),
+                        node_id: sm.node_id,
+                    })
+                    .render()?;
+                    meta_artifacts.push(sh_key);
+                }
+            } else if meta_objects.contains_key(&pd_root_key) {
+                return Err(GcError::CorruptStoreObject {
+                    key: pd_root_key,
+                    detail: "listed pack-dir root index vanished during mark".to_owned(),
+                });
             }
 
-            // Record hotcache + all referenced multimap shard keys and extract
-            // root content digests & variants from shards.
+            // Record and cryptographically verify hotcache + all referenced
+            // multimap shard keys and extract root content digests & variants.
             let hc_digest = manifest.hotcache_hash;
-            if let Ok(hc_key) = (CatalogKey::Hotcache {
+            let hc_key = (CatalogKey::Hotcache {
                 domain: domain.clone(),
                 digest: hc_digest,
             })
-            .render()
-            {
-                meta_artifacts.push(hc_key.clone());
-                if let Some(hc_res) = self.store.backend().get(&hc_key).await?
-                    && let Ok(hc) = Hotcache::decode(&hc_res.value)
-                {
-                    for sm in &hc.shards {
-                        if let Ok(sh_key) = (CatalogKey::HotcacheShard {
-                            domain: domain.clone(),
-                            node_id: sm.node_id,
-                        })
-                        .render()
-                        {
-                            meta_artifacts.push(sh_key.clone());
-                            if let Some(sh_res) = self.store.backend().get(&sh_key).await?
-                                && let Ok(records) = decode_shard(&sh_res.value)
-                            {
-                                for rec in &records {
-                                    root_digests.push(rec.val.content_id);
-                                    variants.push(record_to_variant(rec));
-                                }
-                            }
-                        }
+            .render()?;
+            meta_artifacts.push(hc_key.clone());
+            let hc_res = self.store.backend().get(&hc_key).await?.ok_or_else(|| {
+                GcError::CorruptStoreObject {
+                    key: hc_key.clone(),
+                    detail: "manifest hotcache missing during mark".to_owned(),
+                }
+            })?;
+            let hc = Hotcache::decode(&hc_res.value)?;
+            if hotcache_digest(&hc)? != manifest.hotcache_hash {
+                return Err(GcError::CorruptStoreObject {
+                    key: hc_key.clone(),
+                    detail: "hotcache digest does not match manifest.hotcache_hash".to_owned(),
+                });
+            }
+            if hc.root != manifest.tree_root || shard_tree_root(&hc.shards)? != manifest.tree_root {
+                return Err(GcError::CorruptStoreObject {
+                    key: hc_key,
+                    detail: "hotcache shard tree root does not match manifest.tree_root".to_owned(),
+                });
+            }
+            for sm in &hc.shards {
+                let sh_key = (CatalogKey::HotcacheShard {
+                    domain: domain.clone(),
+                    node_id: sm.node_id,
+                })
+                .render()?;
+                meta_artifacts.push(sh_key.clone());
+                let sh_res = self.store.backend().get(&sh_key).await?.ok_or_else(|| {
+                    GcError::CorruptStoreObject {
+                        key: sh_key.clone(),
+                        detail: "hotcache shard missing during mark".to_owned(),
                     }
+                })?;
+                let records = decode_shard(&sh_res.value)?;
+                if shard_digest(&records)? != sm.node_id {
+                    return Err(GcError::CorruptStoreObject {
+                        key: sh_key,
+                        detail: "hotcache shard digest mismatch".to_owned(),
+                    });
+                }
+                for rec in &records {
+                    let variant = record_to_variant(rec);
+                    root_digests.extend(live_object_roots(&variant));
+                    variants.push(variant);
                 }
             }
 
@@ -1073,14 +1114,17 @@ impl<B: ObjectStore> Collector<B> {
         }
         report.wals_scanned = loaded_wals.len();
 
-        // Load global and per-domain recalls.
+        // Load global and per-domain recalls (fail-closed on corrupt recall).
         let mut loaded_recalls: Vec<LoadedRecall> = Vec::new();
         for (domain, key) in recall_entries {
-            if let Some(res) = self.store.backend().get(&key).await?
-                && let Ok(entry) = RecallEntry::decode(&res.value)
-            {
-                loaded_recalls.push(LoadedRecall { key, domain, entry });
-            }
+            let res = self.store.backend().get(&key).await?.ok_or_else(|| {
+                GcError::CorruptStoreObject {
+                    key: key.clone(),
+                    detail: "listed recall entry missing during mark".to_owned(),
+                }
+            })?;
+            let entry = RecallEntry::decode(&res.value)?;
+            loaded_recalls.push(LoadedRecall { key, domain, entry });
         }
 
         // Enforce Phase 1 mark budget strictly before descending into Phase 2.
@@ -1094,41 +1138,17 @@ impl<B: ObjectStore> Collector<B> {
         }
 
         // Compute live roots, live delta packs, live WAL base epochs, and live
-        // metadata artifacts from the Phase 1 snapshot.
+        // metadata artifacts from the Phase 1 snapshot (`gc_model::listed_roots`).
         let mut live_meta: BTreeSet<String> = BTreeSet::new();
         let mut live_delta_packs: BTreeSet<PackIdent> = BTreeSet::new();
         let mut live_wal_base_seqs: BTreeSet<(Domain, u64)> = BTreeSet::new();
         let mut domain_roots: BTreeMap<Domain, Vec<Digest>> = BTreeMap::new();
 
-        for m in &loaded_manifests {
-            for mk in &m.meta_artifacts {
-                live_meta.insert(mk.clone());
-            }
-            if latest_manifest_by_domain
-                .get(&m.domain)
-                .is_some_and(|latest| latest.epoch == m.epoch && latest.seq == m.seq)
-            {
-                domain_roots
-                    .entry(m.domain.clone())
-                    .or_default()
-                    .extend_from_slice(&m.root_digests);
-            }
-        }
-
+        // Mark delta packs, pinned base epochs, and variant roots of ALL listed
+        // WALs (including compacted-but-unaged segments until `deleteWal`
+        // removes them after `grace`).
         for w in &loaded_wals {
-            let compacted = latest_manifest_by_domain
-                .get(&w.domain)
-                .and_then(|latest| {
-                    latest
-                        .manifest
-                        .watermarks
-                        .iter()
-                        .find(|(wr, _)| wr == &w.writer)
-                        .map(|(_, wm)| wm.seq)
-                })
-                .is_some_and(|wm_seq| w.seq <= wm_seq);
-
-            if !compacted && let Some(seg) = &w.segment {
+            if let Some(seg) = &w.segment {
                 live_wal_base_seqs.insert((w.domain.clone(), seg.header.base_l1_epoch));
                 for (pid, nonce) in &seg.header.delta_packs {
                     if let Ok(nonce_arr) = <[u8; NONCE_BYTES]>::try_from(nonce.as_slice()) {
@@ -1141,9 +1161,41 @@ impl<B: ObjectStore> Collector<B> {
                     }
                 }
                 let entry_roots = domain_roots.entry(w.domain.clone()).or_default();
-                for e in &seg.entries {
-                    entry_roots.push(e.content_id);
+                for variant in &w.variants {
+                    entry_roots.extend(live_object_roots(variant));
                 }
+            }
+        }
+
+        // Seed roots from ALL live manifests (latest accepted, within `grace`,
+        // pinned by a listed WAL's `base_l1_epoch`, or not yet superseded past
+        // `grace` — matching `gc_model::manifest_live`).
+        for m in &loaded_manifests {
+            for mk in &m.meta_artifacts {
+                live_meta.insert(mk.clone());
+            }
+            let is_latest = latest_manifest_by_domain
+                .get(&m.domain)
+                .is_some_and(|latest| latest.epoch == m.epoch && latest.seq == m.seq);
+            let within_grace = m.created_at.saturating_add(self.config.timing.grace) > mark_taken;
+            let pinned_by_wal = live_wal_base_seqs.contains(&(m.domain.clone(), m.seq));
+            let superseded_past_grace =
+                accepted_manifests_by_domain
+                    .get(&m.domain)
+                    .is_some_and(|acc| {
+                        acc.iter().any(|succ| {
+                            (succ.epoch > m.epoch || (succ.epoch == m.epoch && succ.seq > m.seq))
+                                && succ.created_at.saturating_add(self.config.timing.grace)
+                                    <= mark_taken
+                        })
+                    });
+            let is_live_manifest =
+                is_latest || within_grace || pinned_by_wal || !superseded_past_grace;
+            if is_live_manifest {
+                domain_roots
+                    .entry(m.domain.clone())
+                    .or_default()
+                    .extend_from_slice(&m.root_digests);
             }
         }
 
@@ -1156,20 +1208,24 @@ impl<B: ObjectStore> Collector<B> {
 
         for (ident, &born) in &pack_born {
             if idx_born.contains_key(ident) {
-                if let Some(res) = self.store.backend().get(&ident.index_key()?).await?
-                    && let Ok(index) = decode_index(&res.value)
-                {
-                    let tombstone_since = pack_tombstones.get(ident).map(|(_, ts)| *ts);
-                    complete_packs.insert(
-                        ident.clone(),
-                        LivePack {
-                            ident: ident.clone(),
-                            index,
-                            born,
-                            tombstone_since,
-                        },
-                    );
-                }
+                let idx_key = ident.index_key()?;
+                let res = self.store.backend().get(&idx_key).await?.ok_or_else(|| {
+                    GcError::CorruptStoreObject {
+                        key: idx_key.clone(),
+                        detail: "listed pack index vanished during mark".to_owned(),
+                    }
+                })?;
+                let index = decode_index(&res.value)?;
+                let tombstone_since = pack_tombstones.get(ident).map(|(_, ts)| *ts);
+                complete_packs.insert(
+                    ident.clone(),
+                    LivePack {
+                        ident: ident.clone(),
+                        index,
+                        born,
+                        tombstone_since,
+                    },
+                );
             } else {
                 orphan_packs.push((ident.clone(), born));
             }
@@ -1295,19 +1351,21 @@ impl<B: ObjectStore> Collector<B> {
                 self.maybe_renew_lease(lease).await?;
             }
 
-            // Try to locate and decode the object in `domain` (or `Public`
-            // fallback for `Private` domains per `Domains::may_reference`).
+            // Locate and cryptographically verify the reachable object in `domain`
+            // (or `Public` fallback for `Private` domains per `Domains::may_reference`).
+            // Fail closed on any missing or corrupted reachable object so GC
+            // never deletes live transitive children.
             let Some((resolved_domain, kind, payload)) = self
                 .fetch_any_kind(&domain, digest, object_index, &mut pack_cache)
                 .await?
             else {
-                // Content digest may be an external or non-pack object; keep
-                // it marked live without failing the entire cycle.
-                continue;
+                return Err(GcError::MissingReachableObject {
+                    id: hex_encode(digest.as_bytes()),
+                });
             };
             live.insert((resolved_domain.clone(), digest));
 
-            let children = extract_child_digests(kind, &payload);
+            let children = extract_child_digests(kind, &payload)?;
             for child in children {
                 if live.insert((domain.clone(), child)) {
                     queue.push_back((domain.clone(), child));
@@ -1884,42 +1942,48 @@ fn pack_is_spare(
     true
 }
 
-fn extract_child_digests(kind: Kind, payload: &[u8]) -> Vec<Digest> {
+/// Extracts `TRNPACK` root digests pinned by `variant` for Phase 2 mark BFS,
+/// excluding `ns = "refs"` [`RefOp::Delete`] control ops whose `content_id` is
+/// the zero sentinel rather than a stored commit object.
+fn live_object_roots(variant: &Variant) -> Vec<Digest> {
+    if variant.ns.as_slice() == REFS_NAMESPACE
+        && matches!(decode_ref_op(&variant.metadata), Ok(RefOp::Delete { .. }))
+    {
+        return Vec::new();
+    }
+    catalog_variant_objects(variant)
+}
+
+fn extract_child_digests(kind: Kind, payload: &[u8]) -> Result<Vec<Digest>, GcError> {
     match kind {
-        Kind::Commit => decode_commit(payload).map_or_else(
-            |_| Vec::new(),
-            |commit| {
-                let mut out = commit.parents;
-                out.push(commit.tree);
-                out
-            },
-        ),
-        Kind::Node => decode_node(payload).map_or_else(
-            |_| Vec::new(),
-            |node| match node {
+        Kind::Commit => {
+            let commit = decode_commit(payload)?;
+            let mut out = commit.parents;
+            out.push(commit.tree);
+            Ok(out)
+        }
+        Kind::Node => {
+            let node = decode_node(payload)?;
+            Ok(match node {
                 StoredNode::Leaf(items) => items
                     .into_iter()
                     .filter_map(|(_, entry)| match entry {
                         StoredEntry::File {
-                            content: ContentRef::Chunked(id),
+                            content: ContentRef::Chunked(id) | ContentRef::Inline(id),
                             ..
                         } => Some(id),
-                        StoredEntry::File {
-                            content: ContentRef::Inline(_),
-                            ..
-                        }
-                        | StoredEntry::Symlink(_) => None,
+                        StoredEntry::Symlink(_) => None,
                         StoredEntry::Dir(id) => Some(id),
                     })
                     .collect(),
                 StoredNode::Inner { children, .. } => children.into_iter().map(|c| c.id).collect(),
-            },
-        ),
-        Kind::Manifest => decode_manifest(payload).map_or_else(
-            |_| Vec::new(),
-            |m| m.chunks.into_iter().map(|(id, _)| id).collect(),
-        ),
-        Kind::Chunk | Kind::Token | Kind::Pack => Vec::new(),
+            })
+        }
+        Kind::Manifest => {
+            let m = decode_manifest(payload)?;
+            Ok(m.chunks.into_iter().map(|(id, _)| id).collect())
+        }
+        Kind::Chunk | Kind::Token | Kind::Pack => Ok(Vec::new()),
     }
 }
 

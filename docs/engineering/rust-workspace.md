@@ -161,7 +161,7 @@ the exception.
 
 ## Inventory
 
-The workspace inventory below lists 130 member packages (including all 30
+The workspace inventory below lists 132 member packages (including all 30
 Terrane crates). Packages inherit the workspace `Apache-2.0` license unless the
 table lists another one.
 

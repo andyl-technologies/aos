@@ -24,7 +24,7 @@
 //!   communicates with `terrane-cached` over `terrane-host-ipc` to pin sealed
 //!   files for live sandboxes and prevent S3-FIFO eviction while mounted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -42,18 +42,27 @@ use terrane_authz::{
     Ed25519TokenScheme, Envelope, Grant, Pattern, Proof, RootBlock, Verb, WRITER_ID_CLAIM_KEY,
     issue_token_ed25519,
 };
-use terrane_catalog::hotcache::Hotcache;
-use terrane_catalog::multimap::{decode_shard, overlay_attributed, resolve_latest_manifest_keyed};
+use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
+use terrane_catalog::multimap::{
+    Manifest, Record, decode_shard, overlay_attributed, resolve_latest_manifest_keyed,
+    shard_digest, shard_tree_root,
+};
+use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
+use terrane_catalog::recall::{
+    RecallEntry, RecallSet, Snapshot, canonicalize_recalls, is_recalled,
+};
+use terrane_catalog::refs::{RefBinding, active_heads, pick_earliest_variant};
+use terrane_catalog::retention::tombstone_supersedes;
 use terrane_catalog::wal::{
-    EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, attribute_segment,
-    merkle_root, segment_hash, segment_preimage,
+    EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, Watermark,
+    attribute_segment, merkle_root, segment_hash, segment_preimage,
 };
 use terrane_checkout::fs::{CheckoutError, execute_checkout, scan_directory};
 use terrane_checkout::model::ingest_root;
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::history::Commit;
 use terrane_core::ident::{format_digest, hex_decode, hex_encode, object_id, parse_digest};
-use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, decode_ref_op, encode_ref_op};
+use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
 use terrane_format::commit::{
     Ed25519StrictScheme, SignatureScheme, StoredCommit, commit_id, decode_commit, encode_commit,
@@ -514,11 +523,75 @@ async fn ensure_store_catalog_id(store: &FsStore) -> Result<Vec<u8>, String> {
     let encoded = fresh
         .encode()
         .map_err(|e| format!("encode STORE record: {e}"))?;
-    let _ = store
+    match store
         .create(&store_key, Bytes::from(encoded))
         .await
-        .map_err(|e| format!("create STORE record: {e}"))?;
-    Ok(fresh.catalog_id().to_vec())
+        .map_err(|e| format!("create STORE record: {e}"))?
+    {
+        CreateOutcome::Created { .. } => Ok(fresh.catalog_id().to_vec()),
+        CreateOutcome::Taken => {
+            let got = store
+                .get(&store_key)
+                .await
+                .map_err(|e| format!("re-read STORE record after race: {e}"))?
+                .ok_or_else(|| "STORE record missing after CreateOutcome::Taken".to_string())?;
+            let rec =
+                StoreRecord::decode(&got.value).map_err(|e| format!("decode STORE record: {e}"))?;
+            Ok(rec.catalog_id().to_vec())
+        }
+    }
+}
+
+async fn load_latest_manifest_async(
+    store: &FsStore,
+    domain: &Domain,
+    catalog_id: &[u8],
+) -> Result<Option<Manifest>, String> {
+    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
+    let snap_prefix = format!("{dom_str}/provenance/snapshots/");
+    let snap_entries = store
+        .list_prefix(&snap_prefix)
+        .await
+        .map_err(|e| format!("list snapshots `{snap_prefix}`: {e}"))?;
+    let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for entry in snap_entries {
+        if let Ok(CatalogKey::Snapshot {
+            domain: snap_dom,
+            epoch,
+            seq,
+        }) = CatalogKey::parse(&entry.key)
+            && &snap_dom == domain
+        {
+            snapshot_slots.insert((epoch, seq));
+        }
+    }
+
+    let manifest_prefix = format!("{dom_str}/manifests/");
+    let manifest_entries = store
+        .list_prefix(&manifest_prefix)
+        .await
+        .map_err(|e| format!("list manifests `{manifest_prefix}`: {e}"))?;
+    let mut keyed: Vec<(Vec<u8>, Manifest)> = Vec::new();
+    for entry in manifest_entries {
+        if matches!(
+            CatalogKey::parse(&entry.key),
+            Ok(CatalogKey::Manifest { .. })
+        ) && let Some(got) = store
+            .get(&entry.key)
+            .await
+            .map_err(|e| format!("read manifest `{}`: {e}", entry.key))?
+            && let Ok(m) = Manifest::decode(&got.value)
+        {
+            keyed.push((entry.key.into_bytes(), m));
+        }
+    }
+    Ok(resolve_latest_manifest_keyed(
+        catalog_id,
+        domain,
+        |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
+        None,
+        &keyed,
+    ))
 }
 
 async fn read_wal_head_async(
@@ -543,49 +616,7 @@ async fn read_wal_head_async(
             highest = Some((seq, entry.key));
         }
     }
-    if let Some((seq, key)) = highest {
-        let Some(got) = store
-            .get(&key)
-            .await
-            .map_err(|e| format!("read WAL segment `{key}`: {e}"))?
-        else {
-            return Err(format!("WAL segment `{key}` disappeared"));
-        };
-        let seg = WalSegment::decode(&got.value)
-            .map_err(|e| format!("decode WAL segment `{key}`: {e}"))?;
-        let prev_hash = segment_hash(&seg).map_err(|e| format!("hash WAL segment `{key}`: {e}"))?;
-        return Ok((seq.saturating_add(1), prev_hash));
-    }
-    Ok((1, GENESIS_HASH))
-}
 
-async fn resolve_ref_from_catalog(
-    store: &FsStore,
-    domain: &Domain,
-    ref_name: &RefName,
-) -> Result<Option<Digest>, String> {
-    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
-
-    let mut l1_records = Vec::new();
-    let manifest_prefix = format!("{dom_str}/manifests/");
-    let manifest_entries = store
-        .list_prefix(&manifest_prefix)
-        .await
-        .map_err(|e| format!("list manifests `{manifest_prefix}`: {e}"))?;
-    let mut keyed: Vec<(Vec<u8>, terrane_catalog::multimap::Manifest)> = Vec::new();
-    for entry in manifest_entries {
-        if matches!(
-            CatalogKey::parse(&entry.key),
-            Ok(CatalogKey::Manifest { .. })
-        ) && let Some(got) = store
-            .get(&entry.key)
-            .await
-            .map_err(|e| format!("read manifest `{}`: {e}", entry.key))?
-            && let Ok(m) = terrane_catalog::multimap::Manifest::decode(&got.value)
-        {
-            keyed.push((entry.key.into_bytes(), m));
-        }
-    }
     let store_key = StoreKey::Store
         .render()
         .map_err(|e| format!("render STORE key: {e}"))?;
@@ -599,40 +630,141 @@ async fn resolve_ref_from_catalog(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    let latest_manifest =
-        resolve_latest_manifest_keyed(&catalog_id, domain, |_| true, None, &keyed);
+    let latest_manifest = load_latest_manifest_async(store, domain, &catalog_id).await?;
+    let wm = latest_manifest
+        .as_ref()
+        .map_or(Watermark::EMPTY, |m| m.watermark_of(writer_id));
+
+    if let Some((seq, key)) = highest
+        && seq >= wm.seq
+    {
+        let Some(got) = store
+            .get(&key)
+            .await
+            .map_err(|e| format!("read WAL segment `{key}`: {e}"))?
+        else {
+            return Err(format!("WAL segment `{key}` disappeared"));
+        };
+        let seg = WalSegment::decode(&got.value)
+            .map_err(|e| format!("decode WAL segment `{key}`: {e}"))?;
+        let prev_hash = segment_hash(&seg).map_err(|e| format!("hash WAL segment `{key}`: {e}"))?;
+        return Ok((seq.saturating_add(1), prev_hash));
+    }
+    if wm.seq > 0 {
+        return Ok((wm.seq.saturating_add(1), wm.wal_hash));
+    }
+    Ok((1, GENESIS_HASH))
+}
+
+async fn resolve_ref_from_catalog(
+    store: &FsStore,
+    domain: &Domain,
+    ref_name: &RefName,
+) -> Result<Option<Digest>, String> {
+    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
+
+    let store_key = StoreKey::Store
+        .render()
+        .map_err(|e| format!("render STORE key: {e}"))?;
+    let catalog_id = match store
+        .get(&store_key)
+        .await
+        .map_err(|e| format!("read STORE: {e}"))?
+    {
+        Some(got) => StoreRecord::decode(&got.value)
+            .map(|r| r.catalog_id().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    // 1. Load global + domain recalls.
+    let mut recall_entries = Vec::new();
+    for prefix in [
+        "provenance/recalls/".to_owned(),
+        format!("{dom_str}/provenance/recalls/"),
+    ] {
+        let listed = store
+            .list_prefix(&prefix)
+            .await
+            .map_err(|e| format!("list recalls `{prefix}`: {e}"))?;
+        for entry in listed {
+            if let Some(got) = store
+                .get(&entry.key)
+                .await
+                .map_err(|e| format!("read recall `{}`: {e}", entry.key))?
+                && let Ok(re) = RecallEntry::decode(&got.value)
+            {
+                recall_entries.push(re);
+            }
+        }
+    }
+
+    // 2. Load & cryptographically verify latest accepted manifest + snapshot
+    //    recalls + hotcache/shards.
+    let mut l1_records = Vec::new();
+    let latest_manifest = load_latest_manifest_async(store, domain, &catalog_id).await?;
     if let Some(manifest) = &latest_manifest {
+        let snap_key = CatalogKey::Snapshot {
+            domain: domain.clone(),
+            epoch: manifest.compactor_epoch,
+            seq: manifest.seq,
+        }
+        .render()
+        .map_err(|e| format!("render snapshot key: {e}"))?;
+        if let Some(snap_got) = store
+            .get(&snap_key)
+            .await
+            .map_err(|e| format!("read snapshot `{snap_key}`: {e}"))?
+            && let Ok(snap) = Snapshot::decode(&snap_got.value)
+        {
+            recall_entries.extend(snap.recalls.entries);
+        }
+
         let hc_key = CatalogKey::Hotcache {
             domain: domain.clone(),
             digest: manifest.hotcache_hash,
         }
         .render()
         .map_err(|e| format!("render hotcache key: {e}"))?;
-        if let Some(got) = store
+        let got = store
             .get(&hc_key)
             .await
             .map_err(|e| format!("read hotcache `{hc_key}`: {e}"))?
-            && let Ok(hc) = Hotcache::decode(&got.value)
+            .ok_or_else(|| format!("manifest hotcache `{hc_key}` missing"))?;
+        let hc =
+            Hotcache::decode(&got.value).map_err(|e| format!("decode hotcache `{hc_key}`: {e}"))?;
+        if hotcache_digest(&hc).ok() != Some(manifest.hotcache_hash)
+            || hc.root != manifest.tree_root
+            || shard_tree_root(&hc.shards).ok() != Some(manifest.tree_root)
         {
-            for sh in &hc.shards {
-                let sh_key = CatalogKey::HotcacheShard {
-                    domain: domain.clone(),
-                    node_id: sh.node_id,
-                }
-                .render()
-                .map_err(|e| format!("render shard key: {e}"))?;
-                if let Some(sh_got) = store
-                    .get(&sh_key)
-                    .await
-                    .map_err(|e| format!("read shard `{sh_key}`: {e}"))?
-                    && let Ok(recs) = decode_shard(&sh_got.value)
-                {
-                    l1_records.extend(recs);
-                }
+            return Err(format!("manifest hotcache `{hc_key}` digest/root mismatch"));
+        }
+        for sh in &hc.shards {
+            let sh_key = CatalogKey::HotcacheShard {
+                domain: domain.clone(),
+                node_id: sh.node_id,
             }
+            .render()
+            .map_err(|e| format!("render shard key: {e}"))?;
+            let sh_got = store
+                .get(&sh_key)
+                .await
+                .map_err(|e| format!("read shard `{sh_key}`: {e}"))?
+                .ok_or_else(|| format!("hotcache shard `{sh_key}` missing"))?;
+            let recs =
+                decode_shard(&sh_got.value).map_err(|e| format!("decode shard `{sh_key}`: {e}"))?;
+            if shard_digest(&recs).ok() != Some(sh.node_id) {
+                return Err(format!("hotcache shard `{sh_key}` digest mismatch"));
+            }
+            l1_records.extend(recs);
         }
     }
 
+    let recalls = RecallSet {
+        entries: canonicalize_recalls(&recall_entries),
+    };
+
+    // 3. Scan & verify L0 WAL chains above each writer's watermark.
     let wal_prefix = format!("{dom_str}/wal/");
     let wal_entries = store
         .list_prefix(&wal_prefix)
@@ -652,10 +784,11 @@ async fn resolve_ref_from_catalog(
     for (writer, slots) in by_writer {
         let wm = latest_manifest
             .as_ref()
-            .map_or(0, |m| m.watermark_of(&writer).seq);
-        let mut expected_seq = wm.saturating_add(1);
+            .map_or(Watermark::EMPTY, |m| m.watermark_of(&writer));
+        let mut expected_seq = wm.seq.saturating_add(1);
+        let mut expected_prev_hash = wm.wal_hash;
         for (seq, (key, modified)) in slots {
-            if seq <= wm {
+            if seq <= wm.seq {
                 continue;
             }
             if seq != expected_seq {
@@ -671,12 +804,28 @@ async fn resolve_ref_from_catalog(
             let Ok(seg) = WalSegment::decode(&got.value) else {
                 break;
             };
+            let ok = seg.header.catalog_id == catalog_id
+                && &seg.header.domain == domain
+                && seg.header.writer_id == writer
+                && seg.header.seq == seq
+                && seg.header.prev_wal_hash == expected_prev_hash
+                && merkle_root(&seg.entries).ok() == Some(seg.header.segment_merkle_root)
+                && segment_preimage(&seg.header).is_ok_and(|pre| {
+                    Ed25519StrictScheme.verify(&seg.header.signer, &pre, &seg.header.signature)
+                });
+            if !ok {
+                break;
+            }
+            let Ok(next_hash) = segment_hash(&seg) else {
+                break;
+            };
             attributed.extend(attribute_segment(&PulledSegment {
                 key_seq: seq,
                 segment: seg,
                 server_created_at: modified,
             }));
             expected_seq = expected_seq.saturating_add(1);
+            expected_prev_hash = next_hash;
         }
     }
 
@@ -691,32 +840,155 @@ async fn resolve_ref_from_catalog(
         .map_err(|e| format!("overlay catalog records: {e}"))?;
     let target_key = ref_name.render().into_bytes();
 
-    let mut deleted: BTreeSet<Digest> = BTreeSet::new();
-    let mut advances: Vec<(u64, Digest, Digest)> = Vec::new();
+    // 4. Resolve ref via `Terrane.Refs` (enforcing recalls, tombstones before
+    //    `active_heads`, commit-DAG antichain, and first-wins tags).
+    let mut named: Vec<RefBinding> = Vec::new();
     for rec in &merged {
-        if rec.rkey.ns != REFS_NAMESPACE || rec.rkey.key != target_key {
-            continue;
+        if rec.rkey.ns == REFS_NAMESPACE
+            && rec.rkey.key == target_key
+            && let Ok(op) = decode_ref_op(&rec.val.metadata)
+        {
+            named.push(RefBinding {
+                name: ref_name.clone(),
+                op,
+                variant: sandbox_record_to_variant(rec),
+            });
         }
-        let ev = &rec.val;
-        if ev.kind != EntryKind::Live {
-            continue;
-        }
-        if let Ok(op) = decode_ref_op(&ev.metadata) {
-            match op {
-                RefOp::Advance { commit_id, .. } => {
-                    advances.push((ev.attested_at, rec.rkey.variant_id, commit_id));
-                }
-                RefOp::Delete { supersedes } => {
-                    for d in supersedes {
-                        deleted.insert(d);
+    }
+    if named.is_empty() {
+        return Ok(None);
+    }
+    if ref_name.space() == RefSpace::Tags {
+        let live: Vec<Variant> = named
+            .iter()
+            .filter(|b| {
+                matches!(b.op, RefOp::Advance { .. })
+                    && b.variant.kind == EntryKind::Live
+                    && !is_recalled(&recalls, &b.variant)
+            })
+            .map(|b| b.variant.clone())
+            .collect();
+        return Ok(pick_earliest_variant(&live).map(|v| v.content_id));
+    }
+
+    let ancestors = load_commit_ancestors_async(store, domain).await?;
+    let ancestors_of = |cid: &Digest| ancestors.get(cid).cloned().unwrap_or_default();
+    let tombstones: Vec<Variant> = named
+        .iter()
+        .filter(|b| b.variant.kind == EntryKind::Tombstone && !is_recalled(&recalls, &b.variant))
+        .map(|b| b.variant.clone())
+        .collect();
+    let filtered: Vec<RefBinding> = named
+        .into_iter()
+        .filter(|b| {
+            b.variant.kind != EntryKind::Live
+                || !tombstones
+                    .iter()
+                    .any(|t| tombstone_supersedes(t, &b.variant))
+        })
+        .collect();
+    let heads = active_heads(&ancestors_of, &recalls, &filtered);
+    Ok(heads.into_iter().find_map(|b| match b.op {
+        RefOp::Advance { commit_id, .. } => Some(commit_id),
+        RefOp::Delete { .. } => None,
+    }))
+}
+
+fn sandbox_record_to_variant(rec: &Record) -> Variant {
+    Variant {
+        ns: rec.rkey.ns.clone(),
+        key: rec.rkey.key.clone(),
+        variant_id: rec.rkey.variant_id,
+        content_id: rec.val.content_id,
+        unsigned_payload_hash: rec.val.unsigned_payload_hash,
+        writer_token_id: rec.val.writer_token_id,
+        raw_signature: Vec::new(),
+        labels: rec
+            .val
+            .origin_claims
+            .iter()
+            .map(|(k, v)| ScopedLabel::new(TrustScope::Origin, k.clone(), v.clone()))
+            .collect(),
+        attested_at: rec.val.attested_at,
+        metadata: rec.val.metadata.clone(),
+        kind: rec.val.kind,
+    }
+}
+
+async fn load_commit_ancestors_async(
+    store: &FsStore,
+    domain: &Domain,
+) -> Result<BTreeMap<Digest, Vec<Digest>>, String> {
+    let codec = HardenedZstdCodec::default();
+    let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+    let mut search_domains = vec![domain.clone()];
+    if *domain != Domain::Public {
+        search_domains.push(Domain::Public);
+    }
+    for dom in &search_domains {
+        let dom_str = dom.render().map_err(|e| format!("render domain: {e}"))?;
+        let prefix = format!("{dom_str}/packs/");
+        let entries = store
+            .list_prefix(&prefix)
+            .await
+            .map_err(|e| format!("list packs `{prefix}`: {e}"))?;
+        for entry in entries {
+            if !entry.key.ends_with(".pack") {
+                continue;
+            }
+            if let Some(got) = store
+                .get(&entry.key)
+                .await
+                .map_err(|e| format!("read pack `{}`: {e}", entry.key))?
+                && let Ok(frames) = PackScanner::scan(&got.value)
+            {
+                for frame in frames {
+                    if frame.kind != Kind::Commit {
+                        continue;
+                    }
+                    let raw = match frame.codec {
+                        PackCodec::Raw => frame.stored,
+                        PackCodec::Zstd => {
+                            let Ok(d) = codec
+                                .decompress_bounded(&frame.stored, max_decompressed(Kind::Commit))
+                            else {
+                                continue;
+                            };
+                            d
+                        }
+                    };
+                    if object_id(Kind::Commit, &raw) == frame.id
+                        && let Ok(c) = decode_commit(&raw)
+                    {
+                        parents_map.insert(frame.id, c.parents);
                     }
                 }
             }
         }
     }
-    advances.retain(|(_, _, cid)| !deleted.contains(cid));
-    advances.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
-    Ok(advances.first().map(|(_, _, cid)| *cid))
+    let mut out = BTreeMap::new();
+    for &cid in parents_map.keys() {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(ps) = parents_map.get(&cid) {
+            for &p in ps {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(ps) = parents_map.get(&cur) {
+                for &p in ps {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        out.insert(cid, visited.into_iter().collect());
+    }
+    Ok(out)
 }
 
 async fn write_pack_and_index_async(
@@ -1169,10 +1441,10 @@ fn collect_sealed_file_ids(
     match node {
         Node::File { content, .. } => {
             let key = content_ref_key(content);
-            if !out.contains_key(&key) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(key) {
                 let bytes = read_file(|id| objects.get(id).cloned(), content)
                     .map_err(|e| format!("read Terrane file content for sealing: {e}"))?;
-                out.insert(key, file_id(&bytes));
+                slot.insert(file_id(&bytes));
             }
             Ok(())
         }

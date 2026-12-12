@@ -253,8 +253,11 @@ impl DomainCatalog {
     }
 
     /// Inserts a newly accepted WAL segment into `writer`'s L0 inbox
-    /// (`DomainCatalog.insertWal`).
+    /// (`DomainCatalog.insertWal`), deduplicating identical `(key_seq, segment_hash)`
+    /// entries by retaining the earliest `server_created_at` so concurrent
+    /// local apply and background store refresh never create duplicate slots.
     pub fn insert_wal(&mut self, writer: Vec<u8>, seq: u64, now: u64, segment: WalSegment) {
+        let new_hash = segment_hash(&segment).ok();
         let obj = ListedWalObject {
             key_seq: seq,
             parsed: Some(PulledSegment {
@@ -264,7 +267,20 @@ impl DomainCatalog {
             }),
         };
         if let Some((_, existing)) = self.wals.iter_mut().find(|(w, _)| w == &writer) {
-            existing.insert(0, obj);
+            if let Some(prev) = existing.iter_mut().find(|e| {
+                e.key_seq == seq
+                    && new_hash.is_some()
+                    && e.parsed
+                        .as_ref()
+                        .and_then(|p| segment_hash(&p.segment).ok())
+                        == new_hash
+            }) {
+                if let Some(prev_ps) = prev.parsed.as_mut() {
+                    prev_ps.server_created_at = prev_ps.server_created_at.min(now);
+                }
+            } else {
+                existing.insert(0, obj);
+            }
         } else {
             self.wals.insert(0, (writer, vec![obj]));
         }
@@ -919,6 +935,11 @@ pub trait GatewayReader {
     /// Returns store-wide permanent recalls (including active `.tokenId` caller revocations).
     fn global_recalls(&self) -> RecallSet {
         RecallSet::empty()
+    }
+
+    /// Returns the maximum page size enforced on `CatalogScan` requests.
+    fn max_scan_limit(&self) -> u64 {
+        u64::MAX
     }
 }
 
