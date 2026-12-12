@@ -42,6 +42,14 @@ environment are derived from those lists.
 `lib/derivations/mk-derivation.nix` (re-exported via `lib/derivations.nix`)
 implements `mkDerivation`, which runs the declared phases under the stdenv's
 shell and `PATH`. `pkgs/build-support/_language-builders.nix` (wired into
-`pkgs/default.nix`) layers the language builders on top of it: `mkCargoPackage`
-and its artifact and test variants, `mkGoPackage`, `mkBazelPackage`,
-`mkAutotoolsPackage`, `mkCmakePackage`, `mkMesonPackage`, and `mkPythonPackage`.
+`pkgs/default.nix`) is a thin composition facade that re-exports the focused
+language builders under `pkgs/build-support/_builders/`:
+
+- `pkgs/build-support/_builders/cargo.nix` — `fetchCargoDeps`, `fetchCargoVendor`, `mkCargoPackage`, `mkAosCargoPackage`, `mkCargoArtifacts`, and `mkCargoNextestCheck`
+- `pkgs/build-support/_builders/go.nix` — `fetchGoModules` and `mkGoPackage`
+- `pkgs/build-support/_builders/bazel.nix` — `fetchBazelDeps` and `mkBazelPackage`
+- `pkgs/build-support/_builders/autotools.nix` — `mkAutotoolsPackage`
+- `pkgs/build-support/_builders/cmake.nix` — `mkCmakePackage`
+- `pkgs/build-support/_builders/meson.nix` — `mkMesonPackage`
+- `pkgs/build-support/_builders/python.nix` — `mkPythonPackage`
+- Shared helpers in `pkgs/build-support/_builders/_common.nix`, `_cc-for-build.nix`, `_cargo-build-linker.nix`, and `_cross-introspection.nix`

@@ -8,7 +8,6 @@ make an ambient store inventory authoritative at execution time.
 from __future__ import annotations
 
 import hashlib
-import json
 from pathlib import Path
 import re
 import stat
@@ -19,12 +18,11 @@ _SUPPORT_ROOT = Path(__file__).resolve().parent
 if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
-try:
-    from aos_qualification.common import read_unique_json as _read_unique_json
-    from aos_qualification.common import unique_object as _common_unique_object
-except ModuleNotFoundError:
-    _read_unique_json = None
-    _common_unique_object = None
+from aos_qualification.common import (
+    canonical,
+    read_unique_json as _read_unique_json,
+    unique_object as _common_unique_object,
+)
 
 
 STORE_LOCATOR = re.compile(r"^(/nix/store/[0123456789abcdfghijklmnpqrsvwxyz]{32}-[A-Za-z0-9+._?=-]+)(/[^\x00]*)?$")
@@ -42,40 +40,24 @@ def store_root(locator: str) -> str:
 
 def unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     """Rejects repeated JSON object keys instead of silently replacing evidence."""
-    if _common_unique_object is not None:
-        return _common_unique_object(
-            pairs,
-            error_type=ValueError,
-            label="fixture document",
-            duplicate_message="fixture document repeats an object key",
-        )
-    document = {}
-    for key, value in pairs:
-        if key in document:
-            raise ValueError("fixture document repeats an object key")
-        document[key] = value
-    return document
+    return _common_unique_object(
+        pairs,
+        error_type=ValueError,
+        label="fixture document",
+        duplicate_message="fixture document repeats an object key",
+    )
 
 
 def read_document(path: Path) -> Any:
     """Reads one bounded regular fixture document without following a symlink."""
-    if _read_unique_json is not None:
-        return _read_unique_json(
-            path,
-            label="fixture document",
-            max_bytes=DOCUMENT_LIMIT,
-            error_type=ValueError,
-            no_follow_symlink=True,
-            duplicate_message="fixture document repeats an object key",
-        )
-    metadata = path.lstat()
-    if not stat.S_ISREG(metadata.st_mode) or metadata.st_size > DOCUMENT_LIMIT:
-        raise ValueError("fixture document is not a bounded regular file")
-    with path.open("rb") as source:
-        contents = source.read(DOCUMENT_LIMIT + 1)
-    if len(contents) > DOCUMENT_LIMIT:
-        raise ValueError("fixture document exceeds its read bound")
-    return json.loads(contents, object_pairs_hook=unique_object)
+    return _read_unique_json(
+        path,
+        label="fixture document",
+        max_bytes=DOCUMENT_LIMIT,
+        error_type=ValueError,
+        no_follow_symlink=True,
+        duplicate_message="fixture document repeats an object key",
+    )
 
 
 def file_commitment(path: Path, limit: int) -> dict[str, Any]:
@@ -169,7 +151,7 @@ def main() -> None:
     if len(sys.argv) != 3:
         raise ValueError("usage: qualification-fixture-commitments.py INPUT OUTPUT")
     registry = commit_registry(read_document(Path(sys.argv[1])))
-    Path(sys.argv[2]).write_bytes(json.dumps(registry, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+    Path(sys.argv[2]).write_bytes(canonical(registry))
 
 
 if __name__ == "__main__":

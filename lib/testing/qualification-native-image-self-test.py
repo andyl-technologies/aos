@@ -1,6 +1,5 @@
 """Checks image byte custody and native bundle admission without a guest."""
 
-import hashlib
 import importlib.util
 import json
 import sys
@@ -12,17 +11,13 @@ _SUPPORT_ROOT = Path(__file__).resolve().parent
 if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
-from aos_qualification.common import canonical as _common_canonical
+from aos_qualification.common import canonical_ascii as canonical, sha256_bytes
 
 specification = importlib.util.spec_from_file_location("native_image", Path(sys.argv[1]))
 if specification is None or specification.loader is None:
     raise RuntimeError("cannot load native image validation")
 NATIVE = importlib.util.module_from_spec(specification)
 specification.loader.exec_module(NATIVE)
-
-
-def canonical(value):
-    return _common_canonical(value, ensure_ascii=True)
 
 
 class NativeImageTests(unittest.TestCase):
@@ -68,7 +63,7 @@ class NativeImageTests(unittest.TestCase):
             "installed.json": installed,
         }.items()}
         self.documents["admission-sha256"] = (
-            "sha256:" + hashlib.sha256(self.documents["admission.json"]).hexdigest() + "\n"
+            sha256_bytes(self.documents["admission.json"]) + "\n"
         ).encode()
         self.files = self.facts()
 
@@ -76,7 +71,7 @@ class NativeImageTests(unittest.TestCase):
         purposes = NATIVE.BUNDLE_FILES | {"installed.json": "installed"}
         return {"host-" + purposes[name]: {
             "size_bytes": len(contents),
-            "sha256": "sha256:" + hashlib.sha256(contents).hexdigest(),
+            "sha256": sha256_bytes(contents),
         } for name, contents in self.documents.items()}
 
     def validate(self):

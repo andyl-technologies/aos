@@ -94,22 +94,18 @@ never falls back to another registry. Portable registry discovery uses the
 configured trust anchors and the selected registry's committed/client cache
 chain, and rejects failed signature, freshness, or continuity checks.
 
-`download` resumes the image NAR from the registry's CDN cache, verifies its
-signed NAR identity, extracts the single regular-file output, and verifies the
-signed disk byte size and SHA-256 before placing the final file. Omit
-`--output` to use the useful filename from signed release metadata. Use
-`--no-resume` to restart a partial transfer. Existing final files are never
-overwritten.
-
-Downloads resume an existing hidden partial file with an HTTP range request.
-The command enforces the signed size and SHA-256 before atomically installing
-the final file; verification cannot be disabled. A partial identity file binds
-resume state to its release, architecture, format, size, and hash so reusing an
-output name for another image fails before additional bytes transfer.
-`--no-resume` restarts the partial download. With no `--output`, the signed
-useful filename is used. Transient failures retry three times by default; use
-`--retries` to change that limit. An interrupted download reports the retained
-partial path and exits with status 130.
+`download` fetches or resumes the image NAR from the registry's CDN cache using
+a hidden partial file and HTTP range requests. A partial identity file binds
+resume state to the release, architecture, format, size, and hash so reusing an
+output name for another image fails before additional bytes transfer. Once
+complete, `download` verifies the signed NAR identity, extracts the single
+regular-file output, and enforces the signed disk byte size and SHA-256 before
+atomically installing the final file; verification cannot be disabled, and
+existing final files are never overwritten. Omit `--output` to use the useful
+filename from signed release metadata, pass `--no-resume` to restart a partial
+transfer, and pass `--retries` to adjust the default limit of three retries for
+transient failures. An interrupted download reports the retained partial path
+and exits with status 130.
 
 All three subcommands support the global JSON output mode:
 
@@ -196,7 +192,8 @@ and `aos vm rm` deletes a stopped VM's persistent disk and firmware state.
 | `aos container` | OCI image built from AOS package modules | Baked at build time via `pkgs.ociTools`, runtime mounts/env | Shipping services to container registries and external OCI runtimes |
 | `aos sandbox` | Single-host `systemd-nspawn` user/network/mount namespaces + XFS project quota | Shared `pkgs.mkSandboxBase` root tree, live `aos sandbox config`, `credential.deliver`, `store install` (`apm`/Nix), Terrane bases/snapshots | Fast isolated dev environments, untrusted builds, snapshots/forks, and agent tasks |
 
-For the full sandbox workflow, run `aos sandbox <command> --help` or read
+For the full container workflow, read [OCI containers](containers.md). For the
+full sandbox workflow, run `aos sandbox <command> --help` or read
 [Local sandboxes](sandbox.md). Both `aos --json sandbox <command>` and
 `aos sandbox <command> --json` emit machine-readable JSON.
 

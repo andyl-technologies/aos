@@ -114,8 +114,10 @@ buckets stay untouched on `1.0.0`.
 
 `apm` merges `registries.d/<name>.toml` across `/etc/apm`, `/var/lib/apm/config`,
 and (user scope) `~/.config/apm` (`ProfileScope::config_layers` in
-`crates/registry/aos-registry-client/src/types.rs`). At most one tracking field
-may be set (`TrackingMode` in
+`crates/registry/aos-registry-client/src/types/mod.rs`). At most one tracking
+field may be set (`TrackingMode` in
+`crates/registry/aos-registry-format/src/consumer/state.rs`, parsed by
+`tracking_mode` in
 `crates/registry/aos-registry-format/src/consumer/config.rs`):
 
 | Config field | `TrackingMode` | Behavior |

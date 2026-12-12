@@ -32,6 +32,12 @@ def canonical(
     return encoded
 
 
+def canonical_ascii(value: Any, *, trailing_newline: bool = False) -> bytes:
+    """Encodes a value in ASCII-escaped canonical JSON form."""
+
+    return canonical(value, ensure_ascii=True, trailing_newline=trailing_newline)
+
+
 def sha256_bytes(data: bytes) -> str:
     """Computes a ``sha256:``-prefixed SHA-256 digest of raw bytes."""
 
@@ -55,6 +61,16 @@ def raw_hex_digest(
     ).hexdigest()
 
 
+def ascii_hex_digest(value: Any, *, trailing_newline: bool = False) -> str:
+    """Computes a lowercase hex SHA-256 digest of ASCII canonical JSON bytes."""
+
+    return raw_hex_digest(
+        value,
+        ensure_ascii=True,
+        trailing_newline=trailing_newline,
+    )
+
+
 def raw_digest(value: Any) -> str:
     """Computes a raw canonical SHA-256 identity prefixed with ``sha256:``."""
 
@@ -69,6 +85,26 @@ def digest(domain: str, value: Any) -> str:
     hashed.update(b"\0")
     hashed.update(canonical(value))
     return "sha256:" + hashed.hexdigest()
+
+
+def strict_canonical(value: Any) -> bytes:
+    """Validates integer-only I-JSON constraints and encodes canonical JSON."""
+
+    validate_json_value(value)
+    return canonical(value)
+
+
+def strict_digest(domain: str, value: Any) -> str:
+    """Validates integer-only I-JSON constraints and computes a domain digest."""
+
+    validate_json_value(value)
+    return digest(domain, value)
+
+
+def write_strict_canonical(path: pathlib.Path, value: Any) -> None:
+    """Writes validated canonical JSON with a trailing newline."""
+
+    path.write_bytes(strict_canonical(value) + b"\n")
 
 
 def unique_object(

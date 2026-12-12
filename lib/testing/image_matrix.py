@@ -8,7 +8,7 @@ rejects missing cells, mismatched identities, and incomplete security checks.
 from __future__ import annotations
 
 import argparse
-import hashlib
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -22,9 +22,9 @@ if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in 
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
 from aos_qualification.common import (
-    canonical as _common_canonical,
+    ascii_hex_digest,
+    canonical_ascii,
     hash_file,
-    raw_hex_digest,
     read_json,
     run as _common_run,
 )
@@ -55,16 +55,8 @@ def require(condition: bool, message: str) -> None:
         raise MatrixError(message)
 
 
-def canonical(value: Any) -> bytes:
-    """Serializes evidence deterministically."""
-
-    return _common_canonical(value, ensure_ascii=True, trailing_newline=True)
-
-
-def digest(value: Any) -> str:
-    """Identifies a structured input without relying on dictionary ordering."""
-
-    return raw_hex_digest(value, ensure_ascii=True, trailing_newline=True)
+canonical = partial(canonical_ascii, trailing_newline=True)
+digest = partial(ascii_hex_digest, trailing_newline=True)
 
 
 def is_sha256(value: Any) -> bool:
