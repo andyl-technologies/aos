@@ -673,6 +673,11 @@ pub async fn fetch_with_verified_graph(
 /// Tries the ssh-agent for the requested username, falling back to the
 /// default key. `git://` and `http(s)://` never invoke this. Username/password
 /// (HTTP basic) and default-credential requests are declined.
+///
+/// # Errors
+///
+/// Returns a [`git2::Error`] if `allowed` does not permit SSH agent or username
+/// credentials, or if libgit2 cannot construct the requested credential.
 pub fn credentials(
     _url: &str,
     username: Option<&str>,
@@ -692,6 +697,11 @@ pub fn credentials(
 
 /// Local refs the smart fetch writes; re-exported for the dumb-HTTP path so
 /// both transports land fetched refs in the same place.
+///
+/// # Errors
+///
+/// Returns an error if `repo_dir` cannot be opened, `oid_hex` does not resolve
+/// to an object ID in the repository, or creating or updating `refname` fails.
 pub fn set_reference(repo_dir: &Path, refname: &str, oid_hex: &str) -> Result<()> {
     let repo = open(repo_dir)?;
     let oid = resolve_oid(&repo, oid_hex)?;

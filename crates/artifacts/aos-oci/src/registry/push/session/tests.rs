@@ -60,26 +60,19 @@ fn test_client_and_ref() -> (RegistryClient, RegistryReference, Descriptor) {
 }
 
 async fn raw_head_response(headers: &str) -> reqwest::Response {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
+    use aos_http::test_server::TestHttpServer;
 
-    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-    let addr = listener.local_addr().expect("addr");
     let raw = format!("HTTP/1.1 200 OK\r\n{headers}Connection: close\r\n\r\n");
-    tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.expect("accept");
-        let mut buf = [0_u8; 2048];
-        let _ = stream.read(&mut buf).await;
-        let _ = stream.write_all(raw.as_bytes()).await;
-        let _ = stream.shutdown().await;
-    });
+    let server = TestHttpServer::serve_raw_once(raw)
+        .await
+        .expect("start raw HEAD server");
 
     let client = reqwest::Client::builder()
         .no_proxy()
         .build()
         .expect("client");
     client
-        .head(format!("http://{addr}/v2/repo/blobs/sha256:0"))
+        .head(server.url("/v2/repo/blobs/sha256:0"))
         .send()
         .await
         .expect("send head")

@@ -17,7 +17,6 @@ COMMON_DEPS = [
     "//crates/core/aos-archive:aos_archive_full",
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-fs:aos_fs",
-    "//crates/core/aos-http:aos_http",
     "//crates/core/aos-sshsig:aos_sshsig",
     "//crates/hub/aos-hub-api:aos_hub_api",
     "//crates/hub/aos-hub-client:aos_hub_client",
@@ -47,7 +46,9 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = COMMON_DEPS,
+    deps = COMMON_DEPS + [
+        "//crates/core/aos-http:aos_http",
+    ],
 )
 
 rust_library(
@@ -60,14 +61,19 @@ rust_library(
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
+        "//crates/core/aos-http:aos_http",
         "@aos_crates//:axum",
     ],
 )
 
 rust_test(
     name = "aos_oci_test",
-    crate = ":aos_oci",
-    deps = [
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + [
+        "//crates/core/aos-http:aos_http_test_support",
         "@aos_crates//:axum",
         "@aos_crates//:ed25519-dalek",
         "@aos_crates//:flate2",

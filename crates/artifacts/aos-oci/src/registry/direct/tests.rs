@@ -2,9 +2,9 @@
 
 use std::sync::Mutex;
 
+use aos_http::test_server::{CapturedRequest, TestHttpServer, TestResponse};
 use aos_transfer::direct_upload::ProviderOptions;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-use tokio::net::TcpListener;
+use tokio::io::AsyncWriteExt as _;
 
 use super::*;
 
@@ -13,12 +13,12 @@ const SCOPE: &str = "repository:aos:pull,push";
 #[tokio::test]
 async fn unsupported_platform_policy_probes_metadata_and_never_admits_direct_marker() {
     for marker in [None, Some("0"), Some("1"), Some("unknown")] {
-        let server = Server::start(|_| {
+        let server = Server::start(move |_| {
             let reply = Reply::status(404);
             vec![match marker {
-                Some(marker) => reply.header(&format!(
-                    "Aos-Direct-Upload: {marker}\r\nAos-Registry-Id: registry\r\n"
-                )),
+                Some(marker) => reply
+                    .header("Aos-Direct-Upload", marker)
+                    .header("Aos-Registry-Id", "registry"),
                 None => reply,
             }]
         })
@@ -35,15 +35,16 @@ async fn unsupported_platform_policy_probes_metadata_and_never_admits_direct_mar
         assert_eq!(result.is_ok(), marker.is_none());
         let requests = server.requests();
         assert_eq!(requests.len(), 1);
-        assert!(requests[0].starts_with("HEAD /v2/aos/blobs/"));
-        assert!(requests[0].ends_with("\r\n\r\n"));
-        assert!(!requests.iter().any(|request| request.starts_with("POST ")));
+        assert_eq!(requests[0].method, "HEAD");
+        assert!(requests[0].target.starts_with("/v2/aos/blobs/"));
+        assert!(requests[0].body.is_empty());
+        assert!(!requests.iter().any(|request| request.method == "POST"));
     }
 }
 
 struct Reply {
     status: u16,
-    headers: String,
+    headers: Vec<(String, String)>,
     body: Vec<u8>,
     reset: bool,
     before: Option<Box<dyn FnOnce() + Send>>,
@@ -53,7 +54,7 @@ impl Reply {
     fn status(status: u16) -> Self {
         Self {
             status,
-            headers: String::new(),
+            headers: Vec::new(),
             body: Vec::new(),
             reset: false,
             before: None,
@@ -67,73 +68,63 @@ impl Reply {
         }
     }
 
-    fn header(mut self, value: &str) -> Self {
-        self.headers.push_str(value);
+    fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
         self
+    }
+
+    fn into_test_response(self) -> TestResponse {
+        let mut response = TestResponse::status(self.status, "Fixture", self.body)
+            .with_header("Content-Type", "application/json");
+        for (name, value) in self.headers {
+            response = response.with_header(name, value);
+        }
+        response
     }
 }
 
 struct Server {
     origin: String,
-    requests: Arc<Mutex<Vec<Vec<u8>>>>,
-    task: tokio::task::JoinHandle<()>,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    _server: TestHttpServer,
 }
 
 impl Server {
     async fn start(replies: impl FnOnce(&str) -> Vec<Reply>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let origin = format!("http://{}/", listener.local_addr().unwrap());
-        let replies = replies(&origin);
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let observed = requests.clone();
-        let task = tokio::spawn(async move {
-            for mut reply in replies {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut request = Vec::new();
-                loop {
-                    let mut buffer = [0; 4096];
-                    let size = stream.read(&mut buffer).await.unwrap();
-                    assert!(size > 0);
-                    request.extend_from_slice(&buffer[..size]);
-                    assert!(request.len() <= 4 * 1024 * 1024 + 8192);
-                    if let Some(end) = request.windows(4).position(|v| v == b"\r\n\r\n") {
-                        let headers = std::str::from_utf8(&request[..end])
-                            .unwrap()
-                            .to_ascii_lowercase();
-                        let length: usize = headers
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length: "))
-                            .unwrap_or("0")
-                            .parse()
-                            .unwrap();
-                        if request.len() >= end + 4 + length {
-                            break;
-                        }
+        let observed = Arc::clone(&requests);
+
+        let server = TestHttpServer::serve_scripted(
+            move |addr| {
+                let origin = format!("http://{addr}/");
+                replies(&origin)
+            },
+            move |mut reply, request, mut stream| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    observed.lock().unwrap().push(request);
+                    if let Some(before) = reply.before.take() {
+                        before();
                     }
+                    if reply.reset {
+                        rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO))
+                            .unwrap();
+                        return;
+                    }
+                    let wire = reply.into_test_response().into_bytes();
+                    stream.write_all(&wire).await.unwrap();
+                    let _ = stream.shutdown().await;
                 }
-                observed.lock().unwrap().push(request);
-                if let Some(before) = reply.before.take() {
-                    before();
-                }
-                if reply.reset {
-                    #[allow(deprecated)]
-                    stream.set_linger(Some(Duration::ZERO)).unwrap();
-                    continue;
-                }
-                let header = format!(
-                    "HTTP/1.1 {} Fixture\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n{}\r\n",
-                    reply.status,
-                    reply.body.len(),
-                    reply.headers
-                );
-                stream.write_all(header.as_bytes()).await.unwrap();
-                stream.write_all(&reply.body).await.unwrap();
-            }
-        });
+            },
+        )
+        .await
+        .unwrap();
+
+        let origin = format!("{}/", server.base_url());
         Self {
             origin,
             requests,
-            task,
+            _server: server,
         }
     }
 
@@ -150,19 +141,8 @@ impl Server {
         (client, reference)
     }
 
-    fn requests(&self) -> Vec<String> {
-        self.requests
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|v| String::from_utf8(v.clone()).unwrap())
-            .collect()
-    }
-}
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.task.abort();
+    fn requests(&self) -> Vec<CapturedRequest> {
+        self.requests.lock().unwrap().clone()
     }
 }
 
@@ -297,7 +277,7 @@ async fn lost_allocation_reply_restart_replays_original_bodyless_uri_and_owner()
                 reset: true,
                 ..Reply::status(202)
             },
-            Reply::status(202).header("Docker-Upload-UUID: retained-upload\r\n"),
+            Reply::status(202).header("Docker-Upload-UUID", "retained-upload"),
         ]
     })
     .await;
@@ -314,17 +294,19 @@ async fn lost_allocation_reply_restart_replays_original_bodyless_uri_and_owner()
             .unwrap();
     let descriptor = descriptor();
 
-    assert!(allocate(
-        &client,
-        &reference,
-        &descriptor,
-        SCOPE,
-        &coordinator,
-        &authority,
-        &CancellationToken::new()
-    )
-    .await
-    .is_err());
+    assert!(
+        allocate(
+            &client,
+            &reference,
+            &descriptor,
+            SCOPE,
+            &coordinator,
+            &authority,
+            &CancellationToken::new()
+        )
+        .await
+        .is_err()
+    );
     let before = coordinator
         .prepare_oci_allocation(&descriptor.digest.encoded(), descriptor.size)
         .await
@@ -370,16 +352,22 @@ async fn lost_allocation_reply_restart_replays_original_bodyless_uri_and_owner()
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
-    let uri = requests[0].lines().next().unwrap();
-    assert!(uri.starts_with("POST /v2/aos/blobs/uploads/?digest=sha256%3A"));
-    assert!(uri.contains(&format!(
+    assert_eq!(requests[0].method, "POST");
+    assert!(
+        requests[0]
+            .target
+            .starts_with("/v2/aos/blobs/uploads/?digest=sha256%3A")
+    );
+    assert!(requests[0].target.contains(&format!(
         "&size=14&aos_operation_id={}",
         before.operation_id
     )));
-    assert!(requests[0].contains("content-length: 0\r\n"));
-    assert!(requests
-        .iter()
-        .all(|r| r.ends_with("\r\n\r\n") && !r.contains("private-object")));
+    assert_eq!(requests[0].header("content-length"), Some("0"));
+    assert!(
+        requests
+            .iter()
+            .all(|r| r.body.is_empty() && !r.body_text().contains("private-object"))
+    );
 }
 
 #[tokio::test]
@@ -389,8 +377,9 @@ async fn concurrent_shared_token_drift_never_replaces_proved_allocator_bearer() 
     changed.principal_id = "aa".repeat(32);
     let installed = Arc::new(Mutex::new(None::<RegistryClient>));
     let replacement = installed.clone();
-    let server = Server::start(|_| {
-        let mut proved = Reply::capabilities(&caps);
+    let caps_for_server = caps.clone();
+    let server = Server::start(move |_| {
+        let mut proved = Reply::capabilities(&caps_for_server);
         proved.before = Some(Box::new(move || {
             replacement
                 .lock()
@@ -437,19 +426,28 @@ async fn concurrent_shared_token_drift_never_replaces_proved_allocator_bearer() 
             .status(),
         StatusCode::ACCEPTED
     );
-    assert!(authority
-        .post(&client, url, &CancellationToken::new())
-        .await
-        .is_err());
+    assert!(
+        authority
+            .post(&client, url, &CancellationToken::new())
+            .await
+            .is_err()
+    );
     let requests = server.requests();
     assert_eq!(requests.len(), 5);
-    assert!(requests[2].starts_with("POST /v2/aos/blobs/uploads/"));
-    assert!(requests[2].contains("authorization: Bearer renewed-same-actor-token\r\n"));
-    assert!(!requests[2].contains("different-actor-token"));
+    assert_eq!(requests[2].method, "POST");
+    assert!(requests[2].target.starts_with("/v2/aos/blobs/uploads/"));
+    assert_eq!(
+        requests[2].header("authorization"),
+        Some("Bearer renewed-same-actor-token")
+    );
+    assert_ne!(
+        requests[2].header("authorization"),
+        Some("Bearer different-actor-token")
+    );
     assert_eq!(
         requests
             .iter()
-            .filter(|r| r.starts_with("POST /v2/"))
+            .filter(|r| r.method == "POST" && r.target.starts_with("/v2/"))
             .count(),
         1
     );
@@ -458,14 +456,23 @@ async fn concurrent_shared_token_drift_never_replaces_proved_allocator_bearer() 
 #[tokio::test]
 async fn denied_allocator_reproves_original_actor_then_replays_identical_uri() {
     let caps = capabilities();
-    let server = Server::start(|origin| {
-        let challenge = format!("WWW-Authenticate: Bearer realm=\"{origin}token\",service=\"registry\",scope=\"{SCOPE}\"\r\n");
+    let caps_for_server = caps.clone();
+    let server = Server::start(move |origin| {
+        let challenge =
+            format!("Bearer realm=\"{origin}token\",service=\"registry\",scope=\"{SCOPE}\"");
         vec![
-            Reply::status(401), Reply::status(401).header(&challenge),
-            Reply { body: br#"{"token":"renewed-oci-token"}"#.to_vec(), ..Reply::status(200) },
-            Reply::status(404), Reply::capabilities(&caps), Reply::status(202),
+            Reply::status(401),
+            Reply::status(401).header("WWW-Authenticate", challenge),
+            Reply {
+                body: br#"{"token":"renewed-oci-token"}"#.to_vec(),
+                ..Reply::status(200)
+            },
+            Reply::status(404),
+            Reply::capabilities(&caps_for_server),
+            Reply::status(202),
         ]
-    }).await;
+    })
+    .await;
     let (client, _) = server.client();
     let authority = authority(&client, caps);
     let url = client
@@ -486,18 +493,29 @@ async fn denied_allocator_reproves_original_actor_then_replays_identical_uri() {
     );
     let requests = server.requests();
     assert_eq!(requests.len(), 6);
-    assert_eq!(requests[0].lines().next(), requests[5].lines().next());
-    assert!(requests[0].contains("authorization: Bearer original-oci-token\r\n"));
-    assert!(requests[4].contains("authorization: Bearer renewed-oci-token\r\n"));
-    assert!(requests[5].contains("authorization: Bearer renewed-oci-token\r\n"));
-    assert!(requests[0].ends_with("\r\n\r\n") && requests[5].ends_with("\r\n\r\n"));
+    assert_eq!(requests[0].request_line(), requests[5].request_line());
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer original-oci-token")
+    );
+    assert_eq!(
+        requests[4].header("authorization"),
+        Some("Bearer renewed-oci-token")
+    );
+    assert_eq!(
+        requests[5].header("authorization"),
+        Some("Bearer renewed-oci-token")
+    );
+    assert!(requests[0].body.is_empty() && requests[5].body.is_empty());
 }
 
 #[tokio::test]
 async fn positive_readiness_unavailable_capabilities_never_sends_legacy_bytes() {
     let server = Server::start(|_| {
         vec![
-            Reply::status(404).header("Aos-Direct-Upload: 1\r\nAos-Registry-Id: registry\r\n"),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
             Reply::status(404),
             Reply::status(503),
         ]
@@ -514,11 +532,19 @@ async fn positive_readiness_unavailable_capabilities_never_sends_legacy_bytes() 
     );
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
-    assert!(requests[..2].iter().all(|r| r.starts_with("HEAD /v2/")));
-    assert!(requests[2].starts_with("POST /aos.hub.v1.DirectUploadService/GetCapabilities "));
-    assert!(requests.iter().all(|r| !r.starts_with("PATCH ")
-        && !r.starts_with("PUT ")
-        && !r.contains("private-object")));
+    assert!(
+        requests[..2]
+            .iter()
+            .all(|r| r.method == "HEAD" && r.target.starts_with("/v2/"))
+    );
+    assert_eq!(requests[2].method, "POST");
+    assert_eq!(
+        requests[2].target,
+        "/aos.hub.v1.DirectUploadService/GetCapabilities"
+    );
+    assert!(requests.iter().all(|r| r.method != "PATCH"
+        && r.method != "PUT"
+        && !r.body_text().contains("private-object")));
 }
 
 #[tokio::test]
@@ -526,11 +552,16 @@ async fn readiness_is_positive_closed_and_registry_stable() {
     let server = Server::start(|_| {
         vec![
             Reply::status(404),
-            Reply::status(404).header("Aos-Direct-Upload: 1\r\nAos-Registry-Id: registry\r\n"),
-            Reply::status(404).header("Aos-Direct-Upload: 1\r\nAos-Registry-Id: changed\r\n"),
-            Reply::status(404).header(
-                "Aos-Direct-Upload: 1\r\nAos-Direct-Upload: 1\r\nAos-Registry-Id: registry\r\n",
-            ),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "changed"),
+            Reply::status(404)
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Direct-Upload", "1")
+                .header("Aos-Registry-Id", "registry"),
         ]
     })
     .await;
@@ -565,21 +596,25 @@ async fn readiness_is_positive_closed_and_registry_stable() {
         client.inner.direct_registry.lock().unwrap().as_deref(),
         Some("registry")
     );
-    assert!(client
-        .send(
-            Method::HEAD,
-            url.clone(),
-            SCOPE,
-            &HeaderMap::new(),
-            None,
-            &token
-        )
-        .await
-        .is_err());
-    assert!(client
-        .send(Method::HEAD, url, SCOPE, &HeaderMap::new(), None, &token)
-        .await
-        .is_err());
+    assert!(
+        client
+            .send(
+                Method::HEAD,
+                url.clone(),
+                SCOPE,
+                &HeaderMap::new(),
+                None,
+                &token
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .send(Method::HEAD, url, SCOPE, &HeaderMap::new(), None, &token)
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -589,8 +624,9 @@ async fn manifest_shared_token_drift_preserves_proved_actor_and_refuses_changed_
     changed.principal_id = "aa".repeat(32);
     let installed = Arc::new(Mutex::new(None::<RegistryClient>));
     let replacement = installed.clone();
-    let server = Server::start(|_| {
-        let mut proved = Reply::capabilities(&caps);
+    let caps_for_server = caps.clone();
+    let server = Server::start(move |_| {
+        let mut proved = Reply::capabilities(&caps_for_server);
         proved.before = Some(Box::new(move || {
             replacement
                 .lock()
@@ -638,33 +674,55 @@ async fn manifest_shared_token_drift_preserves_proved_actor_and_refuses_changed_
             .status(),
         StatusCode::CREATED
     );
-    assert!(authority
-        .put_manifest(
-            &client,
-            url,
-            &HeaderMap::new(),
-            body,
-            &CancellationToken::new()
-        )
-        .await
-        .is_err());
+    assert!(
+        authority
+            .put_manifest(
+                &client,
+                url,
+                &HeaderMap::new(),
+                body,
+                &CancellationToken::new()
+            )
+            .await
+            .is_err()
+    );
 
     let requests = server.requests();
     assert_eq!(requests.len(), 5);
-    assert!(requests[2].starts_with("PUT /v2/aos/manifests/latest "));
-    assert!(requests[2].contains("authorization: Bearer renewed-same-actor-token\r\n"));
-    assert!(requests[2].ends_with("exact-original-manifest"));
-    assert!(!requests[2].contains("different-actor-token"));
-    assert_eq!(requests.iter().filter(|r| r.starts_with("PUT ")).count(), 1);
+    assert_eq!(requests[2].method, "PUT");
+    assert_eq!(requests[2].target, "/v2/aos/manifests/latest");
+    assert_eq!(
+        requests[2].header("authorization"),
+        Some("Bearer renewed-same-actor-token")
+    );
+    assert_eq!(requests[2].body, b"exact-original-manifest");
+    assert_ne!(
+        requests[2].header("authorization"),
+        Some("Bearer different-actor-token")
+    );
+    assert_eq!(requests.iter().filter(|r| r.method == "PUT").count(), 1);
 }
 
 #[tokio::test]
 async fn denied_manifest_renews_genuine_realm_and_preserves_exact_document_reference() {
     let caps = capabilities();
-    let server = Server::start(|origin| {
-        let challenge = format!("WWW-Authenticate: Bearer realm=\"{origin}token\",service=\"registry\",scope=\"{SCOPE}\"\r\n");
-        vec![Reply::status(401), Reply::status(401).header(&challenge), Reply { body: br#"{"token":"renewed-oci-token"}"#.to_vec(), ..Reply::status(200) }, Reply::status(404), Reply::capabilities(&caps), Reply::status(201)]
-    }).await;
+    let caps_for_server = caps.clone();
+    let server = Server::start(move |origin| {
+        let challenge =
+            format!("Bearer realm=\"{origin}token\",service=\"registry\",scope=\"{SCOPE}\"");
+        vec![
+            Reply::status(401),
+            Reply::status(401).header("WWW-Authenticate", challenge),
+            Reply {
+                body: br#"{"token":"renewed-oci-token"}"#.to_vec(),
+                ..Reply::status(200)
+            },
+            Reply::status(404),
+            Reply::capabilities(&caps_for_server),
+            Reply::status(201),
+        ]
+    })
+    .await;
     let (client, _) = server.client();
     let authority = authority(&client, caps);
     let url = client.url("v2/aos/manifests/latest").unwrap();
@@ -691,12 +749,21 @@ async fn denied_manifest_renews_genuine_realm_and_preserves_exact_document_refer
 
     let requests = server.requests();
     assert_eq!(requests.len(), 6);
-    assert_eq!(requests[0].lines().next(), requests[5].lines().next());
-    assert!(requests[0].contains("authorization: Bearer original-oci-token\r\n"));
-    assert!(requests[5].contains("authorization: Bearer renewed-oci-token\r\n"));
+    assert_eq!(requests[0].request_line(), requests[5].request_line());
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer original-oci-token")
+    );
+    assert_eq!(
+        requests[5].header("authorization"),
+        Some("Bearer renewed-oci-token")
+    );
     for request in [&requests[0], &requests[5]] {
-        assert!(request.ends_with("exact-original-manifest"));
-        assert!(request.contains("content-type: application/vnd.oci.image.index.v1+json\r\n"));
+        assert_eq!(request.body, b"exact-original-manifest");
+        assert_eq!(
+            request.header("content-type"),
+            Some("application/vnd.oci.image.index.v1+json")
+        );
     }
 }
 
@@ -710,28 +777,32 @@ async fn manifest_document_bound_is_enforced_before_network_and_accepts_exact_li
         "v2/other/manifests/latest",
         "v2/aos/manifests/latest?unexpected=1",
     ] {
-        assert!(authority
+        assert!(
+            authority
+                .put_manifest(
+                    &client,
+                    client.url(path).unwrap(),
+                    &HeaderMap::new(),
+                    Bytes::from_static(b"document"),
+                    &CancellationToken::new()
+                )
+                .await
+                .is_err()
+        );
+    }
+
+    assert!(
+        authority
             .put_manifest(
                 &client,
-                client.url(path).unwrap(),
+                url.clone(),
                 &HeaderMap::new(),
-                Bytes::from_static(b"document"),
+                Bytes::from(vec![b'x'; 4 * 1024 * 1024 + 1]),
                 &CancellationToken::new()
             )
             .await
-            .is_err());
-    }
-
-    assert!(authority
-        .put_manifest(
-            &client,
-            url.clone(),
-            &HeaderMap::new(),
-            Bytes::from(vec![b'x'; 4 * 1024 * 1024 + 1]),
-            &CancellationToken::new()
-        )
-        .await
-        .is_err());
+            .is_err()
+    );
     assert!(server.requests.lock().unwrap().is_empty());
     assert_eq!(
         authority
@@ -750,10 +821,7 @@ async fn manifest_document_bound_is_enforced_before_network_and_accepts_exact_li
 
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
-    assert_eq!(
-        requests[0].split_once("\r\n\r\n").unwrap().1.len(),
-        4 * 1024 * 1024
-    );
+    assert_eq!(requests[0].body.len(), 4 * 1024 * 1024);
 }
 
 #[tokio::test]

@@ -159,90 +159,49 @@ fn installed_exact_selectors_reach_local_lookup() {
     );
 }
 
-#[test]
-fn explicit_hub_search_uses_remote_source_and_never_falls_back() {
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
-    use std::time::{Duration, Instant};
+#[tokio::test]
+async fn explicit_hub_search_uses_remote_source_and_never_falls_back() {
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
-    let listener = TcpListener::bind("127.0.0.1:0").expect("Hub fixture listener");
-    let origin = format!(
-        "http://{}",
-        listener.local_addr().expect("listener address")
+    let response = TestResponse::status(
+        401,
+        "Unauthorized",
+        br#"{"code":"unauthenticated","message":"fixture authorization required"}"#.to_vec(),
+    )
+    .with_header("Content-Type", "application/json");
+    let (server, captured) = TestHttpServer::serve_sequence([response])
+        .await
+        .expect("start Hub fixture server");
+    let origin = server.base_url();
+
+    let output = tokio::task::spawn_blocking(move || {
+        run(
+            &[
+                "doc",
+                "hub",
+                "query",
+                "--hub",
+                &origin,
+                "--registry",
+                "org/main",
+            ],
+            false,
+        )
+    })
+    .await
+    .expect("documentation subprocess task");
+
+    let requests = captured.await.expect("Hub fixture captured requests");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(
+        requests[0].target,
+        "/aos.hub.v1.DocumentationService/SearchPackageDocumentation"
     );
-    listener
-        .set_nonblocking(true)
-        .expect("nonblocking listener");
-    let server = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(15);
-        let mut stream = loop {
-            match listener.accept() {
-                Ok((stream, _)) => break stream,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    assert!(
-                        Instant::now() < deadline,
-                        "CLI did not contact selected Hub"
-                    );
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) => panic!("accept Hub request: {error}"),
-            }
-        };
-        stream
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .expect("read timeout");
-        let mut request = Vec::new();
-        let mut bytes = [0; 4096];
-        while !request.windows(4).any(|window| window == b"\r\n\r\n") {
-            let count = stream.read(&mut bytes).expect("request headers");
-            assert!(count > 0);
-            request.extend_from_slice(&bytes[..count]);
-        }
-        let header_end = request
-            .windows(4)
-            .position(|window| window == b"\r\n\r\n")
-            .expect("header terminator")
-            + 4;
-        let headers = String::from_utf8_lossy(&request[..header_end]);
-        let length: usize = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                name.eq_ignore_ascii_case("content-length")
-                    .then(|| value.trim().parse().expect("content length"))
-            })
-            .expect("request body length");
-        while request.len() < header_end + length {
-            let count = stream.read(&mut bytes).expect("request body");
-            assert!(count > 0);
-            request.extend_from_slice(&bytes[..count]);
-        }
-        let payload: serde_json::Value =
-            serde_json::from_slice(&request[header_end..]).expect("search payload");
-        assert_eq!(payload["registry"], "org/main");
-        assert_eq!(payload["query"], "query");
-        let request = String::from_utf8_lossy(&request);
-        assert!(
-            request
-                .starts_with("POST /aos.hub.v1.DocumentationService/SearchPackageDocumentation "),
-            "{request}"
-        );
-        let body = r#"{"code":"unauthenticated","message":"fixture authorization required"}"#;
-        write!(stream, "HTTP/1.1 401 Unauthorized\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).expect("Hub response");
-    });
-    let output = run(
-        &[
-            "doc",
-            "hub",
-            "query",
-            "--hub",
-            &origin,
-            "--registry",
-            "org/main",
-        ],
-        false,
-    );
-    server.join().expect("Hub fixture");
+    let payload: serde_json::Value = requests[0].body_json().expect("search payload");
+    assert_eq!(payload["registry"], "org/main");
+    assert_eq!(payload["query"], "query");
+
     assert!(
         !output.status.success(),
         "unauthorized Hub cannot become successful empty local search"

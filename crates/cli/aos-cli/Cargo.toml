@@ -124,6 +124,7 @@ tempfile = { workspace = true }
 toml = { workspace = true }
 
 [dev-dependencies]
+aos-http = { workspace = true, features = ["test-support"] }
 aos-module-format = { workspace = true }
 aos-oci = { workspace = true, features = ["test-support"] }
 aos-registry-authoring = { workspace = true, features = ["test-support"] }
