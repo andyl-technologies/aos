@@ -79,7 +79,6 @@ in
     checkPhase = ''
       # Check is a test-only dependency, absent from the installed closure.
       LD_LIBRARY_PATH=${check}/lib \
-        PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
         meson test -C build --print-errorlogs
     '';
     postInstall = ''

@@ -1,16 +1,16 @@
 ##! libxslt — XSLT processing library (includes xsltproc)
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   libxml2,
   bash,
   stdenv,
 }: let
   version = "1.1.45";
+  isDarwinCross = stdenv.isCross && stdenv.hostPlatform.isDarwin;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libxslt";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -55,94 +55,32 @@ in
       hash = "sha256-ms/mhBnE0GpFxVAyGzISdi2S9BRlBiyk6hnmMu5dIW4=";
     };
 
-    buildDeps = [gnumake];
-    runtimeDeps =
-      [libxml2]
-      ++ (
-        if stdenv.hostPlatform.isDarwin
-        then [bash]
-        else []
-      );
+    runtimeDeps = [libxml2] ++ lib.optional stdenv.hostPlatform.isDarwin bash;
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf $src
-            cd libxslt-${version}
-          '';
-        }
-      ]
-      ++ (
-        if stdenv.isCross && stdenv.hostPlatform.isDarwin
-        then [
-          {
-            name = "darwin-build-paths";
-            script = ''
-              export CFLAGS="$CFLAGS \
-                -ffile-prefix-map=$PWD=. \
-                -fdebug-prefix-map=$PWD=."
-            '';
-          }
-        ]
-        else []
-      )
-      ++ [
-        {
-          name = "configure";
-          script =
-            if stdenv.isCross && stdenv.hostPlatform.isDarwin
-            then ''
-              # xml2-config is installed for the target. Its prefix data is
-              # correct, but configure must interpret it with a native shell.
-              mkdir -p .aos-build-tools
-              cat > .aos-build-tools/xml2-config <<EOF
-              #!$CONFIG_SHELL
-              exec "$CONFIG_SHELL" ${libxml2}/bin/xml2-config "\$@"
-              EOF
-              chmod +x .aos-build-tools/xml2-config
+    preConfigure = lib.optionalString isDarwinCross ''
+      export CFLAGS="$CFLAGS -ffile-prefix-map=$PWD=. -fdebug-prefix-map=$PWD=."
 
-              XML_CONFIG="$PWD/.aos-build-tools/xml2-config" \
-                ./configure \
-                  $configureFlags \
-                  --prefix=$out \
-                  --disable-static \
-                  --enable-shared \
-                  --with-libxml-prefix=${libxml2} \
-                  --without-python \
-                  --without-crypto
-            ''
-            else ''
-              ./configure \
-                $configureFlags \
-                --prefix=$out \
-                --disable-static \
-                --enable-shared \
-                --with-libxml-prefix=${libxml2} \
-                --without-python \
-                --without-crypto
-            '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j$NIX_BUILD_CORES
-          '';
-        }
-        {
-          name = "install";
-          script =
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              make install
-              sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/xslt-config"
-            ''
-            else ''
-              make install
-            '';
-        }
-      ];
+      # xml2-config is installed for the target. Its prefix data is
+      # correct, but configure must interpret it with a native shell.
+      mkdir -p .aos-build-tools
+      cat > .aos-build-tools/xml2-config <<EOF
+      #!$CONFIG_SHELL
+      exec "$CONFIG_SHELL" ${libxml2}/bin/xml2-config "\$@"
+      EOF
+      chmod +x .aos-build-tools/xml2-config
+      export XML_CONFIG="$PWD/.aos-build-tools/xml2-config"
+    '';
+
+    configureFlags = [
+      "--enable-shared"
+      "--with-libxml-prefix=${libxml2}"
+      "--without-python"
+      "--without-crypto"
+    ];
+
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/xslt-config"
+    '';
 
     meta = {
       description = "libxslt — XSLT C library (includes xsltproc)";

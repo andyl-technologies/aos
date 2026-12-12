@@ -1,7 +1,7 @@
 ##! Chrony — NTP client and server
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   aos-runtime-checks,
   fetchurl,
   buildPackages,
@@ -14,7 +14,7 @@
   version = "4.9";
   isDarwin = stdenv.hostPlatform.isDarwin;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "chrony";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -47,10 +47,7 @@ in
       hash = "sha256-SSTG9TAQW81bnp4zxIoq4b/YiSIshIC8QWAREO/IZNA=";
     };
 
-    buildDeps = [
-      buildPackages.gnumake
-      buildPackages.pkg-config
-    ];
+    buildDeps = [buildPackages.pkg-config];
     runtimeDeps =
       (
         if isDarwin
@@ -71,52 +68,42 @@ in
     module = ./_chrony-abilities;
     moduleDeps = [aos-runtime-checks service-management];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd chrony-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sysconfdir=/etc \
-            --localstatedir=$out/var \
-            --with-pidfile=/run/chrony/chronyd.pid \
-            ${lib.optionalString isDarwin ''
-            --host-system=Darwin \
-            --host-release=20.0.0 \
-            --host-machine=${stdenv.hostPlatform.darwinArch} \
-          ''}--without-editline \
-            --without-readline
+    dontDisableStatic = true;
 
-          # NTS (RFC 8915) is on by default in chrony's configure, but it
-          # silently disables itself if no TLS library is detected. Fail the
-          # build loudly if gnutls was not picked up, so a broken NTS build is
-          # never shipped as a "successful" one.
-          grep -q '#define FEAT_NTS' config.h || {
-            echo "ERROR: chrony configured without NTS (gnutls not detected)" >&2
-            exit 1
-          }
-        '';
+    preConfigure = lib.optionalString stdenv.isCross ''
+      # Chrony uses a custom configure script that takes --host-system /
+      # --host-machine instead of Autoconf's --build / --host flags.
+      configureFlags=""
+    '';
+
+    configureFlags =
+      [
+        "--sysconfdir=/etc"
+        ''--localstatedir="$out/var"''
+        "--with-pidfile=/run/chrony/chronyd.pid"
+      ]
+      ++ lib.optionals isDarwin [
+        "--host-system=Darwin"
+        "--host-release=20.0.0"
+        "--host-machine=${stdenv.hostPlatform.darwinArch}"
+      ]
+      ++ [
+        "--without-editline"
+        "--without-readline"
+      ];
+
+    postConfigure = ''
+      # NTS (RFC 8915) is on by default in chrony's configure, but it
+      # silently disables itself if no TLS library is detected. Fail the
+      # build loudly if gnutls was not picked up, so a broken NTS build is
+      # never shipped as a "successful" one.
+      grep -q '#define FEAT_NTS' config.h || {
+        echo "ERROR: chrony configured without NTS (gnutls not detected)" >&2
+        exit 1
       }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install DESTDIR=""
-        '';
-      }
-    ];
+    '';
+
+    installFlags = [''DESTDIR=""''];
 
     meta = {
       description = "Chrony — versatile NTP implementation";

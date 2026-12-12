@@ -143,8 +143,7 @@ in
         ${buildPackages.glibc.bin}/bin/localedef --no-archive \
           --inputfile=en_US --charmap=UTF-8 "$PWD/locales/en_US.UTF-8"
       export LOCPATH="$PWD/locales"
-      PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-        meson test -C build --print-errorlogs
+      meson test -C build --print-errorlogs
     '';
     postInstall = ''
       mkdir -p "$out/share/licenses/pango"

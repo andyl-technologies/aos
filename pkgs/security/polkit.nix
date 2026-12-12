@@ -175,7 +175,7 @@ in
     doCheck = true;
     doCrossCheck = true;
     checkPhase = ''
-      export PYTHONPATH=${testDbusMock}/lib/python3.14/site-packages:${testDbus}/lib/python3.14/site-packages:${buildPackages.meson}/lib/python3/site-packages
+      export PYTHONPATH="${testDbusMock}/lib/python3.14/site-packages:${testDbus}/lib/python3.14/site-packages''${PYTHONPATH:+:$PYTHONPATH}"
       ${testPython}/bin/python3 -m mesonbuild.mesonmain \
         test -C build --print-errorlogs
     '';

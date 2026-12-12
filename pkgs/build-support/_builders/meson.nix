@@ -66,7 +66,10 @@
         name = "check";
         script =
           if checkPhase != null
-          then checkPhase
+          then ''
+            export PYTHONPATH="${mesonSitePackages}''${PYTHONPATH:+:$PYTHONPATH}"
+            ${checkPhase}
+          ''
           else ''
             PYTHONPATH="${mesonSitePackages}''${PYTHONPATH:+:$PYTHONPATH}" \
               meson test -C ${buildDir} --print-errorlogs${lib.optionalString (mesonTestFlags != "") " ${mesonTestFlags}"}
