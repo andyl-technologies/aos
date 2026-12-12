@@ -189,7 +189,9 @@ fn parse_grant(j: &Value) -> Result<Grant, ConformanceError> {
     })
 }
 
-fn parse_claims(j: &Value) -> Result<Vec<(Vec<u8>, Vec<u8>)>, ConformanceError> {
+type ClaimPairs = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn parse_claims(j: &Value) -> Result<ClaimPairs, ConformanceError> {
     let Some(raw) = j.get("claims").and_then(Value::as_array) else {
         return Ok(Vec::new());
     };
@@ -2701,7 +2703,7 @@ fn parse_gateway_shelves(rows: &[Value]) -> Result<GatewayStore, ConformanceErro
                 match cj.get("manifestSeq").and_then(Value::as_u64) {
                     None => (None, None, None),
                     Some(seq) => {
-                        let prev_seq = if seq <= 1 { 0 } else { seq - 1 };
+                        let prev_seq = seq.saturating_sub(1);
                         let prev_manifest_hash = if seq <= 1 {
                             GENESIS_HASH
                         } else {

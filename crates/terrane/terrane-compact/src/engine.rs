@@ -567,6 +567,31 @@ impl<B: ObjectStore> Compactor<B> {
         self.run_once_with_lease(&mut lease).await
     }
 
+    async fn dry_run_lease(&self) -> Result<ActiveCompactLease, CompactError> {
+        let (store_record, store_now) = self.read_store_record().await?;
+        let observed_max_epoch = self.observed_max_manifest_epoch().await?;
+        let boot_before = self.clock.boottime_secs();
+        let lease = takeover_lease(
+            &store_record.uuid,
+            None,
+            self.config.holder.as_bytes(),
+            store_now,
+            self.config.lease_term_secs,
+            self.config.lease_margin_secs,
+            observed_max_epoch,
+        )
+        .ok_or(CompactError::InvalidConfig {
+            reason: "failed to construct dry-run compaction lease",
+        })?;
+        Ok(ActiveCompactLease {
+            store_record,
+            lease,
+            etag: String::new(),
+            fencing_deadline_boottime: self.compute_fencing_deadline(boot_before),
+            store_now,
+        })
+    }
+
     /// Runs a single compaction (or timestamp-refresh) tick reusing
     /// `held_lease` when still fenced.
     ///
@@ -578,6 +603,10 @@ impl<B: ObjectStore> Compactor<B> {
         held_lease: &mut Option<ActiveCompactLease>,
     ) -> Result<CompactReport, CompactError> {
         self.config.validate()?;
+        if self.config.dry_run {
+            let mut lease = self.dry_run_lease().await?;
+            return self.execute_tick(&mut lease).await;
+        }
         let mut lease = match held_lease.take() {
             Some(mut existing) => match self.renew_active_lease(&mut existing).await {
                 Ok(()) => existing,

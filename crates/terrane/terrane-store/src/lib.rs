@@ -50,11 +50,7 @@ pub use clock::{Clock, CounterNonceSource, ManualClock, NonceSource, OsNonceSour
 pub use ed25519_dalek;
 pub use error::StoreError;
 pub use fs::FsStore;
-#[allow(deprecated)]
-pub use http::{
-    HttpGatewayClient, PackPutOutcome, RefGetResponse, RefPutOutcome, WalAppendOutcome,
-    WalPackPutOutcome,
-};
+pub use http::{HttpGatewayClient, PackPutOutcome, WalAppendOutcome, WalPackPutOutcome};
 pub use http_date::{format_http_date, parse_http_date};
 pub use memory::{MemoryBucket, UnconditionalBucket};
 pub use model::{

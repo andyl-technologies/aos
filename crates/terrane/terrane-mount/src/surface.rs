@@ -67,11 +67,23 @@ pub fn is_absolute(text: &[u8]) -> bool {
 ///
 /// # Errors
 ///
+/// Returns whether `path` ends with `/` (`Terrane.Surface.trailingSlash`).
+#[must_use]
+pub fn has_trailing_slash(path: &[u8]) -> bool {
+    path.last() == Some(&b'/')
+}
+
+/// Resolves `todo` components starting from `here` within `root`, enforcing
+/// `must_be_dir` on the final target (`Terrane.Surface.resolve`).
+///
+/// # Errors
+///
 /// Returns [`ResolveError::NotFound`], [`ResolveError::NotDirectory`], or
 /// [`ResolveError::TooManyLinks`].
-pub fn resolve<D: Clone>(
+pub fn resolve_with_dir_flag<D: Clone>(
     root: &Node<D>,
     max_links: usize,
+    mut must_be_dir: bool,
     here: &[Vec<u8>],
     todo: &[Vec<u8>],
 ) -> Result<(Vec<Vec<u8>>, Node<D>), ResolveError> {
@@ -97,16 +109,22 @@ pub fn resolve<D: Clone>(
                 current = candidate;
             }
             Some(file @ Node::File { .. }) => {
-                if queue.is_empty() {
+                if queue.is_empty() && !must_be_dir {
                     return Ok((candidate, file.clone()));
                 }
                 return Err(ResolveError::NotDirectory);
             }
             Some(Node::Symlink(target)) => {
+                if target.is_empty() {
+                    return Err(ResolveError::NotFound);
+                }
                 if links == 0 {
                     return Err(ResolveError::TooManyLinks);
                 }
                 links -= 1;
+                if queue.is_empty() && has_trailing_slash(target) {
+                    must_be_dir = true;
+                }
                 if is_absolute(target) {
                     current.clear();
                 }
@@ -118,9 +136,32 @@ pub fn resolve<D: Clone>(
     }
 
     match root.lookup(&current) {
-        Some(node) => Ok((current, node.clone())),
+        Some(dir @ Node::Dir(_)) => Ok((current, dir.clone())),
+        Some(node) => {
+            if must_be_dir {
+                Err(ResolveError::NotDirectory)
+            } else {
+                Ok((current, node.clone()))
+            }
+        }
         None => Err(ResolveError::NotFound),
     }
+}
+
+/// Resolves `todo` components starting from `here` within `root`
+/// (`Terrane.Surface.resolve` with `mustBeDir = false`).
+///
+/// # Errors
+///
+/// Returns [`ResolveError::NotFound`], [`ResolveError::NotDirectory`], or
+/// [`ResolveError::TooManyLinks`].
+pub fn resolve<D: Clone>(
+    root: &Node<D>,
+    max_links: usize,
+    here: &[Vec<u8>],
+    todo: &[Vec<u8>],
+) -> Result<(Vec<Vec<u8>>, Node<D>), ResolveError> {
+    resolve_with_dir_flag(root, max_links, false, here, todo)
 }
 
 /// A tree narrowed to a subdirectory (`Terrane.Surface.View`).
@@ -182,8 +223,17 @@ impl<D> View<D> {
     where
         D: Clone,
     {
+        if path.is_empty() {
+            return Err(ResolveError::NotFound);
+        }
         let root = self.root().ok_or(ResolveError::NotFound)?;
-        let (inner_place, node) = resolve(root, MAX_LINKS, &[], &components(path))?;
+        let (inner_place, node) = resolve_with_dir_flag(
+            root,
+            MAX_LINKS,
+            has_trailing_slash(path),
+            &[],
+            &components(path),
+        )?;
         let mut full_place = self.subdir.clone();
         full_place.extend(inner_place);
         Ok((full_place, node))

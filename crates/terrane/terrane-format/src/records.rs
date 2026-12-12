@@ -15,13 +15,10 @@
 
 use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
 use terrane_core::base::Digest;
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
 
 use crate::domain::Domain;
 use crate::error::FormatError;
 use crate::keys::{CatalogKey, NONCE_BYTES, StoreKey};
-#[allow(deprecated)]
-use crate::ref_record::{ref_record_from_cbor, ref_record_to_cbor};
 
 /// Required format version stored in `STORE` (`1`).
 pub const STORE_FORMAT_VERSION: u64 = 1;
@@ -521,100 +518,6 @@ impl WalQuarantine {
             quarantined_at,
             reason,
         })
-    }
-}
-
-/// Legacy value stored under `<domain>/logs/<ref name>/<seq>`.
-#[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct LogEntry {
-    /// The ref record stored by the swap.
-    pub record: RefRecord,
-    /// `(token_id, commit_time)` when `record.target` is a commit, or `None` for a deletion.
-    pub commit: Option<(Digest, u64)>,
-}
-
-#[allow(deprecated)]
-impl LogEntry {
-    /// Returns whether `commit` is `Some` if and only if `record.target` names a commit.
-    #[must_use]
-    pub const fn agrees(&self) -> bool {
-        matches!(
-            (&self.record.target, &self.commit),
-            (RefTarget::Commit(_), Some(_)) | (RefTarget::Deleted, None)
-        )
-    }
-
-    /// Returns the store key under which this log entry is stored.
-    #[must_use]
-    pub fn key(&self, domain: Domain, name: RefName) -> StoreKey {
-        StoreKey::Log {
-            domain,
-            name,
-            seq: self.record.seq,
-        }
-    }
-
-    /// Encodes this log entry as canonical CBOR `[ref_record, [] | [token(32), time]]`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FormatError::LogEntryMismatch`] if [`Self::agrees`] is `false`,
-    /// or [`FormatError::Cbor`] if encoding fails.
-    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        if !self.agrees() {
-            return Err(FormatError::LogEntryMismatch);
-        }
-        let commit_val = match &self.commit {
-            None => CborValue::Array(Vec::new()),
-            Some((token, time)) => CborValue::Array(vec![
-                CborValue::Bytes(token.as_bytes().to_vec()),
-                CborValue::Uint(*time),
-            ]),
-        };
-        let value = CborValue::Array(vec![ref_record_to_cbor(&self.record), commit_val]);
-        Ok(cbor_encode(&value)?)
-    }
-
-    /// Decodes a ref log entry from canonical CBOR bytes, enforcing [`Self::agrees`].
-    ///
-    /// # Errors
-    ///
-    /// Returns [`FormatError`] on CBOR, layout, digest-length, or target/commit disagreement.
-    pub fn decode(bytes: &[u8]) -> Result<Self, FormatError> {
-        let value = cbor_decode(bytes)?;
-        let items = value
-            .as_array()
-            .ok_or(FormatError::InvalidLayout { kind: "log entry" })?;
-        if items.len() != 2 {
-            return Err(FormatError::InvalidLayout { kind: "log entry" });
-        }
-
-        let record = ref_record_from_cbor(&items[0])?;
-        let raw_commit = items[1]
-            .as_array()
-            .ok_or(FormatError::InvalidLayout { kind: "log entry" })?;
-        let commit = match raw_commit.len() {
-            0 => None,
-            2 => {
-                let token_bytes = raw_commit[0]
-                    .as_bytes()
-                    .ok_or(FormatError::InvalidLayout { kind: "log entry" })?;
-                let token = Digest::try_from(token_bytes)
-                    .map_err(|_| FormatError::InvalidLayout { kind: "log entry" })?;
-                let time = raw_commit[1]
-                    .as_uint()
-                    .ok_or(FormatError::InvalidLayout { kind: "log entry" })?;
-                Some((token, time))
-            }
-            _ => return Err(FormatError::InvalidLayout { kind: "log entry" }),
-        };
-
-        let entry = Self { record, commit };
-        if !entry.agrees() {
-            return Err(FormatError::LogEntryMismatch);
-        }
-        Ok(entry)
     }
 }
 

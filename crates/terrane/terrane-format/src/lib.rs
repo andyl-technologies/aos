@@ -17,8 +17,6 @@
 //!   (`Terrane.Format.TreeLoad`).
 //! - [`commit`]: CBOR commit encoding, signing preimage, [`commit::SignatureScheme`], and strict
 //!   RFC 8032 [`commit::Ed25519StrictScheme`] (`Terrane.Format.Commit`).
-//! - [`ref_record`]: CBOR ref record encoding and decimal HTTP entity tags
-//!   (`Terrane.Format.RefRecord`).
 //! - [`keys`]: main-store, catalog, and provenance key grammars (`Terrane.Format.Keys`).
 //! - [`wal_keys`]: writer-scoped WAL inbox key grammar (`Terrane.Wal.Keys`).
 //! - [`key_listing`]: domain, pack, catalog, provenance, and GC listing prefixes
@@ -38,8 +36,6 @@ pub mod keys;
 pub mod manifest;
 pub mod node;
 pub mod records;
-#[deprecated(note = "legacy ref/log path; deleted during WAL/catalog stack migration")]
-pub mod ref_record;
 pub mod tree_id;
 pub mod tree_load;
 pub mod wal_keys;
