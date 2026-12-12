@@ -1,56 +1,58 @@
-//! In-memory gateway state, object/commit index, wire adapter, exposure policy
-//! binding, and verified protocol surface tree hydration for `terraned`.
+//! In-memory gateway state, object graph index, wire adapter, exposure policy
+//! binding, and unified WAL/L1 protocol-surface hydration for `terraned`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
-use terrane_authz::verify_ed25519_strict;
-use terrane_cache_core::layout::{CacheContents as _, InMemoryContents};
-use terrane_config::{Exposure, Rev, SurfaceKind, parse_view};
+use terrane_authz::{Envelope, Proof, TokenBundle, WireScheme, verify_ed25519_strict};
+use terrane_catalog::{
+    Budget, EntryKind, GENESIS_HASH, OverlayResult, QuorumPolicy, RecallSet, Record, ScopedLabel,
+    Selector, TrustScope, Variant, is_recalled, merge_records, normalize_records,
+    pull_writer_slots, record_of_attributed, scan_writer_slots, tombstone_supersedes,
+};
+use terrane_config::{
+    Exposure, Rev, SurfaceKind, parse_freshness, parse_selector_spec, parse_view,
+};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::ident::object_id;
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
-use terrane_core::tree::Node;
 use terrane_edge::sigv4::presign_get_url;
-use terrane_format::commit::{
-    Ed25519StrictScheme, StoredCommit, decode_commit, encode_commit, verify_commit,
-};
+use terrane_format::commit::{Ed25519StrictScheme, decode_commit};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::manifest::{decode_manifest, read_file};
 use terrane_format::node::{StoredEntry, StoredNode, decode_node};
-use terrane_format::tree_load::tree_load;
+use terrane_format::wal_keys::WalKey;
 use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
     HardenedZstdCodec, PackCodec, PackScanner, ZstdCodec, extract, max_decompressed,
 };
-use terrane_wire::gateway::{
-    CollectTiming, GatewayConfig, GatewayReader, GatewayState, GatewayStore,
+use terrane_surfaces::actions::{
+    ACTIONS_NAMESPACE, CatalogState as ActionsCatalogState, decode_actions_key, decode_actions_meta,
 };
+use terrane_surfaces::nix::{
+    CatalogEntry as NixCatalogEntry, NIX_NAMESPACE, NixBindingPayload, NixBindingWalMeta,
+    ServeState as NixServeState,
+};
+use terrane_surfaces::oci::{
+    CatalogState as OciCatalogState, OCI_NAMESPACE, OciKey, decode_blob_meta, decode_manifest_meta,
+    decode_referrer_meta, decode_tag_meta,
+};
+use terrane_surfaces::reapi::{
+    CatalogState as ReapiCatalogState, REAPI_AC_NAMESPACE, REAPI_CAS_NAMESPACE,
+    decode_reapi_action_meta, decode_reapi_blob_meta, parse_action_key,
+};
+use terrane_wire::gateway::{GatewayConfig, GatewayReader, GatewayState, GatewayStore};
 
 use crate::surfaces::{SurfaceExposurePolicy, SurfaceId, SurfaceRegistry};
 
 use super::{TerranedConfig, TerranedError};
 
-/// Maximum directory nesting depth allowed when hydrating a persisted surface tree.
-const MAX_SURFACE_TREE_DEPTH: usize = 64;
-
-/// Verified metadata extracted from a stored commit object.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct IndexedCommit {
-    parents: Vec<Digest>,
-    token_id: Digest,
-    time: u64,
-    valid: bool,
-}
-
-/// Split object/commit index kept separate from [`GatewayState`] so
+/// Split object-child graph index kept separate from [`GatewayState`] so
 /// [`WireAdapter`] can borrow it immutably while
 /// [`terrane_wire::gateway::handle_mut`] mutates [`GatewayState::replay`] in
 /// place.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ObjectIndex {
     children: BTreeMap<Digest, Vec<Digest>>,
-    commits: BTreeMap<Digest, IndexedCommit>,
 }
 
 impl ObjectIndex {
@@ -73,20 +75,10 @@ impl ObjectIndex {
             match frame.kind {
                 Kind::Commit => {
                     if let Ok(commit) = decode_commit(&decoded_bytes) {
-                        let valid = verify_commit(&Ed25519StrictScheme, &commit).unwrap_or(false);
                         let mut kids = Vec::with_capacity(1 + commit.parents.len());
                         kids.push(commit.tree);
                         kids.extend_from_slice(&commit.parents);
                         self.children.insert(id, kids);
-                        self.commits.insert(
-                            id,
-                            IndexedCommit {
-                                parents: commit.parents,
-                                token_id: commit.token,
-                                time: commit.time,
-                                valid,
-                            },
-                        );
                     }
                 }
                 Kind::Node => {
@@ -126,81 +118,49 @@ impl ObjectIndex {
             }
         }
     }
-
-    fn descends(&self, new_commit: &Digest, old_commit: &Digest) -> bool {
-        if new_commit == old_commit {
-            return true;
-        }
-        let mut visited = BTreeSet::new();
-        let mut queue = VecDeque::new();
-        visited.insert(*new_commit);
-        queue.push_back(*new_commit);
-        while let Some(cur) = queue.pop_front() {
-            if let Some(meta) = self.commits.get(&cur) {
-                for &parent in &meta.parents {
-                    if parent == *old_commit {
-                        return true;
-                    }
-                    if visited.insert(parent) {
-                        queue.push_back(parent);
-                    }
-                }
-            }
-        }
-        false
-    }
 }
 
 /// Mutable gateway state guarded by an async lock inside
 /// [`super::TerranedService`].
 #[derive(Debug, Clone, Default)]
 pub struct TerranedState {
-    /// Pure gateway shelves (packs, pack indexes, tombstones, refs, logs) and monotonic replay cache.
+    /// Pure gateway shelves (packs, WAL delta packs, L1/L0 catalogs, tombstones)
+    /// and monotonic replay cache.
     pub gateway: GatewayState,
-    /// Raw verified pack bytes keyed by `(domain, pack_id)` for serving `GET /packs/<id>`.
+    /// Store-wide permanent recalls loaded from `provenance/recalls/`.
+    pub global_recalls: RecallSet,
+    /// Raw verified pack bytes (main and WAL delta packs) keyed by
+    /// `(domain, pack_id)` for serving `GET /packs/<id>` and object reads.
     pub packs: BTreeMap<(Domain, Digest), Vec<u8>>,
-    /// Last persisted store ETags for mutable ref records (used for `TypedStore::swap`).
-    pub(super) ref_etags: BTreeMap<(Domain, RefName), String>,
-    /// Object graph and verified commit index.
+    /// Object dependency graph index.
     pub(super) index: ObjectIndex,
     /// Mounted protocol surfaces (Nix, REAPI, OCI, Actions).
     pub surfaces: SurfaceRegistry,
-    /// All disclosure domains observed in shelves, packs, refs, or exposures.
+    /// All disclosure domains observed in shelves, packs, catalogs, or exposures.
     pub(super) known_domains: BTreeSet<Domain>,
-    /// Last hydrated or persisted commit head per mounted protocol surface.
-    pub(super) surface_heads: BTreeMap<SurfaceId, Digest>,
-    /// Monotonic counter incremented on every local `Effect::Restore` so a
-    /// concurrent `refresh_from_store` never resurrects a locally restored tombstone.
-    pub(super) restore_epoch: u64,
-    /// Local tombstone restores keyed by `(domain, pack_id) -> restore_epoch`.
-    pub(super) restored_packs: BTreeMap<(Domain, Digest), u64>,
-    /// Monotonic counter incremented on every local `Effect::PutPack` so a
-    /// concurrent `refresh_from_store` never evicts a newly uploaded local pack.
-    pub(super) local_pack_epoch: u64,
-    /// Local pack uploads keyed by `(domain, pack_id) -> local_pack_epoch`.
+    /// Monotonic counter incremented on every local write so a concurrent
+    /// `refresh_from_store` never evicts newly written packs or WAL segments.
+    pub(super) local_write_epoch: u64,
+    /// Local main-pack uploads keyed by `(domain, pack_id) -> epoch`.
     pub(super) local_added_packs: BTreeMap<(Domain, Digest), u64>,
+    /// Local WAL delta-pack uploads keyed by `(domain, writer, pack_id) -> epoch`.
+    pub(super) local_added_wal_packs: BTreeMap<(Domain, Vec<u8>, Digest), u64>,
+    /// Local WAL segments appended keyed by `(domain, writer, seq) -> epoch`.
+    pub(super) local_added_wals: BTreeMap<(Domain, Vec<u8>, u64), u64>,
 }
 
 impl TerranedState {
-    /// Registers an already-decoded commit object directly in the state index (for tests/seeding).
-    pub fn register_commit(&mut self, commit: &StoredCommit) {
-        if let Ok(encoded) = encode_commit(commit) {
-            let id = object_id(Kind::Commit, &encoded);
-            let valid = verify_commit(&Ed25519StrictScheme, commit).unwrap_or(false);
-            let mut kids = Vec::with_capacity(1 + commit.parents.len());
-            kids.push(commit.tree);
-            kids.extend_from_slice(&commit.parents);
-            self.index.children.insert(id, kids);
-            self.index.commits.insert(
-                id,
-                IndexedCommit {
-                    parents: commit.parents.clone(),
-                    token_id: commit.token,
-                    time: commit.time,
-                    valid,
-                },
-            );
+    /// Returns the combined active recall set (global + domain + snapshot) for `domain`.
+    #[must_use]
+    pub fn active_recalls_for(&self, domain: &Domain) -> RecallSet {
+        let mut entries = self.global_recalls.entries.clone();
+        if let Some(shelf) = self.gateway.store.get_shelf(domain) {
+            if let Some(snap) = &shelf.catalog.snapshot {
+                entries.extend_from_slice(&snap.recalls.entries);
+            }
+            entries.extend_from_slice(&shelf.catalog.recalls.entries);
         }
+        RecallSet::new(entries)
     }
 
     pub(super) fn apply_exposure_policies(
@@ -208,6 +168,7 @@ impl TerranedState {
         exposures: &[Exposure],
         staging_age: u64,
         max_pack: usize,
+        bundle_overrides: &BTreeMap<SurfaceId, TokenBundle>,
     ) -> Result<(), TerranedError> {
         self.known_domains.insert(Domain::Public);
         self.surfaces.staging_age = staging_age;
@@ -216,15 +177,19 @@ impl TerranedState {
         self.surfaces.reapi_policy = SurfaceExposurePolicy::default();
         self.surfaces.oci_policy = SurfaceExposurePolicy::default();
         self.surfaces.actions_policy = SurfaceExposurePolicy::default();
+        self.surfaces.exposure_bundles.clear();
 
         let mut seen_protocol_surfaces: BTreeSet<SurfaceKind> = BTreeSet::new();
 
         for exposure in exposures {
-            let is_protocol_surface = matches!(
-                exposure.surface,
-                SurfaceKind::Nix | SurfaceKind::Reapi | SurfaceKind::Oci | SurfaceKind::Actions
-            );
-            if is_protocol_surface && !seen_protocol_surfaces.insert(exposure.surface) {
+            let maybe_id = match exposure.surface {
+                SurfaceKind::Nix => Some(SurfaceId::Nix),
+                SurfaceKind::Reapi => Some(SurfaceId::Reapi),
+                SurfaceKind::Oci => Some(SurfaceId::Oci),
+                SurfaceKind::Actions => Some(SurfaceId::Actions),
+                SurfaceKind::Mount | SurfaceKind::Image => None,
+            };
+            if maybe_id.is_some() && !seen_protocol_surfaces.insert(exposure.surface) {
                 tracing::warn!(
                     surface = ?exposure.surface,
                     "duplicate exposure configured for the same protocol surface"
@@ -242,6 +207,8 @@ impl TerranedState {
                 ),
                 Rev::Commit(_) => None,
             });
+            let selector = exposure.selector.as_deref().and_then(parse_selector_spec);
+            let freshness = exposure.freshness.as_deref().and_then(parse_freshness);
             let policy = SurfaceExposurePolicy {
                 enabled: true,
                 domain: exposure.domain.clone(),
@@ -249,13 +216,28 @@ impl TerranedState {
                 public_read: exposure.domain == Domain::Public,
                 writable: exposure.writer.is_some(),
                 retention: exposure.retention,
+                token_file: exposure.token_file.clone(),
+                selector,
+                freshness,
+                quota_bytes: exposure.quota_bytes,
             };
-            match exposure.surface {
-                SurfaceKind::Nix => self.surfaces.nix_policy = policy,
-                SurfaceKind::Reapi => self.surfaces.reapi_policy = policy,
-                SurfaceKind::Oci => self.surfaces.oci_policy = policy,
-                SurfaceKind::Actions => self.surfaces.actions_policy = policy,
-                SurfaceKind::Mount | SurfaceKind::Image => {}
+            if let Some(surface_id) = maybe_id {
+                match surface_id {
+                    SurfaceId::Nix => self.surfaces.nix_policy = policy,
+                    SurfaceId::Reapi => self.surfaces.reapi_policy = policy,
+                    SurfaceId::Oci => self.surfaces.oci_policy = policy,
+                    SurfaceId::Actions => self.surfaces.actions_policy = policy,
+                }
+                if let Some(bundle) = bundle_overrides.get(&surface_id) {
+                    self.surfaces
+                        .exposure_bundles
+                        .insert(surface_id, bundle.clone());
+                } else if !exposure.token_file.is_empty()
+                    && let Ok(raw) = std::fs::read(&exposure.token_file)
+                    && let Ok(bundle) = TokenBundle::decode(&raw)
+                {
+                    self.surfaces.exposure_bundles.insert(surface_id, bundle);
+                }
             }
         }
         Ok(())
@@ -270,51 +252,35 @@ impl TerranedState {
         u64::try_from(count).unwrap_or(u64::MAX)
     }
 
-    pub(super) fn public_ref_count(&self) -> u64 {
-        let shelf_refs = self
+    pub(super) fn public_wal_count(&self) -> u64 {
+        let count: usize = self
             .gateway
             .store
             .get_shelf(&Domain::Public)
-            .map_or(0, |shelf| shelf.refs.len());
-        let etag_refs = self
-            .ref_etags
-            .keys()
-            .filter(|(domain, _)| *domain == Domain::Public)
-            .count();
-        u64::try_from(shelf_refs.max(etag_refs)).unwrap_or(u64::MAX)
+            .map_or(0, |shelf| {
+                shelf.catalog.wals.iter().map(|(_, objs)| objs.len()).sum()
+            });
+        u64::try_from(count).unwrap_or(u64::MAX)
     }
 }
 
 pub(super) struct WireAdapter<'a> {
     pub(super) config: &'a TerranedConfig,
+    pub(super) catalog_id: &'a [u8],
+    pub(super) global_recalls: &'a RecallSet,
     pub(super) index: &'a ObjectIndex,
     pub(super) codec: HardenedZstdCodec,
     pub(super) nonce: [u8; NONCE_BYTES],
     pub(super) now: u64,
 }
 
-impl GatewayReader for WireAdapter<'_> {
-    fn verify_signature(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        verify_ed25519_strict(key, message, signature)
-    }
-
-    fn issuers(&self) -> &[Vec<u8>] {
-        &self.config.issuers
-    }
-
-    fn children(&self, id: &Digest) -> Vec<Digest> {
-        self.index.children.get(id).cloned().unwrap_or_default()
-    }
-
-    fn sign_url(&self, key: &StoreKey, expires: u64) -> Vec<u8> {
-        let Ok(rendered) = key.render() else {
-            return Vec::new();
-        };
+impl WireAdapter<'_> {
+    fn presign_rendered_key(&self, rendered: &str, expires: u64) -> Vec<u8> {
         let Some(sigv4) = &self.config.sigv4 else {
             return Vec::new();
         };
         let full_key = if self.config.sigv4_prefix.is_empty() {
-            rendered
+            rendered.to_owned()
         } else {
             let prefix = self.config.sigv4_prefix.trim_end_matches('/');
             format!("{prefix}/{rendered}")
@@ -327,9 +293,69 @@ impl GatewayReader for WireAdapter<'_> {
             Err(_) => Vec::new(),
         }
     }
+}
+
+impl GatewayReader for WireAdapter<'_> {
+    fn catalog_id(&self) -> &[u8] {
+        self.catalog_id
+    }
+
+    fn verify_signature(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        verify_ed25519_strict(key, message, signature)
+    }
+
+    fn issuers(&self) -> &[Vec<u8>] {
+        &self.config.issuers
+    }
+
+    fn snapshot_keys(&self) -> &[Vec<u8>] {
+        &self.config.snapshot_keys
+    }
+
+    fn ts_keys(&self) -> &[Vec<u8>] {
+        &self.config.ts_keys
+    }
+
+    fn children(&self, id: &Digest) -> Vec<Digest> {
+        self.index.children.get(id).cloned().unwrap_or_default()
+    }
+
+    fn sign_url(&self, key: &StoreKey, expires: u64) -> Vec<u8> {
+        let Ok(rendered) = key.render() else {
+            return Vec::new();
+        };
+        self.presign_rendered_key(&rendered, expires)
+    }
+
+    fn sign_wal_url(&self, key: &WalKey, expires: u64) -> Vec<u8> {
+        let Ok(rendered) = key.render() else {
+            return Vec::new();
+        };
+        self.presign_rendered_key(&rendered, expires)
+    }
+
+    fn presign_lifetime_secs(&self) -> u64 {
+        self.config.presign_lifetime_secs
+    }
 
     fn store_info(&self) -> &[u8] {
         &self.config.store_info
+    }
+
+    fn policies(&self) -> &[QuorumPolicy] {
+        &self.config.policies
+    }
+
+    fn default_selector(&self) -> Selector {
+        self.config.default_selector.clone()
+    }
+
+    fn min_freshness(&self) -> Option<u64> {
+        self.config.min_freshness
+    }
+
+    fn global_recalls(&self) -> RecallSet {
+        self.global_recalls.clone()
     }
 }
 
@@ -352,37 +378,14 @@ impl GatewayConfig for WireAdapter<'_> {
         self.config.room
     }
 
-    fn timing(&self) -> CollectTiming {
-        self.config.timing
-    }
-
-    fn descends(&self, new_commit: &Digest, old_commit: &Digest) -> bool {
-        self.index.descends(new_commit, old_commit)
-    }
-
-    fn stamp(&self, commit: &Digest) -> (Digest, u64) {
-        self.index
-            .commits
-            .get(commit)
-            .map_or((Digest::new([0u8; 32]), 0), |meta| {
-                (meta.token_id, meta.time)
-            })
-    }
-
     fn pack_nonce(&self) -> [u8; NONCE_BYTES] {
         self.nonce
-    }
-
-    fn commit_valid(&self, commit: &Digest) -> bool {
-        self.index
-            .commits
-            .get(commit)
-            .is_some_and(|meta| meta.valid)
     }
 }
 
 /// Extracts and cryptographically verifies an object matching `(kind, id)` from
-/// the loaded pack bytes in `domain` (falling back to [`Domain::Public`]).
+/// the loaded main or WAL delta pack bytes in `domain` (falling back to
+/// [`Domain::Public`]).
 ///
 /// Fails closed with `None` if an index entry resolves to a pack frame whose
 /// header `(body.kind, body.id)` does not match the requested lookup key.
@@ -400,7 +403,7 @@ pub(super) fn read_verified_object(
         let Some(shelf) = store.get_shelf(dom) else {
             continue;
         };
-        for (pack_id, index) in &shelf.packs {
+        for ((pack_id, _nonce), index) in &shelf.packs {
             if let Some(row) = index.lookup(kind, id)
                 && let Some(pack_bytes) = packs.get(&(dom.clone(), *pack_id))
                 && let Some(body) = extract(pack_bytes, row.offset, row.length)
@@ -420,170 +423,379 @@ pub(super) fn read_verified_object(
                 }
             }
         }
+        for ((_writer, pack_id, _nonce), index) in &shelf.wal_packs {
+            if let Some(row) = index.lookup(kind, id)
+                && let Some(pack_bytes) = packs.get(&(dom.clone(), *pack_id))
+                && let Some(body) = extract(pack_bytes, row.offset, row.length)
+            {
+                if body.kind != kind || body.id != *id {
+                    tracing::warn!(
+                        ?kind,
+                        ?id,
+                        actual_kind = ?body.kind,
+                        actual_id = ?body.id,
+                        "wal pack index entry mismatched extracted object header; failing closed"
+                    );
+                    return None;
+                }
+                if let Ok(decoded) = decode_and_verify_body(&body, codec) {
+                    return Some(decoded);
+                }
+            }
+        }
     }
     None
 }
 
-fn populate_contents_from_tree(
-    tree: &Node,
-    contents: &mut InMemoryContents,
+fn read_content_ref(
     packs: &BTreeMap<(Domain, Digest), Vec<u8>>,
     store: &GatewayStore,
     domain: &Domain,
+    cref: &ContentRef,
     codec: &HardenedZstdCodec,
-) {
-    let mut stack = vec![tree];
-    while let Some(node) = stack.pop() {
-        match node {
-            Node::Dir(entries) => {
-                for (_, child) in entries {
-                    stack.push(child);
-                }
-            }
-            Node::File { content, .. } => {
-                if contents.exists(content) {
-                    continue;
-                }
-                match content {
-                    ContentRef::Inline(chunk_id) => {
-                        if let Some(raw) =
-                            read_verified_object(packs, store, domain, Kind::Chunk, chunk_id, codec)
-                        {
-                            contents.insert_raw(*chunk_id, raw);
-                        }
-                    }
-                    ContentRef::Chunked(manifest_id) => {
-                        let fetched = read_file(
-                            |obj_id| {
-                                let kind = if obj_id == manifest_id {
-                                    Kind::Manifest
-                                } else {
-                                    Kind::Chunk
-                                };
-                                read_verified_object(packs, store, domain, kind, obj_id, codec)
-                            },
-                            content,
-                        );
-                        if let Ok(raw) = fetched {
-                            contents.insert_raw(*manifest_id, raw);
-                        }
-                    }
-                }
-            }
-            Node::Symlink(_) => {}
+) -> Option<Vec<u8>> {
+    match cref {
+        ContentRef::Inline(chunk_id) => {
+            read_verified_object(packs, store, domain, Kind::Chunk, chunk_id, codec)
+        }
+        ContentRef::Chunked(manifest_id) => read_file(
+            |obj_id| {
+                let kind = if obj_id == manifest_id {
+                    Kind::Manifest
+                } else {
+                    Kind::Chunk
+                };
+                read_verified_object(packs, store, domain, kind, obj_id, codec)
+            },
+            cref,
+        )
+        .ok(),
+    }
+}
+
+fn parse_nar_hash_from_narinfo(narinfo: &[u8]) -> Option<Vec<u8>> {
+    for line in narinfo.split(|&b| b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if let Some(rest) = line.strip_prefix(b"NarHash: sha256:")
+            && !rest.is_empty()
+        {
+            return Some(rest.to_vec());
         }
     }
+    None
 }
 
-fn hydrate_surface_from_state(state: &mut TerranedState, surface: SurfaceId, _now: u64) {
-    let policy = state.surfaces.policy(surface).clone();
-    if !policy.enabled {
-        return;
+fn record_to_basic_variant(rec: &Record) -> Variant {
+    let labels = rec
+        .val
+        .origin_claims
+        .iter()
+        .map(|(k, v)| ScopedLabel {
+            scope: TrustScope::Origin,
+            key: k.clone(),
+            value: v.clone(),
+        })
+        .collect();
+    Variant {
+        ns: rec.rkey.ns.clone(),
+        key: rec.rkey.key.clone(),
+        variant_id: rec.rkey.variant_id,
+        content_id: rec.val.content_id,
+        unsigned_payload_hash: rec.val.unsigned_payload_hash,
+        writer_token_id: rec.val.writer_token_id,
+        raw_signature: Vec::new(),
+        labels,
+        attested_at: rec.val.attested_at,
+        metadata: rec.val.metadata.clone(),
+        kind: rec.val.kind,
     }
-    let Some(ref_name) = state.surfaces.storage_ref_name(surface) else {
-        return;
-    };
-    let Some(RefRecord {
-        target: RefTarget::Commit(commit_id),
-        ..
-    }) = state
-        .gateway
-        .store
-        .get_shelf(&policy.domain)
-        .and_then(|shelf| shelf.record(&ref_name))
-        .cloned()
-    else {
-        return;
-    };
+}
 
+/// Computes the effective live catalog records for `domain` by overlaying
+/// cryptographically validated L0 WAL segments onto L1 records, filtering
+/// superseded tombstones and active recalls.
+fn effective_live_records_for_domain(
+    state: &TerranedState,
+    config: &TerranedConfig,
+    domain: &Domain,
+) -> Vec<Record> {
+    let Some(shelf) = state.gateway.store.get_shelf(domain) else {
+        return Vec::new();
+    };
+    let catalog_id = config.catalog_id();
+    let active_recalls = state.active_recalls_for(domain);
+    let stub_proof = Proof {
+        timestamp: 0,
+        nonce: Vec::new(),
+        signature: Vec::new(),
+    };
+    let stub_env = Envelope::of(b"", b"", b"", &stub_proof);
+    let auth_scheme = WireScheme::new(verify_ed25519_strict, &stub_env);
+    let budget = Budget::standard();
+
+    let mut l0_records = Vec::new();
+    for (writer, objs) in &shelf.catalog.wals {
+        let wm = shelf.catalog.writer_watermark_entry(writer);
+        let slots = pull_writer_slots(
+            &Ed25519StrictScheme,
+            &auth_scheme,
+            &config.issuers,
+            budget,
+            &catalog_id,
+            domain,
+            writer,
+            objs,
+        );
+        if let OverlayResult::Ok { entries, .. } = scan_writer_slots(writer, wm, &slots) {
+            for item in entries {
+                if let Ok(rec) = record_of_attributed(&auth_scheme, &item) {
+                    l0_records.push(rec);
+                }
+            }
+        }
+    }
+
+    let l0_norm = normalize_records(&l0_records);
+    let merged = merge_records(&shelf.catalog.l1, &l0_norm);
+
+    // Group by `(ns, key)` and remove live entries superseded by tombstones or recalled.
+    let mut by_key: BTreeMap<(Vec<u8>, Vec<u8>), Vec<Record>> = BTreeMap::new();
+    for rec in merged {
+        by_key
+            .entry((rec.rkey.ns.clone(), rec.rkey.key.clone()))
+            .or_default()
+            .push(rec);
+    }
+
+    let mut live_out = Vec::new();
+    for (_nk, recs) in by_key {
+        let tomb_variants: Vec<Variant> = recs
+            .iter()
+            .filter(|r| r.val.kind == EntryKind::Tombstone)
+            .map(record_to_basic_variant)
+            .collect();
+        let mut best_live: Option<&Record> = None;
+        for r in &recs {
+            if r.val.kind != EntryKind::Live {
+                continue;
+            }
+            let r_var = record_to_basic_variant(r);
+            if is_recalled(&active_recalls, &r_var) {
+                continue;
+            }
+            if tomb_variants
+                .iter()
+                .any(|t| tombstone_supersedes(t, &r_var))
+            {
+                continue;
+            }
+            let replace = best_live.is_none_or(|cur| {
+                (r.val.attested_at, r.rkey.variant_id) > (cur.val.attested_at, cur.rkey.variant_id)
+            });
+            if replace {
+                best_live = Some(r);
+            }
+        }
+        if let Some(winner) = best_live {
+            live_out.push(winner.clone());
+        }
+    }
+
+    live_out
+}
+
+/// Hydrates all enabled protocol surfaces directly from the unified L1/L0
+/// catalog records and verified pack blobs in `state`.
+pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, config: &TerranedConfig, now: u64) {
     let codec = HardenedZstdCodec::default();
-    let Some(commit_bytes) = read_verified_object(
-        &state.packs,
-        &state.gateway.store,
-        &policy.domain,
-        Kind::Commit,
-        &commit_id,
-        &codec,
-    ) else {
-        return;
-    };
-    let Ok(commit) = decode_commit(&commit_bytes) else {
-        return;
-    };
+    let mut domain_records: BTreeMap<Domain, Vec<Record>> = BTreeMap::new();
 
-    let Ok(tree) = tree_load(
-        &mut |node_id| {
-            read_verified_object(
-                &state.packs,
-                &state.gateway.store,
-                &policy.domain,
-                Kind::Node,
-                node_id,
-                &codec,
-            )
-        },
-        &commit.tree,
-        MAX_SURFACE_TREE_DEPTH,
-    ) else {
-        return;
-    };
-
-    let mut contents = InMemoryContents::new();
-    populate_contents_from_tree(
-        &tree,
-        &mut contents,
-        &state.packs,
-        &state.gateway.store,
-        &policy.domain,
-        &codec,
-    );
-    state
-        .surfaces
-        .hydrate_surface(surface, tree, contents, commit.time);
-    state.surface_heads.insert(surface, commit_id);
-}
-
-pub(super) fn hydrate_all_surfaces(state: &mut TerranedState, now: u64) {
-    for surface in SurfaceId::ALL {
-        hydrate_surface_from_state(state, surface, now);
-    }
-}
-
-pub(super) fn hydrate_stale_surfaces(state: &mut TerranedState, now: u64) {
     for surface in SurfaceId::ALL {
         let policy = state.surfaces.policy(surface).clone();
         if !policy.enabled {
             continue;
         }
-        let Some(ref_name) = state.surfaces.storage_ref_name(surface) else {
-            continue;
-        };
-        let target = state
-            .gateway
-            .store
-            .get_shelf(&policy.domain)
-            .and_then(|shelf| shelf.record(&ref_name))
-            .map(|rec| rec.target.clone());
-        match target {
-            Some(RefTarget::Commit(head)) => {
-                if state.surface_heads.get(&surface) != Some(&head) {
-                    hydrate_surface_from_state(state, surface, now);
+        let records = domain_records
+            .entry(policy.domain.clone())
+            .or_insert_with(|| effective_live_records_for_domain(state, config, &policy.domain));
+        let active_recalls = state.active_recalls_for(&policy.domain);
+
+        match surface {
+            SurfaceId::Nix => {
+                let prev_nars = std::mem::take(&mut state.surfaces.nix_state.nars);
+                let prev_infos = std::mem::take(&mut state.surfaces.nix_state.infos);
+                let mut next = NixServeState::empty(256, 256 * 1024, policy.domain.clone());
+                next.now = now;
+                next.recalls = active_recalls.entries;
+                for rec in records.iter().filter(|r| r.rkey.ns == NIX_NAMESPACE) {
+                    let Some(wal_meta) = NixBindingWalMeta::decode(&rec.val.metadata) else {
+                        continue;
+                    };
+                    let Some(payload_bytes) = read_content_ref(
+                        &state.packs,
+                        &state.gateway.store,
+                        &policy.domain,
+                        &wal_meta.payload_content_ref,
+                        &codec,
+                    ) else {
+                        continue;
+                    };
+                    let Some(payload) = NixBindingPayload::decode(&payload_bytes) else {
+                        continue;
+                    };
+                    let Some(nar_bytes) = read_content_ref(
+                        &state.packs,
+                        &state.gateway.store,
+                        &policy.domain,
+                        &payload.nar_content_ref,
+                        &codec,
+                    ) else {
+                        continue;
+                    };
+                    let Some(nar_hash) = parse_nar_hash_from_narinfo(&payload.narinfo) else {
+                        continue;
+                    };
+                    let nar_size = nar_bytes.len() as u64;
+                    if !next
+                        .nars_by_content
+                        .iter()
+                        .any(|(cid, _)| *cid == rec.val.content_id)
+                    {
+                        next.nars_by_content.push((rec.val.content_id, nar_bytes));
+                    }
+                    next.entries.push(NixCatalogEntry {
+                        store_path: payload.store_path,
+                        narinfo: payload.narinfo,
+                        content_id: rec.val.content_id,
+                        nar_content_ref: payload.nar_content_ref,
+                        nar_hash,
+                        nar_size,
+                        refs: payload.refs,
+                        payload_hashes: vec![rec.val.unsigned_payload_hash],
+                        writer_token_id: rec.val.writer_token_id,
+                        cosigner_token_ids: Vec::new(),
+                        deleted: false,
+                        deleted_at: None,
+                    });
                 }
+                next.nars = prev_nars;
+                next.infos = prev_infos;
+                state.surfaces.nix_state = next;
             }
-            Some(RefTarget::Deleted)
-                if state.surface_heads.remove(&surface).is_some()
-                    || *state.surfaces.tree(surface) != Node::empty_dir() =>
-            {
-                state.surfaces.hydrate_surface(
-                    surface,
-                    Node::empty_dir(),
-                    InMemoryContents::new(),
+            SurfaceId::Reapi => {
+                let mut next = ReapiCatalogState {
                     now,
-                );
+                    ..ReapiCatalogState::default()
+                };
+                for rec in records {
+                    if rec.rkey.ns == REAPI_CAS_NAMESPACE {
+                        if let Some(bd) = parse_action_key(&rec.rkey.key)
+                            && let Some(cref) = decode_reapi_blob_meta(&rec.val.metadata)
+                            && let Some(raw) = read_content_ref(
+                                &state.packs,
+                                &state.gateway.store,
+                                &policy.domain,
+                                &cref,
+                                &codec,
+                            )
+                        {
+                            next.cas_blobs.insert((bd.alg, bd.hash), raw);
+                        }
+                    } else if rec.rkey.ns == REAPI_AC_NAMESPACE
+                        && let Some(bd) = parse_action_key(&rec.rkey.key)
+                        && let Some(cref) = decode_reapi_action_meta(&rec.val.metadata)
+                        && let Some(raw) = read_content_ref(
+                            &state.packs,
+                            &state.gateway.store,
+                            &policy.domain,
+                            &cref,
+                            &codec,
+                        )
+                    {
+                        next.ac_results.insert((bd.alg, bd.hash, bd.size), raw);
+                    }
+                }
+                state.surfaces.reapi_state = next;
             }
-            Some(RefTarget::Deleted) | None => {}
+            SurfaceId::Oci => {
+                let mut next = OciCatalogState::empty();
+                next.domain = policy.domain.clone();
+                next.now = now;
+                next.recalls = active_recalls;
+                for rec in records.iter().filter(|r| r.rkey.ns == OCI_NAMESPACE) {
+                    let Some(oci_key) = OciKey::decode(&rec.rkey.key) else {
+                        continue;
+                    };
+                    match oci_key {
+                        OciKey::Blob(hash) => {
+                            if let Some(meta) = decode_blob_meta(&rec.val.metadata)
+                                && let Some(raw) = read_content_ref(
+                                    &state.packs,
+                                    &state.gateway.store,
+                                    &policy.domain,
+                                    &meta.content_ref,
+                                    &codec,
+                                )
+                            {
+                                next.blobs.insert(hash, raw);
+                            }
+                        }
+                        OciKey::Manifest { repo, digest } => {
+                            if let Some(meta) = decode_manifest_meta(&rec.val.metadata)
+                                && let Some(raw) = read_content_ref(
+                                    &state.packs,
+                                    &state.gateway.store,
+                                    &policy.domain,
+                                    &meta.content_ref,
+                                    &codec,
+                                )
+                            {
+                                next.manifests.insert((repo, digest), (raw, meta));
+                            }
+                        }
+                        OciKey::Tag { repo, name } => {
+                            if let Some(digest) = decode_tag_meta(&rec.val.metadata) {
+                                next.tags.insert((repo, name), digest);
+                            }
+                        }
+                        OciKey::Referrer {
+                            repo,
+                            subject,
+                            referrer,
+                        } => {
+                            if let Some(rm) = decode_referrer_meta(&rec.val.metadata) {
+                                next.referrers.insert((repo, subject, referrer), rm);
+                            }
+                        }
+                    }
+                }
+                state.surfaces.oci_state = next;
+            }
+            SurfaceId::Actions => {
+                let mut next = ActionsCatalogState::empty();
+                next.domain = policy.domain.clone();
+                next.recalls = active_recalls;
+                for rec in records.iter().filter(|r| r.rkey.ns == ACTIONS_NAMESPACE) {
+                    if let Some((version, norm_key)) = decode_actions_key(&rec.rkey.key)
+                        && let Some(cref) = decode_actions_meta(&rec.val.metadata)
+                        && let Some(archive) = read_content_ref(
+                            &state.packs,
+                            &state.gateway.store,
+                            &policy.domain,
+                            &cref,
+                            &codec,
+                        )
+                    {
+                        next.entries
+                            .insert((version, norm_key), (archive, rec.val.attested_at));
+                    }
+                }
+                state.surfaces.actions_state = next;
+            }
         }
     }
+
+    let _ = GENESIS_HASH;
 }
 
 #[cfg(test)]
@@ -611,16 +823,14 @@ mod tests {
         let mut packs = BTreeMap::new();
         packs.insert((Domain::Public, pack_id), pack_bytes);
 
-        // Tamper the index so a different (Kind::Node, forged_id) points to the
-        // offset/length of the real Chunk frame.
         let forged_id = object_id(Kind::Node, b"other");
         let mut tampered_index = valid_index.clone();
         tampered_index.rows[0].kind = Kind::Node;
         tampered_index.rows[0].id = forged_id;
 
-        let mut store = GatewayStore::default();
-        let mut shelf = GatewayShelf::default();
-        shelf.packs.push((pack_id, tampered_index));
+        let mut store = GatewayStore::empty();
+        let mut shelf = GatewayShelf::empty();
+        shelf.packs.push(((pack_id, [0u8; 16]), tampered_index));
         store.insert_shelf(Domain::Public, shelf);
 
         assert_eq!(
@@ -636,10 +846,9 @@ mod tests {
             "mismatched kind/id between index and extracted pack body must fail closed"
         );
 
-        // Sanity check: genuine index entry succeeds.
-        let mut good_store = GatewayStore::default();
-        let mut good_shelf = GatewayShelf::default();
-        good_shelf.packs.push((pack_id, valid_index));
+        let mut good_store = GatewayStore::empty();
+        let mut good_shelf = GatewayShelf::empty();
+        good_shelf.packs.push(((pack_id, [0u8; 16]), valid_index));
         good_store.insert_shelf(Domain::Public, good_shelf);
         assert_eq!(
             read_verified_object(
@@ -666,6 +875,9 @@ mod tests {
             token_file: "/tmp/token".to_owned(),
             retention: Some(120),
             domain: Domain::Public,
+            selector: None,
+            freshness: None,
+            quota_bytes: None,
         };
         let second_dup = Exposure {
             view: "heads/surface/reapi-other".to_owned(),
@@ -676,20 +888,21 @@ mod tests {
             token_file: "/tmp/token2".to_owned(),
             retention: Some(300),
             domain: Domain::Public,
+            selector: None,
+            freshness: None,
+            quota_bytes: None,
         };
 
-        // Single exposure applies per-surface retention override.
         assert!(
             state
-                .apply_exposure_policies(std::slice::from_ref(&first), 3600, 1024)
+                .apply_exposure_policies(std::slice::from_ref(&first), 3600, 1024, &BTreeMap::new())
                 .is_ok()
         );
         assert_eq!(state.surfaces.reapi_policy.retention, Some(120));
         assert_eq!(state.surfaces.effective_staging_age(SurfaceId::Reapi), 120);
         assert_eq!(state.surfaces.effective_staging_age(SurfaceId::Oci), 3600);
 
-        // Duplicate protocol SurfaceKind is rejected clearly.
-        let err = state.apply_exposure_policies(&[first, second_dup], 3600, 1024);
+        let err = state.apply_exposure_policies(&[first, second_dup], 3600, 1024, &BTreeMap::new());
         assert!(matches!(
             err,
             Err(TerranedError::DuplicateSurfaceExposure(SurfaceKind::Reapi))

@@ -10,7 +10,6 @@ use serde_json::json;
 use terrane_authz::Verb;
 use terrane_catalog::GENESIS_HASH;
 use terrane_core::ident::hex_encode;
-use terrane_format::domain::Domain;
 use terrane_surfaces::oci::{
     self, Call as OciCall, DEFAULT_MEDIA_TYPE, OciError, OciNames, Reference as OciReference,
     Request as OciRequest, Response as OciResponse, parse_manifest_metadata,
@@ -26,7 +25,7 @@ use super::{
 impl SurfaceRegistry {
     /// Handles one HTTP request routed to the OCI Distribution Spec v1.1 surface.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_oci<F>(
+    pub(super) fn handle_oci(
         &mut self,
         method: &Method,
         raw_target: &str,
@@ -34,13 +33,10 @@ impl SurfaceRegistry {
         raw_query: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
         restored_upload_out: &mut Option<(String, OciUploadSession)>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         self.prune_expired(auth.now);
 
         let required_verb = match *method {

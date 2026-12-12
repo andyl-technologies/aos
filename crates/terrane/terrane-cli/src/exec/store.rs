@@ -37,7 +37,6 @@ use terrane_store::fs::FsStore;
 use terrane_store::http::{HttpGatewayClient, PackPutOutcome, RefGetResponse, RefPutOutcome};
 use terrane_store::model::{CreateOutcome, GetResult, HeadResult, ListEntry, SwapOutcome};
 use terrane_store::s3::{S3Config, S3Store};
-use terrane_wire::route::Condition;
 use url::Url;
 
 use super::{CliError, MAX_TREE_DEPTH, render_path_bytes};
@@ -572,12 +571,10 @@ impl StoreHandle {
                 Ok(new_record)
             }
             Self::Gateway { client, .. } => {
-                let cond = match &expected {
-                    None => Condition::IfNoneMatchStar,
-                    Some((rec, _)) => Condition::IfMatch(rec.seq),
-                };
+                let expected_seq = expected.as_ref().map(|(rec, _)| rec.seq);
+                #[allow(deprecated)]
                 match client
-                    .put_ref(domain, name, cond, &new_record)
+                    .put_ref(domain, name, expected_seq, &new_record)
                     .await
                     .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
                 {

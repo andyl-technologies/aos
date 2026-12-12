@@ -22,6 +22,7 @@ rust_library(
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
     deps = [
+        "//crates/terrane/terrane-catalog:terrane_catalog",
         "//crates/terrane/terrane-core:terrane_core",
         "//crates/terrane/terrane-format:terrane_format",
     ] + aos_crates_deps([

@@ -117,7 +117,7 @@ async fn open_home_store(
 ) -> Result<OpenedHomeStore, String> {
     if location == "memory://" {
         let backend: Arc<dyn ObjectStore> = Arc::new(MemoryBucket::new());
-        let store = TypedStore::open(DynStore(backend), nonces)
+        let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
             .await
             .map_err(|err| format!("open memory store: {err}"))?;
         return Ok(OpenedHomeStore {
@@ -134,7 +134,7 @@ async fn open_home_store(
             let fs_store = FsStore::open(path)
                 .map_err(|err| format!("open filesystem store {location}: {err}"))?;
             let backend: Arc<dyn ObjectStore> = Arc::new(fs_store);
-            let store = TypedStore::open(DynStore(backend), nonces)
+            let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
                 .await
                 .map_err(|err| format!("probe filesystem store {location}: {err}"))?;
             Ok(OpenedHomeStore {
@@ -168,7 +168,7 @@ async fn open_home_store(
             s3_cfg.credentials = credentials;
             let s3_store = S3Store::from_config(s3_cfg).await;
             let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
-            let store = TypedStore::open(DynStore(backend), nonces)
+            let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
                 .await
                 .map_err(|err| format!("probe S3 store {location}: {err}"))?;
             Ok(OpenedHomeStore {
@@ -208,7 +208,7 @@ async fn open_home_store(
             let sigv4_prefix = prefix;
             let s3_store = S3Store::from_config(s3_cfg).await;
             let backend: Arc<dyn ObjectStore> = Arc::new(s3_store);
-            let store = TypedStore::open(DynStore(backend), nonces)
+            let store = TypedStore::open_create_only(DynStore(backend), "", nonces)
                 .await
                 .map_err(|err| format!("probe GCS S3-interop store {location}: {err}"))?;
             Ok(OpenedHomeStore {

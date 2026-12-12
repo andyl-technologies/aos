@@ -1,5 +1,7 @@
 //! Error types for Terrane wire protocol encoding and decoding.
 
+use terrane_authz::AuthzError;
+use terrane_catalog::CatalogError;
 use terrane_cbor::CborError;
 use terrane_format::FormatError;
 use terrane_pack::PackRefusal;
@@ -11,6 +13,14 @@ pub enum WireError {
     /// Canonical CBOR encoding or decoding failed.
     #[error("canonical CBOR error: {0}")]
     Cbor(#[from] CborError),
+
+    /// Authorization token or header codec failed.
+    #[error("authz error: {0}")]
+    Authz(#[from] AuthzError),
+
+    /// Catalog, provenance, or WAL codec failed.
+    #[error("catalog error: {0}")]
+    Catalog(#[from] CatalogError),
 
     /// Underlying Terrane record format encoding or decoding failed.
     #[error("format error: {0}")]
