@@ -22,7 +22,7 @@
 //! `Reboot` drains when requested and queues a full reboot. Kexec and a live
 //! userspace-only switch are not valid for an immutable image transition.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_cli_ui::output::{OutputMode, Printer};
@@ -596,32 +596,16 @@ async fn download_image(
     .with_context(|| format!("verifying image NAR for {}", img.store_path))?;
     aos_package_manager::store::import_nar(&result.local_path, &result.narinfo).await?;
 
-    // Copy the image file from the store path to the output.
-    // The image store path typically contains a single large file.
-    let store_dir = Path::new(&img.store_path);
-    if store_dir.is_dir() {
-        // Find the image file (usually the only regular file in the store path).
-        let mut found = false;
-        if let Ok(entries) = std::fs::read_dir(store_dir) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_file() {
-                    std::fs::copy(&path, output_path).with_context(|| {
-                        format!("copying {} to {}", path.display(), output_path)
-                    })?;
-                    found = true;
-                    break;
-                }
-            }
-        }
-        if !found {
-            bail!("no image file found in store path {}", img.store_path);
-        }
-    } else {
-        // Direct file — copy it.
-        std::fs::copy(store_dir, output_path)
-            .with_context(|| format!("copying image to {output_path}"))?;
-    }
+    // Copy the image file from the store path to the output off the async
+    // executor, staging through a unique sibling temporary file for atomic
+    // publication.
+    let store_path = PathBuf::from(&img.store_path);
+    let destination = PathBuf::from(output_path);
+    tokio::task::spawn_blocking(move || {
+        copy_image_from_store_atomically(&store_path, &destination)
+    })
+    .await
+    .context("image copy task failed")??;
 
     if printer.mode() == OutputMode::Json {
         printer.json(&serde_json::json!({
@@ -649,6 +633,44 @@ async fn download_image(
     }
 
     Ok(())
+}
+
+fn copy_image_from_store_atomically(store_path: &Path, destination: &Path) -> Result<()> {
+    let source = if store_path.is_dir() {
+        let mut found = None;
+        for entry in std::fs::read_dir(store_path)
+            .with_context(|| format!("reading store directory {}", store_path.display()))?
+        {
+            let entry = entry.with_context(|| {
+                format!("reading store directory entry in {}", store_path.display())
+            })?;
+            let path = entry.path();
+            if path.is_file() {
+                found = Some(path);
+                break;
+            }
+        }
+        found.ok_or_else(|| {
+            anyhow::anyhow!("no image file found in store path {}", store_path.display())
+        })?
+    } else {
+        store_path.to_path_buf()
+    };
+
+    let mut reader = std::fs::File::open(&source)
+        .with_context(|| format!("opening image source {}", source.display()))?;
+    let mut staged = aos_fs::StagedFile::new(
+        destination,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("staging image output {}", destination.display()))?;
+    std::io::copy(&mut reader, staged.as_file_mut())
+        .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
+    staged
+        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
+        .with_context(|| format!("publishing image to {}", destination.display()))
 }
 
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {

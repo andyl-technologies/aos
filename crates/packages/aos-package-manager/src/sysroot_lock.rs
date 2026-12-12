@@ -59,15 +59,16 @@ pub fn check_sysroot_lock(
     let mut violations = Vec::new();
     for (name, (pkg_hash, pkg_version)) in &package_map {
         if let Some((sys_hash, sys_version)) = sysroot_map.get(name)
-            && pkg_hash != sys_hash {
-                violations.push(SysrootLockViolation {
-                    name: name.clone(),
-                    sysroot_version: sys_version.clone(),
-                    sysroot_hash: sys_hash.clone(),
-                    package_version: pkg_version.clone(),
-                    package_hash: pkg_hash.clone(),
-                });
-            }
+            && pkg_hash != sys_hash
+        {
+            violations.push(SysrootLockViolation {
+                name: name.clone(),
+                sysroot_version: sys_version.clone(),
+                sysroot_hash: sys_hash.clone(),
+                package_version: pkg_version.clone(),
+                package_hash: pkg_hash.clone(),
+            });
+        }
     }
 
     // Sort by name for deterministic output.
@@ -284,9 +285,9 @@ pub fn format_violation_error(
             "  {:<16} sysroot: {:<12} (/nix/store/{}...)  package: {:<12} (/nix/store/{}...)\n",
             v.name,
             v.sysroot_version,
-            &v.sysroot_hash[..v.sysroot_hash.len().min(8)],
+            aos_core::text::truncate_chars(&v.sysroot_hash, 8),
             v.package_version,
-            &v.package_hash[..v.package_hash.len().min(8)],
+            aos_core::text::truncate_chars(&v.package_hash, 8),
         ));
     }
 

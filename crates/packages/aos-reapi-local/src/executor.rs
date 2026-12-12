@@ -179,14 +179,42 @@ pub async fn execute_action(
     };
 
     let exit_code = output.status.code().unwrap_or(1);
-    let stdout_digest = store.put_blob_unverified(&output.stdout)?;
-    let stderr_digest = store.put_blob_unverified(&output.stderr)?;
+    let capture_store = store.clone();
+    let capture_work_dir = work_dir.clone();
+    let action_result = tokio::task::spawn_blocking(move || {
+        capture_action_outputs(
+            &capture_store,
+            &capture_work_dir,
+            &declared_outputs,
+            &output.stdout,
+            &output.stderr,
+            exit_code,
+        )
+    })
+    .await
+    .map_err(|err| ExecError::Io(std::io::Error::other(err)))??;
+
+    // Keep the execution temp directory alive until blocking capture completes.
+    drop(exec_temp);
+    Ok(action_result)
+}
+
+fn capture_action_outputs(
+    store: &LocalStore,
+    work_dir: &Path,
+    declared_outputs: &BTreeSet<PathBuf>,
+    stdout: &[u8],
+    stderr: &[u8],
+    exit_code: i32,
+) -> Result<ActionResult, ExecError> {
+    let stdout_digest = store.put_blob_unverified(stdout)?;
+    let stderr_digest = store.put_blob_unverified(stderr)?;
 
     let mut output_files = Vec::new();
     let mut output_directories = Vec::new();
     let mut output_symlinks = Vec::new();
 
-    for rel in &declared_outputs {
+    for rel in declared_outputs {
         let full = work_dir.join(rel);
         let rel_str = rel.to_string_lossy().into_owned();
         let meta = match fs::symlink_metadata(&full) {
@@ -345,10 +373,9 @@ fn materialize_directory(
     }
 
     for file in &dir.files {
-        let file_digest = file
-            .digest
-            .as_ref()
-            .ok_or_else(|| ExecError::InvalidInput(format!("FileNode {:?} missing digest", file.name)))?;
+        let file_digest = file.digest.as_ref().ok_or_else(|| {
+            ExecError::InvalidInput(format!("FileNode {:?} missing digest", file.name))
+        })?;
         let bytes = store
             .get_blob(file_digest)?
             .ok_or_else(|| ExecError::MissingBlob(file_digest.hash.clone()))?;
@@ -370,10 +397,9 @@ fn materialize_directory(
     }
 
     for sub in &dir.directories {
-        let sub_digest = sub
-            .digest
-            .as_ref()
-            .ok_or_else(|| ExecError::InvalidInput(format!("DirectoryNode {:?} missing digest", sub.name)))?;
+        let sub_digest = sub.digest.as_ref().ok_or_else(|| {
+            ExecError::InvalidInput(format!("DirectoryNode {:?} missing digest", sub.name))
+        })?;
         let sub_dir = canonical_target.join(&sub.name);
         fs::create_dir(&sub_dir)?;
         materialize_directory(store, sub_digest, exec_root, &sub_dir)?;

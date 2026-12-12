@@ -118,8 +118,15 @@ impl ReapiService {
 
         let operation = match result {
             Ok(action_result) => {
-                if !cached_result && !action.do_not_cache && action_result.exit_code == 0 {
-                    let _ = self.store.put_action_result(&action_digest, &action_result);
+                if !cached_result
+                    && !action.do_not_cache
+                    && action_result.exit_code == 0
+                    && let Err(err) = self.store.put_action_result(&action_digest, &action_result)
+                {
+                    eprintln!(
+                        "aos-reapi-local: warning: failed to cache action result {}: {err}",
+                        action_digest.hash
+                    );
                 }
                 let exec_response = ExecuteResponse {
                     result: Some(action_result),

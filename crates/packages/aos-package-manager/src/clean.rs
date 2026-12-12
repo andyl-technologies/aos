@@ -220,12 +220,15 @@ async fn run_gc_locked(scope: ProfileScope, printer: &Printer, emit_json: bool) 
     printer.info("Running garbage collection...");
 
     let nix_env = aos_management_nix_env();
-    let output = tokio::process::Command::new("nix-store")
-        .envs(nix_env.iter().cloned())
-        .arg("--gc")
-        .output()
-        .await
-        .context("failed to run nix-store --gc")?;
+    let gc_env = nix_env.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new("nix-store");
+        command.envs(gc_env).arg("--gc");
+        aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
+    })
+    .await
+    .context("nix-store --gc task failed")?
+    .context("failed to run nix-store --gc")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);

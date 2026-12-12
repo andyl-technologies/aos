@@ -10,6 +10,35 @@ use crate::auth::Credential;
 use crate::protocol::ByteStream;
 use crate::types::{TransferOutput, TransferRequest, TransferResult};
 
+/// Default upper bound for in-memory S3 `GetObject` downloads (256 MiB) when
+/// [`TransferRequest::maximum_bytes`] is not explicitly specified.
+pub(crate) const DEFAULT_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Reads an async body into memory while enforcing a hard byte ceiling.
+///
+/// Reads at most `max_bytes + 1` bytes so oversized responses fail closed
+/// without unbounded allocation even when `Content-Length` is absent or wrong.
+///
+/// # Errors
+///
+/// Returns an error if reading from `reader` fails or if the stream yields
+/// more than `max_bytes` bytes.
+async fn read_memory_body_bounded<R>(reader: R, max_bytes: u64) -> Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut buf = Vec::new();
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .await
+        .context("reading S3 object body")?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!("S3 response exceeds the {max_bytes} byte limit");
+    }
+    Ok(buf)
+}
+
 impl S3Protocol {
     /// Buffering GetObject: reads the body in 64KB chunks into the
     /// request's output (memory, file with optional ranged resume, or
@@ -50,11 +79,15 @@ impl S3Protocol {
 
         match &request.output {
             TransferOutput::Memory => {
-                let mut buf = Vec::new();
-                body_reader
-                    .read_to_end(&mut buf)
-                    .await
-                    .context("reading S3 object body")?;
+                let limit = request.maximum_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
+                if let Some(len) = content_length
+                    && len > limit
+                {
+                    anyhow::bail!(
+                        "S3 response content-length {len} exceeds the {limit} byte limit"
+                    );
+                }
+                let buf = read_memory_body_bounded(body_reader, limit).await?;
                 let bytes_transferred = buf.len() as u64 + resume_offset;
 
                 Ok(TransferResult {
@@ -240,5 +273,43 @@ impl S3Protocol {
             TransferOutput::Sink(sink) => sink.position(),
             TransferOutput::Memory | TransferOutput::Callback(_) => Ok(0),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_memory_body_bounded_accepts_bodies_within_limit() -> Result<()> {
+        let exact = read_memory_body_bounded(std::io::Cursor::new(b"12345"), 5).await?;
+        assert_eq!(exact, b"12345");
+
+        let smaller = read_memory_body_bounded(std::io::Cursor::new(b"123"), 5).await?;
+        assert_eq!(smaller, b"123");
+
+        let empty = read_memory_body_bounded(std::io::Cursor::new(b""), 0).await?;
+        assert!(empty.is_empty());
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn read_memory_body_bounded_rejects_oversized_body_without_unbounded_read() -> Result<()>
+    {
+        let payload = vec![b'x'; 1024];
+        let mut cursor = std::io::Cursor::new(payload);
+        let err = match read_memory_body_bounded(&mut cursor, 16).await {
+            Ok(_) => anyhow::bail!("expected oversized S3 memory read to fail"),
+            Err(err) => err,
+        };
+
+        assert!(
+            err.to_string().contains("exceeds the 16 byte limit"),
+            "unexpected error: {err:#}"
+        );
+        // Verify the reader stopped at limit + 1 bytes instead of draining the stream.
+        assert_eq!(cursor.position(), 17);
+        Ok(())
     }
 }

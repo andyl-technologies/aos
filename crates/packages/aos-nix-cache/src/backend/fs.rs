@@ -70,40 +70,22 @@ impl FsBackend {
 #[async_trait]
 impl CacheBackend for FsBackend {
     async fn exists(&self, relative_path: &str) -> Result<bool> {
-        Ok(self.root.join(relative_path).exists())
+        validate_relative_path(relative_path)?;
+        let path = self.root.join(relative_path);
+        tokio::fs::try_exists(&path)
+            .await
+            .with_context(|| format!("checking existence of {}", path.display()))
     }
 
     async fn static_file_identity(
         &self,
         relative_path: &str,
     ) -> Result<Option<StaticFileIdentity>> {
+        validate_relative_path(relative_path)?;
         let path = self.root.join(relative_path);
-        let mut file = match std::fs::File::open(&path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
-        };
-        let metadata = file
-            .metadata()
-            .with_context(|| format!("stat {}", path.display()))?;
-        if !metadata.is_file() {
-            return Ok(None);
-        }
-        let mut hasher = Sha256::new();
-        let mut buffer = [0_u8; 128 * 1024];
-        loop {
-            let count = file
-                .read(&mut buffer)
-                .with_context(|| format!("reading {}", path.display()))?;
-            if count == 0 {
-                break;
-            }
-            hasher.update(&buffer[..count]);
-        }
-        Ok(Some(StaticFileIdentity {
-            byte_size: metadata.len(),
-            sha256: hex::encode(hasher.finalize()),
-        }))
+        tokio::task::spawn_blocking(move || hash_static_file(&path))
+            .await
+            .context("static file hashing task failed")?
     }
 
     async fn put_static_file(
@@ -310,5 +292,100 @@ impl CacheBackend for FsBackend {
 
     fn transfer_options(&self) -> TransferOptions {
         self.transfer.clone()
+    }
+}
+
+fn hash_static_file(path: &std::path::Path) -> Result<Option<StaticFileIdentity>> {
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
+    };
+    let metadata = file
+        .metadata()
+        .with_context(|| format!("stat {}", path.display()))?;
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+
+    let mut hasher = Sha256::new();
+    let mut buffer = [0_u8; 128 * 1024];
+    loop {
+        let count = file
+            .read(&mut buffer)
+            .with_context(|| format!("reading {}", path.display()))?;
+        if count == 0 {
+            break;
+        }
+        hasher.update(&buffer[..count]);
+    }
+
+    Ok(Some(StaticFileIdentity {
+        byte_size: metadata.len(),
+        sha256: hex::encode(hasher.finalize()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn exists_and_static_file_identity_reject_path_traversal() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let backend = FsBackend::new(
+            root.path().to_path_buf(),
+            Arc::new(TransferEngine::new(
+                aos_transfer::TransferEngineConfig::default(),
+            )),
+        );
+
+        for invalid in [
+            "",
+            "../escape",
+            "sub/../escape",
+            "/etc/passwd",
+            "a/./b",
+            "a\0b",
+        ] {
+            assert!(
+                backend.exists(invalid).await.is_err(),
+                "exists should reject invalid path {invalid:?}"
+            );
+            assert!(
+                backend.static_file_identity(invalid).await.is_err(),
+                "static_file_identity should reject invalid path {invalid:?}"
+            );
+        }
+
+        let rel = "objects/sample.bin";
+        let file_path = root.path().join(rel);
+        std::fs::create_dir_all(
+            file_path
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("missing parent"))?,
+        )?;
+        std::fs::write(&file_path, b"hello world")?;
+
+        assert!(backend.exists(rel).await?);
+        assert!(!backend.exists("objects/missing.bin").await?);
+
+        let identity = backend
+            .static_file_identity(rel)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("expected file identity"))?;
+        assert_eq!(identity.byte_size, 11);
+        assert_eq!(
+            identity.sha256,
+            "b94d27b9934d3e08a52e52d7da7dabfac484efe37a5380ee9088f7ace2efcde9"
+        );
+        assert!(
+            backend
+                .static_file_identity("objects/missing.bin")
+                .await?
+                .is_none()
+        );
+
+        Ok(())
     }
 }

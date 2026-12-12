@@ -14,7 +14,6 @@
 //! own [`PackageInventoryDetails`](aos_deployment_format::inventory::PackageInventoryDetails) record (which survives registry
 //! churn), falling back to the registry entry matched by store-path hash.
 
-use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
@@ -464,14 +463,15 @@ async fn realise_source_path(
 
 /// Run `nix-store --realise` and return its realised path.
 async fn realise_with_nix_store(source_drv: &str) -> Result<String> {
-    let output = tokio::process::Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["--realise", source_drv])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .context("running nix-store --realise")?;
+    let drv = source_drv.to_owned();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new("nix-store");
+        command.envs(aos_nix_env()).args(["--realise", &drv]);
+        aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
+    })
+    .await
+    .context("nix-store --realise task failed")?
+    .context("running nix-store --realise")?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
