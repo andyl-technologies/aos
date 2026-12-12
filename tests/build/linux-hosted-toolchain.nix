@@ -55,6 +55,40 @@
     kernel = targetKernel;
     systemdSystemPresets = empty;
   };
+  initScript = cross.buildPackages.writeTextFile {
+    name = "${testName}-init";
+    destination = "/init";
+    executable = true;
+    text =
+      builtins.replaceStrings
+      [
+        "@targetBash@"
+        "@targetCc@"
+        "@targetGcc@"
+        "@targetBinutils@"
+        "@targetCoreutils@"
+        "@targetGrep@"
+        "@targetUtilLinux@"
+        "@targetGlibcBin@"
+        "@targetPerl@"
+        "@llvmScript@"
+        "@rustScript@"
+      ]
+      [
+        "${targetPackages.bash}"
+        "${targetPackages.cc}"
+        "${targetPackages.gcc}"
+        "${targetPackages.binutils}"
+        "${targetPackages.coreutils}"
+        "${targetPackages.grep}"
+        "${targetPackages.util-linux}"
+        "${targetPackages.glibc.bin}"
+        "${targetPackages.perl}"
+        llvmScript
+        rustScript
+      ]
+      (builtins.readFile ./_linux-hosted-toolchain-script.sh);
+  };
   rootfs = import ../../pkgs/system/_systemd-abilities/platform/_rootfs-builder.nix {
     pkgs = cross.buildPackages;
     lib = cross.lib;
@@ -89,112 +123,8 @@
     symlinkFarmPkgs = [];
     postPopulate = ''
       ln -s ../usr/lib/aos/nix/store rootfs/nix/store
-      cat > rootfs/init <<'INIT'
-      #!${targetPackages.bash}/bin/bash
-      set -euxo pipefail
-
-      export PATH=${targetPackages.cc}/bin:${targetPackages.gcc}/bin:${targetPackages.binutils}/bin:${targetPackages.coreutils}/bin:${targetPackages.grep}/bin:${targetPackages.util-linux}/bin
-      export HOME=/tmp
-      export TMPDIR=/tmp
-      export LC_ALL=C
-
-      mount -t proc proc /proc
-      mount -t sysfs sysfs /sys
-      cd /tmp
-
-      test "$(gcc -dumpmachine)" = aarch64-unknown-linux-gnu
-      test "$(ld --version | head -n 1)" = "GNU ld (GNU Binutils) 2.41"
-      for driver in gcc g++ cc c++; do
-        for program in as ld; do
-          selected=$("$driver" -print-prog-name="$program")
-          expected="${targetPackages.binutils}/bin/$program"
-          test "$(readlink -f "$selected")" = "$(readlink -f "$expected")"
-        done
-      done
-
-      cat > hosted.c <<'SOURCE'
-      #include <stdio.h>
-      #include <string.h>
-
-      __attribute__((noinline)) static int compute(const char *text) {
-          char buffer[32];
-          strcpy(buffer, text);
-          return (int)strlen(buffer) + 36;
-      }
-
-      int main(void) {
-          return printf("hosted C result: %d\n", compute("ANDYL!")) < 0;
-      }
-      SOURCE
-      cc hosted.c -o hosted-c
-      test "$(./hosted-c)" = "hosted C result: 42"
-
-      cat > hosted.cc <<'SOURCE'
-      #include <algorithm>
-      #include <iostream>
-      #include <vector>
-
-      int main() {
-          std::vector<int> values{23, 19};
-          std::sort(values.begin(), values.end());
-          std::cout << "hosted C++ result: " << values[0] + values[1] << '\n';
-      }
-      SOURCE
-      c++ hosted.cc -o hosted-cxx
-      test "$(./hosted-cxx)" = "hosted C++ result: 42"
-
-      for script in ldd sotruss xtrace; do
-        test "$(head -n 1 ${targetPackages.glibc.bin}/bin/$script)" = '#!${targetPackages.bash}/bin/bash'
-        ${targetPackages.glibc.bin}/bin/$script --help > /tmp/libc-$script-help.txt
-        test -s /tmp/libc-$script-help.txt
-      done
-      test "$(head -n 1 ${targetPackages.glibc.bin}/bin/mtrace)" = '#!${targetPackages.perl}/bin/perl'
-      ${targetPackages.glibc.bin}/bin/mtrace --help > /tmp/libc-mtrace-help.txt
-      test -s /tmp/libc-mtrace-help.txt
-      printf '+ 0x1234 0x10\n- 0x1234\n' > /tmp/allocations.trace
-      ${targetPackages.glibc.bin}/bin/mtrace /tmp/allocations.trace > /tmp/mtrace-balanced.txt
-      grep -Fq 'No memory leaks.' /tmp/mtrace-balanced.txt
-      printf '+ 0x1234 0x10\n' > /tmp/allocations.trace
-      mtrace_status=0
-      ${targetPackages.glibc.bin}/bin/mtrace /tmp/allocations.trace > /tmp/mtrace-leak.txt || mtrace_status=$?
-      test "$mtrace_status" -eq 1
-      grep -Fq 'Memory not freed:' /tmp/mtrace-leak.txt
-
-      ${targetPackages.glibc.bin}/bin/ldd ./hosted-c > /tmp/hosted-c-libraries.txt
-      grep -Fq libc.so.6 /tmp/hosted-c-libraries.txt
-
-      readelf -h hosted-c > hosted.header
-      readelf -W -l hosted-c > hosted.segments
-      readelf -d hosted-c > hosted.dynamic
-      objdump -d hosted-c > hosted.disassembly
-
-      grep -Eq 'Type:.*DYN' hosted.header
-      grep -Eq 'GNU_STACK.*RW ' hosted.segments
-      grep -Fq 'GNU_RELRO' hosted.segments
-      grep -Fq 'BIND_NOW' hosted.dynamic
-      grep -Fq 'paciasp' hosted.disassembly
-
-      cc -fno-PIE -no-pie hosted.c -o hosted-no-pie
-      readelf -h hosted-no-pie > hosted-no-pie.header
-      grep -Eq 'Type:.*EXEC' hosted-no-pie.header
-      test "$(./hosted-no-pie)" = "hosted C result: 42"
-
-      printf 'int main(void) { int value = ; return value; }\n' > invalid.c
-      if cc invalid.c -o invalid-program >/tmp/invalid.stdout 2>/tmp/invalid.stderr; then
-        echo 'hosted compiler accepted malformed C' >&2
-        exit 1
-      fi
-      test -s /tmp/invalid.stderr
-
-      ${llvmScript}
-      ${rustScript}
-
-      echo AOS_HOSTED_TOOLCHAIN_VM_PASS
-      sync
-      echo b > /proc/sysrq-trigger
-      while :; do sleep 1; done
-      INIT
-      chmod +x rootfs/init
+      cp ${initScript}/init rootfs/init
+      chmod 0755 rootfs/init
     '';
   };
 in
