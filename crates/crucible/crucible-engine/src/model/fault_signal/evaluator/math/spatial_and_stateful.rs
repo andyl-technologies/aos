@@ -498,7 +498,7 @@ pub(in crate::model::fault_signal::evaluator) fn evaluate_stateful_node(
                 .opportunity
                 .as_ref()
                 .ok_or(SignalEvaluationError::OpportunityIdentityRequired)?;
-            if actual.operation().as_str() != opportunity.as_str() {
+            if !operation_matches_signal_id(actual.operation(), opportunity) {
                 return Err(SignalEvaluationError::OpportunityKindMismatch);
             }
             let row = states
@@ -537,7 +537,7 @@ pub(in crate::model::fault_signal::evaluator) fn evaluate_stateful_node(
                 .opportunity
                 .as_ref()
                 .ok_or(SignalEvaluationError::OpportunityIdentityRequired)?;
-            if actual.operation().as_str() != opportunity.as_str() {
+            if !operation_matches_signal_id(actual.operation(), opportunity) {
                 return Err(SignalEvaluationError::OpportunityKindMismatch);
             }
             let probability = if *bad {
