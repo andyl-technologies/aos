@@ -91,18 +91,12 @@ run_tracking_commit() {
   $IP link set lo up || true
   $IP addr add 127.0.0.1/8 dev lo 2>/dev/null || true
 
-  PYTHONUNBUFFERED=1 python3 -m http.server 18108 --bind 127.0.0.1 \
-    --directory /tmp/commit-cache > /tmp/commit-cache-http.log 2>&1 &
-  CACHE_PID=$!
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18108/nix-cache-info >/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  if curl -sf http://127.0.0.1:18108/nix-cache-info >/dev/null; then
+  if start_static_http_server /tmp/commit-cache 18108 \
+    /tmp/commit-cache-http.log 18108; then
+    CACHE_PID=$HTTP_SERVER_PID
     pass "commit static cache HTTP server started"
   else
+    CACHE_PID=$HTTP_SERVER_PID
     cat /tmp/commit-cache-http.log || true
     fail "commit static cache HTTP server started"
   fi

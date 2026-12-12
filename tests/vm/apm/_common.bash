@@ -107,7 +107,7 @@ wait_for_cache_server() {
   esac
   local _i
   for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf "$url" >/dev/null; then
+    if "${CURL:-curl}" -sf "$url" >/dev/null; then
       return 0
     fi
     sleep 1

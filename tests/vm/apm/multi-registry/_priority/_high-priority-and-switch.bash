@@ -1,6 +1,6 @@
 # Phase 3 of the multi-registry priority VM test: unfiltered high-priority
 # install, explicit source switch, and source-preserving reinstall.
-# Embedded by tests/vm/apm/multi_registry.nix after _duplicate-lifecycle.bash.
+# Embedded by tests/vm/apm/multi_registry.nix after _duplicate-upgrade-and-remove.bash.
 
 run_priority_high_and_switch() {
 export HOME=/tmp/priority-consumer

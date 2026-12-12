@@ -19,17 +19,6 @@ set_isolated_home() {
   mkdir -p "$HOME"
 }
 
-wait_for_origin_default_http() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf "$HTTP_ORIGIN_URL/HEAD" >/dev/null \
-      && curl -sf "$HTTP_ORIGIN_URL/nix-cache-info" >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 export APM_SYSTEM_CONFIG_DIR=/tmp/origin-default-system-config
 mkdir -p "$APM_SYSTEM_CONFIG_DIR"
 
@@ -198,12 +187,13 @@ assert_file_exists "/tmp/origin-default-upload/info/refs" \
 
 "$IP" link set lo up || true
 "$IP" addr add 127.0.0.1/8 dev lo 2>/dev/null || true
-PYTHONUNBUFFERED=1 python3 -m http.server 18132 --bind 127.0.0.1 \
-  --directory /tmp/origin-default-upload > /tmp/origin-default-http.log 2>&1 &
-ORIGIN_PID=$!
-if wait_for_origin_default_http; then
+if start_static_http_server /tmp/origin-default-upload 18132 \
+  /tmp/origin-default-http.log "$HTTP_ORIGIN_URL/HEAD" \
+  && wait_for_cache_server "$HTTP_ORIGIN_URL/nix-cache-info"; then
+  ORIGIN_PID=$HTTP_SERVER_PID
   pass "uploaded origin default HTTP server started"
 else
+  ORIGIN_PID=$HTTP_SERVER_PID
   cat /tmp/origin-default-http.log || true
   fail "uploaded origin default HTTP server started"
 fi

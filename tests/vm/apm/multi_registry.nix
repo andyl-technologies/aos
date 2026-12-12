@@ -198,7 +198,9 @@ in {
       + "\n"
       + builtins.readFile ./multi-registry/_priority/_setup-and-discovery.bash
       + "\n"
-      + builtins.readFile ./multi-registry/_priority/_duplicate-lifecycle.bash
+      + builtins.readFile ./multi-registry/_priority/_duplicate-install-and-hold.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_duplicate-upgrade-and-remove.bash
       + "\n"
       + builtins.readFile ./multi-registry/_priority/_high-priority-and-switch.bash
       + "\n"
@@ -206,7 +208,8 @@ in {
       + ''
 
         run_priority_setup_and_discovery
-        run_priority_duplicate_lifecycle
+        run_priority_duplicate_install_and_hold
+        run_priority_duplicate_upgrade_and_remove
         run_priority_high_and_switch
         run_priority_low_and_policy
       '';

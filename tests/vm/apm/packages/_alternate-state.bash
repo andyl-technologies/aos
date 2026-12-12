@@ -60,12 +60,12 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 
 "$IP" link set lo up || true
 "$IP" addr add 127.0.0.1/8 dev lo 2>/dev/null || true
-PYTHONUNBUFFERED=1 python3 -m http.server 18123 --bind 127.0.0.1 \
-  --directory /tmp/source-alt-cache > /tmp/source-alt-cache-http.log 2>&1 &
-CACHE_PID=$!
-if wait_for_cache_server 18123; then
+if start_static_http_server /tmp/source-alt-cache 18123 \
+  /tmp/source-alt-cache-http.log 18123; then
+  CACHE_PID=$HTTP_SERVER_PID
   pass "static cache HTTP server started"
 else
+  CACHE_PID=$HTTP_SERVER_PID
   cat /tmp/source-alt-cache-http.log || true
   fail "static cache HTTP server started"
 fi

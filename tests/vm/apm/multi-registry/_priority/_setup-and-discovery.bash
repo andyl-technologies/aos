@@ -60,21 +60,13 @@ assert_file_exists "/tmp/high-priority-cache/$SWITCH_HIGH_HASH.narinfo" \
 $IP link set lo up || true
 $IP addr add 127.0.0.1/8 dev lo 2>/dev/null || true
 
-PYTHONUNBUFFERED=1 python3 -m http.server 18101 --bind 127.0.0.1 \
-  --directory /tmp/low-priority-cache > /tmp/low-priority-cache-http.log 2>&1 &
-LOW_CACHE_PID=$!
-PYTHONUNBUFFERED=1 python3 -m http.server 18102 --bind 127.0.0.1 \
-  --directory /tmp/high-priority-cache > /tmp/high-priority-cache-http.log 2>&1 &
-HIGH_CACHE_PID=$!
-for _i in 1 2 3 4 5 6 7 8 9 10; do
-  if $CURL -sf http://127.0.0.1:18101/nix-cache-info >/dev/null \
-    && $CURL -sf http://127.0.0.1:18102/nix-cache-info >/dev/null; then
-    break
-  fi
-  sleep 1
-done
-if $CURL -sf http://127.0.0.1:18101/nix-cache-info >/dev/null \
-  && $CURL -sf http://127.0.0.1:18102/nix-cache-info >/dev/null; then
+start_static_http_server /tmp/low-priority-cache 18101 \
+  /tmp/low-priority-cache-http.log
+LOW_CACHE_PID=$HTTP_SERVER_PID
+start_static_http_server /tmp/high-priority-cache 18102 \
+  /tmp/high-priority-cache-http.log
+HIGH_CACHE_PID=$HTTP_SERVER_PID
+if wait_for_cache_server 18101 && wait_for_cache_server 18102; then
   pass "priority static cache HTTP servers started"
 else
   cat /tmp/low-priority-cache-http.log || true

@@ -53,12 +53,11 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 
 "$IP" link set lo up || true
 "$IP" addr add 127.0.0.1/8 dev lo 2>/dev/null || true
-PYTHONUNBUFFERED=1 python3 -m http.server 18124 --bind 127.0.0.1 \
-  --directory /tmp/readd-cache > /tmp/readd-cache-http.log 2>&1 &
-CACHE_PID=$!
-if wait_for_cache_server 18124; then
+if start_static_http_server /tmp/readd-cache 18124 /tmp/readd-cache-http.log 18124; then
+  CACHE_PID=$HTTP_SERVER_PID
   pass "static cache HTTP server started"
 else
+  CACHE_PID=$HTTP_SERVER_PID
   cat /tmp/readd-cache-http.log || true
   fail "static cache HTTP server started"
 fi

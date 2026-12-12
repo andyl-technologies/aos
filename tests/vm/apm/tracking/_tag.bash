@@ -78,18 +78,12 @@ run_tracking_tag() {
   $IP link set lo up || true
   $IP addr add 127.0.0.1/8 dev lo 2>/dev/null || true
 
-  PYTHONUNBUFFERED=1 python3 -m http.server 18105 --bind 127.0.0.1 \
-    --directory /tmp/tag-cache > /tmp/tag-cache-http.log 2>&1 &
-  CACHE_PID=$!
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18105/nix-cache-info >/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  if curl -sf http://127.0.0.1:18105/nix-cache-info >/dev/null; then
+  if start_static_http_server /tmp/tag-cache 18105 \
+    /tmp/tag-cache-http.log 18105; then
+    CACHE_PID=$HTTP_SERVER_PID
     pass "tag static cache HTTP server started"
   else
+    CACHE_PID=$HTTP_SERVER_PID
     cat /tmp/tag-cache-http.log || true
     fail "tag static cache HTTP server started"
   fi

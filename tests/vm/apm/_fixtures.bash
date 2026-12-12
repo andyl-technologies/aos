@@ -51,13 +51,24 @@ assert_file_not_contains() {
   fi
 }
 
+start_static_http_server() {
+  local dir="$1"
+  local port="$2"
+  local log="${3:-/tmp/http-$port.log}"
+  local probe_target="${4:-}"
+  PYTHONUNBUFFERED=1 python3 -m http.server "$port" --bind 127.0.0.1 \
+    --directory "$dir" > "$log" 2>&1 &
+  HTTP_SERVER_PID=$!
+  if [ -n "$probe_target" ]; then
+    wait_for_cache_server "$probe_target"
+  fi
+}
+
 start_http_server() {
   local dir="$1"
   local port="$2"
   local log="${3:-/tmp/http-$port.log}"
-  python3 -m http.server "$port" --bind 127.0.0.1 --directory "$dir" \
-    > "$log" 2>&1 &
-  HTTP_SERVER_PID=$!
+  start_static_http_server "$dir" "$port" "$log"
   sleep 1
 }
 

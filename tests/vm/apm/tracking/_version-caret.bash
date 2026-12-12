@@ -102,18 +102,12 @@ run_tracking_version_caret() {
   $IP link set lo up || true
   $IP addr add 127.0.0.1/8 dev lo 2>/dev/null || true
 
-  PYTHONUNBUFFERED=1 python3 -m http.server 18107 --bind 127.0.0.1 \
-    --directory /tmp/vcaret-cache > /tmp/vcaret-cache-http.log 2>&1 &
-  CACHE_PID=$!
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18107/nix-cache-info >/dev/null; then
-      break
-    fi
-    sleep 1
-  done
-  if curl -sf http://127.0.0.1:18107/nix-cache-info >/dev/null; then
+  if start_static_http_server /tmp/vcaret-cache 18107 \
+    /tmp/vcaret-cache-http.log 18107; then
+    CACHE_PID=$HTTP_SERVER_PID
     pass "vcaret static cache HTTP server started"
   else
+    CACHE_PID=$HTTP_SERVER_PID
     cat /tmp/vcaret-cache-http.log || true
     fail "vcaret static cache HTTP server started"
   fi
