@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Nix binary cache, REAPI v2, OCI Distribution v1.1, and GitHub Actions v2 protocol surfaces over Terrane trees"
+description = "Nix binary cache, REAPI v2, OCI Distribution v1.1, and GitHub Actions v2 unified WAL/L1 catalog protocol surfaces"
 
 [dependencies]
 hex.workspace = true
@@ -14,10 +14,11 @@ serde.workspace = true
 serde_json.workspace = true
 terrane-authz.workspace = true
 terrane-cache-core.workspace = true
+terrane-catalog.workspace = true
+terrane-cbor.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-nar.workspace = true
-terrane-wire.workspace = true
 thiserror.workspace = true
 zstd.workspace = true
 

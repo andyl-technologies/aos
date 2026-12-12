@@ -4,13 +4,11 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 publish = false
-description = "Shared cache tree layout, side-file retention tracking, rebase-safe history cuts, and CAS write coalescing for Terrane"
+description = "Shared cache content storage, canonical tree entry helpers, and hex/line codecs for Terrane cache surfaces"
 
 [dependencies]
 terrane-core.workspace = true
 terrane-format.workspace = true
-terrane-mount.workspace = true
-thiserror.workspace = true
 
 [lints]
 workspace = true

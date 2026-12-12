@@ -25,8 +25,15 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+use terrane_authz::TokenSignatureScheme;
+use terrane_catalog::{
+    EntryKind, RecallSet, RouterEnv, ScopedLabel, Selector, Snapshot, Tier, Timestamp, Variant,
+    active_tier_tombstones, check_freshness, classify_empty_tier, effective_recalls,
+    freshness_policy_allowed, is_recalled, select_tiered, sort_tiers_desc, variant_better,
+};
 use terrane_cbor::{CborError, CborValue, decode as cbor_decode, encode as cbor_encode};
 use terrane_core::base::{Digest, valid_utf8_name};
+use terrane_format::commit::SignatureScheme;
 use thiserror::Error;
 
 pub mod credentials;
@@ -229,11 +236,42 @@ where
     Some(target)
 }
 
-/// Durable cursor record stored on `jobs/<job>/<shard>`
-/// (`Terrane.Jobs.CursorRecord`).
+/// Catalog namespace for tree-job shard cursors in the unified WAL + L1 multimap
+/// (`Terrane.Jobs.jobsNamespace`).
+pub const JOBS_NAMESPACE: &[u8] = b"jobs";
+
+/// Maximum byte length of a job name (`230` bytes), ensuring that
+/// [`job_writer_id`] (`"job-" ++ job ++ "-" ++ <20 digits>`, +25 bytes) stays
+/// within the 255-byte `valid_writer_name` limit (`Terrane.Jobs.maxJobNameBytes`).
+pub const MAX_JOB_NAME_BYTES: usize = 230;
+
+/// Canonical multimap key for `(job, shard)` under `ns = "jobs"`:
+/// `<job>/<20-digit-shard>` (`Terrane.Jobs.jobKey`).
+#[must_use]
+pub fn job_key(job: &[u8], shard: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(job.len() + 21);
+    out.extend_from_slice(job);
+    out.push(b'/');
+    out.extend_from_slice(format!("{shard:020}").as_bytes());
+    out
+}
+
+/// Per-shard WAL writer inbox identifier `<domain>/wal/<writer>/`:
+/// `job-<job>-<20-digit-shard>` (`Terrane.Jobs.jobWriterId`).
+#[must_use]
+pub fn job_writer_id(job: &[u8], shard: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(job.len() + 25);
+    out.extend_from_slice(b"job-");
+    out.extend_from_slice(job);
+    out.push(b'-');
+    out.extend_from_slice(format!("{shard:020}").as_bytes());
+    out
+}
+
+/// Durable cursor record stored under `ns = "jobs"` (`Terrane.Jobs.CursorRecord`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CursorRecord {
-    /// Valid UTF-8 protocol name of the job (`valid_utf8_name`).
+    /// Valid UTF-8 protocol name of the job (`valid_utf8_name`, `<= MAX_JOB_NAME_BYTES`).
     pub job: Vec<u8>,
     /// Zero-based shard index (`shard < total_shards`).
     pub shard: u64,
@@ -250,7 +288,9 @@ impl CursorRecord {
     /// representable (`Terrane.Jobs.CursorRecord.wellFormed`).
     #[must_use]
     pub fn is_well_formed(&self) -> bool {
-        valid_utf8_name(&self.job) && self.shard < self.total_shards
+        valid_utf8_name(&self.job)
+            && self.job.len() <= MAX_JOB_NAME_BYTES
+            && self.shard < self.total_shards
     }
 }
 
@@ -373,6 +413,130 @@ impl<K: Clone> PinnedJob<K> {
         };
         record.cursor <= keys.len() as u64
     }
+}
+
+fn pick_max_cursor(records: &[CursorRecord]) -> Option<CursorRecord> {
+    let mut best: Option<&CursorRecord> = None;
+    for r in records.iter().rev() {
+        best = match best {
+            None => Some(r),
+            Some(cur) if cur.cursor < r.cursor => Some(r),
+            Some(cur) => Some(cur),
+        };
+    }
+    best.cloned()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_shard_cursor_in_tier<'a>(
+    recalls: &RecallSet,
+    required_local: &[ScopedLabel],
+    tier: &Tier,
+    key_variants: &'a [Variant],
+    job: &[u8],
+    shard: u64,
+    expected_base_commit: Digest,
+    expected_total_shards: u64,
+    max_cursor: u64,
+) -> (Vec<&'a Variant>, Vec<CursorRecord>) {
+    let tier_all: Vec<&Variant> = key_variants
+        .iter()
+        .filter(|v| v.satisfies_tier(required_local, tier))
+        .collect();
+    let tier_tombs = active_tier_tombstones(required_local, recalls, tier, key_variants);
+    let mut records = Vec::new();
+    for v in &tier_all {
+        if !is_recalled(recalls, v)
+            && v.kind == EntryKind::Live
+            && !tier_tombs.iter().any(|tomb| variant_better(tomb, v))
+            && let Ok(r) = decode_cursor(&v.metadata)
+            && r.job == job
+            && r.shard == shard
+            && r.base_commit == expected_base_commit
+            && r.total_shards == expected_total_shards
+            && r.cursor <= max_cursor
+        {
+            records.push(r);
+        }
+    }
+    (tier_all, records)
+}
+
+/// Authoritative tier-scoped shard cursor resolution over `ns = "jobs"`
+/// (`Terrane.Jobs.resolveShardCursor`).
+///
+/// Enforces freshness against `env`/`snap`/`ts`, merges `snap.recalls` with
+/// uncompacted `extra_recalls`, evaluates tiers strictly in descending priority
+/// order (honoring `allow_fallback_on_miss`, `allow_fallback_on_recall`, and
+/// tombstone deletion barriers), and validates `(job, shard, expected_base_commit,
+/// expected_total_shards, cursor <= max_cursor)`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn resolve_shard_cursor<S: SignatureScheme, A: TokenSignatureScheme>(
+    env: &RouterEnv<'_, S, A>,
+    snap: &Snapshot,
+    ts: Option<&Timestamp>,
+    sel: &Selector,
+    variants: &[Variant],
+    job: &[u8],
+    shard: u64,
+    expected_base_commit: Digest,
+    expected_total_shards: u64,
+    max_cursor: u64,
+    extra_recalls: &RecallSet,
+) -> Option<CursorRecord> {
+    if !freshness_policy_allowed(env.min_freshness, sel.freshness) {
+        return None;
+    }
+    if !check_freshness(
+        env.sig_scheme,
+        env.snapshot_keys,
+        env.ts_keys,
+        env.catalog_id,
+        &env.domain,
+        sel.freshness,
+        sel.local_floor_seq,
+        env.now,
+        snap,
+        ts,
+    ) {
+        return None;
+    }
+
+    let target_key = job_key(job, shard);
+    let key_variants: Vec<Variant> = variants
+        .iter()
+        .filter(|v| v.ns == JOBS_NAMESPACE && v.key == target_key)
+        .cloned()
+        .collect();
+    let recalls = effective_recalls(snap, extra_recalls);
+    let tiers = sort_tiers_desc(&sel.tiers);
+
+    select_tiered(
+        |tier| {
+            let (tier_all, records) = resolve_shard_cursor_in_tier(
+                &recalls,
+                &sel.required_local,
+                tier,
+                &key_variants,
+                job,
+                shard,
+                expected_base_commit,
+                expected_total_shards,
+                max_cursor,
+            );
+            match pick_max_cursor(&records) {
+                Some(win) => terrane_catalog::TierOutcome::Selected(win),
+                None => {
+                    let tier_tombs =
+                        active_tier_tombstones(&sel.required_local, &recalls, tier, &key_variants);
+                    let had_recalled = tier_all.iter().any(|v| is_recalled(&recalls, v));
+                    classify_empty_tier(!tier_tombs.is_empty(), had_recalled)
+                }
+            }
+        },
+        &tiers,
+    )
 }
 
 #[cfg(test)]

@@ -8,6 +8,7 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Response, StatusCode, header};
 use serde_json::json;
 use terrane_authz::Verb;
+use terrane_catalog::GENESIS_HASH;
 use terrane_core::ident::hex_encode;
 use terrane_format::domain::Domain;
 use terrane_surfaces::oci::{
@@ -165,8 +166,7 @@ impl SurfaceRegistry {
         if !OciNames::valid_repo(repo.as_bytes()) {
             return oci_error_from_domain(OciError::NameInvalid);
         }
-        let repo_key = OciNames::repo_key(repo.as_bytes());
-        let mut tags: Vec<String> = oci::tags(&self.oci_tree, &repo_key)
+        let mut tags: Vec<String> = oci::tags_list(&self.oci_state, repo.as_bytes())
             .into_iter()
             .map(|t| String::from_utf8_lossy(&t).into_owned())
             .collect();
@@ -205,7 +205,7 @@ impl SurfaceRegistry {
                 subject: digest.as_bytes().to_vec(),
             },
         };
-        let (resp, _) = oci::serve(&mut self.oci_contents, &call, &self.oci_tree);
+        let (resp, _) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
         match resp {
             OciResponse::Referrers(refs) => {
                 let descriptors: Vec<serde_json::Value> = refs
@@ -269,7 +269,7 @@ impl SurfaceRegistry {
                     digest: mount_digest.as_bytes().to_vec(),
                 },
             };
-            let (resp, _) = oci::serve(&mut self.oci_contents, &call, &self.oci_tree);
+            let (resp, _) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
             return match resp {
                 OciResponse::Mounted => {
                     let mut r =
@@ -302,10 +302,10 @@ impl SurfaceRegistry {
                     bytes: body.to_vec(),
                 },
             };
-            let (resp, next_tree) = oci::serve(&mut self.oci_contents, &call, &self.oci_tree);
+            let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
             return match resp {
                 OciResponse::Created(created) => {
-                    self.oci_tree = next_tree;
+                    self.oci_state = next_state;
                     let digest_str = String::from_utf8_lossy(&created);
                     let mut r =
                         status_response(StatusCode::CREATED, "application/json", Vec::new());
@@ -442,10 +442,10 @@ impl SurfaceRegistry {
                         bytes: combined,
                     },
                 };
-                let (resp, next_tree) = oci::serve(&mut self.oci_contents, &call, &self.oci_tree);
+                let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
                 match resp {
                     OciResponse::Created(created) => {
-                        self.oci_tree = next_tree;
+                        self.oci_state = next_state;
                         *restored_upload_out = Some((uuid.to_owned(), session));
                         let digest_str = String::from_utf8_lossy(&created);
                         let mut r =
@@ -520,7 +520,7 @@ impl SurfaceRegistry {
             repo: repo.as_bytes().to_vec(),
             request,
         };
-        let (resp, next_tree) = oci::serve(&mut self.oci_contents, &call, &self.oci_tree);
+        let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
         match resp {
             OciResponse::Found(size) => {
                 let mut r = status_response(StatusCode::OK, "application/octet-stream", Vec::new());
@@ -546,7 +546,7 @@ impl SurfaceRegistry {
                 r
             }
             OciResponse::Deleted => {
-                self.oci_tree = next_tree;
+                self.oci_state = next_state;
                 let mut r = status_response(StatusCode::ACCEPTED, "application/json", Vec::new());
                 add_oci_api_version(&mut r);
                 r
@@ -619,7 +619,7 @@ impl SurfaceRegistry {
             repo: repo.as_bytes().to_vec(),
             request,
         };
-        let (resp, next_tree) = oci::serve(&mut self.oci_contents, &call, &self.oci_tree);
+        let (resp, next_state) = oci::serve(&call, &self.oci_state, GENESIS_HASH, &[]);
         match resp {
             OciResponse::ManifestHead {
                 digest,
@@ -659,7 +659,7 @@ impl SurfaceRegistry {
                 r
             }
             OciResponse::Created(digest) => {
-                self.oci_tree = next_tree;
+                self.oci_state = next_state;
                 let digest_str = String::from_utf8_lossy(&digest);
                 let mut r = status_response(StatusCode::CREATED, "application/json", Vec::new());
                 add_oci_api_version(&mut r);
@@ -676,7 +676,7 @@ impl SurfaceRegistry {
                 r
             }
             OciResponse::Deleted => {
-                self.oci_tree = next_tree;
+                self.oci_state = next_state;
                 let mut r = status_response(StatusCode::ACCEPTED, "application/json", Vec::new());
                 add_oci_api_version(&mut r);
                 r

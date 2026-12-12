@@ -1,10 +1,11 @@
-//! Conformance replay of the unified WAL, provenance, and multimap vector suites
-//! under `formal/terrane/vectors/`.
+//! Conformance replay of the unified WAL, provenance, multimap, and catalog
+//! vector suites under `formal/terrane/vectors/`.
 //!
 //! Covers:
 //! - `wal` (13 vectors)
 //! - `provenance` (26 vectors)
 //! - `multimap` (59 vectors)
+//! - `catalog` (26 vectors)
 
 #![forbid(unsafe_code)]
 
@@ -20,6 +21,7 @@ use terrane_authz::{
     AuthzError, AuthzRequest, Block, Caveat, Envelope, Grant, Pattern, Preimage, RootBlock,
     Segment, Token, TokenSignatureScheme, Verb, WRITER_ID_CLAIM_KEY, authorize, catalog_read_path,
 };
+use terrane_cache_core::layout::InMemoryContents;
 use terrane_catalog::{
     AccessTouch, ActiveWriter, Budget, CatalogEvent, CatalogMark, CatalogState, CatalogTiming,
     CompactLease, CorruptReason, DigestTarget, DrainState, Endorsement, EntryKind, EntryValue,
@@ -48,17 +50,24 @@ use terrane_cbor::{CborValue, encode as cbor_encode};
 use terrane_conformance::{
     ConformanceError, VectorPair, assert_json_eq, discover_vectors, vectors_root,
 };
-use terrane_core::base::Digest;
-use terrane_core::ident::hex_encode;
+use terrane_core::base::{ContentRef, Digest};
+use terrane_core::ident::{hex_encode, sha256_hash};
+use terrane_core::tree::Node;
 use terrane_format::FormatError;
 use terrane_format::commit::SignatureScheme;
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, KeyClass, StoreKey, valid_catalog_namespace};
+use terrane_format::manifest::store_file;
 use terrane_format::wal_keys::WalKey;
+use terrane_nar::base32 as nar_base32;
+use terrane_nar::nar;
+use terrane_nar::narinfo;
+use terrane_nar::store_path::{DEFAULT_STORE_DIR, StorePath};
 use terrane_store::{
     CreateOutcome, GetResult, HeadResult, ListEntry, MemoryBucket, ObjectStore, OpenMode, Route,
     ScopedStore, StoreError, SwapOutcome, UnconditionalBucket, match_route,
 };
+use terrane_surfaces::{actions, catalog_variant_objects, nix, oci, reapi};
 
 const DEFAULT_CATALOG_ID: [u8; 16] = [0x42; 16];
 const FOREIGN_CATALOG_ID: [u8; 16] = [0x99; 16];
@@ -378,11 +387,61 @@ fn parse_tier(v: &Value) -> Result<Tier, ConformanceError> {
     })
 }
 
+fn mk_single_file_nar(payload_str: &str) -> Vec<u8> {
+    let payload = payload_str.as_bytes();
+    let node = Node::File {
+        executable: false,
+        size: payload.len() as u64,
+        content: ContentRef::Inline(mk_digest(payload_str)),
+    };
+    nar::serialize(|_| Some(payload.to_vec()), &node).unwrap_or_default()
+}
+
+fn mk_valid_narinfo(
+    store_dir: &[u8],
+    sp: &StorePath,
+    nar_bytes: &[u8],
+    ref_bases: &[Vec<u8>],
+) -> Vec<u8> {
+    let nar_hash = nar_base32::encode(&sha256_hash(nar_bytes));
+    let mut sha_val = b"sha256:".to_vec();
+    sha_val.extend_from_slice(&nar_hash);
+    let mut url_val = b"nar/".to_vec();
+    url_val.extend_from_slice(&nar_hash);
+    url_val.extend_from_slice(b".nar");
+    let size_val = nar_bytes.len().to_string().into_bytes();
+
+    let mut lines = vec![
+        (b"StorePath".to_vec(), sp.full(store_dir)),
+        (b"URL".to_vec(), url_val),
+        (b"Compression".to_vec(), b"none".to_vec()),
+        (b"FileHash".to_vec(), sha_val.clone()),
+        (b"FileSize".to_vec(), size_val.clone()),
+        (b"NarHash".to_vec(), sha_val),
+        (b"NarSize".to_vec(), size_val),
+    ];
+    if !ref_bases.is_empty() {
+        let mut joined = Vec::new();
+        for (idx, base) in ref_bases.iter().enumerate() {
+            if idx > 0 {
+                joined.push(b' ');
+            }
+            joined.extend_from_slice(base);
+        }
+        lines.push((b"References".to_vec(), joined));
+    }
+    narinfo::render(&lines)
+}
+
 fn parse_recall_entry(v: &Value) -> Result<RecallEntry, ConformanceError> {
     let kind = req_str(v, "kind")?;
     let val = req_str(v, "target")?;
     let target = match kind {
         "content" => RecallTarget::ContentDigest(mk_digest(val)),
+        "narPayload" => RecallTarget::ContentDigest(nix::nar_content_id(&mk_single_file_nar(val))),
+        "actionPayload" => {
+            RecallTarget::ContentDigest(reapi::action_result_content_id(val.as_bytes()))
+        }
         "payload" => RecallTarget::UnsignedPayload(mk_digest(val)),
         "token" => RecallTarget::TokenId {
             id: mk_digest(val),
@@ -5342,4 +5401,2377 @@ fn eval_multimap(j: &Value) -> Result<Value, ConformanceError> {
 fn vectors_multimap() {
     let count = run_suite("multimap", |pair| eval_multimap(&pair.input));
     assert_eq!(count, 59);
+}
+
+// ===========================================================================
+// Suite 4: `catalog` (`Reference/Catalog.lean::runCatalog`, 26 vectors)
+// ===========================================================================
+
+fn parse_reapi_alg(s: &str) -> Result<reapi::DigestAlg, ConformanceError> {
+    match s {
+        "blake3" => Ok(reapi::DigestAlg::Blake3),
+        "sha256" => Ok(reapi::DigestAlg::Sha256),
+        other => Err(err_msg(
+            "catalog.alg",
+            format!("unknown digest algorithm `{other}`"),
+        )),
+    }
+}
+
+fn content_ref_id(cref: &ContentRef) -> Digest {
+    match cref {
+        ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
+    }
+}
+
+fn render_nix_closure_error(err: &nix::ClosureError) -> String {
+    match err {
+        nix::ClosureError::Missing(h) => format!("missing:{}", to_text(h)),
+        nix::ClosureError::PinMismatch { store_hash, .. } => {
+            format!("pinMismatch:{}", to_text(store_hash))
+        }
+        nix::ClosureError::Conflict { store_hash, .. } => {
+            format!("conflict:{}", to_text(store_hash))
+        }
+        nix::ClosureError::FuelExhausted => "fuelExhausted".to_owned(),
+        nix::ClosureError::Unauthorized => "unauthorized".to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn eval_catalog(j: &Value) -> Result<Value, ConformanceError> {
+    let empty_recalls = RecallSet::empty();
+    let op = req_str(j, "op")?;
+    match op {
+        "nixClosure" => {
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &[],
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now: 1000,
+                min_freshness: None,
+            };
+            let cfg = nix::Config {
+                store_dir: DEFAULT_STORE_DIR.to_vec(),
+                priority: 40,
+                allow_dangling: false,
+                ..nix::Config::default()
+            };
+            let tiers: Vec<Tier> = req_array(j, "tiers")?
+                .iter()
+                .map(parse_tier)
+                .collect::<Result<Vec<_>, _>>()?;
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let recalls: Vec<RecallEntry> = opt_array(j, "recalls")?
+                .iter()
+                .map(parse_recall_entry)
+                .collect::<Result<Vec<_>, _>>()?;
+            let snap = mk_signed_snapshot(
+                &Domain::Public,
+                1,
+                mk_digest("nix-root"),
+                &RecallSet::new(recalls),
+                "snap-authority",
+                false,
+                &DEFAULT_CATALOG_ID,
+            );
+
+            let mut bindings = Vec::new();
+            let mut nar_map: Vec<(Digest, Vec<u8>)> = Vec::new();
+            let mut variant_names: Vec<(Digest, String)> = Vec::new();
+            for bj in req_array(j, "bindings")? {
+                let sp = StorePath {
+                    hash: req_str(bj, "hash")?.as_bytes().to_vec(),
+                    name: req_str(bj, "name")?.as_bytes().to_vec(),
+                };
+                let nar_bytes = mk_single_file_nar(req_str(bj, "payload")?);
+                let nar_dig = nix::nar_content_id(&nar_bytes);
+
+                let mut refs = Vec::new();
+                let mut ref_bases = Vec::new();
+                for rj in opt_array(bj, "refs")? {
+                    let rsp = StorePath {
+                        hash: req_str(rj, "hash")?.as_bytes().to_vec(),
+                        name: req_str(rj, "name")?.as_bytes().to_vec(),
+                    };
+                    let r_nar = mk_single_file_nar(req_str(rj, "narPayload")?);
+                    refs.push((rsp.clone(), nix::nar_content_id(&r_nar)));
+                    ref_bases.push(rsp.base());
+                }
+                let narinfo = mk_valid_narinfo(&cfg.store_dir, &sp, &nar_bytes, &ref_bases);
+                let labels: Vec<ScopedLabel> = opt_array(bj, "labels")?
+                    .iter()
+                    .map(parse_scoped_label)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let attested_at = opt_u64_or(bj, "attestedAt", 100)?;
+                let var_name = req_str(bj, "variant")?.to_owned();
+                let kind = parse_entry_kind(opt_str_or(bj, "kind", "live")?)?;
+                let vid = mk_digest(&var_name);
+                let meta_dig = nix::nix_binding_metadata_digest(&sp, &narinfo, &refs);
+                let v = Variant {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp.hash.clone(),
+                    variant_id: vid,
+                    content_id: nar_dig,
+                    unsigned_payload_hash: nar_dig,
+                    writer_token_id: mk_digest("tok"),
+                    raw_signature: b"sig".to_vec(),
+                    labels,
+                    attested_at,
+                    metadata: meta_dig,
+                    kind,
+                };
+                bindings.push(nix::NixBinding {
+                    store_path: sp,
+                    nar_hash: nar_dig,
+                    nar_size: nar_bytes.len() as u64,
+                    refs,
+                    narinfo,
+                    variant: v,
+                });
+                nar_map.insert(0, (nar_dig, nar_bytes));
+                variant_names.insert(0, (vid, var_name));
+            }
+
+            let roots: Vec<Vec<u8>> = str_list(j, "roots")?
+                .into_iter()
+                .map(String::into_bytes)
+                .collect();
+            let total_edges: usize = bindings.iter().map(|b| b.refs.len()).sum();
+            let default_fuel = (roots.len() + total_edges) as u64;
+            let fuel = usize::try_from(opt_u64_or(j, "fuel", default_fuel)?)
+                .map_err(|_| err_msg("fuel", "fuel exceeds usize"))?;
+
+            match nix::canonicalize_closure(
+                &cfg,
+                &env,
+                &snap,
+                None,
+                &bindings,
+                &sel,
+                fuel,
+                &roots,
+                &empty_recalls,
+            ) {
+                Ok(closure) => {
+                    let mut contents = InMemoryContents::new();
+                    let built = nix::build_cache_tree(
+                        &cfg,
+                        &mut contents,
+                        &|d: Digest| {
+                            nar_map
+                                .iter()
+                                .find(|(k, _)| *k == d)
+                                .map(|(_, bs)| bs.clone())
+                        },
+                        &closure,
+                    );
+                    let store_count = built.as_ref().map_or(0, |t| nix::store_entries(t).len());
+                    let info_count = built.as_ref().map_or(0, |t| nix::info_entries(t).len());
+                    let variants_out: Vec<String> = closure
+                        .iter()
+                        .map(|(_, b)| {
+                            variant_names
+                                .iter()
+                                .find(|(vid, _)| *vid == b.variant.variant_id)
+                                .map_or_else(
+                                    || hex_encode(b.variant.variant_id.as_bytes()),
+                                    |(_, nm)| nm.clone(),
+                                )
+                        })
+                        .collect();
+                    Ok(json!({
+                        "status": "ok",
+                        "closureSize": closure.len(),
+                        "variants": variants_out,
+                        "cacheTreeBuilt": built.is_some(),
+                        "storeEntryCount": store_count,
+                        "narinfoCount": info_count,
+                    }))
+                }
+                Err(err) => Ok(json!({
+                    "status": "error",
+                    "error": render_nix_closure_error(&err),
+                })),
+            }
+        }
+
+        "authorizedNixClosure" => {
+            let now = req_u64(j, "now")?;
+            let issuer_pk = symbolic_pk("issuer-secret");
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let issuers = vec![issuer_pk];
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &issuers,
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now,
+                min_freshness: None,
+            };
+            let cfg = nix::Config {
+                store_dir: DEFAULT_STORE_DIR.to_vec(),
+                priority: 40,
+                allow_dangling: false,
+                ..nix::Config::default()
+            };
+            let (tok, poss) = mk_reader_token(
+                "issuer-secret",
+                "reader-secret",
+                b"nix-reader",
+                now + 5000,
+                &Domain::Public,
+                nix::NIX_NAMESPACE,
+                None,
+                Pattern::everything(),
+            );
+            let tiers: Vec<Tier> = req_array(j, "tiers")?
+                .iter()
+                .map(parse_tier)
+                .collect::<Result<Vec<_>, _>>()?;
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let sp = StorePath {
+                hash: b"0000000000000000000000000000000a".to_vec(),
+                name: b"app".to_vec(),
+            };
+            let nar_bytes = mk_single_file_nar("authorized-app-bytes");
+            let nar_dig = nix::nar_content_id(&nar_bytes);
+            let narinfo = mk_valid_narinfo(&cfg.store_dir, &sp, &nar_bytes, &[]);
+            let meta_dig = nix::nix_binding_metadata_digest(&sp, &narinfo, &[]);
+            let rec_item = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp.hash.clone(),
+                    variant_id: mk_digest("nix-v1"),
+                },
+                val: EntryValue {
+                    content_id: nar_dig,
+                    unsigned_payload_hash: nar_dig,
+                    writer_token_id: mk_digest("tok"),
+                    metadata: meta_dig,
+                    origin_claims: vec![(b"builder".to_vec(), b"hydra".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1 = normalize_records(&[rec_item]);
+            let rs = RecallSet::empty();
+            let manifest = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: multimap_root(&l1).expect("l1 root"),
+                pack_dir_root: mk_digest("pd-nix"),
+                watermarks: Vec::new(),
+                recall_root: rs.root(),
+                hotcache_hash: GENESIS_HASH,
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let tamper_snap = opt_bool_or(j, "tamperSnapshot", false)?;
+            let snap =
+                mk_signed_snapshot_for_manifest(&manifest, &rs, "snap-authority", tamper_snap);
+            let roots: Vec<Vec<u8>> = str_list(j, "roots")?
+                .into_iter()
+                .map(String::into_bytes)
+                .collect();
+            let decode_nix = |_: &Record, v: &Variant| {
+                if v.key == sp.hash {
+                    Some(nix::NixBinding {
+                        store_path: sp.clone(),
+                        nar_hash: nar_dig,
+                        nar_size: nar_bytes.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: narinfo.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            match nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &l1,
+                Budget::standard(),
+                &[],
+                &snap,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                &roots,
+                false,
+                &empty_recalls,
+            ) {
+                Ok(closure) => {
+                    let mut contents = InMemoryContents::new();
+                    let built = nix::build_cache_tree(
+                        &cfg,
+                        &mut contents,
+                        &|d: Digest| (d == nar_dig).then(|| nar_bytes.clone()),
+                        &closure,
+                    );
+                    Ok(json!({
+                        "status": "ok",
+                        "closureSize": closure.len(),
+                        "cacheTreeBuilt": built.is_some(),
+                    }))
+                }
+                Err(err) => Ok(json!({
+                    "status": "error",
+                    "error": render_nix_closure_error(&err),
+                })),
+            }
+        }
+
+        "hotcacheAuthorizedNixEquiv" => {
+            let now = req_u64(j, "now")?;
+            let issuer_pk = symbolic_pk("issuer-secret");
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let issuers = vec![issuer_pk];
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &issuers,
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now,
+                min_freshness: None,
+            };
+            let cfg = nix::Config {
+                store_dir: DEFAULT_STORE_DIR.to_vec(),
+                priority: 40,
+                allow_dangling: false,
+                ..nix::Config::default()
+            };
+            let (tok, poss) = mk_reader_token(
+                "issuer-secret",
+                "reader-secret",
+                b"nix-reader",
+                now + 5000,
+                &Domain::Public,
+                nix::NIX_NAMESPACE,
+                None,
+                Pattern::everything(),
+            );
+            let tiers: Vec<Tier> = req_array(j, "tiers")?
+                .iter()
+                .map(parse_tier)
+                .collect::<Result<Vec<_>, _>>()?;
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+
+            let sp_lib = StorePath {
+                hash: b"0000000000000000000000000000000b".to_vec(),
+                name: b"lib".to_vec(),
+            };
+            let lib_nar1 = mk_single_file_nar("lib-v1-bytes");
+            let lib_dig1 = nix::nar_content_id(&lib_nar1);
+            let lib_info1 = mk_valid_narinfo(&cfg.store_dir, &sp_lib, &lib_nar1, &[]);
+            let lib_meta1 = nix::nix_binding_metadata_digest(&sp_lib, &lib_info1, &[]);
+
+            let lib_nar2 = mk_single_file_nar("lib-v2-newer-bytes");
+            let lib_dig2 = nix::nar_content_id(&lib_nar2);
+            let lib_info2 = mk_valid_narinfo(&cfg.store_dir, &sp_lib, &lib_nar2, &[]);
+            let lib_meta2 = nix::nix_binding_metadata_digest(&sp_lib, &lib_info2, &[]);
+
+            let sp_app = StorePath {
+                hash: b"0000000000000000000000000000000a".to_vec(),
+                name: b"app".to_vec(),
+            };
+            let app_nar = mk_single_file_nar("hotcache-nix-app");
+            let app_dig = nix::nar_content_id(&app_nar);
+            let app_refs = vec![(sp_lib.clone(), lib_dig1)];
+            let app_info = mk_valid_narinfo(&cfg.store_dir, &sp_app, &app_nar, &[sp_lib.base()]);
+            let app_meta = nix::nix_binding_metadata_digest(&sp_app, &app_info, &app_refs);
+
+            let rec_lib1 = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp_lib.hash.clone(),
+                    variant_id: mk_digest("lib-v1"),
+                },
+                val: EntryValue {
+                    content_id: lib_dig1,
+                    unsigned_payload_hash: lib_dig1,
+                    writer_token_id: mk_digest("tok"),
+                    metadata: lib_meta1,
+                    origin_claims: vec![(b"builder".to_vec(), b"hydra".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let rec_lib2 = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp_lib.hash.clone(),
+                    variant_id: mk_digest("lib-v2"),
+                },
+                val: EntryValue {
+                    content_id: lib_dig2,
+                    unsigned_payload_hash: lib_dig2,
+                    writer_token_id: mk_digest("tok"),
+                    metadata: lib_meta2,
+                    origin_claims: vec![(b"builder".to_vec(), b"hydra".to_vec())],
+                    attested_at: 200,
+                    kind: EntryKind::Live,
+                },
+            };
+            let other_item = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: b"0000000000000000000000000000000c".to_vec(),
+                    variant_id: mk_digest("nix-other"),
+                },
+                val: EntryValue {
+                    content_id: mk_digest("other-nar"),
+                    unsigned_payload_hash: mk_digest("other-nar"),
+                    writer_token_id: mk_digest("tok"),
+                    metadata: b"other".to_vec(),
+                    origin_claims: Vec::new(),
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1 = normalize_records(&[rec_lib1, rec_lib2, other_item]);
+            let l1_root = multimap_root(&l1).expect("l1 root");
+            let (hc, ext_shards) = build_hotcache_with_shards(&l1, 64).expect("hc");
+            let shard_map: BTreeMap<Digest, Vec<Record>> = ext_shards.into_iter().collect();
+            let fetch_shard = |d: Digest| shard_map.get(&d).cloned();
+            let mut forged_hc = hc.clone();
+            forged_hc.bloom = vec![false; 64];
+
+            let rs = RecallSet::empty();
+            let manifest = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: l1_root,
+                pack_dir_root: mk_digest("pd-nix"),
+                watermarks: Vec::new(),
+                recall_root: rs.root(),
+                hotcache_hash: hotcache_digest(&hc).expect("hc digest"),
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let snap = mk_signed_snapshot_for_manifest(&manifest, &rs, "snap-authority", false);
+
+            let writer = b"w-nix".to_vec();
+            let w_tok = mk_test_token(
+                "issuer-secret",
+                "wnix-secret",
+                &writer,
+                now + 5000,
+                &Domain::Public,
+                Pattern {
+                    segments: vec![
+                        Segment::Literal(b"wal".to_vec()),
+                        Segment::Literal(writer.clone()),
+                    ],
+                    rest: false,
+                },
+                vec![(b"builder".to_vec(), b"hydra".to_vec())],
+            );
+            let app_entry = WalEntry {
+                ns: nix::NIX_NAMESPACE.to_vec(),
+                key: sp_app.hash.clone(),
+                content_id: app_dig,
+                metadata: app_meta,
+                attested_at: now - 50,
+                kind: EntryKind::Live,
+            };
+            let seg = mk_signed_wal_segment(
+                &Domain::Public,
+                &writer,
+                1,
+                GENESIS_HASH,
+                w_tok,
+                "wnix-secret",
+                vec![app_entry],
+                &DEFAULT_CATALOG_ID,
+                Vec::new(),
+                1,
+            );
+            let pulled = vec![(
+                writer,
+                vec![ListedWalObject {
+                    key_seq: 1,
+                    parsed: Some(PulledSegment {
+                        segment: seg,
+                        key_seq: 1,
+                        server_created_at: now,
+                    }),
+                }],
+            )];
+            let roots: Vec<Vec<u8>> = str_list(j, "roots")?
+                .into_iter()
+                .map(String::into_bytes)
+                .collect();
+
+            let decode_nix = |_: &Record, v: &Variant| {
+                if v.key == sp_app.hash && v.content_id == app_dig {
+                    Some(nix::NixBinding {
+                        store_path: sp_app.clone(),
+                        nar_hash: app_dig,
+                        nar_size: app_nar.len() as u64,
+                        refs: app_refs.clone(),
+                        narinfo: app_info.clone(),
+                        variant: v.clone(),
+                    })
+                } else if v.key == sp_lib.hash && v.content_id == lib_dig1 {
+                    Some(nix::NixBinding {
+                        store_path: sp_lib.clone(),
+                        nar_hash: lib_dig1,
+                        nar_size: lib_nar1.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: lib_info1.clone(),
+                        variant: v.clone(),
+                    })
+                } else if v.key == sp_lib.hash && v.content_id == lib_dig2 {
+                    Some(nix::NixBinding {
+                        store_path: sp_lib.clone(),
+                        nar_hash: lib_dig2,
+                        nar_size: lib_nar2.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: lib_info2.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+
+            let full_res = nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &l1,
+                Budget::standard(),
+                &pulled,
+                &snap,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                &roots,
+                false,
+                &empty_recalls,
+            );
+            let hc_res = nix::hotcache_authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &hc,
+                fetch_shard,
+                Budget::standard(),
+                &pulled,
+                &snap,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                &roots,
+                false,
+                &empty_recalls,
+            );
+            let forged_res = nix::hotcache_authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &forged_hc,
+                fetch_shard,
+                Budget::standard(),
+                &pulled,
+                &snap,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                &roots,
+                false,
+                &empty_recalls,
+            );
+            let missing_shard_res = nix::hotcache_authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &hc,
+                |_: Digest| None,
+                Budget::standard(),
+                &pulled,
+                &snap,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                &roots,
+                false,
+                &empty_recalls,
+            );
+
+            let ok_len = |r: &Result<nix::CanonicalClosure, nix::ClosureError>| match r {
+                Ok(c) => json!(c.len()),
+                Err(_) => Value::Null,
+            };
+            let pinned_lib_matched = match &hc_res {
+                Ok(c) => c
+                    .iter()
+                    .any(|(h, b)| h == &sp_lib.hash && b.nar_hash == lib_dig1),
+                Err(_) => false,
+            };
+
+            Ok(json!({
+                "fullClosureSize": ok_len(&full_res),
+                "hotcacheClosureSize": ok_len(&hc_res),
+                "pinnedLibCoexistenceOk": pinned_lib_matched,
+                "equiv": full_res == hc_res,
+                "forgedUnauthorized": matches!(forged_res, Err(nix::ClosureError::Unauthorized)),
+                "missingShardUnauthorized": matches!(missing_shard_res, Err(nix::ClosureError::Unauthorized)),
+            }))
+        }
+
+        "hotcacheAuthorizedReapiEquiv" => {
+            let now = req_u64(j, "now")?;
+            let issuer_pk = symbolic_pk("issuer-secret");
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let issuers = vec![issuer_pk];
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &issuers,
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now,
+                min_freshness: None,
+            };
+            let (tok, poss) = mk_reader_token(
+                "issuer-secret",
+                "reader-secret",
+                b"reapi-reader",
+                now + 5000,
+                &Domain::Public,
+                reapi::REAPI_AC_NAMESPACE,
+                None,
+                Pattern::everything(),
+            );
+            let tiers: Vec<Tier> = req_array(j, "tiers")?
+                .iter()
+                .map(parse_tier)
+                .collect::<Result<Vec<_>, _>>()?;
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let action = reapi::digest_of(reapi::DigestAlg::Blake3, b"build-action-hc");
+            let other_action = reapi::digest_of(reapi::DigestAlg::Blake3, b"other-action-hc");
+            let res_bytes_l1 = b"action-result-l1-v1".to_vec();
+            let res_bytes_wal = b"action-result-wal-v2".to_vec();
+            let res_cid_l1 = reapi::action_result_content_id(&res_bytes_l1);
+            let res_cid_wal = reapi::action_result_content_id(&res_bytes_wal);
+            let out_file = b"compiled-hc.o".to_vec();
+            let out_dir = b"dir-root-hc".to_vec();
+            let out_file_dig = reapi::digest_of(reapi::DigestAlg::Blake3, &out_file);
+            let out_dir_dig = reapi::digest_of(reapi::DigestAlg::Blake3, &out_dir);
+
+            let mut cas = reapi::Store::default();
+            cas.blobs.insert(
+                (reapi::DigestAlg::Blake3, out_file_dig.hash.clone()),
+                out_file,
+            );
+            cas.blobs.insert(
+                (reapi::DigestAlg::Blake3, out_dir_dig.hash.clone()),
+                out_dir.clone(),
+            );
+            let parse_dir = |bs: &[u8]| {
+                if bs == out_dir.as_slice() {
+                    Some((vec![out_file_dig.clone()], Vec::new()))
+                } else {
+                    None
+                }
+            };
+
+            let rec1 = Record {
+                rkey: RecordKey {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key: reapi::action_key(&action),
+                    variant_id: mk_digest("ac-hc-v1"),
+                },
+                val: EntryValue {
+                    content_id: res_cid_l1,
+                    unsigned_payload_hash: res_cid_l1,
+                    writer_token_id: mk_digest("tok"),
+                    metadata: res_bytes_l1.clone(),
+                    origin_claims: vec![(b"builder".to_vec(), b"ci".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let rec2 = Record {
+                rkey: RecordKey {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key: reapi::action_key(&other_action),
+                    variant_id: mk_digest("ac-other"),
+                },
+                val: EntryValue {
+                    content_id: res_cid_l1,
+                    unsigned_payload_hash: res_cid_l1,
+                    writer_token_id: mk_digest("tok"),
+                    metadata: res_bytes_l1,
+                    origin_claims: vec![(b"builder".to_vec(), b"ci".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1 = normalize_records(&[rec1, rec2]);
+            let l1_root = multimap_root(&l1).expect("l1 root");
+            let (hc, ext_shards) = build_hotcache_with_shards(&l1, 64).expect("hc");
+            let shard_count = ext_shards.len();
+            let shard_map: BTreeMap<Digest, Vec<Record>> = ext_shards.into_iter().collect();
+            let fetch_shard = |d: &Digest| shard_map.get(d).cloned();
+            let mut forged_hc = hc.clone();
+            forged_hc.bloom = vec![false; 64];
+
+            let rs = RecallSet::empty();
+            let manifest = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: l1_root,
+                pack_dir_root: mk_digest("pd-reapi"),
+                watermarks: Vec::new(),
+                recall_root: rs.root(),
+                hotcache_hash: hotcache_digest(&hc).expect("hc digest"),
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let snap = mk_signed_snapshot_for_manifest(&manifest, &rs, "snap-authority", false);
+
+            let writer = b"w-reapi".to_vec();
+            let w_tok = mk_test_token(
+                "issuer-secret",
+                "wreapi-secret",
+                &writer,
+                now + 5000,
+                &Domain::Public,
+                Pattern {
+                    segments: vec![
+                        Segment::Literal(b"wal".to_vec()),
+                        Segment::Literal(writer.clone()),
+                    ],
+                    rest: false,
+                },
+                vec![(b"builder".to_vec(), b"ci".to_vec())],
+            );
+            let wal_entry = WalEntry {
+                ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                key: reapi::action_key(&action),
+                content_id: res_cid_wal,
+                metadata: res_bytes_wal,
+                attested_at: now - 50,
+                kind: EntryKind::Live,
+            };
+            let seg = mk_signed_wal_segment(
+                &Domain::Public,
+                &writer,
+                1,
+                GENESIS_HASH,
+                w_tok,
+                "wreapi-secret",
+                vec![wal_entry],
+                &DEFAULT_CATALOG_ID,
+                Vec::new(),
+                1,
+            );
+            let pulled = vec![(
+                writer,
+                vec![ListedWalObject {
+                    key_seq: 1,
+                    parsed: Some(PulledSegment {
+                        segment: seg,
+                        key_seq: 1,
+                        server_created_at: now,
+                    }),
+                }],
+            )];
+            let act_key = reapi::action_key(&action);
+            let decode_action = |_: &Record, v: &Variant| {
+                if v.key == act_key {
+                    Some(reapi::ActionBinding {
+                        action: action.clone(),
+                        result_bytes: v.metadata.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            let direct = |_: &[u8]| {
+                Some(reapi::ActionOutputs {
+                    direct_blobs: Vec::new(),
+                    output_trees: vec![out_dir_dig.clone()],
+                })
+            };
+
+            let budget = Budget::standard();
+            let full_res = reapi::authorized_select_action_result_transitive(
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &l1,
+                &budget,
+                &pulled,
+                &snap,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_action,
+                &sel,
+                &direct,
+                &parse_dir,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+            let hc_res = reapi::hotcache_authorized_select_action_result_transitive(
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &hc,
+                &fetch_shard,
+                &budget,
+                &pulled,
+                &snap,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_action,
+                &sel,
+                &direct,
+                &parse_dir,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+            let forged_res = reapi::hotcache_authorized_select_action_result_transitive(
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &forged_hc,
+                &fetch_shard,
+                &budget,
+                &pulled,
+                &snap,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_action,
+                &sel,
+                &direct,
+                &parse_dir,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+            let missing_shard_res = reapi::hotcache_authorized_select_action_result_transitive(
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &hc,
+                &|_: &Digest| None,
+                &budget,
+                &pulled,
+                &snap,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_action,
+                &sel,
+                &direct,
+                &parse_dir,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+
+            Ok(json!({
+                "shardCount": shard_count,
+                "fullResult": full_res.as_ref().map(|r| to_text(r)),
+                "hotcacheResult": hc_res.as_ref().map(|r| to_text(r)),
+                "equiv": full_res == hc_res,
+                "forgedRejected": forged_res.is_none(),
+                "missingShardRejected": missing_shard_res.is_none(),
+            }))
+        }
+
+        "reapiAc" => {
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &[],
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now: 1000,
+                min_freshness: None,
+            };
+            let tiers: Vec<Tier> = req_array(j, "tiers")?
+                .iter()
+                .map(parse_tier)
+                .collect::<Result<Vec<_>, _>>()?;
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let recalls: Vec<RecallEntry> = opt_array(j, "recalls")?
+                .iter()
+                .map(parse_recall_entry)
+                .collect::<Result<Vec<_>, _>>()?;
+            let snap = mk_signed_snapshot(
+                &Domain::Public,
+                1,
+                mk_digest("reapi-root"),
+                &RecallSet::new(recalls),
+                "snap-authority",
+                false,
+                &DEFAULT_CATALOG_ID,
+            );
+            let default_alg = parse_reapi_alg(opt_str_or(j, "alg", "blake3")?)?;
+            let action = reapi::digest_of(default_alg, req_str(j, "actionPayload")?.as_bytes());
+
+            let mut cas = reapi::Store::default();
+            let mut dir_table: Vec<(
+                Vec<u8>,
+                Option<(Vec<reapi::BlobDigest>, Vec<reapi::BlobDigest>)>,
+            )> = Vec::new();
+            for cb in req_array(j, "casBlobs")? {
+                let blob_alg = parse_reapi_alg(opt_str_or(cb, "alg", default_alg.as_str())?)?;
+                let payload = req_str(cb, "payload")?.as_bytes().to_vec();
+                let dig = reapi::digest_of(blob_alg, &payload);
+                let is_corrupt = opt_bool_or(cb, "corrupt", false)?;
+                let parsed = if is_corrupt {
+                    None
+                } else {
+                    let files: Vec<reapi::BlobDigest> = opt_str_list(cb, "files")?
+                        .into_iter()
+                        .map(|fp| reapi::digest_of(blob_alg, fp.as_bytes()))
+                        .collect();
+                    let subdirs_raw = if cb.get("subdirs").is_some() {
+                        opt_str_list(cb, "subdirs")?
+                    } else {
+                        opt_str_list(cb, "children")?
+                    };
+                    let subdirs: Vec<reapi::BlobDigest> = subdirs_raw
+                        .into_iter()
+                        .map(|sp| reapi::digest_of(blob_alg, sp.as_bytes()))
+                        .collect();
+                    Some((files, subdirs))
+                };
+                cas.blobs.insert((dig.alg, dig.hash), payload.clone());
+                dir_table.push((payload, parsed));
+            }
+            let parse_dir = |bs: &[u8]| {
+                dir_table
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == bs)
+                    .and_then(|(_, p)| p.clone())
+            };
+
+            let mut bindings = Vec::new();
+            let mut outputs_map: Vec<(Vec<u8>, Option<reapi::ActionOutputs>)> = Vec::new();
+            for bj in req_array(j, "bindings")? {
+                let res_bytes = req_str(bj, "result")?.as_bytes().to_vec();
+                let bind_alg = parse_reapi_alg(opt_str_or(bj, "alg", default_alg.as_str())?)?;
+                let corrupt_result = opt_bool_or(bj, "corruptResult", false)?;
+                let direct_blobs: Vec<reapi::BlobDigest> = opt_str_list(bj, "directBlobs")?
+                    .into_iter()
+                    .map(|s| reapi::digest_of(bind_alg, s.as_bytes()))
+                    .collect();
+                let output_trees: Vec<reapi::BlobDigest> = opt_str_list(bj, "outputTrees")?
+                    .into_iter()
+                    .map(|s| reapi::digest_of(bind_alg, s.as_bytes()))
+                    .collect();
+                let out_opt = if corrupt_result {
+                    None
+                } else {
+                    Some(reapi::ActionOutputs {
+                        direct_blobs,
+                        output_trees,
+                    })
+                };
+                outputs_map.insert(0, (res_bytes.clone(), out_opt));
+                let labels: Vec<ScopedLabel> = opt_array(bj, "labels")?
+                    .iter()
+                    .map(parse_scoped_label)
+                    .collect::<Result<Vec<_>, _>>()?;
+                let attested_at = opt_u64_or(bj, "attestedAt", 100)?;
+                let vid = mk_digest(req_str(bj, "variant")?);
+                let kind = parse_entry_kind(opt_str_or(bj, "kind", "live")?)?;
+                let cid = reapi::action_result_content_id(&res_bytes);
+                let v = Variant {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key: reapi::action_key(&action),
+                    variant_id: vid,
+                    content_id: cid,
+                    unsigned_payload_hash: cid,
+                    writer_token_id: mk_digest("tok"),
+                    raw_signature: b"sig".to_vec(),
+                    labels,
+                    attested_at,
+                    metadata: res_bytes.clone(),
+                    kind,
+                };
+                bindings.push(reapi::ActionBinding {
+                    action: action.clone(),
+                    result_bytes: res_bytes,
+                    variant: v,
+                });
+            }
+            let direct = |res: &[u8]| {
+                outputs_map
+                    .iter()
+                    .find(|(k, _)| k.as_slice() == res)
+                    .and_then(|(_, o)| o.clone())
+            };
+            let depth = usize::try_from(opt_u64_or(j, "depth", 4)?)
+                .map_err(|_| err_msg("depth", "exceeds usize"))?;
+            let picked = reapi::select_action_result_transitive(
+                &env,
+                &snap,
+                None,
+                &bindings,
+                &sel,
+                &direct,
+                &parse_dir,
+                depth,
+                &cas,
+                &action,
+                &empty_recalls,
+            );
+            Ok(json!({
+                "selectedResult": picked.as_ref().map(|r| to_text(r)),
+            }))
+        }
+
+        "authorizedReapiAc" => {
+            let now = req_u64(j, "now")?;
+            let issuer_pk = symbolic_pk("issuer-secret");
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let issuers = vec![issuer_pk];
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &issuers,
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now,
+                min_freshness: None,
+            };
+            let (tok, poss) = mk_reader_token(
+                "issuer-secret",
+                "reader-secret",
+                b"reapi-reader",
+                now + 5000,
+                &Domain::Public,
+                reapi::REAPI_AC_NAMESPACE,
+                None,
+                Pattern::everything(),
+            );
+            let tiers: Vec<Tier> = req_array(j, "tiers")?
+                .iter()
+                .map(parse_tier)
+                .collect::<Result<Vec<_>, _>>()?;
+            let sel = Selector {
+                tiers,
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let action = reapi::digest_of(reapi::DigestAlg::Blake3, b"build-action-1");
+            let res_bytes = b"action-result-v1".to_vec();
+            let res_cid = reapi::action_result_content_id(&res_bytes);
+            let out_file = b"compiled.o".to_vec();
+            let out_dir = b"dir-root".to_vec();
+            let out_file_dig = reapi::digest_of(reapi::DigestAlg::Blake3, &out_file);
+            let out_dir_dig = reapi::digest_of(reapi::DigestAlg::Blake3, &out_dir);
+
+            let mut cas = reapi::Store::default();
+            cas.blobs.insert(
+                (reapi::DigestAlg::Blake3, out_file_dig.hash.clone()),
+                out_file,
+            );
+            cas.blobs.insert(
+                (reapi::DigestAlg::Blake3, out_dir_dig.hash.clone()),
+                out_dir.clone(),
+            );
+            let parse_dir = |bs: &[u8]| {
+                if bs == out_dir.as_slice() {
+                    Some((vec![out_file_dig.clone()], Vec::new()))
+                } else {
+                    None
+                }
+            };
+            let rec_item = Record {
+                rkey: RecordKey {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key: reapi::action_key(&action),
+                    variant_id: mk_digest("ac-v1"),
+                },
+                val: EntryValue {
+                    content_id: res_cid,
+                    unsigned_payload_hash: res_cid,
+                    writer_token_id: mk_digest("tok"),
+                    metadata: res_bytes.clone(),
+                    origin_claims: vec![(b"builder".to_vec(), b"ci".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1 = normalize_records(&[rec_item]);
+            let rs = RecallSet::empty();
+            let mut manifest = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: multimap_root(&l1).expect("l1 root"),
+                pack_dir_root: mk_digest("pd-reapi"),
+                watermarks: Vec::new(),
+                recall_root: rs.root(),
+                hotcache_hash: GENESIS_HASH,
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            if opt_bool_or(j, "tamperL1Root", false)? {
+                manifest.tree_root = mk_digest("wrong-tree-root");
+            }
+            let snap = mk_signed_snapshot_for_manifest(&manifest, &rs, "snap-authority", false);
+            let act_key = reapi::action_key(&action);
+            let decode_action = |_: &Record, v: &Variant| {
+                if v.key == act_key {
+                    Some(reapi::ActionBinding {
+                        action: action.clone(),
+                        result_bytes: res_bytes.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            let direct = |_: &[u8]| {
+                Some(reapi::ActionOutputs {
+                    direct_blobs: Vec::new(),
+                    output_trees: vec![out_dir_dig.clone()],
+                })
+            };
+            let budget = Budget::standard();
+            let picked = reapi::authorized_select_action_result_transitive(
+                &env,
+                &tok,
+                &poss,
+                &manifest,
+                &l1,
+                &budget,
+                &[],
+                &snap,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_action,
+                &sel,
+                &direct,
+                &parse_dir,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+            Ok(json!({
+                "selectedResult": picked.as_ref().map(|r| to_text(r)),
+            }))
+        }
+
+        "scrubbedRecallAndPinnedBarrier" => {
+            let now = req_u64(j, "now")?;
+            let issuer_pk = symbolic_pk("issuer-secret");
+            let snap_key = symbolic_pk("snap-authority");
+            let ts_key = symbolic_pk("ts-authority");
+            let issuers = vec![issuer_pk];
+            let snap_keys = vec![snap_key];
+            let ts_keys = vec![ts_key];
+            let env = RouterEnv {
+                catalog_id: &DEFAULT_CATALOG_ID,
+                domain: Domain::Public,
+                sig_scheme: &SymbolicSigScheme,
+                auth_scheme: &SymbolicAuthScheme,
+                issuers: &issuers,
+                snapshot_keys: &snap_keys,
+                ts_keys: &ts_keys,
+                now,
+                min_freshness: None,
+            };
+            let cfg = nix::Config {
+                store_dir: DEFAULT_STORE_DIR.to_vec(),
+                priority: 40,
+                allow_dangling: false,
+                ..nix::Config::default()
+            };
+            let t1 = Tier {
+                name: b"official".to_vec(),
+                required_labels: vec![ScopedLabel::new(
+                    TrustScope::Origin,
+                    b"builder".to_vec(),
+                    b"official".to_vec(),
+                )],
+                priority: 100,
+                allow_fallback_on_miss: true,
+                allow_fallback_on_recall: false,
+            };
+            let t2 = Tier {
+                name: b"community".to_vec(),
+                required_labels: vec![ScopedLabel::new(
+                    TrustScope::Origin,
+                    b"builder".to_vec(),
+                    b"community".to_vec(),
+                )],
+                priority: 50,
+                allow_fallback_on_miss: true,
+                allow_fallback_on_recall: true,
+            };
+            let sel = Selector {
+                tiers: vec![t1, t2.clone()],
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+
+            let sp_lib = StorePath {
+                hash: b"0000000000000000000000000000000b".to_vec(),
+                name: b"lib-1".to_vec(),
+            };
+            let lib_nar1 = mk_single_file_nar("lib-official-recalled");
+            let lib_nar2 = mk_single_file_nar("lib-community-good");
+            let lib_dig1 = nix::nar_content_id(&lib_nar1);
+            let lib_dig2 = nix::nar_content_id(&lib_nar2);
+            let lib_info2 = mk_valid_narinfo(&cfg.store_dir, &sp_lib, &lib_nar2, &[]);
+            let lib_meta2 = nix::nix_binding_metadata_digest(&sp_lib, &lib_info2, &[]);
+
+            let rec_nix_t1_scrubbed = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp_lib.hash.clone(),
+                    variant_id: mk_digest("nix-t1-scrubbed"),
+                },
+                val: EntryValue {
+                    content_id: lib_dig1,
+                    unsigned_payload_hash: lib_dig1,
+                    writer_token_id: mk_digest("tok-t1"),
+                    metadata: b"SCRUBBED".to_vec(),
+                    origin_claims: vec![(b"builder".to_vec(), b"official".to_vec())],
+                    attested_at: 200,
+                    kind: EntryKind::Live,
+                },
+            };
+            let rec_nix_t2_good = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp_lib.hash.clone(),
+                    variant_id: mk_digest("nix-t2-good"),
+                },
+                val: EntryValue {
+                    content_id: lib_dig2,
+                    unsigned_payload_hash: lib_dig2,
+                    writer_token_id: mk_digest("tok-t2"),
+                    metadata: lib_meta2,
+                    origin_claims: vec![(b"builder".to_vec(), b"community".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1_nix = normalize_records(&[rec_nix_t1_scrubbed.clone(), rec_nix_t2_good.clone()]);
+            let l1_nix_root = multimap_root(&l1_nix).expect("l1 nix root");
+            let (hc_nix, shards_nix) = build_hotcache_with_shards(&l1_nix, 64).expect("hc nix");
+            let shards_nix_map: BTreeMap<Digest, Vec<Record>> = shards_nix.into_iter().collect();
+            let rs_nix = RecallSet::new(vec![RecallEntry {
+                target: RecallTarget::ContentDigest(lib_dig1),
+                reason: b"cve-t1".to_vec(),
+                recalled_at: 500,
+            }]);
+            let man_nix = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: l1_nix_root,
+                pack_dir_root: mk_digest("pd-nix-scrub"),
+                watermarks: Vec::new(),
+                recall_root: rs_nix.root(),
+                hotcache_hash: hotcache_digest(&hc_nix).expect("hc nix digest"),
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let snap_nix =
+                mk_signed_snapshot_for_manifest(&man_nix, &rs_nix, "snap-authority", false);
+            let (nix_tok, nix_poss) = mk_reader_token(
+                "issuer-secret",
+                "reader-secret",
+                b"nix-r",
+                now + 5000,
+                &Domain::Public,
+                nix::NIX_NAMESPACE,
+                None,
+                Pattern::everything(),
+            );
+            let decode_nix = |_: &Record, v: &Variant| {
+                if v.key == sp_lib.hash && v.content_id == lib_dig2 {
+                    Some(nix::NixBinding {
+                        store_path: sp_lib.clone(),
+                        nar_hash: lib_dig2,
+                        nar_size: lib_nar2.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: lib_info2.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            let nix_full_res = nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_nix,
+                &l1_nix,
+                Budget::standard(),
+                &[],
+                &snap_nix,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                std::slice::from_ref(&sp_lib.hash),
+                false,
+                &empty_recalls,
+            );
+            let nix_hc_res = nix::hotcache_authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_nix,
+                &hc_nix,
+                |d: Digest| shards_nix_map.get(&d).cloned(),
+                Budget::standard(),
+                &[],
+                &snap_nix,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                std::slice::from_ref(&sp_lib.hash),
+                false,
+                &empty_recalls,
+            );
+
+            // 2. Pinned edge to Tier-2 realization STILL blocked by recalled Tier-1 realization
+            let sp_app = StorePath {
+                hash: b"0000000000000000000000000000000a".to_vec(),
+                name: b"app-1".to_vec(),
+            };
+            let app_nar = mk_single_file_nar("app-pinning-t2-lib");
+            let app_dig = nix::nar_content_id(&app_nar);
+            let app_info = mk_valid_narinfo(&cfg.store_dir, &sp_app, &app_nar, &[sp_lib.base()]);
+            let app_meta =
+                nix::nix_binding_metadata_digest(&sp_app, &app_info, &[(sp_lib.clone(), lib_dig2)]);
+            let rec_app = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp_app.hash.clone(),
+                    variant_id: mk_digest("nix-app"),
+                },
+                val: EntryValue {
+                    content_id: app_dig,
+                    unsigned_payload_hash: app_dig,
+                    writer_token_id: mk_digest("tok-t1"),
+                    metadata: app_meta,
+                    origin_claims: vec![(b"builder".to_vec(), b"official".to_vec())],
+                    attested_at: 300,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1_pin = normalize_records(&[
+                rec_app.clone(),
+                rec_nix_t1_scrubbed.clone(),
+                rec_nix_t2_good.clone(),
+            ]);
+            let man_pin = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: multimap_root(&l1_pin).expect("l1 pin root"),
+                pack_dir_root: mk_digest("pd-nix-pin"),
+                watermarks: Vec::new(),
+                recall_root: rs_nix.root(),
+                hotcache_hash: GENESIS_HASH,
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let snap_pin =
+                mk_signed_snapshot_for_manifest(&man_pin, &rs_nix, "snap-authority", false);
+            let decode_pin = |_: &Record, v: &Variant| {
+                if v.key == sp_app.hash && v.content_id == app_dig {
+                    Some(nix::NixBinding {
+                        store_path: sp_app.clone(),
+                        nar_hash: app_dig,
+                        nar_size: app_nar.len() as u64,
+                        refs: vec![(sp_lib.clone(), lib_dig2)],
+                        narinfo: app_info.clone(),
+                        variant: v.clone(),
+                    })
+                } else if v.key == sp_lib.hash && v.content_id == lib_dig2 {
+                    Some(nix::NixBinding {
+                        store_path: sp_lib.clone(),
+                        nar_hash: lib_dig2,
+                        nar_size: lib_nar2.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: lib_info2.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            let nix_pinned_res = nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_pin,
+                &l1_pin,
+                Budget::standard(),
+                &[],
+                &snap_pin,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_pin,
+                &sel,
+                8,
+                std::slice::from_ref(&sp_app.hash),
+                false,
+                &empty_recalls,
+            );
+
+            // 3. Empty roots still enforces freshness check
+            let bad_snap = mk_signed_snapshot(
+                &Domain::Public,
+                1,
+                mk_digest("r"),
+                &empty_recalls,
+                "wrong-authority",
+                false,
+                &DEFAULT_CATALOG_ID,
+            );
+            let empty_roots_bad_snap = nix::canonicalize_closure(
+                &cfg,
+                &env,
+                &bad_snap,
+                None,
+                &[],
+                &sel,
+                8,
+                &[],
+                &empty_recalls,
+            );
+
+            // 4. REAPI scrubbed recalled Tier-1 blocks Tier-2 fallback (full + hotcache)
+            let action = reapi::digest_of(reapi::DigestAlg::Blake3, b"reapi-scrub-action");
+            let res_bytes_t1 = b"reapi-t1-recalled".to_vec();
+            let res_bytes_t2 = b"reapi-t2-good".to_vec();
+            let cid_t1 = reapi::action_result_content_id(&res_bytes_t1);
+            let cid_t2 = reapi::action_result_content_id(&res_bytes_t2);
+            let out_file = b"artifact.o".to_vec();
+            let out_file_dig = reapi::digest_of(reapi::DigestAlg::Blake3, &out_file);
+            let mut cas = reapi::Store::default();
+            cas.blobs.insert(
+                (reapi::DigestAlg::Blake3, out_file_dig.hash.clone()),
+                out_file,
+            );
+            let rec_reapi_t1 = Record {
+                rkey: RecordKey {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key: reapi::action_key(&action),
+                    variant_id: mk_digest("ac-t1-scrub"),
+                },
+                val: EntryValue {
+                    content_id: cid_t1,
+                    unsigned_payload_hash: cid_t1,
+                    writer_token_id: mk_digest("tok-t1"),
+                    metadata: b"SCRUBBED".to_vec(),
+                    origin_claims: vec![(b"builder".to_vec(), b"official".to_vec())],
+                    attested_at: 200,
+                    kind: EntryKind::Live,
+                },
+            };
+            let rec_reapi_t2 = Record {
+                rkey: RecordKey {
+                    ns: reapi::REAPI_AC_NAMESPACE.to_vec(),
+                    key: reapi::action_key(&action),
+                    variant_id: mk_digest("ac-t2-good"),
+                },
+                val: EntryValue {
+                    content_id: cid_t2,
+                    unsigned_payload_hash: cid_t2,
+                    writer_token_id: mk_digest("tok-t2"),
+                    metadata: res_bytes_t2.clone(),
+                    origin_claims: vec![(b"builder".to_vec(), b"community".to_vec())],
+                    attested_at: 100,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1_reapi = normalize_records(&[rec_reapi_t1, rec_reapi_t2]);
+            let l1_reapi_root = multimap_root(&l1_reapi).expect("l1 reapi root");
+            let (hc_reapi, shards_reapi) =
+                build_hotcache_with_shards(&l1_reapi, 64).expect("hc reapi");
+            let shards_reapi_map: BTreeMap<Digest, Vec<Record>> =
+                shards_reapi.into_iter().collect();
+            let rs_reapi = RecallSet::new(vec![RecallEntry {
+                target: RecallTarget::ContentDigest(cid_t1),
+                reason: b"cve-ac-t1".to_vec(),
+                recalled_at: 500,
+            }]);
+            let man_reapi = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: l1_reapi_root,
+                pack_dir_root: mk_digest("pd-reapi-scrub"),
+                watermarks: Vec::new(),
+                recall_root: rs_reapi.root(),
+                hotcache_hash: hotcache_digest(&hc_reapi).expect("hc reapi digest"),
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let snap_reapi =
+                mk_signed_snapshot_for_manifest(&man_reapi, &rs_reapi, "snap-authority", false);
+            let (reapi_tok, reapi_poss) = mk_reader_token(
+                "issuer-secret",
+                "reader-secret",
+                b"reapi-r",
+                now + 5000,
+                &Domain::Public,
+                reapi::REAPI_AC_NAMESPACE,
+                None,
+                Pattern::everything(),
+            );
+            let decode_ac = |_: &Record, v: &Variant| {
+                if v.content_id == cid_t2 {
+                    Some(reapi::ActionBinding {
+                        action: action.clone(),
+                        result_bytes: res_bytes_t2.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            let direct_reapi = |_: &[u8]| {
+                Some(reapi::ActionOutputs {
+                    direct_blobs: vec![out_file_dig.clone()],
+                    output_trees: Vec::new(),
+                })
+            };
+            let budget = Budget::standard();
+            let reapi_full_res = reapi::authorized_select_action_result_transitive(
+                &env,
+                &reapi_tok,
+                &reapi_poss,
+                &man_reapi,
+                &l1_reapi,
+                &budget,
+                &[],
+                &snap_reapi,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_ac,
+                &sel,
+                &direct_reapi,
+                &|_| None,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+            let reapi_hc_res = reapi::hotcache_authorized_select_action_result_transitive(
+                &env,
+                &reapi_tok,
+                &reapi_poss,
+                &man_reapi,
+                &hc_reapi,
+                &|d: &Digest| shards_reapi_map.get(d).cloned(),
+                &budget,
+                &[],
+                &snap_reapi,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_ac,
+                &sel,
+                &direct_reapi,
+                &|_| None,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+
+            // Positive controls without recall
+            let mut man_nix_no_rec = man_nix.clone();
+            man_nix_no_rec.recall_root = empty_recalls.root();
+            let snap_nix_no_rec = mk_signed_snapshot_for_manifest(
+                &man_nix_no_rec,
+                &empty_recalls,
+                "snap-authority",
+                false,
+            );
+            let nix_ctrl_full = nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_nix_no_rec,
+                &l1_nix,
+                Budget::standard(),
+                &[],
+                &snap_nix_no_rec,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                std::slice::from_ref(&sp_lib.hash),
+                false,
+                &empty_recalls,
+            );
+            let nix_ctrl_hc = nix::hotcache_authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_nix_no_rec,
+                &hc_nix,
+                |d: Digest| shards_nix_map.get(&d).cloned(),
+                Budget::standard(),
+                &[],
+                &snap_nix_no_rec,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_nix,
+                &sel,
+                8,
+                std::slice::from_ref(&sp_lib.hash),
+                false,
+                &empty_recalls,
+            );
+
+            let mut man_pin_no_rec = man_pin.clone();
+            man_pin_no_rec.recall_root = empty_recalls.root();
+            let snap_pin_no_rec = mk_signed_snapshot_for_manifest(
+                &man_pin_no_rec,
+                &empty_recalls,
+                "snap-authority",
+                false,
+            );
+            let nix_pinned_ctrl = nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_pin_no_rec,
+                &l1_pin,
+                Budget::standard(),
+                &[],
+                &snap_pin_no_rec,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_pin,
+                &sel,
+                8,
+                std::slice::from_ref(&sp_app.hash),
+                false,
+                &empty_recalls,
+            );
+
+            // Recall-monotonicity check
+            let lib_nar_live = mk_single_file_nar("lib-official-live");
+            let lib_dig_live = nix::nar_content_id(&lib_nar_live);
+            let lib_info_live = mk_valid_narinfo(&cfg.store_dir, &sp_lib, &lib_nar_live, &[]);
+            let lib_meta_live = nix::nix_binding_metadata_digest(&sp_lib, &lib_info_live, &[]);
+            let rec_nix_t1_live = Record {
+                rkey: RecordKey {
+                    ns: nix::NIX_NAMESPACE.to_vec(),
+                    key: sp_lib.hash.clone(),
+                    variant_id: mk_digest("nix-t1-live"),
+                },
+                val: EntryValue {
+                    content_id: lib_dig_live,
+                    unsigned_payload_hash: lib_dig_live,
+                    writer_token_id: mk_digest("tok-t1"),
+                    metadata: lib_meta_live,
+                    origin_claims: vec![(b"builder".to_vec(), b"official".to_vec())],
+                    attested_at: 250,
+                    kind: EntryKind::Live,
+                },
+            };
+            let l1_mono = normalize_records(&[
+                rec_app,
+                rec_nix_t1_scrubbed,
+                rec_nix_t1_live,
+                rec_nix_t2_good,
+            ]);
+            let man_mono = Manifest {
+                catalog_id: DEFAULT_CATALOG_ID.to_vec(),
+                domain: Domain::Public,
+                seq: 1,
+                prev_seq: 0,
+                prev_manifest_hash: GENESIS_HASH,
+                tree_root: multimap_root(&l1_mono).expect("l1 mono root"),
+                pack_dir_root: mk_digest("pd-nix-mono"),
+                watermarks: Vec::new(),
+                recall_root: rs_nix.root(),
+                hotcache_hash: GENESIS_HASH,
+                compactor_epoch: 1,
+                created_at: 100,
+            };
+            let snap_mono =
+                mk_signed_snapshot_for_manifest(&man_mono, &rs_nix, "snap-authority", false);
+            let decode_mono = |_: &Record, v: &Variant| {
+                if v.key == sp_app.hash && v.content_id == app_dig {
+                    Some(nix::NixBinding {
+                        store_path: sp_app.clone(),
+                        nar_hash: app_dig,
+                        nar_size: app_nar.len() as u64,
+                        refs: vec![(sp_lib.clone(), lib_dig2)],
+                        narinfo: app_info.clone(),
+                        variant: v.clone(),
+                    })
+                } else if v.key == sp_lib.hash && v.content_id == lib_dig_live {
+                    Some(nix::NixBinding {
+                        store_path: sp_lib.clone(),
+                        nar_hash: lib_dig_live,
+                        nar_size: lib_nar_live.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: lib_info_live.clone(),
+                        variant: v.clone(),
+                    })
+                } else if v.key == sp_lib.hash && v.content_id == lib_dig2 {
+                    Some(nix::NixBinding {
+                        store_path: sp_lib.clone(),
+                        nar_hash: lib_dig2,
+                        nar_size: lib_nar2.len() as u64,
+                        refs: Vec::new(),
+                        narinfo: lib_info2.clone(),
+                        variant: v.clone(),
+                    })
+                } else {
+                    None
+                }
+            };
+            let t1_allow_rec = Tier {
+                name: b"official".to_vec(),
+                required_labels: vec![ScopedLabel::new(
+                    TrustScope::Origin,
+                    b"builder".to_vec(),
+                    b"official".to_vec(),
+                )],
+                priority: 100,
+                allow_fallback_on_miss: true,
+                allow_fallback_on_recall: true,
+            };
+            let sel_allow_rec = Selector {
+                tiers: vec![t1_allow_rec, t2],
+                required_local: Vec::new(),
+                freshness: FreshnessMode::Monotonic,
+                local_floor_seq: 0,
+            };
+            let nix_mono_res = nix::authorized_canonicalize_closure(
+                &cfg,
+                &env,
+                &nix_tok,
+                &nix_poss,
+                &man_mono,
+                &l1_mono,
+                Budget::standard(),
+                &[],
+                &snap_mono,
+                None,
+                &[],
+                |_| Vec::new(),
+                &[],
+                |_| None,
+                decode_mono,
+                &sel_allow_rec,
+                8,
+                std::slice::from_ref(&sp_app.hash),
+                false,
+                &empty_recalls,
+            );
+
+            let mut man_reapi_no_rec = man_reapi.clone();
+            man_reapi_no_rec.recall_root = empty_recalls.root();
+            let snap_reapi_no_rec = mk_signed_snapshot_for_manifest(
+                &man_reapi_no_rec,
+                &empty_recalls,
+                "snap-authority",
+                false,
+            );
+            let reapi_ctrl_full = reapi::authorized_select_action_result_transitive(
+                &env,
+                &reapi_tok,
+                &reapi_poss,
+                &man_reapi_no_rec,
+                &l1_reapi,
+                &budget,
+                &[],
+                &snap_reapi_no_rec,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_ac,
+                &sel,
+                &direct_reapi,
+                &|_| None,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+            let reapi_ctrl_hc = reapi::hotcache_authorized_select_action_result_transitive(
+                &env,
+                &reapi_tok,
+                &reapi_poss,
+                &man_reapi_no_rec,
+                &hc_reapi,
+                &|d: &Digest| shards_reapi_map.get(d).cloned(),
+                &budget,
+                &[],
+                &snap_reapi_no_rec,
+                None,
+                &[],
+                &|_| Vec::new(),
+                &[],
+                &|_| None,
+                &decode_ac,
+                &sel,
+                &direct_reapi,
+                &|_| None,
+                4,
+                &cas,
+                &action,
+                false,
+                &empty_recalls,
+            );
+
+            Ok(json!({
+                "nixScrubbedTier1BlocksTier2Full": matches!(nix_full_res, Err(nix::ClosureError::Missing(_))),
+                "nixScrubbedTier1BlocksTier2Hotcache": matches!(nix_hc_res, Err(nix::ClosureError::Missing(_))),
+                "nixWithoutRecallSelectsTier2Full": nix_ctrl_full.is_ok(),
+                "nixWithoutRecallSelectsTier2Hotcache": nix_ctrl_hc.is_ok(),
+                "nixPinnedEdgeBlockedByTier1Recall": matches!(nix_pinned_res, Err(nix::ClosureError::Missing(ref h)) if h == &sp_lib.hash),
+                "nixPinnedWithoutRecallSucceeds": nix_pinned_ctrl.is_ok(),
+                "nixLivePinBlocksEvenWithUnrelatedRecall": matches!(
+                    nix_mono_res,
+                    Err(nix::ClosureError::PinMismatch { ref store_hash, expected, actual })
+                        if store_hash == &sp_lib.hash && expected == lib_dig2 && actual == lib_dig_live
+                ),
+                "nixEmptyRootsBadSnapUnauthorized": matches!(empty_roots_bad_snap, Err(nix::ClosureError::Unauthorized)),
+                "reapiScrubbedTier1BlocksTier2Full": reapi_full_res.is_none(),
+                "reapiScrubbedTier1BlocksTier2Hotcache": reapi_hc_res.is_none(),
+                "reapiWithoutRecallSelectsTier2Full": reapi_ctrl_full.as_ref() == Some(&res_bytes_t2),
+                "reapiWithoutRecallSelectsTier2Hotcache": reapi_ctrl_hc.as_ref() == Some(&res_bytes_t2),
+            }))
+        }
+
+        "contentRefLayoutsAndGc" => {
+            let store_dir = b"/nix/store";
+            let sp = StorePath {
+                hash: b"00000000000000000000000000000001".to_vec(),
+                name: b"hello-1.0".to_vec(),
+            };
+            let nar_bytes = mk_single_file_nar("hello-content");
+            let nar_dig = nix::nar_content_id(&nar_bytes);
+            let info = mk_valid_narinfo(store_dir, &sp, &nar_bytes, &[]);
+            let nar_manifest_dig = mk_digest("nar-manifest-obj-1");
+            let payload_obj_dig = mk_digest("nix-payload-obj-1");
+
+            let nix_payload = nix::NixBindingPayload {
+                store_path: sp.clone(),
+                narinfo: info.clone(),
+                refs: Vec::new(),
+                nar_content_ref: ContentRef::Chunked(nar_manifest_dig),
+            };
+            let nix_payload_enc = nix_payload.encode().unwrap_or_default();
+            let nix_payload_rt =
+                nix::NixBindingPayload::decode(&nix_payload_enc).as_ref() == Some(&nix_payload);
+
+            let meta_dig = nix::nix_binding_metadata_digest(&sp, &info, &[]);
+            let nix_wal_meta = nix::NixBindingWalMeta {
+                payload_content_ref: ContentRef::Inline(payload_obj_dig),
+                nar_content_ref: ContentRef::Chunked(nar_manifest_dig),
+                metadata_digest: meta_dig.clone(),
+            };
+            let nix_wal_enc = nix_wal_meta.encode().unwrap_or_default();
+            let nix_wal_rt =
+                nix::NixBindingWalMeta::decode(&nix_wal_enc).as_ref() == Some(&nix_wal_meta);
+            let nix_meta_matches = nix::metadata_digest_of(&nix_wal_enc) == meta_dig;
+
+            let reapi_blob_ref = ContentRef::Chunked(mk_digest("reapi-blob-manifest"));
+            let reapi_blob_enc = reapi::encode_reapi_blob_meta(&reapi_blob_ref).unwrap_or_default();
+            let reapi_blob_rt =
+                reapi::decode_reapi_blob_meta(&reapi_blob_enc).as_ref() == Some(&reapi_blob_ref);
+
+            let reapi_act_dig = mk_digest("reapi-act-inline");
+            let reapi_act_ref = ContentRef::Inline(reapi_act_dig);
+            let reapi_act_enc = reapi::encode_reapi_action_meta(&reapi_act_ref).unwrap_or_default();
+            let reapi_act_rt =
+                reapi::decode_reapi_action_meta(&reapi_act_enc).as_ref() == Some(&reapi_act_ref);
+
+            let oci_blob_dig = mk_digest("oci-blob-inline");
+            let oci_blob_meta = oci::BlobMeta {
+                size: 512,
+                content_ref: ContentRef::Inline(oci_blob_dig),
+            };
+            let oci_blob_enc = oci::encode_blob_meta(&oci_blob_meta).unwrap_or_default();
+            let oci_blob_rt = oci::decode_blob_meta(&oci_blob_enc).as_ref() == Some(&oci_blob_meta);
+
+            let oci_man_dig = mk_digest("oci-man-chunked");
+            let oci_man_meta = oci::ManifestMeta {
+                media_type: b"application/vnd.oci.image.manifest.v1+json".to_vec(),
+                blob_refs: vec![
+                    b"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_vec(),
+                ],
+                manifest_refs: Vec::new(),
+                subject: None,
+                content_ref: ContentRef::Chunked(oci_man_dig),
+            };
+            let oci_man_enc = oci::encode_manifest_meta(&oci_man_meta).unwrap_or_default();
+            let oci_man_rt =
+                oci::decode_manifest_meta(&oci_man_enc).as_ref() == Some(&oci_man_meta);
+
+            let act_dig = mk_digest("actions-inline");
+            let act_ref = ContentRef::Inline(act_dig);
+            let act_enc = actions::encode_actions_meta(&act_ref).unwrap_or_default();
+            let act_rt = actions::decode_actions_meta(&act_enc).as_ref() == Some(&act_ref);
+
+            let mk_var = |ns: &[u8], key: Vec<u8>, cid: Digest, md: Vec<u8>| Variant {
+                ns: ns.to_vec(),
+                key,
+                variant_id: mk_digest(&to_text(ns)),
+                content_id: cid,
+                unsigned_payload_hash: cid,
+                writer_token_id: mk_digest("tok"),
+                raw_signature: Vec::new(),
+                labels: Vec::new(),
+                attested_at: 100,
+                metadata: md,
+                kind: EntryKind::Live,
+            };
+
+            let v_nix = mk_var(nix::NIX_NAMESPACE, sp.hash, nar_dig, nix_wal_enc);
+            let v_reapi_blob = mk_var(
+                reapi::REAPI_CAS_NAMESPACE,
+                b"b1".to_vec(),
+                mk_digest("rb"),
+                reapi_blob_enc,
+            );
+            let v_reapi_act = mk_var(
+                reapi::REAPI_AC_NAMESPACE,
+                b"a1".to_vec(),
+                mk_digest("ra"),
+                reapi_act_enc,
+            );
+            let oci_blob_key = oci::OciKey::Blob(
+                b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".to_vec(),
+            )
+            .encode();
+            let oci_man_key = oci::OciKey::Manifest {
+                repo: b"app/img".to_vec(),
+                digest: b"sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_vec(),
+            }
+            .encode();
+            let v_oci_blob = mk_var(
+                oci::OCI_NAMESPACE,
+                oci_blob_key,
+                mk_digest("ob"),
+                oci_blob_enc,
+            );
+            let v_oci_man = mk_var(
+                oci::OCI_NAMESPACE,
+                oci_man_key,
+                mk_digest("om"),
+                oci_man_enc,
+            );
+            let v_actions = mk_var(
+                actions::ACTIONS_NAMESPACE,
+                b"act1".to_vec(),
+                mk_digest("ac"),
+                act_enc,
+            );
+
+            let nix_objs = catalog_variant_objects(&v_nix);
+            let reapi_blob_objs = catalog_variant_objects(&v_reapi_blob);
+            let reapi_act_objs = catalog_variant_objects(&v_reapi_act);
+            let oci_blob_objs = catalog_variant_objects(&v_oci_blob);
+            let oci_man_objs = catalog_variant_objects(&v_oci_man);
+            let act_objs = catalog_variant_objects(&v_actions);
+
+            Ok(json!({
+                "nixPayloadRoundTrip": nix_payload_rt,
+                "nixMetaDigestMatches": nix_meta_matches,
+                "nixWalMetaRoundTrip": nix_wal_rt,
+                "reapiBlobMetaRoundTrip": reapi_blob_rt,
+                "reapiActionMetaRoundTrip": reapi_act_rt,
+                "ociBlobMetaRoundTrip": oci_blob_rt,
+                "ociManifestMetaRoundTrip": oci_man_rt,
+                "actionsMetaRoundTrip": act_rt,
+                "nixGcObjectsCount": nix_objs.len(),
+                "nixGcPinsPayloadAndNar": nix_objs == vec![payload_obj_dig, nar_manifest_dig],
+                "reapiBlobGcPinsManifest": reapi_blob_objs == vec![mk_digest("reapi-blob-manifest")],
+                "reapiActionGcPinsInline": reapi_act_objs == vec![reapi_act_dig],
+                "ociBlobGcPinsInline": oci_blob_objs == vec![oci_blob_dig],
+                "ociManifestGcPinsChunked": oci_man_objs == vec![oci_man_dig],
+                "actionsGcPinsInline": act_objs == vec![act_dig],
+            }))
+        }
+
+        "surfaceContentRefEmission" => {
+            let entry_to_variant = |e: &WalEntry| Variant {
+                ns: e.ns.clone(),
+                key: e.key.clone(),
+                variant_id: mk_digest(&format!("{}:{}", to_text(&e.ns), to_text(&e.key))),
+                content_id: e.content_id,
+                unsigned_payload_hash: e.content_id,
+                writer_token_id: mk_digest("tok-surface"),
+                raw_signature: Vec::new(),
+                labels: Vec::new(),
+                attested_at: e.attested_at,
+                metadata: e.metadata.clone(),
+                kind: e.kind,
+            };
+
+            // 1. Nix.Serve.commitPut
+            let store_dir = b"/nix/store";
+            let sp = StorePath {
+                hash: b"00000000000000000000000000000001".to_vec(),
+                name: b"hello-1.0".to_vec(),
+            };
+            let nar_bytes = mk_single_file_nar("surface-hello-nar");
+            let info = mk_valid_narinfo(store_dir, &sp, &nar_bytes, &[]);
+            let nix_cfg = nix::Config {
+                store_dir: store_dir.to_vec(),
+                priority: 40,
+                allow_dangling: false,
+                ..nix::Config::default()
+            };
+            let nix_tok_id = mk_digest("nix-writer-tok");
+            let nix_state0 = nix::ServeState::empty(100, 256 * 1024, Domain::Public);
+            let (nix_entry_ok, nix_gc_count, nix_gc_pins_nar, nix_meta_matches) =
+                match nix::commit_put(
+                    &nix_cfg,
+                    &info,
+                    &nar_bytes,
+                    &nix_state0,
+                    nix_tok_id,
+                    Vec::new(),
+                ) {
+                    Ok(next_st) => match next_st.batch.entries.as_slice() {
+                        [wal_entry] => {
+                            let objs = catalog_variant_objects(&entry_to_variant(wal_entry));
+                            let (nar_ref, _) = store_file(&nar_bytes).expect("store nar");
+                            let payload = nix::NixBindingPayload {
+                                store_path: sp.clone(),
+                                narinfo: info.clone(),
+                                refs: Vec::new(),
+                                nar_content_ref: nar_ref.clone(),
+                            };
+                            let payload_enc = payload.encode().unwrap_or_default();
+                            let (payload_ref, _) = store_file(&payload_enc).expect("store payload");
+                            let payload_obj_id = content_ref_id(&payload_ref);
+                            let nar_obj_id = content_ref_id(&nar_ref);
+                            (
+                                true,
+                                objs.len(),
+                                objs == vec![payload_obj_id, nar_obj_id],
+                                nix::metadata_digest_of(&wal_entry.metadata)
+                                    == nix::nix_binding_metadata_digest(&sp, &info, &[]),
+                            )
+                        }
+                        _ => (false, 0, false, false),
+                    },
+                    Err(_) => (false, 0, false, false),
+                };
+
+            // 2. Cache.Reapi.writeBlob + updateActionResult
+            let reapi_st0 = reapi::CatalogState::empty(100, 65_536);
+            let blob_bytes = b"reapi-blob-payload";
+            let blob_dig = reapi::digest_of(reapi::DigestAlg::Blake3, blob_bytes);
+            let (reapi_blob_non_empty, reapi_blob_exact) =
+                match reapi::write_blob(&reapi_st0, &blob_dig, blob_bytes) {
+                    Ok(next_st) => match next_st.batch.entries.as_slice() {
+                        [wal_entry] => {
+                            let objs = catalog_variant_objects(&entry_to_variant(wal_entry));
+                            let (cref, _) = store_file(blob_bytes).expect("store blob");
+                            let expected = vec![content_ref_id(&cref)];
+                            (!objs.is_empty(), objs == expected)
+                        }
+                        _ => (false, false),
+                    },
+                    Err(_) => (false, false),
+                };
+
+            let action_dig = reapi::digest_of(reapi::DigestAlg::Blake3, b"reapi-action-1");
+            let action_bytes = b"reapi-action-result-bytes";
+            let (reapi_act_non_empty, reapi_act_exact) =
+                match reapi::update_action_result(&reapi_st0, &action_dig, action_bytes) {
+                    Ok(next_st) => match next_st.batch.entries.as_slice() {
+                        [wal_entry] => {
+                            let objs = catalog_variant_objects(&entry_to_variant(wal_entry));
+                            let (cref, _) = store_file(action_bytes).expect("store action");
+                            let expected = vec![content_ref_id(&cref)];
+                            (!objs.is_empty(), objs == expected)
+                        }
+                        _ => (false, false),
+                    },
+                    Err(_) => (false, false),
+                };
+
+            // 3. Cache.Oci.putBlob + putManifest
+            let oci_st0 = oci::CatalogState::empty();
+            let oci_blob_bytes = b"oci-layer-bytes";
+            let oci_blob_hex = hex_encode(&sha256_hash(oci_blob_bytes)).into_bytes();
+            let (oci_blob_non_empty, oci_blob_exact) =
+                match oci::put_blob(&oci_blob_hex, oci_blob_bytes, &oci_st0, GENESIS_HASH, &[]) {
+                    Ok(next_st) => match next_st.batch.entries.as_slice() {
+                        [wal_entry] => {
+                            let objs = catalog_variant_objects(&entry_to_variant(wal_entry));
+                            let (cref, _) = store_file(oci_blob_bytes).expect("store oci blob");
+                            let expected = vec![content_ref_id(&cref)];
+                            (!objs.is_empty(), objs == expected)
+                        }
+                        _ => (false, false),
+                    },
+                    Err(_) => (false, false),
+                };
+
+            let oci_man_bytes = br#"{"schemaVersion":2,"layers":[]}"#;
+            let oci_man_ref = oci::Reference::Digest(oci::digest_of(oci_man_bytes));
+            let (oci_man_non_empty, oci_man_exact) = match oci::put_manifest(
+                b"app/img",
+                &oci_man_ref,
+                oci_man_bytes,
+                b"application/vnd.oci.image.manifest.v1+json",
+                &[],
+                &[],
+                None,
+                &oci_st0,
+                GENESIS_HASH,
+                &[],
+            ) {
+                Ok(next_st) => match next_st.batch.entries.as_slice() {
+                    [wal_entry] => {
+                        let objs = catalog_variant_objects(&entry_to_variant(wal_entry));
+                        let (cref, _) = store_file(oci_man_bytes).expect("store oci man");
+                        let expected = vec![content_ref_id(&cref)];
+                        (!objs.is_empty(), objs == expected)
+                    }
+                    _ => (false, false),
+                },
+                Err(_) => (false, false),
+            };
+
+            // 4. Cache.Actions.mkActionsWalEntry
+            let act_bytes = b"actions-cache-archive-payload";
+            let act_wal = actions::mk_actions_wal_entry(b"build-key-1", b"v1", act_bytes, 100);
+            let act_objs = catalog_variant_objects(&entry_to_variant(&act_wal));
+            let (act_cref, _) = store_file(act_bytes).expect("store actions");
+            let act_expected = vec![content_ref_id(&act_cref)];
+
+            Ok(json!({
+                "nixCommitOk": nix_entry_ok,
+                "nixGcObjectsCount": nix_gc_count,
+                "nixGcPinsNar": nix_gc_pins_nar,
+                "nixMetaDigestMatches": nix_meta_matches,
+                "reapiBlobGcNonEmpty": reapi_blob_non_empty,
+                "reapiBlobGcExact": reapi_blob_exact,
+                "reapiActionGcNonEmpty": reapi_act_non_empty,
+                "reapiActionGcExact": reapi_act_exact,
+                "ociBlobGcNonEmpty": oci_blob_non_empty,
+                "ociBlobGcExact": oci_blob_exact,
+                "ociManifestGcNonEmpty": oci_man_non_empty,
+                "ociManifestGcExact": oci_man_exact,
+                "actionsGcNonEmpty": !act_objs.is_empty(),
+                "actionsGcExact": act_objs == act_expected,
+            }))
+        }
+
+        other => Err(err_msg(
+            "catalog.op",
+            format!("unknown catalog op `{other}`"),
+        )),
+    }
+}
+
+#[test]
+fn vectors_catalog() {
+    let count = run_suite("catalog", |pair| eval_catalog(&pair.input));
+    assert_eq!(count, 26);
 }
