@@ -9,42 +9,40 @@ generation recovery. A report is written only after every operation succeeds.
 
 from __future__ import annotations
 
-import hashlib
 import importlib.util
 import json
 import os
 import pathlib
 import re
-import stat
-import subprocess
 import sys
-from typing import Any, BinaryIO
+from typing import Any
 
 _SUPPORT_ROOT = pathlib.Path(__file__).resolve().parent
 if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in sys.path:
     sys.path.insert(0, str(_SUPPORT_ROOT))
 
 from aos_qualification.common import (
-    MAX_I_JSON_INTEGER,
-    decode_strict_json as decode_json,
     read_strict_json as read_json,
-    run_bytes as run,
-    strict_canonical as canonical,
     strict_digest as digest,
-    unique_object,
-    write_strict_canonical as write_canonical,
 )
 from aos_qualification.nar import (
     NarInfo,
-    canonical_sha256,
     one,
     resolve_nar_closure,
-    write_export_trailer,
-    write_u64,
+)
+from aos_qualification.package_closure import (
+    import_closure as import_nar_closure,
+    validate_permissions as validate_output_permissions,
+    validate_store_graph as validate_realized_store_graph,
+)
+from aos_qualification.package_probe import (
+    MAX_PROBE_RESULT_BYTES,
+    PROBE_RESULT_SCHEMA,
+    exercise_apm as run_apm_lifecycle,
+    write_package_report,
 )
 from aos_qualification.scenario import (
     MANIFEST_OBJECT,
-    build_scenario_report,
     index_manifest_artifacts,
     utc_now as timestamp,
     validate_staging_hub_url,
@@ -74,9 +72,7 @@ PACKAGE_CASE = re.compile(
     r"^package-function/(?P<package>[A-Za-z0-9_.+@-]+)/"
     r"(?P<platform>x86_64-linux|aarch64-linux|x86_64-darwin|aarch64-darwin)$"
 )
-PROBE_RESULT_SCHEMA = "aos.release.package-functional-result/v1"
 PROBE_REGISTRY_SCHEMA = "aos.release.package-probes/v1"
-MAX_PROBE_RESULT_BYTES = 1024 * 1024
 
 
 def load_subject_binder(path: str):
@@ -300,396 +296,71 @@ class PackageScenario:
     def import_closure(self) -> None:
         """Imports the exact downloaded NAR graph in dependency order."""
 
-        imported: set[str] = set()
-
-        def import_path(store_path: str) -> None:
-            if store_path in imported:
-                return
-            info = self.closure[store_path]
-            for reference in info.references:
-                import_path(reference)
-            artifact_id = self.closure_artifacts[store_path]
-            artifact = self.artifacts[artifact_id]
-            transport = pathlib.Path(self.objects[artifact_id])
-            self.imported_nar_hashes[store_path] = self._import_nar(
-                transport, info
-            )
-            declared_hash = artifact.get("nar_hash")
-            if declared_hash is not None and canonical_sha256(
-                declared_hash
-            ) != self.imported_nar_hashes[store_path]:
-                raise RuntimeError(f"uncompressed NAR hash differs for {artifact_id}")
-            imported.add(store_path)
-
-        for store_path in self.outputs.values():
-            import_path(store_path)
-
-    def _import_nar(self, transport: pathlib.Path, info: NarInfo) -> str:
-        process = subprocess.Popen(
-            [NIX_STORE, "--import"],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
+        self.imported_nar_hashes = import_nar_closure(
+            self.outputs,
+            self.closure,
+            self.closure_artifacts,
+            self.artifacts,
+            self.objects,
+            nix_store=NIX_STORE,
+            zstd=ZSTD,
         )
-        if process.stdin is None:
-            raise RuntimeError("nix-store import did not expose stdin")
-        write_u64(process.stdin, 1)
-        hashed = hashlib.sha256()
-
-        decoder: subprocess.Popen[bytes] | None = None
-        if info.compression == "zstd":
-            decoder = subprocess.Popen(
-                [ZSTD, "-q", "-d", "-c", str(transport)],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-            )
-            if decoder.stdout is None:
-                raise RuntimeError("zstd decoder did not expose stdout")
-            source: BinaryIO = decoder.stdout
-        else:
-            source = transport.open("rb")
-
-        with source:
-            while block := source.read(8 * 1024 * 1024):
-                hashed.update(block)
-                process.stdin.write(block)
-        if decoder is not None:
-            decoder_stderr = decoder.stderr.read() if decoder.stderr is not None else b""
-            decoder_returncode = decoder.wait()
-            if decoder_returncode != 0:
-                process.kill()
-                raise RuntimeError(
-                    "zstd failed while decoding a qualification NAR: "
-                    + decoder_stderr[-64 * 1024 :].decode(errors="replace")
-                )
-
-        write_export_trailer(
-            process.stdin,
-            info.store_path,
-            info.references,
-            info.deriver or "",
-        )
-        write_u64(process.stdin, 0)
-        process.stdin.close()
-        process.stdin = None
-        stdout, stderr = process.communicate(timeout=1800)
-        if process.returncode != 0:
-            raise RuntimeError(
-                f"nix-store rejected {info.store_path}: "
-                + stderr[-64 * 1024 :].decode(errors="replace")
-            )
-        imported = [line for line in stdout.decode().splitlines() if line]
-        if not imported or imported[-1] != info.store_path:
-            raise RuntimeError("nix-store import returned another store path")
-
-        observed_hash = "sha256:" + hashed.hexdigest()
-        if canonical_sha256(info.nar_hash) != observed_hash:
-            raise RuntimeError(f"uncompressed NAR differs from narinfo for {info.store_path}")
-        return observed_hash
 
     def validate_store_graph(self) -> None:
         """Compares Nix's realized references with the signed NAR graph."""
 
-        roots = sorted(self.outputs.values())
-        requisites = set(
-            run([NIX_STORE, "--query", "--requisites", *roots])
-            .stdout.decode()
-            .splitlines()
+        validate_realized_store_graph(
+            self.outputs,
+            self.closure,
+            nix_store=NIX_STORE,
         )
-        if requisites != set(self.closure):
-            raise RuntimeError("realized Nix closure differs from the signed manifest graph")
-        for store_path, info in self.closure.items():
-            references = tuple(
-                sorted(
-                    run([NIX_STORE, "--query", "--references", store_path])
-                    .stdout.decode()
-                    .splitlines()
-                )
-            )
-            if references != tuple(sorted(info.references)):
-                raise RuntimeError(f"Nix references differ for {store_path}")
 
     def validate_permissions(self) -> None:
         """Rejects writable regular files or directories in subject outputs."""
 
-        for output_name, store_path in self.outputs.items():
-            root = pathlib.Path(store_path)
-            if root.is_symlink() or not root.exists():
-                raise RuntimeError(f"package output {output_name} was not imported")
-            for directory, names, files in os.walk(root, followlinks=False):
-                directory_path = pathlib.Path(directory)
-                self._validate_mode(directory_path)
-                for name in names + files:
-                    path = directory_path / name
-                    if not path.is_symlink():
-                        self._validate_mode(path)
-
-    @staticmethod
-    def _validate_mode(path: pathlib.Path) -> None:
-        mode = path.stat().st_mode
-        if mode & (stat.S_IWGRP | stat.S_IWOTH):
-            raise RuntimeError(f"package output contains a writable shared path: {path}")
+        validate_output_permissions(self.outputs)
 
     def exercise_apm(self) -> tuple[str, dict[str, Any], dict[str, Any]]:
         """Installs, changes, removes, and recovers the exact package."""
 
-        common_environment = os.environ.copy()
-        add = [
-            APM,
-            "registry",
-            "add",
-            self.staging_url,
-            "--name",
-            self.client_name,
-            "--priority",
-            "1000",
-            "--tag",
-            self.version,
-        ]
-        for key in TRUST_KEYS:
-            add.extend(["--trust-key", key])
-        run(add, environment=common_environment)
-
-        run(
-            [APM, "install", self.package, "--registry", self.client_name, "--yes"],
-            environment=common_environment,
+        return run_apm_lifecycle(
+            root=ROOT,
+            apm=APM,
+            staging_url=self.staging_url,
+            client_name=self.client_name,
+            version=self.version,
+            trust_keys=TRUST_KEYS,
+            package=self.package,
+            platform=PLATFORM,
+            probe=self.probe,
+            outputs=self.outputs,
+            closure=self.closure,
         )
-        self._validate_profile_outputs(present=True)
-        first_probe = self._run_probe("installed")
-        run([APM, "verify", self.package], environment=common_environment)
-
-        run([APM, "reinstall", self.package, "--yes"], environment=common_environment)
-        self._validate_profile_outputs(present=True)
-        run([APM, "verify", self.package], environment=common_environment)
-
-        run([APM, "remove", self.package, "--yes"], environment=common_environment)
-        self._validate_profile_outputs(present=False)
-        run([APM, "rollback"], environment=common_environment)
-        recovered_generation = self._validate_profile_outputs(present=True)
-        run([APM, "verify", self.package], environment=common_environment)
-        recovered_probe = self._run_probe("recovered")
-
-        return recovered_generation, first_probe, recovered_probe
-
-    def _profile_current(self) -> pathlib.Path:
-        return pathlib.Path(os.environ["AOS_PROFILE_ROOT"]) / "per-user" / os.environ[
-            "USER"
-        ] / "current"
-
-    def _validate_profile_outputs(self, *, present: bool) -> str:
-        current = self._profile_current()
-        if not current.is_symlink():
-            raise RuntimeError("APM profile lacks its current generation link")
-        generation = os.readlink(current)
-        if not re.fullmatch(r"gen-[1-9][0-9]*", pathlib.Path(generation).name):
-            raise RuntimeError("APM profile current link has an invalid generation")
-        for store_path in [self.outputs["out"]]:
-            store_hash = pathlib.Path(store_path).name.split("-", 1)[0]
-            rooted = current / "usr" / store_hash
-            if rooted.is_symlink() != present:
-                state = "present" if present else "absent"
-                raise RuntimeError(f"package output {store_path} is not {state} in APM profile")
-            if present and pathlib.Path(os.path.realpath(rooted)) != pathlib.Path(store_path):
-                raise RuntimeError("APM profile root resolves to another package output")
-        return pathlib.Path(generation).name
-
-    def _run_probe(self, label: str) -> dict[str, Any]:
-        work = ROOT / f"probe-{label}"
-        work.mkdir()
-        report = work / "result.json"
-        closure_path = ":".join(
-            str(pathlib.Path(store_path) / directory)
-            for store_path in sorted(self.closure)
-            for directory in ("bin", "sbin")
-            if (pathlib.Path(store_path) / directory).is_dir()
-        )
-        site_packages = (
-            f"lib/python{sys.version_info.major}.{sys.version_info.minor}/site-packages"
-        )
-        closure_python_path = ":".join(
-            str(pathlib.Path(store_path) / site_packages)
-            for store_path in sorted(self.closure)
-            if (pathlib.Path(store_path) / site_packages).is_dir()
-        )
-        closure_perl_path = ":".join(
-            str(pathlib.Path(store_path) / "lib/perl5")
-            for store_path in sorted(self.closure)
-            if (pathlib.Path(store_path) / "lib/perl5").is_dir()
-        )
-        closure_data_path = ":".join(
-            str(pathlib.Path(store_path) / "share")
-            for store_path in sorted(self.closure)
-            if (pathlib.Path(store_path) / "share").is_dir()
-        )
-        closure_include_path = ":".join(
-            str(pathlib.Path(store_path) / "include")
-            for store_path in sorted(self.closure)
-            if (pathlib.Path(store_path) / "include").is_dir()
-        )
-        environment = {
-            "HOME": str(work / "home"),
-            "USER": os.environ["USER"],
-            "TMPDIR": str(work / "tmp"),
-            "LC_ALL": "C",
-            "PATH": closure_path,
-            "AOS_QUALIFICATION_PACKAGE": self.package,
-            "AOS_QUALIFICATION_PLATFORM": PLATFORM,
-            "AOS_QUALIFICATION_PACKAGE_OUTPUTS": canonical(self.outputs).decode(),
-            "AOS_QUALIFICATION_PACKAGE_CLOSURE": canonical(
-                sorted(self.closure)
-            ).decode(),
-            "AOS_QUALIFICATION_PACKAGE_PROFILE": str(self._profile_current()),
-            "AOS_QUALIFICATION_PROBE_REPORT": str(report),
-            "AOS_QUALIFICATION_PROBE_WORK": str(work),
-            "AOS_QUALIFICATION_PYTHON": os.environ["AOS_QUALIFICATION_PYTHON"],
-            "AOS_QUALIFICATION_NIX_STORE": os.environ["AOS_QUALIFICATION_NIX_STORE"],
-        }
-        for name in ("BASH", "CC", "CXX", "PERL", "RUSTC"):
-            variable = f"AOS_QUALIFICATION_{name}"
-            executable = os.environ.get(variable)
-            if executable:
-                environment[variable] = executable
-        if closure_python_path:
-            environment["PYTHONPATH"] = closure_python_path
-        if closure_perl_path:
-            environment["PERL5LIB"] = closure_perl_path
-        if closure_data_path:
-            environment["XDG_DATA_DIRS"] = closure_data_path
-        if closure_include_path:
-            environment["C_INCLUDE_PATH"] = closure_include_path
-            environment["CPLUS_INCLUDE_PATH"] = closure_include_path
-        pathlib.Path(environment["HOME"]).mkdir()
-        pathlib.Path(environment["TMPDIR"]).mkdir()
-        run([self.probe], environment=environment, cwd=work)
-        if report.is_symlink() or not report.is_file():
-            raise RuntimeError("functional probe did not write its regular result file")
-        raw = report.read_bytes()
-        if len(raw) > MAX_PROBE_RESULT_BYTES:
-            raise RuntimeError("functional probe result exceeds its size bound")
-        result = decode_json(raw, "functional probe result")
-        if raw != canonical(result) + b"\n":
-            raise RuntimeError("functional probe result is not canonical JSON")
-        if (
-            set(result)
-            != {
-                "schema_version",
-                "package",
-                "platform",
-                "primary",
-                "bad_input",
-            }
-            or result.get("schema_version") != PROBE_RESULT_SCHEMA
-            or result.get("package") != self.package
-            or result.get("platform") != PLATFORM
-        ):
-            raise RuntimeError("functional probe result has another identity")
-        for result_name in ("primary", "bad_input"):
-            observation = result.get(result_name)
-            if not isinstance(observation, dict) or set(observation) != {
-                "input",
-                "operation",
-                "expected",
-                "observed",
-            }:
-                raise RuntimeError(f"functional probe lacks its {result_name} observation")
-            if any(
-                not isinstance(value, str) or not value.strip()
-                for value in observation.values()
-            ):
-                raise RuntimeError(f"functional probe has an empty {result_name} field")
-        return result
 
     def write_report(self, recovered_generation: str, probe: dict[str, Any]) -> None:
         """Writes the scenario report after all effects and checks finish."""
 
-        finished_at, finished_seconds = timestamp()
-        machine = run([UNAME, "-m"]).stdout.decode().strip()
-        kernel = run([UNAME, "-sr"]).stdout.decode().strip()
-        nix_version = run([NIX_STORE, "--version"]).stdout.decode().strip()
-        apm_version = run([APM, "--version"], environment=os.environ.copy()).stdout.decode().strip()
-        environment = {
-            "schema_version": "aos.release.package-environment/v1",
-            "platform": PLATFORM,
-            "machine": machine,
-            "kernel": kernel,
-            "nix_store": nix_version,
-            "apm": apm_version,
-            "probe": self.probe,
-            "outputs": self.outputs,
-            "closure_store_paths": sorted(self.closure),
-        }
-        checks = {
-            "anonymous-download": {
-                "passed": True,
-                "detail": (
-                    f"Rehashed {len(self.objects)} exact objects downloaded once with "
-                    "anonymous HTTPS status 200."
-                ),
-            },
-            "closure-verification": {
-                "passed": True,
-                "detail": (
-                    f"Imported and rehashed {len(self.closure)} signed NAR closure members; "
-                    "Nix reported the same realized closure."
-                ),
-            },
-            "functional-behavior": {
-                "passed": True,
-                "detail": (
-                    "The reviewed package-specific primary and bad-input operations passed "
-                    "after install and generation recovery."
-                ),
-            },
-            "dependency-obligations": {
-                "passed": True,
-                "detail": (
-                    "Every direct and transitive Nix reference matched signed Contains edges "
-                    "and narinfo metadata."
-                ),
-            },
-            "permissions-and-confinement": {
-                "passed": True,
-                "detail": (
-                    "Subject outputs had no group/world-writable paths and the probe received "
-                    "only subject-closure PATH entries plus named AOS harness tools."
-                ),
-            },
-        }
-        if list(checks) != EXPECTED_CHECKS:
-            raise RuntimeError("package evidence differs from the evaluated check contract")
-        operations = {
-            "anonymous_objects": len(self.objects),
-            "imported_nars": len(self.closure),
-            "package_installs": 1,
-            "package_changes": 1,
-            "package_removals": 1,
-            "generation_recoveries": 1,
-            "functional_probe_runs": 2,
-        }
-        report = build_scenario_report(
+        write_package_report(
+            report_path=REPORT,
             request=self.request,
             case=self.case,
             started_at=self.started_at,
-            finished_at=finished_at,
-            observed_seconds=max(0, finished_seconds - self.started_seconds),
-            checks=checks,
-            operations=operations,
-            environment=environment,
-            case_digest_fn=digest,
-            case_schema=self.case["schema_version"],
-            extra={
-                "package": {
-                    "name": self.package,
-                    "version": self.version,
-                    "role": self.case["package_role"],
-                    "outputs": self.outputs,
-                    "recovered_generation": recovered_generation,
-                    "functional_probe": probe,
-                    "nar_hashes": self.imported_nar_hashes,
-                },
-            },
+            started_seconds=self.started_seconds,
+            platform=PLATFORM,
+            expected_checks=EXPECTED_CHECKS,
+            uname=UNAME,
+            nix_store=NIX_STORE,
+            apm=APM,
+            probe=self.probe,
+            package=self.package,
+            version=self.version,
+            outputs=self.outputs,
+            closure=self.closure,
+            objects=self.objects,
+            imported_nar_hashes=self.imported_nar_hashes,
+            recovered_generation=recovered_generation,
+            probe_result=probe,
         )
-        write_canonical(REPORT, report)
 
 
 def main() -> None:

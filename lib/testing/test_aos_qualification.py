@@ -5,12 +5,20 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import os
 import pathlib
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from aos_qualification.ability import check_detail as ability_check_detail
+from aos_qualification.ability.artifact_validation import ArtifactValidationMixin
+from aos_qualification.ability.cohort_validation import CohortValidationMixin
+from aos_qualification.ability.predecessor_binding import PredecessorBindingMixin
+from aos_qualification.ability.validation import ValidationMixin
+from aos_qualification.package_closure import validate_permissions
+from aos_qualification.package_probe import validate_profile_outputs
 from aos_qualification.common import (
     MAX_I_JSON_INTEGER,
     ascii_hex_digest,
@@ -306,6 +314,58 @@ class CommonAndSubpackageTests(unittest.TestCase):
             "container execution surface",
             ability_check_detail("container-execution-surface-v1-sha256-abc"),
         )
+
+    def test_ability_validation_facade_composes_focused_mixins(self) -> None:
+        self.assertTrue(issubclass(ValidationMixin, CohortValidationMixin))
+        self.assertTrue(issubclass(ValidationMixin, PredecessorBindingMixin))
+        self.assertTrue(issubclass(ValidationMixin, ArtifactValidationMixin))
+        for method in (
+            "_validate_cohort",
+            "validate_inputs",
+            "_bind_predecessor_image",
+            "_prepare_candidate_evaluations",
+            "native_adapter_package_subject",
+            "_validate_image_controls",
+            "_bind_published_package_outputs",
+        ):
+            self.assertTrue(hasattr(ValidationMixin, method), method)
+
+    def test_package_closure_validate_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "pkg"
+            root.mkdir(mode=0o755)
+            artifact = root / "tool"
+            artifact.write_text("ok", encoding="utf-8")
+            artifact.chmod(0o555)
+            validate_permissions({"out": str(root)})
+
+            artifact.chmod(0o775)
+            with self.assertRaises(RuntimeError):
+                validate_permissions({"out": str(root)})
+
+    def test_package_probe_validate_profile_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            store_out = tmp_path / ("a" * 32 + "-demo")
+            store_out.mkdir()
+            profile_root = tmp_path / "profiles"
+            user_dir = profile_root / "per-user" / "tester"
+            gen_dir = user_dir / "gen-1"
+            (gen_dir / "usr").mkdir(parents=True)
+            (user_dir / "current").symlink_to("gen-1")
+            (gen_dir / "usr" / ("a" * 32)).symlink_to(store_out)
+
+            env = {"AOS_PROFILE_ROOT": str(profile_root), "USER": "tester"}
+            with mock.patch.dict(os.environ, env, clear=False):
+                self.assertEqual(
+                    validate_profile_outputs({"out": str(store_out)}, present=True),
+                    "gen-1",
+                )
+                (gen_dir / "usr" / ("a" * 32)).unlink()
+                self.assertEqual(
+                    validate_profile_outputs({"out": str(store_out)}, present=False),
+                    "gen-1",
+                )
 
 
 if __name__ == "__main__":
