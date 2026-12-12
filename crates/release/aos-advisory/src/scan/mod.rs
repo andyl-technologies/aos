@@ -8,12 +8,12 @@
 //! ```
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::Path;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
+use aos_fs::RegularReadOptions;
 use aos_package_maintenance::presentation::escape_terminal;
 use reqwest::header::{ACCEPT, USER_AGENT};
 use serde::{Deserialize, Serialize};
@@ -293,6 +293,9 @@ pub async fn query_live_advisories(
     })
 }
 
+/// Upper bound on SPDX JSON SBOM files loaded for package extraction.
+const MAX_SPDX_SBOM_BYTES: usize = 64 * 1024 * 1024;
+
 /// Extracts scannable packages from an SPDX JSON file (supports both canonical
 /// AOS `SpdxDocument` and generic SPDX 2.3 JSON with PURL/CPE externalRefs).
 ///
@@ -300,7 +303,8 @@ pub async fn query_live_advisories(
 ///
 /// Returns an error if the file cannot be read or contains invalid SPDX JSON.
 pub fn extract_packages_from_sbom_file(path: &Path) -> Result<Vec<ScanPackage>> {
-    let bytes = fs::read(path).with_context(|| format!("reading SPDX SBOM {}", path.display()))?;
+    let bytes = aos_fs::read_regular(path, RegularReadOptions::nofollow(MAX_SPDX_SBOM_BYTES))
+        .with_context(|| format!("reading SPDX SBOM {}", path.display()))?;
     extract_packages_from_sbom_bytes(&bytes)
 }
 

@@ -255,8 +255,10 @@ fn validate_safe_segment_text(text: &str) -> std::result::Result<(), String> {
     Ok(())
 }
 
-
-pub(super) fn find_let_body_insert_offset(source: &str, let_node: &rnix::SyntaxNode) -> Result<usize> {
+pub(super) fn find_let_body_insert_offset(
+    source: &str,
+    let_node: &rnix::SyntaxNode,
+) -> Result<usize> {
     let start = usize::from(let_node.text_range().start());
     let end = usize::from(let_node.text_range().end());
     let slice = source
@@ -336,7 +338,11 @@ pub(super) fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
     }
 }
 
-pub(super) fn is_ident_used_outside(root: &rnix::SyntaxNode, name: &str, excluded: rnix::TextRange) -> bool {
+pub(super) fn is_ident_used_outside(
+    root: &rnix::SyntaxNode,
+    name: &str,
+    excluded: rnix::TextRange,
+) -> bool {
     root.descendants().filter_map(Ident::cast).any(|ident| {
         if ident.as_str() != name {
             return false;
@@ -358,11 +364,4 @@ pub(super) fn apply_edits(source: &str, mut edits: Vec<(usize, usize, String)>) 
     Ok(output)
 }
 
-pub(super) fn nix_string(value: &str) -> Result<String> {
-    if value.len() > 4096 {
-        bail!("generated Nix literal is oversized");
-    }
-    aos_core::text::escape_nix_string(value)
-        .map_err(|_| anyhow::anyhow!("generated Nix literal contains NUL"))
-}
-
+pub(super) use crate::mutation::nix_string;

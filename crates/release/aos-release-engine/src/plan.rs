@@ -107,7 +107,7 @@ pub(super) fn run(args: &ReleasePlanArgs, nix: &NixRunner, printer: &Printer) ->
     }
     super::artifact_profiles::require_plan(nix, &plan)?;
     let bytes = canonical::to_vec(&plan)?;
-    write_new_file(&args.output, &bytes)?;
+    crate::write_new_file(&args.output, &bytes)?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.plan-result/v1",
@@ -558,20 +558,12 @@ fn require_lower_hex_oid(value: &str, object_format: &str, label: &str) -> Resul
     Ok(())
 }
 
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_atomic(
-        path,
-        bytes,
-        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
-    )
-    .with_context(|| format!("installing new release plan {}", path.display()))
-}
-
 #[cfg(test)]
 mod tests {
     use std::fs;
 
     use super::*;
+    use crate::write_new_file;
 
     #[test]
     fn oid_parser_requires_native_lowercase_git_oid() {

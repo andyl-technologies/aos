@@ -62,16 +62,18 @@ pub(super) async fn run(
         .collect::<Vec<_>>();
     verify_release_entries(&args.registry, &entries)?;
 
-    let (key_id, key_path) = parse_key_spec(&args.cache_key)?;
+    let cache_spec = aos_crypto::key_spec::parse_key_spec(&args.cache_key)
+        .context("cache key must use nonempty KEY_ID=PATH")?;
+    let (key_id, key_path) = (cache_spec.key_id, Path::new(cache_spec.path));
     let requirement = plan
         .signers
         .iter()
         .find(|requirement| requirement.role == SignerRole::Cache)
         .context("release plan lacks cache signer policy")?;
-    if requirement.threshold != 1 || requirement.key_ids.as_slice() != [key_id.as_str()] {
+    if requirement.threshold != 1 || requirement.key_ids.as_slice() != [key_id] {
         bail!("Nix narinfo format requires the plan's one exact cache signer key");
     }
-    let trusted_key = load_cache_public_key(&key_id, &key_path)?;
+    let trusted_key = load_cache_public_key(key_id, key_path)?;
     let external = ExternalSigner::resolve(
         args.signer_executable.as_deref(),
         args.signer_config.as_deref(),
@@ -289,12 +291,6 @@ async fn sign_narinfos(
     .context("joining signed narinfo writer worker")??;
 
     Ok(operations)
-}
-
-pub(super) fn parse_key_spec(value: &str) -> Result<(String, PathBuf)> {
-    let spec = aos_crypto::key_spec::parse_key_spec(value)
-        .context("cache key must use nonempty KEY_ID=PATH")?;
-    Ok((spec.key_id.to_owned(), PathBuf::from(spec.path)))
 }
 
 pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<TrustedEd25519Key> {

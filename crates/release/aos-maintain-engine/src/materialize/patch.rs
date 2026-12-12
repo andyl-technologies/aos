@@ -8,6 +8,8 @@ use aos_core::Sha256Digest;
 use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::run::{MaterializationRecordV1, PackageUpdateRunV1};
 
+use crate::git::git_text;
+
 use super::super::state::StateStore;
 
 const MAX_PATCH_BYTES: usize = 32 * 1024 * 1024;
@@ -264,16 +266,6 @@ pub(super) fn verify_recorded_patch(root: &Path, record: &MaterializationRecordV
         bail!("worktree diff no longer matches the recorded deterministic attempt");
     }
     Ok(())
-}
-
-pub(super) fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 pub(super) fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {

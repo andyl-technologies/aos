@@ -1,5 +1,7 @@
 //! Unit tests for advisory scanning, live queries, and reporting.
 
+use std::fs;
+
 use aos_http::test_server::{TestHttpServer, TestResponse};
 
 use super::*;

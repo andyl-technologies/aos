@@ -13,6 +13,8 @@ use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::run::{PackageUpdateRunV1, validate_branch_prefix};
 use aos_package_maintenance::workflow::{ActorClass, RunState};
 
+use crate::git::git_text;
+
 use super::state::{self, StateStore};
 
 /// Creates or safely resumes the exact managed worktree for a plan.
@@ -217,7 +219,7 @@ fn validate_destination(path: &Path) -> Result<()> {
 /// Returns an error when the resolved prefix fails validation or when no
 /// branch prefix is configured.
 pub(super) fn resolve_branch_prefix(root: &Path, explicit: Option<&str>) -> Result<String> {
-    resolve_branch_prefix_with(explicit, |key| git_config_get(root, key))
+    resolve_branch_prefix_with(explicit, |key| crate::git::git_config_get(root, key))
 }
 
 fn resolve_branch_prefix_with(
@@ -253,26 +255,6 @@ fn resolve_branch_prefix_with(
     bail!(
         "no maintenance branch prefix is configured; pass --branch-prefix <name>/ (or set AOS_BRANCH_PREFIX) or run `git config aos.branchPrefix <name>/`"
     );
-}
-
-fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
-    let output = git(root, &["config", "--get", key])?;
-    match output.status.code() {
-        Some(0) => {
-            let value = String::from_utf8(output.stdout)
-                .with_context(|| format!("git config {key} is not UTF-8"))?;
-            let trimmed = value.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-        }
-        Some(1) => Ok(None),
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "Git could not read config key {key}: {}",
-                stderr.trim().chars().take(512).collect::<String>()
-            );
-        }
-    }
 }
 
 fn available_branch(
@@ -329,16 +311,6 @@ fn branch_exists(root: &Path, branch: &str) -> Result<bool> {
         Some(1) => Ok(false),
         _ => bail!("Git could not inspect the proposed maintenance branch"),
     }
-}
-
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<Output> {

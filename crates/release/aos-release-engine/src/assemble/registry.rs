@@ -77,7 +77,7 @@ pub(super) fn assemble(
             )?;
             let head = format!("{}\n", plan.registry_base_commit);
             let source = payload.root.join(".publication-head");
-            super::write_new(&source, head.as_bytes())?;
+            crate::write_new_file_mode(&source, head.as_bytes(), 0o644)?;
             let copied = payload.copy(
                 &source,
                 "registry/publication-head".to_owned(),

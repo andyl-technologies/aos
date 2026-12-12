@@ -302,8 +302,8 @@ fn reconcile_interrupted_materialization(
     let Some(preimages) = store.read_materialization_intent(run.run_id.as_str())? else {
         return patch::ensure_clean_base(root, plan, &run.branch);
     };
-    let head = patch::git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let branch = patch::git_text(root, &["branch", "--show-current"])?;
+    let head = crate::git::git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let branch = crate::git::git_text(root, &["branch", "--show-current"])?;
     if head != plan.base_commit.value || branch != run.branch {
         bail!("interrupted materialization no longer has its planned base and branch");
     }

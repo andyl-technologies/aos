@@ -1,11 +1,10 @@
 //! Isolated `gpgv` detached OpenPGP verification and RFC 4880 ASCII-armor dearmoring.
 
-use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, bail};
+use aos_fs::{AtomicWriteOptions, CustodyPolicy, RegularReadOptions};
 use base64::Engine as _;
 
 use crate::confinement::wait_with_timeout;
@@ -22,29 +21,48 @@ pub(super) fn verify_detached_openpgp(
     keyring_rel_path: &str,
 ) -> Result<()> {
     let keyring_file = resolve_pinned_keyring(repo_root, keyring_rel_path)?;
-    let keyring_meta = fs::metadata(&keyring_file)
-        .with_context(|| format!("inspecting OpenPGP keyring {}", keyring_file.display()))?;
-    if !keyring_meta.is_file() || keyring_meta.len() > u64::try_from(MAX_KEYRING_BYTES)? {
-        bail!(
-            "pinned OpenPGP keyring {} is missing or oversized",
+    let raw_keyring = aos_fs::read_regular(
+        &keyring_file,
+        RegularReadOptions::nofollow(MAX_KEYRING_BYTES),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!(
+                "pinned OpenPGP keyring {} is missing or oversized",
+                keyring_file.display()
+            )
+        }
+        other => anyhow::Error::new(other).context(format!(
+            "reading OpenPGP keyring {}",
             keyring_file.display()
-        );
-    }
-    let raw_keyring = fs::read(&keyring_file)
-        .with_context(|| format!("reading OpenPGP keyring {}", keyring_file.display()))?;
+        )),
+    })?;
     let binary_keyring = normalize_openpgp_keyring(&raw_keyring)?;
 
     let gpgv = resolve_executable("gpgv")
         .context("OpenPGP upstream signature verification requires `gpgv` in PATH (fail-closed)")?;
 
     let scratch = tempfile::tempdir().context("creating isolated gpgv workspace")?;
-    fs::set_permissions(scratch.path(), fs::Permissions::from_mode(0o700))
-        .context("restricting isolated gpgv workspace permissions")?;
+    aos_fs::open_private_dir(
+        scratch.path(),
+        CustodyPolicy::system_or_user_private().enforce_leaf_mode(true),
+    )
+    .context("restricting isolated gpgv workspace permissions")?;
 
     let keyring_dest = scratch.path().join("trustedkeys.gpg");
     let sig_dest = scratch.path().join("payload.sig");
-    fs::write(&keyring_dest, &binary_keyring).context("writing isolated OpenPGP keyring")?;
-    fs::write(&sig_dest, signature_bytes).context("staging detached OpenPGP signature")?;
+    aos_fs::write_atomic(
+        &keyring_dest,
+        &binary_keyring,
+        AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("writing isolated OpenPGP keyring")?;
+    aos_fs::write_atomic(
+        &sig_dest,
+        signature_bytes,
+        AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("staging detached OpenPGP signature")?;
 
     let mut command = Command::new(&gpgv);
     command

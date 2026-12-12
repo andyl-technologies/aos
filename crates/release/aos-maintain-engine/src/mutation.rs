@@ -267,12 +267,17 @@ fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
     }
 }
 
-fn nix_string(value: &str) -> Result<String> {
+/// Formats `value` as a bounded, escaped Nix string literal.
+///
+/// # Errors
+///
+/// Returns an error if `value` exceeds 4096 bytes or contains a NUL byte.
+pub(crate) fn nix_string(value: &str) -> Result<String> {
     if value.len() > 4096 {
-        bail!("replacement literal is oversized");
+        bail!("Nix string literal is oversized");
     }
     aos_core::text::escape_nix_string(value)
-        .map_err(|_| anyhow::anyhow!("replacement literal contains NUL"))
+        .map_err(|_| anyhow::anyhow!("Nix string literal contains NUL"))
 }
 
 #[cfg(test)]

@@ -67,7 +67,8 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
         delegated,
         snapshot,
     };
-    let now = parse_utc(&args.now)?;
+    let now =
+        aos_release_format::validation::parse_utc_rfc3339(&args.now, "surface verification time")?;
     let root_keys = verify::load_trusted_keys(&args.trusted_root_keys)?;
     let root_trust = TufRootTrust {
         keys: &root_keys,
@@ -212,10 +213,6 @@ where
     let bytes = crate::read_canonical(path, label)?;
     let envelope = canonical::from_slice(&bytes, label)?;
     Ok((envelope, bytes))
-}
-
-fn parse_utc(value: &str) -> Result<std::time::SystemTime> {
-    aos_release_format::validation::parse_utc_rfc3339(value, "surface verification time")
 }
 
 fn install_immutable(path: &Path, bytes: &[u8]) -> Result<()> {

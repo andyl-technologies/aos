@@ -21,10 +21,11 @@ use serde::Serialize;
 use super::inventory::RepositoryCoordinates;
 use super::state;
 
+use crate::git::git_config_get;
+
 use self::git::{
-    authenticated_git, git_config_get, remote_head, run_bounded_git_async, sanitized_git,
-    sanitized_git_stderr, secret_from_environment, validate_environment_name,
-    validate_ref_component, verify_candidate,
+    authenticated_git, remote_head, run_bounded_git_async, sanitized_git, sanitized_git_stderr,
+    secret_from_environment, validate_environment_name, validate_ref_component, verify_candidate,
 };
 #[cfg(test)]
 use self::github::ReviewUser;

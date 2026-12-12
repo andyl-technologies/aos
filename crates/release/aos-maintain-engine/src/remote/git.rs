@@ -12,28 +12,6 @@ use crate::inventory::RepositoryCoordinates;
 
 use super::github::github_repository;
 
-pub(super) fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
-    let output = aos_proc::run_noninteractive_git_bounded(
-        root,
-        &["config", "--get", key],
-        &aos_proc::CommandLimits::new(),
-    )
-    .with_context(|| format!("reading git config {key}"))?;
-    match output.status.code() {
-        Some(0) => {
-            let value = String::from_utf8(output.stdout)
-                .with_context(|| format!("git config {key} is not UTF-8"))?;
-            let trimmed = value.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-        }
-        Some(1) => Ok(None),
-        _ => bail!(
-            "Git could not read config key {key}: {}",
-            sanitized_git_stderr(&output.stderr, None)
-        ),
-    }
-}
-
 pub(super) async fn run_bounded_git_async(
     command: Command,
     context: impl Into<String>,

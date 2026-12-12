@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
+use aos_release_format::advisory::{ADVISORY_DISPOSITION_V1, AdvisoryDispositionV1};
 use aos_release_format::artifact::{
     ArtifactKind, ArtifactRecord, ArtifactRelationship, BundlePath, Compression,
     ImageArtifactIdentity,
@@ -36,7 +37,6 @@ use aos_release_format::manifest::{
 };
 use aos_release_format::plan::{PlatformCell, ReleasePlan};
 use aos_release_format::platform::MatrixCell;
-use aos_release_format::advisory::{ADVISORY_DISPOSITION_V1, AdvisoryDispositionV1};
 use aos_release_format::registry::{RegistryTier, registry_policy};
 use aos_release_format::sbom::SpdxDocument;
 use aos_release_format::signing::{SignerRole, TrustedEd25519Key};
@@ -168,7 +168,7 @@ impl PayloadBuilder {
         let source = self
             .root
             .join(format!(".generated-{}", self.artifacts.len()));
-        write_new(&source, bytes)?;
+        crate::write_new_file_mode(&source, bytes, 0o644)?;
         let result = self.copy(
             &source,
             id,
@@ -400,9 +400,10 @@ pub(super) fn run(args: &ReleaseAssembleArgs, nix: &NixRunner, printer: &Printer
     manifest.validate(&plan)?;
 
     let manifest_bytes = canonical::to_vec(&manifest)?;
-    write_new(
+    crate::write_new_file_mode(
         &assembled.join("release-manifest-payload.json"),
         &manifest_bytes,
+        0o644,
     )?;
     File::open(&payload.root)?.sync_all()?;
     File::open(&assembled)?.sync_all()?;
@@ -583,24 +584,21 @@ fn validate_advisory(
 }
 
 fn cache_key(specification: &str, plan: &ReleasePlan) -> Result<TrustedEd25519Key> {
-    let (key_id, path) = super::finalize_cache::parse_key_spec(specification)?;
+    let spec = aos_crypto::key_spec::parse_key_spec(specification)
+        .context("cache key must use nonempty KEY_ID=PATH")?;
+    let (key_id, path) = (spec.key_id, Path::new(spec.path));
     let requirement = plan
         .signers
         .iter()
         .find(|requirement| requirement.role == SignerRole::Cache)
         .context("release plan lacks cache signer policy")?;
-    if requirement.threshold != 1 || requirement.key_ids.as_slice() != [key_id.as_str()] {
+    if requirement.threshold != 1 || requirement.key_ids.as_slice() != [key_id] {
         bail!("cache key differs from the release plan's exact threshold-one signer policy");
     }
-    super::finalize_cache::load_cache_public_key(&key_id, &path)
+    super::finalize_cache::load_cache_public_key(key_id, path)
 }
 
 use crate::read_canonical;
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_new(path, bytes, 0o644)
-        .with_context(|| format!("writing new assembled file {}", path.display()))
-}
 
 fn require_utc(value: &str, label: &str) -> Result<std::time::SystemTime> {
     aos_release_format::validation::parse_utc_rfc3339(value, label)

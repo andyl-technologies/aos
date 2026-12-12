@@ -114,7 +114,8 @@ pub async fn seal_image_artifacts(
         recovery_abi: request.assembly.recovery_abi,
         components,
     };
-    tokio::fs::write(&bundle_manifest, canonical::to_vec(&bundle_value)?).await?;
+    let manifest_bytes = canonical::to_vec(&bundle_value)?;
+    write_atomic_async(bundle_manifest.clone(), manifest_bytes).await?;
 
     let (bundle_signature, response) =
         sign_and_verify_bundle_manifest(request, &bundle_manifest, &output, &scratch).await?;
@@ -140,7 +141,7 @@ async fn write_image_metadata_file(
     let metadata_bytes = tokio::task::spawn_blocking(move || inputs.render_canonical())
         .await
         .context("joining image metadata hashing worker")??;
-    tokio::fs::write(&metadata, metadata_bytes).await?;
+    write_atomic_async(metadata.clone(), metadata_bytes).await?;
     Ok(metadata)
 }
 
@@ -295,7 +296,7 @@ async fn sign_and_verify_bundle_manifest(
     }
 
     let bundle_signature = output.join("recovery-bundle.json.sig");
-    tokio::fs::write(&bundle_signature, signature_bytes).await?;
+    write_atomic_async(bundle_signature.clone(), signature_bytes).await?;
     crate::recovery::verify_manifest_signature(
         bundle_manifest,
         &bundle_signature,
@@ -503,6 +504,15 @@ impl OwnedMetadataInputs {
         };
         canonical::to_vec(&value)
     }
+}
+
+async fn write_atomic_async(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(&path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
+            .with_context(|| format!("atomically writing {}", path.display()))
+    })
+    .await
+    .context("joining atomic bundle write worker")?
 }
 
 fn copy_new(source: &Path, destination: &Path) -> Result<()> {

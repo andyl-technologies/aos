@@ -9,7 +9,6 @@
 //! surface's pointer over exactly that prior version.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -200,7 +199,8 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     let snapshot: TufEnvelopeV1<SnapshotMetadataV1> =
         read_canonical(&args.snapshot, "TUF snapshot")?;
     let bootstrap_keys = verify::load_trusted_keys(&args.trusted_root_keys)?;
-    let _ = parse_utc(&args.issued_at, "timestamp issuance")?;
+    let _ =
+        aos_release_format::validation::parse_utc_rfc3339(&args.issued_at, "timestamp issuance")?;
     let now = SystemTime::now();
     verify_root_envelope(
         &root,
@@ -359,7 +359,7 @@ async fn refresh(args: &ReleaseTimestampRefreshArgs, printer: &Printer) -> Resul
     if let Some((previous, mode)) = &continuity {
         verify_timestamp_succession(&previous.signed, &envelope.signed, &snapshot, *mode)?;
     }
-    write_new(&args.output, &canonical::to_vec(&envelope)?)?;
+    crate::write_new_file(&args.output, &canonical::to_vec(&envelope)?)?;
 
     let continuity_name = match continuity.map(|(_, mode)| mode) {
         None => "first",
@@ -464,20 +464,6 @@ fn read_canonical<T: serde::de::DeserializeOwned>(path: &Path, label: &str) -> R
     let bytes = capture::control_file(path, label)?;
     canonical::require_canonical(&bytes, label)?;
     canonical::from_slice(&bytes, label)
-}
-
-fn parse_utc(value: &str, label: &str) -> Result<std::time::SystemTime> {
-    aos_release_format::validation::parse_utc_rfc3339(value, label)
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    aos_fs::write_new(path, bytes, 0o600)?;
-    Ok(())
 }
 
 #[cfg(test)]

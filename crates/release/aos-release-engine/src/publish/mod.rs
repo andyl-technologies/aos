@@ -99,52 +99,16 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
     let reused = journal
         .summary
         .surface_holds_publication(destination.surface);
-    let composed = match args.surface.as_deref() {
-        Some(surface) if !reused => Some((surface, verify_overlay(args, surface, &bundle)?)),
-        _ => None,
-    };
-    let overlay = composed
-        .as_ref()
-        .map(|(root, additions)| Overlay { root, additions });
-    let projection = surface_layout::plan_surface_layout(&args.bundle, &bundle.manifest.payload)?;
-    let projected = surface_layout::materialize(
-        &args.bundle,
-        &bundle.captured.files,
+    let (projection, projected) = materialize_projected_surface(args, &bundle, reused)?;
+    let (_stage_lock, stage) = prepare_staging_context(
+        args,
+        projected.root(),
         &projection,
-        &bundle.captured.manifest_bytes,
-        overlay.as_ref(),
-    )?;
-    if args.stage_only || args.staged_upload.is_some() {
-        materialize_container_stage(args, projected.root(), &projection, &bundle)?;
-    }
-    let _stage_lock = if args.stage_only || args.staged_upload.is_some() {
-        let output = args
-            .staged_upload
-            .as_deref()
-            .unwrap_or(&args.output)
-            .to_path_buf();
-        let lock = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
-            std::fs::create_dir_all(&output)?;
-            let lock = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(output.join(".stage.lock"))?;
-            lock.try_lock()
-                .context("another process is updating or finalizing this candidate")?;
-            Ok(lock)
-        })
-        .await
-        .context("joining stage lock task")??;
-        Some(lock)
-    } else {
-        None
-    };
-    let stage = if args.stage_only || args.staged_upload.is_some() {
-        Some(candidate_revision(args, projected.root(), &bundle, client.as_ref()).await?)
-    } else {
-        None
-    };
+        &bundle,
+        client.as_ref(),
+    )
+    .await?;
+
     if args.stage_only {
         let revision = stage.as_ref().context("candidate revision is absent")?;
         return run_stage_only(
@@ -159,7 +123,117 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         .await;
     }
 
-    if let (Some(revision), Some(output)) = (&stage, args.staged_upload.as_deref()) {
+    let receipt = execute_publication(PublicationExecution {
+        args,
+        client: client.as_ref(),
+        projected: &projected,
+        bundle: &bundle,
+        destination,
+        continuity: continuity.as_ref(),
+        stage: stage.as_ref(),
+        reused,
+        printer,
+    })
+    .await?;
+    let view = verify_publication_receipt(plan, destination, &receipt, &receipt_keys)?;
+    require_receipt_binds(&view, &bundle, &journal, continuity.as_ref(), reused)?;
+
+    persist_publication_outputs(
+        args,
+        destination,
+        &journal,
+        continuity.as_ref(),
+        &receipt,
+        &view,
+        reused,
+    )
+    .await?;
+    emit_publish_result(args, &bundle, destination, &receipt, &view, reused, printer);
+    Ok(())
+}
+
+fn materialize_projected_surface(
+    args: &ReleasePublishArgs,
+    bundle: &VerifiedBundle,
+    reused: bool,
+) -> Result<(surface_layout::SurfaceLayout, ProjectedSurface)> {
+    let composed = match args.surface.as_deref() {
+        Some(surface) if !reused => Some((surface, verify_overlay(args, surface, bundle)?)),
+        _ => None,
+    };
+    let overlay = composed
+        .as_ref()
+        .map(|(root, additions)| Overlay { root, additions });
+    let projection = surface_layout::plan_surface_layout(&args.bundle, &bundle.manifest.payload)?;
+    let projected = surface_layout::materialize(
+        &args.bundle,
+        &bundle.captured.files,
+        &projection,
+        &bundle.captured.manifest_bytes,
+        overlay.as_ref(),
+    )?;
+    Ok((projection, projected))
+}
+
+async fn prepare_staging_context(
+    args: &ReleasePublishArgs,
+    projected_root: &std::path::Path,
+    projection: &surface_layout::SurfaceLayout,
+    bundle: &VerifiedBundle,
+    client: &dyn SurfaceClient,
+) -> Result<(Option<std::fs::File>, Option<StageRevision>)> {
+    if !(args.stage_only || args.staged_upload.is_some()) {
+        return Ok((None, None));
+    }
+    materialize_container_stage(args, projected_root, projection, bundle)?;
+    let output = args
+        .staged_upload
+        .as_deref()
+        .unwrap_or(&args.output)
+        .to_path_buf();
+    let lock = tokio::task::spawn_blocking(move || -> Result<std::fs::File> {
+        std::fs::create_dir_all(&output)?;
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(output.join(".stage.lock"))?;
+        lock.try_lock()
+            .context("another process is updating or finalizing this candidate")?;
+        Ok(lock)
+    })
+    .await
+    .context("joining stage lock task")??;
+    let revision = candidate_revision(args, projected_root, bundle, client).await?;
+    Ok((Some(lock), Some(revision)))
+}
+
+struct PublicationExecution<'a> {
+    args: &'a ReleasePublishArgs,
+    client: &'a dyn SurfaceClient,
+    projected: &'a ProjectedSurface,
+    bundle: &'a VerifiedBundle,
+    destination: &'a PlannedDestination,
+    continuity: Option<&'a ProductionContinuity>,
+    stage: Option<&'a StageRevision>,
+    reused: bool,
+    printer: &'a Printer,
+}
+
+async fn execute_publication(exec: PublicationExecution<'_>) -> Result<SignedReceipt> {
+    let PublicationExecution {
+        args,
+        client,
+        projected,
+        bundle,
+        destination,
+        continuity,
+        stage,
+        reused,
+        printer,
+    } = exec;
+
+    if let (Some(revision), Some(output)) = (stage, args.staged_upload.as_deref()) {
         persist_stage_record_async(
             output.to_path_buf(),
             StageRecord {
@@ -171,21 +245,21 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         .await?;
     }
     let receipt = if reused {
-        verify_existing_publication(client.as_ref(), &projected, &bundle).await?
+        verify_existing_publication(client, projected, bundle).await?
     } else {
         publish_new(
-            client.as_ref(),
-            &projected,
-            &bundle,
+            client,
+            projected,
+            bundle,
             destination,
-            continuity.as_ref(),
-            stage.as_ref(),
+            continuity,
+            stage,
             printer,
         )
         .await?
     };
     client.verify_identity().await?;
-    if let (Some(revision), Some(output)) = (&stage, args.staged_upload.as_deref()) {
+    if let (Some(revision), Some(output)) = (stage, args.staged_upload.as_deref()) {
         persist_stage_record_async(
             output.to_path_buf(),
             StageRecord {
@@ -196,12 +270,20 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         )
         .await?;
     }
+    Ok(receipt)
+}
 
-    let view = verify_publication_receipt(plan, destination, &receipt, &receipt_keys)?;
-    require_receipt_binds(&view, &bundle, &journal, continuity.as_ref(), reused)?;
-
+async fn persist_publication_outputs(
+    args: &ReleasePublishArgs,
+    destination: &PlannedDestination,
+    journal: &Journal,
+    continuity: Option<&ProductionContinuity>,
+    receipt: &SignedReceipt,
+    view: &PublicationReceipt,
+    reused: bool,
+) -> Result<()> {
     let mut evidence = vec![receipt.digest];
-    if let Some(continuity) = &continuity {
+    if let Some(continuity) = continuity {
         evidence.extend(
             continuity
                 .qualifications
@@ -236,12 +318,22 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         )
     })
     .await
-    .context("joining publication persistence task")??;
+    .context("joining publication persistence task")?
+}
 
+fn emit_publish_result(
+    args: &ReleasePublishArgs,
+    bundle: &VerifiedBundle,
+    destination: &PlannedDestination,
+    receipt: &SignedReceipt,
+    view: &PublicationReceipt,
+    reused: bool,
+    printer: &Printer,
+) {
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.publish-result/v1",
         "destination": destination.name,
-        "release_id": plan.release_id,
+        "release_id": bundle.plan.release_id,
         "bundle_digest": bundle.bundle_digest,
         "surface_kind": view.surface_kind,
         "surface_identity": view.surface_identity,
@@ -250,11 +342,11 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
         "reused_publication": reused,
         "output": args.output,
     })) {
-        return Ok(());
+        return;
     }
     printer.success(&format!(
         "Published and publicly verified {} to {} as {}{}",
-        plan.release_id,
+        bundle.plan.release_id,
         destination.name,
         view.operation_id,
         if reused {
@@ -263,7 +355,6 @@ pub(super) async fn run(args: &ReleasePublishArgs, printer: &Printer) -> Result<
             ""
         }
     ));
-    Ok(())
 }
 
 async fn run_stage_only(

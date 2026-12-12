@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::{Sha256Digest, json};
+use aos_fs::RegularReadOptions;
 use aos_nix::NixRunner;
 use aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1;
 use aos_package_maintenance::envelope::{
@@ -18,6 +19,8 @@ use aos_package_maintenance::inventory::MaintenanceInventoryV1;
 use aos_package_maintenance::inventory::{Classification, UpdateUnit};
 use sha2::{Digest as _, Sha256};
 use url::Url;
+
+use crate::git::git_text;
 
 const MAX_DIRTY_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DERIVATION_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -412,8 +415,9 @@ fn dirty_content_digest(root: &Path, status: &[u8]) -> Result<Sha256Digest> {
                 .ok_or_else(|| anyhow::anyhow!("untracked symlink target is not UTF-8"))?;
             append_bounded(&mut bytes, b"symlink\0", target.as_bytes())?;
         } else if metadata.is_file() {
-            let content =
-                fs::read(&path).with_context(|| format!("reading untracked file {relative}"))?;
+            let remaining = MAX_DIRTY_CONTENT_BYTES.saturating_sub(bytes.len());
+            let content = aos_fs::read_regular(&path, RegularReadOptions::nofollow(remaining))
+                .with_context(|| format!("reading untracked file {relative}"))?;
             append_bounded(&mut bytes, b"file\0", &content)?;
         } else {
             bail!("untracked path has unsupported file type: {relative}");
@@ -479,16 +483,6 @@ fn path_text(path: &Path, label: &str) -> Result<String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("{label} is not UTF-8"))
-}
-
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<Output> {

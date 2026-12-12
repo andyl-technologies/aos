@@ -6,11 +6,17 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use aos_fs::RegularReadOptions;
 use serde::{Deserialize, Serialize};
 
-use super::nix_recipe::{parse_nix_backports, read_nix_literal_version};
+use super::nix_recipe::{RecipeBackport, parse_nix_backports, read_nix_literal_version};
 use super::snapshot::atomic_write_file;
 use super::{ComponentStatus, NATIVE_INVENTORY_REL_PATH, NATIVE_INVENTORY_SCHEMA};
+
+/// Upper bound on `security/advisories/native-inventory.json` files loaded into memory.
+const MAX_NATIVE_INVENTORY_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on repository `Cargo.lock` files inspected for native package integrity.
+const MAX_CARGO_LOCK_BYTES: usize = 16 * 1024 * 1024;
 
 /// Parsed representation of `security/advisories/native-inventory.json`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -89,8 +95,11 @@ pub fn load_native_inventory(repo: &Path) -> Result<(NativeInventoryFile, Vec<u8
 /// Returns an error if the file cannot be read or parsed, has an unsupported
 /// schema version, or lists no components.
 pub fn load_native_inventory_from_path(path: &Path) -> Result<(NativeInventoryFile, Vec<u8>)> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("reading native advisory inventory {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        path,
+        RegularReadOptions::nofollow(MAX_NATIVE_INVENTORY_BYTES),
+    )
+    .with_context(|| format!("reading native advisory inventory {}", path.display()))?;
     let inventory: NativeInventoryFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing native advisory inventory {}", path.display()))?;
     if inventory.schema != NATIVE_INVENTORY_SCHEMA {
@@ -241,8 +250,11 @@ pub(crate) fn load_cargo_lock_packages_with_context(
         .strip_prefix(&canonical_repo)
         .map(|p| p.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| lock_rel.to_string());
-    let source = fs::read_to_string(&lock_path)
-        .with_context(|| format!("reading Cargo lockfile {}", lock_path.display()))?;
+    let source = aos_fs::read_regular_to_string(
+        &lock_path,
+        RegularReadOptions::nofollow(MAX_CARGO_LOCK_BYTES),
+    )
+    .with_context(|| format!("reading Cargo lockfile {}", lock_path.display()))?;
     let parsed: CargoLockFile = toml::from_str(&source)
         .with_context(|| format!("parsing Cargo lockfile {}", lock_path.display()))?;
     let Some(lock_packages) = parsed.package else {
@@ -298,6 +310,12 @@ pub(crate) fn verify_component_integrity(
     verify_component_integrity_with_locks(repo, component, lock_cache, None)
 }
 
+struct VersionCheckOutcome {
+    observed_version: Option<String>,
+    version_ok: bool,
+    recipe_path: Option<PathBuf>,
+}
+
 pub(crate) fn verify_component_integrity_with_locks(
     repo: &Path,
     component: &NativeComponentFile,
@@ -305,9 +323,6 @@ pub(crate) fn verify_component_integrity_with_locks(
     allowed_locks: Option<&BTreeSet<String>>,
 ) -> ComponentStatus {
     let mut issues = Vec::new();
-    let mut observed_version = None;
-    let mut version_ok = false;
-    let mut recipe_path = None;
 
     if component.name.trim().is_empty() {
         issues.push("native component name must be a non-empty string".to_string());
@@ -319,108 +334,204 @@ pub(crate) fn verify_component_integrity_with_locks(
         ));
     }
 
+    let version = verify_component_version(repo, component, lock_cache, allowed_locks, &mut issues);
+    let recipe_backports = load_recipe_backports(version.recipe_path.as_deref(), repo, &mut issues);
+    let patches_verified =
+        verify_component_patches(repo, component, &recipe_backports, &mut issues);
+
+    ComponentStatus {
+        name: component.name.clone(),
+        version: component.version.clone(),
+        observed_version: version.observed_version,
+        version_ok: version.version_ok,
+        patches_total: component.patches.len(),
+        patches_verified,
+        issues,
+    }
+}
+
+fn verify_component_version(
+    repo: &Path,
+    component: &NativeComponentFile,
+    lock_cache: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    allowed_locks: Option<&BTreeSet<String>>,
+    issues: &mut Vec<String>,
+) -> VersionCheckOutcome {
     match component.kind.as_str() {
-        "nix-literal" => {
-            let path = component.path.as_deref().unwrap_or("");
-            let field = component.field.as_deref().unwrap_or("");
-            let occurrence = component.occurrence.unwrap_or(1);
-            if path.trim().is_empty() || field.trim().is_empty() {
-                issues.push(format!(
-                    "native component {} is missing required nix-literal path or field",
-                    component.name
-                ));
-            } else {
-                match read_nix_literal_version(repo, path, field, occurrence) {
-                    Ok((version, resolved_recipe)) => {
-                        version_ok = version == component.version;
-                        if !version_ok {
-                            issues.push(format!(
-                                "native component {} expected version {}, found {}",
-                                component.name, component.version, version
-                            ));
-                        }
-                        observed_version = Some(version);
-                        recipe_path = Some(resolved_recipe);
-                    }
-                    Err(error) => issues.push(format!("{error:#}")),
-                }
-            }
-        }
+        "nix-literal" => verify_nix_literal_component(repo, component, issues),
         "cargo-package" => {
-            let lock = component.lock.as_deref().unwrap_or("");
-            let package = component.package.as_deref().unwrap_or("");
-            let expected_pkg_ver = component.package_version.as_deref().unwrap_or("");
-            if lock.trim().is_empty()
-                || package.trim().is_empty()
-                || expected_pkg_ver.trim().is_empty()
-            {
-                issues.push(format!(
-                    "native component {} is missing required cargo-package fields",
-                    component.name
-                ));
-            } else if allowed_locks.is_some_and(|declared| !declared.contains(lock)) {
-                issues.push(format!(
-                    "native component {} names unknown lockfile {lock}",
-                    component.name
-                ));
-            } else {
-                let lock_result = if let Some(cached) = lock_cache.get(lock) {
-                    Ok(cached)
-                } else {
-                    match load_cargo_lock_packages(repo, lock) {
-                        Ok(parsed) => {
-                            lock_cache.insert(lock.to_string(), parsed);
-                            lock_cache
-                                .get(lock)
-                                .ok_or_else(|| anyhow::anyhow!("lockfile cache lookup failed"))
-                        }
-                        Err(error) => Err(error),
-                    }
-                };
-                match lock_result {
-                    Ok(packages) => {
-                        let found_versions = packages.get(package);
-                        if found_versions
-                            .is_some_and(|versions| versions.iter().any(|v| v == expected_pkg_ver))
-                        {
-                            version_ok = true;
-                            observed_version = Some(component.version.clone());
-                        } else {
-                            let found_desc = found_versions
-                                .map(|versions| versions.join(", "))
-                                .unwrap_or_else(|| "absent".to_string());
-                            issues.push(format!(
-                                "native component {} source package drifted from {package}@{expected_pkg_ver} in {lock} (found: {found_desc})",
-                                component.name
-                            ));
-                            observed_version = found_versions.and_then(|v| v.first().cloned());
-                        }
-                    }
-                    Err(error) => issues.push(format!("{error:#}")),
-                }
-            }
+            verify_cargo_package_component(repo, component, lock_cache, allowed_locks, issues)
         }
         other => {
             issues.push(format!(
                 "native component {} has unsupported kind {other:?}",
                 component.name
             ));
+            VersionCheckOutcome {
+                observed_version: None,
+                version_ok: false,
+                recipe_path: None,
+            }
         }
     }
+}
 
-    let recipe_backports = recipe_path
-        .as_deref()
+fn verify_nix_literal_component(
+    repo: &Path,
+    component: &NativeComponentFile,
+    issues: &mut Vec<String>,
+) -> VersionCheckOutcome {
+    let path = component.path.as_deref().unwrap_or("");
+    let field = component.field.as_deref().unwrap_or("");
+    let occurrence = component.occurrence.unwrap_or(1);
+
+    if path.trim().is_empty() || field.trim().is_empty() {
+        issues.push(format!(
+            "native component {} is missing required nix-literal path or field",
+            component.name
+        ));
+        return VersionCheckOutcome {
+            observed_version: None,
+            version_ok: false,
+            recipe_path: None,
+        };
+    }
+
+    match read_nix_literal_version(repo, path, field, occurrence) {
+        Ok((version, resolved_recipe)) => {
+            let version_ok = version == component.version;
+            if !version_ok {
+                issues.push(format!(
+                    "native component {} expected version {}, found {}",
+                    component.name, component.version, version
+                ));
+            }
+            VersionCheckOutcome {
+                observed_version: Some(version),
+                version_ok,
+                recipe_path: Some(resolved_recipe),
+            }
+        }
+        Err(error) => {
+            issues.push(format!("{error:#}"));
+            VersionCheckOutcome {
+                observed_version: None,
+                version_ok: false,
+                recipe_path: None,
+            }
+        }
+    }
+}
+
+fn verify_cargo_package_component(
+    repo: &Path,
+    component: &NativeComponentFile,
+    lock_cache: &mut BTreeMap<String, BTreeMap<String, Vec<String>>>,
+    allowed_locks: Option<&BTreeSet<String>>,
+    issues: &mut Vec<String>,
+) -> VersionCheckOutcome {
+    let lock = component.lock.as_deref().unwrap_or("");
+    let package = component.package.as_deref().unwrap_or("");
+    let expected_pkg_ver = component.package_version.as_deref().unwrap_or("");
+
+    if lock.trim().is_empty() || package.trim().is_empty() || expected_pkg_ver.trim().is_empty() {
+        issues.push(format!(
+            "native component {} is missing required cargo-package fields",
+            component.name
+        ));
+        return VersionCheckOutcome {
+            observed_version: None,
+            version_ok: false,
+            recipe_path: None,
+        };
+    }
+
+    if allowed_locks.is_some_and(|declared| !declared.contains(lock)) {
+        issues.push(format!(
+            "native component {} names unknown lockfile {lock}",
+            component.name
+        ));
+        return VersionCheckOutcome {
+            observed_version: None,
+            version_ok: false,
+            recipe_path: None,
+        };
+    }
+
+    let lock_result = if let Some(cached) = lock_cache.get(lock) {
+        Ok(cached)
+    } else {
+        match load_cargo_lock_packages(repo, lock) {
+            Ok(parsed) => {
+                lock_cache.insert(lock.to_string(), parsed);
+                lock_cache
+                    .get(lock)
+                    .ok_or_else(|| anyhow::anyhow!("lockfile cache lookup failed"))
+            }
+            Err(error) => Err(error),
+        }
+    };
+
+    match lock_result {
+        Ok(packages) => {
+            let found_versions = packages.get(package);
+            if found_versions.is_some_and(|versions| versions.iter().any(|v| v == expected_pkg_ver))
+            {
+                VersionCheckOutcome {
+                    observed_version: Some(component.version.clone()),
+                    version_ok: true,
+                    recipe_path: None,
+                }
+            } else {
+                let found_desc = found_versions
+                    .map(|versions| versions.join(", "))
+                    .unwrap_or_else(|| "absent".to_string());
+                issues.push(format!(
+                    "native component {} source package drifted from {package}@{expected_pkg_ver} in {lock} (found: {found_desc})",
+                    component.name
+                ));
+                VersionCheckOutcome {
+                    observed_version: found_versions.and_then(|v| v.first().cloned()),
+                    version_ok: false,
+                    recipe_path: None,
+                }
+            }
+        }
+        Err(error) => {
+            issues.push(format!("{error:#}"));
+            VersionCheckOutcome {
+                observed_version: None,
+                version_ok: false,
+                recipe_path: None,
+            }
+        }
+    }
+}
+
+fn load_recipe_backports(
+    recipe_path: Option<&Path>,
+    repo: &Path,
+    issues: &mut Vec<String>,
+) -> BTreeMap<String, RecipeBackport> {
+    match recipe_path
         .map(|path| parse_nix_backports(path, repo))
-        .transpose();
-    let recipe_backports = match recipe_backports {
+        .transpose()
+    {
         Ok(Some(map)) => map,
         Ok(None) => BTreeMap::new(),
         Err(error) => {
             issues.push(format!("{error:#}"));
             BTreeMap::new()
         }
-    };
+    }
+}
 
+fn verify_component_patches(
+    repo: &Path,
+    component: &NativeComponentFile,
+    recipe_backports: &BTreeMap<String, RecipeBackport>,
+    issues: &mut Vec<String>,
+) -> usize {
     let mut seen_identities = BTreeSet::new();
     let mut patches_verified = 0usize;
 
@@ -447,65 +558,9 @@ pub(crate) fn verify_component_integrity_with_locks(
             continue;
         }
 
-        let recipe_entry = recipe_backports.get(&patch.identity);
-        let patch_file = if let Some(declared_path) = patch.path.as_deref() {
-            match resolve_repo_relative_path(
-                repo,
-                declared_path,
-                &format!(
-                    "native component {} patch {}.path",
-                    component.name, patch.identity
-                ),
-            ) {
-                Ok(path) => {
-                    if let Some(backport) = recipe_entry {
-                        if backport.file != path {
-                            issues.push(format!(
-                                "native component {} patch {} path {:?} disagrees with recipe backport {:?}",
-                                component.name,
-                                patch.identity,
-                                declared_path,
-                                backport.relative_path
-                            ));
-                            continue;
-                        }
-                        if backport
-                            .sha256
-                            .as_deref()
-                            .is_some_and(|recipe_hash| recipe_hash != patch.sha256)
-                        {
-                            issues.push(format!(
-                                "native component {} patch {} sha256 disagrees with recipe backport hash",
-                                component.name, patch.identity
-                            ));
-                            continue;
-                        }
-                    }
-                    path
-                }
-                Err(error) => {
-                    issues.push(format!("{error:#}"));
-                    continue;
-                }
-            }
-        } else if let Some(backport) = recipe_entry {
-            if backport
-                .sha256
-                .as_deref()
-                .is_some_and(|recipe_hash| recipe_hash != patch.sha256)
-            {
-                issues.push(format!(
-                    "native component {} patch {} sha256 disagrees with recipe backport hash",
-                    component.name, patch.identity
-                ));
-                continue;
-            }
-            backport.file.clone()
-        } else {
-            issues.push(format!(
-                "native component {} patch {} cannot be resolved to a patch file",
-                component.name, patch.identity
-            ));
+        let Some(patch_file) =
+            resolve_component_patch_file(repo, &component.name, patch, recipe_backports, issues)
+        else {
             continue;
         };
 
@@ -533,15 +588,77 @@ pub(crate) fn verify_component_integrity_with_locks(
         }
     }
 
-    ComponentStatus {
-        name: component.name.clone(),
-        version: component.version.clone(),
-        observed_version,
-        version_ok,
-        patches_total: component.patches.len(),
-        patches_verified,
-        issues,
+    patches_verified
+}
+
+fn resolve_component_patch_file(
+    repo: &Path,
+    component_name: &str,
+    patch: &NativePatchFile,
+    recipe_backports: &BTreeMap<String, RecipeBackport>,
+    issues: &mut Vec<String>,
+) -> Option<PathBuf> {
+    let recipe_entry = recipe_backports.get(&patch.identity);
+
+    if let Some(declared_path) = patch.path.as_deref() {
+        let resolved = match resolve_repo_relative_path(
+            repo,
+            declared_path,
+            &format!(
+                "native component {component_name} patch {}.path",
+                patch.identity
+            ),
+        ) {
+            Ok(path) => path,
+            Err(error) => {
+                issues.push(format!("{error:#}"));
+                return None;
+            }
+        };
+
+        if let Some(backport) = recipe_entry {
+            if backport.file != resolved {
+                issues.push(format!(
+                    "native component {component_name} patch {} path {:?} disagrees with recipe backport {:?}",
+                    patch.identity, declared_path, backport.relative_path
+                ));
+                return None;
+            }
+            if backport
+                .sha256
+                .as_deref()
+                .is_some_and(|recipe_hash| recipe_hash != patch.sha256)
+            {
+                issues.push(format!(
+                    "native component {component_name} patch {} sha256 disagrees with recipe backport hash",
+                    patch.identity
+                ));
+                return None;
+            }
+        }
+        return Some(resolved);
     }
+
+    if let Some(backport) = recipe_entry {
+        if backport
+            .sha256
+            .as_deref()
+            .is_some_and(|recipe_hash| recipe_hash != patch.sha256)
+        {
+            issues.push(format!(
+                "native component {component_name} patch {} sha256 disagrees with recipe backport hash",
+                patch.identity
+            ));
+            return None;
+        }
+        return Some(backport.file.clone());
+    }
+
+    issues.push(format!(
+        "native component {component_name} patch {} cannot be resolved to a patch file",
+        patch.identity
+    ));
+    None
 }
 
 /// Recomputes native component versions and patch hashes from recipes in `repo`.

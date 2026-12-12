@@ -1,7 +1,6 @@
 //! Confined provider-neutral repair adapter and human-confirmed patch gateway.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::io::Write as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
@@ -10,6 +9,7 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::{Sha256Digest, json};
+use aos_fs::{AtomicWriteOptions, CustodyPolicy, OpenRegularOptions, RegularReadOptions};
 use aos_package_maintenance::agent::{
     AgentBudget, AgentContextFile, AgentOperation, AgentResultV1, AgentTaskV1, RepairFailure,
     RepairFailureKind,
@@ -156,7 +156,8 @@ pub(super) fn accept(
         .first()
         .ok_or_else(|| anyhow::anyhow!("repair proposal has no writable owner"))?;
     let candidate_path = scratch.join("apply-view").join(owner);
-    let candidate = fs::read(&candidate_path).context("reading gateway candidate output")?;
+    let candidate =
+        read_context_file(&candidate_path).context("reading gateway candidate output")?;
     let unit_plan = plan.single_unit()?;
     super::mutation::validate_repair_scope(
         std::str::from_utf8(&original).context("repair owner preimage is not UTF-8")?,
@@ -284,12 +285,12 @@ fn build_task(
     let source_path = Path::new(&run.worktree).join(&owner);
     let source = read_context_file(&source_path)?;
     let destination = view.join(&owner);
-    let parent = destination
-        .parent()
-        .ok_or_else(|| anyhow::anyhow!("repair context path has no parent"))?;
-    fs::create_dir_all(parent)?;
-    fs::write(&destination, &source)?;
-    fs::set_permissions(&destination, fs::Permissions::from_mode(0o600))?;
+    aos_fs::write_atomic(
+        &destination,
+        &source,
+        AtomicWriteOptions::new().mode(0o600).create_parents(true),
+    )
+    .with_context(|| format!("staging repair context {}", destination.display()))?;
     let max_attempts = match plan.risk {
         RiskLevel::Low => 3,
         RiskLevel::Normal => 2,
@@ -302,7 +303,7 @@ fn build_task(
     if attempt > max_attempts {
         bail!("repair attempt budget is exhausted for this risk class");
     }
-    let head = git_text(
+    let head = crate::git::git_text(
         Path::new(&run.worktree),
         &["rev-parse", "--verify", "HEAD^{commit}"],
     )?;
@@ -536,12 +537,12 @@ fn apply_in_disposable_view(
         .ok_or_else(|| anyhow::anyhow!("repair writable scope is empty"))?;
     let source = read_context_file(&root.join(owner))?;
     let destination = view.join(owner);
-    fs::create_dir_all(
-        destination
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("repair owner has no parent"))?,
-    )?;
-    fs::write(&destination, &source)?;
+    aos_fs::write_atomic(
+        &destination,
+        &source,
+        AtomicWriteOptions::new().mode(0o600).create_parents(true),
+    )
+    .with_context(|| format!("staging disposable repair view {}", destination.display()))?;
     run_git_apply(&view, patch, true)?;
     run_git_apply(&view, patch, false)?;
     let updated = read_context_file(&destination)?;
@@ -613,29 +614,33 @@ fn cumulative_patch(root: &Path) -> Result<Vec<u8>> {
 }
 
 fn read_context_file(path: &Path) -> Result<Vec<u8>> {
-    let metadata = path
-        .symlink_metadata()
-        .with_context(|| format!("inspecting repair context {}", path.display()))?;
-    if !metadata.is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.len() > MAX_CONTEXT_FILE_BYTES
+    let max_bytes = usize::try_from(MAX_CONTEXT_FILE_BYTES).unwrap_or(usize::MAX);
+    aos_fs::read_regular(path, RegularReadOptions::nofollow(max_bytes)).map_err(|error| match error
     {
-        bail!("repair context file is unsafe or oversized");
-    }
-    fs::read(path).context("reading repair context")
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("repair context file is unsafe or oversized")
+        }
+        other => {
+            anyhow::Error::new(other).context(format!("reading repair context {}", path.display()))
+        }
+    })
 }
 
 fn atomic_replace(path: &Path, bytes: &[u8]) -> Result<()> {
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        bail!("repair destination is not a regular non-symlink file");
-    }
-    aos_fs::write_atomic(
-        path,
-        bytes,
-        aos_fs::AtomicWriteOptions::new().mode(metadata.permissions().mode() & 0o7777),
-    )
-    .with_context(|| format!("atomically replacing {}", path.display()))?;
+    let file =
+        aos_fs::open_regular(path, OpenRegularOptions::nofollow()).map_err(
+            |error| match error {
+                aos_fs::FsError::NotRegularFile => {
+                    anyhow::anyhow!("repair destination is not a regular non-symlink file")
+                }
+                other => anyhow::Error::new(other)
+                    .context(format!("opening repair destination {}", path.display())),
+            },
+        )?;
+    let mode = file.metadata()?.permissions().mode() & 0o7777;
+    drop(file);
+    aos_fs::write_atomic(path, bytes, AtomicWriteOptions::new().mode(mode))
+        .with_context(|| format!("atomically replacing {}", path.display()))?;
     Ok(())
 }
 
@@ -666,23 +671,14 @@ fn sanitize_log(bytes: &[u8]) -> String {
 }
 
 fn secure_directory(path: &Path) -> Result<()> {
-    fs::create_dir_all(path)?;
-    let metadata = path.symlink_metadata()?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        bail!("repair scratch path is not a real directory");
-    }
-    fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    aos_fs::open_private_dir(
+        path,
+        CustodyPolicy::system_or_user_private()
+            .create_missing(true)
+            .enforce_leaf_mode(true),
+    )
+    .with_context(|| format!("securing repair scratch directory {}", path.display()))?;
     Ok(())
-}
-
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
@@ -691,6 +687,8 @@ fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

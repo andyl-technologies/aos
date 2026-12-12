@@ -47,7 +47,7 @@ pub mod workflow;
 
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_nix::NixRunner;
 use aos_release_coordinator::{capture, config, journal, registry_entries, tooling};
@@ -61,6 +61,35 @@ pub(crate) fn read_canonical(path: &Path, label: &str) -> Result<Vec<u8>> {
     let bytes = capture::control_file(path, label)?;
     canonical::require_canonical(&bytes, label)?;
     Ok(bytes)
+}
+
+/// Atomically writes a new file with POSIX `mode`, creating parent directories
+/// as needed and failing if `path` already exists.
+///
+/// # Errors
+///
+/// Returns an error when creating parent directories fails, `path` already
+/// exists, or staging, syncing, or renaming fails.
+pub(crate) fn write_new_file_mode(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .with_context(|| format!("creating parent directory {}", parent.display()))?;
+    aos_fs::write_new(path, bytes, mode)
+        .with_context(|| format!("installing new file {}", path.display()))
+}
+
+/// Atomically writes a new private (`0o600`) file, creating parent directories
+/// as needed and failing if `path` already exists.
+///
+/// # Errors
+///
+/// Returns an error when creating parent directories fails, `path` already
+/// exists, or staging, syncing, or renaming fails.
+pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    write_new_file_mode(path, bytes, 0o600)
 }
 
 /// Returns whether a release command evaluates Nix.

@@ -77,6 +77,11 @@ pub struct SnapshotFieldChange {
     pub updated: String,
 }
 
+/// Upper bound on `security/advisories/snapshot.json` files loaded into memory.
+const MAX_ADVISORY_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on `security/advisories/exceptions.json` files loaded into memory.
+const MAX_ADVISORY_EXCEPTIONS_BYTES: usize = 4 * 1024 * 1024;
+
 /// Loads and validates `security/advisories/snapshot.json` from `repo`.
 ///
 /// # Errors
@@ -96,8 +101,11 @@ pub fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
 /// unsupported schema, has a non-positive max age, has an empty RustSec
 /// revision, or has an invalid `generated_on` date.
 pub fn load_snapshot_from_path(path: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
-    let bytes =
-        fs::read(path).with_context(|| format!("reading advisory snapshot {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_ADVISORY_SNAPSHOT_BYTES),
+    )
+    .with_context(|| format!("reading advisory snapshot {}", path.display()))?;
     let snapshot: AdvisorySnapshotFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing advisory snapshot {}", path.display()))?;
     if snapshot.schema != SNAPSHOT_SCHEMA {
@@ -130,8 +138,11 @@ pub fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
 /// Returns an error if the file cannot be read or parsed or uses an
 /// unsupported schema identifier.
 pub fn load_exceptions_from_path(path: &Path) -> Result<AdvisoryExceptionsFile> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("reading advisory exceptions {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_ADVISORY_EXCEPTIONS_BYTES),
+    )
+    .with_context(|| format!("reading advisory exceptions {}", path.display()))?;
     let file: AdvisoryExceptionsFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing advisory exceptions {}", path.display()))?;
     if file.schema != EXCEPTIONS_SCHEMA {
