@@ -91,9 +91,9 @@ in
         test -f ${initrdAccountSeed.serialization}/result
         ${pkgs.python3}/bin/python3 ${../services}/native-handler.py ${../../pkgs/system/_systemd-abilities/service-handler.py} ${../../pkgs/system/_systemd-abilities/aos_service_resources.py} ${pkgs.aos-configuration-provider}/bin/aos-configuration-provider ${pkgs.systemd}/bin/systemd-analyze ${hostActivationInput} ${packageConvergenceInput} ${projectedServiceInput} ${projectedServiceUnits} ${../../pkgs/system/_systemd-abilities/aos_service_storage.py}
         ${pkgs.python3}/bin/python3 ${../../pkgs/system/_systemd-abilities/bootstrap-provider-tests.py} ${../../pkgs/system/_systemd-abilities/bootstrap-provider.py} ${../../pkgs/system/_systemd-abilities/aos_service_resources.py}
-        ${pkgs.python3}/bin/python3 ${../services/native-flight-oracle.py} ${../fleet/native-reference-service-flights.py}
+        ${pkgs.python3}/bin/python3 ${../services/native-flight-oracle.py} ${../fleet/native-reference-service-flights.py} ${../fleet/_native_reference_flights_common.py} ${../fleet/_native_service_oracle.py}
         ${pkgs.python3}/bin/python3 ${../fleet/native-filesystem-firewall-oracles-self-test.py} ${../fleet/native-filesystem-firewall-oracles.py}
-        ${pkgs.python3}/bin/python3 ${../fleet/native-reference-filesystem-flights-self-test.py} ${../fleet/native-reference-filesystem-flights.py}
+        ${pkgs.python3}/bin/python3 ${../fleet/native-reference-filesystem-flights-self-test.py} ${../fleet/native-reference-filesystem-flights.py} ${../fleet/_native_reference_flights_common.py}
         ${pkgs.python3}/bin/python3 ${../fleet/native-activation-evidence-self-test.py} ${../fleet/native-activation-evidence.py}
         ${pkgs.python3}/bin/python3 ${../fleet/native-kubernetes-oracle-self-test.py} ${../fleet/native-kubernetes-oracle.py}
         ${pkgs.python3}/bin/python3 ${./native-document-transport-test.py} ${../fleet/native-document-transport.py} ${../fleet/native-activation-flight.py} ${pkgs.bash}/bin/bash ${pkgs.coreutils}/bin

@@ -153,6 +153,10 @@ in
         NATIVE_FLIGHT.__dict__.update({key: value for key, value in globals().items() if not key.startswith("__")})
         exec(compile(${builtins.toJSON (builtins.readFile ./native-activation-flight.py)},
             "native-activation-flight.py", "exec"), NATIVE_FLIGHT.__dict__)
+        NATIVE_FLIGHTS_COMMON = types.ModuleType("_native_reference_flights_common")
+        sys.modules[NATIVE_FLIGHTS_COMMON.__name__] = NATIVE_FLIGHTS_COMMON
+        exec(compile(${builtins.toJSON (builtins.readFile ./_native_reference_flights_common.py)},
+            "_native_reference_flights_common.py", "exec"), NATIVE_FLIGHTS_COMMON.__dict__)
         NATIVE_BUILDER = NATIVE_EVIDENCE.NativeEvidence(MATRIX_SPEC, COHORT_CELLS)
 
         NATIVE_RUNTIME_AUDITS = {}

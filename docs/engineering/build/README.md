@@ -52,9 +52,11 @@ language builders under `pkgs/build-support/_builders/`:
 - `pkgs/build-support/_builders/cmake.nix` — `mkCmakePackage`
 - `pkgs/build-support/_builders/meson.nix` — `mkMesonPackage`
 - `pkgs/build-support/_builders/python.nix` — `mkPythonPackage`
-- Shared helpers in `pkgs/build-support/_builders/_common.nix`, `pkgs/build-support/_builders/_cc-for-build.nix` (native `CC_FOR_BUILD`/`CXX_FOR_BUILD` wrapper snippet for cross-compiled build-time generators), `_cargo-build-linker.nix`, and `_cross-introspection.nix`
+- Shared helpers in `pkgs/build-support/_builders/_common.nix`, `pkgs/build-support/_builders/_cc-for-build.nix` (native `CC_FOR_BUILD`/`CXX_FOR_BUILD` wrapper snippet for cross-compiled build-time generators), `pkgs/build-support/_builders/_gpgrt-config.nix` (cross `gpgrt-config` wrapper and `PKG_CONFIG_PATH` snippet for GnuPG-ecosystem packages), `_cargo-build-linker.nix`, and `_cross-introspection.nix`
 
 Focused family-specific builders outside `_language-builders.nix` factor out repeated recipe boilerplate:
 
+- `pkgs/build-support/_perl-module.nix` — shared builder for pure-Perl CPAN modules with build-time import validation and explicit runtime-closure retention
 - `pkgs/build-support/_perl-xs-module.nix` — shared builder for compiled Perl XS (`ExtUtils::MakeMaker`) CPAN modules with deterministic install cleanup and cross-compilation support
 - `pkgs/libs/_docbook-xml.nix` — shared builder for DocBook XML 4.x document type definitions
+- `pkgs/security/_selinux-component.nix` — shared builder for SELinux userspace components built from the upstream `selinux` release tarball

@@ -5,10 +5,15 @@ changes. Removal selects its retained predecessor graph; unrelated cluster
 objects and configuration files remain under a separate fixture owner.
 """
 
-import base64
 import hashlib
-import json
 import shlex
+
+from _native_reference_flights_common import (
+    cell_slug,
+    content_digest,
+    run_guest_oracle,
+    select_unique_effect,
+)
 
 OPERATIONS = {("kubernetes", "ensure"), ("k3sConfiguration", "ensure")}
 SCENARIOS = {"interrupt-after-durable-intent", "lose-external-result", "interrupt-after-durable-outcome",
@@ -33,29 +38,31 @@ def supports(cell, adapter, graph):
 
 def observe_guest(request):
     """Runs the source-backed domain oracle inside the actual cluster guest."""
-    encoded = base64.b64encode(KUBERNETES_ORACLE_SOURCE.encode()).decode()
-    launcher = "import base64;exec(compile(base64.b64decode(" + repr(encoded) + "),'<native-kubernetes-oracle>','exec'))"
-    return json.loads(runtime.succeed(f"{PYTHON} -c {shlex.quote(launcher)} {shlex.quote(json.dumps(request))}"))
+    return run_guest_oracle(
+        runtime,
+        PYTHON,
+        KUBERNETES_ORACLE_SOURCE,
+        "<native-kubernetes-oracle>",
+        request,
+    )
 
 
 def selected_effect(graph, adapter, ability):
-    matches = [effect for effect, node in graph["nodes"].items()
-               if node["identity"][-3:] == [ability, "ensure", "native-qualification"]
-               and node["handler"] == adapter["handler"]]
-    if len(matches) != 1:
-        raise RuntimeError("Kubernetes cohort lacks a unique controlled native effect")
-    return matches[0]
-
-
-def content_digest(value):
-    return "sha256:" + hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return select_unique_effect(
+        graph,
+        lambda node: (
+            node["identity"][-3:] == [ability, "ensure", "native-qualification"]
+            and node["handler"] == adapter["handler"]
+        ),
+        "Kubernetes cohort lacks a unique controlled native effect",
+    )
 
 
 def run_cell(cell, adapter, graph):
     """Collects real interrupted manager flights with an explicit expected target."""
     if not supports(cell, adapter, graph):
         raise RuntimeError("Kubernetes cell has no implemented native observation route")
-    slug = hashlib.sha256(cell["id"].encode()).hexdigest()[:20]
+    slug = cell_slug(cell)
     unit = "native-kubernetes-" + slug
     baseline_worktree = write_reference_worktree(f"/var/lib/aos/native-worktrees/{unit}-baseline", extra_module=OBSERVER_HOST_MODULE)
     apply_reference(baseline_worktree, unit + "-baseline")
@@ -127,10 +134,11 @@ def run_cell(cell, adapter, graph):
     flight = NATIVE_FLIGHT.NativeFlight(cell, effect, candidate, unit, predecessor if cell["action"] == "remove" else None)
     if scenario == "block-dependent-effect":
         marker = ("kubernetes" if kubernetes else "configuration") + ("-child" if cell["action"] == "apply" else "-parent")
-        candidates = [key for key, node in predecessor["nodes"].items()
-                      if node["identity"][-3:] == ["nativeDependencyBarrier", "ensure", marker]]
-        if len(candidates) != 1:
-            raise RuntimeError("Kubernetes fixture lacks its actual action-ordered dependency marker")
+        dependent_effect = select_unique_effect(
+            predecessor,
+            lambda node: node["identity"][-3:] == ["nativeDependencyBarrier", "ensure", marker],
+            "Kubernetes fixture lacks its actual action-ordered dependency marker",
+        )
         foreign_marker = "/var/lib/aos/native-dependency-barrier/foreign-" + slug
         runtime.succeed(f"{COREUTILS}/printf '%s' 'independent foreign marker' > {shlex.quote(foreign_marker)}; {COREUTILS}/chmod 0600 {shlex.quote(foreign_marker)}")
         dependent_request = {"domain": "nativeDependencyBarrier", "selected": "/var/lib/aos/native-dependency-barrier/" + marker,
@@ -142,7 +150,7 @@ def run_cell(cell, adapter, graph):
         # retains that same predecessor while its desired graph retires it.
         flight = NATIVE_FLIGHT.NativeFlight(cell, effect, candidate, unit, predecessor)
         NATIVE_FLIGHT.run_dependency_block(flight, NATIVE_BUILDER, observe, expected,
-                                          candidates[0], lambda: observe_guest(dependent_request), inject)
+                                          dependent_effect, lambda: observe_guest(dependent_request), inject)
         NATIVE_FLIGHT.captured_handler_response(control)
     elif scenario == "expire-invocation-deadline":
         control = {}

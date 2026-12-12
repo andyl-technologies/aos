@@ -3,13 +3,13 @@
 import importlib.util
 import sys
 
+if MEASURED_BOOT_DIR not in sys.path:
+    sys.path.insert(0, MEASURED_BOOT_DIR)
+
 _lib_spec = importlib.util.spec_from_file_location("measured_boot_lib", MEASURED_BOOT_LIB)
 _lib = importlib.util.module_from_spec(_lib_spec)
 sys.modules["measured_boot_lib"] = _lib
 _lib_spec.loader.exec_module(_lib)
-
-if MEASURED_BOOT_DIR not in sys.path:
-    sys.path.insert(0, MEASURED_BOOT_DIR)
 
 from first_boot import phase_first_boot_and_sealing
 from recovery import phase_recovery_and_fail_closed

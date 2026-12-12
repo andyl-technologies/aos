@@ -4,12 +4,22 @@ These are rendering checks, not simulated runtime qualification evidence.
 """
 
 import importlib.util
+from pathlib import Path
 import sys
 import unittest
 from dataclasses import dataclass
 from types import SimpleNamespace
 
-specification = importlib.util.spec_from_file_location("native_domain_flights", sys.argv[1])
+flights_path = Path(sys.argv[1])
+common_path = Path(sys.argv[2]) if len(sys.argv) > 2 else flights_path.parent / "_native_reference_flights_common.py"
+common_spec = importlib.util.spec_from_file_location("_native_reference_flights_common", common_path)
+if common_spec is None or common_spec.loader is None:
+    raise RuntimeError("cannot load native reference flights common helpers")
+common_module = importlib.util.module_from_spec(common_spec)
+sys.modules["_native_reference_flights_common"] = common_module
+common_spec.loader.exec_module(common_module)
+
+specification = importlib.util.spec_from_file_location("native_domain_flights", flights_path)
 if specification is None or specification.loader is None:
     raise RuntimeError("cannot load native domain flights")
 FLIGHTS = importlib.util.module_from_spec(specification)
