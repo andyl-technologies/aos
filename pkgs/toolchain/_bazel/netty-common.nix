@@ -18,7 +18,7 @@
     hash = sourceHash;
   };
   svmSource = fetchurl {
-    urls = ["https://repo.maven.apache.org/maven2/com/oracle/substratevm/svm/19.3.6/svm-19.3.6-sources.jar"];
+    urls = ["https://repo.maven.apache.org/maven2/org/graalvm/nativeimage/svm/19.3.6/svm-19.3.6-sources.jar"];
     hash = "sha256-XP0RQxeyYZ7ttg8/1Q7phc2HAkiHgm1/1mNC8XgeKyY=";
   };
 in
