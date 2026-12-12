@@ -22,6 +22,8 @@ serde.workspace = true
 serde_json.workspace = true
 terrane-authz.workspace = true
 terrane-cache-core.workspace = true
+terrane-catalog.workspace = true
+terrane-cbor.workspace = true
 terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-edge.workspace = true
@@ -40,6 +42,7 @@ zstd.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
+h2 = "0.4"
 lzma-rs.workspace = true
 rcgen.workspace = true
 reqwest.workspace = true

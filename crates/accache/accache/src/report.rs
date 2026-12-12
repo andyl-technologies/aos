@@ -151,13 +151,10 @@ pub fn inspect(backend: &Backend, operation: &str, key: Option<&str>) -> Result<
             .find(|event| key.is_none() || event.action.as_deref() == key)
             .ok_or_else(|| anyhow::anyhow!("no matching action event"))?;
         let mut document = serde_json::to_value(event)?;
-        if let Some(identity) = &event.identity {
-            let policy_path = backend.path("cas", &identity.policy)?;
-            if let Ok(bytes) = fs::read(policy_path)
-                && crate::model::hash(&bytes) == identity.policy
-            {
-                document["manifest"] = serde_json::from_slice(&bytes)?;
-            }
+        if let Some(identity) = &event.identity
+            && let Some(bytes) = backend.read_local_blob(&identity.policy)?
+        {
+            document["manifest"] = serde_json::from_slice(&bytes)?;
         }
         println!("{}", serde_json::to_string_pretty(&document)?);
     } else {

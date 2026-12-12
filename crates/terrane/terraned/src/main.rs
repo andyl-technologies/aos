@@ -22,7 +22,10 @@ use terrane_store::clock::{NonceSource, OsNonceSource, SystemClock};
 use terrane_store::fs::FsStore;
 use terrane_store::memory::MemoryBucket;
 use terrane_store::s3::{S3Config, S3Credentials, S3Store};
-use terraned::{DynStore, TerranedConfig, TerranedService, build_router, load_tls_acceptor};
+use terraned::{
+    DynStore, TerranedConfig, TerranedService, bind_reapi_unix_listener, build_router,
+    load_tls_acceptor, serve_reapi_unix,
+};
 use tokio::net::TcpListener;
 use tokio::sync::{Semaphore, watch};
 use tokio_rustls::TlsAcceptor;
@@ -84,12 +87,22 @@ fn refresh_interval_secs() -> u64 {
     }
 }
 
-fn parse_config_path(args: &[String]) -> Result<Option<String>, String> {
+struct CliArgs {
+    config_path: String,
+    reapi_unix_socket: Option<String>,
+    reapi_unix_mode: u32,
+}
+
+fn parse_cli_args(args: &[String]) -> Result<Option<CliArgs>, String> {
     if args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("Usage: terraned --config <PATH>");
+        println!(
+            "Usage: terraned --config <PATH> [--reapi-unix-socket <PATH>] [--reapi-unix-mode <OCTAL>]"
+        );
         return Ok(None);
     }
     let mut config_path: Option<String> = None;
+    let mut reapi_unix_socket: Option<String> = None;
+    let mut reapi_unix_mode: u32 = 0o666;
     let mut idx = 0;
     while idx < args.len() {
         if let Some(val) = args[idx].strip_prefix("--config=") {
@@ -101,6 +114,26 @@ fn parse_config_path(args: &[String]) -> Result<Option<String>, String> {
             };
             config_path = Some(val.clone());
             idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--reapi-unix-socket=") {
+            reapi_unix_socket = Some(val.to_owned());
+            idx += 1;
+        } else if args[idx] == "--reapi-unix-socket" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --reapi-unix-socket".to_owned());
+            };
+            reapi_unix_socket = Some(val.clone());
+            idx += 2;
+        } else if let Some(val) = args[idx].strip_prefix("--reapi-unix-mode=") {
+            reapi_unix_mode = u32::from_str_radix(val.trim_start_matches("0o"), 8)
+                .map_err(|_| format!("invalid octal mode for --reapi-unix-mode: {val}"))?;
+            idx += 1;
+        } else if args[idx] == "--reapi-unix-mode" {
+            let Some(val) = args.get(idx + 1) else {
+                return Err("missing value for --reapi-unix-mode".to_owned());
+            };
+            reapi_unix_mode = u32::from_str_radix(val.trim_start_matches("0o"), 8)
+                .map_err(|_| format!("invalid octal mode for --reapi-unix-mode: {val}"))?;
+            idx += 2;
         } else {
             return Err(format!("unknown argument: {}", args[idx]));
         }
@@ -108,7 +141,11 @@ fn parse_config_path(args: &[String]) -> Result<Option<String>, String> {
     let Some(path) = config_path else {
         return Err("missing required flag --config <PATH>".to_owned());
     };
-    Ok(Some(path))
+    Ok(Some(CliArgs {
+        config_path: path,
+        reapi_unix_socket,
+        reapi_unix_mode,
+    }))
 }
 
 async fn open_home_store(
@@ -335,14 +372,15 @@ async fn serve_auto(
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let config_path = match parse_config_path(&args) {
-        Ok(Some(path)) => path,
+    let cli = match parse_cli_args(&args) {
+        Ok(Some(cli)) => cli,
         Ok(None) => return ExitCode::SUCCESS,
         Err(msg) => {
             eprintln!("terraned: {msg}");
             return ExitCode::from(2);
         }
     };
+    let config_path = cli.config_path;
 
     let raw = match fs::read_to_string(&config_path) {
         Ok(text) => text,
@@ -470,10 +508,35 @@ async fn main() -> ExitCode {
 
     let app = build_router(service);
 
+    let unix_handle = if let Some(ref sock_path) = cli.reapi_unix_socket {
+        let unix_listener =
+            match bind_reapi_unix_listener(Path::new(sock_path), cli.reapi_unix_mode) {
+                Ok(l) => l,
+                Err(err) => {
+                    let _ = shutdown_tx.send(true);
+                    if let Some(handle) = refresh_handle {
+                        let _ = handle.await;
+                    }
+                    eprintln!("terraned: {err}");
+                    return ExitCode::from(6);
+                }
+            };
+        let unix_app = app.clone();
+        let unix_rx = shutdown_tx.subscribe();
+        Some(tokio::spawn(async move {
+            serve_reapi_unix(unix_listener, unix_app, unix_rx).await
+        }))
+    } else {
+        None
+    };
+
     let listener = match TcpListener::bind(&address).await {
         Ok(l) => l,
         Err(err) => {
             let _ = shutdown_tx.send(true);
+            if let Some(handle) = unix_handle {
+                let _ = handle.await;
+            }
             if let Some(handle) = refresh_handle {
                 let _ = handle.await;
             }
@@ -484,6 +547,9 @@ async fn main() -> ExitCode {
 
     let serve_result = serve_auto(listener, app, tls).await;
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = unix_handle {
+        let _ = handle.await;
+    }
     if let Some(handle) = refresh_handle {
         let _ = handle.await;
     }

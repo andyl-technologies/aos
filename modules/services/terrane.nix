@@ -588,6 +588,12 @@ in {
         default = 134217728;
         description = "Maximum accepted pack upload size in bytes.";
       };
+
+      reapiUnixSocket = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean absolute Unix-domain socket path (e.g. `/run/aos-reapi.sock`) where `terraned` exposes HTTP/2 gRPC REAPI v2 with Bazel `:authority` normalization.";
+      };
     };
 
     collector = {
@@ -1018,7 +1024,7 @@ in {
               ReadWritePaths = [localStorePath];
             };
           script = ''
-            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml
+            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml${lib.optionalString (cfg.gateway.reapiUnixSocket != null) " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"}
           '';
         };
       })
