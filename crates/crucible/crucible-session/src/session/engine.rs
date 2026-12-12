@@ -135,9 +135,31 @@ impl<L> Engine<L> {
     /// for this session engine.
     #[must_use]
     pub fn with_formal_trace_config(mut self, config: crucible_engine::TraceConfig) -> Self {
+        self.set_formal_trace_config(config);
+        self
+    }
+
+    /// Updates the active formal trace channel mask and payload prefix caps
+    /// for this session engine and synchronizes the engine's trace sink mask.
+    pub fn set_formal_trace_config(&mut self, config: crucible_engine::TraceConfig) {
         self.formal_trace_config = config;
         self.formal_trace_sink.set_mask(config.mask);
+    }
+
+    /// Replaces the engine's formal trace sink with a caller-owned shared
+    /// [`SessionFormalTraceSink`] so backend lifecycles and the engine publish
+    /// into the same quantum-boundary buffer.
+    #[must_use]
+    pub fn with_formal_trace_sink(mut self, sink: Arc<SessionFormalTraceSink>) -> Self {
+        self.set_formal_trace_sink(sink);
         self
+    }
+
+    /// Replaces the engine's formal trace sink in place and synchronizes its
+    /// active channel mask to the engine's current [`crucible_engine::TraceConfig`].
+    pub fn set_formal_trace_sink(&mut self, sink: Arc<SessionFormalTraceSink>) {
+        sink.set_mask(self.formal_trace_config.mask);
+        self.formal_trace_sink = sink;
     }
 
     /// Attaches a formal oracle hook after validating its required capabilities

@@ -67,6 +67,12 @@ pub(super) fn validate_campaign_replay_command(command: &CampaignCommand) -> Res
             "--hash-only cannot be combined with --bounded-scheduler-preemption",
         ));
     }
+    args.formal_oracle.validate_static()?;
+    if args.hash_only && args.formal_oracle.has_attached_oracles() {
+        return Err(usage_error(
+            "--formal-model and --workload-oracle require live QEMU replay and cannot be combined with --hash-only",
+        ));
+    }
     campaign_name(&args.name)?;
     crucible_campaign::CampaignSnapshotId::parse(&args.snapshot)
         .map_err(|error| usage_error(format!("invalid campaign replay snapshot: {error}")))?;
@@ -165,6 +171,7 @@ where
                 observation.as_ref(),
                 None,
                 bounded_scheduler_preemption,
+                &args.formal_oracle,
             )?;
             report.replay_mode = plan.label();
             report.live_qemu = Some(live_proof);

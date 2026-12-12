@@ -273,17 +273,20 @@ impl ProductionVmRamPagingAuthority {
     }
 
     /// Emits a lazily constructed [`TraceChannel::RAM_PAGING`] event when a
-    /// sink is attached and enables that channel, isolating any sink panic.
+    /// sink is attached and enables that channel, isolating any panic in
+    /// `channel_mask`, event construction, or `record` via `catch_unwind`.
     #[inline]
     fn emit_ram_paging_event(&self, make: impl FnOnce() -> FormalTraceEvent) {
         let Some(sink) = &self.formal_sink else {
             return;
         };
-        if !sink.channel_mask().contains(TraceChannel::RAM_PAGING) {
-            return;
-        }
-        let event = make();
-        let _ = catch_unwind(AssertUnwindSafe(|| sink.record(event)));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !sink.channel_mask().contains(TraceChannel::RAM_PAGING) {
+                return;
+            }
+            let event = make();
+            sink.record(event);
+        }));
     }
 
     #[inline]

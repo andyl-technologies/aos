@@ -1,7 +1,10 @@
 //! Asynchronous session actor, mailbox scheduling, and live state mirrors.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static FORMAL_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[path = "actor/recoverability.rs"]
 mod recoverability;
@@ -75,6 +78,18 @@ impl<L> SessionActor<L> {
         let debug_history_floor = u64::try_from(engine.event_log_len()).unwrap_or(u64::MAX);
         let debug_index_configuration = engine.snapshot().configuration;
         let live = Arc::new(LiveSnapshot::new(&engine.snapshot()));
+        let mut formal_sink = crucible_engine::FormalSinkSlot::none();
+        if let Some(sink) = crucible_engine::formal_trace::FileFormalEventSink::from_env_path(
+            "CRUCIBLE_CONTROL_SESSION_FORMAL_TRACE",
+            crucible_engine::TraceChannel::LIFECYCLE.mask(),
+        ) {
+            formal_sink.set(Some(sink));
+        }
+        let formal_session_id = format!(
+            "session-{}-{}",
+            std::process::id(),
+            FORMAL_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         Self {
             engine,
             mailbox,
@@ -95,8 +110,8 @@ impl<L> SessionActor<L> {
             terminal_command_keepalive: false,
             terminal_shutdown_requested: false,
             gdb_run_control_stop: None,
-            formal_sink: crucible_engine::FormalSinkSlot::none(),
-            formal_session_id: String::from("session"),
+            formal_sink,
+            formal_session_id,
         }
     }
 
@@ -287,7 +302,7 @@ impl<L> SessionActor<L> {
             self.state_transition_sequence = state_transition_sequence;
             let from_kind = LifecycleStateKind::from(&before_state);
             let to_kind = LifecycleStateKind::from(&after_state);
-            let read_only = self.engine.debug_branch_required();
+            let read_only = from_kind == to_kind && self.engine.debug_branch_required();
             self.formal_sink
                 .emit(crucible_engine::TraceChannel::LIFECYCLE, || {
                     crucible_engine::FormalTraceEvent::SessionLifecycleTransition {

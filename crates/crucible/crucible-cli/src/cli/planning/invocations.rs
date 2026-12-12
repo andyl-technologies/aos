@@ -98,6 +98,7 @@ pub(crate) fn plan_run_invocation(
             ),
         ],
         invalid_scenario_exit_code: CliError::InvalidScenario(String::new()).exit_code(),
+        formal_oracle: args.formal_oracle.clone(),
     })
 }
 

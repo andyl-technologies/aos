@@ -33,12 +33,35 @@ composing M7 (`RngExec`, `Blake3`, `StableHasher`), M8 (`NetLinkExec`,
    `ConservativeFloor` rounding onto each node's `ticksPerCounter` grid so
    `publishedCeilingTime ≤ targetTime`.
 2. **`RUN` (`GuestTapeStep` validation)**: verifies `beforeIcount ≤ reachedIcount ≤
-   publishedCeiling` (failing closed with `.ceilingOverrun`), enforces closed-world
-   56-kind `EventKind` and 71-effect `EffectKind` vocabularies (failing closed on
-   any unknown kind or effect).
-3. **`RESOLVE`**: executes host-side deterministic engines (`NetLinkExec` +
-   `NetworkAdapter`, `BlockExec`/`NinepExec` + `StorageAdapter`, M9 signal ticks,
-   and M10 `FaultCommandAbi` validation), merges due deliveries in canonical order.
+   publishedCeiling` (failing closed with `.ceilingOverrun` / `.icountRegression`),
+   checks node existence and `beforeIcount` agreement, enforces the closed-world
+   56-kind `EventKind` and 71-effect `EffectKind` vocabularies, and validates each
+   proposed fault effect against M10's `NetworkAdapter`, `StorageAdapter`, and
+   `FaultCommandAbi` ownership rules.
+3. **`RESOLVE`**:
+   * Executes emitted network frames targeting configured `w.links` through M8
+     `NetLinkExec` (`emitFromRng` + `deliverDue`), applying any `NetworkAction`s
+     from `step.faultEffects` against the real frame context (`nowTicks := atTicks`,
+     `payload := f.payload`) via M10 `NetworkAdapter.resolveBatch`, and failing
+     closed on any adapter or `NetLinkExec` error.
+   * Executes `step.blockOps` targeting configured `w.blocks` through M8
+     `BlockExec` (`executeRequest` / `loseStorageVolatile`) under M10
+     `StorageAdapter.resolveBatch`, failing closed on any adapter or `BlockExec`
+     error.
+   * Executes `step.ninepOps` targeting configured `w.nineps` through M8
+     `NinepExec` (`handleRequest` for raw 9P2000.L frames, or fail-closed op and
+     directive validation for symbolic tape ops) under M10
+     `StorageAdapter.resolveBatch`, failing closed on any adapter or `NinepExec`
+     error.
+   * Delegated / validated boundaries: M9 `SignalEvaluator`
+     (`Crucible.Engine.FaultSignal.Stateful`) runs upstream to produce concrete
+     `ProposedFaultEffect` actions supplied on `GuestTapeStep` (independently
+     verified in M9); M10 `FaultCommandAbi` node effects are validated here for
+     bijective mapping onto `FaultCommandKind` (full binary wire framing and
+     BLAKE3 payload authentication are verified in M10 `FaultCommandAbi` across
+     the host/QEMU process boundary); and when `w.blocks` / `w.nineps` are empty
+     (scheduler-only tapes), `step.blockOps` / `step.ninepOps` are carried without
+     requiring in-memory disk or 9P images.
 4. **`EMIT`**: evaluates `EventGraphState.evaluateStep` and
    `HostAssertionEvaluator.observePrefix`, appends canonical `EventLogEntry`s,
    encodes `CRUCIBLE-ELOGSEG` v6 binary segments, updates rolling `EventLogOffset`,
@@ -60,6 +83,8 @@ composing M7 (`RngExec`, `Blake3`, `StableHasher`), M8 (`NetLinkExec`,
   unregistered event kind fails closed with `.unknownEventKind`.
 * `worldReducer_rejects_unknown_effect_kind`: any guest step carrying an
   unregistered fault effect key fails closed with `.unknownEffectKind`.
+* `worldReducer_rejects_netlink_error`: any `NetLinkExec` failure during
+  `processEmittedFrames` propagates fail-closed as `.netLinkError`.
 * `worldReducer_concurrent_commit_order_invariant`: sorting independent
   (distinct-`nodeId`) concurrent guest completions canonically yields identical
   committed `WorldState`, `EventLogOffset`, and `RunJournal` digests under every
@@ -69,10 +94,14 @@ composing M7 (`RngExec`, `Blake3`, `StableHasher`), M8 (`NetLinkExec`,
 namespace Crucible.Engine.Scheduler.WorldReducer
 
 open Crucible.Core.RngExec (DecisionRng)
-open Crucible.Device.NetLinkExec (Frame NetLinkState PastDeliveryPolicy)
+open Crucible.Device.BlockExec
+  (BlockDeviceExec BlockOp BlockRequest ResolvedBlockFaultDirective)
+open Crucible.Device.NetLinkExec (Frame LinkFaults NetLinkState PastDeliveryPolicy)
+open Crucible.Device.NinepExec (NinepDeviceExec NinepResultDirective)
 open Crucible.Engine.FaultSignal.Catalog (EffectKind FaultAdapter)
 open Crucible.Engine.FaultSignal.NetworkAdapter (NetworkAction NetworkFrameContext)
-open Crucible.Engine.FaultSignal.StorageAdapter (StorageAction StorageRequestContext)
+open Crucible.Engine.FaultSignal.StorageAdapter
+  (StorageAction StorageRequestContext blockOpToFaultOperation)
 open Crucible.Engine.Scheduler.EventCodec
   (EntryPayloadBody EvaluationBoundaryKind EventAttributeValue EventKind EventLevel
    EventLogClass EventLogEntry EventLogTime EventPayload EventSource
@@ -80,7 +109,7 @@ open Crucible.Engine.Scheduler.EventCodec
 open Crucible.Engine.Scheduler.Horizon (IcountRounding)
 open Crucible.Engine.Trigger.ConditionsExec
   (ConditionEnv EvaluationPointKind EventFiring EventGraphState GraphEvent
-   HostAssertionEvaluator ObservableEvent ObservableEventPayload WhiteBoxPolicy)
+   HostAssertionEvaluator IoEventKind ObservableEvent ObservableEventPayload WhiteBoxPolicy)
 open Crucible.Protocol.FaultCommandAbi (nodeEffectToCommandKind)
 
 /-! ## Order-preserving lexicographic string comparison -/
@@ -235,6 +264,25 @@ structure ProposedFaultEffect where
   networkAction : Option NetworkAction := none
   storageAction : Option StorageAction := none
 
+/-- One guest-submitted block operation recorded in a `GuestTapeStep`. -/
+structure GuestBlockOp where
+  opKind : String
+  deviceId : Option String := none
+  offset : UInt64 := 0
+  length : UInt32 := 0
+  data : ByteArray := ByteArray.empty
+  fua : Bool := false
+  deriving BEq
+
+/-- One guest-submitted 9P operation recorded in a `GuestTapeStep`. -/
+structure GuestNinepOp where
+  opKind : String
+  deviceId : Option String := none
+  path : String := ""
+  offset : UInt64 := 0
+  data : ByteArray := ByteArray.empty
+  deriving BEq
+
 /-- One bounded guest execution step (`RUN` completion submitted to the host reducer). -/
 structure GuestTapeStep where
   nodeId : String
@@ -245,6 +293,10 @@ structure GuestTapeStep where
   emittedFrames : List GuestEmittedFrame := []
   faultEffects : List ProposedFaultEffect := []
   consoleOutput : Option ByteArray := none
+  blockOps : List GuestBlockOp := []
+  ninepOps : List GuestNinepOp := []
+  physicalStop : Option String := none
+  runSeq : Option UInt64 := none
 
 /-- Fail-closed error returned by `WorldReducer`. -/
 inductive WorldReducerError where
@@ -255,6 +307,9 @@ inductive WorldReducerError where
   | unknownEventKind (kind : String)
   | unknownEffectKind (effectKey : String)
   | invalidEffectAdapter (effectKey : String) (reason : String)
+  | netLinkError (linkId : String) (reason : String)
+  | blockDeviceError (deviceId : String) (reason : String)
+  | ninepDeviceError (deviceId : String) (reason : String)
   | journalError (message : String)
   | duplicateConcurrentNode (nodeId : String)
   deriving DecidableEq, Repr, BEq
@@ -266,6 +321,18 @@ structure WorldLinkState where
   linkId : String
   link : NetLinkState
 
+/-- Named block device runtime inside `WorldState` (backed by M8 `BlockExec.BlockDeviceExec`). -/
+structure WorldBlockState where
+  deviceId : String
+  device : BlockDeviceExec
+  nextRequestId : UInt32 := 1
+  epoch : UInt64 := 0
+
+/-- Named 9P device runtime inside `WorldState` (backed by M8 `NinepExec.NinepDeviceExec`). -/
+structure WorldNinepState where
+  deviceId : String
+  device : NinepDeviceExec
+
 /-- Authoritative closed-world state maintained by `WorldReducer`. -/
 structure WorldState where
   quanta : UInt64 := 0
@@ -274,6 +341,8 @@ structure WorldState where
   nodes : List WorldNodeState := []
   edges : List WorldLookaheadEdge := []
   links : List WorldLinkState := []
+  blocks : List WorldBlockState := []
+  nineps : List WorldNinepState := []
   rng : DecisionRng := DecisionRng.new 0
   eventGraph : List GraphEvent := []
   eventGraphState : EventGraphState := EventGraphState.empty
@@ -349,33 +418,222 @@ private def computeFrontier (nodes : List WorldNodeState) (prevFrontier : UInt64
 
 private def processEmittedFrames
     (links : List WorldLinkState)
+    (netActions : List NetworkAction)
     (rng : DecisionRng)
     (atTicks : UInt64)
     (frames : List GuestEmittedFrame) :
-    List WorldLinkState × List ObservableEvent :=
-  frames.foldl (fun (acc : List WorldLinkState × List ObservableEvent) f =>
+    Except WorldReducerError (List WorldLinkState × List ObservableEvent) :=
+  frames.foldlM (fun (acc : List WorldLinkState × List ObservableEvent) f => do
     let curLinks := acc.1
     let curObs := acc.2
     match curLinks.find? (fun l => l.linkId == f.linkId) with
-    | none => acc
+    | none => .ok acc
     | some wl =>
+      let (link0, payload0, effects0) ←
+        if netActions.isEmpty then
+          .ok (wl.link, f.payload, {})
+        else
+          let ctx : NetworkFrameContext :=
+            { nowTicks := atTicks, payload := f.payload, recipients := [] }
+          match Crucible.Engine.FaultSignal.NetworkAdapter.NetworkAdapter.resolveBatch ctx netActions with
+          | .error err =>
+            .error (.invalidEffectAdapter f.linkId (toString (repr err)))
+          | .ok res =>
+            let linkWithFaults :=
+              if res.linkFaults != LinkFaults.none then wl.link.setFaults res.linkFaults
+              else wl.link
+            .ok (linkWithFaults, res.transformedPayload, res.frameEffects)
       let stream := rng.forkInDomain "netlink" f.linkId
-      let outFrame : Frame := { frameId := 0, emitIcount := atTicks, payload := f.payload }
-      match wl.link.emitFromRng outFrame stream PastDeliveryPolicy.clampToFuture with
-      | Except.error _ => acc
-      | Except.ok (_, _, link1, _) =>
+      let outFrame : Frame :=
+        { frameId := 0
+          emitIcount := atTicks
+          payload := payload0
+          resolvedEffects := effects0 }
+      match link0.emitFromRng outFrame stream PastDeliveryPolicy.clampToFuture with
+      | .error err => .error (.netLinkError f.linkId (toString (repr err)))
+      | .ok (_, _, link1, _) =>
         match link1.deliverDue atTicks with
-        | Except.error _ => acc
-        | Except.ok (delivered, link2) =>
+        | .error err => .error (.netLinkError f.linkId (toString (repr err)))
+        | .ok (delivered, link2) =>
           let links' := curLinks.map fun l => if l.linkId == f.linkId then { l with link := link2 } else l
           let obsNew := delivered.map fun d =>
             { atTicks := d.key.deliveryIcount
               payload := ObservableEventPayload.networkDelivered (some f.linkId) d.payload }
-          (links', curObs ++ obsNew)) (links, [])
+          .ok (links', curObs ++ obsNew)) (links, [])
+
+private def renderBlockError : Crucible.Device.BlockExec.BlockError → String
+  | .outOfRange off len devLen => s!"outOfRange(offset={off.toNat}, len={len.toNat}, devLen={devLen.toNat})"
+  | .codec err => s!"codec({repr err})"
+  | .invalidDirective reason => s!"invalidDirective({reason})"
+  | .cacheFull req avail => s!"cacheFull(requested={req.toNat}, available={avail.toNat})"
+  | .serviceQueueFull _ depth => s!"serviceQueueFull(depth={depth.toNat})"
+
+private def ninepOpToFaultOperation : String → Crucible.Engine.FaultSignal.Catalog.FaultOperation
+  | "write" | "lcreate" | "mkdir" | "unlinkat" | "renameat" | "setattr" => .storageWrite
+  | "fsync" => .storageFlush
+  | "readdir" | "walk" => .storageEnumerate
+  | _ => .storageRead
+
+private def findTargetBlock (blocks : List WorldBlockState) (nodeId : String)
+    (deviceIdOpt : Option String) : Option WorldBlockState :=
+  match deviceIdOpt with
+  | some devId => blocks.find? (fun b => b.deviceId == devId)
+  | none =>
+    match blocks.find? (fun b => b.deviceId == nodeId) with
+    | some b => some b
+    | none => blocks.head?
+
+private def processBlockOps
+    (nodeId : String)
+    (blocks : List WorldBlockState)
+    (storageActions : List StorageAction)
+    (atTicks : UInt64)
+    (ops : List GuestBlockOp) :
+    Except WorldReducerError (List WorldBlockState × List ObservableEvent) :=
+  if blocks.isEmpty || ops.isEmpty then
+    .ok (blocks, [])
+  else
+    ops.foldlM (fun (acc : List WorldBlockState × List ObservableEvent) op => do
+      let curBlocks := acc.1
+      let curObs := acc.2
+      match findTargetBlock curBlocks nodeId op.deviceId with
+      | none => .ok acc
+      | some wb =>
+        if op.opKind == "power_loss" then
+          let volatileSeqs := wb.device.faults.volatile.toList.map (·.1)
+          match wb.device.loseStorageVolatile volatileSeqs with
+          | .error err => .error (.blockDeviceError wb.deviceId (renderBlockError err))
+          | .ok dev' =>
+            let blocks' := curBlocks.map fun b =>
+              if b.deviceId == wb.deviceId then { b with device := dev' } else b
+            .ok (blocks', curObs)
+        else
+          let (blkOp, reqCount, reqData, ioKind) ←
+            match op.opKind with
+            | "read" => .ok (BlockOp.read, op.length, ByteArray.empty, IoEventKind.blockRead)
+            | "write" =>
+              let cnt := if op.length == 0 then UInt32.ofNat op.data.size else op.length
+              .ok (BlockOp.write, cnt, op.data, IoEventKind.blockWrite)
+            | "write_zeroes" =>
+              let zeros := ByteArray.mk (Array.replicate op.length.toNat 0)
+              .ok (BlockOp.write, op.length, zeros, IoEventKind.blockWrite)
+            | "flush" => .ok (BlockOp.flush, 0, ByteArray.empty, IoEventKind.fsync)
+            | "discard" => .ok (BlockOp.discard, op.length, ByteArray.empty, IoEventKind.blockWrite)
+            | "identify" => .ok (BlockOp.getLength, 0, ByteArray.empty, IoEventKind.any)
+            | other => .error (.blockDeviceError wb.deviceId s!"unknown block op '{other}'")
+          let directive ←
+            if storageActions.isEmpty then
+              .ok { ResolvedBlockFaultDirective.faultFree wb.device.base.len with executionTicks := atTicks }
+            else
+              let ctx : StorageRequestContext :=
+                { requestId := wb.nextRequestId
+                  blockOp := blkOp
+                  faultOperation := blockOpToFaultOperation blkOp
+                  offset := op.offset
+                  count := reqCount
+                  capacityBytes := wb.device.base.len
+                  nowTicks := atTicks }
+              match Crucible.Engine.FaultSignal.StorageAdapter.StorageAdapter.resolveBatch ctx storageActions with
+              | .error err => .error (.invalidEffectAdapter wb.deviceId (toString (repr err)))
+              | .ok res => .ok { res.blockDirective with executionTicks := atTicks }
+          let req : BlockRequest :=
+            { op := blkOp
+              epoch := wb.epoch
+              requestId := wb.nextRequestId
+              offset := op.offset
+              count := reqCount
+              data := reqData }
+          match wb.device.executeRequest req directive with
+          | .error err => .error (.blockDeviceError wb.deviceId (renderBlockError err))
+          | .ok (resp, _, dev') =>
+            let blocks' := curBlocks.map fun b =>
+              if b.deviceId == wb.deviceId then
+                { b with device := dev', nextRequestId := b.nextRequestId + 1 }
+              else b
+            let obs : ObservableEvent :=
+              { atTicks, payload := .ioCompletion nodeId ioKind resp.data }
+            .ok (blocks', curObs ++ [obs])) (blocks, [])
+
+private def VALID_NINEP_OP_KINDS : List String :=
+  ["version", "attach", "walk", "lopen", "lcreate", "read", "write", "clunk",
+   "getattr", "setattr", "readdir", "mkdir", "unlinkat", "renameat", "fsync", "statfs"]
+
+private def findTargetNinep (nineps : List WorldNinepState) (nodeId : String)
+    (deviceIdOpt : Option String) : Option WorldNinepState :=
+  match deviceIdOpt with
+  | some devId => nineps.find? (fun d => d.deviceId == devId)
+  | none =>
+    match nineps.find? (fun d => d.deviceId == nodeId) with
+    | some d => some d
+    | none => nineps.head?
+
+private def processNinepOps
+    (nodeId : String)
+    (nineps : List WorldNinepState)
+    (storageActions : List StorageAction)
+    (atTicks : UInt64)
+    (ops : List GuestNinepOp) :
+    Except WorldReducerError (List WorldNinepState × List ObservableEvent) :=
+  if nineps.isEmpty || ops.isEmpty then
+    .ok (nineps, [])
+  else
+    ops.foldlM (fun (acc : List WorldNinepState × List ObservableEvent) op => do
+      let curNineps := acc.1
+      let curObs := acc.2
+      match findTargetNinep curNineps nodeId op.deviceId with
+      | none => .ok acc
+      | some wn =>
+        if !VALID_NINEP_OP_KINDS.contains op.opKind then
+          .error (.ninepDeviceError wn.deviceId s!"unknown 9P op '{op.opKind}'")
+        else
+          let ninepDirective ←
+            if storageActions.isEmpty then
+              .ok NinepResultDirective.normal
+            else
+              let ctx : StorageRequestContext :=
+                { requestId := 1
+                  blockOp := .read
+                  faultOperation := ninepOpToFaultOperation op.opKind
+                  offset := op.offset
+                  count := UInt32.ofNat op.data.size
+                  capacityBytes := 0
+                  nowTicks := atTicks }
+              match Crucible.Engine.FaultSignal.StorageAdapter.StorageAdapter.resolveBatch ctx storageActions with
+              | .error err => .error (.invalidEffectAdapter wn.deviceId (toString (repr err)))
+              | .ok res => .ok res.ninepDirective
+          if op.data.size >= 7 then
+            match wn.device.handleRequest op.data ninepDirective with
+            | .error err => .error (.ninepDeviceError wn.deviceId (toString (repr err)))
+            | .ok (reply, dev') =>
+              let nineps' := curNineps.map fun d =>
+                if d.deviceId == wn.deviceId then { d with device := dev' } else d
+              let obs : ObservableEvent :=
+                { atTicks, payload := .ioCompletion nodeId .nineP reply }
+              .ok (nineps', curObs ++ [obs])
+          else
+            match ninepDirective with
+            | .errno code =>
+              if code == 0 then
+                .error (.ninepDeviceError wn.deviceId "9p errno directive must be positive")
+              else
+                let obs : ObservableEvent :=
+                  { atTicks, payload := .ioCompletion nodeId .nineP ByteArray.empty }
+                .ok (curNineps, curObs ++ [obs])
+            | .stale obj | .misdirected obj =>
+              match obj.validate with
+              | .error err => .error (.ninepDeviceError wn.deviceId (toString (repr err)))
+              | .ok () =>
+                let obs : ObservableEvent :=
+                  { atTicks, payload := .ioCompletion nodeId .nineP obj.data }
+                .ok (curNineps, curObs ++ [obs])
+            | .normal =>
+              let obs : ObservableEvent :=
+                { atTicks, payload := .ioCompletion nodeId .nineP op.data }
+              .ok (curNineps, curObs ++ [obs])) (nineps, [])
 
 /-- Executes one authoritative `RUN → RESOLVE → EMIT → STEP` guest step transition.
 Fails closed on ceiling overrun, icount regression, counter mismatch, unknown node,
-unknown event kind, or unknown fault effect kind. -/
+unknown event kind, unknown fault effect kind, or device/adapter execution failure. -/
 def applyGuestStep (w : WorldState) (step : GuestTapeStep) :
     Except WorldReducerError StepResult := do
   -- 1. Validate ceiling & icount window fail-closed BEFORE any state mutation.
@@ -396,14 +654,18 @@ def applyGuestStep (w : WorldState) (step : GuestTapeStep) :
     else
       let afterNode := { node with counter := step.reachedIcount }
       let atTicks := max w.frontierTicks afterNode.logicalTime
-      -- 4. RESOLVE: process emitted network frames through M8 NetLinkExec.
-      let (links', netObs) := processEmittedFrames w.links w.rng atTicks step.emittedFrames
+      -- 4. RESOLVE: process emitted frames, block ops, and 9P ops through M8 + M10 fail-closed.
+      let netActions := step.faultEffects.filterMap (·.networkAction)
+      let storageActions := step.faultEffects.filterMap (·.storageAction)
+      let (links', netObs) ← processEmittedFrames w.links netActions w.rng atTicks step.emittedFrames
+      let (blocks', blkObs) ← processBlockOps step.nodeId w.blocks storageActions atTicks step.blockOps
+      let (nineps', ninepObs) ← processNinepOps step.nodeId w.nineps storageActions atTicks step.ninepOps
       let consoleObs : List ObservableEvent := match step.consoleOutput with
         | some bs => [{ atTicks, payload := .consoleOutput step.nodeId bs }]
         | none => []
       let propObs : List ObservableEvent := step.proposedEvents.filterMap fun ev =>
         ev.observable.map (fun p => { atTicks, payload := p })
-      let allObs := w.observableHistory ++ netObs ++ consoleObs ++ propObs
+      let allObs := w.observableHistory ++ netObs ++ blkObs ++ ninepObs ++ consoleObs ++ propObs
       -- 5. Build canonical EventLogEntrys for this quantum.
       let baseSeq := w.journal.nextSequence
       let mutEntries0 : List EventLogEntry :=
@@ -457,6 +719,8 @@ def applyGuestStep (w : WorldState) (step : GuestTapeStep) :
           frontierTicks := frontier'
           nodes := nodes'
           links := links'
+          blocks := blocks'
+          nineps := nineps'
           eventGraphState := egState'
           assertionEvaluator := assertEv'
           observableHistory := allObs
@@ -578,6 +842,34 @@ theorem worldReducer_rejects_unknown_effect_kind (w : WorldState) (step : GuestT
   unfold applyGuestStep
   simp only [hwin, hreg, ↓reduceIte, bind, Except.bind, hnoev, validateProposedEvents,
     hefs, validateProposedEffects, hunk]
+
+/-- **Fail-closed `NetLinkExec` propagation**: when emitting a frame on a
+configured link triggers a `NetLinkExec` error (for example, `tickOverflow`),
+`applyGuestStep` fails closed with `.netLinkError` rather than silently
+ignoring the device failure. -/
+theorem worldReducer_rejects_netlink_error (w : WorldState) (step : GuestTapeStep)
+    (node : WorldNodeState) (wl : WorldLinkState) (f : GuestEmittedFrame) (err : Crucible.Device.NetLinkExec.NetLinkError)
+    (hwin : ¬ step.reachedIcount > step.publishedCeiling)
+    (hreg : ¬ step.reachedIcount < step.beforeIcount)
+    (hnoev : step.proposedEvents = [])
+    (hnoef : step.faultEffects = [])
+    (hnode : w.nodes.find? (fun n => n.nodeId == step.nodeId) = some node)
+    (hcnt : node.counter = step.beforeIcount)
+    (hframes : step.emittedFrames = [f])
+    (hlink : w.links.find? (fun l => l.linkId == f.linkId) = some wl)
+    (hfail :
+      let atTicks := max w.frontierTicks ({ node with counter := step.reachedIcount }).logicalTime
+      let stream := w.rng.forkInDomain "netlink" f.linkId
+      let outFrame : Frame := { frameId := 0, emitIcount := atTicks, payload := f.payload }
+      wl.link.emitFromRng outFrame stream PastDeliveryPolicy.clampToFuture = .error err) :
+    applyGuestStep w step = .error (.netLinkError f.linkId (toString (repr err))) := by
+  unfold applyGuestStep
+  have hcntFalse : (node.counter != step.beforeIcount) = false := by
+    simp [hcnt]
+  simp only [hwin, hreg, ↓reduceIte, bind, Except.bind, hnoev, validateProposedEvents,
+    hnoef, validateProposedEffects, hnode, hcntFalse, Bool.false_eq_true,
+    List.filterMap_nil, hframes, processEmittedFrames, List.foldlM_cons,
+    hlink, List.isEmpty_nil, hfail]
 
 /-! ### Strict total order on `charListLt` & concurrent commit permutation invariance -/
 

@@ -57,25 +57,69 @@ type TestResult = Result<(), Box<dyn Error>>;
 
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn repo_root() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+fn repo_root() -> Option<PathBuf> {
+    let manifest = PathBuf::from(option_env!("CARGO_MANIFEST_DIR")?);
     manifest
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or(manifest)
+}
+
+fn vectors_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CRUCIBLE_VECTORS_DIR") {
+        let candidate = PathBuf::from(dir);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+
+    let runfiles = PathBuf::from("formal/crucible/vectors");
+    if runfiles.is_dir() {
+        return runfiles;
+    }
+
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        return Path::new(manifest).join("../../../formal/crucible/vectors");
+    }
+
+    runfiles
 }
 
 fn find_crucible_model_bin() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CRUCIBLE_MODEL") {
+    if let Some(path) = std::env::var_os("CRUCIBLE_MODEL") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    let local = repo_root().join("formal/crucible/.lake/build/bin/crucible-model");
-    local.is_file().then_some(local)
+
+    if let Some(root) = repo_root() {
+        let local = root.join("formal/crucible/.lake/build/bin/crucible-model");
+        if local.is_file() {
+            return Some(local);
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("crucible-model");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if std::env::var_os("CRUCIBLE_FORMAL_REQUIRE_MODEL")
+        .is_some_and(|value| value == "1" || value == "true")
+    {
+        panic!(
+            "CRUCIBLE_FORMAL_REQUIRE_MODEL is set, but `crucible-model` was not found via \
+             CRUCIBLE_MODEL, formal/crucible/.lake/build/bin/crucible-model, or PATH"
+        );
+    }
+
+    None
 }
 
 struct TempJsonFile {
@@ -121,7 +165,7 @@ fn run_crucible_model_signal_eval(
 }
 
 fn load_signal_eval_vectors() -> Result<Vec<Value>, Box<dyn Error>> {
-    let path = repo_root().join("formal/crucible/vectors/signal-eval.json");
+    let path = vectors_dir().join("signal-eval.json");
     let raw = fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)?;

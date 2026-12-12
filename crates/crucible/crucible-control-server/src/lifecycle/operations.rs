@@ -120,6 +120,23 @@ where
         self
     }
 
+    /// Installs a fail-closed initializer invoked on each newly constructed
+    /// session [`Engine`] before its actor begins executing.
+    ///
+    /// Any [`crucible_session::FormalOracleError`] returned by `initializer`
+    /// aborts session creation before the actor starts.
+    #[must_use]
+    pub fn with_engine_initializer(
+        mut self,
+        initializer: impl Fn(&mut Engine<L>) -> Result<(), crucible_session::FormalOracleError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.engine_initializer = Some(Box::new(initializer));
+        self
+    }
+
     /// Returns the number of live sessions in the registry.
     #[must_use]
     pub fn session_count(&self) -> usize {
@@ -220,12 +237,22 @@ where
             }
             return Err(LifecycleApiError::SessionLimitReached { limit });
         }
-        let engine = Engine::new(
+        let mut engine = Engine::new(
             prepared.configuration,
             prepared.graph,
             prepared.loop_instance,
         )
         .with_white_box_policies(prepared.white_box_policies);
+        if let Some(initializer) = self.engine_initializer.as_deref()
+            && let Err(error) = initializer(&mut engine)
+        {
+            if let Some(retention) = prepared.retention.as_ref() {
+                let _ = retention.destroyed();
+            }
+            return Err(LifecycleApiError::LoopFactory {
+                message: format!("formal oracle engine initialization failed: {error}"),
+            });
+        }
         let (sender, receiver) = mpsc::channel(self.mailbox_capacity);
         let actor = SessionActor::new(engine, receiver)
             .with_terminal_command_keepalive(self.retain_stopped_sessions);
@@ -437,11 +464,19 @@ where
         }
 
         let white_box_policies = self.white_box_policies_for_source(Some(&request.scenario));
-        let engine = Engine::from_recorded_checkpoint(graph, resumed_loop, request.checkpoint.id)
-            .map_err(|error| LifecycleApiError::ResumeCheckpoint {
-                message: error.to_string(),
-            })?
-            .with_white_box_policies(white_box_policies);
+        let mut engine =
+            Engine::from_recorded_checkpoint(graph, resumed_loop, request.checkpoint.id)
+                .map_err(|error| LifecycleApiError::ResumeCheckpoint {
+                    message: error.to_string(),
+                })?
+                .with_white_box_policies(white_box_policies);
+        if let Some(initializer) = self.engine_initializer.as_deref()
+            && let Err(error) = initializer(&mut engine)
+        {
+            return Err(LifecycleApiError::LoopFactory {
+                message: format!("formal oracle engine initialization failed: {error}"),
+            });
+        }
 
         let checkpoint = request.checkpoint.id;
         let configuration = configuration.id();
@@ -547,11 +582,19 @@ where
         let resumed_loop = build_loop().map_err(|error| LifecycleApiError::LoopFactory {
             message: error.to_string(),
         })?;
-        let engine = Engine::from_recorded_checkpoint(graph, resumed_loop, checkpoint.id)
+        let mut engine = Engine::from_recorded_checkpoint(graph, resumed_loop, checkpoint.id)
             .map_err(|error| LifecycleApiError::ResumeCheckpoint {
                 message: error.to_string(),
             })?
             .with_white_box_policies(self.white_box_policies_for_source(Some(&source)));
+        if let Some(initializer) = self.engine_initializer.as_deref()
+            && let Err(error) = initializer(&mut engine)
+        {
+            let _ = retention.destroyed();
+            return Err(LifecycleApiError::LoopFactory {
+                message: format!("formal oracle engine initialization failed: {error}"),
+            });
+        }
         let (sender, receiver) = mpsc::channel(self.mailbox_capacity);
         let actor = SessionActor::new(engine, receiver)
             .with_terminal_command_keepalive(self.retain_stopped_sessions);

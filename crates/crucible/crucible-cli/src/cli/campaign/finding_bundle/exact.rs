@@ -90,6 +90,14 @@ pub(super) fn replay_exact_finding(
     )
     .map_err(|error| backend_error(format!("finding replay resources are invalid: {error}")))?;
     let lifecycle_objects = load_lifecycle_objects(&capture)?;
+    let selected_index = match capture.selected_side() {
+        FindingProductionReplaySelectedSide::Observed
+        | FindingProductionReplaySelectedSide::Expected => 0,
+        FindingProductionReplaySelectedSide::Reproduced => 1,
+    };
+    let tape_out_path = std::env::var_os("CRUCIBLE_FINDING_GUEST_TAPE_OUT")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
 
     for (index, side) in capture.sides().iter().enumerate() {
         let mut lifecycle = lifecycle_config(
@@ -100,6 +108,13 @@ pub(super) fn replay_exact_finding(
             recipe,
             Arc::clone(&lifecycle_objects),
         )?;
+        let guest_tape_recorder = if index == selected_index && tape_out_path.is_some() {
+            let recorder = crucible_daemon::vm_lifecycle::GuestTapeRecorder::default();
+            lifecycle = lifecycle.with_guest_tape_sink(recorder.sink());
+            Some(recorder)
+        } else {
+            None
+        };
         if let Some(trace) = side.resolved_effect_trace() {
             let trace = crucible_engine::ResolvedEffectTrace::from_canonical_bytes(
                 trace,
@@ -135,13 +150,26 @@ pub(super) fn replay_exact_finding(
         let replay = run_guarded_default_campaign(request)
             .map_err(|error| backend_error(format!("fresh finding QEMU replay failed: {error}")))?;
         compare_side(side, &replay)?;
+        if let (Some(recorder), Some(tape_path)) = (guest_tape_recorder, tape_out_path.as_ref()) {
+            let recorded_steps = recorder.snapshot_tape().steps;
+            let header = crucible_daemon::vm_lifecycle::guest_tape_header_for_scenario(
+                "campaign-finding-signal-vm",
+                model.scenario_form(),
+            );
+            let tape =
+                crucible_daemon::vm_lifecycle::seal_live_guest_tape(header, &recorded_steps, 64)
+                    .map_err(|error| {
+                        backend_error(format!("seal live finding guest tape: {error}"))
+                    })?;
+            tape.write_to_path(tape_path).map_err(|error| {
+                backend_error(format!(
+                    "write live finding guest tape {}: {error}",
+                    tape_path.display()
+                ))
+            })?;
+        }
     }
 
-    let selected_index = match capture.selected_side() {
-        FindingProductionReplaySelectedSide::Observed
-        | FindingProductionReplaySelectedSide::Expected => 0,
-        FindingProductionReplaySelectedSide::Reproduced => 1,
-    };
     let selected = capture
         .sides()
         .get(selected_index)

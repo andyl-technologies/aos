@@ -185,6 +185,7 @@ impl ProductionVmLifecycleConfig {
             memory_budget: None,
             ram_page_store: None,
             formal_sink: None,
+            guest_tape_sink: None,
         }
     }
 
@@ -256,6 +257,25 @@ impl ProductionVmLifecycleConfig {
     #[must_use]
     pub fn with_formal_sink(mut self, sink: Arc<dyn crucible_engine::FormalEventSink>) -> Self {
         self.formal_sink = Some(sink);
+        self
+    }
+
+    /// Returns the optional observation-only [`GuestTapeSink`]
+    /// attached to this lifecycle, when configured.
+    #[must_use]
+    pub const fn guest_tape_sink(&self) -> Option<&Arc<dyn crucible_engine::GuestTapeSink>> {
+        self.guest_tape_sink.as_ref()
+    }
+
+    /// Attaches an observation-only [`GuestTapeSink`]
+    /// for zero-perturbation `crucible.guest-tape.v1` recording.
+    ///
+    /// Guest-tape sinks sit strictly at the observation edge: every callback is
+    /// isolated with `catch_unwind` and never enters `RunArena`, `StateRootV0`,
+    /// or QEMU launch arguments.
+    #[must_use]
+    pub fn with_guest_tape_sink(mut self, sink: Arc<dyn crucible_engine::GuestTapeSink>) -> Self {
+        self.guest_tape_sink = Some(sink);
         self
     }
 

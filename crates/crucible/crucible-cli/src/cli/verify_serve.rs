@@ -237,6 +237,7 @@ pub(super) fn verify_run_invocation_plan(
             ),
         ],
         invalid_scenario_exit_code: CliError::InvalidScenario(String::new()).exit_code(),
+        formal_oracle: FormalOracleArgs::default(),
     }
 }
 
@@ -464,17 +465,36 @@ fn validate_remote_resume_replay_closure(
 }
 
 #[cfg(any(test, feature = "test-double"))]
-pub(super) async fn run_local_double_workflow_async(
-    run_plan: &RunInvocationPlan,
-    _ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
-    interactive_commands: &[SessionCommandKind],
-) -> Result<RunWorkflowReport, CliError> {
-    let control_plane = LifecycleControlPlane::new(
+fn build_local_double_control_plane(
+    formal_oracle: &FormalOracleArgs,
+) -> Result<
+    LifecycleControlPlane<
+        QuiescentLifecycleLoop,
+        crucible_control_server::LifecycleLoopFactory<QuiescentLifecycleLoop>,
+    >,
+    CliError,
+> {
+    let mut control_plane = LifecycleControlPlane::new(
         "crucible-cli-double",
         Vec::new(),
         |_scenario: &crucible_engine::ScenarioDef, _seed| QuiescentLifecycleLoop::new(),
     )
     .with_terminal_session_retention(true);
+    if formal_oracle.is_active() {
+        let resolved = Arc::new(formal_oracle.spawn_and_resolve()?);
+        control_plane = control_plane
+            .with_engine_initializer(move |engine| resolved.attach_to_engine(engine, None));
+    }
+    Ok(control_plane)
+}
+
+#[cfg(any(test, feature = "test-double"))]
+pub(super) async fn run_local_double_workflow_async(
+    run_plan: &RunInvocationPlan,
+    _ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
+    interactive_commands: &[SessionCommandKind],
+) -> Result<RunWorkflowReport, CliError> {
+    let control_plane = build_local_double_control_plane(&run_plan.formal_oracle)?;
     let client = InProcessLifecycleClient::new(control_plane);
     run_control_client_workflow_async(&client, run_plan, interactive_commands).await
 }
@@ -484,12 +504,7 @@ pub(super) async fn run_local_double_workflow_stdin_async(
     run_plan: &RunInvocationPlan,
     _ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
 ) -> Result<RunWorkflowReport, CliError> {
-    let control_plane = LifecycleControlPlane::new(
-        "crucible-cli-double",
-        Vec::new(),
-        |_scenario: &crucible_engine::ScenarioDef, _seed| QuiescentLifecycleLoop::new(),
-    )
-    .with_terminal_session_retention(true);
+    let control_plane = build_local_double_control_plane(&run_plan.formal_oracle)?;
     let client = InProcessLifecycleClient::new(control_plane);
     run_control_client_workflow_stdin_async(&client, run_plan, false, false).await
 }

@@ -419,22 +419,11 @@ def NINEP_OP_KINDS : List String :=
   ["version", "attach", "walk", "lopen", "lcreate", "read", "write", "clunk",
    "getattr", "setattr", "readdir", "mkdir", "unlinkat", "renameat", "fsync", "statfs"]
 
-/-- One guest-submitted block operation recorded in a `GuestStepRecord`. -/
-structure GuestBlockOp where
-  opKind : String
-  offset : UInt64 := 0
-  length : UInt32 := 0
-  data : ByteArray := ByteArray.empty
-  fua : Bool := false
-  deriving BEq
+/-- Re-export of `WorldReducer.GuestBlockOp` for `crucible.guest-tape.v1` step records. -/
+abbrev GuestBlockOp := Crucible.Engine.Scheduler.WorldReducer.GuestBlockOp
 
-/-- One guest-submitted 9P operation recorded in a `GuestStepRecord`. -/
-structure GuestNinepOp where
-  opKind : String
-  path : String := ""
-  offset : UInt64 := 0
-  data : ByteArray := ByteArray.empty
-  deriving BEq
+/-- Re-export of `WorldReducer.GuestNinepOp` for `crucible.guest-tape.v1` step records. -/
+abbrev GuestNinepOp := Crucible.Engine.Scheduler.WorldReducer.GuestNinepOp
 
 /-- Expected digest/offset checkpoint for differential comparison (any present
 field is checked byte-for-byte; any 1-byte mismatch fails closed). -/
@@ -710,6 +699,15 @@ def reducerErrorToDivergence (quantumIndex : UInt64) : WorldReducerError → Div
   | .invalidEffectAdapter k reason =>
     { quantumIndex, subsystem := "fault_catalog", field := "effect_adapter",
       expected := "valid adapter action", actual := s!"{k}: {reason}" }
+  | .netLinkError linkId reason =>
+    { quantumIndex, subsystem := "device_netlink", field := "tx_frames",
+      expected := "valid netlink delivery", actual := s!"{linkId}: {reason}" }
+  | .blockDeviceError devId reason =>
+    { quantumIndex, subsystem := "device_block", field := "block_ops",
+      expected := "valid block execution", actual := s!"{devId}: {reason}" }
+  | .ninepDeviceError devId reason =>
+    { quantumIndex, subsystem := "device_ninep", field := "ninep_ops",
+      expected := "valid 9P execution", actual := s!"{devId}: {reason}" }
   | .journalError msg =>
     { quantumIndex, subsystem := "run_journal", field := "journal",
       expected := "valid journal append", actual := msg }
@@ -747,7 +745,11 @@ def evalTapeStep
             proposedEvents := step.events
             emittedFrames := step.txFrames
             faultEffects := step.faultEffects
-            consoleOutput := step.consoleOutput }
+            consoleOutput := step.consoleOutput
+            blockOps := step.blockOps
+            ninepOps := step.ninepOps
+            physicalStop := some step.physicalStop
+            runSeq := some step.runSeq }
         match applyGuestStep w reducerStep with
         | .error err => .error (reducerErrorToDivergence step.quantumIndex err)
         | .ok res =>

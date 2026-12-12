@@ -4,7 +4,11 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::planner_service::*;
-use crate::{CampaignPolicyId, CampaignViewId, GuidanceEvidence, PlannerEngineId};
+use crate::{
+    AdversarialSeed, BranchEdgeId, CampaignLineage, CampaignPolicyId, CampaignViewId,
+    GuidanceEvidence, GuidedBranchCandidate, GuidedBranchRanker, GuidedRankingConfig,
+    OracleGuidance, PlannerEngineId, SemanticCoverageObservation, SemanticCoverageTracker,
+};
 
 use super::{ENGINE_NAME, ENGINE_PROTOCOL_VERSION, POLICY_ARTIFACT_ABI_VERSION};
 
@@ -498,5 +502,315 @@ impl Canonical for PuctCarriedCandidate {
         Ok(Self {
             guidance: crate::PlannerCandidateGuidance::decode(decoder)?,
         })
+    }
+}
+
+/// Pure PUCT planner augmented with deterministic Lean formal-oracle guidance,
+/// semantic coverage tracking, soft/hard abstract deduplication, and
+/// adversarial seed prioritization.
+///
+/// When no oracle guidance or adversarial seeds are registered, [`PurePlannerEngine::plan`]
+/// delegates directly to [`CanonicalPuctPlanner`] so unguided runs remain
+/// bit-identical.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FormalGuidedPuctPlanner {
+    ranker: GuidedBranchRanker,
+    coverage: SemanticCoverageTracker,
+    guidance_by_edge: BTreeMap<BranchEdgeId, OracleGuidance>,
+    adversarial_seeds: Vec<AdversarialSeed>,
+}
+
+impl FormalGuidedPuctPlanner {
+    /// Creates a guided PUCT planner with the supplied integer ranking and
+    /// deduplication configuration.
+    #[must_use]
+    pub fn new(config: GuidedRankingConfig) -> Self {
+        Self {
+            ranker: GuidedBranchRanker::new(config),
+            coverage: SemanticCoverageTracker::new(),
+            guidance_by_edge: BTreeMap::new(),
+            adversarial_seeds: Vec::new(),
+        }
+    }
+
+    /// Creates a guided PUCT planner configured from `lineage`'s pinned formal
+    /// oracle deduplication policy (defaulting to soft deduplication when
+    /// `lineage` has no formal-oracle pin).
+    #[must_use]
+    pub fn from_lineage(lineage: &CampaignLineage) -> Self {
+        let config = GuidedRankingConfig::from_lineage(lineage).unwrap_or_default();
+        Self::new(config)
+    }
+
+    /// Attaches oracle-exported adversarial seeds to this planner.
+    #[must_use]
+    pub fn with_adversarial_seeds(mut self, seeds: Vec<AdversarialSeed>) -> Self {
+        self.adversarial_seeds = seeds;
+        self
+    }
+
+    /// Replaces the planner's active adversarial seeds.
+    pub fn set_adversarial_seeds(&mut self, seeds: Vec<AdversarialSeed>) {
+        self.adversarial_seeds = seeds;
+    }
+
+    /// Records an observed [`OracleGuidance`] transition for `edge` into the
+    /// planner's [`SemanticCoverageTracker`] and associates that guidance with
+    /// `edge` for subsequent candidate ranking.
+    pub fn observe_guidance(
+        &mut self,
+        edge: BranchEdgeId,
+        guidance: OracleGuidance,
+    ) -> SemanticCoverageObservation {
+        let observation = self.coverage.observe(&guidance);
+        self.guidance_by_edge.insert(edge, guidance);
+        observation
+    }
+
+    /// Associates candidate [`OracleGuidance`] with `edge` without recording a
+    /// completed visit in [`SemanticCoverageTracker`].
+    ///
+    /// Use this when frontier candidates carry guidance derived before their
+    /// branch is expanded so prior visit counts reflect only explored states.
+    pub fn register_edge_guidance(&mut self, edge: BranchEdgeId, guidance: OracleGuidance) {
+        self.guidance_by_edge.insert(edge, guidance);
+    }
+
+    /// Returns the active deterministic [`GuidedBranchRanker`].
+    #[must_use]
+    pub const fn ranker(&self) -> &GuidedBranchRanker {
+        &self.ranker
+    }
+
+    /// Returns the grow-only [`SemanticCoverageTracker`].
+    #[must_use]
+    pub const fn coverage(&self) -> &SemanticCoverageTracker {
+        &self.coverage
+    }
+
+    /// Returns the per-edge [`OracleGuidance`] table.
+    #[must_use]
+    pub const fn guidance_by_edge(&self) -> &BTreeMap<BranchEdgeId, OracleGuidance> {
+        &self.guidance_by_edge
+    }
+
+    /// Returns the active oracle-exported [`AdversarialSeed`] slice.
+    #[must_use]
+    pub fn adversarial_seeds(&self) -> &[AdversarialSeed] {
+        &self.adversarial_seeds
+    }
+
+    fn build_guided_candidate(
+        &self,
+        guidance: &crate::PlannerCandidateGuidance,
+        score: crate::PuctScore,
+    ) -> GuidedBranchCandidate {
+        let oracle_guidance = self.guidance_by_edge.get(&guidance.edge());
+        let (prior_abstract_visits, is_novel_semantic_transition) = match oracle_guidance {
+            Some(entry) => (
+                self.coverage.state_visits(&entry.abstract_state_key),
+                self.coverage.is_novel_transition(entry),
+            ),
+            None => (0, false),
+        };
+        GuidedBranchCandidate {
+            configuration_id: ConfigurationId::from_hash(guidance.edge().as_hash()),
+            branch_label: candidates::guided_candidate_label(guidance),
+            puct: score,
+            guidance: oracle_guidance.cloned(),
+            prior_abstract_visits,
+            is_novel_semantic_transition,
+            explicit_seed_id: None,
+        }
+    }
+}
+
+impl PurePlannerEngine for FormalGuidedPuctPlanner {
+    type Error = CampaignCodecError;
+
+    fn plan(&mut self, request: &PlannerRequest) -> Result<PlannerEngineOutput, Self::Error> {
+        if self.guidance_by_edge.is_empty() && self.adversarial_seeds.is_empty() {
+            return CanonicalPuctPlanner.plan(request);
+        }
+
+        let expected_engine_id = request.engine().id()?;
+        if !CanonicalPuctPlanner::supports_descriptor(request.engine())?
+            || request.invocation().engine() != expected_engine_id
+            || request.planner_state().engine() != expected_engine_id
+        {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "canonical PUCT planner engine basis mismatch",
+            });
+        }
+
+        let view = request.invocation().input_view();
+        let policy_id = request.invocation().policy();
+        let page = request.invocation().scan_page();
+        let prior = CanonicalPuctPlanner::decode_state(request)?;
+        let mut budget_blocked = prior.input_view == Some(view)
+            && prior.policy == Some(policy_id)
+            && prior.budget_blocked;
+        let prior_best = if prior.input_view == Some(view) && prior.policy == Some(policy_id) {
+            if prior.best.as_ref().is_some_and(|candidate| {
+                page.after()
+                    .is_none_or(|after| candidate.guidance.position() > after)
+            }) {
+                return Err(CampaignCodecError::InvalidValue {
+                    reason: "canonical PUCT planner state exceeds the scan cursor",
+                });
+            }
+            if let Some(candidate) = &prior.best {
+                candidate
+                    .guidance
+                    .score_for_policy(request.policy(), view)?;
+            }
+            prior.best
+        } else {
+            None
+        };
+
+        let mut candidates_by_label: BTreeMap<String, PuctCarriedCandidate> = BTreeMap::new();
+        let mut guided_candidates = Vec::new();
+        if let Some(carried) = prior_best {
+            let score = carried.guidance.score_for_policy(request.policy(), view)?;
+            let guided = self.build_guided_candidate(&carried.guidance, score);
+            candidates_by_label.insert(guided.branch_label.clone(), carried);
+            guided_candidates.push(guided);
+        }
+
+        let inputs = request.input_bundle().candidate_inputs(request)?;
+        let mut offered_on_page = 0_u64;
+        for input in inputs.into_values() {
+            if input
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !budget.request_can_issue())
+            {
+                continue;
+            }
+            if input
+                .budget
+                .as_ref()
+                .is_some_and(|budget| !budget.can_issue())
+            {
+                budget_blocked = true;
+                continue;
+            }
+            let (Some(offer), Some(guidance)) = (input.offer, input.guidance) else {
+                continue;
+            };
+            offered_on_page =
+                offered_on_page
+                    .checked_add(1)
+                    .ok_or(CampaignCodecError::LimitExceeded {
+                        limit: "canonical-puct-planner-eligible-count",
+                    })?;
+            let score = guidance.validate_for(&offer, request.policy(), view)?;
+            let guided = self.build_guided_candidate(&guidance, score);
+            candidates_by_label.insert(
+                guided.branch_label.clone(),
+                PuctCarriedCandidate { guidance },
+            );
+            guided_candidates.push(guided);
+        }
+
+        let report = self.ranker.rank(
+            *request.input_view(),
+            &guided_candidates,
+            &self.adversarial_seeds,
+        );
+        let winning_branch = report.ranked.first();
+        let best = winning_branch
+            .and_then(|winner| candidates_by_label.get(&winner.branch_label))
+            .cloned();
+
+        let fuel = u64::try_from(page.positions().len())
+            .ok()
+            .and_then(|positions| positions.checked_add(1))
+            .ok_or(CampaignCodecError::LimitExceeded {
+                limit: "canonical-puct-planner-fuel",
+            })?;
+        if fuel > request.invocation().budget().fuel() {
+            return Err(CampaignCodecError::LimitExceeded {
+                limit: "canonical-puct-planner-fuel",
+            });
+        }
+        let invocation = request.invocation_id()?;
+        let (next_best, proposal_count, disposition) = if page.complete() {
+            match best {
+                Some(candidate) => {
+                    let proposal = candidate.to_proposal(request, invocation)?;
+                    let selected = candidate.guidance.position();
+                    (
+                        Some(candidate),
+                        1,
+                        PlannerProposalDisposition::Issue {
+                            selected,
+                            branch_requests: Vec::new(),
+                            proposals: vec![proposal],
+                        },
+                    )
+                }
+                None => (None, 0, PlannerProposalDisposition::NoWork),
+            }
+        } else {
+            (
+                best,
+                0,
+                PlannerProposalDisposition::ContinueScan {
+                    cursor: crate::PlanningScanCursor::new(view, page.last()),
+                },
+            )
+        };
+        let next_state = CanonicalPuctPlanner::encode_state(
+            expected_engine_id,
+            &CanonicalPuctPlannerState {
+                schema_version: PUCT_STATE_SCHEMA_VERSION,
+                input_view: Some(view),
+                policy: Some(policy_id),
+                best: next_best.clone(),
+                budget_blocked,
+            },
+        )?;
+        let explanation =
+            puct_explanation(offered_on_page, next_best.as_ref(), request.policy(), view)?;
+        let mut terms = explanation.terms_micros().clone();
+        terms.insert("budget-blocked".to_owned(), i64::from(budget_blocked));
+        if let Some(winner) = winning_branch {
+            terms.insert(
+                "formal-guided-total-micros".to_owned(),
+                winner.total_score_micros,
+            );
+            terms.insert(
+                "formal-semantic-novelty-micros".to_owned(),
+                guidance_i64(winner.semantic_novelty_bonus_micros)?,
+            );
+            terms.insert(
+                "formal-margin-urgency-micros".to_owned(),
+                guidance_i64(winner.margin_urgency_bonus_micros)?,
+            );
+            terms.insert(
+                "formal-dedup-penalty-micros".to_owned(),
+                guidance_i64(winner.dedup_penalty_micros)?,
+            );
+            terms.insert(
+                "formal-anchor-priority".to_owned(),
+                i64::from(winner.anchor_score.to_anchor_priority()),
+            );
+        }
+        let explanation = GuidanceEvidence::new(terms)?;
+        Ok(PlannerEngineOutput::new(PlannerStepProposal::new(
+            invocation,
+            next_state,
+            PlanningUsage {
+                branch_requests: 0,
+                proposals: proposal_count,
+                input_objects: page.input_objects(),
+                input_bytes: page.input_bytes(),
+                fuel,
+            },
+            explanation,
+            disposition,
+        )?))
     }
 }

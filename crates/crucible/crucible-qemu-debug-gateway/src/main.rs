@@ -19,16 +19,18 @@
 
 use std::collections::VecDeque;
 use std::env;
-use std::io::{self, Read, Write};
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufWriter, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use crucible_qemu_debug_gateway::{
-    BackendGeneration, DebugGateway, QemuRspEndpoint, RspDisposition, RspSessionState,
-    RspStreamDecoder, RspUnit, classify_rsp_packet,
+    BackendGeneration, DebugGateway, DebugGatewaySwapObservation, DebugGatewaySwapObserver,
+    DebugGatewaySwapPhase, QemuRspEndpoint, RspDisposition, RspSessionState, RspStreamDecoder,
+    RspUnit, classify_rsp_packet,
 };
 use crucible_qemu_protocol::debug_gateway::{
     DEBUG_GATEWAY_HEADER_LEN, DEBUG_GATEWAY_MAX_PAYLOAD, DebugGatewayBackendIdentity,
@@ -69,6 +71,32 @@ struct GatewayProcess {
     scheduler_response_pending: Option<Vec<u8>>,
     scheduler_lease_active: bool,
     gdb_scheduler_run_active: Option<u32>,
+    formal_gateway_id: String,
+    formal_observer: Option<DebugGatewaySwapObserver>,
+}
+
+fn formal_trace_observer_from_env() -> Option<DebugGatewaySwapObserver> {
+    let path = env::var_os("CRUCIBLE_CONTROL_SESSION_FORMAL_TRACE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent).ok()?;
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .ok()?;
+    let writer = Arc::new(Mutex::new(BufWriter::new(file)));
+    Some(Arc::new(move |observation: DebugGatewaySwapObservation| {
+        let line = observation.to_formal_trace_json();
+        let mut guard = writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.write_all(line.as_bytes());
+        let _ = guard.write_all(b"\n");
+        let _ = guard.flush();
+    }))
 }
 
 const QEMU_RSP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -98,6 +126,8 @@ impl GatewayProcess {
             scheduler_response_pending: None,
             scheduler_lease_active: false,
             gdb_scheduler_run_active: None,
+            formal_gateway_id: format!("debug-gateway-{}", std::process::id()),
+            formal_observer: formal_trace_observer_from_env(),
         }
     }
 
@@ -134,10 +164,27 @@ impl GatewayProcess {
                         "prepared backend debugger state is stale; prepare it again",
                     ));
                 }
-                self.model
-                    .commit_backend(generation)
+                let replaced = self
+                    .model
+                    .commit_backend_observed(
+                        generation,
+                        &self.formal_gateway_id,
+                        self.formal_observer.as_ref(),
+                    )
                     .map_err(|error| error.to_string())?;
                 self.active = Some((generation, stream));
+                if let Some(old) = replaced
+                    && let Some(observer) = self.formal_observer.as_ref()
+                {
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        observer(DebugGatewaySwapObservation {
+                            gateway_id: self.formal_gateway_id.clone(),
+                            phase: DebugGatewaySwapPhase::ReleaseOld,
+                            generation: old.generation.0,
+                            atomic: true,
+                        });
+                    }));
+                }
                 self.branch_guest_write_enabled = false;
                 self.operator_admission_paused = false;
                 self.replacement_epoch = self.replacement_epoch.saturating_add(1);
@@ -146,7 +193,11 @@ impl GatewayProcess {
             DebugGatewayMessageKind::BackendAbort => {
                 let generation = generation_payload(&frame.payload)?;
                 self.model
-                    .abort_backend(generation)
+                    .abort_backend_observed(
+                        generation,
+                        &self.formal_gateway_id,
+                        self.formal_observer.as_ref(),
+                    )
                     .map_err(|error| error.to_string())?;
                 self.prepared = None;
                 self.operator_admission_paused = false;
@@ -518,7 +569,11 @@ fn prepare_backend(
             }
             let prepared = gateway
                 .model
-                .prepare_backend(endpoint.clone())
+                .prepare_backend_observed(
+                    endpoint.clone(),
+                    &gateway.formal_gateway_id,
+                    gateway.formal_observer.as_ref(),
+                )
                 .map_err(|error| error.to_string())?;
             gateway.prepared = Some((prepared.generation, stream, gateway.rsp_state_epoch));
             gateway.operator_admission_paused = true;

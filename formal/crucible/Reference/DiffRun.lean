@@ -481,7 +481,8 @@ private def parseGuestStepRecord (defaultIdx : Nat) (j : Json) : Except String G
       physicalStop, txFrames, blockOps, ninepOps, events, faultEffects, consoleOutput
       schedulerBytes := schedBytes, expectedCheckpoint }
 
-private def parseGuestTape (j : Json) : Except String GuestTape := do
+/-- Parses a `crucible.guest-tape.v1` JSON document into a `GuestTape`. -/
+def parseGuestTape (j : Json) : Except String GuestTape := do
   let schema := fieldOr String j "schema" ""
   let world ← match fieldOptObj j "world" with
     | some wj => parseWorldState wj
@@ -497,7 +498,8 @@ private def parseGuestTape (j : Json) : Except String GuestTape := do
   let expectedFinal := (fieldOptObj j "expected_final").map parseExpectedSnapshot
   .ok { schema, world, stateRootConfig := srCfg, steps, expectedFinal }
 
-private def parseDiffRunMode (s : String) : Except String DiffRunMode :=
+/-- Parses a `DiffRunMode` name (`verify_checkpoints`, `verify_every_quantum`, or `bisect`). -/
+def parseDiffRunMode (s : String) : Except String DiffRunMode :=
   match s with
   | "verify_checkpoints" | "verify-checkpoints" => .ok .verifyCheckpoints
   | "verify_every_quantum" | "verify-every-quantum" => .ok .verifyEveryQuantum

@@ -1467,4 +1467,48 @@ mod tests {
         ));
         Ok(())
     }
+
+    #[test]
+    fn read_ndjson_frame_rejects_oversized_line_without_reading_past_limit() {
+        struct CountingRepeatBufReader {
+            chunk: [u8; 8192],
+            bytes_consumed: usize,
+        }
+
+        impl Read for CountingRepeatBufReader {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                let n = buf.len().min(self.chunk.len());
+                buf[..n].copy_from_slice(&self.chunk[..n]);
+                self.bytes_consumed += n;
+                Ok(n)
+            }
+        }
+
+        impl BufRead for CountingRepeatBufReader {
+            fn fill_buf(&mut self) -> io::Result<&[u8]> {
+                Ok(&self.chunk)
+            }
+
+            fn consume(&mut self, amt: usize) {
+                self.bytes_consumed += amt;
+            }
+        }
+
+        let mut reader = CountingRepeatBufReader {
+            chunk: [b'a'; 8192],
+            bytes_consumed: 0,
+        };
+        let error = match read_ndjson_frame(&mut reader) {
+            Ok(other) => panic!("oversized unterminated NDJSON line must fail, got {other:?}"),
+            Err(error) => error,
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(
+            reader.bytes_consumed <= MAX_ORACLE_FRAME_BYTES + 1,
+            "read_ndjson_frame read {} bytes, exceeding bounded cap {}",
+            reader.bytes_consumed,
+            MAX_ORACLE_FRAME_BYTES + 1
+        );
+        assert_eq!(reader.bytes_consumed, MAX_ORACLE_FRAME_BYTES + 1);
+    }
 }

@@ -20,7 +20,10 @@
 //! ```
 
 use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Write};
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::Path;
 use std::str::FromStr;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -1070,10 +1073,16 @@ pub struct FormalSinkSlot {
 impl fmt::Debug for FormalSinkSlot {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.sink {
-            Some(sink) => f
-                .debug_struct("FormalSinkSlot")
-                .field("mask", &sink.channel_mask())
-                .finish(),
+            Some(sink) => match catch_unwind(AssertUnwindSafe(|| sink.channel_mask())) {
+                Ok(mask) => f
+                    .debug_struct("FormalSinkSlot")
+                    .field("mask", &mask)
+                    .finish(),
+                Err(_) => f
+                    .debug_struct("FormalSinkSlot")
+                    .field("mask", &"<panicked>")
+                    .finish(),
+            },
             None => f.write_str("FormalSinkSlot(None)"),
         }
     }
@@ -1098,26 +1107,33 @@ impl FormalSinkSlot {
     }
 
     /// Reports whether a sink is attached and enables `channel`.
+    ///
+    /// Isolates any panic raised by the sink's `channel_mask` implementation
+    /// and returns `false` so observer failures never perturb simulation state.
     #[inline]
     #[must_use]
     pub fn is_enabled(&self, channel: TraceChannel) -> bool {
-        self.sink
-            .as_ref()
-            .is_some_and(|sink| sink.channel_mask().contains(channel))
+        self.sink.as_ref().is_some_and(|sink| {
+            catch_unwind(AssertUnwindSafe(|| sink.channel_mask().contains(channel)))
+                .unwrap_or(false)
+        })
     }
 
     /// Emits a lazily constructed [`FormalTraceEvent`] if a sink is attached
-    /// and enables `channel`, isolating any sink panic via `catch_unwind`.
+    /// and enables `channel`, isolating any panic in `channel_mask`, `make`,
+    /// or `record` via `catch_unwind`.
     #[inline]
     pub fn emit(&self, channel: TraceChannel, make: impl FnOnce() -> FormalTraceEvent) {
         let Some(sink) = &self.sink else {
             return;
         };
-        if !sink.channel_mask().contains(channel) {
-            return;
-        }
-        let event = make();
-        let _ = catch_unwind(AssertUnwindSafe(|| sink.record(event)));
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            if !sink.channel_mask().contains(channel) {
+                return;
+            }
+            let event = make();
+            sink.record(event);
+        }));
     }
 }
 
@@ -1247,6 +1263,73 @@ impl FormalEventSink for VecFormalEventSink {
         }
         let mut guard = self.events.lock().unwrap_or_else(PoisonError::into_inner);
         guard.push(event);
+    }
+}
+
+/// Append-only NDJSON file [`FormalEventSink`] for zero-perturbation live
+/// trace capture across processes and daemon restarts.
+///
+/// Observer I/O failures are ignored silently after construction so filesystem
+/// errors can never alter simulation determinism or control-plane behavior.
+#[derive(Debug)]
+pub struct FileFormalEventSink {
+    mask: TraceChannelMask,
+    writer: Mutex<BufWriter<File>>,
+}
+
+impl FileFormalEventSink {
+    /// Opens or creates `path` in append mode and returns a channel-filtered
+    /// NDJSON sink.
+    ///
+    /// Creates any missing non-empty parent directories before opening the
+    /// target file.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`io::Error`] if parent directory creation or opening `path` in
+    /// append mode fails.
+    pub fn open_append(path: impl AsRef<Path>, mask: TraceChannelMask) -> io::Result<Self> {
+        let path = path.as_ref();
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        let file = OpenOptions::new().create(true).append(true).open(path)?;
+        Ok(Self {
+            mask,
+            writer: Mutex::new(BufWriter::new(file)),
+        })
+    }
+
+    /// Constructs a [`FileFormalEventSink`] when environment variable `var` is
+    /// set to a non-empty path and can be opened for append.
+    ///
+    /// Returns `None` if `var` is unset, empty, or cannot be opened, ensuring
+    /// observer configuration never fails or perturbs caller execution.
+    #[must_use]
+    pub fn from_env_path(var: &str, mask: TraceChannelMask) -> Option<Arc<Self>> {
+        let path = std::env::var_os(var).filter(|value| !value.is_empty())?;
+        Self::open_append(path, mask).ok().map(Arc::new)
+    }
+}
+
+impl FormalEventSink for FileFormalEventSink {
+    fn channel_mask(&self) -> TraceChannelMask {
+        self.mask
+    }
+
+    fn record(&self, event: FormalTraceEvent) {
+        if !self.mask.contains(event.channel()) {
+            return;
+        }
+        let Ok(line) = serde_json::to_string(&event) else {
+            return;
+        };
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        let _ = guard.write_all(line.as_bytes());
+        let _ = guard.write_all(b"\n");
+        let _ = guard.flush();
     }
 }
 
@@ -2268,6 +2351,113 @@ mod tests {
         let decoded_campaign: FormalTraceEvent =
             serde_json::from_str(&campaign_obs.to_formal_trace_json()?)?;
         assert_eq!(decoded_campaign, cases[5].0);
+        Ok(())
+    }
+
+    #[test]
+    fn formal_sink_slot_isolates_panics_in_mask_constructor_and_record() {
+        struct PanicMaskSink;
+        impl FormalEventSink for PanicMaskSink {
+            fn channel_mask(&self) -> TraceChannelMask {
+                panic!("channel_mask boom")
+            }
+
+            fn record(&self, _event: FormalTraceEvent) {}
+        }
+
+        struct PanicRecordSink;
+        impl FormalEventSink for PanicRecordSink {
+            fn channel_mask(&self) -> TraceChannelMask {
+                TraceChannelMask::ALL
+            }
+
+            fn record(&self, _event: FormalTraceEvent) {
+                panic!("record boom")
+            }
+        }
+
+        let mut mask_slot = FormalSinkSlot::none();
+        mask_slot.set(Some(Arc::new(PanicMaskSink)));
+        assert!(!mask_slot.is_enabled(TraceChannel::LIFECYCLE));
+        assert!(format!("{mask_slot:?}").contains("<panicked>"));
+        mask_slot.emit(TraceChannel::LIFECYCLE, || {
+            panic!("make must not run after panicking channel_mask")
+        });
+
+        let mut make_slot = FormalSinkSlot::none();
+        make_slot.set(Some(Arc::new(VecFormalEventSink::all())));
+        make_slot.emit(TraceChannel::LIFECYCLE, || panic!("make boom"));
+
+        let mut record_slot = FormalSinkSlot::none();
+        record_slot.set(Some(Arc::new(PanicRecordSink)));
+        record_slot.emit(TraceChannel::LIFECYCLE, || {
+            FormalTraceEvent::SessionLifecycleTransition {
+                session_id: String::from("session/panic"),
+                from_state: String::from("loaded"),
+                to_state: String::from("paused"),
+                read_only: false,
+            }
+        });
+    }
+
+    #[test]
+    fn file_formal_event_sink_appends_filtered_ndjson_and_handles_missing_env() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "crucible-formal-trace-file-sink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("nested/live-trace.ndjson");
+
+        let sink_a = FileFormalEventSink::open_append(&path, TraceChannel::LIFECYCLE.mask())?;
+        sink_a.record(FormalTraceEvent::SessionLifecycleTransition {
+            session_id: String::from("s-1"),
+            from_state: String::from("loaded"),
+            to_state: String::from("paused"),
+            read_only: false,
+        });
+        // Channel outside mask must be ignored.
+        sink_a.record(FormalTraceEvent::RamPagingPass {
+            node_id: String::from("node-a"),
+            paused: true,
+            backing_written: true,
+            evicted_pages: 4,
+            resident_pages: 0,
+        });
+        drop(sink_a);
+
+        // Reopening appends without truncating earlier lines.
+        let sink_b = FileFormalEventSink::open_append(&path, TraceChannel::LIFECYCLE.mask())?;
+        sink_b.record(FormalTraceEvent::SessionLifecycleTransition {
+            session_id: String::from("s-1"),
+            from_state: String::from("paused"),
+            to_state: String::from("stopped"),
+            read_only: false,
+        });
+        drop(sink_b);
+
+        let lines: Vec<FormalTraceEvent> = fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<Result<_, _>>()?;
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(lines.len(), 2);
+        assert!(matches!(
+            &lines[0],
+            FormalTraceEvent::SessionLifecycleTransition { to_state, .. } if to_state == "paused"
+        ));
+        assert!(matches!(
+            &lines[1],
+            FormalTraceEvent::SessionLifecycleTransition { to_state, .. } if to_state == "stopped"
+        ));
+
+        assert!(
+            FileFormalEventSink::from_env_path(
+                "CRUCIBLE_TEST_DEFINITELY_UNSET_FORMAL_TRACE_PATH",
+                TraceChannel::LIFECYCLE.mask(),
+            )
+            .is_none()
+        );
         Ok(())
     }
 }

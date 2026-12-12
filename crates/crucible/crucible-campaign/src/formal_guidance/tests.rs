@@ -12,9 +12,19 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::{
-    CampaignLineage, CampaignPolicyId, CampaignRoots, CampaignSnapshot, ConfigurationArtifactId,
-    CoverageProjection, MerkleMap, PuctEdgeStatistics, PuctPolicy, ScenarioArtifactId,
-    ScenarioDefId, test_budget_ledger_id,
+    BranchBudget, BranchEdgeId, BranchEdgeVisitStatistics, BranchPointId, BranchPuctProjection,
+    BranchRequest, BranchRequestCause, CampaignCommandId, CampaignLineage, CampaignMode,
+    CampaignPlanningBundle, CampaignPolicy, CampaignPolicyId, CampaignRecordKind, CampaignRoots,
+    CampaignSeed, CampaignSnapshot, CampaignSnapshotId, CandidateGeneratorAlgorithm,
+    CandidateGeneratorSpec, CandidateSource, CanonicalPuctPlanner, ChoiceDomain, ChoiceDomainId,
+    ChoiceDomainSemanticId, ChoiceOpportunityId, ChoicePolicy, ChoiceValue,
+    ConfigurationArtifactId, ContinuationProjection, ContinuationState, CoverageProjection,
+    ExactRational, ExplorerPolicy, FairnessPolicy, FormalGuidedPuctPlanner, IntegerDomain,
+    IntegerRepresentation, IntegerValue, MerkleMap, ObjectEnvelope, PlannerCandidateBudget,
+    PlannerCandidateGuidance, PlannerInvocation, PlannerProposalDisposition, PlannerRequest,
+    PlanningBudget, PlanningScanPage, PlanningScanPosition, ProgressiveWideningPolicy, Proposal,
+    PuctEdgeStatistics, PuctPolicy, PurePlannerEngine, RetentionPolicy, ScenarioArtifactId,
+    ScenarioDefId, Selection, StopCondition, test_budget_ledger_id,
 };
 
 fn test_config_id(label: &str) -> ConfigurationId {
@@ -797,4 +807,600 @@ fn guided_vs_unguided_spatial_network_search_finds_cliff_in_strictly_fewer_branc
         drop(stdin);
         let _ = child.wait();
     }
+}
+
+#[test]
+fn hot_fork_anchor_score_ord_is_consistent_with_eq_for_capped_negative_margins() {
+    let guidance_600 = OracleGuidance {
+        abstract_state_key: String::from("beam=b0|inflight=breach"),
+        transition_kind: String::from("bdp_breach"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), -600_000)]),
+        fork_interest: ForkInterest {
+            priority: 800,
+            tags: vec![String::from("near_bdp_cliff")],
+            recommended_anchor: true,
+        },
+        causally_relevant_seqs: vec![1],
+    };
+    let guidance_700 = OracleGuidance {
+        margins: BTreeMap::from([(String::from("bdp_headroom"), -700_000)]),
+        ..guidance_600.clone()
+    };
+
+    let score_600 = HotForkAnchorScore::from_guidance(&guidance_600, true);
+    let score_700 = HotForkAnchorScore::from_guidance(&guidance_700, true);
+    let mut score_none = score_600;
+    score_none.min_margin = None;
+
+    // Both negative margins hit the breach cap, so primary fields match while min_margin differs.
+    assert_eq!(score_600.priority, score_700.priority);
+    assert_eq!(
+        score_600.margin_urgency_micros,
+        score_700.margin_urgency_micros
+    );
+    assert_eq!(score_600.min_margin, Some(-600_000));
+    assert_eq!(score_700.min_margin, Some(-700_000));
+    assert_ne!(score_600, score_700);
+    assert_ne!(score_600, score_none);
+    assert_ne!(score_700, score_none);
+
+    // Tighter / deeper breach (-700_000) outranks -600_000, which outranks None.
+    assert_eq!(score_700.cmp(&score_600), Ordering::Greater);
+    assert_eq!(score_600.cmp(&score_none), Ordering::Greater);
+    assert_eq!(score_700.cmp(&score_none), Ordering::Greater);
+
+    let items = [score_none, score_600, score_700];
+    for a in &items {
+        assert_eq!(a.cmp(a), Ordering::Equal);
+        for b in &items {
+            assert_eq!(a == b, a.cmp(b) == Ordering::Equal);
+            assert_eq!(a.cmp(b), b.cmp(a).reverse());
+            assert_eq!(a.partial_cmp(b), Some(a.cmp(b)));
+            for c in &items {
+                if a.cmp(b) != Ordering::Greater && b.cmp(c) != Ordering::Greater {
+                    assert_ne!(a.cmp(c), Ordering::Greater);
+                }
+            }
+        }
+    }
+}
+
+fn test_puct_request_with_two_candidates() -> (
+    PlannerRequest,
+    BranchEdgeId,
+    PlanningScanPosition,
+    BranchEdgeId,
+    PlanningScanPosition,
+) {
+    let basis = CanonicalPuctPlanner::basis().expect("puct planner basis");
+    let (engine, artifact, state) = basis.into_parts();
+    let engine_id = engine.id().expect("engine id");
+
+    let generator = CandidateGeneratorSpec::new(
+        crate::STATIC_ALL_GENERATOR_IMPLEMENTATION_VERSION,
+        CandidateGeneratorAlgorithm::All,
+    )
+    .expect("generator");
+    let puct_policy = PuctPolicy::new(1_000_000, 100_000, 50_000);
+    let policy = CampaignPolicy::new(
+        CampaignPolicy::identity(
+            ScenarioDefId::from_hash(CampaignHash::derive(
+                "crucible.test.formal-guided.scenario.v1",
+                b"spatial",
+            )),
+            CampaignSeed::from_bytes([0x42; 32]),
+            CampaignMode::Strict,
+            ExplorerPolicy::TreeSearch {
+                puct: puct_policy,
+                widening: Some(
+                    ProgressiveWideningPolicy::new(
+                        crate::ExactRational::new(1, 1).expect("k"),
+                        crate::ExactRational::new(1, 2).expect("alpha"),
+                        1,
+                        4,
+                        1,
+                    )
+                    .expect("widening"),
+                ),
+            },
+        ),
+        CampaignPolicy::rules(
+            BTreeMap::from([(
+                String::from("test.choice"),
+                ChoicePolicy::new("test.choice", generator.id().expect("generator id"), true)
+                    .expect("choice policy"),
+            )]),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            FairnessPolicy::new(1, 1).expect("fairness"),
+            RetentionPolicy::new(false, 1, false, false),
+            false,
+        ),
+    )
+    .expect("puct campaign policy");
+    let policy_id = policy.id().expect("policy id");
+
+    let view = test_planning_view();
+    let view_id = view.id().expect("view id");
+    let snapshot_id = CampaignSnapshotId::from_content_id(ContentId::for_bytes(
+        ObjectKind::CampaignSnapshot,
+        3,
+        b"formal-guided-puct-snapshot",
+    ))
+    .expect("snapshot id");
+
+    let domain = ChoiceDomain::Integer(
+        IntegerDomain::new(
+            1,
+            IntegerRepresentation::Signed64,
+            IntegerValue::Signed(0),
+            IntegerValue::Signed(10),
+            1,
+            None,
+            ExactRational::new(1, 1).expect("unit scale"),
+            Vec::new(),
+        )
+        .expect("integer domain"),
+    );
+    let domain_id: ChoiceDomainId = domain.id().expect("domain id");
+    let domain_semantics: ChoiceDomainSemanticId = domain.semantic_id();
+    let parent_artifact = ConfigurationArtifactId::from_content_id(ContentId::for_bytes(
+        ObjectKind::Configuration,
+        1,
+        b"formal-guided-parent-config",
+    ))
+    .expect("parent artifact");
+    let opportunity_a = ChoiceOpportunityId::from_content_id(ContentId::for_bytes(
+        ObjectKind::CampaignFact,
+        1,
+        b"formal-guided-opp-a",
+    ))
+    .expect("opp a");
+    let opportunity_b = ChoiceOpportunityId::from_content_id(ContentId::for_bytes(
+        ObjectKind::CampaignFact,
+        1,
+        b"formal-guided-opp-b",
+    ))
+    .expect("opp b");
+
+    let branch_point_a =
+        BranchPointId::from_hash(CampaignHash::derive("test.bp", b"formal-guided-bp-a"));
+    let branch_point_b =
+        BranchPointId::from_hash(CampaignHash::derive("test.bp", b"formal-guided-bp-b"));
+
+    let value_a = ChoiceValue::Integer(IntegerValue::Signed(1));
+    let value_b = ChoiceValue::Integer(IntegerValue::Signed(2));
+
+    let op_a = CampaignCommandId::from_hash(CampaignHash::derive("test.cmd", b"op-a"));
+    let op_b = CampaignCommandId::from_hash(CampaignHash::derive("test.cmd", b"op-b"));
+
+    let req_a = BranchRequest::new(
+        BranchRequest::identity(branch_point_a, parent_artifact, opportunity_a, domain_id),
+        CandidateSource::finite(BTreeSet::from([value_a.clone()])).expect("finite source a"),
+        BranchRequestCause::Operator(op_a),
+        BranchBudget::new(2, 2).expect("budget a"),
+        StopCondition::NextChoice,
+    )
+    .expect("branch request a");
+    let req_b = BranchRequest::new(
+        BranchRequest::identity(branch_point_b, parent_artifact, opportunity_b, domain_id),
+        CandidateSource::finite(BTreeSet::from([value_b.clone()])).expect("finite source b"),
+        BranchRequestCause::Operator(op_b),
+        BranchBudget::new(2, 2).expect("budget b"),
+        StopCondition::NextChoice,
+    )
+    .expect("branch request b");
+
+    let pos_a = PlanningScanPosition::new(branch_point_a, req_a.id().expect("req a id"));
+    let pos_b = PlanningScanPosition::new(branch_point_b, req_b.id().expect("req b id"));
+
+    let mut positions = vec![pos_a, pos_b];
+    positions.sort();
+
+    let cont_a = ContinuationProjection::new(
+        req_a.id().expect("req a id"),
+        branch_point_a,
+        ContinuationState::Ready,
+    );
+    let cont_b = ContinuationProjection::new(
+        req_b.id().expect("req b id"),
+        branch_point_b,
+        ContinuationState::Ready,
+    );
+
+    let input_bytes = (req_a.canonical_bytes().len() + req_b.canonical_bytes().len()) as u64;
+    let page = PlanningScanPage::new(None, 8, positions, true, input_bytes).expect("scan page");
+    let invocation = PlannerInvocation::new(
+        engine_id,
+        artifact.id().expect("artifact id"),
+        policy_id,
+        state.id().expect("state id"),
+        view_id,
+        page,
+        PlanningBudget::new(4, 4, 32, 1024 * 1024, 1024).expect("planning budget"),
+    )
+    .expect("invocation");
+    let invocation_id = invocation.id().expect("invocation id");
+
+    let offer_a = Proposal::new(
+        branch_point_a,
+        req_a.id().expect("req a id"),
+        domain_id,
+        value_a.clone(),
+        policy_id,
+        Some(invocation_id),
+        1,
+        view_id,
+    )
+    .expect("offer a");
+    let offer_b = Proposal::new(
+        branch_point_b,
+        req_b.id().expect("req b id"),
+        domain_id,
+        value_b.clone(),
+        policy_id,
+        Some(invocation_id),
+        1,
+        view_id,
+    )
+    .expect("offer b");
+
+    let edge_a = Selection::campaign_edge_id(branch_point_a, domain_semantics, &value_a);
+    let edge_b = Selection::campaign_edge_id(branch_point_b, domain_semantics, &value_b);
+
+    // Give candidate A a strictly higher base PUCT reward than candidate B.
+    let stats_a = PuctEdgeStatistics::new(10, 2, 800_000, 500_000, false, false).expect("stats a");
+    let stats_b = PuctEdgeStatistics::new(10, 2, 100_000, 500_000, false, false).expect("stats b");
+
+    let guidance_a = PlannerCandidateGuidance::new(
+        view_id,
+        policy_id,
+        pos_a,
+        domain_id,
+        domain_semantics,
+        value_a,
+        1,
+        edge_a,
+        stats_a,
+        0,
+        800_000,
+        BTreeMap::new(),
+    )
+    .expect("guidance a");
+    let guidance_b = PlannerCandidateGuidance::new(
+        view_id,
+        policy_id,
+        pos_b,
+        domain_id,
+        domain_semantics,
+        value_b,
+        1,
+        edge_b,
+        stats_b,
+        0,
+        100_000,
+        BTreeMap::new(),
+    )
+    .expect("guidance b");
+
+    let budget_a = PlannerCandidateBudget::new(&offer_a, 10, 10, false, 2).expect("budget proj a");
+    let budget_b = PlannerCandidateBudget::new(&offer_b, 10, 10, false, 2).expect("budget proj b");
+
+    let envelopes = vec![
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::BranchRequest,
+            crate::object::content_children(req_a.content_children()).expect("req a children"),
+            req_a.canonical_bytes(),
+        )
+        .expect("env req a"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::BranchRequest,
+            crate::object::content_children(req_b.content_children()).expect("req b children"),
+            req_b.canonical_bytes(),
+        )
+        .expect("env req b"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::ContinuationProjection,
+            crate::object::content_children(cont_a.content_children()).expect("cont a children"),
+            cont_a.canonical_bytes(),
+        )
+        .expect("env cont a"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::ContinuationProjection,
+            crate::object::content_children(cont_b.content_children()).expect("cont b children"),
+            cont_b.canonical_bytes(),
+        )
+        .expect("env cont b"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::Proposal,
+            crate::object::content_children(offer_a.content_children()).expect("offer a children"),
+            offer_a.canonical_bytes(),
+        )
+        .expect("env offer a"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::Proposal,
+            crate::object::content_children(offer_b.content_children()).expect("offer b children"),
+            offer_b.canonical_bytes(),
+        )
+        .expect("env offer b"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::PlannerCandidateGuidance,
+            crate::object::content_children(guidance_a.content_children())
+                .expect("guidance a children"),
+            guidance_a.canonical_bytes(),
+        )
+        .expect("env guidance a"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::PlannerCandidateGuidance,
+            crate::object::content_children(guidance_b.content_children())
+                .expect("guidance b children"),
+            guidance_b.canonical_bytes(),
+        )
+        .expect("env guidance b"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::PlannerCandidateBudget,
+            crate::object::content_children(budget_a.content_children())
+                .expect("budget a children"),
+            budget_a.canonical_bytes(),
+        )
+        .expect("env budget a"),
+        ObjectEnvelope::for_record(
+            CampaignRecordKind::PlannerCandidateBudget,
+            crate::object::content_children(budget_b.content_children())
+                .expect("budget b children"),
+            budget_b.canonical_bytes(),
+        )
+        .expect("env budget b"),
+    ];
+
+    let bundle = CampaignPlanningBundle::new(envelopes).expect("planning bundle");
+    let request = PlannerRequest::new(
+        snapshot_id,
+        invocation,
+        engine,
+        artifact,
+        policy,
+        state,
+        view,
+        bundle,
+    )
+    .expect("puct planner request");
+
+    (request, edge_a, pos_a, edge_b, pos_b)
+}
+
+#[test]
+fn formal_guided_puct_planner_preserves_unguided_bit_identity_and_reranks_with_soft_and_hard_dedup()
+{
+    let (request, edge_a, pos_a, edge_b, pos_b) = test_puct_request_with_two_candidates();
+
+    // 1. Unguided lineage yields None config and bit-identical output to CanonicalPuctPlanner.
+    let unguided_lineage = test_lineage();
+    assert_eq!(GuidedRankingConfig::from_lineage(&unguided_lineage), None);
+
+    let canonical_output = CanonicalPuctPlanner
+        .plan(&request)
+        .expect("canonical puct plan");
+    let mut unguided_planner = FormalGuidedPuctPlanner::from_lineage(&unguided_lineage);
+    let unguided_output = unguided_planner
+        .plan(&request)
+        .expect("unguided formal planner plan");
+    assert_eq!(unguided_output, canonical_output);
+    let PlannerProposalDisposition::Issue { selected, .. } =
+        canonical_output.proposal().disposition()
+    else {
+        panic!("expected canonical PUCT issue disposition");
+    };
+    assert_eq!(*selected, pos_a);
+
+    // 2. Guided lineage derives config from the pinned dedup mode.
+    let pin_soft = FormalOracleLineagePin::new(
+        "crucible-workload:v1:spatial-pacing",
+        vec![ChannelRequirement::channel_only(TraceChannel::FAULT_SIGNAL)],
+        AbstractDedupMode::Soft,
+    )
+    .expect("soft pin");
+    let pin_hard = FormalOracleLineagePin::new(
+        "crucible-workload:v1:spatial-pacing",
+        vec![ChannelRequirement::channel_only(TraceChannel::FAULT_SIGNAL)],
+        AbstractDedupMode::Hard,
+    )
+    .expect("hard pin");
+    let lineage_soft = unguided_lineage
+        .clone()
+        .with_formal_oracle(pin_soft)
+        .expect("soft lineage");
+    let lineage_hard = unguided_lineage
+        .with_formal_oracle(pin_hard)
+        .expect("hard lineage");
+    assert_eq!(
+        GuidedRankingConfig::from_lineage(&lineage_soft)
+            .expect("soft config")
+            .dedup
+            .mode,
+        AbstractDedupMode::Soft
+    );
+    assert_eq!(
+        GuidedRankingConfig::from_lineage(&lineage_hard)
+            .expect("hard config")
+            .dedup
+            .mode,
+        AbstractDedupMode::Hard
+    );
+
+    let idle_revisited = OracleGuidance {
+        abstract_state_key: String::from("beam=clear|inflight=idle"),
+        transition_kind: String::from("keepalive"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), 5_000)]),
+        fork_interest: ForkInterest {
+            priority: 10,
+            tags: Vec::new(),
+            recommended_anchor: false,
+        },
+        causally_relevant_seqs: vec![0],
+    };
+    let cliff_novel = OracleGuidance {
+        abstract_state_key: String::from("beam=fade|inflight=critical"),
+        transition_kind: String::from("beam_handoff"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), 4)]),
+        fork_interest: ForkInterest {
+            priority: 950,
+            tags: vec![String::from("near_bdp_cliff")],
+            recommended_anchor: true,
+        },
+        causally_relevant_seqs: vec![1, 2],
+    };
+
+    // 3. Request-level helper ranks cliff candidate B ahead of higher-PUCT idle candidate A.
+    let mut tracker = SemanticCoverageTracker::new();
+    let _ = tracker.observe(&idle_revisited);
+    let guidance_map = BTreeMap::from([
+        (edge_a, idle_revisited.clone()),
+        (edge_b, cliff_novel.clone()),
+    ]);
+    let report = request
+        .ranked_candidates_with_formal_guidance(
+            &GuidedBranchRanker::default(),
+            &tracker,
+            &guidance_map,
+            &[],
+        )
+        .expect("guided ranking report");
+    assert_eq!(report.ranked.len(), 2);
+    assert!(report.pruned.is_empty());
+    assert_eq!(
+        report.ranked[0].configuration_id,
+        ConfigurationId::from_hash(edge_b.as_hash())
+    );
+    assert_eq!(
+        report.ranked[1].configuration_id,
+        ConfigurationId::from_hash(edge_a.as_hash())
+    );
+
+    // 4. Soft-dedup FormalGuidedPuctPlanner reranks to cliff B and records all 5 guided terms.
+    let mut soft_planner = FormalGuidedPuctPlanner::from_lineage(&lineage_soft);
+    let obs = soft_planner.observe_guidance(edge_a, idle_revisited.clone());
+    assert!(obs.is_novel_transition);
+    soft_planner.register_edge_guidance(edge_b, cliff_novel);
+
+    let soft_output = soft_planner.plan(&request).expect("soft guided plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = soft_output.proposal().disposition()
+    else {
+        panic!("expected soft guided issue disposition");
+    };
+    assert_eq!(*selected, pos_b);
+
+    let terms = soft_output.proposal().explanation().terms_micros();
+    for key in [
+        "formal-guided-total-micros",
+        "formal-semantic-novelty-micros",
+        "formal-margin-urgency-micros",
+        "formal-dedup-penalty-micros",
+        "formal-anchor-priority",
+    ] {
+        assert!(
+            terms.contains_key(key),
+            "missing formal guidance evidence term `{key}` in {terms:?}"
+        );
+    }
+    assert!(terms["formal-semantic-novelty-micros"] > 0);
+    assert!(terms["formal-margin-urgency-micros"] > 0);
+    assert_eq!(terms["formal-dedup-penalty-micros"], 0);
+    assert!(terms["formal-anchor-priority"] > 0);
+
+    // 5. When both candidates revisit an already-observed abstract state, Soft keeps them
+    // eligible with a positive dedup penalty while Hard prunes them to NoWork.
+    let mut soft_revisited = FormalGuidedPuctPlanner::from_lineage(&lineage_soft);
+    let _ = soft_revisited.observe_guidance(edge_a, idle_revisited.clone());
+    let _ = soft_revisited.observe_guidance(edge_b, idle_revisited.clone());
+    let soft_revisited_out = soft_revisited.plan(&request).expect("soft revisited plan");
+    assert!(matches!(
+        soft_revisited_out.proposal().disposition(),
+        PlannerProposalDisposition::Issue { .. }
+    ));
+    assert!(
+        soft_revisited_out.proposal().explanation().terms_micros()["formal-dedup-penalty-micros"]
+            > 0
+    );
+
+    let mut hard_revisited = FormalGuidedPuctPlanner::from_lineage(&lineage_hard);
+    let _ = hard_revisited.observe_guidance(edge_a, idle_revisited.clone());
+    let _ = hard_revisited.observe_guidance(edge_b, idle_revisited);
+    let hard_revisited_out = hard_revisited.plan(&request).expect("hard revisited plan");
+    assert_eq!(
+        hard_revisited_out.proposal().disposition(),
+        &PlannerProposalDisposition::NoWork
+    );
+}
+
+#[test]
+fn coverage_projection_with_semantic_coverage_feeds_branch_puct_novelty() {
+    let bb_shared = CampaignHash::derive("test.bb", b"block-shared");
+    let base_projection =
+        CoverageProjection::new(BTreeSet::from([bb_shared]), BTreeSet::new()).expect("base proj");
+
+    let mut tracker = SemanticCoverageTracker::new();
+    let guidance = OracleGuidance {
+        abstract_state_key: String::from("beam=beam-1|inflight=critical"),
+        transition_kind: String::from("beam_handoff"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), 16)]),
+        fork_interest: ForkInterest {
+            priority: 750,
+            tags: vec![String::from("beam_handoff")],
+            recommended_anchor: true,
+        },
+        causally_relevant_seqs: vec![1, 2],
+    };
+    let obs = tracker.observe(&guidance);
+    let merged = base_projection
+        .with_semantic_coverage(&tracker)
+        .expect("merge semantic coverage");
+    assert!(merged.identities().contains(&bb_shared));
+    assert!(merged.identities().contains(&obs.identity));
+
+    // Novelty delta between baseline coverage and semantic-enriched coverage.
+    let novel_count = merged
+        .identities()
+        .difference(base_projection.identities())
+        .count() as u64;
+    assert_eq!(novel_count, 1);
+
+    let branch_point = BranchPointId::from_hash(CampaignHash::derive("test.bp", b"puct-novelty"));
+    let edge_novel = BranchEdgeId::from_hash(CampaignHash::derive("test.edge", b"edge-novel"));
+    let edge_plain = BranchEdgeId::from_hash(CampaignHash::derive("test.edge", b"edge-plain"));
+    let visits = BranchEdgeVisitStatistics::new(
+        branch_point,
+        2,
+        BTreeMap::from([(edge_novel, 1), (edge_plain, 1)]),
+    )
+    .expect("visit stats");
+    let policy_id = CampaignPolicyId::from_content_id(ContentId::for_bytes(
+        ObjectKind::Policy,
+        5,
+        b"semantic-novelty-policy",
+    ))
+    .expect("policy id");
+    let puct_policy = PuctPolicy::new(1_000_000, 250_000, 50_000);
+    let projection = BranchPuctProjection::new_with_novelty(
+        policy_id,
+        puct_policy,
+        visits,
+        BTreeMap::from([(edge_novel, novel_count)]),
+    )
+    .expect("branch puct projection with semantic novelty");
+
+    let score_novel = projection
+        .edge_scores()
+        .get(&edge_novel)
+        .copied()
+        .expect("novel score");
+    let score_plain = projection
+        .edge_scores()
+        .get(&edge_plain)
+        .copied()
+        .expect("plain score");
+    assert_eq!(score_novel.novelty_bonus_micros(), 250_000);
+    assert_eq!(score_plain.novelty_bonus_micros(), 0);
+    assert!(score_novel.total_micros() > score_plain.total_micros());
 }

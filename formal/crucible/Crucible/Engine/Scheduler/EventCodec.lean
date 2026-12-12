@@ -32,9 +32,11 @@ catalog (`EVENT_KIND_CATALOG_VERSION = 8`), binary event-log segment codec
 * `eventKind_name_roundtrip`, `eventKind_name_injective`: exact bijection with wire strings.
 * `eventKind_decode_rejects_unknown`: fail-closed rejection of unknown event kinds.
 * `elogseg_magic_header`: every encoded `CRUCIBLE-ELOGSEG` v6 segment starts with
-  `"CRUCIBLE-ELOGSEG"` and LE version `6`.
+  `"CRUCIBLE-ELOGSEG"` (bytes `0..16`) and LE version `6` (bytes `16..20`).
 * `elogseg_decode_rejects_bad_magic`, `elogseg_decode_rejects_bad_version`,
   `elogseg_decode_rejects_unknown_tag`: fail-closed segment decoding.
+* `cborAttributeValue_u128_no_truncation`: `u128` attributes `≥ 2^64` encode as
+  RFC 8949 Tag 2 positive bignums rather than truncating modulo `2^64`.
 * `runJournal_prefix_deterministic`: O(1) `EntryPrefixDigest`, `CausalPrefixDigest`,
   and `SegmentChainDigest` updates are strictly deterministic.
 * `causalPrefix_ignores_observational`: observational entries leave
@@ -838,6 +840,20 @@ def EventLogEntry.toSegmentMaterial (e : EventLogEntry) : ElogsegEntryMaterial :
     contentHash := e.contentHash
     entryMaterial := mat }
 
+/-- Encodes one `ElogsegEntryMaterial` record into its `CRUCIBLE-ELOGSEG` v6 LE bytes. -/
+private def encodeElogsegEntry (e : ElogsegEntryMaterial) : ByteArray :=
+  u64LE e.sequence
+    ++ u64LE e.atVirtualTimeTicks
+    ++ u64LE e.atTick
+    ++ writeOptU64 e.atRawRetired
+    ++ writeOptString e.atNode
+    ++ writeLenString e.sourceMaterial
+    ++ ByteArray.mk #[e.level.wireCode, e.evClass.wireCode]
+    ++ writeLenString e.payloadKind
+    ++ u64LE e.payloadAttributeCount
+    ++ e.contentHash.bytes
+    ++ writeLenString e.entryMaterial
+
 /-- Encodes one `ElogsegSegment` into exact `CRUCIBLE-ELOGSEG` v6 LE binary bytes. -/
 def encodeElogseg (seg : ElogsegSegment) : ByteArray :=
   let header :=
@@ -845,19 +861,7 @@ def encodeElogseg (seg : ElogsegSegment) : ByteArray :=
       ++ u32LE EVENT_LOG_SEGMENT_BINARY_VERSION
       ++ seg.previousPrefix.bytes
       ++ u64LE seg.entries.length.toUInt64
-  seg.entries.foldl (fun acc e =>
-    acc
-      ++ u64LE e.sequence
-      ++ u64LE e.atVirtualTimeTicks
-      ++ u64LE e.atTick
-      ++ writeOptU64 e.atRawRetired
-      ++ writeOptString e.atNode
-      ++ writeLenString e.sourceMaterial
-      ++ ByteArray.mk #[e.level.wireCode, e.evClass.wireCode]
-      ++ writeLenString e.payloadKind
-      ++ u64LE e.payloadAttributeCount
-      ++ e.contentHash.bytes
-      ++ writeLenString e.entryMaterial) header
+  seg.entries.foldl (fun acc e => acc ++ encodeElogsegEntry e) header
 
 private def readFieldExact (r : BinReader) (field : String) (n : Nat) :
     Except ElogsegDecodeError (ByteArray × BinReader) :=
@@ -1118,10 +1122,12 @@ private def cborEventSource : EventSource → CborValue
   | .guest n => .map [(.text "Guest", .map [(.text "node", .map [(.text "name", .text n)])])]
   | .command cid => .map [(.text "Command", .map [(.text "command_id", .uint cid)])]
 
-private def cborAttributeValue : EventAttributeValue → CborValue
+/-- Encodes one `EventAttributeValue` into its exact `ciborium` CBOR representation
+(using RFC 8949 Tag 2 positive bignum via `CborValue.ofNat` for `u128 ≥ 2^64`). -/
+def cborAttributeValue : EventAttributeValue → CborValue
   | .bool v => .map [(.text "Bool", .bool v)]
   | .u64 v => .map [(.text "U64", .uint v)]
-  | .u128 v => .map [(.text "U128", .uint (UInt64.ofNat v))]
+  | .u128 v => .map [(.text "U128", CborValue.ofNat v)]
   | .string v => .map [(.text "String", .text v)]
   | .bytes v => .map [(.text "Bytes", cborBytesAsArray v)]
   | .node n => .map [(.text "Node", .map [(.text "name", .text n)])]
@@ -1372,10 +1378,104 @@ theorem eventKind_name_injective {k₁ k₂ : EventKind} (h : k₁.toStr = k₂.
 theorem eventKind_decode_rejects_unknown :
     EventKind.fromStr? "unknown_custom_event" = none := rfl
 
-/-- Exact `CRUCIBLE-ELOGSEG` magic length (16 bytes) and version (`6`). -/
-theorem elogseg_magic_header :
-    EVENT_LOG_SEGMENT_BINARY_MAGIC.size = 16 ∧ EVENT_LOG_SEGMENT_BINARY_VERSION = 6 := by
-  decide
+private theorem byteArray_extract_append_left (a b : ByteArray) (s e : Nat) (h : e ≤ a.size) :
+    (a ++ b).extract s e = a.extract s e := by
+  have hsz1 : ((a ++ b).extract s e).size = e - s := by
+    rw [ByteArray.size_extract, ByteArray.size_append]; omega
+  have hsz2 : (a.extract s e).size = e - s := by
+    rw [ByteArray.size_extract]; omega
+  apply ByteArray.ext
+  apply Array.ext
+  · exact hsz1.trans hsz2.symm
+  · intro i hi₁ hi₂
+    have hiLen : i < e - s := by
+      change i < ((a ++ b).extract s e).size at hi₁
+      omega
+    have hsi : s + i < a.size := by omega
+    change ((a ++ b).extract s e)[i] = (a.extract s e)[i]
+    rw [ByteArray.getElem_extract, ByteArray.getElem_extract]
+    exact ByteArray.getElem_append_left hsi
+
+private theorem byteArray_extract_full (a : ByteArray) :
+    a.extract 0 a.size = a := by
+  have hsz : (a.extract 0 a.size).size = a.size := by
+    rw [ByteArray.size_extract]; omega
+  apply ByteArray.ext
+  apply Array.ext
+  · exact hsz
+  · intro i hi₁ hi₂
+    change (a.extract 0 a.size)[i] = a[i]
+    rw [ByteArray.getElem_extract]
+    simp
+
+private theorem byteArray_extract_append_right_exact (a b : ByteArray) :
+    (a ++ b).extract a.size (a.size + b.size) = b := by
+  have hsz : ((a ++ b).extract a.size (a.size + b.size)).size = b.size := by
+    rw [ByteArray.size_extract, ByteArray.size_append]; omega
+  apply ByteArray.ext
+  apply Array.ext
+  · exact hsz
+  · intro i hi₁ hi₂
+    have hiLen : i < b.size := by
+      change i < ((a ++ b).extract a.size (a.size + b.size)).size at hi₁
+      omega
+    change ((a ++ b).extract a.size (a.size + b.size))[i] = b[i]
+    rw [ByteArray.getElem_extract]
+    have hge : a.size ≤ a.size + i := Nat.le_add_right _ _
+    rw [ByteArray.getElem_append_right hge]
+    simp
+
+private theorem foldl_append_prefix {α : Type} (f : α → ByteArray) (xs : List α) (init : ByteArray) :
+    ∃ tail : ByteArray, xs.foldl (fun acc x => acc ++ f x) init = init ++ tail := by
+  induction xs generalizing init with
+  | nil => exact ⟨ByteArray.empty, by simp⟩
+  | cons x rest ih =>
+    simp only [List.foldl_cons]
+    rcases ih (init ++ f x) with ⟨t, ht⟩
+    exact ⟨f x ++ t, by rw [ht, ByteArray.append_assoc]⟩
+
+/-- Every encoded `CRUCIBLE-ELOGSEG` v6 segment begins with the exact 16-byte
+`"CRUCIBLE-ELOGSEG"` magic (`bytes 0..16`) followed by the 4-byte little-endian
+version `6` (`bytes 16..20`). -/
+theorem elogseg_magic_header (seg : ElogsegSegment) :
+    (encodeElogseg seg).extract 0 16 = EVENT_LOG_SEGMENT_BINARY_MAGIC ∧
+    (encodeElogseg seg).extract 16 20 = u32LE EVENT_LOG_SEGMENT_BINARY_VERSION := by
+  unfold encodeElogseg
+  rcases foldl_append_prefix encodeElogsegEntry seg.entries _ with ⟨tail, htail⟩
+  rw [htail]
+  have hmagicSz : EVENT_LOG_SEGMENT_BINARY_MAGIC.size = 16 := by decide
+  have hverSz : (u32LE EVENT_LOG_SEGMENT_BINARY_VERSION).size = 4 := by decide
+  have hassoc :
+      (((EVENT_LOG_SEGMENT_BINARY_MAGIC ++ u32LE EVENT_LOG_SEGMENT_BINARY_VERSION)
+        ++ seg.previousPrefix.bytes)
+        ++ u64LE seg.entries.length.toUInt64) ++ tail =
+      (EVENT_LOG_SEGMENT_BINARY_MAGIC ++ u32LE EVENT_LOG_SEGMENT_BINARY_VERSION)
+        ++ (seg.previousPrefix.bytes ++ u64LE seg.entries.length.toUInt64 ++ tail) := by
+    simp [ByteArray.append_assoc]
+  rw [hassoc]
+  have hhdrSz : (EVENT_LOG_SEGMENT_BINARY_MAGIC ++ u32LE EVENT_LOG_SEGMENT_BINARY_VERSION).size = 20 := by
+    rw [ByteArray.size_append, hmagicSz, hverSz]
+  constructor
+  · rw [byteArray_extract_append_left _ _ 0 16 (by omega)]
+    rw [byteArray_extract_append_left _ _ 0 16 (by omega)]
+    rw [← hmagicSz]
+    exact byteArray_extract_full EVENT_LOG_SEGMENT_BINARY_MAGIC
+  · rw [byteArray_extract_append_left _ _ 16 20 (by omega)]
+    have h16 : (16 : Nat) = EVENT_LOG_SEGMENT_BINARY_MAGIC.size := hmagicSz.symm
+    have h20 : (20 : Nat) = EVENT_LOG_SEGMENT_BINARY_MAGIC.size + (u32LE EVENT_LOG_SEGMENT_BINARY_VERSION).size := by
+      omega
+    rw [h16, h20]
+    exact byteArray_extract_append_right_exact
+      EVENT_LOG_SEGMENT_BINARY_MAGIC (u32LE EVENT_LOG_SEGMENT_BINARY_VERSION)
+
+/-- Encoding a `u128` attribute `≥ 2^64` produces RFC 8949 Tag 2 positive bignum
+CBOR bytes rather than silently truncating modulo `2^64`. -/
+theorem cborAttributeValue_u128_no_truncation :
+    Crucible.Codec.Cbor.encode (cborAttributeValue (.u128 (2 ^ 64 + 1))) ≠
+      Crucible.Codec.Cbor.encode (cborAttributeValue (.u128 1)) ∧
+    cborAttributeValue (.u128 (2 ^ 64 + 1)) =
+      .map [(.text "U128", .tag 2 (.bytes (ByteArray.mk #[0x01, 0, 0, 0, 0, 0, 0, 0, 0x01])))] := by
+  exact ⟨by decide, rfl⟩
 
 /-- `decodeElogseg` fails closed on invalid magic bytes. -/
 theorem elogseg_decode_rejects_bad_magic :

@@ -306,6 +306,12 @@ fn build_or_restore_scheduler(
         }
         scheduler
     };
+    if let Some(sink) = config.formal_sink() {
+        scheduler.set_formal_sink(Some(Arc::clone(sink)));
+    }
+    if let Some(sink) = config.guest_tape_sink() {
+        scheduler.set_guest_tape_sink(Some(Arc::clone(sink)));
+    }
 
     if basis.restore_checkpoint.is_some() {
         if hot_fork_restore.is_some() {

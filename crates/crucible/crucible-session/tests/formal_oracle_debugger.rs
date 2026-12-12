@@ -32,26 +32,56 @@ use tokio::sync::mpsc;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn formal_bin_path(binary_name: &str) -> Option<PathBuf> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let workspace_root = manifest_dir.parent()?.parent()?.parent()?;
-    let candidate = workspace_root
-        .join("formal/crucible/.lake/build/bin")
-        .join(binary_name);
-    candidate.is_file().then_some(candidate)
+fn formal_bin_path(env_var: &str, binary_name: &str) -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os(env_var) {
+        let candidate = PathBuf::from(path);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+        if let Some(workspace_root) = Path::new(manifest_dir)
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        {
+            let candidate = workspace_root
+                .join("formal/crucible/.lake/build/bin")
+                .join(binary_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(binary_name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    None
 }
 
 fn require_spatial_pacing_oracle() -> PathBuf {
-    formal_bin_path("spatial-pacing-oracle").unwrap_or_else(|| {
+    formal_bin_path("SPATIAL_PACING_ORACLE", "spatial-pacing-oracle").unwrap_or_else(|| {
         panic!(
-            "compiled spatial-pacing-oracle binary not found under formal/crucible/.lake/build/bin/"
+            "compiled spatial-pacing-oracle binary not found via SPATIAL_PACING_ORACLE, \
+             formal/crucible/.lake/build/bin/, or PATH"
         )
     })
 }
 
 fn require_crucible_model() -> PathBuf {
-    formal_bin_path("crucible-model").unwrap_or_else(|| {
-        panic!("compiled crucible-model binary not found under formal/crucible/.lake/build/bin/")
+    formal_bin_path("CRUCIBLE_MODEL", "crucible-model").unwrap_or_else(|| {
+        panic!(
+            "compiled crucible-model binary not found via CRUCIBLE_MODEL, \
+             formal/crucible/.lake/build/bin/, or PATH"
+        )
     })
 }
 

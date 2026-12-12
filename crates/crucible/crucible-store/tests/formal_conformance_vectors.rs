@@ -1,10 +1,11 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/store.json` and
-//! `formal/crucible/vectors/codecs-exec.json` against the Rust `crucible-store`
-//! `PackedBlobBackend`, `StoreGraph` write-back journal, non-aliasing fenced
-//! physical repair, `PageGranularRamStore`, `ContentEnvelope`, `ContentId`, and
-//! deterministic `ciborium` CBOR implementations, plus live `crucible-model`
-//! verification.
+//! `formal/crucible/vectors/store.json`,
+//! `formal/crucible/vectors/codecs-exec.json`, and
+//! `formal/crucible/vectors/diff-campaign.json` against the Rust
+//! `crucible-store` `PackedBlobBackend`, `DirectoryBlobBackend`, `StoreGraph`
+//! write-back journal, non-aliasing fenced physical repair,
+//! `PageGranularRamStore`, `ContentEnvelope`, `ContentId`, and deterministic
+//! `ciborium` CBOR implementations, plus live `crucible-model` verification.
 
 #![forbid(unsafe_code)]
 
@@ -23,9 +24,10 @@ use crucible_ram::{LOGICAL_PAGE_SIZE, Limits, RegionClass, RegionDescriptor};
 use crucible_store::DecodeBudget;
 use crucible_store::content_envelope::{ContentChild, ContentEnvelope, ContentEnvelopeError};
 use crucible_store::content_store::{
-    BlobHandle, ContentId, DirectoryBlobBackend, ImmutableBlobBackend, ObjectKind,
-    PackedBlobBackend, PackedCompactionObservation, StoreError, StoreGraph, StoreGraphConfig,
-    StoreNodeId, StoreNodeSpec, StorePhysicalRepairDisposition, StoreTierPolicy,
+    BlobHandle, BlobStoreAdmin, ContentId, DirectoryBlobBackend, DirectoryRefBackend,
+    ImmutableBlobBackend, MutableRefBackend, ObjectKind, PackedBlobBackend,
+    PackedCompactionObservation, PlannedDeleteDisposition, RefName, StoreError, StoreGraph,
+    StoreGraphConfig, StoreNodeId, StoreNodeSpec, StorePhysicalRepairDisposition, StoreTierPolicy,
     WriteBackRetentionAdmin,
 };
 use crucible_store::ram::{
@@ -36,19 +38,38 @@ use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn repo_root() -> PathBuf {
+fn repo_root() -> Option<PathBuf> {
     // CARGO_MANIFEST_DIR is `<repo>/crates/crucible/crucible-store`.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = PathBuf::from(option_env!("CARGO_MANIFEST_DIR")?);
     manifest
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or(manifest)
+}
+
+fn vectors_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CRUCIBLE_VECTORS_DIR") {
+        let candidate = PathBuf::from(dir);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+
+    let runfiles = PathBuf::from("formal/crucible/vectors");
+    if runfiles.is_dir() {
+        return runfiles;
+    }
+
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        return Path::new(manifest).join("../../../formal/crucible/vectors");
+    }
+
+    runfiles
 }
 
 fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
-    let path = repo_root().join("formal/crucible/vectors").join(file_name);
+    let path = vectors_dir().join(file_name);
     let raw = fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)?;
@@ -59,16 +80,38 @@ fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
 }
 
 fn find_crucible_model_bin() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CRUCIBLE_MODEL") {
+    if let Some(path) = std::env::var_os("CRUCIBLE_MODEL") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    let local = repo_root().join("formal/crucible/.lake/build/bin/crucible-model");
-    if local.is_file() {
-        return Some(local);
+
+    if let Some(root) = repo_root() {
+        let local = root.join("formal/crucible/.lake/build/bin/crucible-model");
+        if local.is_file() {
+            return Some(local);
+        }
     }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("crucible-model");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if std::env::var_os("CRUCIBLE_FORMAL_REQUIRE_MODEL")
+        .is_some_and(|value| value == "1" || value == "true")
+    {
+        panic!(
+            "CRUCIBLE_FORMAL_REQUIRE_MODEL is set, but `crucible-model` was not found via \
+             CRUCIBLE_MODEL, formal/crucible/.lake/build/bin/crucible-model, or PATH"
+        );
+    }
+
     None
 }
 
@@ -1158,5 +1201,602 @@ fn content_id_all_14_object_kinds_match_canonical_format_and_crucible_model() ->
     }
 
     assert_eq!(seen_digests.len(), 14);
+    Ok(())
+}
+
+const ALL_14_OBJECT_KINDS: [ObjectKind; 14] = [
+    ObjectKind::CampaignFact,
+    ObjectKind::CampaignSnapshot,
+    ObjectKind::MerkleNode,
+    ObjectKind::Scenario,
+    ObjectKind::Configuration,
+    ObjectKind::Policy,
+    ObjectKind::ExactManifest,
+    ObjectKind::RamExtent,
+    ObjectKind::DiskExtent,
+    ObjectKind::DeviceState,
+    ObjectKind::Observation,
+    ObjectKind::Finding,
+    ObjectKind::Projection,
+    ObjectKind::Trace,
+];
+
+fn run_diff_campaign(
+    model_bin: &Path,
+    target: &Path,
+) -> Result<(Option<i32>, Value), Box<dyn Error>> {
+    let output = Command::new(model_bin)
+        .arg("diff-campaign")
+        .arg(target)
+        .output()?;
+    let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "diff-campaign {} invalid JSON ({err}): stdout={} stderr={}",
+            target.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output.status.code(), verdict))
+}
+
+fn build_directory_store_graph(
+    root: &Path,
+) -> Result<(DirectoryBlobBackend, DirectoryRefBackend, StoreGraph), Box<dyn Error>> {
+    let leaf_id = node_id("dir-leaf")?;
+    let graph = StoreGraph::build(StoreGraphConfig {
+        root: leaf_id.clone(),
+        admitted_kinds: ALL_14_OBJECT_KINDS.into_iter().collect(),
+        nodes: BTreeMap::from([(
+            leaf_id,
+            StoreNodeSpec::Directory {
+                root: root.to_path_buf(),
+            },
+        )]),
+    })?;
+    let blob_admin = DirectoryBlobBackend::new("dir-leaf", root);
+    let ref_backend = DirectoryRefBackend::new(root);
+    Ok((blob_admin, ref_backend, graph))
+}
+
+const fn is_opaque_leaf_kind(kind: ObjectKind) -> bool {
+    matches!(
+        kind,
+        ObjectKind::RamExtent
+            | ObjectKind::DiskExtent
+            | ObjectKind::DeviceState
+            | ObjectKind::Trace
+    )
+}
+
+fn is_exact_checkpoint_leaf_role(
+    parent_kind: ObjectKind,
+    env: &ContentEnvelope,
+    role: &str,
+) -> bool {
+    parent_kind == ObjectKind::ExactManifest
+        && env.schema_name() == "crucible.executor.exact-checkpoint-root"
+        && env.schema_version() == 5
+        && matches!(role, "checkpoint-choice-closure" | "replay-oracle-evidence")
+}
+
+fn walk_store_closure_dfs(
+    graph: &StoreGraph,
+    parent: Option<ContentId>,
+    id: ContentId,
+    is_exact_leaf: bool,
+    active: &mut BTreeSet<ContentId>,
+    visited: &mut BTreeSet<ContentId>,
+) -> Result<(), &'static str> {
+    if active.contains(&id) {
+        return Err("cycle_detected");
+    }
+    if visited.contains(&id) {
+        return Ok(());
+    }
+
+    let handle = match graph.read(id, None) {
+        Ok(handle) => handle,
+        Err(StoreError::NotFound { .. }) => {
+            return Err(if parent.is_some() {
+                "dangling_child"
+            } else {
+                "dangling_root_ref"
+            });
+        }
+        Err(StoreError::Corrupt { .. }) => return Err("hash_mismatch"),
+        Err(_) => return Err("store_io_error"),
+    };
+    let bytes = match handle.read_all(16 * 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(StoreError::Corrupt { .. }) => return Err("hash_mismatch"),
+        Err(_) => return Err("store_io_error"),
+    };
+    if !id.authenticates(&bytes) {
+        return Err("hash_mismatch");
+    }
+
+    let skip_envelope =
+        (is_exact_leaf && id.kind() == ObjectKind::Observation && id.schema_version() == 1)
+            || is_opaque_leaf_kind(id.kind());
+
+    active.insert(id);
+    if !skip_envelope {
+        let env = ContentEnvelope::from_canonical_bytes(&bytes).map_err(|_| "corrupt_envelope")?;
+        if env.schema_version() != id.schema_version() {
+            active.remove(&id);
+            return Err("envelope_schema_version_mismatch");
+        }
+        for child in env.children() {
+            let child_is_exact_leaf = is_exact_checkpoint_leaf_role(id.kind(), &env, child.role());
+            walk_store_closure_dfs(
+                graph,
+                Some(id),
+                child.id(),
+                child_is_exact_leaf,
+                active,
+                visited,
+            )?;
+        }
+    }
+    active.remove(&id);
+    visited.insert(id);
+    Ok(())
+}
+
+fn verify_store_closure_roots(
+    graph: &StoreGraph,
+    roots: &[ContentId],
+) -> Result<BTreeSet<ContentId>, &'static str> {
+    let mut active = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for &root in roots {
+        walk_store_closure_dfs(graph, None, root, false, &mut active, &mut visited)?;
+    }
+    Ok(visited)
+}
+
+fn populate_vector_store_objects(
+    graph: &StoreGraph,
+    objects: &[Value],
+) -> Result<Vec<ContentId>, &'static str> {
+    let mut ids = Vec::with_capacity(objects.len());
+    let mut seen = BTreeSet::new();
+
+    for obj in objects {
+        let cid = if let Some(id_str) = obj.get("id").and_then(Value::as_str) {
+            let kind_tag = id_str.split('.').next().ok_or("invalid_object_id")?;
+            if parse_object_kind(kind_tag).is_err() {
+                return Err("unknown_object_kind");
+            }
+            ContentId::parse(id_str).map_err(|_| "invalid_object_id")?
+        } else {
+            let kind_tag = obj
+                .get("kind")
+                .and_then(Value::as_str)
+                .ok_or("unknown_object_kind")?;
+            if parse_object_kind(kind_tag).is_err() {
+                return Err("unknown_object_kind");
+            }
+            let schema_version = obj
+                .get("schema_version")
+                .and_then(Value::as_u64)
+                .ok_or("invalid_schema_version")?;
+            let digest_hex = obj
+                .get("digest_hex")
+                .and_then(Value::as_str)
+                .ok_or("invalid_digest_hex")?;
+            let encoded = format!("{kind_tag}.{schema_version}.{digest_hex}");
+            ContentId::parse(&encoded).map_err(|_| "invalid_digest_hex")?
+        };
+
+        if !seen.insert(cid) {
+            return Err("duplicate_object");
+        }
+
+        let bytes = if let Some(hex) = obj.get("bytes_hex").and_then(Value::as_str) {
+            decode_hex(hex).map_err(|_| "invalid_hex")?
+        } else if let Some(utf8) = obj.get("bytes_utf8").and_then(Value::as_str) {
+            utf8.as_bytes().to_vec()
+        } else {
+            return Err("missing_object_bytes");
+        };
+
+        match graph.put_if_absent(cid, &BlobHandle::from_bytes(bytes)) {
+            Ok(_) => ids.push(cid),
+            Err(StoreError::Corrupt { .. }) => return Err("hash_mismatch"),
+            Err(_) => return Err("store_put_error"),
+        }
+    }
+
+    Ok(ids)
+}
+
+fn populate_vector_refs(
+    ref_backend: &DirectoryRefBackend,
+    refs_val: &Value,
+) -> Result<Vec<(String, ContentId)>, Box<dyn Error>> {
+    let mut out = Vec::new();
+    if let Some(obj) = refs_val.as_object() {
+        for (name, target_val) in obj {
+            let target_str = target_val.as_str().ok_or("ref target must be a string")?;
+            let target = ContentId::parse(target_str)?;
+            ref_backend.compare_exchange(&RefName::new(name)?, None, target)?;
+            out.push((name.clone(), target));
+        }
+    }
+    Ok(out)
+}
+
+fn replay_diff_campaign_store_closure(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let dir = tempdir()?;
+    let (_blob_admin, ref_backend, graph) = build_directory_store_graph(dir.path())?;
+    let objects = input["objects"].as_array().ok_or("missing input.objects")?;
+    let refs = populate_vector_refs(&ref_backend, &input["refs"])?;
+
+    let outcome: Result<(usize, usize), &'static str> = (|| {
+        let all_ids = populate_vector_store_objects(&graph, objects)?;
+        let _all_verified = verify_store_closure_roots(&graph, &all_ids)?;
+        let reachable = if refs.is_empty() {
+            all_ids.iter().copied().collect()
+        } else {
+            let root_ids: Vec<ContentId> = refs.iter().map(|(_, id)| *id).collect();
+            verify_store_closure_roots(&graph, &root_ids)?
+        };
+        Ok((all_ids.len(), reachable.len()))
+    })();
+
+    let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+    assert_eq!(
+        outcome.is_ok(),
+        expect_ok,
+        "vector {name} store_closure ok mismatch: outcome={outcome:?}"
+    );
+    match outcome {
+        Ok((objects_verified, reachable_count)) => {
+            assert_eq!(
+                u64::try_from(objects_verified)?,
+                expected["objects_verified"]
+                    .as_u64()
+                    .ok_or("missing expected.objects_verified")?,
+                "vector {name} objects_verified"
+            );
+            assert_eq!(
+                u64::try_from(reachable_count)?,
+                expected["reachable_count"]
+                    .as_u64()
+                    .ok_or("missing expected.reachable_count")?,
+                "vector {name} reachable_count"
+            );
+        }
+        Err(err_code) => {
+            assert_eq!(
+                err_code,
+                expected["error"].as_str().ok_or("missing expected.error")?,
+                "vector {name} store_closure error code"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn replay_diff_campaign_exact_manifest(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let dir = tempdir()?;
+    let (_blob_admin, ref_backend, graph) = build_directory_store_graph(dir.path())?;
+    let objects = input["objects"].as_array().ok_or("missing input.objects")?;
+    let _refs = populate_vector_refs(&ref_backend, &input["refs"])?;
+    let manifest_id = ContentId::parse(
+        input["manifest_id"]
+            .as_str()
+            .ok_or("missing input.manifest_id")?,
+    )?;
+
+    let outcome: Result<(usize, usize, usize, usize), &'static str> = (|| {
+        let _all_ids = populate_vector_store_objects(&graph, objects)?;
+        if manifest_id.kind() != ObjectKind::ExactManifest {
+            return Err("not_exact_manifest");
+        }
+        let closure = verify_store_closure_roots(&graph, &[manifest_id])?;
+        let ram_extents = closure
+            .iter()
+            .filter(|id| id.kind() == ObjectKind::RamExtent)
+            .count();
+        let disk_extents = closure
+            .iter()
+            .filter(|id| id.kind() == ObjectKind::DiskExtent)
+            .count();
+        let device_states = closure
+            .iter()
+            .filter(|id| id.kind() == ObjectKind::DeviceState)
+            .count();
+        if ram_extents == 0 || disk_extents == 0 || device_states == 0 {
+            return Err("missing_manifest_extent");
+        }
+        Ok((closure.len(), ram_extents, disk_extents, device_states))
+    })();
+
+    let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+    assert_eq!(
+        outcome.is_ok(),
+        expect_ok,
+        "vector {name} exact_manifest ok mismatch: outcome={outcome:?}"
+    );
+    match outcome {
+        Ok((total_objects, ram_extents, disk_extents, device_states)) => {
+            assert_eq!(
+                manifest_id.encode(),
+                expected["manifest_id"]
+                    .as_str()
+                    .ok_or("missing expected.manifest_id")?,
+                "vector {name} manifest_id"
+            );
+            assert_eq!(
+                u64::try_from(total_objects)?,
+                expected["total_objects"]
+                    .as_u64()
+                    .ok_or("missing expected.total_objects")?,
+                "vector {name} total_objects"
+            );
+            assert_eq!(
+                u64::try_from(ram_extents)?,
+                expected["ram_extents"]
+                    .as_u64()
+                    .ok_or("missing expected.ram_extents")?,
+                "vector {name} ram_extents"
+            );
+            assert_eq!(
+                u64::try_from(disk_extents)?,
+                expected["disk_extents"]
+                    .as_u64()
+                    .ok_or("missing expected.disk_extents")?,
+                "vector {name} disk_extents"
+            );
+            assert_eq!(
+                u64::try_from(device_states)?,
+                expected["device_states"]
+                    .as_u64()
+                    .ok_or("missing expected.device_states")?,
+                "vector {name} device_states"
+            );
+        }
+        Err(err_code) => {
+            assert_eq!(
+                err_code,
+                expected["error"].as_str().ok_or("missing expected.error")?,
+                "vector {name} exact_manifest error code"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn replay_diff_campaign_gc_sweep(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let dir = tempdir()?;
+    let (blob_admin, ref_backend, graph) = build_directory_store_graph(dir.path())?;
+    let objects = input["objects"].as_array().ok_or("missing input.objects")?;
+    let refs = populate_vector_refs(&ref_backend, &input["refs"])?;
+    let deleted_ids: Vec<ContentId> = input["deleted"]
+        .as_array()
+        .ok_or("missing input.deleted")?
+        .iter()
+        .map(|v| {
+            let s = v.as_str().ok_or("deleted element must be a string")?;
+            Ok(ContentId::parse(s)?)
+        })
+        .collect::<Result<_, Box<dyn Error>>>()?;
+
+    let outcome: Result<(usize, usize), &'static str> = (|| {
+        let _all_ids = populate_vector_store_objects(&graph, objects)?;
+        let root_ids: Vec<ContentId> = refs.iter().map(|(_, id)| *id).collect();
+        let reachable = verify_store_closure_roots(&graph, &root_ids)?;
+
+        for del_id in &deleted_ids {
+            if reachable.contains(del_id) {
+                return Err("gc_deleted_reachable_object");
+            }
+        }
+
+        // Execute the sound GC deletion against the real DirectoryBlobBackend
+        // administrative inventory fence and confirm every reachable object survives.
+        let mut fence = blob_admin
+            .acquire_inventory_fence()
+            .map_err(|_| "inventory_fence_error")?;
+        let mut deleted_count = 0usize;
+        for &del_id in &deleted_ids {
+            match fence.delete_candidate(del_id) {
+                Ok(PlannedDeleteDisposition::Deleted) => deleted_count += 1,
+                Ok(PlannedDeleteDisposition::AlreadyAbsent) => {}
+                Err(_) => return Err("delete_candidate_error"),
+            }
+        }
+        drop(fence);
+
+        let post_gc_reachable = verify_store_closure_roots(&graph, &root_ids)?;
+        if post_gc_reachable != reachable {
+            return Err("post_gc_reachability_changed");
+        }
+        Ok((reachable.len(), deleted_count))
+    })();
+
+    let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+    assert_eq!(
+        outcome.is_ok(),
+        expect_ok,
+        "vector {name} gc_sweep ok mismatch: outcome={outcome:?}"
+    );
+    match outcome {
+        Ok((reachable_count, deleted_count)) => {
+            assert_eq!(
+                u64::try_from(reachable_count)?,
+                expected["reachable_count"]
+                    .as_u64()
+                    .ok_or("missing expected.reachable_count")?,
+                "vector {name} reachable_count"
+            );
+            assert_eq!(
+                u64::try_from(deleted_count)?,
+                expected["deleted_count"]
+                    .as_u64()
+                    .ok_or("missing expected.deleted_count")?,
+                "vector {name} deleted_count"
+            );
+        }
+        Err(err_code) => {
+            assert_eq!(
+                err_code,
+                expected["error"].as_str().ok_or("missing expected.error")?,
+                "vector {name} gc_sweep error code"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn diff_campaign_store_closure_manifest_and_gc_vectors_match_rust_bit_for_bit() -> TestResult {
+    // 1. Replay every `store_closure`, `exact_manifest`, and `gc_sweep` case
+    //    from `formal/crucible/vectors/diff-campaign.json` against real Rust
+    //    `DirectoryBlobBackend` + `ContentEnvelope` + `StoreGraph`.
+    let vectors = load_vectors("diff-campaign.json")?;
+    let mut replayed = 0usize;
+    let mut other_modes = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+        let mode = input["mode"].as_str().ok_or("missing input.mode")?;
+
+        match mode {
+            "store_closure" => {
+                replay_diff_campaign_store_closure(name, input, expected)?;
+                replayed += 1;
+            }
+            "exact_manifest" => {
+                replay_diff_campaign_exact_manifest(name, input, expected)?;
+                replayed += 1;
+            }
+            "gc_sweep" => {
+                replay_diff_campaign_gc_sweep(name, input, expected)?;
+                replayed += 1;
+            }
+            "campaign_lineage"
+            | "selection"
+            | "finding_candidate"
+            | "hot_fork_continuation"
+            | "fat_thin_tape"
+            | "bundle" => {
+                other_modes += 1;
+            }
+            other => return Err(format!("unknown diff-campaign vector mode `{other}`").into()),
+        }
+    }
+
+    assert_eq!(replayed, 9);
+    assert_eq!(replayed + other_modes, vectors.len());
+
+    // 2. Populate a real Rust `DirectoryBlobBackend` + `DirectoryRefBackend`
+    //    store directory with a multi-level `CRUCOBJE` parent -> child closure:
+    //      CampaignSnapshot(3) -> CampaignFact(15) -> ExactManifest(5)
+    //                                                 -> RamExtent(1)
+    //                                                 -> DiskExtent(1)
+    //                                                 -> DeviceState(1)
+    //                          -> Trace(1)
+    let live_dir = tempdir()?;
+    let (_blob_admin, ref_backend, graph) = build_directory_store_graph(live_dir.path())?;
+
+    let ram_bytes = b"m13-live-ram-extent-page-0".to_vec();
+    let ram_id = ContentId::for_bytes(ObjectKind::RamExtent, 1, &ram_bytes);
+    graph.put_if_absent(ram_id, &BlobHandle::from_bytes(ram_bytes))?;
+
+    let disk_bytes = b"m13-live-disk-extent-block-0".to_vec();
+    let disk_id = ContentId::for_bytes(ObjectKind::DiskExtent, 1, &disk_bytes);
+    graph.put_if_absent(disk_id, &BlobHandle::from_bytes(disk_bytes))?;
+
+    let device_bytes = b"m13-live-device-vmstate-v1".to_vec();
+    let device_id = ContentId::for_bytes(ObjectKind::DeviceState, 1, &device_bytes);
+    graph.put_if_absent(device_id, &BlobHandle::from_bytes(device_bytes))?;
+
+    let trace_bytes = b"CRUCIBLE-RUN-JOURNAL-V1\0m13-live-trace".to_vec();
+    let trace_id = ContentId::for_bytes(ObjectKind::Trace, 1, &trace_bytes);
+    graph.put_if_absent(trace_id, &BlobHandle::from_bytes(trace_bytes))?;
+
+    let manifest_env = ContentEnvelope::new(
+        "crucible.executor.exact-checkpoint-root",
+        5,
+        BTreeSet::from([
+            ContentChild::new("ram.00000000", ram_id)?,
+            ContentChild::new("disk.00000000", disk_id)?,
+            ContentChild::new("manifest", device_id)?,
+        ]),
+        b"m13-exact-manifest-body".to_vec(),
+    )?;
+    let manifest_bytes = manifest_env.canonical_bytes();
+    let manifest_id = manifest_env.content_id(ObjectKind::ExactManifest);
+    graph.put_if_absent(manifest_id, &BlobHandle::from_bytes(manifest_bytes))?;
+
+    let fact_env = ContentEnvelope::new(
+        "crucible.campaign.fact",
+        15,
+        BTreeSet::from([
+            ContentChild::new("checkpoint", manifest_id)?,
+            ContentChild::new("trace", trace_id)?,
+        ]),
+        b"m13-campaign-fact-body".to_vec(),
+    )?;
+    let fact_bytes = fact_env.canonical_bytes();
+    let fact_id = fact_env.content_id(ObjectKind::CampaignFact);
+    graph.put_if_absent(fact_id, &BlobHandle::from_bytes(fact_bytes))?;
+
+    let snapshot_env = ContentEnvelope::new(
+        "crucible.campaign.snapshot",
+        3,
+        BTreeSet::from([ContentChild::new("transition", fact_id)?]),
+        b"m13-campaign-snapshot-body".to_vec(),
+    )?;
+    let snapshot_bytes = snapshot_env.canonical_bytes();
+    let snapshot_id = snapshot_env.content_id(ObjectKind::CampaignSnapshot);
+    graph.put_if_absent(snapshot_id, &BlobHandle::from_bytes(snapshot_bytes))?;
+
+    ref_backend.compare_exchange(&RefName::new("campaign/head")?, None, snapshot_id)?;
+
+    // Confirm Rust closure walker agrees on all 7 objects before invoking Lean.
+    let rust_closure = verify_store_closure_roots(&graph, &[snapshot_id])?;
+    assert_eq!(rust_closure.len(), 7);
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // 3. Positive control: live `crucible-model diff-campaign <store_dir>` passes
+    //    with exit 0, `ok: true`, `objects_verified == 7`, `reachable_count == 7`.
+    let (exit_code, verdict) = run_diff_campaign(&model_bin, live_dir.path())?;
+    assert_eq!(
+        exit_code,
+        Some(0),
+        "diff-campaign store positive control failed: {verdict}"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(true));
+    assert_eq!(verdict["objects_verified"], json!(7));
+    assert_eq!(verdict["reachable_count"], json!(7));
+
+    // 4. Negative control: delete a referenced leaf child from disk and confirm
+    //    `crucible-model diff-campaign <store_dir>` fails closed with exit 1 and
+    //    `error == "dangling_child"`.
+    let dangling_leaf_path = object_file_path(live_dir.path(), disk_id);
+    fs::remove_file(&dangling_leaf_path)?;
+
+    let (bad_exit, bad_verdict) = run_diff_campaign(&model_bin, live_dir.path())?;
+    assert_eq!(
+        bad_exit,
+        Some(1),
+        "dangling child deletion must fail closed with exit 1: {bad_verdict}"
+    );
+    assert_eq!(bad_verdict["ok"], Value::Bool(false));
+    assert_eq!(bad_verdict["error"], json!("dangling_child"));
+
     Ok(())
 }

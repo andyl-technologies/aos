@@ -10,6 +10,7 @@ pub(crate) struct LiveQemuReplayResources {
     pub(crate) lifecycle_artifacts: Option<std::sync::Arc<crucible_engine::MemoryDagStore>>,
     pub(crate) bounded_scheduler_preemption:
         Option<crucible_daemon::BoundedSchedulerPreemptionEvidence>,
+    pub(crate) formal_oracle: FormalOracleArgs,
 }
 
 /// Re-executes an artifact through a fresh packaged-QEMU lifecycle session.
@@ -91,8 +92,20 @@ pub(crate) fn run_live_qemu_artifact_replay(
             (BackendCommandStatus::Crashed, 3),
         ],
         invalid_scenario_exit_code: 4,
+        formal_oracle: resources.formal_oracle.clone(),
+    };
+    let formal_oracles = if resources.formal_oracle.is_active() {
+        let resolved = resources.formal_oracle.spawn_and_resolve()?;
+        let shared_sink = resolved.new_shared_sink();
+        Some((resolved, shared_sink))
+    } else {
+        None
     };
     let mut config = production_qemu_lifecycle_config(backend)?;
+    if let Some((_, shared_sink)) = &formal_oracles {
+        config = config
+            .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
+    }
     if let Some(run_ceiling_ticks) = contract.run_ceiling_ticks {
         config = config.with_run_ceiling_ticks(run_ceiling_ticks);
     }
@@ -129,6 +142,9 @@ pub(crate) fn run_live_qemu_artifact_replay(
             contract,
             config,
         )?;
+        if let Some((resolved, shared_sink)) = formal_oracles {
+            let _evaluation = resolved.drain_and_evaluate(&shared_sink, report.final_quanta)?;
+        }
         return Ok((run_plan, report));
     }
     validate_live_qemu_campaign_owner(contract, schedule, resources.campaign_closure.is_some())?;
@@ -176,6 +192,9 @@ pub(crate) fn run_live_qemu_artifact_replay(
         schedule.clone(),
         replay_closure,
     )?;
+    if let Some((resolved, shared_sink)) = formal_oracles {
+        let _evaluation = resolved.drain_and_evaluate(&shared_sink, report.final_quanta)?;
+    }
     Ok((run_plan, report))
 }
 

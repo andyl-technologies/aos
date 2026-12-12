@@ -17,13 +17,13 @@ pub use wire::{
     TraceChannel, TraceChannelMask,
 };
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::codec::{Canonical, Encoder};
 use crate::{
-    CampaignCodecError, CampaignHash, CampaignPlanningView, ConfigurationId, CoverageProjection,
-    GUIDANCE_MICROS_PER_UNIT, ObjectiveValue, PuctScore,
+    CampaignCodecError, CampaignHash, CampaignLineage, CampaignPlanningView, ConfigurationId,
+    CoverageProjection, GUIDANCE_MICROS_PER_UNIT, ObjectiveValue, PuctScore,
 };
 
 /// Domain separator for protocol-level semantic coverage hashes.
@@ -375,6 +375,15 @@ pub fn margin_urgency_objective_value(margins: &BTreeMap<String, i64>) -> Object
 /// Higher scores promote high-leverage protocol transition states (for example
 /// `beam_handoff` and `near_bdp_cliff`) for retention in bounded hot-fork
 /// source-world pools over idle states.
+///
+/// # Ordering
+///
+/// [`Ord`] compares all fields in descending importance order so that
+/// `a.cmp(&b) == Ordering::Equal` holds if and only if `a == b`:
+/// `priority`, `recommended_anchor`, `margin_urgency_micros`,
+/// `fork_interest_priority`, `is_novel_abstract_state`, and finally
+/// `min_margin` (where `Some(_)` outranks `None` and tighter/more-negative
+/// headroom margins outrank larger margins).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub struct HotForkAnchorScore {
     /// Combined deterministic retention priority (`0..=u32::MAX`) suitable for
@@ -453,6 +462,13 @@ impl Ord for HotForkAnchorScore {
                 self.is_novel_abstract_state
                     .cmp(&other.is_novel_abstract_state)
             })
+            .then_with(|| {
+                // `Some(_)` outranks `None`; among present margins, smaller
+                // (tighter / more deeply breached) margins rank strictly higher.
+                self.min_margin
+                    .map(Reverse)
+                    .cmp(&other.min_margin.map(Reverse))
+            })
     }
 }
 
@@ -508,6 +524,14 @@ impl GuidedRankingConfig {
             adversarial_seed_bonus_micros: 500_000,
             dedup_penalty_scale_micros: 600_000,
         }
+    }
+
+    /// Derives a guided ranking configuration from `lineage`'s pinned formal
+    /// oracle metadata, or returns `None` when the lineage is unguided.
+    #[must_use]
+    pub fn from_lineage(lineage: &CampaignLineage) -> Option<Self> {
+        let pin = lineage.formal_oracle()?;
+        Some(Self::for_dedup_mode(pin.dedup_mode))
     }
 }
 

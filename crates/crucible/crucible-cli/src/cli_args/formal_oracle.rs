@@ -1,12 +1,20 @@
 //! Formal-oracle attachment, trace profile, and channel override CLI arguments.
 //!
-//! [`FormalOracleArgs`] is flattened into `crucible run`, `crucible debug`, and
-//! `crucible replay`. It resolves `--trace-profile`, repeatable `--trace-enable`
-//! (`CHAN[:CAP]`), and repeatable `--trace-disable` (`CHAN`) into a validated
+//! [`FormalOracleArgs`] is flattened into `crucible run`, `crucible debug`,
+//! `crucible replay`, `crucible campaign replay`, and `crucible campaign debug`.
+//! It resolves `--trace-profile`, repeatable `--trace-enable` (`CHAN[:CAP]`),
+//! and repeatable `--trace-disable` (`CHAN`) into a validated
 //! [`crucible_engine::TraceConfig`] while failing closed on malformed channel
-//! specs or unsatisfied oracle capability requirements.
+//! specs, spawn failures, or unsatisfied oracle capability requirements.
+
+use std::ffi::OsString;
+use std::sync::{Mutex, PoisonError};
 
 use super::*;
+
+/// Environment variable overriding the `crucible-model` binary path used for
+/// `--formal-model <MODEL>` sidecar spawning.
+pub(crate) const CRUCIBLE_MODEL_ENV: &str = "CRUCIBLE_MODEL";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum TraceProfileArg {
@@ -230,6 +238,113 @@ impl FormalOracleArgs {
         Ok(())
     }
 
+    /// Returns `true` when at least one `--formal-model` or `--workload-oracle`
+    /// sidecar was requested.
+    #[must_use]
+    pub(crate) fn has_attached_oracles(&self) -> bool {
+        !self.formal_model.is_empty() || !self.workload_oracle.is_empty()
+    }
+
+    /// Returns `true` when any explicit trace profile or channel override flag
+    /// was supplied beyond the default `--trace-profile auto`.
+    #[must_use]
+    pub(crate) fn has_explicit_trace_config(&self) -> bool {
+        self.trace_profile != TraceProfileArg::Auto
+            || !self.trace_enable.is_empty()
+            || !self.trace_disable.is_empty()
+    }
+
+    /// Returns `true` when formal oracle attachment or explicit trace routing
+    /// must be wired into the session or lifecycle.
+    #[must_use]
+    pub(crate) fn is_active(&self) -> bool {
+        self.has_attached_oracles() || self.has_explicit_trace_config()
+    }
+
+    /// Fails closed when local sidecar flags (`--formal-model` or
+    /// `--workload-oracle`) are combined with a remote `--daemon` target.
+    pub(crate) fn reject_for_remote_daemon(&self, subcommand: &str) -> Result<(), CliError> {
+        if self.has_attached_oracles() {
+            return Err(usage_error(format!(
+                "--formal-model and --workload-oracle spawn local formal oracle sidecars and cannot be used with remote --daemon in `{subcommand}`"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Spawns every requested `--formal-model` and `--workload-oracle` sidecar,
+    /// completes each `crucible.formal-oracle.v1` `hello` handshake, and
+    /// validates the resolved [`crucible_engine::TraceConfig`] fail-closed
+    /// before any VM or session launches.
+    pub(crate) fn spawn_and_resolve(&self) -> Result<ResolvedFormalOracles, CliError> {
+        self.validate_flag_syntax()?;
+
+        let mode = self.oracle_mode.oracle_mode();
+        let encoding = self.oracle_encoding.oracle_encoding();
+        let dedup_mode = self.abstract_dedup.abstract_dedup_mode();
+
+        let model_program = std::env::var_os(CRUCIBLE_MODEL_ENV)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("crucible-model"));
+
+        let mut spawned = Vec::with_capacity(self.formal_model.len() + self.workload_oracle.len());
+        for model in &self.formal_model {
+            let client = crucible_session::FormalOracleClient::spawn_command(
+                &model_program,
+                ["serve", model.as_str()],
+                mode,
+                encoding,
+            )
+            .map_err(|error| {
+                backend_error(format!(
+                    "failed to spawn formal model oracle `{model}` via `{}`: {error}",
+                    Path::new(&model_program).display()
+                ))
+            })?;
+            spawned.push(client);
+        }
+
+        for path in &self.workload_oracle {
+            let client = crucible_session::FormalOracleClient::spawn_command(
+                path,
+                ["serve"],
+                mode,
+                encoding,
+            )
+            .map_err(|error| {
+                backend_error(format!(
+                    "failed to spawn workload oracle `{}`: {error}",
+                    path.display()
+                ))
+            })?;
+            spawned.push(client);
+        }
+
+        let capabilities: Vec<crucible_engine::OracleHelloCapabilities> = spawned
+            .iter()
+            .map(|client| client.capabilities().clone())
+            .collect();
+        let trace_config = self.resolve_trace_config(&capabilities)?;
+        for client in &spawned {
+            client
+                .validate_trace_config(&trace_config)
+                .map_err(|error| usage_error(error.to_string()))?;
+        }
+
+        let clients = spawned
+            .into_iter()
+            .map(|client| Arc::new(Mutex::new(client)))
+            .collect();
+
+        Ok(ResolvedFormalOracles {
+            trace_config,
+            mode,
+            dedup_mode,
+            clients,
+            capabilities,
+        })
+    }
+
     /// Resolves `--trace-profile`, `--trace-enable`, and `--trace-disable`
     /// against `attached_oracles` into a validated [`crucible_engine::TraceConfig`].
     ///
@@ -266,6 +381,184 @@ impl FormalOracleArgs {
         }
 
         Ok(config)
+    }
+}
+
+/// Summary of evaluating drained formal trace events across attached oracles
+/// after a batch campaign or replay execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FormalOracleBatchEvaluation {
+    pub(crate) evaluated_events: usize,
+    pub(crate) violations: Vec<crucible_session::FormalOracleViolation>,
+}
+
+/// Spawned and capability-validated formal oracle sidecar set ready to attach
+/// to a session [`crucible_session::Engine`] or evaluate a batch trace sink.
+pub(crate) struct ResolvedFormalOracles {
+    trace_config: crucible_engine::TraceConfig,
+    mode: crucible_session::FormalOracleMode,
+    dedup_mode: crucible_engine::AbstractDedupMode,
+    clients: Vec<Arc<Mutex<crucible_session::FormalOracleClient>>>,
+    capabilities: Vec<crucible_engine::OracleHelloCapabilities>,
+}
+
+impl ResolvedFormalOracles {
+    /// Returns the validated [`crucible_engine::TraceConfig`] covering all
+    /// spawned oracles and CLI overrides.
+    #[must_use]
+    pub(crate) const fn trace_config(&self) -> crucible_engine::TraceConfig {
+        self.trace_config
+    }
+
+    /// Returns the configured enforcement mode (`Observe`, `Break`, or `FailClosed`).
+    #[must_use]
+    pub(crate) const fn mode(&self) -> crucible_session::FormalOracleMode {
+        self.mode
+    }
+
+    /// Returns the configured semantic deduplication mode (`Soft` or `Hard`).
+    #[must_use]
+    pub(crate) const fn dedup_mode(&self) -> crucible_engine::AbstractDedupMode {
+        self.dedup_mode
+    }
+
+    /// Returns the negotiated `hello` capability advertisements for all spawned oracles.
+    #[must_use]
+    pub(crate) fn capabilities(&self) -> &[crucible_engine::OracleHelloCapabilities] {
+        &self.capabilities
+    }
+
+    /// Creates a shared [`crucible_session::SessionFormalTraceSink`] initialized
+    /// to this resolved trace mask.
+    #[must_use]
+    pub(crate) fn new_shared_sink(&self) -> Arc<crucible_session::SessionFormalTraceSink> {
+        Arc::new(crucible_session::SessionFormalTraceSink::new(
+            self.trace_config.mask,
+        ))
+    }
+
+    /// Configures `engine`'s formal trace config/sink and attaches every spawned
+    /// oracle client as a [`crucible_session::FormalOracleHook`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crucible_session::FormalOracleError::CapabilityMismatch`] if
+    /// any oracle fails capability validation against `self.trace_config`.
+    pub(crate) fn attach_to_engine<L>(
+        &self,
+        engine: &mut crucible_session::Engine<L>,
+        shared_sink: Option<Arc<crucible_session::SessionFormalTraceSink>>,
+    ) -> Result<(), crucible_session::FormalOracleError> {
+        if let Some(sink) = shared_sink {
+            engine.set_formal_trace_sink(sink);
+        }
+        engine.set_formal_trace_config(self.trace_config);
+
+        for (client, caps) in self.clients.iter().zip(&self.capabilities) {
+            let hook = SharedFormalOracleHook {
+                client: Arc::clone(client),
+                mode: self.mode,
+                capabilities: caps.clone(),
+            };
+            engine.attach_formal_oracle(Box::new(hook))?;
+        }
+        Ok(())
+    }
+
+    /// Drains buffered formal trace events from `sink` and evaluates them
+    /// across all spawned oracle clients, enforcing `Observe`, `Break`, and
+    /// `FailClosed` semantics.
+    pub(crate) fn drain_and_evaluate(
+        &self,
+        sink: &crucible_session::SessionFormalTraceSink,
+        quantum_index: u64,
+    ) -> Result<FormalOracleBatchEvaluation, CliError> {
+        let drained = sink.drain();
+        let evaluated_events = drained.len();
+        if self.clients.is_empty() {
+            return Ok(FormalOracleBatchEvaluation {
+                evaluated_events,
+                violations: Vec::new(),
+            });
+        }
+
+        let mut violations = Vec::new();
+        for (client, caps) in self.clients.iter().zip(&self.capabilities) {
+            let subscribed = crucible_session::oracle_subscribed_mask(caps);
+            let verdict = {
+                let mut guard = client.lock().unwrap_or_else(PoisonError::into_inner);
+                if subscribed.is_empty() {
+                    guard.step_batch(quantum_index, &drained)
+                } else {
+                    let filtered: Vec<crucible_engine::FormalTraceEvent> = drained
+                        .iter()
+                        .filter(|event| subscribed.contains(event.channel()))
+                        .cloned()
+                        .collect();
+                    guard.step_batch(quantum_index, &filtered)
+                }
+            }
+            .map_err(|error| {
+                backend_error(format!(
+                    "formal oracle `{}` evaluation failed: {error}",
+                    caps.oracle_id
+                ))
+            })?;
+
+            if let crucible_session::OracleStepVerdict::Violation(violation) = verdict {
+                match self.mode {
+                    crucible_session::FormalOracleMode::Observe => {
+                        violations.push(violation);
+                    }
+                    crucible_session::FormalOracleMode::Break => {
+                        return Err(backend_error(format!(
+                            "formal oracle `{}` halted batch execution (mode=break): {} ({})",
+                            violation.oracle_id,
+                            violation.canonical_label(),
+                            violation.reason
+                        )));
+                    }
+                    crucible_session::FormalOracleMode::FailClosed => {
+                        return Err(backend_error(format!(
+                            "formal oracle `{}` failed closed: {} ({})",
+                            violation.oracle_id,
+                            violation.canonical_label(),
+                            violation.reason
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(FormalOracleBatchEvaluation {
+            evaluated_events,
+            violations,
+        })
+    }
+}
+
+struct SharedFormalOracleHook {
+    client: Arc<Mutex<crucible_session::FormalOracleClient>>,
+    mode: crucible_session::FormalOracleMode,
+    capabilities: crucible_engine::OracleHelloCapabilities,
+}
+
+impl crucible_session::FormalOracleHook for SharedFormalOracleHook {
+    fn mode(&self) -> crucible_session::FormalOracleMode {
+        self.mode
+    }
+
+    fn capabilities(&self) -> &crucible_engine::OracleHelloCapabilities {
+        &self.capabilities
+    }
+
+    fn on_quantum_boundary(
+        &mut self,
+        quantum_index: u64,
+        events: &[crucible_engine::FormalTraceEvent],
+    ) -> Result<crucible_session::OracleStepVerdict, crucible_session::FormalOracleError> {
+        let mut guard = self.client.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.step_batch(quantum_index, events)
     }
 }
 
@@ -468,6 +761,229 @@ mod tests {
             ..FormalOracleArgs::default()
         };
         assert!(unknown_chan.validate_static().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn campaign_replay_and_debug_help_expose_all_formal_oracle_flags() {
+        let mut root = Cli::command();
+        root.build();
+        let campaign = root
+            .find_subcommand_mut("campaign")
+            .unwrap_or_else(|| panic!("campaign subcommand must exist"));
+
+        let expected_flags = [
+            "--formal-model",
+            "--workload-oracle",
+            "--trace-profile",
+            "--trace-enable",
+            "--trace-disable",
+            "--oracle-mode",
+            "--oracle-encoding",
+            "--abstract-dedup",
+        ];
+
+        for sub in ["replay", "debug"] {
+            let help = campaign
+                .find_subcommand_mut(sub)
+                .unwrap_or_else(|| panic!("campaign {sub} subcommand must exist"))
+                .render_long_help()
+                .to_string();
+            for flag in expected_flags {
+                assert!(
+                    help.contains(flag),
+                    "`crucible campaign {sub} --help` is missing `{flag}`:\n{help}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn formal_oracle_plans_and_remote_daemon_fail_closed() -> Result<(), Box<dyn Error>> {
+        // Default args are inactive.
+        let default_args = FormalOracleArgs::default();
+        assert!(!default_args.has_attached_oracles());
+        assert!(!default_args.has_explicit_trace_config());
+        assert!(!default_args.is_active());
+
+        // `plan_run_invocation` retains formal_oracle on RunInvocationPlan.
+        let run_cli = Cli::try_parse_from([
+            "crucible",
+            "run",
+            "builtin:happy-path.scn",
+            "--formal-model",
+            "scheduler",
+            "--oracle-mode",
+            "fail-closed",
+            "--abstract-dedup",
+            "hard",
+        ])?;
+        let Commands::Run(run_args) = &run_cli.command else {
+            panic!("expected run command");
+        };
+        let run_plan = plan_run_invocation(run_args, Path::new("."))?;
+        assert!(run_plan.formal_oracle.has_attached_oracles());
+        assert_eq!(run_plan.formal_oracle.formal_model, vec!["scheduler"]);
+        assert_eq!(
+            run_plan.formal_oracle.abstract_dedup.abstract_dedup_mode(),
+            crucible_engine::AbstractDedupMode::Hard
+        );
+
+        // `plan_debug_invocation` retains formal_oracle on DebugInvocationPlan.
+        let debug_cli = Cli::try_parse_from([
+            "crucible",
+            "debug",
+            "artifact.crucible",
+            "--workload-oracle",
+            "/opt/oracles/spatial-pacing-oracle",
+            "--oracle-mode",
+            "break",
+        ])?;
+        let Commands::Debug(debug_args) = &debug_cli.command else {
+            panic!("expected debug command");
+        };
+        let debug_plan = plan_debug_invocation(&debug_cli, debug_args)?;
+        assert!(debug_plan.formal_oracle.has_attached_oracles());
+        assert_eq!(
+            debug_plan.formal_oracle.workload_oracle,
+            vec![PathBuf::from("/opt/oracles/spatial-pacing-oracle")]
+        );
+
+        // Remote `--daemon` rejects local sidecar flags fail-closed for run and debug.
+        let remote_run_cli = Cli::try_parse_from([
+            "crucible",
+            "--daemon",
+            "http://127.0.0.1:9000",
+            "--trusted-unauthenticated-daemon",
+            "run",
+            "builtin:happy-path.scn",
+            "--formal-model",
+            "scheduler",
+        ])?;
+        let remote_run_err = match plan_backend_selection(&remote_run_cli) {
+            Ok(_) => panic!("remote run with --formal-model must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(remote_run_err.exit_code(), 64);
+        assert!(remote_run_err.to_string().contains("--daemon"));
+
+        let remote_debug_cli = Cli::try_parse_from([
+            "crucible",
+            "--daemon",
+            "http://127.0.0.1:9000",
+            "--trusted-unauthenticated-daemon",
+            "debug",
+            "--session",
+            "1:1:0000000000000000000000000000000000000000000000000000000000000000",
+            "--node",
+            "node-a",
+            "--workload-oracle",
+            "/opt/oracles/spatial-pacing-oracle",
+        ])?;
+        let remote_debug_err = match plan_backend_selection(&remote_debug_cli) {
+            Ok(_) => panic!("remote debug with --workload-oracle must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(remote_debug_err.exit_code(), 64);
+        assert!(remote_debug_err.to_string().contains("--daemon"));
+
+        let Commands::Debug(remote_debug_args) = &remote_debug_cli.command else {
+            panic!("expected debug command");
+        };
+        let remote_debug_plan = plan_debug_invocation(&remote_debug_cli, remote_debug_args)?;
+        let relay_err = match run_remote_debug_relay(&remote_debug_cli, &remote_debug_plan) {
+            Ok(()) => panic!("remote debug relay with --workload-oracle must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(relay_err.exit_code(), 64);
+
+        // Missing oracle executable fails closed during spawn_and_resolve.
+        let missing_oracle = FormalOracleArgs {
+            workload_oracle: vec![PathBuf::from("/nonexistent/crucible-formal-oracle-binary")],
+            ..FormalOracleArgs::default()
+        };
+        assert!(missing_oracle.spawn_and_resolve().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn formal_oracle_spawn_and_resolve_validates_live_binaries_when_present()
+    -> Result<(), Box<dyn Error>> {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let Some(workspace_root) = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+        else {
+            return Ok(());
+        };
+        let lake_bin = workspace_root.join("formal/crucible/.lake/build/bin");
+        let spatial = lake_bin.join("spatial-pacing-oracle");
+        if spatial.is_file() {
+            // Auto profile negotiates hello + computes required channel mask cleanly.
+            let args = FormalOracleArgs {
+                workload_oracle: vec![spatial.clone()],
+                oracle_mode: OracleModeArg::FailClosed,
+                oracle_encoding: OracleEncodingArg::BinaryV1,
+                abstract_dedup: AbstractDedupArg::Soft,
+                ..FormalOracleArgs::default()
+            };
+            let resolved = args.spawn_and_resolve()?;
+            assert_eq!(resolved.capabilities().len(), 1);
+            assert_eq!(
+                resolved.mode(),
+                crucible_session::FormalOracleMode::FailClosed
+            );
+            assert_eq!(
+                resolved.dedup_mode(),
+                crucible_engine::AbstractDedupMode::Soft
+            );
+            assert!(
+                resolved
+                    .trace_config()
+                    .is_enabled(crucible_engine::TraceChannel::NET_FRAMES)
+            );
+            assert!(
+                !resolved
+                    .trace_config()
+                    .is_enabled(crucible_engine::TraceChannel::FAULT_SIGNAL)
+            );
+
+            // Empty sink drain succeeds without false violations.
+            let sink = resolved.new_shared_sink();
+            let eval = resolved.drain_and_evaluate(&sink, 0)?;
+            assert_eq!(eval.evaluated_events, 0);
+            assert!(eval.violations.is_empty());
+
+            // Disabling a required channel fails closed before any VM launches.
+            let missing_channel = FormalOracleArgs {
+                workload_oracle: vec![spatial],
+                trace_profile: TraceProfileArg::Off,
+                ..FormalOracleArgs::default()
+            };
+            let err = match missing_channel.spawn_and_resolve() {
+                Ok(_) => panic!("trace-profile off with spatial-pacing-oracle must fail closed"),
+                Err(error) => error,
+            };
+            assert_eq!(err.exit_code(), 64);
+        }
+
+        let crucible_model_bin = lake_bin.join("crucible-model");
+        if crucible_model_bin.is_file() {
+            let mut client = crucible_session::FormalOracleClient::spawn_command(
+                &crucible_model_bin,
+                ["serve", "node-contract"],
+                crucible_session::FormalOracleMode::Observe,
+                crucible_engine::OracleEncoding::Ndjson,
+            )?;
+            let args = FormalOracleArgs::default();
+            let trace_config =
+                args.resolve_trace_config(std::slice::from_ref(client.capabilities()))?;
+            client.validate_trace_config(&trace_config)?;
+            let _ = client.reset(None)?;
+            client.shutdown()?;
+        }
+
         Ok(())
     }
 }

@@ -1,5 +1,6 @@
 import Crucible.Authority
 import Crucible.Campaign
+import Crucible.Campaign.Exec
 import Crucible.Codec.Cbor
 import Crucible.Codec.ContentEnvelope
 import Crucible.Codec.Jcs
@@ -64,6 +65,7 @@ import Crucible.Protocol.SpscRing
 import Crucible.Ram
 import Crucible.Ram.MerkleExec
 import Crucible.Store
+import Crucible.Store.Exec
 import Crucible.Vm.Checkpoint
 import Crucible.Vm.Guest
 import Crucible.Vm.HotFork
@@ -284,6 +286,10 @@ privilege and license boundaries.
   `WriteBackJournal` children-before-journal invariant, non-aliasing fenced
   physical repair, `PageGranularRamStore` flush-before-manifest, and weakened
   counterexamples.
+* `Crucible.Store.Exec` — executable content-addressed `StoreGraph` object
+  hash authentication (`ContentId::for_bytes`), `CRUCOBJE` v1 child-bearing
+  closure and cycle verifier, `ExactManifest` (`RamExtent` + `DiskExtent` +
+  `DeviceState`) completeness verifier, and GC reachability sweep soundness.
 * `Crucible.Authority` — 5-class `RunArena` & cross-tier `StateRootV0`
   equivalence, `RunAuthorityJournal` pre-retirement startup reap,
   `AttemptRuntimeState` sole-writer CAS + ambiguous recovery, 9-phase hot-fork
@@ -294,6 +300,12 @@ privilege and license boundaries.
   fleet equivalence (`planning_view` worker invariance), atomic
   `CampaignBudgetLedger`, and exact integer `ProgressiveWidening` / `PuctScore`
   / `StatisticalRational` SMC math.
+* `Crucible.Campaign.Exec` — bit-exact canonical encoding and `ContentId`
+  hashing for `CampaignLineage` (v1 unguided and v2 with
+  `FormalOracleLineagePin`), `ChoiceValue`/`Selection`, `FindingSignature`/
+  `FindingReplaySignature`/`FindingCandidate`, hot-fork branch continuation
+  lineage (`parent_state_root_v0 == parent.checkpoint_state_root_v0`), and
+  `Fat == Thin` tape equivalence verification driving M12's `diffRun`.
 * `Crucible.Control` — total `SessionLifecycle` transition table, read-only
   observer non-interference, multi-holder `DebugController` lease exclusivity,
   and strict `ReadOnlyGdbFilter` allowlist.

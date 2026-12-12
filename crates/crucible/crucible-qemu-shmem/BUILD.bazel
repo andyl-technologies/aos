@@ -2,6 +2,7 @@ load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_library")
 load("//tools/bazel/rules:license.bzl", "aos_license_check")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_integration_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -43,6 +44,18 @@ rust_test(
         allow_empty = True,
     ),
     crate = ":crucible_qemu_shmem",
+)
+
+aos_rust_integration_test(
+    name = "formal_conformance_vectors",
+    srcs = ["tests/formal_conformance_vectors.rs"],
+    data = ["//formal/crucible/vectors:vectors"],
+    env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
+    deps = [
+        ":crucible_qemu_shmem",
+        "@aos_crates//:blake3",
+        "@aos_crates//:serde_json",
+    ],
 )
 
 aos_license_check(

@@ -26,6 +26,7 @@ use crucible_engine::{
     SimInstant, SimulationBackend, SingleScheduler, SingleSchedulerCheckpoint, VirtualTime,
     VmArchitecture, World, WorldIoNodeKind,
 };
+pub use crucible_engine::{GuestTapeRecorder, GuestTapeSink};
 pub use crucible_qemu_host::{
     BoundedSchedulerPreemptionEvidence, BoundedSchedulerPreemptionEvidenceSnapshot,
 };
@@ -189,6 +190,7 @@ pub struct ProductionVmLifecycleConfig {
     memory_budget: Option<crucible_qemu_host::MemoryBudget>,
     ram_page_store: Option<Arc<dyn crucible_store::content_store::ImmutableBlobBackend>>,
     formal_sink: Option<Arc<dyn crucible_engine::FormalEventSink>>,
+    guest_tape_sink: Option<Arc<dyn crucible_engine::GuestTapeSink>>,
 }
 
 #[derive(Clone)]
@@ -282,6 +284,10 @@ impl std::fmt::Debug for ProductionVmLifecycleConfig {
             .field("memory_budget_configured", &self.memory_budget.is_some())
             .field("ram_page_store_configured", &self.ram_page_store.is_some())
             .field("formal_sink_configured", &self.formal_sink.is_some())
+            .field(
+                "guest_tape_sink_configured",
+                &self.guest_tape_sink.is_some(),
+            )
             .finish()
     }
 }
@@ -782,4 +788,224 @@ fn validate_app_random_branch_replay_config(
         ));
     }
     Ok(())
+}
+
+/// Builds a [`crucible_engine::GuestTapeHeader`] describing `source`'s world
+/// topology and seed for live QEMU differential verification.
+#[must_use]
+pub fn guest_tape_header_for_scenario(
+    scenario_name: impl Into<String>,
+    source: &ScenarioDefForm,
+) -> crucible_engine::GuestTapeHeader {
+    let ticks_per_instruction = crucible_engine::SIM_TICKS_PER_INSTRUCTION;
+    let mut nodes: Vec<_> = source
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| crucible_engine::GuestTapeNodeInit {
+            node_id: node.id.name.clone(),
+            initial_icount: 0,
+            ticks_per_instruction,
+        })
+        .collect();
+    nodes.sort_by(|lhs, rhs| lhs.node_id.cmp(&rhs.node_id));
+
+    let mut edges = Vec::new();
+    let mut links = Vec::new();
+    for link in source.world().links() {
+        let (left, right) = link.endpoints();
+        let latency_ticks = link.latency().ticks;
+        let canonical_id = crucible_engine::LinkId::for_endpoints(left, right);
+        edges.push(crucible_engine::GuestTapeEdgeInit {
+            from_node: left.name.clone(),
+            to_node: right.name.clone(),
+            min_latency_ticks: latency_ticks,
+        });
+        edges.push(crucible_engine::GuestTapeEdgeInit {
+            from_node: right.name.clone(),
+            to_node: left.name.clone(),
+            min_latency_ticks: latency_ticks,
+        });
+        links.push(crucible_engine::GuestTapeLinkInit {
+            link_id: canonical_id.name,
+            src_node: left.name.clone(),
+            dst_node: right.name.clone(),
+            base_latency_ticks: latency_ticks,
+        });
+    }
+
+    crucible_engine::GuestTapeHeader {
+        scenario_name: scenario_name.into(),
+        root_seed: u64::from_le_bytes({
+            let bytes = source.seed().bytes();
+            [
+                bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+            ]
+        }),
+        nodes,
+        edges,
+        links,
+    }
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Seals a contiguous prefix of live QEMU [`crucible_engine::GuestTapeStepRecord`]s
+/// into a complete `crucible.guest-tape.v1` [`crucible_engine::GuestTape`] whose
+/// per-quantum and final cryptographic `EventLog` / `RunJournal` digests are
+/// computed entirely in Rust by [`crucible_engine::EventLog`].
+///
+/// Each retained step preserves its live QEMU `node_id`, `run_seq`,
+/// `before_icount`, `published_ceiling_icount`, `reached_icount`, and
+/// `physical_stop`, and pairs them with fresh Rust-computed `EventLogOffset`,
+/// `EntryPrefixDigest`, `CausalPrefixDigest`, `CRUCIBLE-ELOGSEG` v6 bytes, and
+/// `SegmentChainDigest` values so external Lean `crucible-model diff-run` checks
+/// compare Rust against Lean rather than Lean against itself.
+///
+/// # Errors
+///
+/// Returns [`SchedulerError::BoundaryViolation`] if `recorded_steps` is empty,
+/// `max_steps` is zero, a step references an unknown node, or Rust `EventLog`
+/// encoding rejects a boundary entry.
+pub fn seal_live_guest_tape(
+    mut header: crucible_engine::GuestTapeHeader,
+    recorded_steps: &[crucible_engine::GuestTapeStepRecord],
+    max_steps: usize,
+) -> Result<crucible_engine::GuestTape, SchedulerError> {
+    if max_steps == 0 || recorded_steps.is_empty() {
+        return Err(SchedulerError::BoundaryViolation {
+            message: String::from("live guest tape requires at least one recorded QEMU quantum"),
+        });
+    }
+
+    let prefix_len = recorded_steps.len().min(max_steps);
+    let prefix = &recorded_steps[..prefix_len];
+
+    // Align each node's initial counter to the first live step observed for that
+    // node so slices starting at a primed or resumed boundary remain exact.
+    let mut first_before_by_node: BTreeMap<&str, u64> = BTreeMap::new();
+    for step in prefix {
+        first_before_by_node
+            .entry(step.node_id.as_str())
+            .or_insert(step.before_icount);
+    }
+
+    let mut node_state: BTreeMap<String, (u64, u64)> = BTreeMap::new();
+    for node in &mut header.nodes {
+        if let Some(&first_before) = first_before_by_node.get(node.node_id.as_str()) {
+            node.initial_icount = first_before;
+        }
+        let ticks_per_insn = if node.ticks_per_instruction == 0 {
+            crucible_engine::SIM_TICKS_PER_INSTRUCTION
+        } else {
+            node.ticks_per_instruction
+        };
+        node.ticks_per_instruction = ticks_per_insn;
+        node_state.insert(node.node_id.clone(), (node.initial_icount, ticks_per_insn));
+    }
+
+    let mut event_log = crucible_engine::EventLog::new();
+    let mut frontier_ticks = 0_u64;
+    let mut sealed_steps = Vec::with_capacity(prefix.len());
+
+    for (idx, recorded) in prefix.iter().enumerate() {
+        let Some(&(current_counter, ticks_per_insn)) = node_state.get(&recorded.node_id) else {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!(
+                    "live guest tape step {idx} references unknown node `{}`",
+                    recorded.node_id
+                ),
+            });
+        };
+        if recorded.before_icount != current_counter {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!(
+                    "live guest tape step {idx} counter mismatch for `{}`: expected {current_counter}, observed {}",
+                    recorded.node_id, recorded.before_icount
+                ),
+            });
+        }
+        if recorded.reached_icount < recorded.before_icount
+            || recorded.reached_icount > recorded.published_ceiling_icount
+        {
+            return Err(SchedulerError::BoundaryViolation {
+                message: format!(
+                    "live guest tape step {idx} icount window out of bounds for `{}`: before={} reached={} ceiling={}",
+                    recorded.node_id,
+                    recorded.before_icount,
+                    recorded.reached_icount,
+                    recorded.published_ceiling_icount
+                ),
+            });
+        }
+
+        let after_ticks = recorded.reached_icount.saturating_mul(ticks_per_insn);
+        let at_ticks = frontier_ticks.max(after_ticks);
+        let append = event_log.append_evaluation_boundary(
+            VirtualTime { ticks: at_ticks },
+            crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
+        )?;
+
+        if let Some(entry) = node_state.get_mut(&recorded.node_id) {
+            entry.0 = recorded.reached_icount;
+        }
+        if let Some(min_logical_time) = node_state
+            .values()
+            .map(|&(counter, tpi)| counter.saturating_mul(tpi))
+            .min()
+        {
+            frontier_ticks = frontier_ticks.max(min_logical_time);
+        }
+
+        let events = append
+            .entries
+            .iter()
+            .map(crucible_engine::GuestTapeEventRecord::from_scheduler_entry)
+            .collect();
+        let expected_checkpoint = crucible_engine::GuestTapeExpectedCheckpoint {
+            offset_prefix_hex: event_log.offset_prefix().to_hex(),
+            entry_prefix_digest_hex: event_log.entry_prefix_digest().digest().to_hex(),
+            causal_prefix_digest_hex: event_log.causal_prefix_digest().digest().to_hex(),
+            elogseg_hex: (!append.segment_bytes.is_empty())
+                .then(|| encode_lower_hex(&append.segment_bytes)),
+            segment_chain_digest_hex: None,
+            state_root_v0_hex: None,
+        };
+
+        sealed_steps.push(crucible_engine::GuestTapeStepRecord {
+            quantum_index: u64::try_from(idx).unwrap_or(u64::MAX),
+            node_id: recorded.node_id.clone(),
+            run_seq: recorded.run_seq,
+            before_icount: recorded.before_icount,
+            published_ceiling_icount: recorded.published_ceiling_icount,
+            reached_icount: recorded.reached_icount,
+            physical_stop: recorded.physical_stop,
+            tx_frames: Vec::new(),
+            events,
+            expected_checkpoint: Some(expected_checkpoint),
+        });
+    }
+
+    let expected_final = crucible_engine::GuestTapeExpectedCheckpoint {
+        offset_prefix_hex: event_log.offset_prefix().to_hex(),
+        entry_prefix_digest_hex: event_log.entry_prefix_digest().digest().to_hex(),
+        causal_prefix_digest_hex: event_log.causal_prefix_digest().digest().to_hex(),
+        elogseg_hex: None,
+        segment_chain_digest_hex: Some(event_log.segment_chain_digest().digest().to_hex()),
+        state_root_v0_hex: None,
+    };
+
+    Ok(crucible_engine::GuestTape::new(
+        header,
+        sealed_steps,
+        Some(expected_final),
+    ))
 }

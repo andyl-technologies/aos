@@ -33,11 +33,11 @@ use crucible_daemon::{
 };
 use crucible_engine::{
     Configuration, ContentAddressedBlobRef, ContentHash, EventGraph, FingerprintSample,
-    FormalEventSink, FormalTraceEvent, Icount, LinkDef, LinkId, LinkLossProbability, NodeId,
-    ObservableEventPayload, Plan, Properties, QuantumLoop, QuantumRequest, ReadyPoint,
-    ScenarioDefForm, SchedulerEventLogEntry, SchedulerEventLogPayload, Seed, SimDuration,
-    TraceChannel, VecFormalEventSink, VirtualTime, VmArchitecture, WhiteBoxPolicy, World,
-    WorldNode,
+    FormalEventSink, FormalTraceEvent, GuestTapeRecorder, Icount, LinkDef, LinkId,
+    LinkLossProbability, NodeId, ObservableEventPayload, Plan, Properties, QuantumLoop,
+    QuantumRequest, ReadyPoint, ScenarioDefForm, SchedulerEventLogEntry, SchedulerEventLogPayload,
+    Seed, SimDuration, TraceChannel, VecFormalEventSink, VirtualTime, VmArchitecture,
+    WhiteBoxPolicy, World, WorldNode,
 };
 use crucible_qemu_host::{
     MemoryBudget, PausedRestoreMode, QemuRootImageFormat, RamPolicy, SwapMode,
@@ -385,23 +385,29 @@ fn execute_two_node_run(
     fs::create_dir_all(&run_state_dir)?;
 
     let mut config = base_lifecycle_config(paths, run_state_dir.clone());
-    let formal_ram_sink = if let Some((policy, budget, store_backend)) = paging_config.clone() {
-        let sink = Arc::new(VecFormalEventSink::new(TraceChannel::RAM_PAGING.mask()));
-        config = config
-            .with_ram_policy(policy)
-            .with_memory_budget(budget)
-            .with_ram_page_store(store_backend)
-            .with_formal_sink(Arc::clone(&sink) as Arc<dyn FormalEventSink>);
-        Some(sink)
-    } else {
-        None
-    };
+    let (formal_ram_sink, guest_tape_recorder) =
+        if let Some((policy, budget, store_backend)) = paging_config.clone() {
+            let sink = Arc::new(VecFormalEventSink::new(TraceChannel::RAM_PAGING.mask()));
+            let tape_recorder = GuestTapeRecorder::default();
+            config = config
+                .with_ram_policy(policy)
+                .with_memory_budget(budget)
+                .with_ram_page_store(store_backend)
+                .with_formal_sink(Arc::clone(&sink) as Arc<dyn FormalEventSink>)
+                .with_guest_tape_sink(tape_recorder.sink());
+            (Some(sink), Some(tape_recorder))
+        } else {
+            (None, None)
+        };
 
     let host_config = host_config_for_lane(paths, lane, first_project_id)?;
     let resources = attempt_resource_limits()?;
     let scenario = source.scenario_def();
     let mut lifecycle =
         build_guarded_interactive_qemu_session(&scenario, source, config, host_config, resources)?;
+    let guest_tape_header = guest_tape_recorder
+        .as_ref()
+        .map(|_| lifecycle.guest_tape_header("bounded-ram-paging-vm"));
 
     match mode {
         RunMode::UnpagedBaseline => {
@@ -644,6 +650,20 @@ fn execute_two_node_run(
         if let Some(trace_path) = std::env::var_os("CRUCIBLE_BOUNDED_RAM_FORMAL_TRACE") {
             let ndjson = sink.to_ndjson()?;
             fs::write(&trace_path, ndjson)?;
+        }
+    }
+
+    if let (Some(recorder), Some(header)) = (guest_tape_recorder, guest_tape_header) {
+        let recorded_steps = recorder.snapshot_tape().steps;
+        assert!(
+            recorded_steps.len() >= 2,
+            "live paged run must record at least two QEMU quanta on GuestTapeRecorder (got {})",
+            recorded_steps.len()
+        );
+        if let Some(tape_path) = std::env::var_os("CRUCIBLE_BOUNDED_RAM_GUEST_TAPE") {
+            let live_tape =
+                crucible_daemon::vm_lifecycle::seal_live_guest_tape(header, &recorded_steps, 64)?;
+            live_tape.write_to_path(Path::new(&tape_path))?;
         }
     }
 

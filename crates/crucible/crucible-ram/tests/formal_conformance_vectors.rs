@@ -22,19 +22,28 @@ use serde_json::Value;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
-fn repo_root() -> PathBuf {
-    // CARGO_MANIFEST_DIR is `<repo>/crates/crucible/crucible-ram`.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .map(Path::to_path_buf)
-        .unwrap_or(manifest)
+fn vectors_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CRUCIBLE_VECTORS_DIR") {
+        let candidate = PathBuf::from(dir);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+
+    let runfiles = PathBuf::from("formal/crucible/vectors");
+    if runfiles.is_dir() {
+        return runfiles;
+    }
+
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        return Path::new(manifest).join("../../../formal/crucible/vectors");
+    }
+
+    runfiles
 }
 
 fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
-    let path = repo_root().join("formal/crucible/vectors").join(file_name);
+    let path = vectors_dir().join(file_name);
     let raw = fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)?;

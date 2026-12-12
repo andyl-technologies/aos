@@ -1,14 +1,18 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/campaign.json` against the Rust `crucible-campaign`
-//! 19-variant `CampaignFact` vocabulary, idempotent CAS + `CampaignBudgetLedger`,
-//! `CampaignMode::Strict` `planning_view()` fleet equivalence,
-//! `ProgressiveWideningDecision`, `PuctScore`, and `StatisticalRational` SMC
-//! implementations, plus live `crucible-model check-trace campaign` verification.
+//! `formal/crucible/vectors/campaign.json` and
+//! `formal/crucible/vectors/diff-campaign.json` against the Rust
+//! `crucible-campaign` 19-variant `CampaignFact` vocabulary, idempotent CAS +
+//! `CampaignBudgetLedger`, `CampaignMode::Strict` `planning_view()` fleet
+//! equivalence, `ProgressiveWideningDecision`, `PuctScore`, `StatisticalRational`
+//! SMC, `CampaignLineage`, `Selection`, `FindingSignature` /
+//! `FindingReplaySignature`, plus live `crucible-model check-trace campaign` and
+//! `crucible-model diff-campaign <store_dir>` verification.
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -16,15 +20,27 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crucible_campaign::{
-    BudgetGrant, CampaignBudgetError, CampaignBudgetLedger, CampaignCommandId,
-    CampaignControlAction, CampaignFact, CampaignFactCommitObservation, CampaignHash,
-    CampaignLineage, CampaignMode, CampaignPolicy, CampaignRepository, CampaignSeed,
-    ConfigurationId, ControlRequest, ExactRational, ExplorerPolicy, FairnessPolicy,
+    AbstractDedupMode, BooleanDomain, BranchBudget, BranchEdgeId, BranchPointId, BranchRequest,
+    BranchRequestCause, BudgetGrant, CampaignBudgetError, CampaignBudgetLedger, CampaignCodecError,
+    CampaignCommandId, CampaignControlAction, CampaignFact, CampaignFactCommitObservation,
+    CampaignHash, CampaignLineage, CampaignMode, CampaignPolicy, CampaignRepository, CampaignSeed,
+    CandidateSource, ChannelRequirement, ChoiceClassContext, ChoiceCoordinate, ChoiceDomain,
+    ChoiceDomainId, ChoiceDomainSemanticId, ChoiceOpportunity, ChoiceOpportunityId, ChoiceSource,
+    ChoiceValue, ConfigurationArtifactId, ConfigurationId, ControlRequest, ExactRational,
+    ExplorerPolicy, FairnessPolicy, FindingKind, FindingMinimizationAttempt,
+    FindingMinimizationEvidence, FindingReplaySignature, FindingSignature,
+    FindingSignatureMinimizationEvidence, FindingTarget, FormalOracleLineageMismatch,
+    FormalOracleLineagePin, IntegerValue, ModelSampleEvidence, ObjectEnvelope, ObservationId,
     ProgressiveWideningDecision, ProgressiveWideningPolicy, PuctEdgeStatistics, PuctPolicy,
-    PuctScore, RetentionPolicy, ScenarioDefId, StatisticalRational,
+    PuctScore, ReproductionArtifactId, RetentionPolicy, ScenarioArtifactId, ScenarioDefId,
+    SelectableDeclaration, Selection, SelectionOrigin, StatisticalRational, StopCondition,
+    TraceChannel,
 };
-use crucible_store::content_store::{MemoryBlobBackend, MemoryRefBackend};
+use crucible_store::content_store::{
+    ContentId, DirectoryBlobBackend, DirectoryRefBackend, MemoryBlobBackend, MemoryRefBackend,
+};
 use serde_json::{Value, json};
+use tempfile::tempdir;
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -91,19 +107,38 @@ fn assert_campaign_fact_exhaustive_19(fact: &CampaignFact) -> &'static str {
     label
 }
 
-fn repo_root() -> PathBuf {
+fn repo_root() -> Option<PathBuf> {
     // CARGO_MANIFEST_DIR is `<repo>/crates/crucible/crucible-campaign`.
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let manifest = PathBuf::from(option_env!("CARGO_MANIFEST_DIR")?);
     manifest
         .parent()
         .and_then(Path::parent)
         .and_then(Path::parent)
         .map(Path::to_path_buf)
-        .unwrap_or(manifest)
+}
+
+fn vectors_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("CRUCIBLE_VECTORS_DIR") {
+        let candidate = PathBuf::from(dir);
+        if candidate.is_dir() {
+            return candidate;
+        }
+    }
+
+    let runfiles = PathBuf::from("formal/crucible/vectors");
+    if runfiles.is_dir() {
+        return runfiles;
+    }
+
+    if let Some(manifest) = option_env!("CARGO_MANIFEST_DIR") {
+        return Path::new(manifest).join("../../../formal/crucible/vectors");
+    }
+
+    runfiles
 }
 
 fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
-    let path = repo_root().join("formal/crucible/vectors").join(file_name);
+    let path = vectors_dir().join(file_name);
     let raw = fs::read_to_string(&path)
         .map_err(|err| format!("failed to read {}: {err}", path.display()))?;
     let parsed: Value = serde_json::from_str(&raw)?;
@@ -114,16 +149,38 @@ fn load_vectors(file_name: &str) -> Result<Vec<Value>, Box<dyn Error>> {
 }
 
 fn find_crucible_model_bin() -> Option<PathBuf> {
-    if let Ok(path) = std::env::var("CRUCIBLE_MODEL") {
+    if let Some(path) = std::env::var_os("CRUCIBLE_MODEL") {
         let candidate = PathBuf::from(path);
         if candidate.is_file() {
             return Some(candidate);
         }
     }
-    let local = repo_root().join("formal/crucible/.lake/build/bin/crucible-model");
-    if local.is_file() {
-        return Some(local);
+
+    if let Some(root) = repo_root() {
+        let local = root.join("formal/crucible/.lake/build/bin/crucible-model");
+        if local.is_file() {
+            return Some(local);
+        }
     }
+
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("crucible-model");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+
+    if std::env::var_os("CRUCIBLE_FORMAL_REQUIRE_MODEL")
+        .is_some_and(|value| value == "1" || value == "true")
+    {
+        panic!(
+            "CRUCIBLE_FORMAL_REQUIRE_MODEL is set, but `crucible-model` was not found via \
+             CRUCIBLE_MODEL, formal/crucible/.lake/build/bin/crucible-model, or PATH"
+        );
+    }
+
     None
 }
 
@@ -788,6 +845,898 @@ fn live_campaign_ndjson_validates_against_crucible_model() -> TestResult {
         seq_verdict["failures"][0]["actual_reason"],
         json!("sequence_regression")
     );
+
+    Ok(())
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn decode_hex(hex: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+    let (pairs, remainder) = hex.as_bytes().as_chunks::<2>();
+    if !remainder.is_empty() {
+        return Err(format!("odd-length hex string `{hex}`").into());
+    }
+    let mut out = Vec::with_capacity(pairs.len());
+    for pair in pairs {
+        let pair_str = std::str::from_utf8(pair)?;
+        out.push(u8::from_str_radix(pair_str, 16)?);
+    }
+    Ok(out)
+}
+
+fn run_diff_campaign(
+    model_bin: &Path,
+    target: &Path,
+) -> Result<(Option<i32>, Value), Box<dyn Error>> {
+    let output = Command::new(model_bin)
+        .arg("diff-campaign")
+        .arg(target)
+        .output()?;
+    let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "diff-campaign {} invalid JSON ({err}): stdout={} stderr={}",
+            target.display(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output.status.code(), verdict))
+}
+
+fn push_len_prefixed_str(buf: &mut Vec<u8>, value: &str) {
+    buf.extend_from_slice(&(value.len() as u64).to_be_bytes());
+    buf.extend_from_slice(value.as_bytes());
+}
+
+fn push_typed_content_id(buf: &mut Vec<u8>, type_tag: &str, id: ContentId) {
+    push_len_prefixed_str(buf, type_tag);
+    push_len_prefixed_str(buf, &id.encode());
+}
+
+fn parse_oracle_pin(spec: &Value) -> Result<FormalOracleLineagePin, Box<dyn Error>> {
+    let digest = spec["oracle_digest"]
+        .as_str()
+        .ok_or("missing oracle_digest")?;
+    let dedup_raw = spec
+        .get("dedup_mode")
+        .and_then(Value::as_str)
+        .unwrap_or("soft");
+    let dedup_mode = AbstractDedupMode::parse_name(dedup_raw)
+        .ok_or_else(|| format!("unknown dedup_mode `{dedup_raw}`"))?;
+
+    let mut channels = Vec::new();
+    if let Some(items) = spec.get("required_channels").and_then(Value::as_array) {
+        for item in items {
+            let ch_raw = item["channel"].as_str().ok_or("missing channel")?;
+            let channel = TraceChannel::parse_name(ch_raw)
+                .ok_or_else(|| format!("unknown trace channel `{ch_raw}`"))?;
+            let min_payload_bytes = u32::try_from(
+                item.get("min_payload_bytes")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+            )?;
+            channels.push(ChannelRequirement::with_min_payload_bytes(
+                channel,
+                min_payload_bytes,
+            ));
+        }
+    }
+
+    Ok(FormalOracleLineagePin::new(digest, channels, dedup_mode)?)
+}
+
+fn oracle_mismatch_code(err: &FormalOracleLineageMismatch) -> &'static str {
+    match err {
+        FormalOracleLineageMismatch::UnexpectedOraclePin { .. } => "unexpected_oracle_pin",
+        FormalOracleLineageMismatch::MissingOraclePin { .. } => "missing_oracle_pin",
+        FormalOracleLineageMismatch::OracleDigestMismatch { .. } => "oracle_digest_mismatch",
+        FormalOracleLineageMismatch::DedupModeMismatch { .. } => "oracle_dedup_mode_mismatch",
+        FormalOracleLineageMismatch::RequiredChannelsMismatch { .. } => "oracle_channels_mismatch",
+    }
+}
+
+fn parse_choice_value(spec: &Value) -> Result<ChoiceValue, Box<dyn Error>> {
+    let kind = spec["kind"].as_str().ok_or("missing ChoiceValue.kind")?;
+    match kind {
+        "boolean" => Ok(ChoiceValue::Boolean(
+            spec["value"].as_bool().ok_or("missing boolean value")?,
+        )),
+        "discrete" => {
+            let alt = spec["alternative_id"]
+                .as_str()
+                .ok_or("missing alternative_id")?;
+            Ok(ChoiceValue::Discrete(
+                crucible_campaign::AlternativeId::parse(alt)?,
+            ))
+        }
+        "integer" => {
+            let signed = spec.get("signed").and_then(Value::as_bool).unwrap_or(false);
+            if signed {
+                let v = spec["value"]
+                    .as_i64()
+                    .ok_or("missing signed integer value")?;
+                Ok(ChoiceValue::Integer(IntegerValue::Signed(v)))
+            } else {
+                let v = spec["value"]
+                    .as_u64()
+                    .ok_or("missing unsigned integer value")?;
+                Ok(ChoiceValue::Integer(IntegerValue::Unsigned(v)))
+            }
+        }
+        other => Err(format!("unsupported ChoiceValue kind `{other}`").into()),
+    }
+}
+
+fn parse_selection_origin(spec: &Value) -> Result<SelectionOrigin, Box<dyn Error>> {
+    let kind = spec["kind"]
+        .as_str()
+        .ok_or("missing SelectionOrigin.kind")?;
+    match kind {
+        "default" => Ok(SelectionOrigin::Default),
+        "locked_replay" => Ok(SelectionOrigin::LockedReplay),
+        "model_sample" => {
+            let model = crucible_campaign::ProbabilityModelId::parse(
+                spec["model"].as_str().ok_or("missing model")?,
+            )?;
+            let stream = crucible_campaign::ChoiceRngStreamId::parse(
+                spec["stream"].as_str().ok_or("missing stream")?,
+            )?;
+            let draw = spec["draw"].as_u64().ok_or("missing draw")?;
+            Ok(SelectionOrigin::ModelSample(ModelSampleEvidence::new(
+                model, stream, draw,
+            )))
+        }
+        "campaign_branch" => {
+            let branch_point = BranchPointId::parse(
+                spec["branch_point"]
+                    .as_str()
+                    .ok_or("missing branch_point")?,
+            )?;
+            let edge = BranchEdgeId::parse(spec["edge"].as_str().ok_or("missing edge")?)?;
+            Ok(SelectionOrigin::CampaignBranch { branch_point, edge })
+        }
+        other => Err(format!("unknown SelectionOrigin kind `{other}`").into()),
+    }
+}
+
+fn parse_finding_signature(spec: &Value) -> Result<FindingSignature, Box<dyn Error>> {
+    let kind_str = spec["kind"].as_str().ok_or("missing signature.kind")?;
+    let kind = match kind_str {
+        "property_violation" | "PropertyViolation" => FindingKind::PropertyViolation,
+        "divergence" | "Divergence" => FindingKind::Divergence,
+        "timeout" | "Timeout" => FindingKind::Timeout,
+        other => return Err(format!("unknown FindingKind `{other}`").into()),
+    };
+    let fingerprint = CampaignHash::parse(
+        spec["fingerprint"]
+            .as_str()
+            .ok_or("missing signature.fingerprint")?,
+    )?;
+    let property = spec
+        .get("property")
+        .and_then(Value::as_str)
+        .map(ToOwned::to_owned);
+    let failure_class = spec["failure_class"]
+        .as_str()
+        .ok_or("missing signature.failure_class")?
+        .to_owned();
+    let target = match spec.get("target") {
+        None | Some(Value::Null) => None,
+        Some(target_val) => {
+            let t_kind = target_val["kind"]
+                .as_str()
+                .ok_or("missing signature.target.kind")?;
+            let t_id = target_val["id"]
+                .as_str()
+                .ok_or("missing signature.target.id")?;
+            match t_kind {
+                "configuration" => Some(FindingTarget::Configuration(
+                    ConfigurationArtifactId::parse(&format!(
+                        "crucible.campaign.configuration-artifact@{t_id}"
+                    ))?,
+                )),
+                "choice_opportunity" => Some(FindingTarget::ChoiceOpportunity(
+                    ChoiceOpportunityId::parse(&format!(
+                        "crucible.campaign.choice-opportunity@{t_id}"
+                    ))?,
+                )),
+                other => return Err(format!("unknown FindingTarget kind `{other}`").into()),
+            }
+        }
+    };
+
+    let mut causal_evidence = BTreeSet::new();
+    if let Some(items) = spec.get("causal_evidence").and_then(Value::as_array) {
+        for item in items {
+            let raw = item
+                .as_str()
+                .ok_or("causal_evidence entries must be strings")?;
+            causal_evidence.insert(ContentId::parse(raw)?);
+        }
+    }
+
+    Ok(FindingSignature::new(
+        kind,
+        fingerprint,
+        property,
+        failure_class,
+        target,
+        causal_evidence,
+    )?)
+}
+
+fn parse_opt_signature_list(
+    spec: &Value,
+    key: &str,
+) -> Result<Vec<Option<FindingSignature>>, Box<dyn Error>> {
+    let arr = spec[key]
+        .as_array()
+        .ok_or_else(|| format!("missing `{key}` array"))?;
+    let mut out = Vec::with_capacity(arr.len());
+    for entry in arr {
+        if entry.is_null() {
+            out.push(None);
+        } else {
+            out.push(Some(parse_finding_signature(entry)?));
+        }
+    }
+    Ok(out)
+}
+
+fn replay_diff_campaign_lineage(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let scenario = ScenarioDefId::parse(input["scenario"].as_str().ok_or("missing scenario")?)?;
+    let scenario_content = ScenarioArtifactId::parse(&format!(
+        "crucible.campaign.scenario-artifact@{}",
+        input["scenario_content"]
+            .as_str()
+            .ok_or("missing scenario_content")?
+    ))?;
+    let genesis = ConfigurationId::parse(input["genesis"].as_str().ok_or("missing genesis")?)?;
+    let genesis_content = ConfigurationArtifactId::parse(&format!(
+        "crucible.campaign.configuration-artifact@{}",
+        input["genesis_content"]
+            .as_str()
+            .ok_or("missing genesis_content")?
+    ))?;
+    let crucible_version = input["crucible_version"]
+        .as_str()
+        .ok_or("missing crucible_version")?;
+    let qemu_build = input["qemu_build"].as_str().ok_or("missing qemu_build")?;
+
+    let mut protocol_versions = BTreeMap::new();
+    let pv_obj = input["protocol_versions"]
+        .as_object()
+        .ok_or("missing protocol_versions object")?;
+    for (component, ver) in pv_obj {
+        let ver_u32 = u32::try_from(ver.as_u64().ok_or("protocol version must be u64")?)?;
+        protocol_versions.insert(component.clone(), ver_u32);
+    }
+
+    let scenario_schema = u32::try_from(
+        input["scenario_schema"]
+            .as_u64()
+            .ok_or("missing scenario_schema")?,
+    )?;
+    let exact_closure_schema = u32::try_from(
+        input["exact_closure_schema"]
+            .as_u64()
+            .ok_or("missing exact_closure_schema")?,
+    )?;
+
+    let mut lineage = CampaignLineage::new(
+        scenario,
+        scenario_content,
+        genesis,
+        genesis_content,
+        crucible_version,
+        qemu_build,
+        protocol_versions,
+        scenario_schema,
+        exact_closure_schema,
+    )?;
+
+    if let Some(pin_val) = input.get("formal_oracle").filter(|v| !v.is_null()) {
+        lineage = lineage.with_formal_oracle(parse_oracle_pin(pin_val)?)?;
+    }
+
+    assert_eq!(
+        expected["ok"].as_bool().ok_or("missing expected.ok")?,
+        true,
+        "vector {name} expected.ok"
+    );
+
+    let canonical_bytes = lineage.canonical_bytes();
+    assert_eq!(
+        CampaignLineage::from_canonical_bytes(&canonical_bytes)?,
+        lineage,
+        "vector {name} CampaignLineage canonical roundtrip"
+    );
+    let schema_prefix = canonical_bytes
+        .get(..4)
+        .ok_or("canonical lineage bytes shorter than 4 bytes")?;
+    let actual_schema_version = u32::from_be_bytes([
+        schema_prefix[0],
+        schema_prefix[1],
+        schema_prefix[2],
+        schema_prefix[3],
+    ]);
+    assert_eq!(
+        u64::from(actual_schema_version),
+        expected["schema_version"]
+            .as_u64()
+            .ok_or("missing expected.schema_version")?,
+        "vector {name} schema_version"
+    );
+    assert_eq!(
+        encode_hex(&canonical_bytes),
+        expected["canonical_hex"]
+            .as_str()
+            .ok_or("missing expected.canonical_hex")?,
+        "vector {name} canonical_hex"
+    );
+
+    let envelope = ObjectEnvelope::for_lineage(&lineage)?;
+    assert_eq!(
+        encode_hex(&envelope.canonical_bytes()),
+        expected["envelope_hex"]
+            .as_str()
+            .ok_or("missing expected.envelope_hex")?,
+        "vector {name} envelope_hex"
+    );
+
+    let lineage_id = lineage.id()?;
+    assert_eq!(
+        lineage_id.content_id().encode(),
+        expected["content_id"]
+            .as_str()
+            .ok_or("missing expected.content_id")?,
+        "vector {name} content_id"
+    );
+    assert_eq!(
+        lineage_id.to_text(),
+        expected["lineage_id"]
+            .as_str()
+            .ok_or("missing expected.lineage_id")?,
+        "vector {name} lineage_id"
+    );
+
+    if let Some(active_val) = input.get("active_oracle_pin") {
+        let active_pin = if active_val.is_null() {
+            None
+        } else {
+            Some(parse_oracle_pin(active_val)?)
+        };
+        let pin_result = lineage.verify_formal_oracle_pin(active_pin.as_ref());
+        let expect_pin_ok = expected["pin_check_ok"]
+            .as_bool()
+            .ok_or("missing expected.pin_check_ok")?;
+        assert_eq!(
+            pin_result.is_ok(),
+            expect_pin_ok,
+            "vector {name} pin_check_ok"
+        );
+        if let Err(mismatch) = pin_result {
+            assert_eq!(
+                oracle_mismatch_code(&mismatch),
+                expected["pin_error"]
+                    .as_str()
+                    .ok_or("missing expected.pin_error")?,
+                "vector {name} pin_error"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn replay_diff_campaign_selection(name: &str, input: &Value, expected: &Value) -> TestResult {
+    let opportunity = ChoiceOpportunityId::parse(&format!(
+        "crucible.campaign.choice-opportunity@{}",
+        input["opportunity"].as_str().ok_or("missing opportunity")?
+    ))?;
+    let domain = ChoiceDomainId::parse(&format!(
+        "crucible.campaign.choice-domain@{}",
+        input["domain"].as_str().ok_or("missing domain")?
+    ))?;
+    let value = parse_choice_value(&input["value"])?;
+    let origin = parse_selection_origin(&input["origin"])?;
+
+    let value_bytes = value.canonical_bytes();
+    assert_eq!(
+        ChoiceValue::from_canonical_bytes(&value_bytes)?,
+        value,
+        "vector {name} ChoiceValue canonical roundtrip"
+    );
+    assert_eq!(
+        encode_hex(&value_bytes),
+        expected["value_hex"]
+            .as_str()
+            .ok_or("missing expected.value_hex")?,
+        "vector {name} value_hex"
+    );
+
+    if let (Some(bp_str), Some(dom_str)) = (
+        input.get("edge_branch_point").and_then(Value::as_str),
+        input.get("edge_domain_semantic_id").and_then(Value::as_str),
+    ) {
+        let edge = Selection::campaign_edge_id(
+            BranchPointId::parse(bp_str)?,
+            ChoiceDomainSemanticId::parse(dom_str)?,
+            &value,
+        );
+        assert_eq!(
+            edge.to_hex(),
+            expected["branch_edge_hex"]
+                .as_str()
+                .ok_or("missing expected.branch_edge_hex")?,
+            "vector {name} branch_edge_hex"
+        );
+    }
+
+    // Assemble canonical Selection bytes solely from the parsed input fields and
+    // decode into a real `Selection` to exercise `Selection::from_canonical_bytes`,
+    // `Selection::canonical_bytes`, and `Selection::id`.
+    let mut assembled = Vec::new();
+    assembled.extend_from_slice(&1_u32.to_be_bytes());
+    push_typed_content_id(
+        &mut assembled,
+        "crucible.campaign.choice-opportunity",
+        opportunity.content_id(),
+    );
+    push_typed_content_id(
+        &mut assembled,
+        "crucible.campaign.choice-domain",
+        domain.content_id(),
+    );
+    assembled.extend_from_slice(&value_bytes);
+    match origin {
+        SelectionOrigin::Default => assembled.push(0),
+        SelectionOrigin::ModelSample(ev) => {
+            assembled.push(1);
+            assembled.extend_from_slice(&ev.model().as_hash().as_bytes());
+            assembled.extend_from_slice(&ev.stream().as_hash().as_bytes());
+            assembled.extend_from_slice(&ev.draw().to_be_bytes());
+        }
+        SelectionOrigin::CampaignBranch { branch_point, edge } => {
+            assembled.push(2);
+            assembled.extend_from_slice(&branch_point.as_hash().as_bytes());
+            assembled.extend_from_slice(&edge.as_hash().as_bytes());
+        }
+        SelectionOrigin::LockedReplay => assembled.push(3),
+    }
+
+    let selection = Selection::from_canonical_bytes(&assembled)?;
+    assert_eq!(selection.opportunity(), opportunity);
+    assert_eq!(selection.domain(), domain);
+    assert_eq!(selection.value(), &value);
+    assert_eq!(selection.origin(), origin);
+
+    assert_eq!(
+        encode_hex(&selection.canonical_bytes()),
+        expected["canonical_hex"]
+            .as_str()
+            .ok_or("missing expected.canonical_hex")?,
+        "vector {name} selection canonical_hex"
+    );
+    let selection_id = selection.id()?;
+    assert_eq!(
+        selection_id.content_id().encode(),
+        expected["content_id"]
+            .as_str()
+            .ok_or("missing expected.content_id")?,
+        "vector {name} selection content_id"
+    );
+    assert_eq!(
+        selection_id.to_text(),
+        expected["selection_id"]
+            .as_str()
+            .ok_or("missing expected.selection_id")?,
+        "vector {name} selection_id"
+    );
+    Ok(())
+}
+
+fn replay_diff_campaign_finding_candidate(
+    name: &str,
+    input: &Value,
+    expected: &Value,
+) -> TestResult {
+    let _observation = ObservationId::parse(&format!(
+        "crucible.campaign.observation@{}",
+        input["observation"].as_str().ok_or("missing observation")?
+    ))?;
+    let reproduction = ReproductionArtifactId::parse(&format!(
+        "crucible.campaign.reproduction-artifact@{}",
+        input["reproduction"]
+            .as_str()
+            .ok_or("missing reproduction")?
+    ))?;
+    let _minimized = ReproductionArtifactId::parse(&format!(
+        "crucible.campaign.reproduction-artifact@{}",
+        input["minimized"].as_str().ok_or("missing minimized")?
+    ))?;
+
+    let signature = parse_finding_signature(&input["signature"])?;
+    assert_eq!(
+        FindingSignature::from_canonical_bytes(&signature.canonical_bytes())?,
+        signature,
+        "vector {name} FindingSignature canonical roundtrip"
+    );
+    assert_eq!(
+        signature.cluster_key().to_hex(),
+        expected["signature_cluster_key"]
+            .as_str()
+            .ok_or("missing expected.signature_cluster_key")?,
+        "vector {name} signature_cluster_key"
+    );
+
+    let replay_sig = FindingReplaySignature::from_observed(&signature);
+    assert_eq!(
+        replay_sig.cluster_key().to_hex(),
+        expected["replay_signature_cluster_key"]
+            .as_str()
+            .ok_or("missing expected.replay_signature_cluster_key")?,
+        "vector {name} replay_signature_cluster_key"
+    );
+
+    if let Some(expected_replay_hex) = expected.get("replay_signature_hex").and_then(Value::as_str)
+    {
+        let expected_replay_bytes = decode_hex(expected_replay_hex)?;
+        let derived_key = CampaignHash::derive(
+            "crucible.campaign.finding-replay-signature.v1",
+            &expected_replay_bytes,
+        );
+        assert_eq!(
+            derived_key,
+            replay_sig.cluster_key(),
+            "vector {name} replay_signature_hex must match FindingReplaySignature canonical encoding byte-for-byte"
+        );
+    }
+
+    let target_replay_key = CampaignHash::parse(
+        input["target_replay_signature"]
+            .as_str()
+            .ok_or("missing target_replay_signature")?,
+    )?;
+    assert_eq!(replay_sig.cluster_key(), target_replay_key);
+
+    let minimization_pass = parse_opt_signature_list(input, "minimization_pass")?;
+    let verification_pass = parse_opt_signature_list(input, "verification_pass")?;
+
+    // Build matching `FindingMinimizationEvidence` so real Rust
+    // `FindingSignatureMinimizationEvidence::new` validates the two-pass basis.
+    let final_replayed_state = CampaignHash::derive("vector.finding", b"final-state");
+    let attempt_count = minimization_pass.len().saturating_sub(1);
+    let mut attempts = Vec::with_capacity(attempt_count);
+    for (idx, observed) in minimization_pass.iter().skip(1).enumerate() {
+        let preserves = observed
+            .as_ref()
+            .map(FindingReplaySignature::from_observed)
+            .map(|sig| sig.cluster_key())
+            == Some(target_replay_key);
+        let accepted = preserves && idx + 1 == attempt_count;
+        let observed_fp = preserves.then_some(signature.fingerprint());
+        attempts.push(FindingMinimizationAttempt::new(
+            u64::try_from(idx)?,
+            CampaignHash::derive("vector.finding.artifact", &idx.to_be_bytes()),
+            CampaignHash::derive("vector.finding.schedule", &idx.to_be_bytes()),
+            final_replayed_state,
+            observed_fp,
+            accepted,
+        ));
+    }
+    let minimization = FindingMinimizationEvidence::new(
+        reproduction,
+        3,
+        b"minimization-policy-v3".to_vec(),
+        attempts,
+        final_replayed_state,
+    )?;
+
+    let evidence_result = FindingSignatureMinimizationEvidence::new(
+        &signature,
+        &minimization,
+        minimization_pass,
+        verification_pass,
+    );
+    let expect_ok = expected["ok"].as_bool().ok_or("missing expected.ok")?;
+    assert_eq!(
+        evidence_result.is_ok(),
+        expect_ok,
+        "vector {name} FindingSignatureMinimizationEvidence acceptance mismatch"
+    );
+
+    match evidence_result {
+        Ok(evidence) => {
+            assert_eq!(evidence.target_signature(), target_replay_key);
+        }
+        Err(err) => {
+            assert!(
+                matches!(err, CampaignCodecError::InvalidValue { .. }),
+                "vector {name} expected InvalidValue, got {err:?}"
+            );
+            assert_eq!(
+                expected["error"].as_str().ok_or("missing expected.error")?,
+                "invalid_value",
+                "vector {name} error code"
+            );
+        }
+    }
+
+    Ok(())
+}
+
+#[test]
+fn diff_campaign_lineage_selection_and_finding_vectors_match_rust_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("diff-campaign.json")?;
+    let mut replayed = 0usize;
+    let mut other_modes = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+        let mode = input["mode"].as_str().ok_or("missing input.mode")?;
+
+        match mode {
+            "campaign_lineage" => {
+                replay_diff_campaign_lineage(name, input, expected)?;
+                replayed += 1;
+            }
+            "selection" => {
+                replay_diff_campaign_selection(name, input, expected)?;
+                replayed += 1;
+            }
+            "finding_candidate" => {
+                replay_diff_campaign_finding_candidate(name, input, expected)?;
+                replayed += 1;
+            }
+            "hot_fork_continuation"
+            | "fat_thin_tape"
+            | "store_closure"
+            | "exact_manifest"
+            | "gc_sweep"
+            | "bundle" => {
+                other_modes += 1;
+            }
+            other => return Err(format!("unknown diff-campaign vector mode `{other}`").into()),
+        }
+    }
+
+    assert_eq!(replayed, 7);
+    assert_eq!(replayed + other_modes, vectors.len());
+    Ok(())
+}
+
+fn find_first_object_file(objects_dir: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    let mut shards: Vec<PathBuf> = fs::read_dir(objects_dir)?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.is_dir()
+                && !path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with('.'))
+        })
+        .collect();
+    shards.sort();
+
+    for shard in shards {
+        let mut files: Vec<PathBuf> = fs::read_dir(&shard)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.is_file()
+                    && !path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with('.'))
+            })
+            .collect();
+        files.sort();
+        if let Some(first) = files.into_iter().next() {
+            return Ok(first);
+        }
+    }
+
+    Err(format!("no object files found under {}", objects_dir.display()).into())
+}
+
+#[test]
+fn live_campaign_repository_directory_validates_with_crucible_model_diff_campaign() -> TestResult {
+    let store_dir = tempdir()?;
+    let blobs = Arc::new(DirectoryBlobBackend::new(
+        "campaign-diff-live",
+        store_dir.path(),
+    ));
+    let refs = Arc::new(DirectoryRefBackend::new(store_dir.path()));
+    let repository = CampaignRepository::new(blobs, refs);
+
+    // 1. Populate a real on-disk campaign with scenario/config artifacts, an
+    //    oracle-pinned v2 lineage, policy, budget grant fact, discovered choice
+    //    opportunity, and an accepted branch request across multiple snapshots.
+    let scenario = ScenarioDefId::from_hash(CampaignHash::derive("m13.live.diff", b"scenario"));
+    let genesis = ConfigurationId::from_hash(CampaignHash::derive("m13.live.diff", b"genesis"));
+    let scenario_content =
+        repository.publish_scenario_artifact(scenario, 1, b"m13-live-scenario-bytes".to_vec())?;
+    let genesis_content = repository.publish_configuration_artifact(
+        scenario,
+        scenario_content,
+        genesis,
+        1,
+        b"m13-live-genesis-bytes".to_vec(),
+    )?;
+    let oracle_pin = FormalOracleLineagePin::new(
+        "sha256:m13-live-oracle-v1",
+        vec![
+            ChannelRequirement::channel_only(TraceChannel::Barrier),
+            ChannelRequirement::with_min_payload_bytes(TraceChannel::NetFrames, 64),
+        ],
+        AbstractDedupMode::Soft,
+    )?;
+    let lineage = CampaignLineage::new(
+        scenario,
+        scenario_content,
+        genesis,
+        genesis_content,
+        "0.1.0",
+        "qemu-crucible-11.1.1",
+        BTreeMap::from([(String::from("control"), 1), (String::from("shmem"), 2)]),
+        1,
+        5,
+    )?
+    .with_formal_oracle(oracle_pin)?;
+
+    let widening = ProgressiveWideningPolicy::new(
+        ExactRational::new(1, 1)?,
+        ExactRational::new(1, 2)?,
+        1,
+        64,
+        1,
+    )?;
+    let explorer = ExplorerPolicy::TreeSearch {
+        widening: Some(widening),
+        puct: PuctPolicy::new(1_000_000, 1, 0),
+    };
+    let policy = CampaignPolicy::new(
+        CampaignPolicy::identity(
+            scenario,
+            CampaignSeed::from_bytes([13; 32]),
+            CampaignMode::Strict,
+            explorer,
+        ),
+        CampaignPolicy::rules(
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+            BTreeSet::new(),
+            FairnessPolicy::new(0, 0)?,
+            RetentionPolicy::new(true, 1, true, true),
+            true,
+        ),
+    )?;
+
+    let campaign_name = "m13-live-diff-campaign";
+    let created = repository.create(campaign_name, &lineage, &policy, &BTreeMap::new())?;
+    let funded = repository.apply_control(
+        campaign_name,
+        &ControlRequest {
+            command: CampaignCommandId::from_hash(CampaignHash::derive(
+                "m13.live.diff",
+                b"grant-budget",
+            )),
+            expected_snapshot: created.snapshot_id(),
+            action: CampaignControlAction::GrantBudget(BudgetGrant::new(8, 16)?),
+        },
+    )?;
+
+    let domain = ChoiceDomain::Boolean(BooleanDomain::new(1)?);
+    let declaration = SelectableDeclaration::new(
+        "net.drop.spike",
+        ChoiceSource::Workload {
+            producer: String::from("m13-workload"),
+        },
+        domain.clone(),
+        ChoiceValue::Boolean(false),
+        ChoiceClassContext::new(BTreeSet::from([String::from("m13-class")]))?,
+        BTreeSet::new(),
+        true,
+    )?;
+    repository.publish_choice_domain(&domain)?;
+    repository.publish_selectable(&declaration)?;
+    let opportunity = ChoiceOpportunity::new(
+        lineage.scenario(),
+        &declaration,
+        &domain,
+        ChoiceCoordinate {
+            scheduler: CampaignHash::derive("m13.live.diff", b"sched"),
+            producer: CampaignHash::derive("m13.live.diff", b"prod"),
+        },
+        "m13-choice-site",
+        None,
+    )?;
+    repository.publish_choice_opportunity(&opportunity)?;
+    let discovered = repository.discover_choice_opportunity(
+        campaign_name,
+        funded.new_snapshot,
+        lineage.genesis_content(),
+        opportunity.id()?,
+    )?;
+    let branch_req = BranchRequest::new(
+        BranchRequest::identity(
+            opportunity.branch_point_id(lineage.genesis()),
+            lineage.genesis_content(),
+            opportunity.id()?,
+            domain.id()?,
+        ),
+        CandidateSource::finite(BTreeSet::from([
+            ChoiceValue::Boolean(false),
+            ChoiceValue::Boolean(true),
+        ]))?,
+        BranchRequestCause::Operator(CampaignCommandId::from_hash(CampaignHash::derive(
+            "m13.live.diff",
+            b"branch-request",
+        ))),
+        BranchBudget::new(4, 4)?,
+        StopCondition::NextChoice,
+    )?;
+    let branched =
+        repository.submit_branch_request(campaign_name, discovered.new_snapshot, &branch_req)?;
+    assert_ne!(branched.new_snapshot, discovered.new_snapshot);
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // 2. Positive control: `crucible-model diff-campaign <store_dir>` authenticates
+    //    every on-disk object, CRUCOBJE envelope, and ref closure with exit 0.
+    let (exit_code, verdict) = run_diff_campaign(&model_bin, store_dir.path())?;
+    assert_eq!(
+        exit_code,
+        Some(0),
+        "diff-campaign positive control failed: {verdict}"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(true));
+    let objects_verified = verdict["objects_verified"]
+        .as_u64()
+        .ok_or("missing objects_verified")?;
+    let reachable_count = verdict["reachable_count"]
+        .as_u64()
+        .ok_or("missing reachable_count")?;
+    assert!(
+        objects_verified > 0,
+        "expected objects_verified > 0, got {objects_verified}"
+    );
+    assert!(
+        reachable_count > 0,
+        "expected reachable_count > 0, got {reachable_count}"
+    );
+
+    // 3. Negative control: flip 1 byte in one persisted object file inside
+    //    `<store_dir>/objects/` and verify fail-closed exit 1 + `hash_mismatch`.
+    let victim_path = find_first_object_file(&store_dir.path().join("objects"))?;
+    let mut victim_bytes = fs::read(&victim_path)?;
+    let first_byte = victim_bytes
+        .first_mut()
+        .ok_or("selected store object file is empty")?;
+    *first_byte ^= 0x01;
+    fs::write(&victim_path, &victim_bytes)?;
+
+    let (bad_exit, bad_verdict) = run_diff_campaign(&model_bin, store_dir.path())?;
+    assert_eq!(
+        bad_exit,
+        Some(1),
+        "corrupted store object must fail closed with exit 1: {bad_verdict}"
+    );
+    assert_eq!(bad_verdict["ok"], Value::Bool(false));
+    assert_eq!(bad_verdict["error"], json!("hash_mismatch"));
 
     Ok(())
 }

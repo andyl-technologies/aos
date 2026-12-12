@@ -134,6 +134,8 @@ pub(crate) struct CampaignReplayArgs {
     /// Verify only the authenticated model reproduction hash without launching QEMU.
     #[arg(long, action = ArgAction::SetTrue, conflicts_with = "bounded_scheduler_preemption")]
     pub(crate) hash_only: bool,
+    #[command(flatten)]
+    pub(crate) formal_oracle: FormalOracleArgs,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -305,6 +307,8 @@ pub(crate) struct CampaignDebugArgs {
     /// Fork a private non-canonical branch before exposing the GDB relay.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) writable: bool,
+    #[command(flatten)]
+    pub(crate) formal_oracle: FormalOracleArgs,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]

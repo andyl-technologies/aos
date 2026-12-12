@@ -3343,6 +3343,8 @@ dependencies = [
  "crucible-engine",
  "crucible-qemu-protocol",
  "crucible-session",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -3389,7 +3391,6 @@ dependencies = [
  "rustls-pemfile",
  "rustls-pki-types",
  "serde_json",
- "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",

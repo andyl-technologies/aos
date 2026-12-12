@@ -79,10 +79,10 @@ structure Program where
 under `vectors/`. -/
 def modelCommands : List String :=
   ["authority", "campaign", "cnp", "codecs-exec", "control", "control-lifecycle",
-   "crypto-blake3", "debug-gateway", "device-exec", "devices", "fault-adapters-abi",
-   "fault-arena", "fault-signal", "guidance", "node-contract", "order-key",
-   "ram-merkle-exec", "ram-paging", "ram-tracker", "rng-domain", "rng-exec",
-   "rr-boundary", "scheduler", "shmem", "signal-eval", "spsc-ring",
+   "crypto-blake3", "debug-gateway", "device-exec", "devices", "diff-campaign",
+   "fault-adapters-abi", "fault-arena", "fault-signal", "guidance", "node-contract",
+   "order-key", "ram-merkle-exec", "ram-paging", "ram-tracker", "rng-domain",
+   "rng-exec", "rr-boundary", "scheduler", "shmem", "signal-eval", "spsc-ring",
    "state-root-diff-run", "store",
    "temporal-graph", "time-grid", "topology", "trace-profile", "triggers",
    "vm-lifecycle", "workload", "world-reducer"]
@@ -171,7 +171,7 @@ def crucibleEngine : Program where
   role := "Single authoritative scheduler, scenario reducer, decision-RNG " ++
     "coordinator, fault engine, and whole-world activation barrier."
   modules :=
-    ["Crucible.Campaign", "Crucible.Codec.Cbor", "Crucible.Codec.Jcs",
+    ["Crucible.Campaign", "Crucible.Campaign.Exec", "Crucible.Codec.Cbor", "Crucible.Codec.Jcs",
      "Crucible.Core.Digest", "Crucible.Core.Order", "Crucible.Core.Rng",
      "Crucible.Core.RngExec", "Crucible.Core.Time", "Crucible.Core.Trace",
      "Crucible.Crypto.Blake3", "Crucible.Crypto.StableHasher",
@@ -199,7 +199,7 @@ def crucibleEngine : Program where
      "Crucible.NodeContract", "Crucible.Protocol.FaultCommandAbi", "Crucible.Ram.MerkleExec",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["campaign", "codecs-exec", "crypto-blake3", "device-exec", "devices",
+    ["campaign", "codecs-exec", "crypto-blake3", "device-exec", "devices", "diff-campaign",
      "fault-adapters-abi", "fault-signal", "guidance", "node-contract", "order-key",
      "ram-merkle-exec", "rng-domain", "rng-exec", "scheduler", "signal-eval",
      "state-root-diff-run",
@@ -217,9 +217,10 @@ def crucibleStore : Program where
   modules :=
     ["Crucible.Codec.Cbor", "Crucible.Codec.ContentEnvelope", "Crucible.Core.Digest",
      "Crucible.Core.Rng", "Crucible.Core.RngExec", "Crucible.Core.Trace",
-     "Crucible.Crypto.Blake3", "Crucible.Ram", "Crucible.Ram.MerkleExec", "Crucible.Store"]
+     "Crucible.Crypto.Blake3", "Crucible.Ram", "Crucible.Ram.MerkleExec",
+     "Crucible.Store", "Crucible.Store.Exec"]
   vectors :=
-    ["codecs-exec", "crypto-blake3", "ram-merkle-exec", "ram-tracker",
+    ["codecs-exec", "crypto-blake3", "diff-campaign", "ram-merkle-exec", "ram-tracker",
      "rng-domain", "rng-exec", "store", "trace-profile"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState,
@@ -231,17 +232,18 @@ def crucibleDaemon : Program where
   role := "Control-plane daemon serving the RPC API, owning the single run " ++
     "authority journal, and coordinating host execution sessions."
   modules :=
-    ["Crucible.Authority", "Crucible.Campaign", "Crucible.Codec.Cbor",
+    ["Crucible.Authority", "Crucible.Campaign", "Crucible.Campaign.Exec", "Crucible.Codec.Cbor",
      "Crucible.Codec.ContentEnvelope", "Crucible.Codec.Jcs", "Crucible.Control",
      "Crucible.Core.Trace", "Crucible.Crypto.Blake3", "Crucible.DebugGateway",
      "Crucible.Engine.FaultSignal.Catalog", "Crucible.Engine.FaultSignal.NetworkAdapter",
      "Crucible.Engine.FaultSignal.StorageAdapter", "Crucible.Engine.StateRootV0",
      "Crucible.NodeContract",
      "Crucible.Protocol.Cnp", "Crucible.Ram", "Crucible.Ram.MerkleExec",
+     "Crucible.Store.Exec",
      "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.RamPaging"]
   vectors :=
     ["authority", "campaign", "cnp", "codecs-exec", "control", "crypto-blake3",
-     "debug-gateway", "fault-adapters-abi", "node-contract", "ram-merkle-exec",
+     "debug-gateway", "diff-campaign", "fault-adapters-abi", "node-contract", "ram-merkle-exec",
      "ram-paging", "ram-tracker", "state-root-diff-run", "trace-profile", "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .writeCommittedObject, .exceedPublishedCeiling]

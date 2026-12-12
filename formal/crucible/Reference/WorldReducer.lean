@@ -817,6 +817,9 @@ private def renderWorldError : WorldReducerError → String × String
   | .unknownEventKind k => ("unknown_event_kind", k)
   | .unknownEffectKind k => ("unknown_effect_kind", k)
   | .invalidEffectAdapter k r => ("invalid_effect_adapter", s!"{k}: {r}")
+  | .netLinkError lid r => ("netlink_error", s!"{lid}: {r}")
+  | .blockDeviceError did r => ("block_device_error", s!"{did}: {r}")
+  | .ninepDeviceError did r => ("ninep_device_error", s!"{did}: {r}")
   | .journalError m => ("journal_error", m)
   | .duplicateConcurrentNode n => ("duplicate_concurrent_node", n)
 

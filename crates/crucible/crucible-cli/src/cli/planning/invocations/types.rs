@@ -111,6 +111,7 @@ pub(crate) struct RunInvocationPlan {
     pub(crate) bounded_ack_quanta: u64,
     pub(crate) outcome_exit_codes: Vec<(BackendCommandStatus, i32)>,
     pub(crate) invalid_scenario_exit_code: i32,
+    pub(crate) formal_oracle: FormalOracleArgs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

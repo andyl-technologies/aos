@@ -15,6 +15,8 @@ such as `RunJournal` `SegmentWire`, checkpoint manifests, and device snapshots).
 * Major type 5 (`map`): definite-length `(key, value)` sequence **preserving
   insertion order** so Rust struct serialization order (e.g. `SegmentWire`
   `schema_version`, `first_sequence`, `entries`) matches byte-for-byte.
+* Major type 6 (`tag`): semantic tag `(tagNum, content)`, including RFC 8949
+  Tag 2 (`0xC2`) positive bignums for unsigned integers `≥ 2^64` (`u128`).
 * Major type 7: `bool false` (`0xF4`), `bool true` (`0xF5`), `null` (`0xF6`).
 
 The decoder rejects truncated input, trailing bytes, non-minimal integer
@@ -28,6 +30,9 @@ unsupported major types or simple values.
 * `encodeHeader_size_small`, `encodeHeader_size_u8`, `encodeHeader_size_u16`,
   `encodeHeader_size_u32`, `encodeHeader_size_u64`: exact minimal header lengths
   across every RFC 8949 threshold.
+* `encode_ofNat_small`, `encode_ofNat_bignum_2_64`,
+  `encode_ofNat_bignum_no_truncation`, `decode_encode_bignum_2_64`: RFC 8949
+  Tag 2 positive bignum encoding for integers `≥ 2^64` without 64-bit truncation.
 * `encode_bool_false`, `encode_bool_true`, `encode_null`: exact simple-value bytes.
 * `decode_encode_bool`, `decode_encode_null`: exact round-trip theorems.
 * `encode_deterministic`: pure functional determinism.
@@ -51,6 +56,8 @@ inductive CborValue where
   | array (items : List CborValue)
   /-- Major type 5: definite-length map preserving exact entry insertion order. -/
   | map (entries : List (CborValue × CborValue))
+  /-- Major type 6: semantic tag wrapping a CBOR item (e.g. Tag 2 positive bignum). -/
+  | tag (tagNum : UInt64) (content : CborValue)
   /-- Major type 7 simple 20/21: boolean. -/
   | bool (b : Bool)
   /-- Major type 7 simple 22: null. -/
@@ -72,6 +79,32 @@ inductive CborError where
   deriving DecidableEq, Repr, BEq
 
 namespace CborValue
+
+private def natToMinimalBEBytesFuel : Nat → Nat → List UInt8 → List UInt8
+  | 0, _, acc => acc
+  | fuel + 1, k, acc =>
+    if k == 0 then acc
+    else natToMinimalBEBytesFuel fuel (k / 256) (UInt8.ofNat (k % 256) :: acc)
+
+/-- Encodes a natural number into its minimal RFC 8949 §3.4.3 big-endian byte
+string with no leading `0x00` bytes (empty `ByteArray` for `0`). -/
+def natToMinimalBEBytes (n : Nat) : ByteArray :=
+  let bytes :=
+    if n < 2 ^ 128 then
+      natToMinimalBEBytesFuel 16 n []
+    else
+      natToMinimalBEBytesFuel (Nat.log2 n / 8 + 1) n []
+  ByteArray.mk bytes.toArray
+
+/-- Converts any natural number to a canonical RFC 8949 `CborValue` matching
+`ciborium`'s `serde::Serialize` for `u128`: major-type 0 `.uint` when
+`n < 2^64`, or Tag 2 (`0xC2`) positive bignum + minimal big-endian byte string
+when `n ≥ 2^64`. -/
+def ofNat (n : Nat) : CborValue :=
+  if n < 2 ^ 64 then
+    .uint (UInt64.ofNat n)
+  else
+    .tag 2 (.bytes (natToMinimalBEBytes n))
 
 /-- Converts a mathematical integer in `[-2^64, 2^64 - 1]` to a `CborValue`. -/
 def ofInt? (n : Int) : Option CborValue :=
@@ -137,6 +170,8 @@ mutual
     | .map entries =>
       let out := out ++ encodeHeader 5 entries.length.toUInt64
       appendEncodeMap entries out
+    | .tag tagNum content =>
+      appendEncode content (out ++ encodeHeader 6 tagNum)
     | .bool false => out.push 0xF4
     | .bool true => out.push 0xF5
     | .null => out.push 0xF6
@@ -260,6 +295,9 @@ mutual
           throw .truncated
         let (entries, pos) ← decodeMap fuel bs pos count #[]
         return (.map entries.toList, pos)
+      | 6 =>
+        let (content, pos) ← decodeAt fuel bs pos
+        return (.tag arg content, pos)
       | 7 =>
         if arg = 20 then return (.bool false, pos)
         else if arg = 21 then return (.bool true, pos)
@@ -342,6 +380,62 @@ theorem encode_bool_true : encode (.bool true) = ByteArray.mk #[0xF5] := rfl
 
 /-- `null` encodes to exact byte `0xF6`. -/
 theorem encode_null : encode .null = ByteArray.mk #[0xF6] := rfl
+
+/-- Natural numbers `< 2^64` encode via `CborValue.ofNat` as normal major-type 0 headers. -/
+theorem encode_ofNat_small (n : Nat) (h : n < 2 ^ 64) :
+    encode (CborValue.ofNat n) = encodeHeader 0 (UInt64.ofNat n) := by
+  simp [CborValue.ofNat, h, encode, appendEncode]
+
+/-- `2^64` encodes via `CborValue.ofNat` as RFC 8949 Tag 2 (`0xC2`) + 9-byte
+minimal big-endian bignum (`0x49 01 00 00 00 00 00 00 00 00`), never truncating
+to `0`. -/
+theorem encode_ofNat_bignum_2_64 :
+    encode (CborValue.ofNat (2 ^ 64)) =
+      ByteArray.mk #[0xC2, 0x49, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00] := rfl
+
+/-- `CborValue.ofNat (2^64 + 7)` does NOT truncate modulo `2^64` to `7`. -/
+theorem encode_ofNat_bignum_no_truncation :
+    encode (CborValue.ofNat (2 ^ 64 + 7)) ≠ encode (CborValue.ofNat 7) := by
+  decide
+
+private def bignum2_64_wire : ByteArray :=
+  ByteArray.mk #[0xC2, 0x49, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+private def bignum2_64_payload : ByteArray :=
+  ByteArray.mk #[0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
+
+/-- RFC 8949 Tag 2 positive bignum for `2^64` round-trips through `decode`. -/
+theorem decode_encode_bignum_2_64 :
+    decode (encode (CborValue.ofNat (2 ^ 64))) = .ok (CborValue.ofNat (2 ^ 64)) := by
+  have henc : encode (CborValue.ofNat (2 ^ 64)) = bignum2_64_wire := encode_ofNat_bignum_2_64
+  have hof : CborValue.ofNat (2 ^ 64) = .tag 2 (.bytes bignum2_64_payload) := rfl
+  rw [henc, hof]
+  have hsz : bignum2_64_wire.size = 11 := rfl
+  have h0 : 0 < bignum2_64_wire.size := by decide
+  have h1 : 1 < bignum2_64_wire.size := by decide
+  have hget0 : bignum2_64_wire[0]'h0 = 0xC2 := rfl
+  have hget1 : bignum2_64_wire[1]'h1 = 0x49 := rfl
+  have hhdr0 : decodeHeader bignum2_64_wire 0 = .ok (6, 2, 1) := by
+    unfold decodeHeader readByte
+    simp only [h0, ↓reduceDIte, hget0, show ((0xC2 : UInt8) &&& 0x1F) < 24 by decide,
+      ↓reduceIte, bind, Except.bind, pure, Except.pure]
+    rfl
+  have hhdr1 : decodeHeader bignum2_64_wire 1 = .ok (2, 9, 2) := by
+    unfold decodeHeader readByte
+    simp only [h1, ↓reduceDIte, hget1, show ((0x49 : UInt8) &&& 0x1F) < 24 by decide,
+      ↓reduceIte, bind, Except.bind, pure, Except.pure]
+    rfl
+  unfold decode
+  rw [hsz]
+  change (do
+    let (val, pos) ← decodeAt 24 bignum2_64_wire 0
+    if pos = 11 then return val else throw CborError.trailingBytes) = _
+  unfold decodeAt
+  simp only [hhdr0, bind, Except.bind, pure, Except.pure]
+  unfold decodeAt
+  simp only [hhdr1, bind, Except.bind, pure, Except.pure, hsz,
+    show ¬ ((9 : UInt64).toNat > 11 - 2) by decide, ↓reduceIte]
+  rfl
 
 private theorem decode_single_simple (b : UInt8) (v : CborValue)
     (h1 : b &&& 0x1F < 24)
