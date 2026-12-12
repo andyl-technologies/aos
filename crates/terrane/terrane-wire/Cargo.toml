@@ -7,7 +7,9 @@ publish = false
 description = "HTTP routes, status and error codecs, canonical wire bodies, pure gateway semantics, and edge reader semantics for Terrane"
 
 [dependencies]
+blake3.workspace = true
 terrane-authz.workspace = true
+terrane-catalog.workspace = true
 terrane-cbor.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true

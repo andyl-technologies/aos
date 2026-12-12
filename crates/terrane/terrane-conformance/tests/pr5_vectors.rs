@@ -3,7 +3,7 @@
 //! Covers: `pattern`, `authorize`, `token`, `domains`, `trust`, `trustview`,
 //! `route`, `status`, `gateway`, and `edge`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use serde_json::{Value, json};
 use terrane_authz::{
@@ -14,10 +14,14 @@ use terrane_authz::{
     parse_authorization_header, parse_selector_header_bytes, split_components, well_formed,
 };
 use terrane_catalog::{
-    FreshnessMode, ScopedLabel, Selector as CatalogSelector, Tier as CatalogTier, TrustScope,
+    DigestTarget, Endorsement, EntryKind, EntryValue, FreshnessMode, GENESIS_HASH, ListedWalObject,
+    Manifest, QuorumPolicy, RecallEntry, RecallSet, RecallTarget, Record, RecordKey, ScopedLabel,
+    SegmentHeader, Selector as CatalogSelector, Snapshot, Tier as CatalogTier, Timestamp,
+    TrustScope, Variant, WalEntry, WalSegment, Watermark, build_hotcache_with_shards,
+    canonicalize_recalls, hotcache_digest, merkle_root, multimap_root, normalize_records,
+    segment_preimage,
 };
 use terrane_cbor::encode as cbor_encode;
-use terrane_conformance::history_json::{parse_ref_record, render_ref_record};
 use terrane_conformance::tree_json::{
     parse_digest_value, parse_node, parse_path, render_digest, render_node,
 };
@@ -26,27 +30,28 @@ use terrane_conformance::{
     vectors_root,
 };
 use terrane_core::base::Digest;
-use terrane_core::ident::{hex_decode, hex_encode};
-use terrane_core::refs::RefName;
+use terrane_core::ident::{blake3_hash, hex_decode, hex_encode};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, StoreKey};
 use terrane_format::records::Tombstone;
-use terrane_format::ref_record::encode_ref_record;
 use terrane_pack::{IdentityCodec, decode_index, encode_index};
 use terrane_trust::domains::{
     Answer, CatalogRoot, DomainStore, Query, Shelf, fold_members, observe,
 };
 use terrane_trust::trust::{Origin, Selector, TrustHistory};
 use terrane_trust::view::view_tree;
-use terrane_wire::body::{PresignRange, encode_has_request, encode_presign_request};
+use terrane_wire::body::{
+    CatalogRow, CatalogVariantRow, PresignRange, encode_has_request, encode_presign_request,
+    encode_recall_request, encode_selector,
+};
 use terrane_wire::edge;
 use terrane_wire::errors::{Advice, Finding, Outcome, advice};
 use terrane_wire::gateway::{
-    CollectTiming, DEFAULT_PACK_NONCE, Effect, GatewayBody, GatewayConfig, GatewayReader,
+    DEFAULT_PACK_NONCE, DomainCatalog, Effect, GatewayBody, GatewayConfig, GatewayReader,
     GatewayRequest, GatewayResponse, GatewayShelf, GatewayState, GatewayStore, StoreOperation,
     handle as gateway_handle,
 };
-use terrane_wire::route::{ByteRange, Condition, Method, Route, cut_target, format_etag};
+use terrane_wire::route::{ByteRange, Condition, Method, Route, cut_target};
 
 const PR5_SUITES: &[&str] = &[
     "pattern",
@@ -1738,27 +1743,65 @@ fn render_route(route: &Route) -> Value {
             "domain": domain_to_str(d),
             "pack": render_digest(pack),
         }),
-        Route::RefGet(d, name) => json!({
-            "route": "refGet",
+        Route::WalHead(d, w) => json!({
+            "route": "walHead",
             "domain": domain_to_str(d),
-            "name": name.render(),
+            "writer": bytes_to_text(w),
         }),
-        Route::RefPut(d, name) => json!({
-            "route": "refPut",
+        Route::WalAppend(d, w) => json!({
+            "route": "walAppend",
             "domain": domain_to_str(d),
-            "name": name.render(),
+            "writer": bytes_to_text(w),
         }),
-        Route::RefList(d, prefix) => json!({
-            "route": "refList",
+        Route::WalPackPut(d, w, pack) => json!({
+            "route": "walPackPut",
             "domain": domain_to_str(d),
-            "prefix": ref_components_to_str(prefix),
+            "writer": bytes_to_text(w),
+            "pack": render_digest(pack),
         }),
-        Route::Log(d, name, start) => json!({
-            "route": "log",
+        Route::CatalogGet {
+            domain,
+            ns,
+            key,
+            all_variants,
+        } => {
+            let mut obj = serde_json::Map::new();
+            obj.insert("route".to_owned(), json!("catalogGet"));
+            obj.insert("domain".to_owned(), json!(domain_to_str(domain)));
+            obj.insert("ns".to_owned(), json!(bytes_to_text(ns)));
+            obj.insert("key".to_owned(), json!(bytes_to_text(key)));
+            if *all_variants {
+                obj.insert("allVariants".to_owned(), json!(true));
+            }
+            Value::Object(obj)
+        }
+        Route::CatalogScan {
+            domain,
+            ns,
+            prefix,
+            limit,
+            after,
+        } => json!({
+            "route": "catalogScan",
+            "domain": domain_to_str(domain),
+            "ns": bytes_to_text(ns),
+            "prefix": bytes_to_text(prefix),
+            "limit": limit,
+            "after": after.as_deref().map(bytes_to_text),
+        }),
+        Route::CatalogManifest(d) => json!({
+            "route": "catalogManifest",
             "domain": domain_to_str(d),
-            "name": name.render(),
-            "from": start,
         }),
+        Route::Endorse(d) => json!({
+            "route": "endorse",
+            "domain": domain_to_str(d),
+        }),
+        Route::Recall(d) => json!({
+            "route": "recall",
+            "domain": domain_to_str(d),
+        }),
+        Route::GlobalRecall => json!({ "route": "globalRecall" }),
     }
 }
 
@@ -1807,28 +1850,22 @@ fn vectors_route() {
             }),
         );
 
-        let if_match = pair
-            .input
-            .get("ifMatch")
-            .and_then(Value::as_str)
-            .map(str::as_bytes);
         let if_none_match = pair
             .input
             .get("ifNoneMatch")
             .and_then(Value::as_str)
             .map(str::as_bytes);
-        if if_match.is_some() || if_none_match.is_some() {
-            let cond = match Condition::parse_ref_put(if_match, if_none_match) {
-                Some(Condition::IfNoneMatchStar) => json!("create"),
-                Some(Condition::IfMatch(seq)) => json!({ "swap": seq }),
-                _ => Value::Null,
+        if if_none_match.is_some() {
+            let cond = match Condition::parse(if_none_match) {
+                Some(Condition::Create) => json!("create"),
+                None => Value::Null,
             };
             out.insert("condition".to_owned(), cond);
         }
 
         Ok(Value::Object(out))
     });
-    assert_eq!(count, 10);
+    assert_eq!(count, 18);
 }
 
 // ---------------------------------------------------------------------------
@@ -1848,7 +1885,6 @@ fn vectors_status() {
             "created" => Outcome::Created,
             "pending" => Outcome::Pending,
             "partialContent" => Outcome::PartialContent,
-            "notModified" => Outcome::NotModified,
             "redirect" => Outcome::Redirect(
                 pair.input
                     .get("location")
@@ -1858,13 +1894,7 @@ fn vectors_status() {
                     .to_vec(),
             ),
             "absent" => Outcome::Absent,
-            "conflict" => {
-                let current = match pair.input.get("current") {
-                    None | Some(Value::Null) => None,
-                    Some(v) => Some(parse_ref_record(v)?),
-                };
-                Outcome::Conflict(current)
-            }
+            "conflict" => Outcome::Conflict,
             "preconditionRequired" => Outcome::PreconditionRequired,
             "invalid" => Outcome::Invalid,
             "tooLarge" => Outcome::TooLarge,
@@ -1888,14 +1918,14 @@ fn vectors_status() {
             other => return Err(err_msg("status.outcome", format!("unknown `{other}`"))),
         };
 
-        let ref_write = pair
+        let is_write = pair
             .input
-            .get("refWrite")
+            .get("walWrite")
             .and_then(Value::as_bool)
+            .or_else(|| pair.input.get("refWrite").and_then(Value::as_bool))
             .unwrap_or(false);
         let body_hex = outcome
             .body_cbor()
-            .map_err(|e| err_msg("status.body", e.to_string()))?
             .map(|v| {
                 cbor_encode(&v)
                     .map(|b| hex_encode(&b))
@@ -1903,7 +1933,7 @@ fn vectors_status() {
             })
             .transpose()?;
 
-        let adv = match advice(ref_write, &outcome) {
+        let adv = match advice(is_write, &outcome) {
             Advice::Done => json!("done"),
             Advice::Recheck => json!("recheck"),
             Advice::Stop => json!("stop"),
@@ -1928,31 +1958,311 @@ fn vectors_status() {
 }
 
 // ---------------------------------------------------------------------------
-// 9 & 10. gateway and edge
+// 9 & 10. gateway and edge (Reference/Wire.lean)
 // ---------------------------------------------------------------------------
 
+const DEFAULT_CATALOG_ID: [u8; 16] = [0x42; 16];
+
+fn wire_symbolic_key(name: &str) -> Vec<u8> {
+    if let Some(raw) = name.strip_prefix("raw:") {
+        raw.as_bytes().to_vec()
+    } else {
+        blake3_hash(name.as_bytes()).to_vec()
+    }
+}
+
+fn wire_symbolic_sign(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut m0 = Vec::with_capacity(key.len() + 1 + message.len());
+    m0.extend_from_slice(key);
+    m0.push(0x00);
+    m0.extend_from_slice(message);
+    let mut m1 = Vec::with_capacity(key.len() + 1 + message.len());
+    m1.extend_from_slice(key);
+    m1.push(0x01);
+    m1.extend_from_slice(message);
+    let mut sig = Vec::with_capacity(64);
+    sig.extend_from_slice(&blake3_hash(&m0));
+    sig.extend_from_slice(&blake3_hash(&m1));
+    sig
+}
+
+fn wire_symbolic_verify(key: &[u8], message: &[u8], signature: &[u8]) -> bool {
+    signature == wire_symbolic_sign(key, message).as_slice()
+}
+
+fn parse_wire_symbolic_sig(j: &Value, expected_bytes: &[u8]) -> Result<Vec<u8>, ConformanceError> {
+    let key = j
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("sig.key", "missing `key`"))?;
+    let pk = wire_symbolic_key(key);
+    if let Some(other) = j.get("over").and_then(Value::as_str) {
+        Ok(wire_symbolic_sign(&pk, other.as_bytes()))
+    } else {
+        Ok(wire_symbolic_sign(&pk, expected_bytes))
+    }
+}
+
+fn parse_wire_symbolic_token(j: &Value) -> Result<Token, ConformanceError> {
+    let subject = j
+        .get("subject")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("token.subject", "missing `subject`"))?
+        .as_bytes()
+        .to_vec();
+    let grants_arr = j
+        .get("grants")
+        .and_then(Value::as_array)
+        .ok_or_else(|| err_msg("token.grants", "missing `grants`"))?;
+    let mut grants = Vec::with_capacity(grants_arr.len());
+    for g in grants_arr {
+        grants.push(parse_grant(g)?);
+    }
+    let expiry = j
+        .get("expiry")
+        .and_then(Value::as_u64)
+        .ok_or_else(|| err_msg("token.expiry", "missing `expiry`"))?;
+    let holder = wire_symbolic_key(
+        j.get("holder")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("token.holder", "missing `holder`"))?,
+    );
+    let claims = parse_claims(j)?;
+    let root = RootBlock {
+        subject,
+        grants,
+        expiry,
+        holder,
+        claims,
+    };
+    let root_bytes = Message::Root(&root)
+        .bytes()
+        .map_err(|e| err_msg("token.root", e.to_string()))?;
+    let signature = parse_wire_symbolic_sig(
+        j.get("signature")
+            .ok_or_else(|| err_msg("token.signature", "missing `signature`"))?,
+        &root_bytes,
+    )?;
+    let mut token = Token {
+        root,
+        signature,
+        links: Vec::new(),
+    };
+    if let Some(blocks) = j.get("blocks").and_then(Value::as_array) {
+        for b in blocks {
+            let b_grants_arr = b
+                .get("grants")
+                .and_then(Value::as_array)
+                .ok_or_else(|| err_msg("block.grants", "missing `grants`"))?;
+            let mut b_grants = Vec::with_capacity(b_grants_arr.len());
+            for g in b_grants_arr {
+                b_grants.push(parse_grant(g)?);
+            }
+            let mut caveats = Vec::new();
+            if let Some(c_arr) = b.get("caveats").and_then(Value::as_array) {
+                for c in c_arr {
+                    caveats.push(parse_caveat(c)?);
+                }
+            }
+            let b_holder = wire_symbolic_key(
+                b.get("holder")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("block.holder", "missing `holder`"))?,
+            );
+            let block = Block {
+                grants: b_grants,
+                caveats,
+                holder: b_holder,
+            };
+            let blk_bytes = Message::Block {
+                previous: token.last_signature(),
+                block: &block,
+            }
+            .bytes()
+            .map_err(|e| err_msg("block.bytes", e.to_string()))?;
+            let b_sig = parse_wire_symbolic_sig(
+                b.get("signature")
+                    .ok_or_else(|| err_msg("block.signature", "missing `signature`"))?,
+                &blk_bytes,
+            )?;
+            token.links.push(Link {
+                block,
+                signature: b_sig,
+            });
+        }
+    }
+    Ok(token)
+}
+
+fn default_wire_selector() -> CatalogSelector {
+    CatalogSelector {
+        tiers: vec![CatalogTier {
+            name: b"default".to_vec(),
+            required_labels: Vec::new(),
+            priority: 0,
+            allow_fallback_on_miss: false,
+            allow_fallback_on_recall: false,
+        }],
+        required_local: Vec::new(),
+        freshness: FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    }
+}
+
+fn parse_wire_variant(j: &Value) -> Result<Variant, ConformanceError> {
+    let ns = j
+        .get("ns")
+        .and_then(Value::as_str)
+        .unwrap_or("nix")
+        .as_bytes()
+        .to_vec();
+    let key = j
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("variant.key", "missing `key`"))?
+        .as_bytes()
+        .to_vec();
+    let content_id = parse_digest_value(
+        j.get("contentId")
+            .ok_or_else(|| err_msg("variant.contentId", "missing `contentId`"))?,
+    )?;
+    let variant_id = match j.get("variantId") {
+        Some(v) if !v.is_null() => parse_digest_value(v)?,
+        _ => content_id,
+    };
+    let metadata = j
+        .get("metadata")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .as_bytes()
+        .to_vec();
+    let attested_at = j.get("attestedAt").and_then(Value::as_u64).unwrap_or(0);
+    Ok(Variant {
+        ns,
+        key,
+        variant_id,
+        content_id,
+        unsigned_payload_hash: variant_id,
+        writer_token_id: Digest::ZERO,
+        raw_signature: Vec::new(),
+        labels: Vec::new(),
+        attested_at,
+        metadata,
+        kind: EntryKind::Live,
+    })
+}
+
+fn parse_recall_entry_json(row: &Value) -> Result<RecallEntry, ConformanceError> {
+    let kind = row
+        .get("targetKind")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("recall.targetKind", "missing `targetKind`"))?;
+    let dig = parse_digest_value(
+        row.get("digest")
+            .ok_or_else(|| err_msg("recall.digest", "missing `digest`"))?,
+    )?;
+    let target = match kind {
+        "contentDigest" => RecallTarget::ContentDigest(dig),
+        "unsignedPayload" => RecallTarget::UnsignedPayload(dig),
+        "tokenId" => {
+            let expiry = row
+                .get("expiry")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| err_msg("recall.expiry", "missing `expiry`"))?;
+            RecallTarget::TokenId {
+                id: dig,
+                token_expiry: expiry,
+            }
+        }
+        other => return Err(err_msg("recall.targetKind", format!("unknown `{other}`"))),
+    };
+    let reason = row
+        .get("reason")
+        .and_then(Value::as_str)
+        .unwrap_or("recalled")
+        .as_bytes()
+        .to_vec();
+    let recalled_at = row.get("recalledAt").and_then(Value::as_u64).unwrap_or(0);
+    Ok(RecallEntry {
+        target,
+        reason,
+        recalled_at,
+    })
+}
+
+fn parse_policy_json(row: &Value) -> Result<QuorumPolicy, ConformanceError> {
+    let authorized_endorsers = row
+        .get("authorizedEndorsers")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(wire_symbolic_key)
+                .collect()
+        })
+        .unwrap_or_default();
+    let label_key = row
+        .get("labelKey")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("policy.labelKey", "missing `labelKey`"))?
+        .as_bytes()
+        .to_vec();
+    let label_value = row
+        .get("labelValue")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("policy.labelValue", "missing `labelValue`"))?
+        .as_bytes()
+        .to_vec();
+    let threshold = row
+        .get("threshold")
+        .or_else(|| row.get("quorum"))
+        .and_then(Value::as_u64)
+        .and_then(|n| usize::try_from(n).ok())
+        .unwrap_or(1);
+    Ok(QuorumPolicy {
+        label_key,
+        label_value,
+        authorized_endorsers,
+        threshold,
+    })
+}
+
 struct VectorGatewayConfig {
+    catalog_id: Vec<u8>,
     issuers: Vec<Vec<u8>>,
+    snapshot_keys: Vec<Vec<u8>>,
+    ts_keys: Vec<Vec<u8>>,
     info: Vec<u8>,
+    policies: Vec<QuorumPolicy>,
+    global_recalls: RecallSet,
+    min_freshness: Option<u64>,
     writable: bool,
     max_pack: usize,
     room: usize,
-    timing: CollectTiming,
     objects: BTreeMap<Digest, Vec<Digest>>,
-    descends: BTreeSet<(Digest, Digest)>,
-    stamps: BTreeMap<Digest, (Digest, u64)>,
-    invalid_commits: BTreeSet<Digest>,
     pack_nonce: [u8; NONCE_BYTES],
     codec: IdentityCodec,
 }
 
 impl GatewayReader for VectorGatewayConfig {
+    fn catalog_id(&self) -> &[u8] {
+        &self.catalog_id
+    }
+
     fn verify_signature(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
-        symbolic_verify(key, message, signature)
+        wire_symbolic_verify(key, message, signature)
     }
 
     fn issuers(&self) -> &[Vec<u8>] {
         &self.issuers
+    }
+
+    fn snapshot_keys(&self) -> &[Vec<u8>] {
+        &self.snapshot_keys
+    }
+
+    fn ts_keys(&self) -> &[Vec<u8>] {
+        &self.ts_keys
     }
 
     fn children(&self, id: &Digest) -> Vec<Digest> {
@@ -1966,6 +2276,22 @@ impl GatewayReader for VectorGatewayConfig {
 
     fn store_info(&self) -> &[u8] {
         &self.info
+    }
+
+    fn policies(&self) -> &[QuorumPolicy] {
+        &self.policies
+    }
+
+    fn default_selector(&self) -> CatalogSelector {
+        default_wire_selector()
+    }
+
+    fn min_freshness(&self) -> Option<u64> {
+        self.min_freshness
+    }
+
+    fn global_recalls(&self) -> RecallSet {
+        self.global_recalls.clone()
     }
 }
 
@@ -1988,27 +2314,8 @@ impl GatewayConfig for VectorGatewayConfig {
         self.room
     }
 
-    fn timing(&self) -> CollectTiming {
-        self.timing
-    }
-
-    fn descends(&self, new_commit: &Digest, old_commit: &Digest) -> bool {
-        self.descends.contains(&(*new_commit, *old_commit))
-    }
-
-    fn stamp(&self, commit: &Digest) -> (Digest, u64) {
-        self.stamps
-            .get(commit)
-            .copied()
-            .unwrap_or((Digest::ZERO, 0))
-    }
-
     fn pack_nonce(&self) -> [u8; NONCE_BYTES] {
         self.pack_nonce
-    }
-
-    fn commit_valid(&self, commit: &Digest) -> bool {
-        !self.invalid_commits.contains(commit)
     }
 }
 
@@ -2021,13 +2328,33 @@ fn parse_gateway_config(j: &Value) -> Result<VectorGatewayConfig, ConformanceErr
             arr.iter()
                 .map(|v| {
                     v.as_str()
-                        .map(|s| s.as_bytes().to_vec())
+                        .map(wire_symbolic_key)
                         .ok_or_else(|| err_msg("config.issuers[]", "expected string"))
                 })
                 .collect::<Result<Vec<_>, _>>()
         })
         .transpose()?
         .unwrap_or_default();
+    let snapshot_keys: Vec<Vec<u8>> = match cfg.and_then(|c| c.get("snapshotKeys")) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(wire_symbolic_key)
+            .collect(),
+        _ => vec![wire_symbolic_key("snap-authority")],
+    };
+    let ts_keys: Vec<Vec<u8>> = match cfg.and_then(|c| c.get("tsKeys")) {
+        Some(Value::Array(arr)) => arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(wire_symbolic_key)
+            .collect(),
+        _ => vec![wire_symbolic_key("ts-authority")],
+    };
+    let catalog_id = match cfg.and_then(|c| c.get("catalogId")).and_then(Value::as_str) {
+        Some(hex_str) => unhex_field("config.catalogId", hex_str)?,
+        None => DEFAULT_CATALOG_ID.to_vec(),
+    };
     let info = cfg
         .and_then(|c| c.get("info"))
         .and_then(Value::as_str)
@@ -2048,26 +2375,35 @@ fn parse_gateway_config(j: &Value) -> Result<VectorGatewayConfig, ConformanceErr
         .and_then(Value::as_u64)
         .and_then(|n| usize::try_from(n).ok())
         .unwrap_or(1_048_576);
-
-    let standard = CollectTiming::standard();
-    let timing = CollectTiming {
-        delay: cfg
-            .and_then(|c| c.get("delay"))
-            .and_then(Value::as_u64)
-            .unwrap_or(standard.delay),
-        skew: cfg
-            .and_then(|c| c.get("skew"))
-            .and_then(Value::as_u64)
-            .unwrap_or(standard.skew),
-        ..standard
-    };
-
     let pack_nonce = match cfg.and_then(|c| c.get("packNonce")).and_then(Value::as_str) {
         Some(hex_str) => unhex_field("config.packNonce", hex_str)?
             .try_into()
             .map_err(|_| err_msg("config.packNonce", "expected 16-byte nonce"))?,
         None => DEFAULT_PACK_NONCE,
     };
+    let min_freshness = cfg
+        .and_then(|c| c.get("minFreshness"))
+        .and_then(Value::as_u64);
+
+    let mut policies = Vec::new();
+    if let Some(arr) = cfg
+        .and_then(|c| c.get("policies"))
+        .and_then(Value::as_array)
+    {
+        for p in arr {
+            policies.push(parse_policy_json(p)?);
+        }
+    }
+    let mut global_entries = Vec::new();
+    if let Some(arr) = cfg
+        .and_then(|c| c.get("globalRecalls"))
+        .and_then(Value::as_array)
+    {
+        for r in arr {
+            global_entries.push(parse_recall_entry_json(r)?);
+        }
+    }
+    let global_recalls = RecallSet::new(canonicalize_recalls(&global_entries));
 
     let mut objects = BTreeMap::new();
     if let Some(rows) = j.get("objects").and_then(Value::as_array) {
@@ -2086,68 +2422,26 @@ fn parse_gateway_config(j: &Value) -> Result<VectorGatewayConfig, ConformanceErr
         }
     }
 
-    let mut descends = BTreeSet::new();
-    if let Some(rows) = j.get("descends").and_then(Value::as_array) {
-        for row in rows {
-            let new_c = parse_digest_value(
-                row.get("new")
-                    .ok_or_else(|| err_msg("descends.new", "missing `new`"))?,
-            )?;
-            let old_c = parse_digest_value(
-                row.get("old")
-                    .ok_or_else(|| err_msg("descends.old", "missing `old`"))?,
-            )?;
-            descends.insert((new_c, old_c));
-        }
-    }
-
-    let mut stamps = BTreeMap::new();
-    if let Some(rows) = j.get("stamps").and_then(Value::as_array) {
-        for row in rows {
-            let commit = parse_digest_value(
-                row.get("commit")
-                    .ok_or_else(|| err_msg("stamps.commit", "missing `commit`"))?,
-            )?;
-            let token = parse_digest_value(
-                row.get("token")
-                    .ok_or_else(|| err_msg("stamps.token", "missing `token`"))?,
-            )?;
-            let time = row
-                .get("time")
-                .and_then(Value::as_u64)
-                .ok_or_else(|| err_msg("stamps.time", "missing `time`"))?;
-            stamps.entry(commit).or_insert((token, time));
-        }
-    }
-
-    let mut invalid_commits = BTreeSet::new();
-    if let Some(rows) = j.get("invalidCommits").and_then(Value::as_array) {
-        for row in rows {
-            invalid_commits.insert(parse_digest_value(row)?);
-        }
-    }
-
     Ok(VectorGatewayConfig {
+        catalog_id,
         issuers,
+        snapshot_keys,
+        ts_keys,
         info,
+        policies,
+        global_recalls,
+        min_freshness,
         writable,
         max_pack,
         room,
-        timing,
         objects,
-        descends,
-        stamps,
-        invalid_commits,
         pack_nonce,
         codec: IdentityCodec,
     })
 }
 
-fn parse_gateway_store(j: &Value) -> Result<GatewayStore, ConformanceError> {
+fn parse_gateway_shelves(rows: &[Value]) -> Result<GatewayStore, ConformanceError> {
     let mut store = GatewayStore::empty();
-    let Some(rows) = j.get("store").and_then(Value::as_array) else {
-        return Ok(store);
-    };
     for row in rows {
         let domain = parse_domain_str(
             row.get("domain")
@@ -2176,8 +2470,7 @@ fn parse_gateway_store(j: &Value) -> Result<GatewayStore, ConformanceError> {
                         .map_err(|_| err_msg("packs.nonce", "expected 16-byte nonce"))?,
                     None => DEFAULT_PACK_NONCE,
                 };
-                shelf.packs.push((id, index));
-                shelf.pack_nonces.push((id, nonce));
+                shelf.packs.push(((id, nonce), index));
             }
         }
 
@@ -2187,6 +2480,16 @@ fn parse_gateway_store(j: &Value) -> Result<GatewayStore, ConformanceError> {
                     t.get("pack")
                         .ok_or_else(|| err_msg("tombstones.pack", "missing `pack`"))?,
                 )?;
+                let nonce = match t.get("nonce").and_then(Value::as_str) {
+                    Some(hex_str) => unhex_field("tombstones.nonce", hex_str)?
+                        .try_into()
+                        .map_err(|_| err_msg("tombstones.nonce", "expected 16-byte nonce"))?,
+                    None => shelf
+                        .packs
+                        .iter()
+                        .find(|((pid, _), _)| *pid == pack)
+                        .map_or(DEFAULT_PACK_NONCE, |((_, n), _)| *n),
+                };
                 let epoch = t
                     .get("epoch")
                     .and_then(Value::as_u64)
@@ -2201,40 +2504,272 @@ fn parse_gateway_store(j: &Value) -> Result<GatewayStore, ConformanceError> {
                     .ok_or_else(|| err_msg("tombstones.modified", "missing `modified`"))?;
                 shelf
                     .tombstones
-                    .push((pack, Tombstone { epoch, written }, modified));
+                    .push(((pack, nonce), Tombstone { epoch, written }, modified));
             }
         }
 
-        if let Some(refs) = row.get("refs").and_then(Value::as_array) {
-            for r in refs {
-                let name = RefName::parse(
-                    r.get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| err_msg("refs.name", "missing `name`"))?,
-                )
-                .map_err(|e| err_msg("refs.name", e.to_string()))?;
-                let record = parse_ref_record(
-                    r.get("record")
-                        .ok_or_else(|| err_msg("refs.record", "missing `record`"))?,
+        if let Some(wal_packs) = row.get("walPacks").and_then(Value::as_array) {
+            for wp in wal_packs {
+                let writer = wp
+                    .get("writer")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("walPacks.writer", "missing `writer`"))?
+                    .as_bytes()
+                    .to_vec();
+                let id = parse_digest_value(
+                    wp.get("id")
+                        .ok_or_else(|| err_msg("walPacks.id", "missing `id`"))?,
                 )?;
-                shelf.refs.push((name, record));
+                let idx_bytes = unhex_field(
+                    "walPacks.index",
+                    wp.get("index")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err_msg("walPacks.index", "missing `index`"))?,
+                )?;
+                let index = decode_index(&idx_bytes)
+                    .map_err(|e| err_msg("walPacks.index", format!("not a wal pack index: {e}")))?;
+                let nonce = match wp.get("nonce").and_then(Value::as_str) {
+                    Some(hex_str) => unhex_field("walPacks.nonce", hex_str)?
+                        .try_into()
+                        .map_err(|_| err_msg("walPacks.nonce", "expected 16-byte nonce"))?,
+                    None => DEFAULT_PACK_NONCE,
+                };
+                shelf.wal_packs.push(((writer, id, nonce), index));
             }
         }
 
-        if let Some(logs) = row.get("logs").and_then(Value::as_array) {
-            for l in logs {
-                let name = RefName::parse(
-                    l.get("name")
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| err_msg("logs.name", "missing `name`"))?,
-                )
-                .map_err(|e| err_msg("logs.name", e.to_string()))?;
-                let record = parse_ref_record(
-                    l.get("record")
-                        .ok_or_else(|| err_msg("logs.record", "missing `record`"))?,
+        if let Some(wal_tombs) = row.get("walTombstones").and_then(Value::as_array) {
+            for wt in wal_tombs {
+                let writer = wt
+                    .get("writer")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err_msg("walTombstones.writer", "missing `writer`"))?
+                    .as_bytes()
+                    .to_vec();
+                let id = parse_digest_value(
+                    wt.get("pack")
+                        .ok_or_else(|| err_msg("walTombstones.pack", "missing `pack`"))?,
                 )?;
-                shelf.logs.push((name, record));
+                let nonce = match wt.get("nonce").and_then(Value::as_str) {
+                    Some(hex_str) => unhex_field("walTombstones.nonce", hex_str)?
+                        .try_into()
+                        .map_err(|_| err_msg("walTombstones.nonce", "expected 16-byte nonce"))?,
+                    None => DEFAULT_PACK_NONCE,
+                };
+                let modified = wt
+                    .get("modified")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| err_msg("walTombstones.modified", "missing `modified`"))?;
+                shelf.wal_tombstones.push((writer, id, nonce, modified));
             }
+        }
+
+        if let Some(cj) = row.get("catalog")
+            && !cj.is_null()
+        {
+            let cat_id = match cj.get("catalogId").and_then(Value::as_str) {
+                Some(h) => unhex_field("catalog.catalogId", h)?,
+                None => DEFAULT_CATALOG_ID.to_vec(),
+            };
+            let mut l1_raw = Vec::new();
+            if let Some(vars) = cj.get("hotcache").and_then(Value::as_array) {
+                for vj in vars {
+                    let v = parse_wire_variant(vj)?;
+                    l1_raw.push(Record {
+                        rkey: RecordKey {
+                            ns: v.ns,
+                            key: v.key,
+                            variant_id: v.variant_id,
+                        },
+                        val: EntryValue {
+                            content_id: v.content_id,
+                            unsigned_payload_hash: v.unsigned_payload_hash,
+                            writer_token_id: v.writer_token_id,
+                            metadata: v.metadata,
+                            origin_claims: Vec::new(),
+                            attested_at: v.attested_at,
+                            kind: v.kind,
+                        },
+                    });
+                }
+            }
+            let l1 = normalize_records(&l1_raw);
+            let tree_root =
+                multimap_root(&l1).map_err(|e| err_msg("catalog.treeRoot", e.to_string()))?;
+            let (hc, hc_shards) = build_hotcache_with_shards(&l1, 64)
+                .map_err(|e| err_msg("catalog.hotcache", e.to_string()))?;
+            let hc_hash =
+                hotcache_digest(&hc).map_err(|e| err_msg("catalog.hcHash", e.to_string()))?;
+
+            let mut watermarks = Vec::new();
+            if let Some(wms) = cj.get("watermarks").and_then(Value::as_array) {
+                for wj in wms {
+                    let w = wj
+                        .get("writer")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err_msg("watermarks.writer", "missing `writer`"))?
+                        .as_bytes()
+                        .to_vec();
+                    let seq = wj
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| err_msg("watermarks.seq", "missing `seq`"))?;
+                    let wal_hash = match wj.get("walHash") {
+                        Some(v) if !v.is_null() => parse_digest_value(v)?,
+                        _ => GENESIS_HASH,
+                    };
+                    watermarks.push((w, Watermark { seq, wal_hash }));
+                }
+            }
+
+            let mut wals = Vec::new();
+            if let Some(slots) = cj.get("walSlots").and_then(Value::as_array) {
+                for sj in slots {
+                    let w = sj
+                        .get("writer")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err_msg("walSlots.writer", "missing `writer`"))?
+                        .as_bytes()
+                        .to_vec();
+                    let seq = sj
+                        .get("seq")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| err_msg("walSlots.seq", "missing `seq`"))?;
+                    wals.push((
+                        w,
+                        vec![ListedWalObject {
+                            key_seq: seq,
+                            parsed: None,
+                        }],
+                    ));
+                }
+            }
+
+            let epoch = cj
+                .get("compactorEpoch")
+                .and_then(Value::as_u64)
+                .unwrap_or(1);
+            let snap_key = wire_symbolic_key(
+                cj.get("snapshotKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("snap-authority"),
+            );
+            let ts_key = wire_symbolic_key(
+                cj.get("tsKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("ts-authority"),
+            );
+
+            let mut revoked_toks = Vec::new();
+            if let Some(toks) = cj.get("revokedTokens").and_then(Value::as_array) {
+                for tj in toks {
+                    let tok = parse_wire_symbolic_token(tj)?;
+                    let tok_id = tok
+                        .id_blake3()
+                        .map_err(|e| err_msg("revokedTokens.id", e.to_string()))?;
+                    revoked_toks.push(RecallEntry {
+                        target: RecallTarget::TokenId {
+                            id: tok_id,
+                            token_expiry: tok.root.expiry,
+                        },
+                        reason: b"revoked".to_vec(),
+                        recalled_at: 0,
+                    });
+                }
+            }
+            let mut explicit_recalls = Vec::new();
+            if let Some(arr) = cj.get("recalls").and_then(Value::as_array) {
+                for r in arr {
+                    explicit_recalls.push(parse_recall_entry_json(r)?);
+                }
+            }
+            let mut uncompacted_recalls = Vec::new();
+            if let Some(arr) = cj.get("uncompactedRecalls").and_then(Value::as_array) {
+                for r in arr {
+                    uncompacted_recalls.push(parse_recall_entry_json(r)?);
+                }
+            }
+
+            let mut snap_entries = revoked_toks.clone();
+            snap_entries.extend_from_slice(&explicit_recalls);
+            let snap_recalls = RecallSet::new(canonicalize_recalls(&snap_entries));
+            let mut cat_entries = snap_entries;
+            cat_entries.extend_from_slice(&uncompacted_recalls);
+            let cat_recalls = RecallSet::new(canonicalize_recalls(&cat_entries));
+
+            let (manifest, snapshot, timestamp) =
+                match cj.get("manifestSeq").and_then(Value::as_u64) {
+                    None => (None, None, None),
+                    Some(seq) => {
+                        let prev_seq = if seq <= 1 { 0 } else { seq - 1 };
+                        let prev_manifest_hash = if seq <= 1 {
+                            GENESIS_HASH
+                        } else {
+                            Digest::new(blake3_hash(format!("prev-manifest-{prev_seq}").as_bytes()))
+                        };
+                        let m = Manifest {
+                            catalog_id: cat_id.clone(),
+                            domain: domain.clone(),
+                            seq,
+                            prev_seq,
+                            prev_manifest_hash,
+                            tree_root,
+                            pack_dir_root: GENESIS_HASH,
+                            watermarks,
+                            recall_root: snap_recalls.root(),
+                            hotcache_hash: hc_hash,
+                            compactor_epoch: epoch,
+                            created_at: 0,
+                        };
+                        let mut snap =
+                            Snapshot::of_manifest(&m, snap_recalls, snap_key.clone(), Vec::new())
+                                .map_err(|e| err_msg("catalog.snapshot", e.to_string()))?;
+                        let snap_pre = snap
+                            .preimage()
+                            .map_err(|e| err_msg("catalog.snapPreimage", e.to_string()))?;
+                        snap.signature = wire_symbolic_sign(&snap_key, &snap_pre);
+
+                        let ts = match cj.get("timestampAt").and_then(Value::as_u64) {
+                            None => None,
+                            Some(t) => {
+                                let snap_dig = snap
+                                    .digest()
+                                    .map_err(|e| err_msg("catalog.snapDigest", e.to_string()))?;
+                                let mut ts_val = Timestamp {
+                                    catalog_id: cat_id.clone(),
+                                    domain: domain.clone(),
+                                    snapshot_seq: snap.manifest_seq,
+                                    snapshot_hash: snap_dig,
+                                    issued_at: t,
+                                    expires_at: t + 300,
+                                    signer: ts_key.clone(),
+                                    signature: Vec::new(),
+                                };
+                                let ts_pre = ts_val
+                                    .preimage()
+                                    .map_err(|e| err_msg("catalog.tsPreimage", e.to_string()))?;
+                                ts_val.signature = wire_symbolic_sign(&ts_key, &ts_pre);
+                                Some(ts_val)
+                            }
+                        };
+                        (Some(m), Some(snap), ts)
+                    }
+                };
+
+            shelf.catalog = DomainCatalog {
+                manifest,
+                snapshot,
+                timestamp,
+                l1,
+                hotcache: Some((hc, hc_shards)),
+                wals,
+                endorsements: Vec::new(),
+                recalls: cat_recalls,
+                cache_fresh: cj
+                    .get("cacheFresh")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true),
+            };
         }
 
         store.insert_shelf(domain, shelf);
@@ -2242,7 +2777,14 @@ fn parse_gateway_store(j: &Value) -> Result<GatewayStore, ConformanceError> {
     Ok(store)
 }
 
-fn parse_gateway_body(j: &Value) -> Result<Vec<u8>, ConformanceError> {
+fn parse_gateway_store(j: &Value) -> Result<GatewayStore, ConformanceError> {
+    match j.get("store").and_then(Value::as_array) {
+        Some(rows) => parse_gateway_shelves(rows),
+        None => Ok(GatewayStore::empty()),
+    }
+}
+
+fn parse_gateway_body(token: Option<&Token>, j: &Value) -> Result<Vec<u8>, ConformanceError> {
     if let Some(raw_ids) = j.get("ids").and_then(Value::as_array) {
         let mut ids = Vec::with_capacity(raw_ids.len());
         for item in raw_ids {
@@ -2269,18 +2811,272 @@ fn parse_gateway_body(j: &Value) -> Result<Vec<u8>, ConformanceError> {
         }
         return encode_presign_request(&ranges).map_err(|e| err_msg("body.ranges", e.to_string()));
     }
-    if let Some(rec_j) = j.get("record") {
-        let rec = parse_ref_record(rec_j)?;
-        return encode_ref_record(&rec).map_err(|e| err_msg("body.record", e.to_string()));
+    if let Some(wseg) = j.get("walSegment") {
+        let tok = token
+            .ok_or_else(|| err_msg("body.walSegment", "walSegment body requires request token"))?;
+        let domain = parse_domain_str(
+            wseg.get("domain")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("walSegment.domain", "missing `domain`"))?,
+        )?;
+        let writer = wseg
+            .get("writer")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("walSegment.writer", "missing `writer`"))?
+            .as_bytes()
+            .to_vec();
+        let seq = wseg
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| err_msg("walSegment.seq", "missing `seq`"))?;
+        let ns = wseg
+            .get("ns")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("walSegment.ns", "missing `ns`"))?
+            .as_bytes()
+            .to_vec();
+        let key = wseg
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("walSegment.key", "missing `key`"))?
+            .as_bytes()
+            .to_vec();
+        let content_id = parse_digest_value(
+            wseg.get("contentId")
+                .ok_or_else(|| err_msg("walSegment.contentId", "missing `contentId`"))?,
+        )?;
+        let metadata = wseg
+            .get("metadata")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .as_bytes()
+            .to_vec();
+        let attested_at = wseg
+            .get("attestedAt")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| err_msg("walSegment.attestedAt", "missing `attestedAt`"))?;
+        let signer = wire_symbolic_key(
+            wseg.get("signerKey")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("walSegment.signerKey", "missing `signerKey`"))?,
+        );
+        let prev_wal_hash = match wseg.get("prevWalHash") {
+            Some(v) if !v.is_null() => parse_digest_value(v)?,
+            _ => GENESIS_HASH,
+        };
+        let catalog_id = match wseg.get("catalogId").and_then(Value::as_str) {
+            Some(h) => unhex_field("walSegment.catalogId", h)?,
+            None => DEFAULT_CATALOG_ID.to_vec(),
+        };
+        let entries = vec![WalEntry {
+            ns,
+            key,
+            content_id,
+            metadata,
+            attested_at,
+            kind: EntryKind::Live,
+        }];
+        let root =
+            merkle_root(&entries).map_err(|e| err_msg("walSegment.merkleRoot", e.to_string()))?;
+        let mut header = SegmentHeader {
+            catalog_id,
+            domain,
+            writer_id: writer,
+            seq,
+            prev_wal_hash,
+            base_l1_epoch: 0,
+            delta_packs: Vec::new(),
+            token: tok.clone(),
+            segment_merkle_root: root,
+            filter_summary: Vec::new(),
+            signer: signer.clone(),
+            signature: Vec::new(),
+        };
+        let pre =
+            segment_preimage(&header).map_err(|e| err_msg("walSegment.preimage", e.to_string()))?;
+        header.signature = wire_symbolic_sign(&signer, &pre);
+        let seg = WalSegment { header, entries };
+        return seg
+            .encode()
+            .map_err(|e| err_msg("walSegment.encode", e.to_string()));
+    }
+    if let Some(ej) = j.get("endorsement") {
+        let catalog_id = match ej.get("catalogId").and_then(Value::as_str) {
+            Some(h) => unhex_field("endorsement.catalogId", h)?,
+            None => DEFAULT_CATALOG_ID.to_vec(),
+        };
+        let domain = parse_domain_str(
+            ej.get("domain")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("endorsement.domain", "missing `domain`"))?,
+        )?;
+        let ns = ej
+            .get("ns")
+            .and_then(Value::as_str)
+            .unwrap_or("nix")
+            .as_bytes()
+            .to_vec();
+        let key = ej
+            .get("key")
+            .and_then(Value::as_str)
+            .unwrap_or("k")
+            .as_bytes()
+            .to_vec();
+        let content_id = parse_digest_value(
+            ej.get("contentId")
+                .ok_or_else(|| err_msg("endorsement.contentId", "missing `contentId`"))?,
+        )?;
+        let closure_digest = match ej.get("closureDigest") {
+            Some(v) if !v.is_null() => Some(parse_digest_value(v)?),
+            _ => None,
+        };
+        let endorser = wire_symbolic_key(
+            ej.get("endorserKey")
+                .and_then(Value::as_str)
+                .ok_or_else(|| err_msg("endorsement.endorserKey", "missing `endorserKey`"))?,
+        );
+        let label_key = ej
+            .get("labelKey")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("endorsement.labelKey", "missing `labelKey`"))?
+            .as_bytes()
+            .to_vec();
+        let label_value = ej
+            .get("labelValue")
+            .and_then(Value::as_str)
+            .ok_or_else(|| err_msg("endorsement.labelValue", "missing `labelValue`"))?
+            .as_bytes()
+            .to_vec();
+        let expires_at = ej.get("expiresAt").and_then(Value::as_u64);
+        let mut end = Endorsement {
+            target: DigestTarget {
+                catalog_id,
+                domain,
+                ns,
+                key,
+                content_id,
+                closure_digest,
+            },
+            label_key,
+            label_value,
+            expires_at,
+            endorser: endorser.clone(),
+            signature: Vec::new(),
+        };
+        let pre = end
+            .preimage()
+            .map_err(|e| err_msg("endorsement.preimage", e.to_string()))?;
+        end.signature = wire_symbolic_sign(&endorser, &pre);
+        return end
+            .encode()
+            .map_err(|e| err_msg("endorsement.encode", e.to_string()));
+    }
+    if let Some(rj) = j.get("recallRequest") {
+        let entry = parse_recall_entry_json(rj)?;
+        let root = match rj.get("rootToken") {
+            Some(tj) if !tj.is_null() => Some(parse_wire_symbolic_token(tj)?.root),
+            _ => None,
+        };
+        return encode_recall_request(&entry, root.as_ref())
+            .map_err(|e| err_msg("body.recallRequest", e.to_string()));
     }
     if let Some(hex_str) = j.get("hex").and_then(Value::as_str) {
         return unhex_field("body.hex", hex_str);
     }
-    let text = j
-        .get("text")
-        .and_then(Value::as_str)
-        .ok_or_else(|| err_msg("body", "expected ids/ranges/record/hex/text"))?;
+    let text = j.get("text").and_then(Value::as_str).ok_or_else(|| {
+        err_msg(
+            "body",
+            "expected ids/ranges/walSegment/endorsement/recallRequest/hex/text",
+        )
+    })?;
     Ok(text.as_bytes().to_vec())
+}
+
+fn parse_scoped_label_json(row: &Value) -> Result<ScopedLabel, ConformanceError> {
+    let scope = match row.get("scope").and_then(Value::as_str).unwrap_or("origin") {
+        "origin" => TrustScope::Origin,
+        "endorsed" => TrustScope::Endorsed,
+        "local" | "localPolicy" => TrustScope::LocalPolicy,
+        other => return Err(err_msg("label.scope", format!("unknown scope `{other}`"))),
+    };
+    let key = row
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("label.key", "missing `key`"))?
+        .as_bytes()
+        .to_vec();
+    let value = row
+        .get("value")
+        .and_then(Value::as_str)
+        .ok_or_else(|| err_msg("label.value", "missing `value`"))?
+        .as_bytes()
+        .to_vec();
+    Ok(ScopedLabel { scope, key, value })
+}
+
+fn parse_catalog_selector_json(j: &Value) -> Result<CatalogSelector, ConformanceError> {
+    let mut tiers = Vec::new();
+    if let Some(arr) = j.get("tiers").and_then(Value::as_array) {
+        for tj in arr {
+            let mut required_labels = Vec::new();
+            if let Some(lbls) = tj.get("requiredLabels").and_then(Value::as_array) {
+                for l in lbls {
+                    required_labels.push(parse_scoped_label_json(l)?);
+                }
+            }
+            tiers.push(CatalogTier {
+                name: tj
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tier")
+                    .as_bytes()
+                    .to_vec(),
+                priority: tj.get("priority").and_then(Value::as_u64).unwrap_or(10),
+                required_labels,
+                allow_fallback_on_miss: tj
+                    .get("allowFallbackOnMiss")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                allow_fallback_on_recall: tj
+                    .get("allowFallbackOnRecall")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            });
+        }
+    }
+    let mut required_local = Vec::new();
+    if let Some(arr) = j.get("requiredLocal").and_then(Value::as_array) {
+        for l in arr {
+            required_local.push(parse_scoped_label_json(l)?);
+        }
+    }
+    let freshness = match j.get("freshness") {
+        None | Some(Value::Null) => FreshnessMode::Monotonic,
+        Some(Value::String(s)) if s == "monotonic" => FreshnessMode::Monotonic,
+        Some(Value::Object(map)) => match map
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("monotonic")
+        {
+            "monotonic" => FreshnessMode::Monotonic,
+            "strict" => {
+                let max_age = map
+                    .get("maxAge")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| err_msg("freshness.maxAge", "missing `maxAge`"))?;
+                FreshnessMode::Strict { max_age }
+            }
+            other => return Err(err_msg("freshness.mode", format!("unknown `{other}`"))),
+        },
+        _ => return Err(err_msg("freshness", "invalid freshness selector")),
+    };
+    let local_floor_seq = j.get("localFloorSeq").and_then(Value::as_u64).unwrap_or(0);
+    Ok(CatalogSelector {
+        tiers,
+        required_local,
+        freshness,
+        local_floor_seq,
+    })
 }
 
 fn parse_gateway_request(j: &Value) -> Result<GatewayRequest, ConformanceError> {
@@ -2296,13 +3092,13 @@ fn parse_gateway_request(j: &Value) -> Result<GatewayRequest, ConformanceError> 
         .ok_or_else(|| err_msg("request.url", "missing `url`"))?;
     let (path, query) = cut_target(url.as_bytes());
 
-    let body = match j.get("body") {
-        Some(b) => parse_gateway_body(b)?,
-        None => Vec::new(),
-    };
     let token = match j.get("token") {
-        Some(t) => Some(parse_symbolic_token(t)?),
-        None => None,
+        Some(t) if !t.is_null() => Some(parse_wire_symbolic_token(t)?),
+        _ => None,
+    };
+    let body = match j.get("body") {
+        Some(b) if !b.is_null() => parse_gateway_body(token.as_ref(), b)?,
+        _ => Vec::new(),
     };
     let range = j
         .get("range")
@@ -2314,6 +3110,16 @@ fn parse_gateway_request(j: &Value) -> Result<GatewayRequest, ConformanceError> 
             }),
             _ => None,
         });
+    let selector_bytes = if let Some(sj) = j.get("selector")
+        && !sj.is_null()
+    {
+        let sel = parse_catalog_selector_json(sj)?;
+        encode_selector(&sel).map_err(|e| err_msg("request.selector", e.to_string()))?
+    } else if let Some(h) = j.get("selectorHex").and_then(Value::as_str) {
+        unhex_field("request.selectorHex", h)?
+    } else {
+        Vec::new()
+    };
 
     let unsigned = GatewayRequest {
         method,
@@ -2321,20 +3127,17 @@ fn parse_gateway_request(j: &Value) -> Result<GatewayRequest, ConformanceError> 
         query: query.to_vec(),
         token: token.clone(),
         proof: None,
-        if_match: j
-            .get("ifMatch")
-            .and_then(Value::as_str)
-            .map(|s| s.as_bytes().to_vec()),
         if_none_match: j
             .get("ifNoneMatch")
             .and_then(Value::as_str)
             .map(|s| s.as_bytes().to_vec()),
         range,
         body,
+        selector_bytes,
     };
 
     let proof = match j.get("proof") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(p_j) => {
             let timestamp = p_j
                 .get("timestamp")
@@ -2367,7 +3170,7 @@ fn parse_gateway_request(j: &Value) -> Result<GatewayRequest, ConformanceError> 
             }
             .bytes()
             .map_err(|e| err_msg("proof.message", e.to_string()))?;
-            let signature = parse_symbolic_sig(
+            let signature = parse_wire_symbolic_sig(
                 p_j.get("signature")
                     .ok_or_else(|| err_msg("proof.signature", "missing `signature`"))?,
                 &msg_bytes,
@@ -2382,13 +3185,47 @@ fn parse_gateway_request(j: &Value) -> Result<GatewayRequest, ConformanceError> 
     Ok(GatewayRequest { proof, ..unsigned })
 }
 
+fn render_catalog_row_json(row: &CatalogRow) -> Value {
+    json!({
+        "key": bytes_to_text(&row.key),
+        "contentId": render_digest(&row.content_id),
+        "variantId": render_digest(&row.variant_id),
+        "metadata": bytes_to_text(&row.metadata),
+    })
+}
+
+fn render_scoped_label_json(l: &ScopedLabel) -> Value {
+    let scope = match l.scope {
+        TrustScope::Origin => "origin",
+        TrustScope::Endorsed => "endorsed",
+        TrustScope::LocalPolicy => "local",
+    };
+    json!({
+        "scope": scope,
+        "key": bytes_to_text(&l.key),
+        "value": bytes_to_text(&l.value),
+    })
+}
+
+fn render_catalog_variant_row_json(row: &CatalogVariantRow) -> Value {
+    let kind = match row.kind {
+        EntryKind::Live => "live",
+        EntryKind::Tombstone => "tombstone",
+    };
+    json!({
+        "variantId": render_digest(&row.variant_id),
+        "contentId": render_digest(&row.content_id),
+        "kind": kind,
+        "attestedAt": row.attested_at,
+        "metadata": bytes_to_text(&row.metadata),
+        "labels": row.labels.iter().map(render_scoped_label_json).collect::<Vec<_>>(),
+    })
+}
+
 fn render_gateway_response_fields(
     response: &GatewayResponse,
 ) -> Result<serde_json::Map<String, Value>, ConformanceError> {
     let detail = match &response.outcome {
-        Outcome::Conflict(current) => json!({
-            "current": current.as_ref().map_or(Value::Null, render_ref_record),
-        }),
         Outcome::Unavailable(seconds) => json!({ "seconds": seconds }),
         Outcome::Redirect(loc) => json!({ "location": bytes_to_text(loc) }),
         Outcome::NotServed(home) => json!({ "home": bytes_to_text(home) }),
@@ -2409,19 +3246,6 @@ fn render_gateway_response_fields(
                 encode_index(stored).map_err(|e| err_msg("response.index", e.to_string()))?;
             json!({ "index": hex_encode(&encoded) })
         }
-        GatewayBody::Record(record) => json!({
-            "record": render_ref_record(record),
-            "etag": bytes_to_text(&format_etag(record.seq)),
-        }),
-        GatewayBody::Listing(rows) => json!({
-            "refs": rows.iter().map(|(name, commit)| json!({
-                "name": ref_components_to_str(name),
-                "commit": render_digest(commit),
-            })).collect::<Vec<_>>()
-        }),
-        GatewayBody::Log(records) => json!({
-            "log": records.iter().map(render_ref_record).collect::<Vec<_>>(),
-        }),
         GatewayBody::Links(links) => json!({
             "links": links.iter().map(|opt| match opt {
                 None => Value::Null,
@@ -2430,6 +3254,29 @@ fn render_gateway_response_fields(
                     "expires": link.expires,
                 }),
             }).collect::<Vec<_>>()
+        }),
+        GatewayBody::CatalogRow(row) => json!({ "row": render_catalog_row_json(row) }),
+        GatewayBody::CatalogVariants(rows) => json!({
+            "variants": rows.iter().map(render_catalog_variant_row_json).collect::<Vec<_>>()
+        }),
+        GatewayBody::CatalogScan { rows, next_after } => json!({
+            "rows": rows.iter().map(render_catalog_row_json).collect::<Vec<_>>(),
+            "nextAfter": next_after.as_deref().map(bytes_to_text),
+        }),
+        GatewayBody::Manifest(summary) => json!({
+            "epoch": summary.epoch,
+            "seq": summary.seq,
+            "hotcacheDigest": render_digest(&summary.hotcache_digest),
+            "snapshotSeq": summary.snapshot_seq,
+            "timestampNow": summary.timestamp_now,
+        }),
+        GatewayBody::WalPackPutResponse(nonce) => json!({ "nonce": hex_encode(nonce) }),
+        GatewayBody::WalHead {
+            next_seq,
+            expected_prev_wal_hash,
+        } => json!({
+            "nextSeq": next_seq,
+            "expectedPrevWalHash": render_digest(expected_prev_wal_hash),
         }),
     };
 
@@ -2449,23 +3296,25 @@ fn render_gateway_response_fields(
 }
 
 fn render_operation(op: &StoreOperation) -> Result<Value, ConformanceError> {
-    let key = op
-        .key()
-        .render()
-        .map_err(|e| err_msg("operation.key", e.to_string()))?;
     match op {
-        StoreOperation::Create { value, .. } => Ok(json!({
-            "create": key,
-            "value": hex_encode(value),
-        })),
-        StoreOperation::Swap {
-            expected, value, ..
-        } => Ok(json!({
-            "swap": key,
-            "expected": expected.as_deref().map(hex_encode),
-            "value": hex_encode(value),
-        })),
-        StoreOperation::Delete { .. } => Ok(json!({ "delete": key })),
+        StoreOperation::Create { key, value } => {
+            let rendered = key
+                .render()
+                .map_err(|e| err_msg("operation.create", e.to_string()))?;
+            Ok(json!({ "create": rendered, "value": hex_encode(value) }))
+        }
+        StoreOperation::CreateWal { key, value } => {
+            let rendered = key
+                .render()
+                .map_err(|e| err_msg("operation.createWal", e.to_string()))?;
+            Ok(json!({ "createWal": rendered, "value": hex_encode(value) }))
+        }
+        StoreOperation::CreateCatalog { key, value } => {
+            let rendered = key
+                .render()
+                .map_err(|e| err_msg("operation.createCatalog", e.to_string()))?;
+            Ok(json!({ "createCatalog": rendered, "value": hex_encode(value) }))
+        }
     }
 }
 
@@ -2484,42 +3333,34 @@ fn render_effect(effect: &Effect) -> Result<Value, ConformanceError> {
             obj.insert("putPack".to_owned(), render_digest(pack));
             obj.insert("domain".to_owned(), json!(domain_to_str(domain)));
         }
-        Effect::Restore { domain, pack, .. } => {
-            obj.insert("restore".to_owned(), render_digest(pack));
-            obj.insert("domain".to_owned(), json!(domain_to_str(domain)));
-        }
-        Effect::SwapRef {
+        Effect::PutWal {
             domain,
-            name,
-            expected,
-            new,
+            writer,
+            seq,
+            ..
         } => {
-            obj.insert("swapRef".to_owned(), json!(name.render()));
+            obj.insert("putWal".to_owned(), json!(bytes_to_text(writer)));
             obj.insert("domain".to_owned(), json!(domain_to_str(domain)));
-            obj.insert(
-                "expected".to_owned(),
-                expected.as_ref().map_or(Value::Null, render_ref_record),
-            );
-            obj.insert("new".to_owned(), render_ref_record(new));
+            obj.insert("seq".to_owned(), json!(seq));
         }
-        Effect::AppendLog {
+        Effect::PutWalPack {
             domain,
-            name,
-            entry,
+            writer,
+            pack,
+            ..
         } => {
-            obj.insert("appendLog".to_owned(), json!(name.render()));
+            obj.insert("putWalPack".to_owned(), render_digest(pack));
             obj.insert("domain".to_owned(), json!(domain_to_str(domain)));
-            obj.insert("record".to_owned(), render_ref_record(&entry.record));
-            obj.insert(
-                "commit".to_owned(),
-                match &entry.commit {
-                    None => Value::Null,
-                    Some((token, time)) => json!({
-                        "token": render_digest(token),
-                        "time": time,
-                    }),
-                },
-            );
+            obj.insert("writer".to_owned(), json!(bytes_to_text(writer)));
+        }
+        Effect::PutEndorsement { domain, .. } => {
+            obj.insert("putEndorsement".to_owned(), json!(domain_to_str(domain)));
+        }
+        Effect::PutRecall { domain, .. } => {
+            obj.insert("putRecall".to_owned(), json!(domain_to_str(domain)));
+        }
+        Effect::PutGlobalRecall { .. } => {
+            obj.insert("putGlobalRecall".to_owned(), json!(true));
         }
     }
     obj.insert("requests".to_owned(), Value::Array(requests));
@@ -2531,6 +3372,10 @@ fn vectors_gateway() {
     let count = run_suite("gateway", |pair| {
         let config = parse_gateway_config(&pair.input)?;
         let store = parse_gateway_store(&pair.input)?;
+        let backing = match pair.input.get("backing").and_then(Value::as_array) {
+            Some(rows) => Some(parse_gateway_shelves(rows)?),
+            None => None,
+        };
         let mut seen = Vec::new();
         if let Some(rows) = pair.input.get("seen").and_then(Value::as_array) {
             for row in rows {
@@ -2561,6 +3406,7 @@ fn vectors_gateway() {
         let state = GatewayState {
             store,
             replay: ReplayCache::from_seen(seen),
+            backing,
         };
         let result = gateway_handle(&config, &state, now, &request);
 
@@ -2584,7 +3430,7 @@ fn vectors_gateway() {
         out.insert("remembered".to_owned(), Value::Array(remembered));
         Ok(Value::Object(out))
     });
-    assert_eq!(count, 13);
+    assert_eq!(count, 43);
 }
 
 #[test]
@@ -2612,7 +3458,7 @@ fn vectors_edge() {
         let response = edge::handle(&config, home, &store, now, &request);
         Ok(Value::Object(render_gateway_response_fields(&response)?))
     });
-    assert_eq!(count, 10);
+    assert_eq!(count, 12);
 }
 
 // ---------------------------------------------------------------------------

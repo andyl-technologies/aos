@@ -12,7 +12,6 @@ use axum::http::{HeaderMap, HeaderName, Method, Response, StatusCode};
 use prost::Message as _;
 use serde_json::json;
 use terrane_authz::Verb;
-use terrane_format::domain::Domain;
 use terrane_surfaces::reapi::{
     self, BlobDigest, Call as ReapiCall, Capabilities, Compressor, DigestAlg,
     Request as ReapiRequest, Response as ReapiResponse, extract_action_result_outputs_bytes,
@@ -43,17 +42,14 @@ const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
 
 impl SurfaceRegistry {
     /// Serves the JSON capabilities discovery endpoint `/reapi/v2/capabilities`.
-    pub(super) fn handle_reapi_capabilities_json<F>(
+    pub(super) fn handle_reapi_capabilities_json(
         &self,
         method: &Method,
         raw_target: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+        auth: &mut SurfaceAuthContext<'_>,
+    ) -> Response<Body> {
         let mut unused_writer = None;
         if let Err(err) = check_auth(
             SurfaceId::Reapi,
@@ -93,20 +89,17 @@ impl SurfaceRegistry {
 
     /// Handles one REAPI v2 or Google ByteStream gRPC POST request.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_reapi_grpc<F>(
+    pub(super) fn handle_reapi_grpc(
         &mut self,
         method: &Method,
         raw_target: &str,
         raw_path: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
         restored_upload_out: &mut Option<(String, ReapiUploadSession)>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         self.prune_expired(auth.now);
 
         let required_verb = match raw_path {

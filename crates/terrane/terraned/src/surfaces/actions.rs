@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde_json::json;
 use terrane_authz::Verb;
 use terrane_catalog::GENESIS_HASH;
-use terrane_format::domain::Domain;
 use terrane_surfaces::actions;
 
 use super::auth::{
@@ -28,7 +27,7 @@ const MAX_ACTIONS_DOWNLOADS: usize = 4096;
 impl SurfaceRegistry {
     /// Handles one HTTP request routed to the GitHub Actions Cache surface.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_actions<F>(
+    pub(super) fn handle_actions(
         &mut self,
         method: &Method,
         raw_target: &str,
@@ -36,13 +35,10 @@ impl SurfaceRegistry {
         raw_query: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
         restored_upload_out: &mut Option<(u64, ActionsUploadSession)>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         self.prune_expired(auth.now);
 
         let required_verb = match raw_path {

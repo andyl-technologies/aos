@@ -8377,6 +8377,7 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "terrane-catalog",
  "terrane-core",
  "terrane-format",
  "thiserror 2.0.18",
@@ -8439,6 +8440,7 @@ dependencies = [
  "js-sys",
  "sha2 0.10.9",
  "terrane-authz",
+ "terrane-catalog",
  "terrane-core",
  "terrane-format",
  "terrane-pack",
@@ -8631,6 +8633,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "terrane-authz",
+ "terrane-catalog",
  "terrane-core",
  "terrane-format",
  "terrane-pack",
@@ -8690,7 +8693,9 @@ dependencies = [
 name = "terrane-wire"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "terrane-authz",
+ "terrane-catalog",
  "terrane-cbor",
  "terrane-core",
  "terrane-format",
@@ -8722,7 +8727,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "terrane-authz",
- "terrane-cache-core",
  "terrane-catalog",
  "terrane-config",
  "terrane-core",

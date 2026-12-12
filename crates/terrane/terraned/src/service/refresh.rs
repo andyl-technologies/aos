@@ -1,107 +1,143 @@
 //! Three-phase background and on-conflict object-store synchronization for
 //! [`TerranedService`].
 //!
-//! Snapshots known immutable keys and local mutation epochs under a short read
-//! lock (Phase 1), performs all remote store listings and object fetches with
-//! no state lock held (Phase 2), and merges deltas under a brief write lock
-//! without touching the monotonic replay cache (Phase 3).
+//! Snapshots known immutable keys and local write epochs under a short read
+//! lock (Phase 1), performs all remote store listings and object fetches across
+//! main packs/tombstones, WAL delta packs/tombstones, L0 WAL segments, L1
+//! manifests/snapshots/timestamps/hotcaches/shards, endorsements, and global +
+//! domain recalls with no state lock held (Phase 2), and merges deltas under a
+//! brief write lock without touching the monotonic replay cache (Phase 3).
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use terrane_catalog::{
+    Endorsement, Hotcache, ListedWalObject, Manifest, PulledSegment, RecallEntry, Record, Snapshot,
+    Timestamp, WalSegment, decode_shard, hotcache_digest, normalize_records,
+    resolve_latest_manifest_keyed, shard_tree_root,
+};
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
-use terrane_core::refs::{RefName, RefRecord};
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::records::{LogEntry, Tombstone};
-use terrane_format::ref_record::decode_ref_record;
+use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
+use terrane_format::records::Tombstone;
+use terrane_format::wal_keys::WalKey;
 use terrane_pack::{HardenedZstdCodec, PackIndex, decode_index};
+use terrane_store::backend::{ObjectStore as _, TypedStore};
 use terrane_wire::gateway::GatewayShelf;
 
-use super::state::hydrate_stale_surfaces;
-use super::{TerranedError, TerranedService};
+use super::state::hydrate_all_surfaces;
+use super::{DynStore, TerranedConfig, TerranedError, TerranedService, TerranedState};
 
-impl TerranedService {
-    /// Rescans the backing [`terrane_store::backend::TypedStore`] for newly
-    /// created `.pack`/`.idx` pairs, tombstones, refs, and ref logs, merging
-    /// them into in-memory gateway shelves, the object index, raw packs, ref
-    /// ETags, and mounted protocol surfaces without disrupting in-flight
-    /// requests or discarding replay-cache entries.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`TerranedError::Store`] if listing or reading objects from the
-    /// backing store fails.
-    pub async fn refresh_from_store(&self) -> Result<(), TerranedError> {
-        // Phase 1: snapshot already-loaded immutable keys and local mutation
-        // epochs under a short read lock.
-        let (
-            known_packs,
-            known_indexes,
-            known_logs,
-            known_ref_etags,
-            start_restore_epoch,
-            start_pack_epoch,
-        ) = {
-            let state = self.inner.state.read().await;
-            let known_packs: BTreeSet<(Domain, Digest)> = state.packs.keys().cloned().collect();
-            let mut known_indexes: BTreeSet<(Domain, Digest)> = BTreeSet::new();
-            let mut known_logs: BTreeSet<(Domain, RefName, u64)> = BTreeSet::new();
-            for domain in &state.known_domains {
-                if let Some(shelf) = state.gateway.store.get_shelf(domain) {
-                    for (pack_id, _) in &shelf.packs {
-                        known_indexes.insert((domain.clone(), *pack_id));
-                    }
-                    for (ref_name, rec) in &shelf.logs {
-                        known_logs.insert((domain.clone(), ref_name.clone(), rec.seq));
-                    }
-                }
-            }
-            let known_ref_etags = state.ref_etags.clone();
-            (
-                known_packs,
-                known_indexes,
-                known_logs,
-                known_ref_etags,
-                state.restore_epoch,
-                state.local_pack_epoch,
-            )
-        };
+/// Snapshot of immutable object keys already cached in memory before Phase 2.
+#[derive(Default)]
+pub(super) struct KnownStoreKeys {
+    pub(super) packs: BTreeSet<(Domain, Digest)>,
+    pub(super) indexes: BTreeSet<(Domain, Digest)>,
+    pub(super) wal_packs: BTreeSet<(Domain, Vec<u8>, Digest)>,
+    pub(super) wal_indexes: BTreeSet<(Domain, Vec<u8>, Digest)>,
+    pub(super) wals: BTreeSet<(Domain, Vec<u8>, u64)>,
+    pub(super) shards: BTreeMap<(Domain, Digest), Vec<Record>>,
+    pub(super) start_write_epoch: u64,
+}
 
-        // Phase 2: perform all store listing and object fetches with NO lock held.
-        let entries = self.inner.store.list_prefix("").await?;
-        let indexed_pairs: BTreeSet<(Domain, Digest, [u8; NONCE_BYTES])> = entries
-            .iter()
-            .filter_map(|e| match StoreKey::parse(&e.key) {
-                Ok(StoreKey::Index { domain, id, nonce }) => Some((domain, id, nonce)),
-                _ => None,
-            })
-            .collect();
-        let live_indexed_packs: BTreeSet<(Domain, Digest)> = indexed_pairs
-            .iter()
-            .map(|(domain, id, _)| (domain.clone(), *id))
-            .collect();
+type ScannedWalPack = (Domain, Vec<u8>, Digest, [u8; NONCE_BYTES], Vec<u8>);
+type ScannedWalIndex = (Domain, Vec<u8>, Digest, [u8; NONCE_BYTES], PackIndex);
+type MainTombstoneEntry = ((Digest, [u8; NONCE_BYTES]), Tombstone, u64);
+type WalTombstoneEntry = (Vec<u8>, Digest, [u8; NONCE_BYTES], u64);
 
-        let mut new_packs: Vec<(Domain, Digest, [u8; NONCE_BYTES], Vec<u8>)> = Vec::new();
-        let mut new_indexes: Vec<(Domain, Digest, [u8; NONCE_BYTES], PackIndex)> = Vec::new();
-        let mut fetched_refs: Vec<(Domain, RefName, RefRecord, String)> = Vec::new();
-        let mut new_logs: BTreeMap<(Domain, RefName), Vec<(u64, RefRecord)>> = BTreeMap::new();
-        let mut scanned_tombstones: BTreeMap<Domain, Vec<(Digest, Tombstone, u64)>> =
-            BTreeMap::new();
+/// Complete delta fetched from the backing object store during Phase 2 with
+/// no state lock held.
+pub(super) struct ScannedStoreDelta {
+    live_main_packs: BTreeSet<(Domain, Digest)>,
+    live_wal_packs: BTreeSet<(Domain, Vec<u8>, Digest)>,
+    live_wals: BTreeSet<(Domain, Vec<u8>, u64)>,
+    new_packs: Vec<(Domain, Digest, [u8; NONCE_BYTES], Vec<u8>)>,
+    new_indexes: Vec<(Domain, Digest, [u8; NONCE_BYTES], PackIndex)>,
+    new_wal_packs: Vec<ScannedWalPack>,
+    new_wal_indexes: Vec<ScannedWalIndex>,
+    scanned_tombstones: BTreeMap<Domain, Vec<MainTombstoneEntry>>,
+    scanned_wal_tombstones: BTreeMap<Domain, Vec<WalTombstoneEntry>>,
+    new_wals: BTreeMap<(Domain, Vec<u8>), Vec<ListedWalObject>>,
+    manifests_listed: BTreeMap<Domain, Vec<(Vec<u8>, Manifest)>>,
+    manifests_latest: BTreeMap<Domain, Manifest>,
+    snapshots: BTreeMap<(Domain, u64, u64), Snapshot>,
+    timestamps: BTreeMap<Domain, Timestamp>,
+    hotcaches: BTreeMap<(Domain, Digest), Hotcache>,
+    shards: BTreeMap<(Domain, Digest), Vec<Record>>,
+    endorsements: BTreeMap<Domain, Vec<Endorsement>>,
+    domain_recalls: BTreeMap<Domain, Vec<RecallEntry>>,
+    global_recalls: Vec<RecallEntry>,
+}
 
-        for entry in entries {
-            let Ok(key) = StoreKey::parse(&entry.key) else {
-                continue;
-            };
+/// Scans `store` with NO state lock held, fetching all objects not already
+/// present in `known`.
+pub(super) async fn scan_store_delta(
+    store: &TypedStore<DynStore>,
+    known: &KnownStoreKeys,
+) -> Result<ScannedStoreDelta, TerranedError> {
+    let entries = store.list_prefix("").await?;
+    let backend = store.backend();
+
+    let indexed_main_pairs: BTreeSet<(Domain, Digest, [u8; NONCE_BYTES])> = entries
+        .iter()
+        .filter_map(|e| match StoreKey::parse(&e.key) {
+            Ok(StoreKey::Index { domain, id, nonce }) => Some((domain, id, nonce)),
+            _ => None,
+        })
+        .collect();
+    let live_main_packs: BTreeSet<(Domain, Digest)> = indexed_main_pairs
+        .iter()
+        .map(|(domain, id, _)| (domain.clone(), *id))
+        .collect();
+
+    let indexed_wal_pairs: BTreeSet<(Domain, Vec<u8>, Digest, [u8; NONCE_BYTES])> = entries
+        .iter()
+        .filter_map(|e| match WalKey::parse(&e.key) {
+            Ok(WalKey::DeltaIndex {
+                domain,
+                writer,
+                id,
+                nonce,
+            }) => Some((domain, writer, id, nonce)),
+            _ => None,
+        })
+        .collect();
+    let live_wal_packs: BTreeSet<(Domain, Vec<u8>, Digest)> = indexed_wal_pairs
+        .iter()
+        .map(|(domain, writer, id, _)| (domain.clone(), writer.clone(), *id))
+        .collect();
+
+    let mut delta = ScannedStoreDelta {
+        live_main_packs,
+        live_wal_packs,
+        live_wals: BTreeSet::new(),
+        new_packs: Vec::new(),
+        new_indexes: Vec::new(),
+        new_wal_packs: Vec::new(),
+        new_wal_indexes: Vec::new(),
+        scanned_tombstones: BTreeMap::new(),
+        scanned_wal_tombstones: BTreeMap::new(),
+        new_wals: BTreeMap::new(),
+        manifests_listed: BTreeMap::new(),
+        manifests_latest: BTreeMap::new(),
+        snapshots: BTreeMap::new(),
+        timestamps: BTreeMap::new(),
+        hotcaches: BTreeMap::new(),
+        shards: known.shards.clone(),
+        endorsements: BTreeMap::new(),
+        domain_recalls: BTreeMap::new(),
+        global_recalls: Vec::new(),
+    };
+
+    for entry in entries {
+        if let Ok(key) = StoreKey::parse(&entry.key) {
             match key {
                 StoreKey::Pack { domain, id, nonce } => {
-                    if !indexed_pairs.contains(&(domain.clone(), id, nonce)) {
+                    if !indexed_main_pairs.contains(&(domain.clone(), id, nonce)) {
                         continue;
                     }
-                    if !known_packs.contains(&(domain.clone(), id))
-                        && let Some(res) = self
-                            .inner
-                            .store
+                    if !known.packs.contains(&(domain.clone(), id))
+                        && let Some(res) = store
                             .get(&StoreKey::Pack {
                                 domain: domain.clone(),
                                 id,
@@ -112,19 +148,17 @@ impl TerranedService {
                         let raw = res.value.to_vec();
                         if object_id(Kind::Pack, &raw) != id {
                             tracing::warn!(
-                                "skipping corrupt pack {} in store during refresh (digest mismatch)",
+                                "skipping corrupt main pack {} during scan (digest mismatch)",
                                 entry.key
                             );
                             continue;
                         }
-                        new_packs.push((domain, id, nonce, raw));
+                        delta.new_packs.push((domain, id, nonce, raw));
                     }
                 }
                 StoreKey::Index { domain, id, nonce } => {
-                    if !known_indexes.contains(&(domain.clone(), id))
-                        && let Some(res) = self
-                            .inner
-                            .store
+                    if !known.indexes.contains(&(domain.clone(), id))
+                        && let Some(res) = store
                             .get(&StoreKey::Index {
                                 domain: domain.clone(),
                                 id,
@@ -133,50 +167,11 @@ impl TerranedService {
                             .await?
                         && let Ok(index) = decode_index(&res.value)
                     {
-                        new_indexes.push((domain, id, nonce, index));
-                    }
-                }
-                StoreKey::Ref { domain, name } => {
-                    if let Some(res) = self
-                        .inner
-                        .store
-                        .get(&StoreKey::Ref {
-                            domain: domain.clone(),
-                            name: name.clone(),
-                        })
-                        .await?
-                    {
-                        let etag_unchanged = known_ref_etags
-                            .get(&(domain.clone(), name.clone()))
-                            .is_some_and(|tag| tag == &res.etag);
-                        if !etag_unchanged && let Ok(record) = decode_ref_record(&res.value) {
-                            fetched_refs.push((domain, name, record, res.etag));
-                        }
-                    }
-                }
-                StoreKey::Log { domain, name, seq } => {
-                    if !known_logs.contains(&(domain.clone(), name.clone(), seq))
-                        && let Some(res) = self
-                            .inner
-                            .store
-                            .get(&StoreKey::Log {
-                                domain: domain.clone(),
-                                name: name.clone(),
-                                seq,
-                            })
-                            .await?
-                        && let Ok(log_entry) = LogEntry::decode(&res.value)
-                    {
-                        new_logs
-                            .entry((domain, name))
-                            .or_default()
-                            .push((seq, log_entry.record));
+                        delta.new_indexes.push((domain, id, nonce, index));
                     }
                 }
                 StoreKey::Tombstone { domain, id, nonce } => {
-                    if let Some(res) = self
-                        .inner
-                        .store
+                    if let Some(res) = store
                         .get(&StoreKey::Tombstone {
                             domain: domain.clone(),
                             id,
@@ -185,162 +180,505 @@ impl TerranedService {
                         .await?
                         && let Ok(tomb) = Tombstone::decode(&res.value)
                     {
-                        scanned_tombstones.entry(domain).or_default().push((
-                            id,
+                        delta.scanned_tombstones.entry(domain).or_default().push((
+                            (id, nonce),
                             tomb,
                             res.modified,
                         ));
                     }
                 }
-                StoreKey::Store
-                | StoreKey::Probe(_)
-                | StoreKey::Lease
-                | StoreKey::WalTombstone { .. }
-                | StoreKey::MetaTombstone { .. }
-                | StoreKey::WalQuarantine { .. } => {}
+                StoreKey::WalTombstone {
+                    domain,
+                    writer,
+                    id,
+                    nonce,
+                } => {
+                    if let Some(res) = store
+                        .get(&StoreKey::WalTombstone {
+                            domain: domain.clone(),
+                            writer: writer.clone(),
+                            id,
+                            nonce,
+                        })
+                        .await?
+                        && Tombstone::decode(&res.value).is_ok()
+                    {
+                        delta
+                            .scanned_wal_tombstones
+                            .entry(domain)
+                            .or_default()
+                            .push((writer, id, nonce, res.modified));
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+
+        if let Ok(wal_key) = WalKey::parse(&entry.key) {
+            match wal_key {
+                WalKey::DeltaPack {
+                    domain,
+                    writer,
+                    id,
+                    nonce,
+                } => {
+                    if !indexed_wal_pairs.contains(&(domain.clone(), writer.clone(), id, nonce)) {
+                        continue;
+                    }
+                    if !known
+                        .wal_packs
+                        .contains(&(domain.clone(), writer.clone(), id))
+                        && let Some(res) = backend.get(&entry.key).await?
+                    {
+                        let raw = res.value.to_vec();
+                        if object_id(Kind::Pack, &raw) != id {
+                            tracing::warn!(
+                                "skipping corrupt WAL delta pack {} during scan (digest mismatch)",
+                                entry.key
+                            );
+                            continue;
+                        }
+                        delta.new_wal_packs.push((domain, writer, id, nonce, raw));
+                    }
+                }
+                WalKey::DeltaIndex {
+                    domain,
+                    writer,
+                    id,
+                    nonce,
+                } => {
+                    if !known
+                        .wal_indexes
+                        .contains(&(domain.clone(), writer.clone(), id))
+                        && let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(index) = decode_index(&res.value)
+                    {
+                        delta
+                            .new_wal_indexes
+                            .push((domain, writer, id, nonce, index));
+                    }
+                }
+                WalKey::Segment {
+                    domain,
+                    writer,
+                    seq,
+                } => {
+                    delta
+                        .live_wals
+                        .insert((domain.clone(), writer.clone(), seq));
+                    if !known.wals.contains(&(domain.clone(), writer.clone(), seq))
+                        && let Some(res) = backend.get(&entry.key).await?
+                    {
+                        let parsed =
+                            WalSegment::decode(&res.value)
+                                .ok()
+                                .map(|segment| PulledSegment {
+                                    segment,
+                                    key_seq: seq,
+                                    server_created_at: res.modified,
+                                });
+                        delta
+                            .new_wals
+                            .entry((domain, writer))
+                            .or_default()
+                            .push(ListedWalObject {
+                                key_seq: seq,
+                                parsed,
+                            });
+                    }
+                }
+                WalKey::Probe { .. } => {}
+            }
+            continue;
+        }
+
+        if let Ok(cat_key) = CatalogKey::parse(&entry.key) {
+            match cat_key {
+                CatalogKey::Manifest { domain, .. } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(manifest) = Manifest::decode(&res.value)
+                    {
+                        delta
+                            .manifests_listed
+                            .entry(domain)
+                            .or_default()
+                            .push((entry.key.into_bytes(), manifest));
+                    }
+                }
+                CatalogKey::ManifestLatest { domain } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(manifest) = Manifest::decode(&res.value)
+                    {
+                        delta.manifests_latest.insert(domain, manifest);
+                    }
+                }
+                CatalogKey::Snapshot { domain, epoch, seq } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(snap) = Snapshot::decode(&res.value)
+                    {
+                        delta.snapshots.insert((domain, epoch, seq), snap);
+                    }
+                }
+                CatalogKey::Timestamp { domain } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(ts) = Timestamp::decode(&res.value)
+                    {
+                        delta.timestamps.insert(domain, ts);
+                    }
+                }
+                CatalogKey::Hotcache { domain, digest } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(hc) = Hotcache::decode(&res.value)
+                    {
+                        delta.hotcaches.insert((domain, digest), hc);
+                    }
+                }
+                CatalogKey::HotcacheShard { domain, node_id } => {
+                    if !delta.shards.contains_key(&(domain.clone(), node_id))
+                        && let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(records) = decode_shard(&res.value)
+                    {
+                        delta.shards.insert((domain, node_id), records);
+                    }
+                }
+                CatalogKey::Endorsement { domain, .. } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(endorsement) = Endorsement::decode(&res.value)
+                    {
+                        delta
+                            .endorsements
+                            .entry(domain)
+                            .or_default()
+                            .push(endorsement);
+                    }
+                }
+                CatalogKey::Recall { domain, .. } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(recall) = RecallEntry::decode(&res.value)
+                    {
+                        delta.domain_recalls.entry(domain).or_default().push(recall);
+                    }
+                }
+                CatalogKey::GlobalRecall { .. } => {
+                    if let Some(res) = backend.get(&entry.key).await?
+                        && let Ok(recall) = RecallEntry::decode(&res.value)
+                    {
+                        delta.global_recalls.push(recall);
+                    }
+                }
+                CatalogKey::PackDir { .. } | CatalogKey::CompactLease { .. } => {}
             }
         }
+    }
 
-        // Phase 3: merge discovered changes in memory without touching `gateway.replay`.
-        let now = self.inner.clock.realtime_secs();
-        let codec = HardenedZstdCodec::default();
-        let mut state_guard = self.inner.state.write().await;
-        let state = &mut *state_guard;
+    Ok(delta)
+}
 
-        let mut dirty_domains: BTreeSet<Domain> = state.known_domains.clone();
-        for (domain, _, _, _) in &new_packs {
-            state.known_domains.insert(domain.clone());
-            dirty_domains.insert(domain.clone());
-        }
-        for (domain, _, _, _) in &new_indexes {
-            state.known_domains.insert(domain.clone());
-            dirty_domains.insert(domain.clone());
-        }
-        for (domain, _, _, _) in &fetched_refs {
-            state.known_domains.insert(domain.clone());
-            dirty_domains.insert(domain.clone());
-        }
-        for (domain, _) in new_logs.keys() {
-            state.known_domains.insert(domain.clone());
-            dirty_domains.insert(domain.clone());
-        }
-        for domain in scanned_tombstones.keys() {
-            state.known_domains.insert(domain.clone());
-            dirty_domains.insert(domain.clone());
-        }
+/// Applies `delta` into `state` without touching `state.gateway.replay`,
+/// preserving any locally persisted writes newer than `start_write_epoch`.
+pub(super) fn merge_store_delta(
+    state: &mut TerranedState,
+    config: &TerranedConfig,
+    delta: ScannedStoreDelta,
+    start_write_epoch: u64,
+    now: u64,
+) {
+    let codec = HardenedZstdCodec::default();
+    let catalog_id = config.catalog_id();
 
-        let mut shelves: BTreeMap<Domain, GatewayShelf> = dirty_domains
-            .into_iter()
-            .map(|domain| {
-                let shelf = state.gateway.store.shelf(&domain);
-                (domain, shelf)
-            })
-            .collect();
+    let mut dirty_domains: BTreeSet<Domain> = state.known_domains.clone();
+    for (domain, _, _, _) in &delta.new_packs {
+        dirty_domains.insert(domain.clone());
+    }
+    for (domain, _, _, _) in &delta.new_indexes {
+        dirty_domains.insert(domain.clone());
+    }
+    for (domain, _, _, _, _) in &delta.new_wal_packs {
+        dirty_domains.insert(domain.clone());
+    }
+    for (domain, _, _, _, _) in &delta.new_wal_indexes {
+        dirty_domains.insert(domain.clone());
+    }
+    for (domain, _) in delta.new_wals.keys() {
+        dirty_domains.insert(domain.clone());
+    }
+    for domain in delta
+        .scanned_tombstones
+        .keys()
+        .chain(delta.scanned_wal_tombstones.keys())
+        .chain(delta.manifests_listed.keys())
+        .chain(delta.manifests_latest.keys())
+        .chain(delta.endorsements.keys())
+        .chain(delta.domain_recalls.keys())
+    {
+        dirty_domains.insert(domain.clone());
+    }
+    for domain in &dirty_domains {
+        state.known_domains.insert(domain.clone());
+    }
 
-        // Evict packs that GC removed from the store's `.idx` listing, keeping
-        // any pack uploaded locally after Phase 1 began.
-        let local_added = &state.local_added_packs;
-        state.packs.retain(|key, _| {
-            live_indexed_packs.contains(key)
-                || local_added
-                    .get(key)
-                    .is_some_and(|&ep| ep > start_pack_epoch)
+    let mut shelves: BTreeMap<Domain, GatewayShelf> = dirty_domains
+        .into_iter()
+        .map(|domain| {
+            let shelf = state.gateway.store.shelf(&domain);
+            (domain, shelf)
+        })
+        .collect();
+
+    // Evict packs/WALs removed by GC, keeping anything written locally after
+    // Phase 1 snapshotted `start_write_epoch`.
+    let local_packs = &state.local_added_packs;
+    let local_wal_packs = &state.local_added_wal_packs;
+    let local_wals = &state.local_added_wals;
+
+    state.packs.retain(|(domain, pack_id), _| {
+        let in_main = delta.live_main_packs.contains(&(domain.clone(), *pack_id))
+            || local_packs
+                .get(&(domain.clone(), *pack_id))
+                .is_some_and(|&ep| ep > start_write_epoch);
+        let in_wal = delta
+            .live_wal_packs
+            .iter()
+            .any(|(d, _, pid)| d == domain && pid == pack_id)
+            || local_wal_packs
+                .iter()
+                .any(|((d, _, pid), &ep)| d == domain && pid == pack_id && ep > start_write_epoch);
+        in_main || in_wal
+    });
+
+    for (domain, shelf) in &mut shelves {
+        shelf.packs.retain(|((pack_id, _), _)| {
+            let key = (domain.clone(), *pack_id);
+            delta.live_main_packs.contains(&key)
+                || local_packs
+                    .get(&key)
+                    .is_some_and(|&ep| ep > start_write_epoch)
         });
-        for (domain, shelf) in &mut shelves {
-            shelf.packs.retain(|(pack_id, _)| {
-                let key = (domain.clone(), *pack_id);
-                live_indexed_packs.contains(&key)
-                    || local_added
+        shelf.wal_packs.retain(|((writer, pack_id, _), _)| {
+            let key = (domain.clone(), writer.clone(), *pack_id);
+            delta.live_wal_packs.contains(&key)
+                || local_wal_packs
+                    .get(&key)
+                    .is_some_and(|&ep| ep > start_write_epoch)
+        });
+        for (writer, objs) in &mut shelf.catalog.wals {
+            objs.retain(|o| {
+                let key = (domain.clone(), writer.clone(), o.key_seq);
+                delta.live_wals.contains(&key)
+                    || local_wals
                         .get(&key)
-                        .is_some_and(|&ep| ep > start_pack_epoch)
-            });
-            shelf.pack_nonces.retain(|(pack_id, _)| {
-                let key = (domain.clone(), *pack_id);
-                live_indexed_packs.contains(&key)
-                    || local_added
-                        .get(&key)
-                        .is_some_and(|&ep| ep > start_pack_epoch)
+                        .is_some_and(|&ep| ep > start_write_epoch)
             });
         }
+        shelf.catalog.wals.retain(|(_, objs)| !objs.is_empty());
+    }
 
-        for (domain, id, nonce, raw) in new_packs {
-            state.index.index_pack_bytes(&raw, &codec);
-            state.packs.insert((domain.clone(), id), raw);
-            let shelf = shelves.entry(domain).or_default();
-            if !shelf.pack_nonces.iter().any(|(pid, _)| *pid == id) {
-                shelf.pack_nonces.push((id, nonce));
+    for (domain, id, _nonce, raw) in delta.new_packs {
+        state.index.index_pack_bytes(&raw, &codec);
+        state.packs.insert((domain, id), raw);
+    }
+    for (domain, id, nonce, index) in delta.new_indexes {
+        let shelf = shelves.entry(domain).or_default();
+        if !shelf.packs.iter().any(|((pid, _), _)| *pid == id) {
+            shelf.packs.push(((id, nonce), index));
+        }
+    }
+
+    for (domain, _writer, id, _nonce, raw) in delta.new_wal_packs {
+        state.index.index_pack_bytes(&raw, &codec);
+        state.packs.insert((domain, id), raw);
+    }
+    for (domain, writer, id, nonce, index) in delta.new_wal_indexes {
+        let shelf = shelves.entry(domain).or_default();
+        if !shelf
+            .wal_packs
+            .iter()
+            .any(|((w, pid, _), _)| w == &writer && *pid == id)
+        {
+            shelf.wal_packs.push(((writer, id, nonce), index));
+        }
+    }
+
+    for (domain, shelf) in &mut shelves {
+        shelf.tombstones = delta
+            .scanned_tombstones
+            .get(domain)
+            .cloned()
+            .unwrap_or_default();
+        shelf.wal_tombstones = delta
+            .scanned_wal_tombstones
+            .get(domain)
+            .cloned()
+            .unwrap_or_default();
+    }
+
+    for ((domain, writer), objs) in delta.new_wals {
+        let shelf = shelves.entry(domain).or_default();
+        let writer_entry = match shelf.catalog.wals.iter_mut().find(|(w, _)| w == &writer) {
+            Some((_, existing)) => existing,
+            None => {
+                shelf.catalog.wals.push((writer, Vec::new()));
+                let last_idx = shelf.catalog.wals.len() - 1;
+                &mut shelf.catalog.wals[last_idx].1
+            }
+        };
+        for obj in objs {
+            if !writer_entry.iter().any(|e| e.key_seq == obj.key_seq) {
+                writer_entry.push(obj);
             }
         }
+        writer_entry.sort_by_key(|o| o.key_seq);
+    }
 
-        for (domain, id, nonce, index) in new_indexes {
-            let shelf = shelves.entry(domain).or_default();
-            if !shelf.packs.iter().any(|(pid, _)| *pid == id) {
-                shelf.packs.push((id, index));
-            }
-            if !shelf.pack_nonces.iter().any(|(pid, _)| *pid == id) {
-                shelf.pack_nonces.push((id, nonce));
-            }
-        }
-
-        // Never resurrect tombstones deleted by a local `Effect::Restore` that
-        // ran after Phase 1 captured `start_restore_epoch`.
-        let restored = &state.restored_packs;
-        for (domain, shelf) in &mut shelves {
-            let mut next_tombs = scanned_tombstones.remove(domain).unwrap_or_default();
-            next_tombs.retain(|(id, _, _)| {
-                !restored
-                    .get(&(domain.clone(), *id))
-                    .is_some_and(|&ep| ep > start_restore_epoch)
-            });
-            shelf.tombstones = next_tombs;
-        }
-        state
-            .restored_packs
-            .retain(|_, ep| *ep > start_restore_epoch);
-        state
-            .local_added_packs
-            .retain(|_, ep| *ep > start_pack_epoch);
-
-        for (domain, name, record, etag) in fetched_refs {
-            let shelf = shelves.entry(domain.clone()).or_default();
-            let should_update = shelf
-                .record(&name)
-                .is_none_or(|existing| record.seq > existing.seq);
-            if should_update {
-                shelf.refs.retain(|(existing, _)| existing != &name);
-                shelf.refs.push((name.clone(), record));
-                state.ref_etags.insert((domain, name), etag);
+    // Merge endorsements and recalls (monotone union so concurrent local writes survive).
+    for (domain, mut listed_ends) in delta.endorsements {
+        let shelf = shelves.entry(domain).or_default();
+        for end in listed_ends.drain(..) {
+            if !shelf.catalog.endorsements.contains(&end) {
+                shelf.catalog.endorsements.push(end);
             }
         }
+    }
+    for (domain, listed_recalls) in delta.domain_recalls {
+        let shelf = shelves.entry(domain).or_default();
+        for r in listed_recalls {
+            if !shelf.catalog.recalls.entries.contains(&r) {
+                shelf.catalog.recalls.entries.push(r);
+            }
+        }
+    }
+    for r in delta.global_recalls {
+        if !state.global_recalls.entries.contains(&r) {
+            state.global_recalls.entries.push(r);
+        }
+    }
 
-        for ((domain, name), rows) in new_logs {
-            let shelf = shelves.entry(domain).or_default();
-            let mut merged_for_ref: BTreeMap<u64, RefRecord> = BTreeMap::new();
-            let mut other_logs = Vec::with_capacity(shelf.logs.len());
-            for (existing_name, existing_rec) in std::mem::take(&mut shelf.logs) {
-                if existing_name == name {
-                    merged_for_ref.insert(existing_rec.seq, existing_rec);
-                } else {
-                    other_logs.push((existing_name, existing_rec));
+    // Resolve latest L1 manifest, snapshot, timestamp, hotcache, and L1 records per domain.
+    for (domain, shelf) in &mut shelves {
+        let listed = delta
+            .manifests_listed
+            .get(domain)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let latest_hint = delta.manifests_latest.get(domain);
+        if let Some(latest) =
+            resolve_latest_manifest_keyed(&catalog_id, domain, |_| true, latest_hint, listed)
+        {
+            shelf.catalog.snapshot = delta
+                .snapshots
+                .get(&(domain.clone(), latest.compactor_epoch, latest.seq))
+                .cloned();
+            shelf.catalog.timestamp = delta.timestamps.get(domain).cloned();
+            if let Some(hc) = delta
+                .hotcaches
+                .get(&(domain.clone(), latest.hotcache_hash))
+                .cloned()
+            {
+                let mut shard_pairs = Vec::new();
+                let mut all_records = Vec::new();
+                let mut all_present = true;
+                for meta in &hc.shards {
+                    if let Some(recs) = delta.shards.get(&(domain.clone(), meta.node_id)) {
+                        shard_pairs.push((meta.node_id, recs.clone()));
+                        all_records.extend(recs.iter().cloned());
+                    } else {
+                        all_present = false;
+                        break;
+                    }
+                }
+                let root_ok = shard_tree_root(&hc.shards).ok() == Some(latest.tree_root);
+                let hc_ok = hotcache_digest(&hc).ok() == Some(latest.hotcache_hash);
+                if all_present && root_ok && hc_ok {
+                    shelf.catalog.l1 = normalize_records(&all_records);
+                    shelf.catalog.hotcache = Some((hc, shard_pairs));
                 }
             }
-            for (seq, rec) in rows {
-                merged_for_ref.insert(seq, rec);
-            }
-            shelf.logs = other_logs;
-            for (_seq, rec) in merged_for_ref.into_iter().rev() {
-                shelf.logs.push((name.clone(), rec));
-            }
+            shelf.catalog.manifest = Some(latest);
         }
+        shelf.catalog.cache_fresh = true;
+    }
 
-        for (domain, shelf) in shelves {
-            state.gateway.store.insert_shelf(domain, shelf);
-        }
+    state
+        .local_added_packs
+        .retain(|_, ep| *ep > start_write_epoch);
+    state
+        .local_added_wal_packs
+        .retain(|_, ep| *ep > start_write_epoch);
+    state
+        .local_added_wals
+        .retain(|_, ep| *ep > start_write_epoch);
 
-        // Re-hydrate any mounted surface whose persisted ref head advanced or was deleted.
-        hydrate_stale_surfaces(state, now);
+    for (domain, shelf) in shelves {
+        state.gateway.store.insert_shelf(domain, shelf);
+    }
 
-        self.inner.metrics.sync_public_gauges(state);
+    hydrate_all_surfaces(state, config, now);
+}
+
+impl TerranedService {
+    /// Rescans the backing [`TypedStore`] for newly created main packs, WAL
+    /// delta packs, tombstones, L0 WAL segments, L1 manifests/snapshots/
+    /// timestamps/hotcaches/shards, endorsements, and global + domain recalls,
+    /// merging them into in-memory gateway shelves and re-hydrating all mounted
+    /// protocol surfaces without discarding replay-cache entries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TerranedError::Store`] if listing or reading objects from the
+    /// backing store fails.
+    pub async fn refresh_from_store(&self) -> Result<(), TerranedError> {
+        let known = {
+            let state = self.inner.state.read().await;
+            let mut known = KnownStoreKeys {
+                packs: state.packs.keys().cloned().collect(),
+                start_write_epoch: state.local_write_epoch,
+                ..KnownStoreKeys::default()
+            };
+            for domain in &state.known_domains {
+                if let Some(shelf) = state.gateway.store.get_shelf(domain) {
+                    for ((pack_id, _), _) in &shelf.packs {
+                        known.indexes.insert((domain.clone(), *pack_id));
+                    }
+                    for ((writer, pack_id, _), _) in &shelf.wal_packs {
+                        known
+                            .wal_packs
+                            .insert((domain.clone(), writer.clone(), *pack_id));
+                        known
+                            .wal_indexes
+                            .insert((domain.clone(), writer.clone(), *pack_id));
+                    }
+                    for (writer, objs) in &shelf.catalog.wals {
+                        for obj in objs {
+                            known
+                                .wals
+                                .insert((domain.clone(), writer.clone(), obj.key_seq));
+                        }
+                    }
+                    if let Some((_, shard_pairs)) = &shelf.catalog.hotcache {
+                        for (node_id, recs) in shard_pairs {
+                            known
+                                .shards
+                                .insert((domain.clone(), *node_id), recs.clone());
+                        }
+                    }
+                }
+            }
+            known
+        };
+
+        let delta = scan_store_delta(&self.inner.store, &known).await?;
+
+        let now = self.inner.clock.realtime_secs();
+        let mut state_guard = self.inner.state.write().await;
+        merge_store_delta(
+            &mut state_guard,
+            &self.inner.config,
+            delta,
+            known.start_write_epoch,
+            now,
+        );
+        self.inner.metrics.sync_public_gauges(&state_guard);
         self.inner.metrics.inc_store_refresh();
         Ok(())
     }

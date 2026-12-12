@@ -2,9 +2,9 @@
 //! `terraned` protocol surfaces.
 //!
 //! All four protocol surfaces share [`check_auth`], which enforces possession
-//! signatures before revealing writability or ref-scope denial, binds
-//! authorization requests to each surface's backing ref, and records nonces in
-//! the shared [`ReplayCache`].
+//! signatures and active caller token revocation before revealing writability
+//! or ref-scope denial, binds authorization requests to each surface's backing
+//! view path, and records nonces in the shared [`ReplayCache`].
 
 use std::collections::BTreeMap;
 
@@ -14,6 +14,7 @@ use terrane_authz::{
     AuthzRequest, Ed25519TokenScheme, Envelope, Preimage, Proof, ReplayCache, TokenSignatureScheme,
     Verb, authorize, parse_authorization_header_within_limits,
 };
+use terrane_catalog::RecallSet;
 use terrane_core::base::Digest;
 use terrane_format::domain::Domain;
 use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
@@ -21,22 +22,20 @@ use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
 use super::{SurfaceExposurePolicy, SurfaceId, SurfaceWriter, surface_storage_ref_path};
 
 /// Per-request cryptographic verification context supplied by `terraned`.
-pub struct SurfaceAuthContext<'a, F>
-where
-    F: Fn(&Domain, &[Vec<u8>]) -> u64,
-{
+pub struct SurfaceAuthContext<'a> {
     /// Configured Ed25519 issuer public keys.
     pub issuers: &'a [Vec<u8>],
     /// Monotonic proof replay cache shared with the gateway.
     pub replay: &'a mut ReplayCache,
-    /// Current fencing epoch lookup for `(domain, ref_path)`.
-    pub epochs: F,
+    /// Active effective recall set (global + domain + snapshot) used to enforce
+    /// immediate caller token revocation.
+    pub active_recalls: &'a RecallSet,
     /// Current wall-clock time in Unix seconds.
     pub now: u64,
     /// Fresh 16-byte nonce for unpredictable upload session identifiers.
     pub nonce: [u8; 16],
-    /// Already-verified writer metadata reused on internal CAS retries after
-    /// the original request's proof nonce was recorded.
+    /// Already-verified writer metadata reused on internal WAL retry attempts
+    /// after the original request's proof nonce was recorded.
     pub preverified_writer: Option<SurfaceWriter>,
 }
 
@@ -48,11 +47,10 @@ pub(super) enum AuthCheckError {
 }
 
 /// Verifies authentication and authorization for one surface request, always
-/// authenticating the caller before enforcing `!policy.writable` or ref-scope
-/// grants, and always scoping `AuthzRequest.ref_name` to the concrete ref
-/// backing `surface`.
+/// authenticating the caller and enforcing active token revocation before
+/// revealing `!policy.writable` or scope boundaries.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn check_auth<F>(
+pub(super) fn check_auth(
     surface: SurfaceId,
     policy: &SurfaceExposurePolicy,
     verb: Verb,
@@ -60,12 +58,9 @@ pub(super) fn check_auth<F>(
     raw_target: &str,
     headers: &HeaderMap,
     body: &[u8],
-    auth: &mut SurfaceAuthContext<'_, F>,
+    auth: &mut SurfaceAuthContext<'_>,
     writer_out: &mut Option<SurfaceWriter>,
-) -> Result<(), AuthCheckError>
-where
-    F: Fn(&Domain, &[Vec<u8>]) -> u64,
-{
+) -> Result<(), AuthCheckError> {
     if let Some(verified) = &auth.preverified_writer {
         if verb == Verb::Commit && !policy.writable {
             return Err(AuthCheckError::Forbidden);
@@ -104,6 +99,11 @@ where
     let scheme = Ed25519TokenScheme::new(&envelope);
 
     if auth.now >= token.root.expiry || !token.verified(&scheme, auth.issuers) {
+        return Err(AuthCheckError::Unauthenticated);
+    }
+
+    let token_id = token.id().map_err(|_| AuthCheckError::Unauthenticated)?;
+    if auth.active_recalls.is_token_revoked(token_id) {
         return Err(AuthCheckError::Unauthenticated);
     }
 
@@ -154,12 +154,14 @@ where
     let _ = auth
         .replay
         .record(auth.now, proof.timestamp, proof.nonce.clone());
-    let token_id = token.id().unwrap_or(Digest::ZERO);
     let author = std::str::from_utf8(&token.root.subject)
         .ok()
         .filter(|s| !s.is_empty())
         .map_or_else(|| "terraned-surface".to_owned(), str::to_owned);
-    *writer_out = Some(SurfaceWriter { token_id, author });
+    *writer_out = Some(SurfaceWriter {
+        token_id: Digest::new(*token_id.as_bytes()),
+        author,
+    });
     Ok(())
 }
 

@@ -4,7 +4,6 @@ use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, Response, StatusCode, header};
 use terrane_authz::Verb;
 use terrane_catalog::GENESIS_HASH;
-use terrane_format::domain::Domain;
 use terrane_surfaces::nix::{self, ProductionDecompressor};
 
 use super::auth::{SurfaceAuthContext, auth_error_http, check_auth, status_response};
@@ -13,19 +12,16 @@ use super::{SurfaceId, SurfaceRegistry, SurfaceWriter};
 impl SurfaceRegistry {
     /// Handles one HTTP request routed to the Nix binary-cache surface.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn handle_nix<F>(
+    pub(super) fn handle_nix(
         &mut self,
         method: &Method,
         raw_target: &str,
         raw_path: &str,
         headers: &HeaderMap,
         body: &[u8],
-        auth: &mut SurfaceAuthContext<'_, F>,
+        auth: &mut SurfaceAuthContext<'_>,
         writer_out: &mut Option<SurfaceWriter>,
-    ) -> Response<Body>
-    where
-        F: Fn(&Domain, &[Vec<u8>]) -> u64,
-    {
+    ) -> Response<Body> {
         let required_verb = match *method {
             Method::PUT | Method::DELETE => Verb::Commit,
             _ => Verb::Read,

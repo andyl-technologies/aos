@@ -11,37 +11,44 @@
 //!   manifest + image index + referrers + tag delete)
 //! - GitHub Actions Cache v2 (Twirp + out-of-order BlockBlob + XML BlockList + download)
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Method as HttpMethod, Request, StatusCode, header};
 use bytes::Bytes;
-use ed25519_dalek::SigningKey;
+use ed25519_dalek::{Signer as _, SigningKey};
 use http_body_util::BodyExt;
 use prost::Message as _;
 use tempfile::TempDir;
 use terrane_authz::{
     AUTHORIZATION_HEADER, AuthzRequest, Envelope, Grant, PROOF_HEADER, Pattern, Proof, RootBlock,
-    Token, Verb, encode_authorization_header, issue_token_ed25519, sign_proof_ed25519,
+    SELECTOR_HEADER, Token, TokenBundle, Verb, encode_authorization_header, issue_token_ed25519,
+    sign_proof_ed25519,
+};
+use terrane_catalog::{
+    DigestTarget, Endorsement, EntryKind, FreshnessMode, GENESIS_HASH, Manifest, QuorumPolicy,
+    RecallEntry, RecallSet, RecallTarget, ScopedLabel, SegmentHeader, Selector, Snapshot, Tier,
+    Timestamp, TrustScope, WalEntry, WalSegment, build_hotcache_with_shards, hotcache_digest,
+    merkle_root, multimap_root, segment_hash, segment_preimage,
 };
 use terrane_config::{Exposure, ReaderMode, SurfaceKind, WriterMode};
-use terrane_core::base::Kind;
+use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::{format_digest, object_id, sha256_hash};
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
 use terrane_edge::sigv4::SigV4Config;
 use terrane_format::commit::{Ed25519StrictScheme, StoredCommit, encode_commit, sign_commit};
 use terrane_format::domain::Domain;
+use terrane_format::keys::CatalogKey;
 use terrane_format::node::{StoredNode, encode_node};
 use terrane_format::records::StoreRecord;
-use terrane_format::ref_record::decode_ref_record;
 use terrane_nar::base32;
 use terrane_nar::nar::{self, Lit};
 use terrane_pack::{PackBody, PackCodec, close_pack};
 use terrane_store::backend::{ObjectStore, TypedStore};
-use terrane_store::clock::{CounterNonceSource, ManualClock};
+use terrane_store::clock::{Clock as _, CounterNonceSource, ManualClock, SystemClock};
 use terrane_store::fs::FsStore;
-use terrane_store::http::{HttpGatewayClient, PackPutOutcome, RefGetResponse, RefPutOutcome};
+use terrane_store::http::{HttpGatewayClient, PackPutOutcome, WalAppendOutcome};
 use terrane_surfaces::oci::OciNames;
 use terrane_surfaces::reapi::{DigestAlg, digest_of as reapi_digest_of};
 use terrane_surfaces::reapi_proto::{
@@ -53,16 +60,19 @@ use terrane_surfaces::reapi_proto::{
     WriteRequest,
 };
 use terrane_wire::body::{
-    PresignRange, decode_presign_response, encode_presign_request, encode_ref_body,
+    PresignRange, decode_catalog_row, decode_catalog_scan, decode_presign_response,
+    decode_wal_head, encode_presign_request, encode_recall_request, encode_selector,
+    encode_selector_header,
 };
-use terrane_wire::route::{Condition, Method as WireMethod, Route, cut_target};
-use terraned::surfaces::{decode_grpc_frames, encode_grpc_frame, encode_grpc_frame_raw};
+use terrane_wire::route::{Method as WireMethod, Route, cut_target};
+use terraned::surfaces::{SurfaceId, decode_grpc_frames, encode_grpc_frame, encode_grpc_frame_raw};
 use terraned::{DynStore, TerranedConfig, TerranedService, build_router, load_tls_acceptor};
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use url::Url;
 
-fn make_signed_request(
+#[allow(clippy::too_many_arguments)]
+fn make_signed_request_with_selector(
     method: HttpMethod,
     uri: &str,
     body: Vec<u8>,
@@ -70,6 +80,7 @@ fn make_signed_request(
     holder_key: &SigningKey,
     now: u64,
     nonce: [u8; 16],
+    selector: Option<&Selector>,
 ) -> Request<Body> {
     let Ok(auth_bytes) = encode_authorization_header(token) else {
         panic!("encode auth header");
@@ -92,11 +103,21 @@ fn make_signed_request(
         nonce: nonce.to_vec(),
         signature: Vec::new(),
     };
-    let envelope = Envelope::of(
+    let selector_cbor = match selector {
+        Some(sel) => {
+            let Ok(encoded) = encode_selector(sel) else {
+                panic!("encode selector");
+            };
+            encoded
+        }
+        None => Vec::new(),
+    };
+    let envelope = Envelope::of_with_selector(
         method.as_str().as_bytes(),
         uri.as_bytes(),
         &body,
         &stub_proof,
+        &selector_cbor,
     );
     let Ok(proof) = sign_proof_ed25519(token, holder_key, &authz_req, &envelope) else {
         panic!("sign proof");
@@ -104,29 +125,239 @@ fn make_signed_request(
     let Ok(proof_hdr) = proof.encode_header() else {
         panic!("encode proof header");
     };
-    let Ok(req) = Request::builder()
+    let mut builder = Request::builder()
         .method(method)
         .uri(uri)
         .header(AUTHORIZATION_HEADER, auth_bytes)
-        .header(PROOF_HEADER, proof_hdr)
-        .body(Body::from(body))
-    else {
+        .header(PROOF_HEADER, proof_hdr);
+    if let Some(sel) = selector {
+        let Ok(sel_hdr) = encode_selector_header(sel) else {
+            panic!("encode selector header");
+        };
+        builder = builder.header(SELECTOR_HEADER, sel_hdr);
+    }
+    let Ok(req) = builder.body(Body::from(body)) else {
         panic!("build request");
     };
     req
 }
 
-fn make_exposure(surface: SurfaceKind, view: &str, domain: Domain, writable: bool) -> Exposure {
+fn make_signed_request(
+    method: HttpMethod,
+    uri: &str,
+    body: Vec<u8>,
+    token: &Token,
+    holder_key: &SigningKey,
+    now: u64,
+    nonce: [u8; 16],
+) -> Request<Body> {
+    make_signed_request_with_selector(method, uri, body, token, holder_key, now, nonce, None)
+}
+
+fn make_exposure_with_token(
+    surface: SurfaceKind,
+    view: &str,
+    domain: Domain,
+    writable: bool,
+    token_file: &str,
+) -> Exposure {
     Exposure {
         view: view.to_owned(),
         surface,
         endpoint: "127.0.0.1:8443".to_owned(),
         reader: ReaderMode::Following,
         writer: writable.then_some(WriterMode::OnFsync),
-        token_file: "/etc/terrane/token.cbor".to_owned(),
+        token_file: token_file.to_owned(),
         retention: None,
         domain,
+        selector: None,
+        freshness: None,
+        quota_bytes: None,
     }
+}
+
+fn make_exposure(surface: SurfaceKind, view: &str, domain: Domain, writable: bool) -> Exposure {
+    make_exposure_with_token(surface, view, domain, writable, "/etc/terrane/token.cbor")
+}
+
+fn make_token_bundle(token: &Token, holder_key: &SigningKey) -> TokenBundle {
+    TokenBundle {
+        token: token.clone(),
+        secret_key: holder_key.to_bytes().to_vec(),
+    }
+}
+
+fn all_surface_bundles(token: &Token, holder_key: &SigningKey) -> BTreeMap<SurfaceId, TokenBundle> {
+    let bundle = make_token_bundle(token, holder_key);
+    let mut map = BTreeMap::new();
+    for s in SurfaceId::ALL {
+        map.insert(s, bundle.clone());
+    }
+    map
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_signed_wal_segment(
+    catalog_id: &[u8],
+    domain: Domain,
+    writer: &[u8],
+    seq: u64,
+    prev_wal_hash: Digest,
+    token: &Token,
+    holder_key: &SigningKey,
+    entries: Vec<WalEntry>,
+) -> WalSegment {
+    let Ok(root) = merkle_root(&entries) else {
+        panic!("merkle_root");
+    };
+    let mut header = SegmentHeader {
+        catalog_id: catalog_id.to_vec(),
+        domain,
+        writer_id: writer.to_vec(),
+        seq,
+        prev_wal_hash,
+        base_l1_epoch: 0,
+        delta_packs: Vec::new(),
+        token: token.clone(),
+        segment_merkle_root: root,
+        filter_summary: Vec::new(),
+        signer: holder_key.verifying_key().to_bytes().to_vec(),
+        signature: Vec::new(),
+    };
+    let Ok(pre) = segment_preimage(&header) else {
+        panic!("segment_preimage");
+    };
+    header.signature = holder_key.sign(&pre).to_bytes().to_vec();
+    WalSegment { header, entries }
+}
+
+fn build_genesis_l1(
+    catalog_id: &[u8],
+    domain: Domain,
+    snap_sk: &SigningKey,
+    ts_sk: &SigningKey,
+    now: u64,
+) -> (Manifest, Snapshot, Timestamp) {
+    let empty: Vec<terrane_catalog::Record> = Vec::new();
+    let Ok(tree_root) = multimap_root(&empty) else {
+        panic!("empty multimap_root");
+    };
+    let Ok((hc, _)) = build_hotcache_with_shards(&empty, 64) else {
+        panic!("empty hotcache");
+    };
+    let Ok(hc_hash) = hotcache_digest(&hc) else {
+        panic!("empty hotcache_digest");
+    };
+    let recalls = RecallSet::empty();
+    let manifest = Manifest {
+        catalog_id: catalog_id.to_vec(),
+        domain: domain.clone(),
+        seq: 1,
+        prev_seq: 0,
+        prev_manifest_hash: GENESIS_HASH,
+        tree_root,
+        pack_dir_root: GENESIS_HASH,
+        watermarks: Vec::new(),
+        recall_root: recalls.root(),
+        hotcache_hash: hc_hash,
+        compactor_epoch: 1,
+        created_at: now,
+    };
+    let Ok(mut snap) = Snapshot::of_manifest(
+        &manifest,
+        recalls,
+        snap_sk.verifying_key().to_bytes().to_vec(),
+        Vec::new(),
+    ) else {
+        panic!("snapshot");
+    };
+    let Ok(snap_pre) = snap.preimage() else {
+        panic!("snap preimage");
+    };
+    snap.signature = snap_sk.sign(&snap_pre).to_bytes().to_vec();
+    let Ok(snap_dig) = snap.digest() else {
+        panic!("snap digest");
+    };
+    let mut ts = Timestamp {
+        catalog_id: catalog_id.to_vec(),
+        domain,
+        snapshot_seq: 1,
+        snapshot_hash: snap_dig,
+        issued_at: now,
+        expires_at: now + 3600,
+        signer: ts_sk.verifying_key().to_bytes().to_vec(),
+        signature: Vec::new(),
+    };
+    let Ok(ts_pre) = ts.preimage() else {
+        panic!("ts preimage");
+    };
+    ts.signature = ts_sk.sign(&ts_pre).to_bytes().to_vec();
+    (manifest, snap, ts)
+}
+
+async fn seed_genesis_l1_in_service(
+    service: &TerranedService,
+    catalog_id: &[u8],
+    domain: Domain,
+    snap_sk: &SigningKey,
+    ts_sk: &SigningKey,
+    now: u64,
+) {
+    let (manifest, snap, ts) = build_genesis_l1(catalog_id, domain.clone(), snap_sk, ts_sk, now);
+    service
+        .with_state_mut(|st| {
+            let shelf = st.gateway.store.shelf_mut(domain);
+            shelf.catalog.manifest = Some(manifest);
+            shelf.catalog.snapshot = Some(snap);
+            shelf.catalog.timestamp = Some(ts);
+            shelf.catalog.cache_fresh = true;
+        })
+        .await;
+}
+
+async fn seed_genesis_l1_in_fs(
+    dir: &std::path::Path,
+    catalog_id: &[u8],
+    domain: Domain,
+    snap_sk: &SigningKey,
+    ts_sk: &SigningKey,
+    now: u64,
+) {
+    let Ok(fs) = FsStore::open(dir) else {
+        panic!("open fs for genesis l1");
+    };
+    let (manifest, snap, ts) = build_genesis_l1(catalog_id, domain.clone(), snap_sk, ts_sk, now);
+    let Ok(m_key) = CatalogKey::Manifest {
+        domain: domain.clone(),
+        epoch: 1,
+        seq: 1,
+    }
+    .render() else {
+        panic!("m_key");
+    };
+    let Ok(s_key) = CatalogKey::Snapshot {
+        domain: domain.clone(),
+        epoch: 1,
+        seq: 1,
+    }
+    .render() else {
+        panic!("s_key");
+    };
+    let Ok(t_key) = CatalogKey::Timestamp { domain }.render() else {
+        panic!("t_key");
+    };
+    let Ok(m_enc) = manifest.encode() else {
+        panic!("m_enc");
+    };
+    let Ok(s_enc) = snap.encode() else {
+        panic!("s_enc");
+    };
+    let Ok(t_enc) = ts.encode() else {
+        panic!("t_enc");
+    };
+    let _ = fs.create(&m_key, Bytes::from(m_enc)).await;
+    let _ = fs.create(&s_key, Bytes::from(s_enc)).await;
+    let _ = fs.create(&t_key, Bytes::from(t_enc)).await;
 }
 
 fn all_public_writable_exposures() -> Vec<Exposure> {
@@ -304,7 +535,12 @@ fn build_test_commit_pack(
     (commit_id, pack_id, pack_bytes)
 }
 
-fn issue_public_rw_token(issuer_key: &SigningKey, holder_key: &SigningKey, now: u64) -> Token {
+fn issue_public_rw_token_with_writer(
+    issuer_key: &SigningKey,
+    holder_key: &SigningKey,
+    now: u64,
+    writer_id: &[u8],
+) -> Token {
     let Some(pattern) = Pattern::parse(b"**") else {
         panic!("pattern");
     };
@@ -317,12 +553,16 @@ fn issue_public_rw_token(issuer_key: &SigningKey, holder_key: &SigningKey, now: 
         }],
         expiry: now + 3600,
         holder: holder_key.verifying_key().to_bytes().to_vec(),
-        claims: Vec::new(),
+        claims: vec![(b"writer_id".to_vec(), writer_id.to_vec())],
     };
     let Ok(token) = issue_token_ed25519(issuer_key, root) else {
         panic!("issue token");
     };
     token
+}
+
+fn issue_public_rw_token(issuer_key: &SigningKey, holder_key: &SigningKey, now: u64) -> Token {
+    issue_public_rw_token_with_writer(issuer_key, holder_key, now, b"w1")
 }
 
 #[tokio::test]
@@ -337,13 +577,18 @@ async fn gateway_store_authz_pack_ref_cas_ranges_and_private_limit() {
     };
 
     let now = 1_700_000_000u64;
+    let snap_sk = SigningKey::from_bytes(&[0x43; 32]);
+    let ts_sk = SigningKey::from_bytes(&[0x44; 32]);
     let clock = Arc::new(ManualClock::new(now, now));
     let nonces = Arc::new(CounterNonceSource::new([0xAA; 8], 1));
     let mut config = TerranedConfig::new(store_bytes.clone(), vec![issuer_pub]);
+    config.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+    config.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
     config.max_pack = 64 * 1024;
     let Ok(service) = TerranedService::new(config, clock, nonces) else {
         panic!("new terraned service");
     };
+    seed_genesis_l1_in_service(&service, &[0x42; 16], Domain::Public, &snap_sk, &ts_sk, now).await;
     let app = build_router(service);
 
     // 1. GET /v1/store returns raw STORE bytes without auth.
@@ -364,7 +609,7 @@ async fn gateway_store_authz_pack_ref_cas_ranges_and_private_limit() {
     // 2. Unauthenticated private domain request returns 404 + Cache-Control: private, no-store.
     let Ok(req) = Request::builder()
         .method(HttpMethod::GET)
-        .uri("/v1/private/team/refs/heads/main")
+        .uri("/v1/private/team/catalog/demo/k1")
         .body(Body::empty())
     else {
         panic!("req");
@@ -455,7 +700,7 @@ async fn gateway_store_authz_pack_ref_cas_ranges_and_private_limit() {
     };
     assert_eq!(partial.to_bytes().as_ref(), &pack_bytes[..16]);
 
-    // Out-of-bounds range -> 416 Range Not Satisfiable.
+    // Out-of-bounds range -> 400 Invalid per Terrane.Wire.Gateway.servePackGet.
     let mut oob_req = make_signed_request(
         HttpMethod::GET,
         &pack_uri,
@@ -470,7 +715,7 @@ async fn gateway_store_authz_pack_ref_cas_ranges_and_private_limit() {
         header::HeaderValue::from_static("bytes=999999-1000000"),
     );
     let Ok(resp) = app.clone().oneshot(oob_req).await;
-    assert_eq!(resp.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
 
     // Pack index GET -> application/octet-stream.
     let idx_uri = format!("{pack_uri}.idx");
@@ -492,73 +737,101 @@ async fn gateway_store_authz_pack_ref_cas_ranges_and_private_limit() {
         Some("application/octet-stream")
     );
 
-    // Create ref heads/main via signed PUT.
-    let new_rec = RefRecord {
-        target: RefTarget::Commit(commit_id),
-        seq: 1,
-        epoch: 0,
-        retired: Vec::new(),
+    // Append WAL segment seq=1 for writer `w1` via signed POST + If-None-Match: *.
+    let entry = WalEntry {
+        ns: b"demo".to_vec(),
+        key: b"item-1".to_vec(),
+        content_id: commit_id,
+        metadata: b"meta-v1".to_vec(),
+        attested_at: now,
+        kind: EntryKind::Live,
     };
-    let Ok(ref_body) = encode_ref_body(&new_rec) else {
-        panic!("encode ref body");
+    let seg = build_signed_wal_segment(
+        &[0x42; 16],
+        Domain::Public,
+        b"w1",
+        1,
+        GENESIS_HASH,
+        &token,
+        &holder_key,
+        vec![entry],
+    );
+    let Ok(seg_bytes) = seg.encode() else {
+        panic!("encode wal segment");
     };
-    let mut ref_put_req = make_signed_request(
-        HttpMethod::PUT,
-        "/v1/public/refs/heads/main",
-        ref_body.clone(),
+    let mut wal_append_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/w1",
+        seg_bytes.clone(),
         &token,
         &holder_key,
         now,
         [2u8; 16],
     );
-    ref_put_req
+    wal_append_req
         .headers_mut()
         .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
-    let Ok(resp) = app.clone().oneshot(ref_put_req).await;
+    let Ok(resp) = app.clone().oneshot(wal_append_req).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
-    assert_eq!(
-        resp.headers()
-            .get(header::ETAG)
-            .and_then(|v| v.to_str().ok()),
-        Some("\"1\"")
-    );
 
-    // Stale CAS ref PUT must return 412.
-    let mut stale_put = make_signed_request(
-        HttpMethod::PUT,
-        "/v1/public/refs/heads/main",
-        ref_body,
+    // Duplicate WAL append at seq=1 must return 412 Conflict.
+    let mut dup_append = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/w1",
+        seg_bytes,
         &token,
         &holder_key,
         now,
         [3u8; 16],
     );
-    stale_put
+    dup_append
         .headers_mut()
         .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
-    let Ok(resp) = app.clone().oneshot(stale_put).await;
+    let Ok(resp) = app.clone().oneshot(dup_append).await;
     assert_eq!(resp.status(), StatusCode::PRECONDITION_FAILED);
 
-    // Signed GET ref returns 200 with canonical RefRecord pointing to commit_id.
-    let ref_get_req = make_signed_request(
+    // Signed GET /v1/public/wal/w1 returns next_seq = 2 and expected_prev_wal_hash = segment_hash(&seg).
+    let wal_head_req = make_signed_request(
         HttpMethod::GET,
-        "/v1/public/refs/heads/main",
+        "/v1/public/wal/w1",
+        Vec::new(),
+        &token,
+        &holder_key,
+        now,
+        [14u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(wal_head_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let Ok(head_body) = resp.into_body().collect().await else {
+        panic!("collect wal head");
+    };
+    let Ok((next_seq, expected_prev)) = decode_wal_head(&head_body.to_bytes()) else {
+        panic!("decode wal head");
+    };
+    assert_eq!(next_seq, 2);
+    assert_eq!(expected_prev, segment_hash(&seg).unwrap_or(GENESIS_HASH));
+
+    // Signed GET /v1/public/catalog/demo/item-1 returns 200 with CatalogRow pointing to commit_id.
+    let cat_get_req = make_signed_request(
+        HttpMethod::GET,
+        "/v1/public/catalog/demo/item-1",
         Vec::new(),
         &token,
         &holder_key,
         now,
         [4u8; 16],
     );
-    let Ok(resp) = app.clone().oneshot(ref_get_req).await;
+    let Ok(resp) = app.clone().oneshot(cat_get_req).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let Ok(body) = resp.into_body().collect().await else {
-        panic!("collect ref body");
+        panic!("collect catalog row");
     };
-    let Ok(rec) = decode_ref_record(&body.to_bytes()) else {
-        panic!("decode ref record");
+    let Ok(row) = decode_catalog_row(&body.to_bytes()) else {
+        panic!("decode catalog row");
     };
-    assert_eq!(rec.seq, 1);
-    assert_eq!(rec.target, RefTarget::Commit(commit_id));
+    assert_eq!(row.key, b"item-1");
+    assert_eq!(row.content_id, commit_id);
+    assert_eq!(row.metadata, b"meta-v1");
 }
 
 #[tokio::test]
@@ -568,13 +841,24 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
     };
     let issuer_key = SigningKey::from_bytes(&[0x31; 32]);
     let holder_key = SigningKey::from_bytes(&[0x32; 32]);
+    let snap_sk = SigningKey::from_bytes(&[0x33; 32]);
+    let ts_sk = SigningKey::from_bytes(&[0x34; 32]);
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
 
-    let now = 1_700_000_500u64;
+    let now = SystemClock.realtime_secs();
     let initial_record = StoreRecord::new([0x99; 16]);
     let Ok(initial_store_bytes) = initial_record.encode() else {
         panic!("encode store record");
     };
+    seed_genesis_l1_in_fs(
+        tmp.path(),
+        &[0x99; 16],
+        Domain::Public,
+        &snap_sk,
+        &ts_sk,
+        now,
+    )
+    .await;
 
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
     let Ok(token_id) = token.id() else {
@@ -582,9 +866,6 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
     };
     let (commit_id, pack_id, pack_bytes) =
         build_test_commit_pack(&holder_key, token_id, now, "persisted");
-    let Ok(ref_name) = RefName::parse("heads/main") else {
-        panic!("ref name");
-    };
 
     // --- Instance 1: live TCP server backed by FsStore + real HttpGatewayClient ---
     {
@@ -592,8 +873,9 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
             panic!("open fs store");
         };
         let nonces = Arc::new(CounterNonceSource::new([0x10; 8], 1));
-        let Ok(typed) = TypedStore::open(
+        let Ok(typed) = TypedStore::open_create_only(
             DynStore(Arc::new(fs) as Arc<dyn ObjectStore>),
+            "",
             nonces.as_ref(),
         )
         .await
@@ -601,7 +883,9 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
             panic!("probe fs store");
         };
         let clock = Arc::new(ManualClock::new(now, now));
-        let cfg = TerranedConfig::new(initial_store_bytes.clone(), vec![issuer_pub.clone()]);
+        let mut cfg = TerranedConfig::new(initial_store_bytes.clone(), vec![issuer_pub.clone()]);
+        cfg.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+        cfg.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
         let Ok(svc) = TerranedService::open(cfg, typed, clock.clone(), nonces.clone()).await else {
             panic!("open terraned instance 1");
         };
@@ -646,27 +930,39 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
         };
         assert!(matches!(put_pack_res, PackPutOutcome::Stored { .. }));
 
-        let new_ref = RefRecord {
-            target: RefTarget::Commit(commit_id),
-            seq: 1,
-            epoch: 0,
-            retired: Vec::new(),
+        let Ok((next_seq, prev_hash, _)) = client.get_wal_head(&Domain::Public, b"w1").await else {
+            panic!("get_wal_head");
         };
-        let Ok(put_ref_res) = client
-            .put_ref(
-                &Domain::Public,
-                &ref_name,
-                Condition::IfNoneMatchStar,
-                &new_ref,
-            )
+        assert_eq!(next_seq, 1);
+        assert_eq!(prev_hash, GENESIS_HASH);
+
+        let seg = build_signed_wal_segment(
+            &[0x99; 16],
+            Domain::Public,
+            b"w1",
+            1,
+            GENESIS_HASH,
+            &token,
+            &holder_key,
+            vec![WalEntry {
+                ns: b"demo".to_vec(),
+                key: b"persisted-key".to_vec(),
+                content_id: commit_id,
+                metadata: b"persisted-meta".to_vec(),
+                attested_at: now,
+                kind: EntryKind::Live,
+            }],
+        );
+        let Ok(seg_bytes) = seg.encode() else {
+            panic!("encode seg");
+        };
+        let Ok(append_res) = client
+            .append_wal(&Domain::Public, b"w1", Bytes::from(seg_bytes))
             .await
         else {
-            panic!("put_ref");
+            panic!("append_wal");
         };
-        assert!(matches!(
-            put_ref_res,
-            RefPutOutcome::Accepted { etag: 1, .. }
-        ));
+        assert!(matches!(append_res, WalAppendOutcome::Created { .. }));
 
         server_task.abort();
     }
@@ -677,8 +973,9 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
             panic!("reopen fs store");
         };
         let nonces = Arc::new(CounterNonceSource::new([0x30; 8], 1));
-        let Ok(typed) = TypedStore::open(
+        let Ok(typed) = TypedStore::open_create_only(
             DynStore(Arc::new(fs) as Arc<dyn ObjectStore>),
+            "",
             nonces.as_ref(),
         )
         .await
@@ -691,7 +988,9 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
         let Ok(dummy_bytes) = dummy_record.encode() else {
             panic!("encode dummy");
         };
-        let cfg = TerranedConfig::new(dummy_bytes, vec![issuer_pub]);
+        let mut cfg = TerranedConfig::new(dummy_bytes, vec![issuer_pub]);
+        cfg.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+        cfg.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
         let Ok(svc) = TerranedService::open(cfg, typed, clock.clone(), nonces).await else {
             panic!("open terraned instance 2");
         };
@@ -729,14 +1028,28 @@ async fn fs_store_persistence_across_restart_and_live_http_gateway_client() {
         };
         assert_eq!(rec.uuid, [0x99; 16]);
 
-        let Ok(ref_resp) = client.get_ref(&Domain::Public, &ref_name, None).await else {
-            panic!("get_ref after restart");
+        let Ok((next_seq, _, _)) = client.get_wal_head(&Domain::Public, b"w1").await else {
+            panic!("get_wal_head after restart");
         };
-        let RefGetResponse::Found { record, .. } = ref_resp else {
-            panic!("expected persisted ref after restart");
+        assert_eq!(next_seq, 2);
+
+        let Ok(Some((row, _))) = client
+            .catalog_get(&Domain::Public, b"demo", b"persisted-key", None)
+            .await
+        else {
+            panic!("catalog_get after restart");
         };
-        assert_eq!(record.seq, 1);
-        assert_eq!(record.target, RefTarget::Commit(commit_id));
+        assert_eq!(row.content_id, commit_id);
+        assert_eq!(row.metadata, b"persisted-meta");
+
+        let Ok((rows, _, _)) = client
+            .catalog_scan(&Domain::Public, b"demo", b"persisted", 10, None, None)
+            .await
+        else {
+            panic!("catalog_scan after restart");
+        };
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key, b"persisted-key");
 
         let Ok(idx) = client.get_index(&Domain::Public, pack_id).await else {
             panic!("get_index after restart");
@@ -765,6 +1078,7 @@ async fn authenticated_nix_zstd_and_xz_surfaces_and_tls_loader() {
         Domain::Public,
         true,
     )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -932,6 +1246,7 @@ async fn reapi_v2_grpc_full_round_trip() {
         Domain::Public,
         true,
     )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -1192,6 +1507,7 @@ async fn oci_v1_1_uploads_mount_fallback_manifests_index_referrers_and_tag_delet
         Domain::Public,
         true,
     )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -1410,6 +1726,7 @@ async fn actions_cache_v2_twirp_out_of_order_blockblob_and_download() {
         Domain::Public,
         true,
     )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -1574,6 +1891,8 @@ async fn open_fs_service(
     dir: &std::path::Path,
     store_bytes: Vec<u8>,
     issuer_pub: Vec<u8>,
+    token: &Token,
+    holder_key: &SigningKey,
     now: u64,
     nonce_prefix: [u8; 8],
 ) -> TerranedService {
@@ -1581,17 +1900,62 @@ async fn open_fs_service(
         panic!("open fs store");
     };
     let nonces = Arc::new(CounterNonceSource::new(nonce_prefix, 1));
-    let Ok(typed) = TypedStore::open(
+    let Ok(typed) = TypedStore::open_create_only(
         DynStore(Arc::new(fs) as Arc<dyn ObjectStore>),
+        "",
         nonces.as_ref(),
     )
     .await
     else {
         panic!("probe fs store");
     };
+    // Write a real CBOR TokenBundle to disk so `Exposure.token_file` loading is exercised end-to-end.
+    let bundle_path = dir.join("surface-exposure-token.cbor");
+    let Ok(bundle_bytes) = make_token_bundle(token, holder_key).encode() else {
+        panic!("encode surface TokenBundle");
+    };
+    if let Err(err) = std::fs::write(&bundle_path, bundle_bytes) {
+        panic!("write surface TokenBundle: {err}");
+    }
+    let bundle_path_str = bundle_path.to_string_lossy().into_owned();
     let clock = Arc::new(ManualClock::new(now, now));
     let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
-    cfg.exposures = all_public_writable_exposures();
+    let snap_sk = SigningKey::from_bytes(&[0x7A; 32]);
+    let ts_sk = SigningKey::from_bytes(&[0x7B; 32]);
+    cfg.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+    cfg.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
+    let catalog_id = cfg.catalog_id();
+    seed_genesis_l1_in_fs(dir, &catalog_id, Domain::Public, &snap_sk, &ts_sk, now).await;
+    cfg.exposures = vec![
+        make_exposure_with_token(
+            SurfaceKind::Nix,
+            "heads/surface/nix",
+            Domain::Public,
+            true,
+            &bundle_path_str,
+        ),
+        make_exposure_with_token(
+            SurfaceKind::Reapi,
+            "heads/surface/reapi",
+            Domain::Public,
+            true,
+            &bundle_path_str,
+        ),
+        make_exposure_with_token(
+            SurfaceKind::Oci,
+            "heads/surface/oci",
+            Domain::Public,
+            true,
+            &bundle_path_str,
+        ),
+        make_exposure_with_token(
+            SurfaceKind::Actions,
+            "heads/surface/actions",
+            Domain::Public,
+            true,
+            &bundle_path_str,
+        ),
+    ];
     match TerranedService::open(cfg, typed, clock, nonces).await {
         Ok(svc) => svc,
         Err(err) => panic!("open terraned service: {err}"),
@@ -1606,7 +1970,7 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
     let issuer_key = SigningKey::from_bytes(&[0xA1; 32]);
     let holder_key = SigningKey::from_bytes(&[0xA2; 32]);
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
-    let now = 1_700_010_000u64;
+    let now = SystemClock.realtime_secs();
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
     let Ok(store_bytes) = StoreRecord::new([0xA0; 16]).encode() else {
         panic!("encode store record");
@@ -1683,6 +2047,8 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
             tmp.path(),
             store_bytes.clone(),
             issuer_pub.clone(),
+            &token,
+            &holder_key,
             now,
             [0xA1; 8],
         )
@@ -1864,33 +2230,56 @@ async fn all_four_surfaces_persist_across_fs_store_restart() {
         let Ok(resp) = app1.clone().oneshot(fin_req).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // Verify all 4 surface refs are visible via the native /v1 gateway API.
-        for (idx, ref_path) in [
-            "/v1/public/refs/heads/surface/nix",
-            "/v1/public/refs/heads/surface/reapi",
-            "/v1/public/refs/heads/surface/oci",
-            "/v1/public/refs/heads/surface/actions",
+        // Verify all 4 surface namespaces are visible via the native /v1 catalog gateway API.
+        for (idx, cat_scan_uri) in [
+            "/v1/public/catalog/nix?prefix=&n=100",
+            "/v1/public/catalog/reapi-ac?prefix=&n=100",
+            "/v1/public/catalog/oci?prefix=&n=100",
+            "/v1/public/catalog/actions?prefix=&n=100",
         ]
         .iter()
         .enumerate()
         {
-            let get_ref = make_signed_request(
+            let get_scan = make_signed_request(
                 HttpMethod::GET,
-                ref_path,
+                cat_scan_uri,
                 Vec::new(),
                 &token,
                 &holder_key,
                 now,
                 [20 + idx as u8; 16],
             );
-            let Ok(resp) = app1.clone().oneshot(get_ref).await;
-            assert_eq!(resp.status(), StatusCode::OK, "expected ref {ref_path}");
+            let Ok(resp) = app1.clone().oneshot(get_scan).await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "expected catalog scan {cat_scan_uri}"
+            );
+            let Ok(body) = resp.into_body().collect().await else {
+                panic!("collect scan {cat_scan_uri}");
+            };
+            let Ok((rows, _)) = decode_catalog_scan(&body.to_bytes()) else {
+                panic!("decode scan {cat_scan_uri}");
+            };
+            assert!(
+                !rows.is_empty(),
+                "expected non-empty catalog scan for {cat_scan_uri}"
+            );
         }
     }
 
     // --- Instance 2: fresh TerranedService::open on the SAME FsStore ---
     {
-        let svc2 = open_fs_service(tmp.path(), store_bytes, issuer_pub, now + 60, [0xA2; 8]).await;
+        let svc2 = open_fs_service(
+            tmp.path(),
+            store_bytes,
+            issuer_pub,
+            &token,
+            &holder_key,
+            now + 60,
+            [0xA2; 8],
+        )
+        .await;
         let app2 = build_router(svc2);
 
         // 1. Verify Nix narinfo, HEAD /nar/<hash>.nar (restored NarHashIndex), and GET /nar/<hash>.nar.
@@ -2095,7 +2484,7 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let issuer_key = SigningKey::from_bytes(&[0xB1; 32]);
     let holder_key = SigningKey::from_bytes(&[0xB2; 32]);
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
-    let now = 1_700_020_000u64;
+    let now = SystemClock.realtime_secs();
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
     let Ok(token_id) = token.id() else {
         panic!("token id");
@@ -2108,11 +2497,22 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
         tmp.path(),
         store_bytes.clone(),
         issuer_pub.clone(),
+        &token,
+        &holder_key,
         now,
         [0xB1; 8],
     )
     .await;
-    let replica_b = open_fs_service(tmp.path(), store_bytes, issuer_pub, now, [0xB2; 8]).await;
+    let replica_b = open_fs_service(
+        tmp.path(),
+        store_bytes,
+        issuer_pub,
+        &token,
+        &holder_key,
+        now,
+        [0xB2; 8],
+    )
+    .await;
     let app_a = build_router(replica_a);
     let app_b = build_router(replica_b.clone());
 
@@ -2120,7 +2520,7 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let replay_nonce = [0xEEu8; 16];
     let probe_req = make_signed_request(
         HttpMethod::GET,
-        "/v1/public/refs?prefix=",
+        "/v1/public/catalog/demo?prefix=&n=100",
         Vec::new(),
         &token,
         &holder_key,
@@ -2130,7 +2530,7 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let Ok(resp) = app_b.clone().oneshot(probe_req).await;
     assert_eq!(resp.status(), StatusCode::OK);
 
-    // Write a pack + ref through Replica A.
+    // Write a pack + WAL segment through Replica A.
     let (commit_id, pack_id, pack_bytes) =
         build_test_commit_pack(&holder_key, token_id, now, "from-replica-a");
     let pack_uri = format!("/v1/public/packs/{}", format_digest(&pack_id));
@@ -2146,28 +2546,39 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let Ok(resp) = app_a.clone().oneshot(put_pack).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    let new_ref = RefRecord {
-        target: RefTarget::Commit(commit_id),
-        seq: 1,
-        epoch: 0,
-        retired: Vec::new(),
+    let seg = build_signed_wal_segment(
+        &[0xB0; 16],
+        Domain::Public,
+        b"w1",
+        1,
+        GENESIS_HASH,
+        &token,
+        &holder_key,
+        vec![WalEntry {
+            ns: b"demo".to_vec(),
+            key: b"replica-sync".to_vec(),
+            content_id: commit_id,
+            metadata: b"from-a".to_vec(),
+            attested_at: now,
+            kind: EntryKind::Live,
+        }],
+    );
+    let Ok(seg_bytes) = seg.encode() else {
+        panic!("encode wal");
     };
-    let Ok(ref_body) = encode_ref_body(&new_ref) else {
-        panic!("encode ref");
-    };
-    let mut put_ref = make_signed_request(
-        HttpMethod::PUT,
-        "/v1/public/refs/heads/replica-sync",
-        ref_body,
+    let mut put_wal = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/w1",
+        seg_bytes,
         &token,
         &holder_key,
         now,
         [2u8; 16],
     );
-    put_ref
+    put_wal
         .headers_mut()
         .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
-    let Ok(resp) = app_a.clone().oneshot(put_ref).await;
+    let Ok(resp) = app_a.clone().oneshot(put_wal).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     // Also upload an OCI blob through Replica A to verify surface refresh across replicas.
@@ -2187,10 +2598,10 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let Ok(resp) = app_a.clone().oneshot(put_oci).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    // Before refresh, Replica B does not see Replica A's ref yet.
+    // Before refresh, Replica B does not see Replica A's catalog entry yet.
     let get_before = make_signed_request(
         HttpMethod::GET,
-        "/v1/public/refs/heads/replica-sync",
+        "/v1/public/catalog/demo/replica-sync",
         Vec::new(),
         &token,
         &holder_key,
@@ -2205,10 +2616,10 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
         panic!("refresh_from_store failed: {err}");
     }
 
-    // Replica B now sees the ref, pack bytes, and OCI surface blob!
+    // Replica B now sees the catalog entry, pack bytes, and OCI surface blob!
     let get_after = make_signed_request(
         HttpMethod::GET,
-        "/v1/public/refs/heads/replica-sync",
+        "/v1/public/catalog/demo/replica-sync",
         Vec::new(),
         &token,
         &holder_key,
@@ -2218,12 +2629,12 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     let Ok(resp) = app_b.clone().oneshot(get_after).await;
     assert_eq!(resp.status(), StatusCode::OK);
     let Ok(body) = resp.into_body().collect().await else {
-        panic!("collect ref");
+        panic!("collect catalog row");
     };
-    let Ok(rec) = decode_ref_record(&body.to_bytes()) else {
-        panic!("decode ref");
+    let Ok(row) = decode_catalog_row(&body.to_bytes()) else {
+        panic!("decode catalog row");
     };
-    assert_eq!(rec.target, RefTarget::Commit(commit_id));
+    assert_eq!(row.content_id, commit_id);
 
     let get_pack_b = make_signed_request(
         HttpMethod::GET,
@@ -2258,7 +2669,7 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     // Replay cache entry recorded before refresh must still reject replay (gateway masks auth failure as 404)!
     let replayed = make_signed_request(
         HttpMethod::GET,
-        "/v1/public/refs?prefix=",
+        "/v1/public/catalog/demo?prefix=&n=100",
         Vec::new(),
         &token,
         &holder_key,
@@ -2271,7 +2682,7 @@ async fn multi_replica_refresh_from_store_propagates_writes_and_preserves_replay
     // A fresh nonce on the same route still succeeds.
     let fresh = make_signed_request(
         HttpMethod::GET,
-        "/v1/public/refs?prefix=",
+        "/v1/public/catalog/demo?prefix=&n=100",
         Vec::new(),
         &token,
         &holder_key,
@@ -2298,6 +2709,7 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
 
     let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
     cfg.exposures = all_public_writable_exposures();
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -2307,7 +2719,7 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
     };
     let app = build_router(service.clone());
 
-    // Initial /healthz returns {"status":"ok","packs":0,"refs":0}.
+    // Initial /healthz returns {"status":"ok","packs":0,"wal_segments":0}.
     let Ok(req) = Request::builder()
         .method(HttpMethod::GET)
         .uri("/healthz")
@@ -2331,10 +2743,10 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
     };
     assert_eq!(
         health,
-        serde_json::json!({"status": "ok", "packs": 0, "refs": 0})
+        serde_json::json!({"status": "ok", "packs": 0, "wal_segments": 0})
     );
 
-    // Exercise gateway (/v1/store, pack PUT, ref PUT), all 4 surfaces, and refresh_from_store.
+    // Exercise gateway (/v1/store, pack PUT, WAL append), all 4 surfaces, and refresh_from_store.
     let Ok(req) = Request::builder()
         .method(HttpMethod::GET)
         .uri("/v1/store")
@@ -2359,28 +2771,39 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
     let Ok(resp) = app.clone().oneshot(put_pack).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
-    let new_ref = RefRecord {
-        target: RefTarget::Commit(commit_id),
-        seq: 1,
-        epoch: 0,
-        retired: Vec::new(),
+    let seg = build_signed_wal_segment(
+        &[0xC0; 16],
+        Domain::Public,
+        b"w1",
+        1,
+        GENESIS_HASH,
+        &token,
+        &holder_key,
+        vec![WalEntry {
+            ns: b"demo".to_vec(),
+            key: b"metrics".to_vec(),
+            content_id: commit_id,
+            metadata: Vec::new(),
+            attested_at: now,
+            kind: EntryKind::Live,
+        }],
+    );
+    let Ok(seg_bytes) = seg.encode() else {
+        panic!("seg bytes");
     };
-    let Ok(ref_body) = encode_ref_body(&new_ref) else {
-        panic!("ref body");
-    };
-    let mut put_ref = make_signed_request(
-        HttpMethod::PUT,
-        "/v1/public/refs/heads/metrics",
-        ref_body,
+    let mut put_wal = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/w1",
+        seg_bytes,
         &token,
         &holder_key,
         now,
         [2u8; 16],
     );
-    put_ref
+    put_wal
         .headers_mut()
         .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
-    let Ok(resp) = app.clone().oneshot(put_ref).await;
+    let Ok(resp) = app.clone().oneshot(put_wal).await;
     assert_eq!(resp.status(), StatusCode::CREATED);
 
     for (method, uri, body) in [
@@ -2414,7 +2837,7 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
         panic!("refresh_from_store: {err}");
     }
 
-    // Verify /healthz reflects 1 pack and 1 ref.
+    // Verify /healthz reflects 1 pack and 1 WAL segment.
     let Ok(req) = Request::builder()
         .method(HttpMethod::GET)
         .uri("/healthz")
@@ -2431,7 +2854,7 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
     };
     assert_eq!(
         health,
-        serde_json::json!({"status": "ok", "packs": 1, "refs": 1})
+        serde_json::json!({"status": "ok", "packs": 1, "wal_segments": 1})
     );
 
     // Verify /metrics Prometheus exposition and all counters.
@@ -2476,7 +2899,10 @@ async fn healthz_and_metrics_endpoints_report_live_counts() {
         "{text}"
     );
     assert!(text.contains("terrane_gateway_packs_total 1\n"), "{text}");
-    assert!(text.contains("terrane_gateway_refs_total 1\n"), "{text}");
+    assert!(
+        text.contains("terrane_gateway_wal_segments_total 1\n"),
+        "{text}"
+    );
     assert!(text.contains("terrane_store_refreshes_total 1\n"), "{text}");
 }
 
@@ -2801,6 +3227,7 @@ async fn reapi_zstd_decompression_bomb_is_rejected_by_max_pack() {
         Domain::Public,
         true,
     )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -2865,7 +3292,7 @@ async fn multi_replica_surface_cas_conflict_refreshes_and_retries_cleanly() {
     let issuer_key = SigningKey::from_bytes(&[0xF3; 32]);
     let holder_key = SigningKey::from_bytes(&[0xF4; 32]);
     let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
-    let now = 1_700_070_000u64;
+    let now = SystemClock.realtime_secs();
     let token = issue_public_rw_token(&issuer_key, &holder_key, now);
     let Ok(store_bytes) = StoreRecord::new([0xF5; 16]).encode() else {
         panic!("store encode");
@@ -2875,11 +3302,22 @@ async fn multi_replica_surface_cas_conflict_refreshes_and_retries_cleanly() {
         tmp.path(),
         store_bytes.clone(),
         issuer_pub.clone(),
+        &token,
+        &holder_key,
         now,
         [0xF3; 8],
     )
     .await;
-    let replica_b = open_fs_service(tmp.path(), store_bytes, issuer_pub, now, [0xF4; 8]).await;
+    let replica_b = open_fs_service(
+        tmp.path(),
+        store_bytes,
+        issuer_pub,
+        &token,
+        &holder_key,
+        now,
+        [0xF4; 8],
+    )
+    .await;
     let app_a = build_router(replica_a);
     let app_b = build_router(replica_b);
 
@@ -3089,6 +3527,7 @@ async fn reapi_bytestream_negative_read_limit_and_multiframe_write_atomicity() {
         Domain::Public,
         true,
     )];
+    cfg.exposure_bundles = all_surface_bundles(&token, &holder_key);
     let Ok(service) = TerranedService::new(
         cfg,
         Arc::new(ManualClock::new(now, now)),
@@ -3204,4 +3643,352 @@ async fn reapi_bytestream_negative_read_limit_and_multiframe_write_atomicity() {
             .and_then(|v| v.to_str().ok()),
         Some("3")
     );
+}
+
+#[tokio::test]
+async fn gateway_provenance_endorse_recall_global_recall_selector_and_access_touches() {
+    let issuer_key = SigningKey::from_bytes(&[0x91; 32]);
+    let admin_key = SigningKey::from_bytes(&[0x92; 32]);
+    let writer_key = SigningKey::from_bytes(&[0x93; 32]);
+    let endorser_key = SigningKey::from_bytes(&[0x94; 32]);
+    let touch_key = SigningKey::from_bytes(&[0x95; 32]);
+    let issuer_pub = issuer_key.verifying_key().to_bytes().to_vec();
+    let endorser_pub = endorser_key.verifying_key().to_bytes().to_vec();
+    let now = 1_700_100_000u64;
+
+    let catalog_uuid = [0x99u8; 16];
+    let Ok(store_bytes) = StoreRecord::new(catalog_uuid).encode() else {
+        panic!("store encode");
+    };
+
+    let Some(all_pat) = Pattern::parse(b"**") else {
+        panic!("pattern");
+    };
+    let Ok(admin_token) = issue_token_ed25519(
+        &issuer_key,
+        RootBlock {
+            subject: b"admin".to_vec(),
+            grants: vec![Grant {
+                domain: Domain::Public,
+                pattern: all_pat.clone(),
+                verbs: vec![Verb::Read, Verb::Commit, Verb::Tag, Verb::Admin],
+            }],
+            expiry: now + 3600,
+            holder: admin_key.verifying_key().to_bytes().to_vec(),
+            claims: Vec::new(),
+        },
+    ) else {
+        panic!("admin token");
+    };
+
+    let Ok(writer_token) = issue_token_ed25519(
+        &issuer_key,
+        RootBlock {
+            subject: b"ci-builder".to_vec(),
+            grants: vec![Grant {
+                domain: Domain::Public,
+                pattern: all_pat.clone(),
+                verbs: vec![Verb::Read, Verb::Commit],
+            }],
+            expiry: now + 3600,
+            holder: writer_key.verifying_key().to_bytes().to_vec(),
+            claims: vec![
+                (b"env".to_vec(), b"ci".to_vec()),
+                (b"writer_id".to_vec(), b"ci1".to_vec()),
+            ],
+        },
+    ) else {
+        panic!("writer token");
+    };
+    let Ok(writer_token_id) = writer_token.id() else {
+        panic!("writer token id");
+    };
+
+    let Ok(touch_token) = issue_token_ed25519(
+        &issuer_key,
+        RootBlock {
+            subject: b"access-touch".to_vec(),
+            grants: vec![Grant {
+                domain: Domain::Public,
+                pattern: all_pat,
+                verbs: vec![Verb::Read, Verb::Commit],
+            }],
+            expiry: now + 3600,
+            holder: touch_key.verifying_key().to_bytes().to_vec(),
+            claims: vec![(b"writer_id".to_vec(), b"access-touch".to_vec())],
+        },
+    ) else {
+        panic!("touch token");
+    };
+
+    let snap_sk = SigningKey::from_bytes(&[0x96; 32]);
+    let ts_sk = SigningKey::from_bytes(&[0x97; 32]);
+    let mut cfg = TerranedConfig::new(store_bytes, vec![issuer_pub]);
+    cfg.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+    cfg.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
+    cfg.policies = vec![QuorumPolicy {
+        label_key: b"qa".to_vec(),
+        label_value: b"passed".to_vec(),
+        authorized_endorsers: vec![endorser_pub.clone()],
+        threshold: 1,
+    }];
+    cfg.access_touch_bundle = Some(make_token_bundle(&touch_token, &touch_key));
+
+    let Ok(service) = TerranedService::new(
+        cfg,
+        Arc::new(ManualClock::new(now, now)),
+        Arc::new(CounterNonceSource::new([0x99; 8], 1)),
+    ) else {
+        panic!("service");
+    };
+    seed_genesis_l1_in_service(
+        &service,
+        &catalog_uuid,
+        Domain::Public,
+        &snap_sk,
+        &ts_sk,
+        now,
+    )
+    .await;
+    let app = build_router(service.clone());
+
+    // 1. Append WAL entry from `ci-builder` carrying origin claim `env=ci`.
+    let content_id = Digest::new([0xAB; 32]);
+    let seg = build_signed_wal_segment(
+        &catalog_uuid,
+        Domain::Public,
+        b"ci1",
+        1,
+        GENESIS_HASH,
+        &writer_token,
+        &writer_key,
+        vec![WalEntry {
+            ns: b"artifacts".to_vec(),
+            key: b"release-1".to_vec(),
+            content_id,
+            metadata: b"build-meta".to_vec(),
+            attested_at: now,
+            kind: EntryKind::Live,
+        }],
+    );
+    let Ok(seg_bytes) = seg.encode() else {
+        panic!("encode seg");
+    };
+    let mut append_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/wal/ci1",
+        seg_bytes,
+        &writer_token,
+        &writer_key,
+        now,
+        [1u8; 16],
+    );
+    append_req
+        .headers_mut()
+        .insert(header::IF_NONE_MATCH, header::HeaderValue::from_static("*"));
+    let Ok(resp) = app.clone().oneshot(append_req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 2. Malformed Terrane-Selector header returns 400 Invalid.
+    let mut bad_sel_req = make_signed_request(
+        HttpMethod::GET,
+        "/v1/public/catalog/artifacts/release-1",
+        Vec::new(),
+        &admin_token,
+        &admin_key,
+        now,
+        [2u8; 16],
+    );
+    bad_sel_req.headers_mut().insert(
+        SELECTOR_HEADER,
+        header::HeaderValue::from_static("not+valid="),
+    );
+    let Ok(resp) = app.clone().oneshot(bad_sel_req).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+    // 3. Selector requiring `endorsed.qa=passed` misses before endorsement.
+    let endorsed_selector = Selector {
+        tiers: vec![Tier {
+            name: b"qa".to_vec(),
+            required_labels: vec![
+                ScopedLabel {
+                    scope: TrustScope::Origin,
+                    key: b"env".to_vec(),
+                    value: b"ci".to_vec(),
+                },
+                ScopedLabel {
+                    scope: TrustScope::Endorsed,
+                    key: b"qa".to_vec(),
+                    value: b"passed".to_vec(),
+                },
+            ],
+            priority: 1,
+            allow_fallback_on_miss: false,
+            allow_fallback_on_recall: false,
+        }],
+        required_local: Vec::new(),
+        freshness: FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    };
+    let miss_req = make_signed_request_with_selector(
+        HttpMethod::GET,
+        "/v1/public/catalog/artifacts/release-1",
+        Vec::new(),
+        &admin_token,
+        &admin_key,
+        now,
+        [3u8; 16],
+        Some(&endorsed_selector),
+    );
+    let Ok(resp) = app.clone().oneshot(miss_req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 4. Submit signed Endorsement (`qa=passed`) via POST /v1/public/provenance/endorse.
+    let mut endorsement = Endorsement {
+        target: DigestTarget {
+            catalog_id: catalog_uuid.to_vec(),
+            domain: Domain::Public,
+            ns: b"artifacts".to_vec(),
+            key: b"release-1".to_vec(),
+            content_id,
+            closure_digest: None,
+        },
+        label_key: b"qa".to_vec(),
+        label_value: b"passed".to_vec(),
+        expires_at: None,
+        endorser: endorser_pub,
+        signature: Vec::new(),
+    };
+    let Ok(pre) = endorsement.preimage() else {
+        panic!("endorsement preimage");
+    };
+    endorsement.signature = endorser_key.sign(&pre).to_bytes().to_vec();
+    let Ok(endorsement_bytes) = endorsement.encode() else {
+        panic!("encode endorsement");
+    };
+    let endorse_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/provenance/endorse",
+        endorsement_bytes,
+        &admin_token,
+        &admin_key,
+        now,
+        [4u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(endorse_req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    // 5. Selector requiring `origin.env=ci` + `endorsed.qa=passed` now succeeds AND emits an `access` LRU touch!
+    let hit_req = make_signed_request_with_selector(
+        HttpMethod::GET,
+        "/v1/public/catalog/artifacts/release-1",
+        Vec::new(),
+        &admin_token,
+        &admin_key,
+        now,
+        [5u8; 16],
+        Some(&endorsed_selector),
+    );
+    let Ok(resp) = app.clone().oneshot(hit_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let Ok(collected) = resp.into_body().collect().await else {
+        panic!("collect hit");
+    };
+    let body = collected.to_bytes();
+    let Ok(row) = decode_catalog_row(&body) else {
+        panic!("decode catalog row");
+    };
+    assert_eq!(row.content_id, content_id);
+
+    // Verify the `ns = "access"` LRU touch WAL segment was written!
+    let access_scan_req = make_signed_request(
+        HttpMethod::GET,
+        "/v1/public/catalog/access?prefix=&n=100",
+        Vec::new(),
+        &admin_token,
+        &admin_key,
+        now,
+        [6u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(access_scan_req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let Ok(collected) = resp.into_body().collect().await else {
+        panic!("collect access scan");
+    };
+    let body = collected.to_bytes();
+    let Ok((rows, _)) = decode_catalog_scan(&body) else {
+        panic!("decode access scan");
+    };
+    assert_eq!(rows.len(), 1, "expected 1 emitted access LRU touch");
+
+    // 6. Domain recall immediately hides the recalled content digest on subsequent reads!
+    let recall_entry = RecallEntry {
+        target: RecallTarget::ContentDigest(content_id),
+        reason: b"cve-test".to_vec(),
+        recalled_at: now,
+    };
+    let Ok(recall_bytes) = encode_recall_request(&recall_entry, None) else {
+        panic!("encode recall");
+    };
+    let recall_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/public/provenance/recall",
+        recall_bytes,
+        &admin_token,
+        &admin_key,
+        now,
+        [7u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(recall_req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let after_recall_req = make_signed_request_with_selector(
+        HttpMethod::GET,
+        "/v1/public/catalog/artifacts/release-1",
+        Vec::new(),
+        &admin_token,
+        &admin_key,
+        now,
+        [8u8; 16],
+        Some(&endorsed_selector),
+    );
+    let Ok(resp) = app.clone().oneshot(after_recall_req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+    // 7. Global TokenId recall immediately revokes `writer_token` on subsequent requests!
+    let global_recall = RecallEntry {
+        target: RecallTarget::TokenId {
+            id: writer_token_id,
+            token_expiry: writer_token.root.expiry,
+        },
+        reason: b"compromised-key".to_vec(),
+        recalled_at: now,
+    };
+    let Ok(global_recall_bytes) = encode_recall_request(&global_recall, Some(&writer_token.root))
+    else {
+        panic!("encode global recall");
+    };
+    let global_recall_req = make_signed_request(
+        HttpMethod::POST,
+        "/v1/provenance/recall",
+        global_recall_bytes,
+        &admin_token,
+        &admin_key,
+        now,
+        [9u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(global_recall_req).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
+    let revoked_req = make_signed_request(
+        HttpMethod::GET,
+        "/v1/public/wal/ci1",
+        Vec::new(),
+        &writer_token,
+        &writer_key,
+        now,
+        [10u8; 16],
+    );
+    let Ok(resp) = app.clone().oneshot(revoked_req).await;
+    assert_eq!(resp.status(), StatusCode::NOT_FOUND);
 }

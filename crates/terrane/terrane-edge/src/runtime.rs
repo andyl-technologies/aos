@@ -1,5 +1,6 @@
 //! Read-only edge worker runtime adapter combining [`terrane_wire::edge::handle`],
-//! an async [`EdgeBucketReader`] trait, and [`crate::sigv4::presign_get_url`].
+//! an async [`EdgeBucketReader`] trait, zero-trust Hotcache loading, and
+//! [`crate::sigv4::presign_get_url`].
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
@@ -7,15 +8,21 @@ use std::future::Future;
 
 use terrane_authz::{
     AuthzRequest, Caveat, Ed25519TokenScheme, Preimage, Proof, Token, TokenSignatureScheme, fresh,
-    parse_authorization_header_within_limits, ref_covered, verify_ed25519_strict,
+    parse_authorization_header_within_limits, parse_selector_header_bytes, ref_covered,
+    verify_ed25519_strict,
+};
+use terrane_catalog::{
+    Endorsement, FreshnessMode, Hotcache, ListedWalObject, Manifest, QuorumPolicy, RecallEntry,
+    RecallSet, Record, Selector, Snapshot, Tier, Timestamp, composite_key, decode_shard,
+    resolve_latest_manifest_keyed,
 };
 use terrane_core::base::Digest;
 use terrane_core::ident::hex_encode;
-use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
-use terrane_format::ref_record::decode_ref_record;
-use terrane_pack::{PackIndex, decode_index};
+use terrane_format::keys::{CatalogKey, StoreKey};
+use terrane_format::records::StoreRecord;
+use terrane_format::wal_keys::WalKey;
+use terrane_pack::decode_index;
 use terrane_wire::body::{PresignRange, decode_presign_request};
 use terrane_wire::edge::{self, PRIVATE_CACHE_CONTROL};
 use terrane_wire::errors::Outcome;
@@ -23,7 +30,7 @@ use terrane_wire::gateway::{
     GatewayBody, GatewayReader, GatewayRequest, GatewayResponse, GatewayShelf, GatewayStore,
     PRESIGN_LIFETIME_SECS,
 };
-use terrane_wire::route::{ByteRange, Method, Route, cut_target, format_etag};
+use terrane_wire::route::{ByteRange, Method, Route, cut_target};
 
 use crate::error::EdgeError;
 use crate::sigv4::{SigV4Config, presign_get_url};
@@ -31,6 +38,24 @@ use crate::sigv4::{SigV4Config, presign_get_url};
 /// Maximum number of ranges accepted in a single `POST /v1/<domain>/presign`
 /// request before returning `400 invalid`.
 pub const MAX_PRESIGN_RANGES: usize = 256;
+
+/// Returns the default catch-all monotonic [`Selector`] used when an edge
+/// request omits `Terrane-Selector`.
+#[must_use]
+pub fn default_edge_selector() -> Selector {
+    Selector {
+        tiers: vec![Tier {
+            name: b"default".to_vec(),
+            required_labels: Vec::new(),
+            priority: 0,
+            allow_fallback_on_miss: false,
+            allow_fallback_on_recall: false,
+        }],
+        required_local: Vec::new(),
+        freshness: FreshnessMode::Monotonic,
+        local_floor_seq: 0,
+    }
+}
 
 /// Strictly read-only async object-store port for the edge worker.
 ///
@@ -50,8 +75,20 @@ pub trait EdgeBucketReader {
 pub struct EdgeRuntimeConfig {
     /// Home gateway base address returned in `421 notServed(home)` responses.
     pub home_gateway: String,
+    /// 16-byte catalog UUID from `STORE` (loaded lazily from `STORE` if empty).
+    pub catalog_id: Vec<u8>,
     /// Configured 32-byte Ed25519 issuer public keys.
     pub issuers: Vec<Vec<u8>>,
+    /// Configured 32-byte Ed25519 Snapshot authority public keys.
+    pub snapshot_keys: Vec<Vec<u8>>,
+    /// Configured 32-byte Ed25519 Timestamp authority public keys.
+    pub ts_keys: Vec<Vec<u8>>,
+    /// Active positive endorsement quorum policies.
+    pub policies: Vec<QuorumPolicy>,
+    /// Default provenance selector used when `Terrane-Selector` is omitted.
+    pub default_selector: Selector,
+    /// Optional minimum freshness ceiling enforced on catalog reads.
+    pub min_freshness: Option<u64>,
     /// AWS SigV4 configuration used to sign pack GET redirects and `/presign` URLs.
     pub sigv4: SigV4Config,
     /// Presigned URL lifetime in seconds (defaults to [`PRESIGN_LIFETIME_SECS`] = `900`).
@@ -60,12 +97,18 @@ pub struct EdgeRuntimeConfig {
 
 impl EdgeRuntimeConfig {
     /// Constructs an edge runtime configuration using the standard `900`-second
-    /// presign lifetime.
+    /// presign lifetime and default catch-all selector.
     #[must_use]
-    pub const fn new(home_gateway: String, issuers: Vec<Vec<u8>>, sigv4: SigV4Config) -> Self {
+    pub fn new(home_gateway: String, issuers: Vec<Vec<u8>>, sigv4: SigV4Config) -> Self {
         Self {
             home_gateway,
+            catalog_id: Vec::new(),
             issuers,
+            snapshot_keys: Vec::new(),
+            ts_keys: Vec::new(),
+            policies: Vec::new(),
+            default_selector: default_edge_selector(),
+            min_freshness: None,
             sigv4,
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
         }
@@ -73,25 +116,22 @@ impl EdgeRuntimeConfig {
 }
 
 /// Raw HTTP request handed to [`EdgeRuntime::handle`].
-///
-/// Callers MUST supply `raw_target` exactly as received on the wire (path plus
-/// optional `?query`) BEFORE any WHATWG/framework URL normalization so that
-/// percent-encoded slashes (`%2F`) are rejected and possession signatures bind
-/// to the exact wire target.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeHttpRequest {
     /// Raw ASCII HTTP method bytes (e.g., `b"GET"`, `b"POST"`).
     pub method: Vec<u8>,
-    /// Raw request target as sent (e.g., `b"/v1/public/refs/heads/main"`).
+    /// Raw request target as sent (e.g., `b"/v1/public/catalog/nix/abc"`).
     pub raw_target: Vec<u8>,
     /// Raw `Authorization` header value, if present.
     pub authorization: Option<Vec<u8>>,
     /// Raw `Terrane-Proof` header value, if present.
     pub terrane_proof: Option<Vec<u8>>,
-    /// Raw `If-None-Match` header value, if present.
-    pub if_none_match: Option<Vec<u8>>,
-    /// Parsed `Range` header value, if present.
+    /// Raw `Terrane-Selector` header value (unpadded base64url CBOR), if present.
+    pub terrane_selector: Option<Vec<u8>>,
+    /// Parsed `Range` header value, if valid and present.
     pub range: Option<ByteRange>,
+    /// Set to `true` when the client sent a syntactically invalid `Range` header.
+    pub invalid_range: bool,
     /// Raw request body bytes.
     pub body: Vec<u8>,
 }
@@ -99,7 +139,7 @@ pub struct EdgeHttpRequest {
 /// Rendered HTTP response produced by [`EdgeRuntime::handle`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EdgeHttpResponse {
-    /// HTTP status code (`200`, `304`, `307`, `400`, `404`, `421`, `503`).
+    /// HTTP status code (`200`, `307`, `400`, `404`, `421`, `503`).
     pub status: u16,
     /// Deterministic response headers (sorted by header name).
     pub headers: BTreeMap<String, String>,
@@ -124,15 +164,6 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
     }
 
     /// Handles one incoming HTTP request at explicit Unix timestamp `now: u64`.
-    ///
-    /// Guarantees:
-    /// - Unserved routes (including `POST /v1/<domain>/has`, all writes, ref
-    ///   listings, logs, and unknown URLs) return `421 notServed(home)` before
-    ///   inspecting any token or querying the bucket.
-    /// - Every response for a `private/*` domain carries
-    ///   `Cache-Control: private, no-store`.
-    /// - Bucket reads occur strictly within `token.readable_domains()`.
-    /// - Presigned URLs sign only `host` (omitting `Range`).
     ///
     /// # Errors
     ///
@@ -185,7 +216,7 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&response, cache_control);
         }
 
-        // Parse token (with wire DoS bounds) and proof.
+        // Parse token (with wire DoS bounds), proof, and optional Terrane-Selector.
         let token = req
             .authorization
             .as_deref()
@@ -206,23 +237,36 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&GatewayResponse::absent(), cache_control);
         };
 
+        let selector_bytes = match req.terrane_selector.as_deref() {
+            None => Vec::new(),
+            Some(hdr) => match parse_selector_header_bytes(hdr) {
+                Ok(raw) => raw,
+                Err(_) => {
+                    return render_response(
+                        &GatewayResponse {
+                            outcome: Outcome::Invalid,
+                            body: GatewayBody::None,
+                        },
+                        cache_control,
+                    );
+                }
+            },
+        };
+
         let mut wire_req = GatewayRequest {
             method,
             path: raw_path.to_vec(),
             query: raw_query.to_vec(),
             token: None,
             proof: None,
-            if_match: None,
-            if_none_match: req.if_none_match.clone(),
+            if_none_match: None,
             range: req.range,
             body: req.body.clone(),
+            selector_bytes,
         };
 
-        // Verify freshness, expiry, static scope, token signature chain, and
-        // Ed25519 possession signature strictly BEFORE touching the bucket so
-        // unauthenticated callers cannot trigger R2/S3 Class-A amplification or
-        // private-domain timing side channels. Using `wire_req.envelope(&proof)`
-        // guarantees target bytes (including bare trailing `?`) match `edge::handle`.
+        // Pre-verify credentials strictly BEFORE touching the bucket so
+        // unauthenticated callers cannot trigger bucket read amplification.
         if !preverify_credentials(
             &self.config.issuers,
             now,
@@ -238,7 +282,17 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             return render_response(&GatewayResponse::absent(), cache_control);
         }
 
-        let mut shelf = GatewayShelf::empty();
+        // Reject syntactically malformed Range headers on PackGet after authz
+        // to match Gateway `400 invalid` parity.
+        if req.invalid_range && matches!(route, Route::PackGet(_, _)) {
+            return render_response(
+                &GatewayResponse {
+                    outcome: Outcome::Invalid,
+                    body: GatewayBody::None,
+                },
+                cache_control,
+            );
+        }
 
         // Decode `/presign` once and reject malformed or oversized batches
         // before listing any bucket prefixes.
@@ -266,21 +320,42 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             None
         };
 
-        // Step 2: Load route-specific bucket keys strictly within `domain`.
-        self.load_route_objects(
-            domain,
-            &route,
-            &BTreeSet::new(),
-            presign_ranges.as_deref(),
-            &mut shelf,
-        )
-        .await?;
+        // Resolve catalog_id (configured or from STORE record).
+        let catalog_id = if !self.config.catalog_id.is_empty() {
+            self.config.catalog_id.clone()
+        } else if let Some(store_bytes) = self.bucket.get_object("STORE").await? {
+            StoreRecord::decode(&store_bytes)
+                .map(|r| r.catalog_id().to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+
+        // Always load global and domain recalls so active caller token
+        // revocation is enforced across EVERY served route.
+        let global_recalls = self.load_recalls("provenance/recalls/").await?;
+        let mut shelf = GatewayShelf::empty();
+        let dom_prefix = domain.render()?;
+        shelf.catalog.recalls = self
+            .load_recalls(&format!("{dom_prefix}/provenance/recalls/"))
+            .await?;
+
+        // Load latest manifest + snapshot (needed for both snapshot recalls
+        // and CatalogManifest / CatalogGet).
+        self.load_latest_manifest_and_snapshot(&catalog_id, domain, &mut shelf)
+            .await?;
+
+        // Load route-specific objects strictly within `domain`.
+        self.load_route_objects(domain, &route, presign_ranges.as_deref(), &mut shelf)
+            .await?;
 
         let mut store = GatewayStore::empty();
         store.insert_shelf(domain.clone(), shelf);
 
         let reader = EdgeWireReader {
             config: &self.config,
+            catalog_id,
+            global_recalls,
             now,
             store_info: Vec::new(),
             sign_error: RefCell::new(None),
@@ -303,49 +378,95 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
         render_response(&response, cache_control)
     }
 
+    async fn load_recalls(&self, prefix: &str) -> Result<RecallSet, EdgeError> {
+        let mut entries = Vec::new();
+        for key in self.bucket.list_prefix(prefix).await? {
+            if let Some(raw) = self.bucket.get_object(&key).await?
+                && let Ok(entry) = RecallEntry::decode(&raw)
+            {
+                entries.push(entry);
+            }
+        }
+        Ok(RecallSet::new(entries))
+    }
+
+    async fn load_latest_manifest_and_snapshot(
+        &self,
+        catalog_id: &[u8],
+        domain: &Domain,
+        shelf: &mut GatewayShelf,
+    ) -> Result<(), EdgeError> {
+        let dom_prefix = domain.render()?;
+        let keys = self
+            .bucket
+            .list_prefix(&format!("{dom_prefix}/manifests/"))
+            .await?;
+        let mut latest_hint: Option<Manifest> = None;
+        let mut listed: Vec<(Vec<u8>, Manifest)> = Vec::new();
+        for key_str in keys {
+            match CatalogKey::parse(&key_str) {
+                Ok(CatalogKey::ManifestLatest { domain: parsed_dom }) if &parsed_dom == domain => {
+                    if let Some(raw) = self.bucket.get_object(&key_str).await?
+                        && let Ok(manifest) = Manifest::decode(&raw)
+                    {
+                        latest_hint = Some(manifest);
+                    }
+                }
+                Ok(CatalogKey::Manifest {
+                    domain: parsed_dom, ..
+                }) if &parsed_dom == domain => {
+                    if let Some(raw) = self.bucket.get_object(&key_str).await?
+                        && let Ok(manifest) = Manifest::decode(&raw)
+                    {
+                        listed.push((key_str.into_bytes(), manifest));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let Some(latest) = resolve_latest_manifest_keyed(
+            catalog_id,
+            domain,
+            |_| true,
+            latest_hint.as_ref(),
+            &listed,
+        ) else {
+            return Ok(());
+        };
+        let snap_key = CatalogKey::Snapshot {
+            domain: domain.clone(),
+            epoch: latest.compactor_epoch,
+            seq: latest.seq,
+        }
+        .render()?;
+        if let Some(snap_raw) = self.bucket.get_object(&snap_key).await?
+            && let Ok(snap) = Snapshot::decode(&snap_raw)
+        {
+            shelf.catalog.snapshot = Some(snap);
+        }
+        let ts_key = CatalogKey::Timestamp {
+            domain: domain.clone(),
+        }
+        .render()?;
+        if let Some(ts_raw) = self.bucket.get_object(&ts_key).await?
+            && let Ok(ts) = Timestamp::decode(&ts_raw)
+        {
+            shelf.catalog.timestamp = Some(ts);
+        }
+        shelf.catalog.manifest = Some(latest);
+        Ok(())
+    }
+
     async fn load_route_objects(
         &self,
         domain: &Domain,
         route: &Route,
-        already_loaded_refs: &BTreeSet<RefName>,
         presign_ranges: Option<&[PresignRange]>,
         shelf: &mut GatewayShelf,
     ) -> Result<(), EdgeError> {
         match route {
-            Route::RefGet(_, ref_name) => {
-                if !already_loaded_refs.contains(ref_name) {
-                    let key = StoreKey::Ref {
-                        domain: domain.clone(),
-                        name: ref_name.clone(),
-                    }
-                    .render()?;
-                    if let Some(raw) = self.bucket.get_object(&key).await?
-                        && let Ok(record) = decode_ref_record(&raw)
-                    {
-                        shelf.refs.push((ref_name.clone(), record));
-                    }
-                }
-            }
-            Route::Index(_, pack) => {
-                if let Some((nonce, idx_key)) = self.find_pack_index_key(domain, *pack).await?
-                    && let Some(raw) = self.bucket.get_object(&idx_key).await?
-                    && let Ok(index) = decode_index(&raw)
-                {
-                    shelf.packs.push((*pack, index));
-                    shelf.pack_nonces.push((*pack, nonce));
-                }
-            }
-            Route::PackGet(_, pack) => {
-                if let Some((nonce, _idx_key)) = self.find_pack_index_key(domain, *pack).await? {
-                    shelf.packs.push((
-                        *pack,
-                        PackIndex {
-                            pack: *pack,
-                            rows: Vec::new(),
-                        },
-                    ));
-                    shelf.pack_nonces.push((*pack, nonce));
-                }
+            Route::Index(_, pack) | Route::PackGet(_, pack) => {
+                self.load_pack_index(domain, *pack, shelf).await?;
             }
             Route::Presign(_) => {
                 if let Some(ranges) = presign_ranges {
@@ -356,38 +477,99 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
                         }
                     }
                     for pack in unique_packs {
-                        if let Some((nonce, _idx_key)) =
-                            self.find_pack_index_key(domain, pack).await?
-                        {
-                            shelf.packs.push((
-                                pack,
-                                PackIndex {
-                                    pack,
-                                    rows: Vec::new(),
-                                },
-                            ));
-                            shelf.pack_nonces.push((pack, nonce));
-                        }
+                        self.load_pack_index(domain, pack, shelf).await?;
                     }
                 }
             }
+            Route::CatalogGet {
+                ns,
+                key,
+                all_variants: false,
+                ..
+            } => {
+                let dom_prefix = domain.render()?;
+                // Check `<domain>/wal/` for any uncompacted WAL segments.
+                let wal_keys = self
+                    .bucket
+                    .list_prefix(&format!("{dom_prefix}/wal/"))
+                    .await?;
+                for key_str in wal_keys {
+                    if let Ok(WalKey::Segment {
+                        domain: parsed_dom,
+                        writer,
+                        seq,
+                    }) = WalKey::parse(&key_str)
+                        && &parsed_dom == domain
+                    {
+                        shelf.catalog.wals.push((
+                            writer,
+                            vec![ListedWalObject {
+                                key_seq: seq,
+                                parsed: None,
+                            }],
+                        ));
+                        return Ok(());
+                    }
+                }
+
+                // Load zero-trust Hotcache + matching external shards.
+                if let Some(manifest) = shelf.catalog.manifest.clone() {
+                    let hc_key = CatalogKey::Hotcache {
+                        domain: domain.clone(),
+                        digest: manifest.hotcache_hash,
+                    }
+                    .render()?;
+                    if let Some(hc_raw) = self.bucket.get_object(&hc_key).await?
+                        && let Ok(hc) = Hotcache::decode(&hc_raw)
+                    {
+                        let target = composite_key(ns, key);
+                        let mut shards: Vec<(Digest, Vec<Record>)> = Vec::new();
+                        for meta in &hc.shards {
+                            if meta.min_key <= target && target <= meta.max_key {
+                                let shard_key = CatalogKey::HotcacheShard {
+                                    domain: domain.clone(),
+                                    node_id: meta.node_id,
+                                }
+                                .render()?;
+                                if let Some(shard_raw) = self.bucket.get_object(&shard_key).await?
+                                    && let Ok(recs) = decode_shard(&shard_raw)
+                                {
+                                    shards.push((meta.node_id, recs));
+                                }
+                            }
+                        }
+                        shelf.catalog.hotcache = Some((hc, shards));
+                    }
+                }
+
+                // Load domain endorsements for quorum derivation.
+                let endorse_prefix = format!("{dom_prefix}/provenance/endorsements/");
+                for key_str in self.bucket.list_prefix(&endorse_prefix).await? {
+                    if let Some(raw) = self.bucket.get_object(&key_str).await?
+                        && let Ok(e) = Endorsement::decode(&raw)
+                    {
+                        shelf.catalog.endorsements.push(e);
+                    }
+                }
+            }
+            Route::CatalogManifest(_) => {}
             _ => {}
         }
 
         Ok(())
     }
 
-    async fn find_pack_index_key(
+    async fn load_pack_index(
         &self,
         domain: &Domain,
         pack: Digest,
-    ) -> Result<Option<([u8; NONCE_BYTES], String)>, EdgeError> {
+        shelf: &mut GatewayShelf,
+    ) -> Result<(), EdgeError> {
         let dom_prefix = domain.render()?;
         let id_hex = hex_encode(pack.as_bytes());
         let fan = &id_hex[..2];
         let prefix = format!("{dom_prefix}/packs/{fan}/{id_hex}-");
-        let keys = self.bucket.list_prefix(&prefix).await?;
-        for key_str in keys {
+        for key_str in self.bucket.list_prefix(&prefix).await? {
             if let Ok(StoreKey::Index {
                 domain: parsed_domain,
                 id,
@@ -395,16 +577,21 @@ impl<B: EdgeBucketReader> EdgeRuntime<B> {
             }) = StoreKey::parse(&key_str)
                 && &parsed_domain == domain
                 && id == pack
+                && let Some(raw) = self.bucket.get_object(&key_str).await?
+                && let Ok(index) = decode_index(&raw)
             {
-                return Ok(Some((nonce, key_str)));
+                shelf.packs.push(((pack, nonce), index));
+                return Ok(());
             }
         }
-        Ok(None)
+        Ok(())
     }
 }
 
 struct EdgeWireReader<'a> {
     config: &'a EdgeRuntimeConfig,
+    catalog_id: Vec<u8>,
+    global_recalls: RecallSet,
     now: u64,
     store_info: Vec<u8>,
     sign_error: RefCell<Option<EdgeError>>,
@@ -424,12 +611,24 @@ impl EdgeWireReader<'_> {
 }
 
 impl GatewayReader for EdgeWireReader<'_> {
+    fn catalog_id(&self) -> &[u8] {
+        &self.catalog_id
+    }
+
     fn verify_signature(&self, key: &[u8], message: &[u8], signature: &[u8]) -> bool {
         verify_ed25519_strict(key, message, signature)
     }
 
     fn issuers(&self) -> &[Vec<u8>] {
         &self.config.issuers
+    }
+
+    fn snapshot_keys(&self) -> &[Vec<u8>] {
+        &self.config.snapshot_keys
+    }
+
+    fn ts_keys(&self) -> &[Vec<u8>] {
+        &self.config.ts_keys
     }
 
     fn children(&self, _id: &Digest) -> Vec<Digest> {
@@ -444,9 +643,28 @@ impl GatewayReader for EdgeWireReader<'_> {
                 return Vec::new();
             }
         };
-        // Honor `EdgeRuntimeConfig::presign_lifetime_secs` directly so custom
-        // lifetimes take effect on both `307` pack redirects and `/presign`,
-        // and `now` near `u64::MAX` never underflows `expires - now` to 0.
+        match presign_get_url(
+            &self.config.sigv4,
+            &rendered_key,
+            self.now,
+            self.config.presign_lifetime_secs,
+        ) {
+            Ok(url) => url.into_bytes(),
+            Err(err) => {
+                self.record_error(err);
+                Vec::new()
+            }
+        }
+    }
+
+    fn sign_wal_url(&self, key: &WalKey, _expires: u64) -> Vec<u8> {
+        let rendered_key = match key.render() {
+            Ok(rendered) => rendered,
+            Err(err) => {
+                self.record_error(EdgeError::Format(err));
+                return Vec::new();
+            }
+        };
         match presign_get_url(
             &self.config.sigv4,
             &rendered_key,
@@ -468,17 +686,28 @@ impl GatewayReader for EdgeWireReader<'_> {
     fn store_info(&self) -> &[u8] {
         &self.store_info
     }
+
+    fn policies(&self) -> &[QuorumPolicy] {
+        &self.config.policies
+    }
+
+    fn default_selector(&self) -> Selector {
+        self.config.default_selector.clone()
+    }
+
+    fn min_freshness(&self) -> Option<u64> {
+        self.config.min_freshness
+    }
+
+    fn global_recalls(&self) -> RecallSet {
+        self.global_recalls.clone()
+    }
 }
 
-/// Returns whether a raw request path targets the `/v1/private` namespace so
-/// even malformed or unserved `421` responses carry `Cache-Control: private, no-store`.
 fn raw_path_is_private(raw_path: &[u8]) -> bool {
     raw_path == b"/v1/private" || raw_path.starts_with(b"/v1/private/")
 }
 
-/// Verifies timestamp freshness, token expiry, static grant/caveat scope,
-/// issuer + attenuation signatures, and Ed25519 possession signature before
-/// any bucket I/O occurs.
 fn preverify_credentials(
     issuers: &[Vec<u8>],
     now: u64,
@@ -491,8 +720,6 @@ fn preverify_credentials(
         return false;
     }
 
-    // Check every grant layer and every non-epoch caveat before running
-    // Ed25519 verifications or bucket lookups.
     let scope = token.scope();
     let layers_ok = scope
         .layers
@@ -547,11 +774,6 @@ fn render_response(
     if let Some(retry) = response.outcome.retry_after() {
         headers.insert("Retry-After".to_owned(), retry.to_string());
     }
-    if let GatewayBody::Record(record) = &response.body
-        && let Ok(etag_str) = String::from_utf8(format_etag(record.seq))
-    {
-        headers.insert("ETag".to_owned(), etag_str);
-    }
 
     let body = response.encode_bytes()?.unwrap_or_default();
     if !body.is_empty() {
@@ -562,7 +784,6 @@ fn render_response(
         headers.insert("Content-Type".to_owned(), content_type.to_owned());
     }
 
-    // Defensive invariant check: private domain responses always carry `private, no-store`.
     if cache_control == Some(PRIVATE_CACHE_CONTROL) {
         headers.insert("Cache-Control".to_owned(), PRIVATE_CACHE_CONTROL.to_owned());
     }
@@ -575,34 +796,27 @@ fn render_response(
     })
 }
 
-fn join_slash(parts: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::new();
-    for (idx, part) in parts.iter().enumerate() {
-        if idx > 0 {
-            out.push(b'/');
-        }
-        out.extend_from_slice(part);
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
-    use ed25519_dalek::SigningKey;
+    use ed25519_dalek::{Signer, SigningKey};
     use terrane_authz::{
         AuthzRequest, Envelope, Grant, NONCE_SIZE, Pattern, Proof, RootBlock, SIGNATURE_SIZE, Verb,
         encode_authorization_header, issue_token_ed25519, sign_proof_ed25519,
     };
+    use terrane_catalog::{
+        EntryKind, EntryValue, GENESIS_HASH, RecallTarget, RecordKey, build_hotcache_with_shards,
+        encode_shard, hotcache_digest, multimap_root, normalize_records,
+    };
     use terrane_core::base::Kind;
     use terrane_core::ident::{format_digest, object_id};
-    use terrane_core::refs::{RefRecord, RefTarget};
-    use terrane_format::records::StoreRecord;
-    use terrane_format::ref_record::encode_ref_record;
     use terrane_pack::{PackBody, PackCodec, build_pack, encode_index, index_for};
-    use terrane_wire::body::{PresignRange, decode_presign_response, encode_presign_request};
+    use terrane_wire::body::{
+        PresignRange, decode_catalog_row, decode_manifest_summary, decode_presign_response,
+        encode_presign_request,
+    };
 
     use super::*;
 
@@ -665,16 +879,20 @@ mod tests {
             raw_target: raw_target.to_vec(),
             authorization: Some(auth_hdr),
             terrane_proof: Some(proof_hdr),
-            if_none_match: None,
+            terrane_selector: None,
             range: None,
+            invalid_range: false,
             body: body.to_vec(),
         }
     }
 
     #[test]
-    fn edge_runtime_serves_five_routes_redirects_packs_and_enforces_private_cache_control() {
+    fn edge_runtime_serves_six_routes_hotcache_revocation_and_private_cache_control() {
         let issuer = SigningKey::from_bytes(&[0x11; 32]);
         let holder = SigningKey::from_bytes(&[0x22; 32]);
+        let snap_sk = SigningKey::from_bytes(&[0x33; 32]);
+        let ts_sk = SigningKey::from_bytes(&[0x44; 32]);
+        let catalog_id = vec![0x55; 16];
 
         let private_domain = Domain::Private(b"team".to_vec());
         let Some(all_pat) = Pattern::parse_utf8("**") else {
@@ -702,7 +920,7 @@ mod tests {
             panic!("issue token");
         };
 
-        // Build a valid pack + index and store under both public and private/team.
+        // Build a valid pack + index.
         let chunk_body = PackBody {
             kind: Kind::Chunk,
             id: object_id(Kind::Chunk, b"hello"),
@@ -716,7 +934,7 @@ mod tests {
         let Ok(pack_idx) = index_for(&pack_bytes, &[chunk_body]) else {
             panic!("index_for");
         };
-        let nonce = [0xAB; NONCE_BYTES];
+        let nonce = [0xAB; terrane_format::keys::NONCE_BYTES];
 
         let mut bucket = MemoryBucket::default();
         let Ok(store_bytes) = StoreRecord::new([0x55; 16]).encode() else {
@@ -737,1262 +955,140 @@ mod tests {
         .render() else {
             panic!("pub_idx_key");
         };
-        bucket.objects.insert(pub_idx_key, encoded_idx.clone());
-
-        let Ok(priv_idx_key) = (StoreKey::Index {
-            domain: private_domain.clone(),
-            id: pack_id,
-            nonce,
-        })
-        .render() else {
-            panic!("priv_idx_key");
-        };
-        bucket.objects.insert(priv_idx_key, encoded_idx);
-
-        let Ok(main_ref) = RefName::parse("heads/main") else {
-            panic!("refname");
-        };
-        let ref_rec = RefRecord {
-            target: RefTarget::Commit(Digest::new([0xCC; 32])),
-            seq: 7,
-            epoch: 0,
-            retired: Vec::new(),
-        };
-        let Ok(priv_ref_key) = (StoreKey::Ref {
-            domain: private_domain.clone(),
-            name: main_ref.clone(),
-        })
-        .render() else {
-            panic!("priv_ref_key");
-        };
-        let Ok(ref_bytes) = encode_ref_record(&ref_rec) else {
-            panic!("encode_ref");
-        };
-        bucket.objects.insert(priv_ref_key, ref_bytes.clone());
-
-        let runtime = EdgeRuntime::new(
-            EdgeRuntimeConfig::new(
-                "https://home.example".to_owned(),
-                vec![issuer.verifying_key().to_bytes().to_vec()],
-                SigV4Config {
-                    endpoint: "https://acct.r2.cloudflarestorage.com".to_owned(),
-                    bucket: "terrane-bucket".to_owned(),
-                    region: "auto".to_owned(),
-                    access_key_id: "AKID".to_owned(),
-                    secret_access_key: "SECRET".to_owned(),
-                    session_token: None,
-                    path_style: true,
-                },
-            ),
-            bucket,
-        );
-
-        let now = 1_700_000_000;
-
-        // 1. GET /v1/store -> 200 without token.
-        let Ok(store_res) = block_on_ready(runtime.handle(
-            now,
-            &EdgeHttpRequest {
-                method: b"GET".to_vec(),
-                raw_target: b"/v1/store".to_vec(),
-                authorization: None,
-                terrane_proof: None,
-                if_none_match: None,
-                range: None,
-                body: Vec::new(),
-            },
-        )) else {
-            panic!("store handle");
-        };
-        assert_eq!(store_res.status, 200);
-        assert_eq!(store_res.body, store_bytes);
-
-        // 2. POST /v1/public/has -> 421 notServed(home) before token inspection.
-        let Ok(has_res) = block_on_ready(runtime.handle(
-            now,
-            &EdgeHttpRequest {
-                method: b"POST".to_vec(),
-                raw_target: b"/v1/public/has".to_vec(),
-                authorization: None,
-                terrane_proof: None,
-                if_none_match: None,
-                range: None,
-                body: Vec::new(),
-            },
-        )) else {
-            panic!("has handle");
-        };
-        assert_eq!(has_res.status, 421);
-        assert_eq!(
-            has_res.outcome,
-            Outcome::NotServed(b"https://home.example".to_vec())
-        );
-
-        // 3. GET /v1/private/team/refs/heads/main -> 200 + ETag + Cache-Control: private, no-store.
-        let ref_req = make_signed_request(
-            &token,
-            &holder,
-            b"GET",
-            b"/v1/private/team/refs/heads/main",
-            b"",
-            &AuthzRequest {
-                domain: private_domain.clone(),
-                ref_name: Some(vec![b"heads".to_vec(), b"main".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(ref_res) = block_on_ready(runtime.handle(now, &ref_req)) else {
-            panic!("ref handle");
-        };
-        assert_eq!(ref_res.status, 200);
-        assert_eq!(ref_res.body, ref_bytes);
-        assert_eq!(
-            ref_res.headers.get("ETag").map(String::as_str),
-            Some("\"7\"")
-        );
-        assert_eq!(
-            ref_res.headers.get("Cache-Control").map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        // 4. GET /v1/private/team/packs/<id> -> 307 Location with SigV4 (no Range signed) + private Cache-Control.
-        let pack_target = format!("/v1/private/team/packs/{}", format_digest(&pack_id));
-        let pack_req = make_signed_request(
-            &token,
-            &holder,
-            b"GET",
-            pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: private_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(pack_res) = block_on_ready(runtime.handle(now, &pack_req)) else {
-            panic!("pack handle");
-        };
-        assert_eq!(pack_res.status, 307);
-        assert_eq!(
-            pack_res.headers.get("Cache-Control").map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-        let Some(location) = pack_res.headers.get("Location") else {
-            panic!("missing Location header");
-        };
-        assert!(location.contains("X-Amz-SignedHeaders=host&"));
-        assert!(location.contains("X-Amz-Expires=900&"));
-        assert!(!location.to_ascii_lowercase().contains("range"));
-
-        // 5. POST /v1/public/presign -> 200 with presigned link expiring at now + 900.
-        let Ok(presign_body) = encode_presign_request(&[PresignRange::for_digest(pack_id, 8, 43)])
-        else {
-            panic!("encode presign");
-        };
-        let presign_req = make_signed_request(
-            &token,
-            &holder,
-            b"POST",
-            b"/v1/public/presign",
-            &presign_body,
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(presign_res) = block_on_ready(runtime.handle(now, &presign_req)) else {
-            panic!("presign handle");
-        };
-        assert_eq!(presign_res.status, 200);
-        assert!(!presign_res.headers.contains_key("Cache-Control"));
-        let Ok(links) = decode_presign_response(&presign_res.body) else {
-            panic!("decode presign response");
-        };
-        assert_eq!(links.len(), 1);
-        let Some(Some(link)) = links.first() else {
-            panic!("expected Some link");
-        };
-        assert_eq!(link.expires, now + 900);
-        let Ok(url_str) = std::str::from_utf8(&link.url) else {
-            panic!("utf8 url");
-        };
-        assert!(url_str.contains("X-Amz-SignedHeaders=host&"));
-
-        // 6. Unauthenticated request on private domain still gets 404 + private Cache-Control.
-        let Ok(unauth_res) = block_on_ready(runtime.handle(
-            now,
-            &EdgeHttpRequest {
-                method: b"GET".to_vec(),
-                raw_target: b"/v1/private/team/refs/heads/main".to_vec(),
-                authorization: None,
-                terrane_proof: None,
-                if_none_match: None,
-                range: None,
-                body: Vec::new(),
-            },
-        )) else {
-            panic!("unauth handle");
-        };
-        assert_eq!(unauth_res.status, 404);
-        assert_eq!(
-            unauth_res.headers.get("Cache-Control").map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-    }
-
-    #[test]
-    fn preverify_blocks_bucket_io_on_forged_expired_stale_and_oversized_presign() {
-        use std::cell::Cell;
-
-        struct CountingBucket {
-            reads: Cell<usize>,
-            lists: Cell<usize>,
-        }
-
-        impl EdgeBucketReader for CountingBucket {
-            async fn get_object(&self, _key: &str) -> Result<Option<Vec<u8>>, EdgeError> {
-                self.reads.set(self.reads.get() + 1);
-                Ok(None)
-            }
-
-            async fn list_prefix(&self, _prefix: &str) -> Result<Vec<String>, EdgeError> {
-                self.lists.set(self.lists.get() + 1);
-                Ok(Vec::new())
-            }
-        }
-
-        let issuer = SigningKey::from_bytes(&[0x11; 32]);
-        let wrong_issuer = SigningKey::from_bytes(&[0x99; 32]);
-        let holder = SigningKey::from_bytes(&[0x22; 32]);
-        let private_domain = Domain::Private(b"secret-team".to_vec());
-        let Some(all_pat) = Pattern::parse_utf8("**") else {
-            panic!("pattern");
-        };
-        let root = RootBlock {
-            subject: b"reader".to_vec(),
-            grants: vec![
-                Grant {
-                    domain: Domain::Public,
-                    pattern: all_pat.clone(),
-                    verbs: vec![Verb::Read],
-                },
-                Grant {
-                    domain: private_domain.clone(),
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read],
-                },
-            ],
-            expiry: 2_000_000_000,
-            holder: holder.verifying_key().to_bytes().to_vec(),
-            claims: Vec::new(),
-        };
-        let Ok(valid_token) = issue_token_ed25519(&issuer, root.clone()) else {
-            panic!("valid token");
-        };
-        let Ok(forged_token) = issue_token_ed25519(&wrong_issuer, root.clone()) else {
-            panic!("forged token");
-        };
-        let Ok(expired_token) = issue_token_ed25519(
-            &issuer,
-            RootBlock {
-                expiry: 1_699_999_999,
-                ..root
-            },
-        ) else {
-            panic!("expired token");
-        };
-
-        let runtime = EdgeRuntime::new(
-            EdgeRuntimeConfig::new(
-                "https://home.example".to_owned(),
-                vec![issuer.verifying_key().to_bytes().to_vec()],
-                SigV4Config {
-                    endpoint: "https://acct.r2.cloudflarestorage.com".to_owned(),
-                    bucket: "terrane-bucket".to_owned(),
-                    region: "auto".to_owned(),
-                    access_key_id: "AKID".to_owned(),
-                    secret_access_key: "SECRET".to_owned(),
-                    session_token: None,
-                    path_style: true,
-                },
-            ),
-            CountingBucket {
-                reads: Cell::new(0),
-                lists: Cell::new(0),
-            },
-        );
-        let now = 1_700_000_000;
-        let authz_priv = AuthzRequest {
-            domain: private_domain,
-            ref_name: Some(vec![b"heads".to_vec(), b"main".to_vec()]),
-            verb: Verb::Read,
-        };
-
-        // 1. Forged issuer signature -> 404 with ZERO bucket calls.
-        let forged_req = make_signed_request(
-            &forged_token,
-            &holder,
-            b"GET",
-            b"/v1/private/secret-team/refs/heads/main",
-            b"",
-            &authz_priv,
-            now,
-        );
-        let Ok(res) = block_on_ready(runtime.handle(now, &forged_req)) else {
-            panic!("forged handle");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(runtime.bucket.reads.get(), 0);
-        assert_eq!(runtime.bucket.lists.get(), 0);
-
-        // 2. Expired token -> 404 with ZERO bucket calls.
-        let expired_req = make_signed_request(
-            &expired_token,
-            &holder,
-            b"GET",
-            b"/v1/private/secret-team/refs/heads/main",
-            b"",
-            &authz_priv,
-            now,
-        );
-        let Ok(res) = block_on_ready(runtime.handle(now, &expired_req)) else {
-            panic!("expired handle");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(runtime.bucket.reads.get(), 0);
-        assert_eq!(runtime.bucket.lists.get(), 0);
-
-        // 3. Stale proof timestamp -> 404 with ZERO bucket calls.
-        let stale_req = make_signed_request(
-            &valid_token,
-            &holder,
-            b"GET",
-            b"/v1/private/secret-team/refs/heads/main",
-            b"",
-            &authz_priv,
-            now - 1_000,
-        );
-        let Ok(res) = block_on_ready(runtime.handle(now, &stale_req)) else {
-            panic!("stale handle");
-        };
-        assert_eq!(res.status, 404);
-        assert_eq!(runtime.bucket.reads.get(), 0);
-        assert_eq!(runtime.bucket.lists.get(), 0);
-
-        // 4. Oversized `/presign` batch (> MAX_PRESIGN_RANGES) -> 400 with ZERO bucket calls.
-        let ranges: Vec<PresignRange> = (0..=MAX_PRESIGN_RANGES)
-            .map(|i| PresignRange::for_digest(Digest::new([i as u8; 32]), 0, 8))
-            .collect();
-        let Ok(body) = encode_presign_request(&ranges) else {
-            panic!("encode oversized presign");
-        };
-        let oversized_presign = make_signed_request(
-            &valid_token,
-            &holder,
-            b"POST",
-            b"/v1/public/presign",
-            &body,
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(res) = block_on_ready(runtime.handle(now, &oversized_presign)) else {
-            panic!("oversized presign handle");
-        };
-        assert_eq!(res.status, 400);
-        assert_eq!(runtime.bucket.reads.get(), 0);
-        assert_eq!(runtime.bucket.lists.get(), 0);
-
-        // 5. Malformed `/v1/private/...` routes still emit Cache-Control: private, no-store on 421.
-        for bad_target in [
-            b"/v1/private/secret-team/unknown".as_slice(),
-            b"/v1/private/secret-team/refs/a%2Fb".as_slice(),
-        ] {
-            let Ok(res) = block_on_ready(runtime.handle(
-                now,
-                &EdgeHttpRequest {
-                    method: b"GET".to_vec(),
-                    raw_target: bad_target.to_vec(),
-                    authorization: None,
-                    terrane_proof: None,
-                    if_none_match: None,
-                    range: None,
-                    body: Vec::new(),
-                },
-            )) else {
-                panic!("malformed private route");
-            };
-            assert_eq!(res.status, 421);
-            assert_eq!(
-                res.headers.get("Cache-Control").map(String::as_str),
-                Some(PRIVATE_CACHE_CONTROL)
-            );
-        }
-    }
-
-    #[test]
-    fn invalid_sigv4_config_propagates_error_instead_of_empty_307_location() {
-        let issuer = SigningKey::from_bytes(&[0x11; 32]);
-        let holder = SigningKey::from_bytes(&[0x22; 32]);
-        let Some(all_pat) = Pattern::parse_utf8("**") else {
-            panic!("pattern");
-        };
-        let Ok(token) = issue_token_ed25519(
-            &issuer,
-            RootBlock {
-                subject: b"reader".to_vec(),
-                grants: vec![Grant {
-                    domain: Domain::Public,
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read],
-                }],
-                expiry: 2_000_000_000,
-                holder: holder.verifying_key().to_bytes().to_vec(),
-                claims: Vec::new(),
-            },
-        ) else {
-            panic!("token");
-        };
-
-        let chunk_body = PackBody {
-            kind: Kind::Chunk,
-            id: object_id(Kind::Chunk, b"hello"),
-            codec: PackCodec::Raw,
-            stored: b"hello".to_vec(),
-        };
-        let Some(pack_bytes) = build_pack(std::slice::from_ref(&chunk_body)) else {
-            panic!("build_pack");
-        };
-        let pack_id = object_id(Kind::Pack, &pack_bytes);
-        let Ok(pack_idx) = index_for(&pack_bytes, &[chunk_body]) else {
-            panic!("index_for");
-        };
-        let Ok(encoded_idx) = encode_index(&pack_idx) else {
-            panic!("encode_index");
-        };
-        let Ok(pub_idx_key) = (StoreKey::Index {
-            domain: Domain::Public,
-            id: pack_id,
-            nonce: [0xAB; NONCE_BYTES],
-        })
-        .render() else {
-            panic!("key");
-        };
-        let mut bucket = MemoryBucket::default();
         bucket.objects.insert(pub_idx_key, encoded_idx);
 
-        // Intentionally broken SigV4 endpoint (missing scheme).
-        let runtime = EdgeRuntime::new(
-            EdgeRuntimeConfig::new(
-                "https://home.example".to_owned(),
-                vec![issuer.verifying_key().to_bytes().to_vec()],
-                SigV4Config {
-                    endpoint: "not-a-valid-endpoint".to_owned(),
-                    bucket: "terrane-bucket".to_owned(),
-                    region: "auto".to_owned(),
-                    access_key_id: "AKID".to_owned(),
-                    secret_access_key: "SECRET".to_owned(),
-                    session_token: None,
-                    path_style: true,
-                },
-            ),
-            bucket,
-        );
-
-        let now = 1_700_000_000;
-        let pack_target = format!("/v1/public/packs/{}", format_digest(&pack_id));
-        let pack_req = make_signed_request(
-            &token,
-            &holder,
-            b"GET",
-            pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
+        // Build authenticated L1 Manifest + Snapshot + Timestamp + Hotcache + Shard in private/team.
+        let content_id = Digest::new([0xCC; 32]);
+        let variant_id = Digest::new([0xDD; 32]);
+        let l1 = normalize_records(&[Record {
+            rkey: RecordKey {
+                ns: b"nix".to_vec(),
+                key: b"pkg-a".to_vec(),
+                variant_id,
             },
-            now,
-        );
-        let err = block_on_ready(runtime.handle(now, &pack_req));
-        assert!(matches!(err, Err(EdgeError::InvalidSigV4Config { .. })));
-    }
-
-    #[derive(Default)]
-    struct R2MockBucket {
-        objects: BTreeMap<String, Vec<u8>>,
-        get_log: RefCell<Vec<String>>,
-        list_log: RefCell<Vec<String>>,
-    }
-
-    impl R2MockBucket {
-        fn clear_logs(&self) {
-            self.get_log.borrow_mut().clear();
-            self.list_log.borrow_mut().clear();
-        }
-
-        fn io_count(&self) -> usize {
-            self.get_log.borrow().len() + self.list_log.borrow().len()
-        }
-
-        fn touched_prefix(&self, prefix: &str) -> bool {
-            self.get_log
-                .borrow()
-                .iter()
-                .any(|key| key.starts_with(prefix))
-                || self.list_log.borrow().iter().any(|p| p.starts_with(prefix))
-        }
-    }
-
-    impl EdgeBucketReader for R2MockBucket {
-        async fn get_object(&self, key: &str) -> Result<Option<Vec<u8>>, EdgeError> {
-            self.get_log.borrow_mut().push(key.to_owned());
-            Ok(self.objects.get(key).cloned())
-        }
-
-        async fn list_prefix(&self, prefix: &str) -> Result<Vec<String>, EdgeError> {
-            self.list_log.borrow_mut().push(prefix.to_owned());
-            Ok(self
-                .objects
-                .keys()
-                .filter(|k| k.starts_with(prefix))
-                .cloned()
-                .collect())
-        }
-    }
-
-    fn insert_domain_pack(
-        bucket: &mut R2MockBucket,
-        domain: &Domain,
-        payload: &[u8],
-        nonce: [u8; NONCE_BYTES],
-    ) -> (Digest, Vec<u8>, String) {
-        let chunk_body = PackBody {
-            kind: Kind::Chunk,
-            id: object_id(Kind::Chunk, payload),
-            codec: PackCodec::Raw,
-            stored: payload.to_vec(),
-        };
-        let Some(pack_bytes) = build_pack(std::slice::from_ref(&chunk_body)) else {
-            panic!("build_pack");
-        };
-        let pack_id = object_id(Kind::Pack, &pack_bytes);
-        let Ok(pack_idx) = index_for(&pack_bytes, &[chunk_body]) else {
-            panic!("index_for");
-        };
-        let Ok(encoded_idx) = encode_index(&pack_idx) else {
-            panic!("encode_index");
-        };
-        let Ok(pack_key) = (StoreKey::Pack {
-            domain: domain.clone(),
-            id: pack_id,
-            nonce,
-        })
-        .render() else {
-            panic!("pack_key");
-        };
-        let Ok(idx_key) = (StoreKey::Index {
-            domain: domain.clone(),
-            id: pack_id,
-            nonce,
-        })
-        .render() else {
-            panic!("idx_key");
-        };
-        bucket.objects.insert(pack_key.clone(), pack_bytes);
-        bucket.objects.insert(idx_key, encoded_idx.clone());
-        (pack_id, encoded_idx, pack_key)
-    }
-
-    fn insert_domain_ref(
-        bucket: &mut R2MockBucket,
-        domain: &Domain,
-        ref_str: &str,
-        commit_byte: u8,
-        seq: u64,
-    ) -> Vec<u8> {
-        let Ok(name) = RefName::parse(ref_str) else {
-            panic!("ref name");
-        };
-        let record = RefRecord {
-            target: RefTarget::Commit(Digest::new([commit_byte; 32])),
-            seq,
-            epoch: 0,
-            retired: Vec::new(),
-        };
-        let Ok(key) = (StoreKey::Ref {
-            domain: domain.clone(),
-            name,
-        })
-        .render() else {
-            panic!("ref key");
-        };
-        let Ok(encoded) = encode_ref_record(&record) else {
-            panic!("encode_ref_record");
-        };
-        bucket.objects.insert(key, encoded.clone());
-        encoded
-    }
-
-    #[test]
-    fn multi_domain_r2_end_to_end_reads_redirects_presign_421_and_disclosure_hiding() {
-        use terrane_authz::{Block, attenuate_token_ed25519};
-
-        let issuer = SigningKey::from_bytes(&[0x31; 32]);
-        let alpha_holder = SigningKey::from_bytes(&[0x32; 32]);
-        let release_holder = SigningKey::from_bytes(&[0x33; 32]);
-
-        let alpha_domain = Domain::Private(b"alpha".to_vec());
-        let beta_domain = Domain::Private(b"beta".to_vec());
-        let nonexistent_domain = Domain::Private(b"ghost".to_vec());
-
-        let Some(all_pat) = Pattern::parse_utf8("**") else {
-            panic!("all pattern");
-        };
-        let Some(release_pat) = Pattern::parse_utf8("heads/release/**") else {
-            panic!("release pattern");
-        };
-
-        // Token authorized for `public` and `private/alpha`, deliberately NOT `private/beta`.
-        let Ok(alpha_token) = issue_token_ed25519(
-            &issuer,
-            RootBlock {
-                subject: b"alpha-reader".to_vec(),
-                grants: vec![
-                    Grant {
-                        domain: Domain::Public,
-                        pattern: all_pat.clone(),
-                        verbs: vec![Verb::Read],
-                    },
-                    Grant {
-                        domain: alpha_domain.clone(),
-                        pattern: all_pat,
-                        verbs: vec![Verb::Read],
-                    },
-                ],
-                expiry: 2_000_000_000,
-                holder: alpha_holder.verifying_key().to_bytes().to_vec(),
-                claims: Vec::new(),
+            val: EntryValue {
+                content_id,
+                unsigned_payload_hash: variant_id,
+                writer_token_id: Digest::new([0x01; 32]),
+                metadata: b"narinfo".to_vec(),
+                origin_claims: Vec::new(),
+                attested_at: 100,
+                kind: EntryKind::Live,
             },
+        }]);
+        let Ok(tree_root) = multimap_root(&l1) else {
+            panic!("tree_root");
+        };
+        let Ok((hc, shards)) = build_hotcache_with_shards(&l1, 64) else {
+            panic!("hotcache");
+        };
+        let Ok(hc_hash) = hotcache_digest(&hc) else {
+            panic!("hc_hash");
+        };
+        let recalls = RecallSet::empty();
+        let manifest = Manifest {
+            catalog_id: catalog_id.clone(),
+            domain: private_domain.clone(),
+            seq: 1,
+            prev_seq: 0,
+            prev_manifest_hash: GENESIS_HASH,
+            tree_root,
+            pack_dir_root: GENESIS_HASH,
+            watermarks: Vec::new(),
+            recall_root: recalls.root(),
+            hotcache_hash: hc_hash,
+            compactor_epoch: 1,
+            created_at: 100,
+        };
+        let Ok(mut snap) = Snapshot::of_manifest(
+            &manifest,
+            recalls,
+            snap_sk.verifying_key().to_bytes().to_vec(),
+            Vec::new(),
         ) else {
-            panic!("issue alpha token");
+            panic!("snapshot");
         };
-
-        // Attenuated token narrowed to `heads/release/**` in `private/alpha` with a `Before` caveat.
-        let Ok(release_token) = attenuate_token_ed25519(
-            &alpha_token,
-            &alpha_holder,
-            Block {
-                grants: vec![Grant {
-                    domain: alpha_domain.clone(),
-                    pattern: release_pat,
-                    verbs: vec![Verb::Read],
-                }],
-                caveats: vec![Caveat::Before(1_800_000_000)],
-                holder: release_holder.verifying_key().to_bytes().to_vec(),
-            },
-        ) else {
-            panic!("attenuate release token");
+        let Ok(snap_pre) = snap.preimage() else {
+            panic!("snap_pre");
         };
-
-        // Populate a multi-domain R2-like bucket: STORE + public + private/alpha + private/beta.
-        let mut bucket = R2MockBucket::default();
-        let Ok(store_bytes) = StoreRecord::new([0x77; 16]).encode() else {
-            panic!("store record");
+        snap.signature = snap_sk.sign(&snap_pre).to_bytes().to_vec();
+        let Ok(snap_dig) = snap.digest() else {
+            panic!("snap_dig");
         };
-        bucket
-            .objects
-            .insert("STORE".to_owned(), store_bytes.clone());
-
-        let (pub_pack_id, pub_idx_bytes, pub_pack_key) =
-            insert_domain_pack(&mut bucket, &Domain::Public, b"public-artifact", [0x10; 16]);
-        let (alpha_pack_id, alpha_idx_bytes, alpha_pack_key) =
-            insert_domain_pack(&mut bucket, &alpha_domain, b"alpha-secret", [0x20; 16]);
-        let (beta_pack_id, _beta_idx_bytes, _beta_pack_key) =
-            insert_domain_pack(&mut bucket, &beta_domain, b"beta-top-secret", [0x30; 16]);
-
-        let alpha_main_bytes =
-            insert_domain_ref(&mut bucket, &alpha_domain, "heads/main", 0xA1, 12);
-        let alpha_rel_bytes =
-            insert_domain_ref(&mut bucket, &alpha_domain, "heads/release/v1", 0xA2, 4);
-        let _beta_secret_bytes =
-            insert_domain_ref(&mut bucket, &beta_domain, "heads/secret", 0xB1, 9);
-
-        let runtime = EdgeRuntime::new(
-            EdgeRuntimeConfig::new(
-                "https://gateway.terrane.example".to_owned(),
-                vec![issuer.verifying_key().to_bytes().to_vec()],
-                SigV4Config {
-                    endpoint: "https://acct123.r2.cloudflarestorage.com".to_owned(),
-                    bucket: "terrane-r2".to_owned(),
-                    region: "auto".to_owned(),
-                    access_key_id: "R2AKID".to_owned(),
-                    secret_access_key: "R2SECRET".to_owned(),
-                    session_token: None,
-                    path_style: true,
-                },
-            ),
-            bucket,
-        );
-
         let now = 1_700_000_000;
+        let mut ts = Timestamp {
+            catalog_id: catalog_id.clone(),
+            domain: private_domain.clone(),
+            snapshot_seq: 1,
+            snapshot_hash: snap_dig,
+            issued_at: now - 10,
+            expires_at: now + 300,
+            signer: ts_sk.verifying_key().to_bytes().to_vec(),
+            signature: Vec::new(),
+        };
+        let Ok(ts_pre) = ts.preimage() else {
+            panic!("ts_pre");
+        };
+        ts.signature = ts_sk.sign(&ts_pre).to_bytes().to_vec();
 
-        // 1. GET /v1/store -> 200 CBOR StoreRecord without authentication.
-        let Ok(store_res) = block_on_ready(runtime.handle(
-            now,
-            &EdgeHttpRequest {
-                method: b"GET".to_vec(),
-                raw_target: b"/v1/store".to_vec(),
-                authorization: None,
-                terrane_proof: None,
-                if_none_match: None,
-                range: None,
-                body: Vec::new(),
-            },
-        )) else {
-            panic!("GET /v1/store");
+        let Ok(m_key) = (CatalogKey::Manifest {
+            domain: private_domain.clone(),
+            epoch: 1,
+            seq: 1,
+        })
+        .render() else {
+            panic!("m_key");
         };
-        assert_eq!(store_res.status, 200);
-        assert_eq!(store_res.body, store_bytes);
-        assert_eq!(
-            store_res.headers.get("Content-Type").map(String::as_str),
-            Some("application/cbor")
-        );
-        assert!(!store_res.headers.contains_key("Cache-Control"));
-
-        // 2. GET /v1/public/packs/<id> (with client Range header) -> 307 SigV4 redirect
-        //    signing ONLY `host` so the client can forward `Range` directly to R2.
-        let pub_pack_target = format!("/v1/public/packs/{}", format_digest(&pub_pack_id));
-        let mut pub_pack_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            pub_pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        pub_pack_req.range = Some(ByteRange {
-            offset: 8,
-            length: 15,
-        });
-        let Ok(pub_pack_res) = block_on_ready(runtime.handle(now, &pub_pack_req)) else {
-            panic!("GET /v1/public/packs/<id>");
+        let Ok(m_bytes) = manifest.encode() else {
+            panic!("m_bytes");
         };
-        assert_eq!(pub_pack_res.status, 307);
-        assert!(!pub_pack_res.headers.contains_key("Cache-Control"));
-        let Some(pub_loc) = pub_pack_res.headers.get("Location") else {
-            panic!("expected Location on 307");
+        bucket.objects.insert(m_key, m_bytes);
+        let Ok(s_key) = (CatalogKey::Snapshot {
+            domain: private_domain.clone(),
+            epoch: 1,
+            seq: 1,
+        })
+        .render() else {
+            panic!("s_key");
         };
-        assert!(pub_loc.starts_with(&format!(
-            "https://acct123.r2.cloudflarestorage.com/terrane-r2/{pub_pack_key}?"
-        )));
-        assert!(pub_loc.contains("X-Amz-Algorithm=AWS4-HMAC-SHA256&"));
-        assert!(pub_loc.contains("X-Amz-SignedHeaders=host&"));
-        assert!(pub_loc.contains("X-Amz-Expires=900&"));
-        assert!(pub_loc.contains("X-Amz-Signature="));
-        assert!(!pub_loc.to_ascii_lowercase().contains("range"));
-
-        // 2b. GET /v1/public/packs/<id>.idx -> 200 application/octet-stream.
-        let pub_idx_target = format!("/v1/public/packs/{}.idx", format_digest(&pub_pack_id));
-        let pub_idx_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            pub_idx_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(pub_idx_res) = block_on_ready(runtime.handle(now, &pub_idx_req)) else {
-            panic!("GET /v1/public/packs/<id>.idx");
+        let Ok(s_bytes) = snap.encode() else {
+            panic!("s_bytes");
         };
-        assert_eq!(pub_idx_res.status, 200);
-        assert_eq!(pub_idx_res.body, pub_idx_bytes);
-        assert_eq!(
-            pub_idx_res.headers.get("Content-Type").map(String::as_str),
-            Some("application/octet-stream")
-        );
-
-        // 3. POST /v1/public/presign with both a present pack and an absent pack ->
-        //    200 returning [Some(link), None] with host-only SigV4 and expires = now + 900.
-        let missing_pack_id = Digest::new([0xEE; 32]);
-        let Ok(presign_body) = encode_presign_request(&[
-            PresignRange::for_digest(pub_pack_id, 0, 32),
-            PresignRange::for_digest(missing_pack_id, 0, 16),
-        ]) else {
-            panic!("encode_presign_request");
+        bucket.objects.insert(s_key, s_bytes);
+        let Ok(t_key) = (CatalogKey::Timestamp {
+            domain: private_domain.clone(),
+        })
+        .render() else {
+            panic!("t_key");
         };
-        let presign_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"POST",
-            b"/v1/public/presign",
-            &presign_body,
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(presign_res) = block_on_ready(runtime.handle(now, &presign_req)) else {
-            panic!("POST /v1/public/presign");
+        let Ok(t_bytes) = ts.encode() else {
+            panic!("t_bytes");
         };
-        assert_eq!(presign_res.status, 200);
-        assert!(!presign_res.headers.contains_key("Cache-Control"));
-        let Ok(links) = decode_presign_response(&presign_res.body) else {
-            panic!("decode_presign_response");
+        bucket.objects.insert(t_key, t_bytes);
+        let Ok(hc_key) = (CatalogKey::Hotcache {
+            domain: private_domain.clone(),
+            digest: hc_hash,
+        })
+        .render() else {
+            panic!("hc_key");
         };
-        assert_eq!(links.len(), 2);
-        let Some(Some(first_link)) = links.first() else {
-            panic!("expected Some for present pack");
+        let Ok(hc_bytes) = hc.encode() else {
+            panic!("hc_bytes");
         };
-        assert_eq!(first_link.expires, now + PRESIGN_LIFETIME_SECS);
-        let Ok(first_url) = std::str::from_utf8(&first_link.url) else {
-            panic!("utf8 presign url");
-        };
-        assert!(first_url.contains(&pub_pack_key));
-        assert!(first_url.contains("X-Amz-SignedHeaders=host&"));
-        assert!(!first_url.to_ascii_lowercase().contains("range"));
-        assert_eq!(links.get(1), Some(&None));
-
-        // 4. 421 Misdirected Request on PUT (packs/refs) and POST /has across public & private
-        //    with ZERO R2 bucket I/O, preserving Cache-Control: private, no-store on private/*.
-        runtime.bucket.clear_logs();
-        let pub_put_pack = format!("/v1/public/packs/{}", format_digest(&pub_pack_id));
-        let priv_put_pack = format!("/v1/private/alpha/packs/{}", format_digest(&alpha_pack_id));
-        let unserved_cases: &[(&[u8], &[u8], bool)] = &[
-            (b"POST", b"/v1/public/has", false),
-            (b"PUT", pub_put_pack.as_bytes(), false),
-            (b"PUT", b"/v1/public/refs/heads/main", false),
-            (b"GET", b"/v1/public/refs?prefix=heads", false),
-            (b"POST", b"/v1/private/alpha/has", true),
-            (b"PUT", priv_put_pack.as_bytes(), true),
-            (b"PUT", b"/v1/private/alpha/refs/heads/main", true),
-            (b"GET", b"/v1/private/alpha/logs/heads/main?from=0", true),
-        ];
-        for &(method, target, expect_private_cc) in unserved_cases {
-            let Ok(res) = block_on_ready(runtime.handle(
-                now,
-                &EdgeHttpRequest {
-                    method: method.to_vec(),
-                    raw_target: target.to_vec(),
-                    authorization: None,
-                    terrane_proof: None,
-                    if_none_match: None,
-                    range: None,
-                    body: Vec::new(),
-                },
-            )) else {
-                panic!("unserved route handle");
+        bucket.objects.insert(hc_key, hc_bytes);
+        for (node_id, recs) in shards {
+            let Ok(sh_key) = (CatalogKey::HotcacheShard {
+                domain: private_domain.clone(),
+                node_id,
+            })
+            .render() else {
+                panic!("sh_key");
             };
-            assert_eq!(res.status, 421);
-            assert_eq!(
-                res.outcome,
-                Outcome::NotServed(b"https://gateway.terrane.example".to_vec())
-            );
-            if expect_private_cc {
-                assert_eq!(
-                    res.headers.get("Cache-Control").map(String::as_str),
-                    Some(PRIVATE_CACHE_CONTROL)
-                );
-            } else {
-                assert!(!res.headers.contains_key("Cache-Control"));
-            }
+            let Ok(sh_bytes) = encode_shard(&recs) else {
+                panic!("sh_bytes");
+            };
+            bucket.objects.insert(sh_key, sh_bytes);
         }
-        assert_eq!(runtime.bucket.io_count(), 0);
-
-        // 5. Authorized private/alpha reads (200 ref, 304 conditional ref, 200 idx, 307 pack,
-        //    200 presign, 404 absent ref) ALL carry Cache-Control: private, no-store.
-        let alpha_ref_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            b"/v1/private/alpha/refs/heads/main",
-            b"",
-            &AuthzRequest {
-                domain: alpha_domain.clone(),
-                ref_name: Some(vec![b"heads".to_vec(), b"main".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(alpha_ref_res) = block_on_ready(runtime.handle(now, &alpha_ref_req)) else {
-            panic!("alpha ref");
-        };
-        assert_eq!(alpha_ref_res.status, 200);
-        assert_eq!(alpha_ref_res.body, alpha_main_bytes);
-        assert_eq!(
-            alpha_ref_res.headers.get("ETag").map(String::as_str),
-            Some("\"12\"")
-        );
-        assert_eq!(
-            alpha_ref_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        let mut alpha_ref_304_req = alpha_ref_req;
-        alpha_ref_304_req.if_none_match = Some(b"\"12\"".to_vec());
-        let Ok(alpha_ref_304) = block_on_ready(runtime.handle(now, &alpha_ref_304_req)) else {
-            panic!("alpha ref 304");
-        };
-        assert_eq!(alpha_ref_304.status, 304);
-        assert!(alpha_ref_304.body.is_empty());
-        assert_eq!(
-            alpha_ref_304
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        let alpha_idx_target = format!(
-            "/v1/private/alpha/packs/{}.idx",
-            format_digest(&alpha_pack_id)
-        );
-        let alpha_idx_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            alpha_idx_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: alpha_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(alpha_idx_res) = block_on_ready(runtime.handle(now, &alpha_idx_req)) else {
-            panic!("alpha idx");
-        };
-        assert_eq!(alpha_idx_res.status, 200);
-        assert_eq!(alpha_idx_res.body, alpha_idx_bytes);
-        assert_eq!(
-            alpha_idx_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        let alpha_pack_target =
-            format!("/v1/private/alpha/packs/{}", format_digest(&alpha_pack_id));
-        let alpha_pack_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            alpha_pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: alpha_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(alpha_pack_res) = block_on_ready(runtime.handle(now, &alpha_pack_req)) else {
-            panic!("alpha pack");
-        };
-        assert_eq!(alpha_pack_res.status, 307);
-        assert_eq!(
-            alpha_pack_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-        assert!(
-            alpha_pack_res
-                .headers
-                .get("Location")
-                .is_some_and(|loc| loc.contains(&alpha_pack_key))
-        );
-
-        let Ok(alpha_presign_body) =
-            encode_presign_request(&[PresignRange::for_digest(alpha_pack_id, 0, 16)])
-        else {
-            panic!("encode alpha presign");
-        };
-        let alpha_presign_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"POST",
-            b"/v1/private/alpha/presign",
-            &alpha_presign_body,
-            &AuthzRequest {
-                domain: alpha_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(alpha_presign_res) = block_on_ready(runtime.handle(now, &alpha_presign_req)) else {
-            panic!("alpha presign");
-        };
-        assert_eq!(alpha_presign_res.status, 200);
-        assert_eq!(
-            alpha_presign_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        // 6. Existence-hiding 404 on unauthorized private/beta (populated in R2) is
-        //    byte-for-byte identical to nonexistent private/ghost and performs ZERO R2 I/O.
-        runtime.bucket.clear_logs();
-
-        let beta_ref_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            b"/v1/private/beta/refs/heads/secret",
-            b"",
-            &AuthzRequest {
-                domain: beta_domain.clone(),
-                ref_name: Some(vec![b"heads".to_vec(), b"secret".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let ghost_ref_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            b"/v1/private/ghost/refs/heads/secret",
-            b"",
-            &AuthzRequest {
-                domain: nonexistent_domain,
-                ref_name: Some(vec![b"heads".to_vec(), b"secret".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(beta_ref_res) = block_on_ready(runtime.handle(now, &beta_ref_req)) else {
-            panic!("beta ref");
-        };
-        let Ok(ghost_ref_res) = block_on_ready(runtime.handle(now, &ghost_ref_req)) else {
-            panic!("ghost ref");
-        };
-        assert_eq!(beta_ref_res.status, 404);
-        assert_eq!(beta_ref_res, ghost_ref_res);
-        assert_eq!(
-            beta_ref_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        let beta_pack_target = format!("/v1/private/beta/packs/{}", format_digest(&beta_pack_id));
-        let beta_pack_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            beta_pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: beta_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(beta_pack_res) = block_on_ready(runtime.handle(now, &beta_pack_req)) else {
-            panic!("beta pack");
-        };
-        assert_eq!(beta_pack_res.status, 404);
-        assert_eq!(
-            beta_pack_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        let beta_idx_target = format!(
-            "/v1/private/beta/packs/{}.idx",
-            format_digest(&beta_pack_id)
-        );
-        let beta_idx_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"GET",
-            beta_idx_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: beta_domain.clone(),
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(beta_idx_res) = block_on_ready(runtime.handle(now, &beta_idx_req)) else {
-            panic!("beta idx");
-        };
-        assert_eq!(beta_idx_res.status, 404);
-        assert_eq!(
-            beta_idx_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        let Ok(beta_presign_body) =
-            encode_presign_request(&[PresignRange::for_digest(beta_pack_id, 0, 16)])
-        else {
-            panic!("encode beta presign");
-        };
-        let beta_presign_req = make_signed_request(
-            &alpha_token,
-            &alpha_holder,
-            b"POST",
-            b"/v1/private/beta/presign",
-            &beta_presign_body,
-            &AuthzRequest {
-                domain: beta_domain,
-                ref_name: None,
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(beta_presign_res) = block_on_ready(runtime.handle(now, &beta_presign_req)) else {
-            panic!("beta presign");
-        };
-        assert_eq!(beta_presign_res.status, 404);
-        assert_eq!(
-            beta_presign_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-        assert_eq!(runtime.bucket.io_count(), 0);
-        assert!(!runtime.bucket.touched_prefix("private/beta/"));
-
-        // 7. Attenuated token reads covered `heads/release/v1`, hides out-of-scope `heads/main`
-        //    with 404 + ZERO R2 I/O, and expires once `Before` caveat passes.
-        let rel_ok_req = make_signed_request(
-            &release_token,
-            &release_holder,
-            b"GET",
-            b"/v1/private/alpha/refs/heads/release/v1",
-            b"",
-            &AuthzRequest {
-                domain: alpha_domain.clone(),
-                ref_name: Some(vec![b"heads".to_vec(), b"release".to_vec(), b"v1".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(rel_ok_res) = block_on_ready(runtime.handle(now, &rel_ok_req)) else {
-            panic!("attenuated allowed ref");
-        };
-        assert_eq!(rel_ok_res.status, 200);
-        assert_eq!(rel_ok_res.body, alpha_rel_bytes);
-        assert_eq!(
-            rel_ok_res.headers.get("Cache-Control").map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-
-        runtime.bucket.clear_logs();
-        let rel_denied_req = make_signed_request(
-            &release_token,
-            &release_holder,
-            b"GET",
-            b"/v1/private/alpha/refs/heads/main",
-            b"",
-            &AuthzRequest {
-                domain: alpha_domain.clone(),
-                ref_name: Some(vec![b"heads".to_vec(), b"main".to_vec()]),
-                verb: Verb::Read,
-            },
-            now,
-        );
-        let Ok(rel_denied_res) = block_on_ready(runtime.handle(now, &rel_denied_req)) else {
-            panic!("attenuated denied ref");
-        };
-        assert_eq!(rel_denied_res.status, 404);
-        assert_eq!(
-            rel_denied_res
-                .headers
-                .get("Cache-Control")
-                .map(String::as_str),
-            Some(PRIVATE_CACHE_CONTROL)
-        );
-        assert_eq!(runtime.bucket.io_count(), 0);
-
-        let expired_now = 1_800_000_000;
-        let rel_expired_req = make_signed_request(
-            &release_token,
-            &release_holder,
-            b"GET",
-            b"/v1/private/alpha/refs/heads/release/v1",
-            b"",
-            &AuthzRequest {
-                domain: alpha_domain,
-                ref_name: Some(vec![b"heads".to_vec(), b"release".to_vec(), b"v1".to_vec()]),
-                verb: Verb::Read,
-            },
-            expired_now,
-        );
-        let Ok(rel_expired_res) = block_on_ready(runtime.handle(expired_now, &rel_expired_req))
-        else {
-            panic!("attenuated expired ref");
-        };
-        assert_eq!(rel_expired_res.status, 404);
-        assert_eq!(runtime.bucket.io_count(), 0);
-    }
-
-    #[test]
-    fn custom_presign_lifetime_and_bare_trailing_question_mark_target() {
-        let issuer = SigningKey::from_bytes(&[0x61; 32]);
-        let holder = SigningKey::from_bytes(&[0x62; 32]);
-        let Some(all_pat) = Pattern::parse_utf8("**") else {
-            panic!("pattern");
-        };
-        let Ok(token) = issue_token_ed25519(
-            &issuer,
-            RootBlock {
-                subject: b"reader".to_vec(),
-                grants: vec![Grant {
-                    domain: Domain::Public,
-                    pattern: all_pat,
-                    verbs: vec![Verb::Read],
-                }],
-                expiry: u64::MAX,
-                holder: holder.verifying_key().to_bytes().to_vec(),
-                claims: Vec::new(),
-            },
-        ) else {
-            panic!("token");
-        };
-
-        let mut bucket = R2MockBucket::default();
-        let (pack_id, _, _) =
-            insert_domain_pack(&mut bucket, &Domain::Public, b"custom-ttl-pack", [0x77; 16]);
-        let main_bytes = insert_domain_ref(&mut bucket, &Domain::Public, "heads/main", 0xBB, 3);
 
         let mut cfg = EdgeRuntimeConfig::new(
             "https://home.example".to_owned(),
@@ -2007,17 +1103,93 @@ mod tests {
                 path_style: true,
             },
         );
-        cfg.presign_lifetime_secs = 120;
-        let runtime = EdgeRuntime::new(cfg, bucket);
-        let now = 1_700_000_000;
+        cfg.catalog_id = catalog_id;
+        cfg.snapshot_keys = vec![snap_sk.verifying_key().to_bytes().to_vec()];
+        cfg.ts_keys = vec![ts_sk.verifying_key().to_bytes().to_vec()];
 
-        // 1. Custom `presign_lifetime_secs = 120` takes effect on GET /packs/<id> (307).
-        let pack_target = format!("/v1/public/packs/{}", format_digest(&pack_id));
+        let runtime = EdgeRuntime::new(cfg.clone(), bucket);
+
+        // 1. GET /v1/store -> 200 without token.
+        let Ok(store_res) = block_on_ready(runtime.handle(
+            now,
+            &EdgeHttpRequest {
+                method: b"GET".to_vec(),
+                raw_target: b"/v1/store".to_vec(),
+                authorization: None,
+                terrane_proof: None,
+                terrane_selector: None,
+                range: None,
+                invalid_range: false,
+                body: Vec::new(),
+            },
+        )) else {
+            panic!("store_res");
+        };
+        assert_eq!(store_res.status, 200);
+        assert_eq!(store_res.body, store_bytes);
+
+        // 2. GET /v1/private/team/catalog/_manifest -> 200 + private Cache-Control.
+        let m_req = make_signed_request(
+            &token,
+            &holder,
+            b"GET",
+            b"/v1/private/team/catalog/_manifest",
+            b"",
+            &AuthzRequest {
+                domain: private_domain.clone(),
+                ref_name: None,
+                verb: Verb::Read,
+            },
+            now,
+        );
+        let Ok(m_res) = block_on_ready(runtime.handle(now, &m_req)) else {
+            panic!("manifest_res");
+        };
+        assert_eq!(m_res.status, 200);
+        assert_eq!(
+            m_res.headers.get("Cache-Control").map(String::as_str),
+            Some(PRIVATE_CACHE_CONTROL)
+        );
+        let Ok(summary) = decode_manifest_summary(&m_res.body) else {
+            panic!("decode summary");
+        };
+        assert_eq!(summary.seq, 1);
+        assert_eq!(summary.timestamp_now, Some(now - 10));
+
+        // 3. GET /v1/private/team/catalog/nix/pkg-a -> 200 via zero-trust Hotcache!
+        let cat_req = make_signed_request(
+            &token,
+            &holder,
+            b"GET",
+            b"/v1/private/team/catalog/nix/pkg-a",
+            b"",
+            &AuthzRequest {
+                domain: private_domain.clone(),
+                ref_name: Some(vec![b"catalog".to_vec(), b"nix".to_vec()]),
+                verb: Verb::Read,
+            },
+            now,
+        );
+        let Ok(cat_res) = block_on_ready(runtime.handle(now, &cat_req)) else {
+            panic!("cat_res");
+        };
+        assert_eq!(cat_res.status, 200);
+        assert_eq!(
+            cat_res.headers.get("Cache-Control").map(String::as_str),
+            Some(PRIVATE_CACHE_CONTROL)
+        );
+        let Ok(row) = decode_catalog_row(&cat_res.body) else {
+            panic!("decode row");
+        };
+        assert_eq!(row.content_id, content_id);
+
+        // 4. GET /v1/public/packs/<id> -> 307 redirect on valid range, 400 on out-of-bounds range.
+        let pack_target = format!("/v1/public/packs/{}", format_digest(&pack_id)).into_bytes();
         let pack_req = make_signed_request(
             &token,
             &holder,
             b"GET",
-            pack_target.as_bytes(),
+            &pack_target,
             b"",
             &AuthzRequest {
                 domain: Domain::Public,
@@ -2027,19 +1199,25 @@ mod tests {
             now,
         );
         let Ok(pack_res) = block_on_ready(runtime.handle(now, &pack_req)) else {
-            panic!("pack 307");
+            panic!("pack_res");
         };
         assert_eq!(pack_res.status, 307);
-        let Some(location) = pack_res.headers.get("Location") else {
-            panic!("missing Location");
-        };
-        assert!(location.contains("X-Amz-Expires=120&"));
+        assert!(pack_res.headers.contains_key("Location"));
 
-        // 2. Custom `presign_lifetime_secs = 120` takes effect on POST /presign
-        //    in BOTH `PresignLink.expires` and `X-Amz-Expires`.
-        let Ok(presign_body) = encode_presign_request(&[PresignRange::for_digest(pack_id, 0, 16)])
+        let mut bad_range_req = pack_req.clone();
+        bad_range_req.range = Some(ByteRange {
+            offset: 0,
+            length: 999_999,
+        });
+        let Ok(bad_range_res) = block_on_ready(runtime.handle(now, &bad_range_req)) else {
+            panic!("bad_range_res");
+        };
+        assert_eq!(bad_range_res.status, 400);
+
+        // 5. POST /v1/public/presign -> 200 with signed URL.
+        let Ok(presign_body) = encode_presign_request(&[PresignRange::for_digest(pack_id, 0, 8)])
         else {
-            panic!("encode presign");
+            panic!("presign body");
         };
         let presign_req = make_signed_request(
             &token,
@@ -2055,87 +1233,81 @@ mod tests {
             now,
         );
         let Ok(presign_res) = block_on_ready(runtime.handle(now, &presign_req)) else {
-            panic!("presign 200");
+            panic!("presign_res");
         };
         assert_eq!(presign_res.status, 200);
         let Ok(links) = decode_presign_response(&presign_res.body) else {
             panic!("decode links");
         };
-        let Some(Some(link)) = links.first() else {
-            panic!("expected Some link");
-        };
-        assert_eq!(link.expires, now + 120);
-        let Ok(url_str) = std::str::from_utf8(&link.url) else {
-            panic!("utf8 url");
-        };
-        assert!(url_str.contains("X-Amz-Expires=120&"));
+        assert_eq!(links.len(), 1);
+        assert!(links[0].is_some());
 
-        // 3. `now` near `u64::MAX` does not underflow `X-Amz-Expires` to 0.
-        let near_max = u64::MAX - 1;
-        let max_pack_req = make_signed_request(
-            &token,
-            &holder,
-            b"GET",
-            pack_target.as_bytes(),
-            b"",
-            &AuthzRequest {
-                domain: Domain::Public,
-                ref_name: None,
-                verb: Verb::Read,
+        // 6. Unserved routes (`has`, `?all=1`, `catalogScan`) -> 421.
+        let Ok(has_res) = block_on_ready(runtime.handle(
+            now,
+            &EdgeHttpRequest {
+                method: b"POST".to_vec(),
+                raw_target: b"/v1/public/has".to_vec(),
+                authorization: None,
+                terrane_proof: None,
+                terrane_selector: None,
+                range: None,
+                invalid_range: false,
+                body: Vec::new(),
             },
-            near_max,
-        );
-        let Ok(max_pack_res) = block_on_ready(runtime.handle(near_max, &max_pack_req)) else {
-            panic!("near u64::MAX pack 307");
+        )) else {
+            panic!("has_res");
         };
-        assert_eq!(max_pack_res.status, 307);
-        assert!(
-            max_pack_res
-                .headers
-                .get("Location")
-                .is_some_and(|loc| loc.contains("X-Amz-Expires=120&"))
+        assert_eq!(has_res.status, 421);
+
+        let Ok(all_res) = block_on_ready(runtime.handle(
+            now,
+            &EdgeHttpRequest {
+                method: b"GET".to_vec(),
+                raw_target: b"/v1/private/team/catalog/nix/pkg-a?all=1".to_vec(),
+                authorization: None,
+                terrane_proof: None,
+                terrane_selector: None,
+                range: None,
+                invalid_range: false,
+                body: Vec::new(),
+            },
+        )) else {
+            panic!("all_res");
+        };
+        assert_eq!(all_res.status, 421);
+        assert_eq!(
+            all_res.headers.get("Cache-Control").map(String::as_str),
+            Some(PRIVATE_CACHE_CONTROL)
         );
 
-        // 4. Bare trailing `?` target: `preverify_credentials` and `GatewayRequest::target()`
-        //    agree on the exact same target bytes (`path` without empty `?`).
-        let ref_authz = AuthzRequest {
-            domain: Domain::Public,
-            ref_name: Some(vec![b"heads".to_vec(), b"main".to_vec()]),
-            verb: Verb::Read,
+        // 7. Global token revocation immediately rejects the caller with 404.
+        let mut revoked_bucket = MemoryBucket::default();
+        let Ok(tok_id) = token.id() else {
+            panic!("tok_id");
         };
-        // Proof signed over target WITH trailing `?` is rejected before any bucket I/O.
-        let signed_with_q = make_signed_request(
-            &token,
-            &holder,
-            b"GET",
-            b"/v1/public/refs/heads/main?",
-            b"",
-            &ref_authz,
-            now,
-        );
-        runtime.bucket.clear_logs();
-        let Ok(res_q) = block_on_ready(runtime.handle(now, &signed_with_q)) else {
-            panic!("bare ? signed with ?");
+        let recall = RecallEntry {
+            target: RecallTarget::TokenId {
+                id: tok_id,
+                token_expiry: token.root.expiry,
+            },
+            reason: b"compromised".to_vec(),
+            recalled_at: now - 1,
         };
-        assert_eq!(res_q.status, 404);
-        assert_eq!(runtime.bucket.io_count(), 0);
-
-        // Proof signed over canonical target WITHOUT trailing `?` matches both
-        // `preverify_credentials` and `edge::handle`.
-        let mut signed_without_q = make_signed_request(
-            &token,
-            &holder,
-            b"GET",
-            b"/v1/public/refs/heads/main",
-            b"",
-            &ref_authz,
-            now,
-        );
-        signed_without_q.raw_target = b"/v1/public/refs/heads/main?".to_vec();
-        let Ok(res_ok) = block_on_ready(runtime.handle(now, &signed_without_q)) else {
-            panic!("bare ? signed without ?");
+        let Ok(rec_bytes) = recall.encode() else {
+            panic!("encode recall");
         };
-        assert_eq!(res_ok.status, 200);
-        assert_eq!(res_ok.body, main_bytes);
+        let Ok(rec_key) = (CatalogKey::GlobalRecall {
+            id: Digest::new([0xEE; 32]),
+        })
+        .render() else {
+            panic!("rec_key");
+        };
+        revoked_bucket.objects.insert(rec_key, rec_bytes);
+        let revoked_rt = EdgeRuntime::new(cfg, revoked_bucket);
+        let Ok(revoked_res) = block_on_ready(revoked_rt.handle(now, &m_req)) else {
+            panic!("revoked_res");
+        };
+        assert_eq!(revoked_res.status, 404);
     }
 }

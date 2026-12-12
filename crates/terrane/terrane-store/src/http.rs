@@ -1,21 +1,24 @@
 //! Authenticated HTTP gateway client for `terraned` (`Terrane.Wire`).
 //!
-//! Speaks the exact canonical Terrane HTTP routes (`/v1/store`, `/v1/<d>/has`,
-//! `/v1/<d>/packs/<id>`, `/v1/<d>/packs/<id>.idx`, `/v1/<d>/refs/<name>`,
-//! `/v1/<d>/refs?prefix=...`, `/v1/<d>/logs/<name>?from=...`,
-//! `/v1/<d>/presign`) and re-signs **every** request and **every** retry with
-//! a fresh `(timestamp, nonce)` via [`terrane_authz::sign_proof_ed25519`] so
-//! replay caches never reject retried calls.
+//! Speaks all 15 unified canonical Terrane HTTP routes (`/v1/store`,
+//! `/v1/<d>/has`, `/v1/<d>/packs/<id>`, `/v1/<d>/packs/<id>.idx`,
+//! `/v1/<d>/presign`, `/v1/<d>/wal/<writer>`, `/v1/<d>/wal/<writer>/packs/<id>`,
+//! `/v1/<d>/catalog/<ns>/<key>[?all=1]`, `/v1/<d>/catalog/<ns>?prefix=&n=`,
+//! `/v1/<d>/catalog/_manifest`, `/v1/<d>/provenance/endorse`,
+//! `/v1/<d>/provenance/recall`, `/v1/provenance/recall`) and re-signs **every**
+//! request and **every** retry with a fresh `(timestamp, nonce)` via
+//! [`terrane_authz::sign_proof_ed25519`] so replay caches never reject retried
+//! calls.
 //!
 //! # Protocol safety invariants
 //!
 //! - Automatic HTTP redirects are disabled (`reqwest::redirect::Policy::none()`).
 //!   `307 Temporary Redirect` responses on `GET` routes are followed explicitly
 //!   **without** `Authorization` or `Terrane-Proof` headers.
-//! - Conditional ref writes (`PUT /v1/<d>/refs/<name>`) are **never** blindly
-//!   retried on `5xx`, `429`, or transport failures (`ref_write_never_blind`);
-//!   they return [`StoreError::RefWriteReread`] so the caller re-reads the ref
-//!   first.
+//! - Conditional WAL appends (`POST /v1/<d>/wal/<writer>`) are **never** blindly
+//!   retried on `5xx`, `429`, or transport failures (`wal_write_never_blind`);
+//!   they return [`StoreError::WalWriteReread`] so the caller re-reads the WAL
+//!   head first.
 //! - `421 Misdirected Request` (`Outcome::NotServed(home)`) re-signs the
 //!   logical request against `home` for at most `MAX_MISDIRECTED_HOPS` (`2`) hops.
 //! - Every non-2xx CBOR error body is decoded via [`Outcome::decode_error_body`].
@@ -27,25 +30,27 @@ use bytes::{Bytes, BytesMut};
 use ed25519_dalek::SigningKey;
 use http::StatusCode;
 use reqwest::header::{
-    AUTHORIZATION, DATE, ETAG, HeaderMap, HeaderName, IF_MATCH, IF_NONE_MATCH, LOCATION, RANGE,
-    RETRY_AFTER,
+    AUTHORIZATION, DATE, HeaderMap, HeaderName, IF_NONE_MATCH, LOCATION, RANGE, RETRY_AFTER,
 };
 use reqwest::{Client, ClientBuilder, Method as ReqMethod, redirect::Policy};
 use terrane_authz::{
-    Envelope, PROOF_HEADER, Token, encode_authorization_header, sign_proof_ed25519,
+    Envelope, PROOF_HEADER, RootBlock, SELECTOR_HEADER, Token, encode_authorization_header,
+    encode_selector_header_bytes, sign_proof_ed25519,
 };
+use terrane_catalog::{Endorsement, RecallEntry, Selector};
 use terrane_core::base::Digest;
 use terrane_core::ident::sha256_hash;
 use terrane_core::refs::{RefName, RefRecord};
 use terrane_format::domain::Domain;
+use terrane_format::keys::NONCE_BYTES;
 use terrane_format::records::StoreRecord;
-#[allow(deprecated)]
-use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
 use terrane_pack::{PackIndex, decode_index};
 use terrane_wire::{
-    ByteRange, Condition, Method, Outcome, PresignLink, PresignRange, RefListingRow, Route,
-    decode_has_response, decode_log_response, decode_presign_response, decode_ref_listing,
-    encode_has_request, encode_presign_request, parse_etag,
+    ByteRange, CatalogRow, CatalogVariantRow, ManifestSummary, Method, Outcome, PresignLink,
+    PresignRange, Route, decode_catalog_row, decode_catalog_scan, decode_catalog_variants,
+    decode_has_response, decode_manifest_summary, decode_presign_response, decode_wal_head,
+    decode_wal_pack_put_response, encode_has_request, encode_presign_request,
+    encode_recall_request, encode_selector,
 };
 use url::{Host, Url};
 
@@ -81,31 +86,33 @@ const MAX_ERROR_RESPONSE_BYTES: usize = 1024 * 1024;
 /// Maximum body size accepted for full pack gateway downloads (256 MiB).
 const MAX_PACK_RESPONSE_BYTES: usize = 256 * 1024 * 1024;
 
-/// Response from `GET /v1/<domain>/refs/<name>`.
+/// Legacy ref GET response (retired during WAL/catalog migration).
+#[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefGetResponse {
     /// The ref exists and its record was returned.
     Found {
         /// Decoded ref record.
         record: RefRecord,
-        /// Sequence entity tag parsed from the `ETag` header.
+        /// Sequence entity tag.
         etag: u64,
         /// Store clock parsed from the HTTP `Date` header.
         store_now: u64,
     },
-    /// The ref was unchanged (`304 Not Modified`) relative to `If-None-Match`.
+    /// The ref was unchanged.
     NotModified {
         /// Store clock parsed from the HTTP `Date` header.
         store_now: u64,
     },
-    /// No ref record exists (`404 Not Found`).
+    /// No ref record exists.
     NotFound {
         /// Store clock parsed from the HTTP `Date` header.
         store_now: u64,
     },
 }
 
-/// Outcome of `PUT /v1/<domain>/refs/<name>`.
+/// Legacy ref PUT outcome (retired during WAL/catalog migration).
+#[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RefPutOutcome {
     /// The conditional ref create or swap succeeded.
@@ -115,11 +122,42 @@ pub enum RefPutOutcome {
         /// Store clock parsed from the HTTP `Date` header.
         store_now: u64,
     },
-    /// Precondition failed (`412` or `409`): the ref was already created or moved.
+    /// Precondition failed.
     Conflict {
-        /// Current ref record returned in the CBOR `Outcome::Conflict` body, if
-        /// readable by this caller.
+        /// Current ref record if readable.
         current: Option<RefRecord>,
+        /// Store clock parsed from the HTTP `Date` header.
+        store_now: u64,
+    },
+}
+
+/// Outcome of `POST /v1/<domain>/wal/<writer>` (`If-None-Match: *`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalAppendOutcome {
+    /// The WAL segment was durably created (`201 Created`).
+    Created {
+        /// Store clock parsed from the HTTP `Date` header.
+        store_now: u64,
+    },
+    /// The WAL sequence slot is already occupied or compacted (`412 Precondition Failed`).
+    Conflict {
+        /// Store clock parsed from the HTTP `Date` header.
+        store_now: u64,
+    },
+}
+
+/// Outcome of `PUT /v1/<domain>/wal/<writer>/packs/<id>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WalPackPutOutcome {
+    /// The WAL delta pack was stored or deduplicated (`200 OK` or `201 Created`).
+    Stored {
+        /// Server-assigned 16-byte delta pack upload nonce.
+        nonce: [u8; NONCE_BYTES],
+        /// Store clock parsed from the HTTP `Date` header.
+        store_now: u64,
+    },
+    /// The upload hit a tombstoned nonce (`202 Accepted`); retry or recheck.
+    Pending {
         /// Store clock parsed from the HTTP `Date` header.
         store_now: u64,
     },
@@ -328,13 +366,14 @@ impl HttpGatewayClient {
 
     /// Computes fresh signed authentication headers (`Authorization` and
     /// `Terrane-Proof`) for a single attempt of `route` against `base_url`,
-    /// signing the exact wire path+query and generating a brand-new
-    /// `(timestamp, nonce)` on every invocation.
+    /// signing the exact wire path+query, body hash, optional `selector_bytes`
+    /// hash, and generating a brand-new `(timestamp, nonce)` on every invocation.
     fn sign_for_base(
         &self,
         base_url: &Url,
         route: &Route,
         body: &[u8],
+        selector_bytes: &[u8],
     ) -> Result<(Url, Option<(String, String)>), StoreError> {
         let (url, wire_target) = Self::build_url_and_target(base_url, route)?;
         let Some(authz_req) = route.required() else {
@@ -343,13 +382,18 @@ impl HttpGatewayClient {
 
         let timestamp = self.clock.realtime_secs();
         let nonce = self.nonces.next_nonce()?.to_vec();
+        let selector_hash = if selector_bytes.is_empty() {
+            Vec::new()
+        } else {
+            blake3::hash(selector_bytes).as_bytes().to_vec()
+        };
         let envelope = Envelope {
             method: route.method().as_bytes().to_vec(),
             target: wire_target,
             body_hash: sha256_hash(body).to_vec(),
             timestamp,
             nonce,
-            selector_hash: Vec::new(),
+            selector_hash,
         };
         let proof = sign_proof_ed25519(&self.token, &self.holder_key, &authz_req, &envelope)?;
         let auth_hdr =
@@ -382,7 +426,23 @@ impl HttpGatewayClient {
         route: &Route,
         body: &[u8],
     ) -> Result<Option<(String, String)>, StoreError> {
-        let (_, headers) = self.sign_for_base(&self.base_url, route, body)?;
+        self.sign_route_attempt_with_selector(route, body, &[])
+    }
+
+    /// Computes fresh signed authentication headers binding optional canonical
+    /// CBOR `selector_bytes` into `Envelope.selector_hash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Authz`], [`StoreError::Entropy`], or
+    /// [`StoreError::Http`] if URL construction, signing, or nonce acquisition fails.
+    pub fn sign_route_attempt_with_selector(
+        &self,
+        route: &Route,
+        body: &[u8],
+        selector_bytes: &[u8],
+    ) -> Result<Option<(String, String)>, StoreError> {
+        let (_, headers) = self.sign_for_base(&self.base_url, route, body, selector_bytes)?;
         Ok(headers)
     }
 
@@ -588,6 +648,7 @@ impl HttpGatewayClient {
         base_url: &Url,
         route: &Route,
         body: Option<&Bytes>,
+        selector_bytes: &[u8],
         extra_headers: &[(HeaderName, String)],
         max_success_bytes: usize,
     ) -> Result<Result<RawResponse, reqwest::Error>, StoreError> {
@@ -597,13 +658,23 @@ impl HttpGatewayClient {
             Method::Post => ReqMethod::POST,
         };
         let body_slice = body.map_or(&[][..], Bytes::as_ref);
-        let (url, auth_headers) = self.sign_for_base(base_url, route, body_slice)?;
+        let (url, auth_headers) =
+            self.sign_for_base(base_url, route, body_slice, selector_bytes)?;
 
         let mut req = self.client.request(method, url);
         if let Some((auth_hdr, proof_hdr)) = auth_headers {
             req = req
                 .header(AUTHORIZATION, auth_hdr)
                 .header(PROOF_HEADER, proof_hdr);
+        }
+        if !selector_bytes.is_empty() {
+            let sel_hdr =
+                String::from_utf8(encode_selector_header_bytes(selector_bytes)).map_err(|err| {
+                    StoreError::InvalidResponse {
+                        message: format!("non-UTF8 Terrane-Selector header: {err}"),
+                    }
+                })?;
+            req = req.header(SELECTOR_HEADER, sel_hdr);
         }
         for (name, val) in extra_headers {
             req = req.header(name, val);
@@ -748,6 +819,7 @@ impl HttpGatewayClient {
         &self,
         route: &Route,
         body: Option<Bytes>,
+        selector_bytes: &[u8],
         extra_headers: &[(HeaderName, String)],
         max_success_bytes: usize,
     ) -> Result<RawResponse, StoreError> {
@@ -761,6 +833,7 @@ impl HttpGatewayClient {
                     &active_base,
                     route,
                     body.as_ref(),
+                    selector_bytes,
                     extra_headers,
                     max_success_bytes,
                 )
@@ -817,14 +890,14 @@ impl HttpGatewayClient {
         }
     }
 
-    /// Sends a **non-idempotent** signed ref-write request (`PUT /refs`).
+    /// Sends a **non-idempotent** signed WAL append request (`POST /wal/<writer>`).
     ///
     /// - NEVER blindly retries on `5xx`, `429`, or transport failure
-    ///   (`Terrane.Wire.ref_write_never_blind`), instead returning
-    ///   [`StoreError::RefWriteReread`].
+    ///   (`Terrane.Wire.wal_write_never_blind`), instead returning
+    ///   [`StoreError::WalWriteReread`].
     /// - Still handles trusted `421 Misdirected Request` (`Outcome::NotServed(home)`)
     ///   for up to `MAX_MISDIRECTED_HOPS` (`2`) hops because `421` confirms the
-    ///   misdirected server refused the request without mutating any ref.
+    ///   misdirected server refused the request without mutating any WAL.
     async fn send_signed_once(
         &self,
         route: &Route,
@@ -841,6 +914,7 @@ impl HttpGatewayClient {
                     &active_base,
                     route,
                     body.as_ref(),
+                    &[],
                     extra_headers,
                     max_success_bytes,
                 )
@@ -854,7 +928,7 @@ impl HttpGatewayClient {
                             active_base = home_url;
                             continue;
                         }
-                        return Err(self.map_error_response(&resp, "PUT ref misdirected"));
+                        return Err(self.map_error_response(&resp, "POST wal misdirected"));
                     }
 
                     if resp.status == StatusCode::TOO_MANY_REQUESTS || resp.status.is_server_error()
@@ -865,20 +939,20 @@ impl HttpGatewayClient {
                             &resp.body,
                             0,
                         );
-                        return Err(StoreError::RefWriteReread {
+                        return Err(StoreError::WalWriteReread {
                             status: Some(resp.status.as_u16()),
                             retry_after_secs,
-                            message: format!("PUT ref received transient HTTP {}", resp.status),
+                            message: format!("POST wal received transient HTTP {}", resp.status),
                         });
                     }
 
                     return Ok(resp);
                 }
                 Err(err) => {
-                    return Err(StoreError::RefWriteReread {
+                    return Err(StoreError::WalWriteReread {
                         status: err.status().map(|s| s.as_u16()),
                         retry_after_secs: None,
-                        message: format!("PUT ref transport error: {err}"),
+                        message: format!("POST wal transport error: {err}"),
                     });
                 }
             }
@@ -892,7 +966,7 @@ impl HttpGatewayClient {
     /// Returns [`StoreError`] on HTTP failure or malformed store record bytes.
     pub async fn get_store(&self) -> Result<(StoreRecord, u64), StoreError> {
         let resp = self
-            .send_signed_idempotent(&Route::Store, None, &[], MAX_METADATA_RESPONSE_BYTES)
+            .send_signed_idempotent(&Route::Store, None, &[], &[], MAX_METADATA_RESPONSE_BYTES)
             .await?;
         if !resp.status.is_success() {
             return Err(self.map_error_response(&resp, "GET /v1/store"));
@@ -914,7 +988,7 @@ impl HttpGatewayClient {
         let route = Route::Has(domain.clone());
         let body = Bytes::from(encode_has_request(ids)?);
         let resp = self
-            .send_signed_idempotent(&route, Some(body), &[], MAX_METADATA_RESPONSE_BYTES)
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
             .await?;
         if !resp.status.is_success() {
             return Err(self.map_error_response(&resp, "POST has"));
@@ -971,7 +1045,7 @@ impl HttpGatewayClient {
 
         let route = Route::PackGet(domain.clone(), id);
         let resp = self
-            .send_signed_idempotent(&route, None, &headers, max_success_bytes)
+            .send_signed_idempotent(&route, None, &[], &headers, max_success_bytes)
             .await?;
         if resp.status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -1026,7 +1100,7 @@ impl HttpGatewayClient {
     ) -> Result<PackPutOutcome, StoreError> {
         let route = Route::PackPut(domain.clone(), id);
         let resp = self
-            .send_signed_idempotent(&route, Some(body), &[], MAX_METADATA_RESPONSE_BYTES)
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
             .await?;
         match resp.status {
             StatusCode::OK | StatusCode::CREATED => Ok(PackPutOutcome::Stored {
@@ -1051,7 +1125,7 @@ impl HttpGatewayClient {
     ) -> Result<Option<(PackIndex, u64)>, StoreError> {
         let route = Route::Index(domain.clone(), id);
         let resp = self
-            .send_signed_idempotent(&route, None, &[], MAX_METADATA_RESPONSE_BYTES)
+            .send_signed_idempotent(&route, None, &[], &[], MAX_METADATA_RESPONSE_BYTES)
             .await?;
         if resp.status == StatusCode::NOT_FOUND {
             return Ok(None);
@@ -1063,159 +1137,6 @@ impl HttpGatewayClient {
             message: format!("invalid pack index: {err}"),
         })?;
         Ok(Some((index, resp.store_now)))
-    }
-
-    /// Reads a ref via `GET /v1/<domain>/refs/<name>`, with optional `If-None-Match`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] on unexpected HTTP status or malformed record/ETag.
-    pub async fn get_ref(
-        &self,
-        domain: &Domain,
-        name: &RefName,
-        if_none_match: Option<u64>,
-    ) -> Result<RefGetResponse, StoreError> {
-        let route = Route::RefGet(domain.clone(), name.clone());
-        let mut headers = Vec::new();
-        if let Some(seq) = if_none_match {
-            headers.push((IF_NONE_MATCH, format!("\"{seq}\"")));
-        }
-        let resp = self
-            .send_signed_idempotent(&route, None, &headers, MAX_METADATA_RESPONSE_BYTES)
-            .await?;
-        if resp.status == StatusCode::NOT_FOUND {
-            return Ok(RefGetResponse::NotFound {
-                store_now: resp.store_now,
-            });
-        }
-        if resp.status == StatusCode::NOT_MODIFIED {
-            return Ok(RefGetResponse::NotModified {
-                store_now: resp.store_now,
-            });
-        }
-        if !resp.status.is_success() {
-            return Err(self.map_error_response(&resp, "GET ref"));
-        }
-        #[allow(deprecated)]
-        let record = decode_ref_record(&resp.body)?;
-        let etag = resp
-            .headers
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| parse_etag(raw.as_bytes()))
-            .unwrap_or(record.seq);
-        Ok(RefGetResponse::Found {
-            record,
-            etag,
-            store_now: resp.store_now,
-        })
-    }
-
-    /// Creates or compare-and-swaps a ref via `PUT /v1/<domain>/refs/<name>`.
-    ///
-    /// **Never** blindly retries on `5xx`, `429`, or transport errors; returns
-    /// [`StoreError::RefWriteReread`] so the caller re-reads the ref before
-    /// reconciling.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::RefWriteReread`] on transient failures, or other
-    /// [`StoreError`] variants on encoding, signing, or non-conflict HTTP failure.
-    pub async fn put_ref(
-        &self,
-        domain: &Domain,
-        name: &RefName,
-        condition: Condition,
-        record: &RefRecord,
-    ) -> Result<RefPutOutcome, StoreError> {
-        let route = Route::RefPut(domain.clone(), name.clone());
-        let mut headers = Vec::new();
-        if let Some(hdr) = condition.if_match_header()
-            && let Ok(text) = String::from_utf8(hdr)
-        {
-            headers.push((IF_MATCH, text));
-        }
-        if let Some(hdr) = condition.if_none_match_header()
-            && let Ok(text) = String::from_utf8(hdr)
-        {
-            headers.push((IF_NONE_MATCH, text));
-        }
-        #[allow(deprecated)]
-        let body = Bytes::from(encode_ref_record(record)?);
-        let resp = self
-            .send_signed_once(&route, Some(body), &headers, MAX_METADATA_RESPONSE_BYTES)
-            .await?;
-
-        if matches!(
-            resp.status,
-            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
-        ) {
-            let current = match Outcome::decode_error_body(&resp.body) {
-                Ok(Outcome::Conflict(rec)) => rec,
-                _ => None,
-            };
-            return Ok(RefPutOutcome::Conflict {
-                current,
-                store_now: resp.store_now,
-            });
-        }
-        if !resp.status.is_success() {
-            return Err(self.map_error_response(&resp, "PUT ref"));
-        }
-        let etag = resp
-            .headers
-            .get(ETAG)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|raw| parse_etag(raw.as_bytes()))
-            .unwrap_or(record.seq);
-        Ok(RefPutOutcome::Accepted {
-            etag,
-            store_now: resp.store_now,
-        })
-    }
-
-    /// Lists refs under `prefix` via `GET /v1/<domain>/refs?prefix=...`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] on HTTP or CBOR decoding failure.
-    pub async fn list_refs(
-        &self,
-        domain: &Domain,
-        prefix: Vec<Vec<u8>>,
-    ) -> Result<(Vec<RefListingRow>, u64), StoreError> {
-        let route = Route::RefList(domain.clone(), prefix);
-        let resp = self
-            .send_signed_idempotent(&route, None, &[], MAX_METADATA_RESPONSE_BYTES)
-            .await?;
-        if !resp.status.is_success() {
-            return Err(self.map_error_response(&resp, "GET ref list"));
-        }
-        let rows = decode_ref_listing(&resp.body)?;
-        Ok((rows, resp.store_now))
-    }
-
-    /// Reads ref log records via `GET /v1/<domain>/logs/<name>?from=<from>`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError`] on HTTP or CBOR decoding failure.
-    pub async fn get_log(
-        &self,
-        domain: &Domain,
-        name: &RefName,
-        from: u64,
-    ) -> Result<(Vec<RefRecord>, u64), StoreError> {
-        let route = Route::Log(domain.clone(), name.clone(), from);
-        let resp = self
-            .send_signed_idempotent(&route, None, &[], MAX_METADATA_RESPONSE_BYTES)
-            .await?;
-        if !resp.status.is_success() {
-            return Err(self.map_error_response(&resp, "GET ref log"));
-        }
-        let entries = decode_log_response(&resp.body)?;
-        Ok((entries, resp.store_now))
     }
 
     /// Requests presigned pack range URLs via `POST /v1/<domain>/presign`.
@@ -1231,13 +1152,385 @@ impl HttpGatewayClient {
         let route = Route::Presign(domain.clone());
         let body = Bytes::from(encode_presign_request(ranges)?);
         let resp = self
-            .send_signed_idempotent(&route, Some(body), &[], MAX_METADATA_RESPONSE_BYTES)
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
             .await?;
         if !resp.status.is_success() {
             return Err(self.map_error_response(&resp, "POST presign"));
         }
         let links = decode_presign_response(&resp.body)?;
         Ok((links, resp.store_now))
+    }
+
+    /// Queries the writer's next expected `(next_seq, expected_prev_wal_hash)`
+    /// via `GET /v1/<domain>/wal/<writer>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::GatewayOutcome`] with `412 Conflict` when the
+    /// writer's WAL chain is gapped or corrupt, or another [`StoreError`] on
+    /// HTTP/CBOR failure.
+    pub async fn get_wal_head(
+        &self,
+        domain: &Domain,
+        writer: &[u8],
+    ) -> Result<(u64, Digest, u64), StoreError> {
+        let route = Route::WalHead(domain.clone(), writer.to_vec());
+        let resp = self
+            .send_signed_idempotent(&route, None, &[], &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "GET wal head"));
+        }
+        let (next_seq, prev_hash) = decode_wal_head(&resp.body)?;
+        Ok((next_seq, prev_hash, resp.store_now))
+    }
+
+    /// Appends a signed WAL segment via `POST /v1/<domain>/wal/<writer>` with
+    /// mandatory `If-None-Match: *`.
+    ///
+    /// **Never** blindly retries on `5xx`, `429`, or transport errors; returns
+    /// [`StoreError::WalWriteReread`] so the caller re-reads the WAL head first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::WalWriteReread`] on transient failures, or another
+    /// [`StoreError`] on signing or non-conflict HTTP failure.
+    pub async fn append_wal(
+        &self,
+        domain: &Domain,
+        writer: &[u8],
+        segment_bytes: Bytes,
+    ) -> Result<WalAppendOutcome, StoreError> {
+        let route = Route::WalAppend(domain.clone(), writer.to_vec());
+        let headers = [(IF_NONE_MATCH, "*".to_owned())];
+        let resp = self
+            .send_signed_once(
+                &route,
+                Some(segment_bytes),
+                &headers,
+                MAX_METADATA_RESPONSE_BYTES,
+            )
+            .await?;
+        if matches!(
+            resp.status,
+            StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT
+        ) {
+            return Ok(WalAppendOutcome::Conflict {
+                store_now: resp.store_now,
+            });
+        }
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "POST wal append"));
+        }
+        Ok(WalAppendOutcome::Created {
+            store_now: resp.store_now,
+        })
+    }
+
+    /// Uploads a writer-scoped WAL delta pack via
+    /// `PUT /v1/<domain>/wal/<writer>/packs/<id>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on HTTP, transport, or nonce decoding failure.
+    pub async fn put_wal_pack(
+        &self,
+        domain: &Domain,
+        writer: &[u8],
+        id: Digest,
+        body: Bytes,
+    ) -> Result<WalPackPutOutcome, StoreError> {
+        let route = Route::WalPackPut(domain.clone(), writer.to_vec(), id);
+        let resp = self
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        match resp.status {
+            StatusCode::OK | StatusCode::CREATED => {
+                let nonce = decode_wal_pack_put_response(&resp.body)?;
+                Ok(WalPackPutOutcome::Stored {
+                    nonce,
+                    store_now: resp.store_now,
+                })
+            }
+            StatusCode::ACCEPTED => Ok(WalPackPutOutcome::Pending {
+                store_now: resp.store_now,
+            }),
+            _ => Err(self.map_error_response(&resp, "PUT wal pack")),
+        }
+    }
+
+    /// Looks up the winning catalog variant for `(ns, key)` via
+    /// `GET /v1/<domain>/catalog/<ns>/<key>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on non-404 HTTP, selector encoding, or CBOR failure.
+    pub async fn catalog_get(
+        &self,
+        domain: &Domain,
+        ns: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<Option<(CatalogRow, u64)>, StoreError> {
+        let sel_bytes = match selector {
+            Some(sel) => encode_selector(sel)?,
+            None => Vec::new(),
+        };
+        let route = Route::CatalogGet {
+            domain: domain.clone(),
+            ns: ns.to_vec(),
+            key: key.to_vec(),
+            all_variants: false,
+        };
+        let resp = self
+            .send_signed_idempotent(&route, None, &sel_bytes, &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if resp.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "GET catalog"));
+        }
+        let row = decode_catalog_row(&resp.body)?;
+        Ok(Some((row, resp.store_now)))
+    }
+
+    /// Looks up all tier-admitted non-recalled catalog variants for `(ns, key)`
+    /// via `GET /v1/<domain>/catalog/<ns>/<key>?all=1`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on non-404 HTTP, selector encoding, or CBOR failure.
+    pub async fn catalog_get_all(
+        &self,
+        domain: &Domain,
+        ns: &[u8],
+        key: &[u8],
+        selector: Option<&Selector>,
+    ) -> Result<Option<(Vec<CatalogVariantRow>, u64)>, StoreError> {
+        let sel_bytes = match selector {
+            Some(sel) => encode_selector(sel)?,
+            None => Vec::new(),
+        };
+        let route = Route::CatalogGet {
+            domain: domain.clone(),
+            ns: ns.to_vec(),
+            key: key.to_vec(),
+            all_variants: true,
+        };
+        let resp = self
+            .send_signed_idempotent(&route, None, &sel_bytes, &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if resp.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "GET catalog?all=1"));
+        }
+        let rows = decode_catalog_variants(&resp.body)?;
+        Ok(Some((rows, resp.store_now)))
+    }
+
+    /// Performs a sorted catalog prefix scan via
+    /// `GET /v1/<domain>/catalog/<ns>?prefix=<pre>&n=<limit>[&after=<after>]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on HTTP, selector encoding, or CBOR failure.
+    pub async fn catalog_scan(
+        &self,
+        domain: &Domain,
+        ns: &[u8],
+        prefix: &[u8],
+        limit: u64,
+        after: Option<&[u8]>,
+        selector: Option<&Selector>,
+    ) -> Result<(Vec<CatalogRow>, Option<Vec<u8>>, u64), StoreError> {
+        let sel_bytes = match selector {
+            Some(sel) => encode_selector(sel)?,
+            None => Vec::new(),
+        };
+        let route = Route::CatalogScan {
+            domain: domain.clone(),
+            ns: ns.to_vec(),
+            prefix: prefix.to_vec(),
+            limit,
+            after: after.map(<[u8]>::to_vec),
+        };
+        let resp = self
+            .send_signed_idempotent(&route, None, &sel_bytes, &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "GET catalog scan"));
+        }
+        let (rows, next_after) = decode_catalog_scan(&resp.body)?;
+        Ok((rows, next_after, resp.store_now))
+    }
+
+    /// Fetches the active L1 manifest summary via `GET /v1/<domain>/catalog/_manifest`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on non-404 HTTP, selector encoding, or CBOR failure.
+    pub async fn catalog_manifest(
+        &self,
+        domain: &Domain,
+        selector: Option<&Selector>,
+    ) -> Result<Option<(ManifestSummary, u64)>, StoreError> {
+        let sel_bytes = match selector {
+            Some(sel) => encode_selector(sel)?,
+            None => Vec::new(),
+        };
+        let route = Route::CatalogManifest(domain.clone());
+        let resp = self
+            .send_signed_idempotent(&route, None, &sel_bytes, &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if resp.status == StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "GET catalog _manifest"));
+        }
+        let summary = decode_manifest_summary(&resp.body)?;
+        Ok(Some((summary, resp.store_now)))
+    }
+
+    /// Submits a signed provenance endorsement via `POST /v1/<domain>/provenance/endorse`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on encoding or HTTP failure.
+    pub async fn endorse(
+        &self,
+        domain: &Domain,
+        endorsement: &Endorsement,
+    ) -> Result<u64, StoreError> {
+        let route = Route::Endorse(domain.clone());
+        let body = Bytes::from(endorsement.encode()?);
+        let resp = self
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "POST provenance endorse"));
+        }
+        Ok(resp.store_now)
+    }
+
+    /// Submits a domain-scoped permanent recall via `POST /v1/<domain>/provenance/recall`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on encoding or HTTP failure.
+    pub async fn recall(
+        &self,
+        domain: &Domain,
+        entry: &RecallEntry,
+        root: Option<&RootBlock>,
+    ) -> Result<u64, StoreError> {
+        let route = Route::Recall(domain.clone());
+        let body = Bytes::from(encode_recall_request(entry, root)?);
+        let resp = self
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "POST provenance recall"));
+        }
+        Ok(resp.store_now)
+    }
+
+    /// Submits a store-wide global permanent recall via `POST /v1/provenance/recall`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError`] on encoding or HTTP failure.
+    pub async fn global_recall(
+        &self,
+        entry: &RecallEntry,
+        root: Option<&RootBlock>,
+    ) -> Result<u64, StoreError> {
+        let route = Route::GlobalRecall;
+        let body = Bytes::from(encode_recall_request(entry, root)?);
+        let resp = self
+            .send_signed_idempotent(&route, Some(body), &[], &[], MAX_METADATA_RESPONSE_BYTES)
+            .await?;
+        if !resp.status.is_success() {
+            return Err(self.map_error_response(&resp, "POST global recall"));
+        }
+        Ok(resp.store_now)
+    }
+
+    /// Legacy ref GET stub (deleted when `terrane-cli` migrates to WAL/catalog).
+    ///
+    /// # Errors
+    ///
+    /// Always returns HTTP 410 because legacy ref routes are retired.
+    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
+    #[allow(deprecated)]
+    pub async fn get_ref(
+        &self,
+        _domain: &Domain,
+        _name: &RefName,
+        _if_none_match: Option<u64>,
+    ) -> Result<RefGetResponse, StoreError> {
+        Err(StoreError::Http {
+            status: Some(410),
+            message: "legacy GET /refs route retired; use catalog_get/catalog_get_all".to_owned(),
+        })
+    }
+
+    /// Legacy ref PUT stub (deleted when `terrane-cli` migrates to WAL/catalog).
+    ///
+    /// # Errors
+    ///
+    /// Always returns HTTP 410 because legacy ref routes are retired.
+    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
+    #[allow(deprecated)]
+    pub async fn put_ref(
+        &self,
+        _domain: &Domain,
+        _name: &RefName,
+        _expected_seq: Option<u64>,
+        _record: &RefRecord,
+    ) -> Result<RefPutOutcome, StoreError> {
+        Err(StoreError::Http {
+            status: Some(410),
+            message: "legacy PUT /refs route retired; use append_wal".to_owned(),
+        })
+    }
+
+    /// Legacy ref list stub (deleted when `terrane-cli` migrates to WAL/catalog).
+    ///
+    /// # Errors
+    ///
+    /// Always returns HTTP 410 because legacy ref routes are retired.
+    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
+    pub async fn list_refs(
+        &self,
+        _domain: &Domain,
+        _prefix: Vec<Vec<u8>>,
+    ) -> Result<(Vec<(Vec<Vec<u8>>, Digest)>, u64), StoreError> {
+        Err(StoreError::Http {
+            status: Some(410),
+            message: "legacy GET /refs listing retired; use catalog_scan".to_owned(),
+        })
+    }
+
+    /// Legacy ref log stub (deleted when `terrane-cli` migrates to WAL/catalog).
+    ///
+    /// # Errors
+    ///
+    /// Always returns HTTP 410 because legacy log routes are retired.
+    #[deprecated(note = "legacy ref path; deleted during WAL/catalog stack migration")]
+    pub async fn get_log(
+        &self,
+        _domain: &Domain,
+        _name: &RefName,
+        _from: u64,
+    ) -> Result<(Vec<RefRecord>, u64), StoreError> {
+        Err(StoreError::Http {
+            status: Some(410),
+            message: "legacy GET /logs route retired; use catalog/WAL routes".to_owned(),
+        })
     }
 }
 
@@ -1250,7 +1543,6 @@ mod tests {
     use terrane_authz::{
         Ed25519TokenScheme, Grant, Pattern, Proof, RootBlock, Verb, authorize, issue_token_ed25519,
     };
-    use terrane_core::refs::RefTarget;
     use terrane_wire::encode_has_response;
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::TcpListener;
@@ -1579,22 +1871,15 @@ mod tests {
             "421 hop must re-sign with fresh proof"
         );
 
-        // 3. 202 Pending on PUT pack + 412 Conflict with CBOR RefRecord + NO blind retry on 503 PUT ref!
-        let existing_rec = RefRecord {
-            target: RefTarget::Commit(Digest::new([0x77; 32])),
-            seq: 9,
-            epoch: 2,
-            retired: Vec::new(),
-        };
-        let Ok(Some(conflict_body)) = Outcome::Conflict(Some(existing_rec.clone())).encode_body()
-        else {
+        // 3. 202 Pending on PUT pack + 412 Conflict on POST wal + NO blind retry on 503 POST wal!
+        let Ok(Some(conflict_body)) = Outcome::Conflict.encode_body() else {
             panic!("encode 412");
         };
         let Ok(Some(unavail_body)) = Outcome::Unavailable(7).encode_body() else {
             panic!("encode 503");
         };
-        let ref_put_503_hits = Arc::new(AtomicUsize::new(0));
-        let ref_put_503_hits_clone = Arc::clone(&ref_put_503_hits);
+        let wal_503_hits = Arc::new(AtomicUsize::new(0));
+        let wal_503_hits_clone = Arc::clone(&wal_503_hits);
         let (srv_url, _, srv_handle) = spawn_mock_server(3, move |idx, _req| match idx {
             0 => MockReply {
                 status: 202,
@@ -1615,7 +1900,7 @@ mod tests {
                 body: conflict_body.clone(),
             },
             _ => {
-                ref_put_503_hits_clone.fetch_add(1, Ordering::SeqCst);
+                wal_503_hits_clone.fetch_add(1, Ordering::SeqCst);
                 MockReply {
                     status: 503,
                     reason: "Service Unavailable",
@@ -1638,44 +1923,29 @@ mod tests {
         };
         assert_eq!(pack_out, PackPutOutcome::Pending { store_now: 420 });
 
-        let Ok(ref_name) = RefName::parse("heads/main") else {
-            panic!("ref name");
-        };
-        let new_rec = RefRecord {
-            target: RefTarget::Commit(Digest::new([0x88; 32])),
-            seq: 10,
-            epoch: 2,
-            retired: Vec::new(),
-        };
         let Ok(conflict_out) = gw_srv
-            .put_ref(&Domain::Public, &ref_name, Condition::IfMatch(8), &new_rec)
+            .append_wal(&Domain::Public, b"writer-1", Bytes::from_static(b"seg"))
             .await
         else {
-            panic!("put_ref 412");
+            panic!("append_wal 412");
         };
-        assert_eq!(
-            conflict_out,
-            RefPutOutcome::Conflict {
-                current: Some(existing_rec),
-                store_now: 421,
-            }
-        );
+        assert_eq!(conflict_out, WalAppendOutcome::Conflict { store_now: 421 });
 
         let err = gw_srv
-            .put_ref(&Domain::Public, &ref_name, Condition::IfMatch(9), &new_rec)
+            .append_wal(&Domain::Public, b"writer-1", Bytes::from_static(b"seg"))
             .await;
         assert!(matches!(
             err,
-            Err(StoreError::RefWriteReread {
+            Err(StoreError::WalWriteReread {
                 status: Some(503),
                 retry_after_secs: Some(7),
                 ..
             })
         ));
         assert_eq!(
-            ref_put_503_hits.load(Ordering::SeqCst),
+            wal_503_hits.load(Ordering::SeqCst),
             1,
-            "PUT ref MUST NEVER blindly retry on 503!"
+            "POST wal MUST NEVER blindly retry on 503!"
         );
         let _ = srv_handle.await;
 
