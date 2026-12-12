@@ -15,6 +15,8 @@ use std::process::Command;
 
 use crate::MediaError;
 
+const MAX_SYSFS_ATTR_BYTES: u64 = 4096;
+
 /// The GPT partition labels that identify an installed AOS disk.
 pub const INSTALLED_PARTITION_LABELS: [&str; 6] = [
     "ESP",
@@ -244,7 +246,9 @@ pub fn disk_of(device: &Path) -> Result<PathBuf, MediaError> {
 ///
 /// Returns [`MediaError`] when the `removable` attribute cannot be read.
 pub fn is_removable(disk: &Path) -> Result<bool, MediaError> {
-    Ok(fs::read_to_string(disk.join("removable"))?.trim() != "0")
+    let bytes = crate::read_bounded_file(&disk.join("removable"), MAX_SYSFS_ATTR_BYTES)?;
+    let text = String::from_utf8(bytes).map_err(|error| MediaError::Topology(error.to_string()))?;
+    Ok(text.trim() != "0")
 }
 
 /// Rejects a device or any of its partitions that is mounted or held.
@@ -269,7 +273,9 @@ pub fn ensure_unused(device: &Path) -> Result<(), MediaError> {
                 node.display()
             )));
         }
-        let device_id = fs::read_to_string(node.join("dev"))?;
+        let device_id_bytes = crate::read_bounded_file(&node.join("dev"), MAX_SYSFS_ATTR_BYTES)?;
+        let device_id = String::from_utf8(device_id_bytes)
+            .map_err(|error| MediaError::Topology(error.to_string()))?;
         let device_id = device_id.trim();
         if crate::mountinfo::is_device_mounted(&mounts, device_id) {
             return Err(MediaError::Topology(format!(

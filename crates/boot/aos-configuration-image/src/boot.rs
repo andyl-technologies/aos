@@ -5,11 +5,12 @@
 //! verifies its immutable lower receipt before invoking the AOS mount tool.
 
 use std::fs;
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context as _, Result, ensure};
+use aos_core::io::read_bounded;
+use aos_fs::{RegularReadOptions, read_regular_to_string};
 
 use crate::lower::{Tools, validate_beneath};
 use crate::model::Lower;
@@ -67,14 +68,22 @@ pub fn mount_generation(request: &GenerationMountRequest<'_>) -> Result<()> {
         fs::create_dir_all(destination)?;
         return Ok(());
     }
-    let metadata = fs::symlink_metadata(binding)
-        .with_context(|| format!("inspecting configuration binding {}", binding.display()))?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= 128,
-        "configuration binding is not a bounded immutable file"
-    );
-    let effect = fs::read_to_string(binding)
-        .with_context(|| format!("reading configuration binding {}", binding.display()))?;
+    let effect = match read_regular_to_string(binding, RegularReadOptions::nofollow(128)) {
+        Ok(effect) => effect,
+        Err(error) if error.is_not_found() => {
+            return Err(error).with_context(|| {
+                format!("inspecting configuration binding {}", binding.display())
+            });
+        }
+        Err(error) => {
+            return Err(error).with_context(|| {
+                format!(
+                    "configuration binding {} is not a bounded immutable file",
+                    binding.display()
+                )
+            });
+        }
+    };
     let effect = effect.trim_end_matches('\n');
     ensure!(
         aos_boot_media::digest::is_canonical(effect),
@@ -101,16 +110,15 @@ pub fn mount_generation(request: &GenerationMountRequest<'_>) -> Result<()> {
                 runtime.display()
             )
         })?;
-    let mut output = Vec::new();
-    child
+    let stdout = child
         .stdout
         .take()
-        .context("capturing committed lower result")?
-        .take(16 * 1024 + 1)
-        .read_to_end(&mut output)?;
+        .context("capturing committed lower result")?;
+    let output = read_bounded(stdout, 16 * 1024);
     let status = child.wait()?;
+    let output = output.context("native generation result inspection failed")?;
     ensure!(
-        status.success() && output.len() <= 16 * 1024,
+        status.success(),
         "native generation result inspection failed"
     );
     let lower: Lower =
@@ -229,7 +237,8 @@ mod tests {
     }
 
     #[test]
-    fn bootstrap_generation_zero_creates_destination_when_uninitialized_and_rejects_published_profile() {
+    fn bootstrap_generation_zero_creates_destination_when_uninitialized_and_rejects_published_profile()
+     {
         let root = tempfile::tempdir().unwrap();
         let profile = root.path().join("var/lib/profiles/system");
         let binding = root.path().join("usr/lib/aos/configuration-lower-effect");

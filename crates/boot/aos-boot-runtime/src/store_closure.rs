@@ -1,13 +1,13 @@
 //! Queries complete store closures through the selected source-built Nix tool.
 
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, ensure};
+use aos_core::io::{BoundedReadError, read_bounded};
 
-const CLOSURE_BYTES: u64 = 32 * 1024 * 1024;
+const CLOSURE_BYTES: usize = 32 * 1024 * 1024;
 
 pub(crate) fn closure_paths(
     command: &mut Command,
@@ -19,19 +19,20 @@ pub(crate) fn closure_paths(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
         .spawn()?;
-    let mut bytes = Vec::new();
-    let read = child
-        .stdout
-        .take()
-        .context("closure query has no stdout")?
-        .take(CLOSURE_BYTES + 1)
-        .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() as u64 > CLOSURE_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        read?;
-        anyhow::bail!("store closure exceeds its bounded inventory");
-    }
+    let stdout = child.stdout.take().context("closure query has no stdout")?;
+    let bytes = match read_bounded(stdout, CLOSURE_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            match error {
+                BoundedReadError::ExceedsLimit { .. } => {
+                    anyhow::bail!("store closure exceeds its bounded inventory");
+                }
+                BoundedReadError::Io(io_err) => return Err(io_err.into()),
+            }
+        }
+    };
     ensure!(
         child.wait()?.success(),
         "selected store closure query failed"

@@ -3,10 +3,11 @@
 //! Accepts `[ { "kind": "store-file", "path": "/nix/store/.../ca.pem" } ]`
 //! on stdin. Diagnostics go to stderr; stdout contains only bundle bytes.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use aos_configuration_image::{certificate_bundle, model::CertificatePart};
+use aos_core::io::{BoundedReadError, read_bounded};
 
 fn main() {
     if let Err(error) = run() {
@@ -20,12 +21,13 @@ fn run() -> Result<()> {
         std::env::args_os().len() == 1,
         "expected certificate-source JSON on stdin"
     );
-    let mut input = Vec::new();
-    io::stdin().take(1024 * 1024 + 1).read_to_end(&mut input)?;
-    ensure!(
-        input.len() <= 1024 * 1024,
-        "certificate input exceeds its JSON bound"
-    );
+    let input = match read_bounded(io::stdin(), 1024 * 1024) {
+        Ok(bytes) => bytes,
+        Err(BoundedReadError::ExceedsLimit { .. }) => {
+            bail!("certificate input exceeds its JSON bound");
+        }
+        Err(BoundedReadError::Io(error)) => return Err(error.into()),
+    };
     let parts: Vec<CertificatePart> = serde_json::from_slice(&input)?;
     io::stdout().write_all(&certificate_bundle(&parts)?)?;
     Ok(())

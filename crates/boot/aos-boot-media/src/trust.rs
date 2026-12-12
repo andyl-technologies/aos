@@ -6,6 +6,7 @@
 //! artifact; a malformed bundle is rejected rather than partially consumed.
 
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -97,13 +98,28 @@ impl DbTrust {
     }
 
     fn active_certificates(&self) -> Result<Vec<String>, MediaError> {
-        let metadata = fs::metadata(&self.bundle)?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_TRUST_BUNDLE_BYTES {
-            return Err(MediaError::Rejected(
-                "authorized db trust bundle is empty, oversized, or not a regular file".into(),
-            ));
-        }
-        let bundle = fs::read_to_string(&self.bundle)?;
+        let bytes = match crate::read_bounded_file(&self.bundle, MAX_TRUST_BUNDLE_BYTES) {
+            Ok(bytes) if !bytes.is_empty() => bytes,
+            Ok(_) => {
+                return Err(MediaError::Rejected(
+                    "authorized db trust bundle is empty, oversized, or not a regular file".into(),
+                ));
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    io::ErrorKind::InvalidInput | io::ErrorKind::FileTooLarge
+                ) =>
+            {
+                return Err(MediaError::Rejected(
+                    "authorized db trust bundle is empty, oversized, or not a regular file".into(),
+                ));
+            }
+            Err(error) => return Err(MediaError::Io(error)),
+        };
+        let bundle = String::from_utf8(bytes).map_err(|_| {
+            MediaError::Rejected("authorized db trust bundle is not valid UTF-8".into())
+        })?;
         parse_certificates(&bundle).map_err(MediaError::Rejected)
     }
 

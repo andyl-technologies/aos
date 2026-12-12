@@ -5,18 +5,21 @@
 //! configuration overlay. Public certificate streams reject private key data.
 
 use std::fs;
-use std::io::Read as _;
 use std::io::Write as _;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use aos_core::io::{BoundedReadError, read_bounded};
+use aos_fs::{OpenRegularOptions, RegularReadOptions, open_regular, read_regular};
 use base64::Engine as _;
 use rustix::fs::{
     AtFlags, FileType, Mode, OFlags, fchmod, mkdirat, mknodat, openat, symlinkat, unlinkat,
 };
 
 use crate::model::{CertificatePart, Entry, Input};
+
+const STORE_FILE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn render(input: &Input, tree: &Path) -> Result<()> {
     input.validate()?;
@@ -74,11 +77,17 @@ pub(crate) fn render(input: &Input, tree: &Path) -> Result<()> {
             Entry::StoreFile { path, mode } => {
                 let resolved = fs::canonicalize(path)?;
                 input.validate_source(resolved.to_str().context("source path is not UTF-8")?)?;
-                ensure!(
-                    resolved.is_file(),
-                    "configuration source is not a regular file"
-                );
-                write_file_beneath(&root, target, &fs::read(resolved)?, mode)?;
+                let bytes = read_regular(
+                    &resolved,
+                    RegularReadOptions::nofollow(STORE_FILE_MAX_BYTES),
+                )
+                .with_context(|| {
+                    format!(
+                        "configuration source {} is not a bounded regular file",
+                        resolved.display()
+                    )
+                })?;
+                write_file_beneath(&root, target, &bytes, mode)?;
             }
             Entry::CertificateBundle { parts, mode } => {
                 let bundle = certificate_bundle(parts)?;
@@ -305,16 +314,15 @@ pub fn certificate_bundle(parts: &[CertificatePart]) -> Result<Vec<u8>> {
                             .all(|part| !matches!(part, "" | "." | "..")),
                     "certificate source is not a normalized store path"
                 );
-                let metadata = fs::symlink_metadata(path)?;
-                ensure!(
-                    metadata.is_file() && !metadata.file_type().is_symlink(),
-                    "certificate source is not a regular retained file"
-                );
-                let mut bytes = Vec::new();
-                fs::File::open(path)?
-                    .take(MAX_BYTES as u64 + 1)
-                    .read_to_end(&mut bytes)?;
-                bytes
+                let file = open_regular(Path::new(path), OpenRegularOptions::nofollow())
+                    .context("certificate source is not a regular retained file")?;
+                match read_bounded(file, MAX_BYTES) {
+                    Ok(bytes) => bytes,
+                    Err(BoundedReadError::ExceedsLimit { .. }) => {
+                        bail!("certificate bundle exceeds its byte bound");
+                    }
+                    Err(BoundedReadError::Io(error)) => return Err(error.into()),
+                }
             }
         };
         ensure!(

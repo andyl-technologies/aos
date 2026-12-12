@@ -5,14 +5,14 @@
 //! physical identity and retained-payload checks before any default is changed.
 
 use std::fs;
-use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_core::Sha256Digest;
+use aos_core::io::{BoundedReadError, read_bounded};
 
-const STATUS_BYTES: u64 = 64;
+const STATUS_BYTES: usize = 64;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum BootStatus {
@@ -37,19 +37,25 @@ pub(super) fn query_status(executable: &Path, boot_root: &str) -> Result<BootSta
         .stderr(Stdio::inherit())
         .spawn()
         .context("observing the running boot status")?;
-    let mut bytes = Vec::new();
-    let read = child
+    let stdout = child
         .stdout
         .take()
-        .context("boot status has no output channel")?
-        .take(STATUS_BYTES + 1)
-        .read_to_end(&mut bytes);
-    if read.is_err() || bytes.len() as u64 > STATUS_BYTES {
-        let _ = child.kill();
-        let _ = child.wait();
-        read.context("reading the running boot status")?;
-        bail!("systemd boot status exceeds its output bound");
-    }
+        .context("boot status has no output channel")?;
+    let bytes = match read_bounded(stdout, STATUS_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            match error {
+                BoundedReadError::ExceedsLimit { .. } => {
+                    bail!("systemd boot status exceeds its output bound");
+                }
+                BoundedReadError::Io(io_err) => {
+                    return Err(io_err).context("reading the running boot status");
+                }
+            }
+        }
+    };
     let status = child
         .wait()
         .context("waiting for the running boot status")?;

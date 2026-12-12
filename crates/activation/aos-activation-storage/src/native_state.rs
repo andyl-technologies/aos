@@ -50,7 +50,8 @@ pub fn read<T: DeserializeOwned>(root: &Path, id: &str) -> Result<Option<T>> {
         file.metadata()?.is_file(),
         "storage claim is not a regular file"
     );
-    let bytes = aos_fs::read_bounded(&mut file, 65536).context("storage claim exceeds byte bound")?;
+    let bytes =
+        aos_fs::read_bounded(&mut file, 65536).context("storage claim exceeds byte bound")?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
@@ -80,6 +81,22 @@ pub fn remove(root: &Path, id: &str) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
     }
+}
+
+/// Runs a native OpenZFS command (`zfs` or `zpool`) and fails unless it exits cleanly.
+pub(crate) fn run_zfs_command(
+    executable: &Path,
+    tool: &str,
+    arguments: &[&str],
+    remaining_millis: u64,
+) -> Result<()> {
+    let output = crate::process::run_native(executable, arguments, remaining_millis)?;
+    ensure!(
+        output.status.success(),
+        "{tool} command failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    Ok(())
 }
 
 #[cfg(test)]
