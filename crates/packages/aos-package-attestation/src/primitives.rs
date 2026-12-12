@@ -3,13 +3,14 @@
 //! [`QuoteChecker`] separates TPM quote signature verification from generation
 //! source replay; quote records never provide their own trust anchors.
 
-use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use aos_core::digest::{Sha256Digest, decode_lower_hex_array, encode_hex, is_lower_hex_len};
-use aos_fs::{AtomicWriteOptions, write_atomic};
+use aos_fs::{AtomicWriteOptions, RegularReadOptions, read_regular, sync_parent, write_atomic};
 use serde::{Deserialize, Serialize};
+
+const MAX_HEX_ARTIFACT_BYTES: usize = 1024 * 1024;
 
 /// Schema identifier for canonical native generation-attestation records.
 pub const GENERATION_SCHEMA: &str = "aos.package.generation-attestation";
@@ -132,22 +133,18 @@ pub fn remove_file_durable_if_exists(path: &Path) -> Result<()> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error).with_context(|| format!("removing {}", path.display())),
     }
-    let parent = path
-        .parent()
-        .with_context(|| format!("path has no parent: {}", path.display()))?;
-    File::open(parent)
-        .with_context(|| format!("opening {}", parent.display()))?
-        .sync_all()
-        .with_context(|| format!("syncing {}", parent.display()))
+    sync_parent(path).with_context(|| format!("syncing parent directory of {}", path.display()))
 }
 
-/// Reads a binary artifact from disk and returns its lowercase hex encoding.
+/// Reads a bounded regular binary artifact from disk and returns its lowercase
+/// hex encoding.
 ///
 /// # Errors
 ///
-/// Returns an error if reading `path` fails.
+/// Returns an error if `path` is not a regular file, exceeds the artifact byte
+/// cap, or cannot be read.
 pub fn read_hex(path: &Path) -> Result<String> {
-    std::fs::read(path)
+    read_regular(path, RegularReadOptions::nofollow(MAX_HEX_ARTIFACT_BYTES))
         .with_context(|| format!("reading {}", path.display()))
         .map(|bytes| encode_hex(&bytes))
 }

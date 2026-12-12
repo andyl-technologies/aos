@@ -3,6 +3,13 @@
 //! The fixture models a committed provisioning receipt without partitioning a
 //! disk. Host source capture, evaluation, profile publication, handler dispatch,
 //! operator replacement and interrupted recovery use their production paths.
+//!
+//! Submodules:
+//! - [`acquisition`]: absent package discovery and acquisition over a signed registry.
+//! - [`dynamic`]: cross-store dynamic receipt handoff and GC preservation.
+
+mod acquisition;
+mod dynamic;
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -21,26 +28,26 @@ use serde::Deserialize;
 use super::{capture, reader, retained};
 
 #[derive(Deserialize)]
-struct Fixture {
+pub(super) struct Fixture {
     #[serde(rename = "hostBundle")]
-    host: PathBuf,
+    pub(super) host: PathBuf,
     #[serde(rename = "initrdBundle")]
-    initrd: PathBuf,
-    binding: PathBuf,
-    library: PathBuf,
+    pub(super) initrd: PathBuf,
+    pub(super) binding: PathBuf,
+    pub(super) library: PathBuf,
     #[serde(rename = "acquiredPackage")]
-    acquired_package: PathBuf,
+    pub(super) acquired_package: PathBuf,
     #[serde(rename = "acquiredEnvelope")]
-    acquired_envelope: PathBuf,
+    pub(super) acquired_envelope: PathBuf,
     #[serde(rename = "acquiredRuntimePayloads")]
-    acquired_runtime_payloads: Vec<PathBuf>,
+    pub(super) acquired_runtime_payloads: Vec<PathBuf>,
     #[serde(rename = "stateDirectory")]
-    state_directory: PathBuf,
+    pub(super) state_directory: PathBuf,
     #[serde(rename = "acquiredStateDirectory")]
-    acquired_state_directory: PathBuf,
+    pub(super) acquired_state_directory: PathBuf,
 }
 
-fn command(
+pub(super) fn command(
     input: &Path,
     state: &Path,
     profile: Option<PathBuf>,
@@ -61,7 +68,7 @@ fn command(
     })
 }
 
-async fn snapshot_host_nix(
+pub(super) async fn snapshot_host_nix(
     scratch: &Path,
     name: &str,
     host_nix: String,
@@ -77,7 +84,7 @@ async fn snapshot_host_nix(
     .context("joining runtime module snapshot task")?
 }
 
-fn current(profile: &Profile, executable: &Path) -> Result<(u32, EvaluationInput)> {
+pub(super) fn current(profile: &Profile, executable: &Path) -> Result<(u32, EvaluationInput)> {
     let number =
         aos_package_manager::profile::deployment::current_committed_generation(&profile.path)?
             .context("native fixture profile has no committed generation")?;
@@ -139,16 +146,16 @@ async fn verification_state(
         .context("joining verification state snapshot task")?
 }
 
-struct AdoptionHarness {
-    fixture: Fixture,
-    executable: PathBuf,
-    cancellation: CancellationToken,
-    scratch: tempfile::TempDir,
-    profile: Profile,
-    host: NativeDeploymentCommand,
-    initrd: NativeDeploymentCommand,
-    config: aos_registry_client::config::ApmConfig,
-    printer: aos_cli_ui::output::Printer,
+pub(super) struct AdoptionHarness {
+    pub(super) fixture: Fixture,
+    pub(super) executable: PathBuf,
+    pub(super) cancellation: CancellationToken,
+    pub(super) scratch: tempfile::TempDir,
+    pub(super) profile: Profile,
+    pub(super) host: NativeDeploymentCommand,
+    pub(super) initrd: NativeDeploymentCommand,
+    pub(super) config: aos_registry_client::config::ApmConfig,
+    pub(super) printer: aos_cli_ui::output::Printer,
 }
 
 impl AdoptionHarness {
@@ -226,7 +233,7 @@ impl AdoptionHarness {
         Ok((marker, descriptor))
     }
 
-    async fn read_state_file(&self, name: &str) -> Result<String> {
+    pub(super) async fn read_state_file(&self, name: &str) -> Result<String> {
         Ok(tokio::fs::read_to_string(self.fixture.state_directory.join(name)).await?)
     }
 
@@ -602,199 +609,6 @@ impl AdoptionHarness {
         );
         Ok(())
     }
-
-    async fn verify_absent_package_acquisition(
-        &self,
-        initial: &EvaluationInput,
-        recovered: u32,
-        recovered_input: &EvaluationInput,
-    ) -> Result<()> {
-        // A new authored option is unavailable in the retained baseline. Package
-        // discovery must acquire its signed payload and module before full checking,
-        // without publishing an intermediate package-only generation.
-        for path in &self.fixture.acquired_runtime_payloads {
-            let mut check = std::process::Command::new(&self.executable);
-            aos_nix::configure_aos_nix_store(&mut check)?;
-            ensure!(
-                check
-                    .args(["--check-validity"])
-                    .arg(path)
-                    .output()?
-                    .status
-                    .success(),
-                "runtime dependency payload was not carried by the baseline: {}",
-                path.display()
-            );
-        }
-        for path in [
-            &self.fixture.acquired_package,
-            &self.fixture.acquired_envelope,
-        ] {
-            let mut check = std::process::Command::new(&self.executable);
-            aos_nix::configure_aos_nix_store(&mut check)?;
-            ensure!(
-                !check
-                    .args(["--check-validity"])
-                    .arg(path)
-                    .output()?
-                    .status
-                    .success(),
-                "unbundled acquisition input was already present: {}",
-                path.display()
-            );
-        }
-        ensure!(
-            !recovered_input
-                .packages
-                .modules
-                .iter()
-                .any(|module| module.name == "boot-acquired-fixture"),
-            "acquired package module leaked into the image baseline"
-        );
-
-        let acquisition_registry = std::env::var_os("AOS_BOOT_ACQUISITION_REGISTRY")
-            .context("actual signed acquisition registry is required")?;
-        let registry: aos_registry_format::consumer::RegistryConfig =
-            serde_json::from_slice(&tokio::fs::read(acquisition_registry).await?)?;
-        ensure!(
-            registry
-                .signing
-                .as_ref()
-                .is_some_and(|signing| signing.required),
-            "acquisition registry must enforce signature verification"
-        );
-        let acquisition_config = aos_registry_client::config::ApmConfig {
-            registries: vec![(registry, None)],
-            ..self.config.clone()
-        };
-        let acquisition_source = snapshot_host_nix(
-            self.scratch.path(),
-            "acquired-role",
-            format!(
-                "{{ aos.apm.desiredPackages = [\"boot-acquired-fixture\"]; aos.bootstrapFixture = {{ value = \"interrupted\"; failAfterWrite = true; stateDir = {}; }}; aos.acquiredFixture = {{ value = \"acquired-through-typed-option\"; stateDir = {}; }}; }}\n",
-                aos_deployment::nix::nix_string(
-                    &self.fixture.state_directory.display().to_string()
-                ),
-                aos_deployment::nix::nix_string(
-                    &self.fixture.acquired_state_directory.display().to_string()
-                ),
-            ),
-        )
-        .await?;
-
-        let committed_history = || -> Result<BTreeMap<_, _>> {
-            aos_deployment::transaction::inspect(
-                &self.profile.path.join("deployment"),
-                aos_deployment::transaction::journal_limits(),
-            )?
-            .generations()
-            .iter()
-            .map(|(sequence, generation)| {
-                Ok((
-                    *sequence,
-                    (
-                        generation.content.clone(),
-                        generation.outputs.clone(),
-                        generation.deployment.canonical_bytes()?,
-                    ),
-                ))
-            })
-            .collect()
-        };
-
-        let generation_before_acquisition = current(&self.profile, &self.executable)?.0;
-        let history_before = committed_history()?;
-        let original_dispatch_count = self.read_state_file("count").await?;
-        aos_package_manager::install::native::reconfigure_at(
-            &acquisition_config,
-            &self.profile,
-            &acquisition_source,
-            false,
-            &self.printer,
-        )
-        .context("host-selected absent package acquisition")?;
-
-        let (acquired_generation, acquired_input) = current(&self.profile, &self.executable)?;
-        let history_after = committed_history()?;
-        let acquired_commit = aos_package_manager::profile::deployment::committed_generation(
-            &self.profile.path,
-            acquired_generation,
-        )?;
-        let new_commits = history_after
-            .keys()
-            .filter(|sequence| !history_before.contains_key(sequence))
-            .copied()
-            .collect::<Vec<_>>();
-        let previous_commits_unchanged = history_before
-            .iter()
-            .all(|(sequence, generation)| history_after.get(sequence) == Some(generation));
-        let sequences_before = history_before.keys().copied().collect::<Vec<_>>();
-        let sequences_after = history_after.keys().copied().collect::<Vec<_>>();
-        ensure!(
-            acquired_generation > generation_before_acquisition
-                && previous_commits_unchanged
-                && new_commits == [acquired_commit.sequence]
-                && !aos_package_manager::profile::deployment::has_pending_deployment(
-                    &self.profile.path,
-                )?,
-            "package acquisition did not publish exactly one committed generation: profile {generation_before_acquisition} -> {acquired_generation}, history {sequences_before:?} -> {sequences_after:?}"
-        );
-        eprintln!(
-            "acquisition profile {generation_before_acquisition} -> {acquired_generation} (earlier recovered {recovered}); committed sequences {sequences_before:?} -> {sequences_after:?}"
-        );
-        ensure!(
-            acquired_input
-                .packages
-                .artifacts
-                .iter()
-                .any(|artifact| Path::new(&artifact.path) == self.fixture.acquired_package)
-                && acquired_input
-                    .packages
-                    .modules
-                    .iter()
-                    .any(|module| module.name == "boot-acquired-fixture")
-                && acquired_input.runtime_configuration == acquisition_source.entrypoints
-                && initial
-                    .supplemental_inputs
-                    .iter()
-                    .all(|proof| acquired_input.supplemental_inputs.contains(proof)),
-            "acquired generation lost its selected root, module, authored source or original proof"
-        );
-        ensure!(
-            tokio::fs::read_to_string(self.fixture.acquired_state_directory.join("value")).await?
-                == "acquired-through-typed-option"
-                && tokio::fs::read_to_string(self.fixture.acquired_state_directory.join("count"))
-                    .await?
-                    .trim()
-                    == "1"
-                && self.read_state_file("count").await? == original_dispatch_count,
-            "new typed package configuration did not dispatch exactly once"
-        );
-
-        let jq = acquired_input
-            .packages
-            .artifacts
-            .iter()
-            .find(|artifact| artifact.name == "jq")
-            .context("acquired fixture lost its jq runtime package")?;
-        let development_output = jq
-            .outputs
-            .get("dev")
-            .context("actual jq fixture lacks its named development output")?;
-        let mut check = std::process::Command::new(&self.executable);
-        aos_nix::configure_aos_nix_store(&mut check)?;
-        ensure!(
-            !check
-                .args(["--check-validity"])
-                .arg(development_output)
-                .output()?
-                .status
-                .success(),
-            "unused jq development output was realized during acquisition"
-        );
-        retained::verify(&self.host, acquired_generation)?;
-        Ok(())
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -832,159 +646,5 @@ async fn exercise_adoption(acquire_absent_package: bool) -> Result<()> {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires the source-built dynamic preparation fixture and a private source store"]
 async fn committed_dynamic_receipts_cross_stores_with_exact_authority() -> Result<()> {
-    #[derive(Deserialize)]
-    struct DynamicFixture {
-        #[serde(flatten)]
-        fixture: Fixture,
-        #[serde(rename = "sourceAuthorization")]
-        authorization: PathBuf,
-        #[serde(rename = "sourcePlan")]
-        plan: PathBuf,
-    }
-
-    let path = std::env::var_os("AOS_BOOT_HANDOFF_FIXTURE")
-        .context("dynamic preparation fixture is required")?;
-    let fixture: DynamicFixture = serde_json::from_slice(&tokio::fs::read(path).await?)?;
-    let executable =
-        PathBuf::from(std::env::var_os("AOS_NIX_STORE").context("source-built store is required")?);
-    ensure!(
-        std::env::var("AOS_NIX_EVAL_STORE")?.starts_with("local?root="),
-        "dynamic handoff requires a private selected source store"
-    );
-    let cancellation = CancellationToken::default();
-    let scratch = tempfile::tempdir()?;
-    let target = scratch.path().join("target");
-    tokio::fs::create_dir(&target).await?;
-    let initrd = command(
-        &fixture.fixture.initrd,
-        &scratch.path().join("initrd"),
-        None,
-        &executable,
-    )?;
-
-    ensure!(
-        super::handoff::handoff_in(&initrd, &fixture.fixture.binding, &target, &cancellation)
-            .is_err()
-            && tokio::fs::read_dir(&target)
-                .await?
-                .next_entry()
-                .await?
-                .is_none(),
-        "uncommitted preparation mutated the target store"
-    );
-    aos_package_manager::native_deployment::apply(&initrd, &cancellation)?;
-    let committed = reader::read_committed_preparation(&initrd, &fixture.fixture.binding)?;
-    let roots = [
-        committed.result.authorized_input.clone(),
-        committed.result.committed_plan.clone(),
-    ];
-    ensure!(
-        roots[0] != fixture.authorization && roots[1] != fixture.plan,
-        "preparation reused prebuilt roots instead of creating dynamic receipts"
-    );
-    let mut source_bytes = Vec::new();
-    for (root, original) in roots.iter().zip([&fixture.authorization, &fixture.plan]) {
-        let bytes = reader::read_immutable_bounded(root, &executable, 2 * 1024 * 1024)?;
-        ensure!(
-            bytes == reader::read_immutable_bounded(original, &executable, 2 * 1024 * 1024)?
-                && !tokio::fs::try_exists(target.join(root.strip_prefix("/")?)).await?,
-            "dynamic receipt bytes changed or were already present in the target"
-        );
-        let mut dump = aos_nix::identity::store_nar_command(
-            &executable,
-            root.to_str().context("receipt UTF-8")?,
-        )?;
-        let nar = dump.output()?;
-        ensure!(nar.status.success(), "source receipt NAR read failed");
-        source_bytes.push((bytes, nar.stdout));
-    }
-    drop(committed);
-
-    let mut unrelated: serde_json::Value =
-        serde_json::from_slice(&tokio::fs::read(&fixture.fixture.binding).await?)?;
-    unrelated["effect"] = serde_json::Value::String("0".repeat(64));
-    let unrelated_binding = scratch.path().join("unrelated-binding.json");
-    tokio::fs::write(&unrelated_binding, serde_json::to_vec(&unrelated)?).await?;
-    ensure!(
-        super::handoff::handoff_in(&initrd, &unrelated_binding, &target, &cancellation).is_err()
-            && tokio::fs::read_dir(&target)
-                .await?
-                .next_entry()
-                .await?
-                .is_none(),
-        "unrelated image binding mutated the target store"
-    );
-
-    let target_uri = format!("local?root={}", target.display());
-    let target_command = |arguments: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new(&executable)
-            .args(["--store", &target_uri, "--option", "build-users-group", ""])
-            .args(arguments)
-            .output()?)
-    };
-    ensure!(
-        target_command(&["--init"])?.status.success(),
-        "target initialization failed"
-    );
-    for root in &roots {
-        ensure!(
-            !target_command(&["--check-validity", root.to_str().context("receipt UTF-8")?])?
-                .status
-                .success(),
-            "dynamic receipt was registered before handoff"
-        );
-    }
-
-    super::handoff::handoff_in(&initrd, &fixture.fixture.binding, &target, &cancellation)?;
-    let journal_before =
-        tokio::fs::read(initrd.state_directory.join("generations.journal")).await?;
-    super::handoff::handoff_in(&initrd, &fixture.fixture.binding, &target, &cancellation)?;
-    ensure!(
-        tokio::fs::read(initrd.state_directory.join("generations.journal")).await?
-            == journal_before,
-        "receipt retry changed the authoritative journal"
-    );
-    ensure!(
-        target_command(&["--gc"])?.status.success(),
-        "target GC failed"
-    );
-    let modern = aos_nix::identity::store_command(&executable)?;
-    for (root, (bytes, nar)) in roots.iter().zip(source_bytes) {
-        let root_text = root.to_str().context("receipt UTF-8")?;
-        let references = target_command(&["--query", "--references", root_text])?;
-        let target_nar = std::process::Command::new(modern.get_program())
-            .args([
-                "--store",
-                &target_uri,
-                "--extra-experimental-features",
-                "nix-command",
-                "store",
-                "dump-path",
-                root_text,
-            ])
-            .output()?;
-        ensure!(
-            target_command(&["--check-validity", root_text])?
-                .status
-                .success()
-                && references.status.success()
-                && references.stdout.iter().all(u8::is_ascii_whitespace)
-                && tokio::fs::read(target.join(root.strip_prefix("/")?)).await? == bytes
-                && target_nar.status.success()
-                && target_nar.stdout == nar,
-            "handoff lost a retained receipt's registration, flat identity or bytes"
-        );
-    }
-    for original in [&fixture.authorization, &fixture.plan] {
-        ensure!(
-            !target_command(&[
-                "--check-validity",
-                original.to_str().context("source UTF-8")?
-            ])?
-            .status
-            .success(),
-            "handoff imported an unselected source root"
-        );
-    }
-    Ok(())
+    dynamic::run_dynamic_receipt_handoff().await
 }

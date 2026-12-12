@@ -25,8 +25,16 @@ pub fn add_fixed_input_to_store(
     cancellation: &CancellationToken,
     temporary_roots: &mut TemporaryRoots,
 ) -> Result<PathBuf> {
-    validate_source(path)?;
-    import(path, false, timeout_ms, cancellation, temporary_roots)
+    let bytes = read_regular_source_bytes(path)?;
+    let digest = Sha256Digest::of_bytes(&bytes);
+    import(
+        path,
+        false,
+        Some(digest),
+        timeout_ms,
+        cancellation,
+        temporary_roots,
+    )
 }
 
 /// Imports authorized policy beneath an immutable recursive source root.
@@ -41,12 +49,19 @@ pub(super) fn add_fixed_eval_host_source(
     cancellation: &CancellationToken,
     temporary_roots: &mut TemporaryRoots,
 ) -> Result<PathBuf> {
-    validate_source(path)?;
+    let payload = read_regular_source_string(path)?;
     let source = eval_root.join("host-input/source");
     fs::create_dir_all(&source).context("creating authorized host source directory")?;
-    let payload = fs::read_to_string(path).context("reading authorized host policy")?;
     materialize_authorized_host_source(&payload, &source)?;
-    Ok(import(&source, true, timeout_ms, cancellation, temporary_roots)?.join("host.nix"))
+    Ok(import(
+        &source,
+        true,
+        None,
+        timeout_ms,
+        cancellation,
+        temporary_roots,
+    )?
+    .join("host.nix"))
 }
 
 /// Materializes exact authorized operator bytes beneath a fresh source root.
@@ -75,18 +90,41 @@ pub fn materialize_authorized_host_source(payload: &str, root: &Path) -> Result<
     Ok(())
 }
 
-fn validate_source(path: &Path) -> Result<()> {
-    let metadata = fs::symlink_metadata(path).context("inspecting native evaluator source")?;
-    ensure!(
-        metadata.file_type().is_file() && metadata.len() <= ABILITY_LIMITS_V1.max_document_bytes,
-        "native evaluator source must be a bounded regular file"
-    );
-    Ok(())
+fn max_source_bytes() -> Result<usize> {
+    usize::try_from(ABILITY_LIMITS_V1.max_document_bytes)
+        .context("native evaluator source limit exceeds addressable memory")
+}
+
+fn read_regular_source_bytes(path: &Path) -> Result<Vec<u8>> {
+    aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(max_source_bytes()?),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("native evaluator source must be a bounded regular file")
+        }
+        other => anyhow::Error::new(other).context("reading native evaluator source"),
+    })
+}
+
+fn read_regular_source_string(path: &Path) -> Result<String> {
+    aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(max_source_bytes()?),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("native evaluator source must be a bounded regular file")
+        }
+        other => anyhow::Error::new(other).context("reading authorized host policy"),
+    })
 }
 
 fn import(
     path: &Path,
     recursive: bool,
+    precomputed_digest: Option<Sha256Digest>,
     timeout_ms: u64,
     cancellation: &CancellationToken,
     temporary_roots: &mut TemporaryRoots,
@@ -114,8 +152,10 @@ fn import(
             "hashing authorized source NAR failed"
         );
         Sha256Digest::of_bytes(&output.stdout)
+    } else if let Some(digest) = precomputed_digest {
+        digest
     } else {
-        Sha256Digest::of_bytes(fs::read(path)?)
+        Sha256Digest::of_bytes(read_regular_source_bytes(path)?)
     };
     let name = path
         .file_name()

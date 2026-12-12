@@ -20,7 +20,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -63,20 +63,20 @@ const PACKAGE_EVENT_TYPE: &str = "aos-package";
 const PACKAGE_SET_EVENT_TYPE: &str = "aos-package-set";
 const GENERATION_EVENT_TYPE: &str = "aos-generation-attestation";
 
-pub mod primitives;
 mod enrollment;
 mod event_log;
+pub mod primitives;
 mod quote;
 #[cfg(test)]
 mod tests;
 
-pub use primitives::GENERATION_SCHEMA;
 pub use enrollment::enroll_quote_identity;
 pub use event_log::{
     canonical_package_measurement_catalog, decode_package_event_log_bytes,
     package_measurement_catalog_from_package_meta,
     verify_package_event_log_against_measurement_catalog,
 };
+pub use primitives::GENERATION_SCHEMA;
 pub use quote::{current_pcr11, produce_package_quote, verify_attestation_quote_bundle};
 
 // The submodules share this module's record types, constants, and TPM tool

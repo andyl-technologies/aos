@@ -101,6 +101,24 @@ fn nix_store_command() -> Command {
     command
 }
 
+const MAX_DAEMON_RETRIES: u32 = 3;
+
+/// Terminal build failure details emitted to subscribers as a
+/// [`BuildEventKind::Error`] event.
+struct BuildFailure {
+    exit_code: Option<i32>,
+    log_tail: String,
+}
+
+impl BuildFailure {
+    fn internal(message: impl Into<String>) -> Self {
+        Self {
+            exit_code: None,
+            log_tail: message.into(),
+        }
+    }
+}
+
 /// Executes a build end to end: acquires the per-view semaphore, runs
 /// `nix-store --realise` (with daemon-unavailable retries), streams stderr
 /// as log events, and on success roots the output closure in the view.
@@ -121,7 +139,6 @@ pub(super) async fn run_build(
     let max_concurrent = view_config.map(|v| v.max_concurrent_builds).unwrap_or(4);
     let sem = mgr.view_semaphore(view, max_concurrent);
 
-    // Emit queued status.
     handle.emit(BuildEventKind::Status {
         phase: "queued".to_string(),
         drv: drv_path.to_string(),
@@ -129,16 +146,15 @@ pub(super) async fn run_build(
 
     let mut guard = BuildLifecycleGuard::enter(mgr, state, handle, view, drv_path);
 
-    // Acquire the per-view semaphore.
     let _permit = match sem.acquire().await {
         Ok(permit) => permit,
         Err(_) => {
             tracing::error!(view = %view, drv = %drv_path, "build semaphore closed");
-            handle.emit(BuildEventKind::Error {
-                drv: drv_path.to_string(),
-                exit_code: None,
-                log_tail: "build semaphore closed".to_string(),
-            });
+            emit_build_error(
+                handle,
+                drv_path,
+                BuildFailure::internal("build semaphore closed"),
+            );
             return;
         }
     };
@@ -152,99 +168,102 @@ pub(super) async fn run_build(
     guard.mark_building();
 
     let start = Instant::now();
+    if let Err(failure) = realise_with_retries(view, drv_path, handle, start).await {
+        emit_build_error(handle, drv_path, failure);
+        return;
+    }
 
-    // Spawn nix-store --realise with retry on daemon connection errors.
-    const MAX_DAEMON_RETRIES: u32 = 3;
+    let duration_secs = start.elapsed().as_secs();
+    match finalize_build_outputs(state, drv_path, handle).await {
+        Ok(outputs) => {
+            tracing::info!(
+                view = %view,
+                drv = %drv_path,
+                duration_secs,
+                outputs = ?outputs,
+                "build completed"
+            );
+            handle.emit(BuildEventKind::Complete {
+                success: true,
+                outputs,
+                duration_secs,
+            });
+            guard.mark_complete();
+        }
+        Err(failure) => emit_build_error(handle, drv_path, failure),
+    }
+}
+
+fn emit_build_error(handle: &Arc<BuildHandle>, drv_path: &str, failure: BuildFailure) {
+    handle.emit(BuildEventKind::Error {
+        drv: drv_path.to_string(),
+        exit_code: failure.exit_code,
+        log_tail: failure.log_tail,
+    });
+}
+
+/// Runs `nix-store --realise` with exponential backoff on daemon-connection
+/// errors and returns `Ok(())` when the derivation realises cleanly.
+async fn realise_with_retries(
+    view: &str,
+    drv_path: &str,
+    handle: &Arc<BuildHandle>,
+    start: Instant,
+) -> Result<(), BuildFailure> {
     let mut log_tail = LogTail::default();
-
     let mut attempt = 1;
+
     let status = loop {
-        let mut child = match nix_store_command()
-            .args(["--realise", drv_path])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-        {
-            Ok(c) => c,
-            Err(e) if attempt < MAX_DAEMON_RETRIES => {
-                tracing::warn!(view = %view, drv = %drv_path, attempt, max_attempts = MAX_DAEMON_RETRIES, error = %e, "daemon unavailable, retrying");
+        let child = match spawn_realise_child(drv_path) {
+            Ok(child) => child,
+            Err(error) if attempt < MAX_DAEMON_RETRIES => {
+                tracing::warn!(
+                    view = %view,
+                    drv = %drv_path,
+                    attempt,
+                    max_attempts = MAX_DAEMON_RETRIES,
+                    error = %error,
+                    "daemon unavailable, retrying"
+                );
                 handle.emit(BuildEventKind::DaemonUnavailable {
                     attempt,
                     max_attempts: MAX_DAEMON_RETRIES,
-                    message: format!("failed to spawn nix-store: {e}"),
+                    message: format!("failed to spawn nix-store: {error}"),
                 });
-                tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+                sleep_retry_backoff(attempt).await;
                 attempt += 1;
                 continue;
             }
-            Err(e) => {
-                tracing::error!(view = %view, drv = %drv_path, error = %e, "build failed after all daemon retries");
-                handle.emit(BuildEventKind::Error {
-                    drv: drv_path.to_string(),
-                    exit_code: None,
-                    log_tail: format!(
-                        "failed to spawn nix-store after {MAX_DAEMON_RETRIES} attempts: {e}"
-                    ),
-                });
-                return;
+            Err(error) => {
+                tracing::error!(
+                    view = %view,
+                    drv = %drv_path,
+                    error = %error,
+                    "build failed after all daemon retries"
+                );
+                return Err(BuildFailure::internal(format!(
+                    "failed to spawn nix-store after {MAX_DAEMON_RETRIES} attempts: {error}"
+                )));
             }
         };
 
-        // Stream stderr as log events while draining stdout concurrently so
-        // large output lists cannot fill the 64 KiB OS pipe buffer and deadlock.
-        let Some(stderr) = child.stderr.take() else {
-            tracing::error!(view = %view, drv = %drv_path, "failed to capture stderr from nix-store");
-            handle.emit(BuildEventKind::Error {
-                drv: drv_path.to_string(),
-                exit_code: None,
-                log_tail: "failed to capture stderr from nix-store".to_string(),
-            });
-            return;
-        };
-        let stdout = child.stdout.take();
-        log_tail.clear();
-
-        let drain_stdout = async {
-            if let Some(mut stdout) = stdout {
-                let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
-            }
-            Ok::<(), std::io::Error>(())
-        };
-
-        if let Err(e) = tokio::try_join!(
-            stream_build_stderr(stderr, handle, &mut log_tail),
-            drain_stdout
-        ) {
-            tracing::error!(view = %view, drv = %drv_path, error = %e, "failed reading nix-store output");
-            handle.emit(BuildEventKind::Error {
-                drv: drv_path.to_string(),
-                exit_code: None,
-                log_tail: format!("reading nix-store output: {e}"),
-            });
-            return;
-        }
-
-        let exit = match child.wait().await {
-            Ok(s) => s,
-            Err(e) => {
-                handle.emit(BuildEventKind::Error {
-                    drv: drv_path.to_string(),
-                    exit_code: None,
-                    log_tail: format!("waiting for nix-store: {e}"),
-                });
-                return;
-            }
-        };
+        let exit = stream_and_wait_realise(view, drv_path, handle, child, &mut log_tail).await?;
 
         // Check for daemon connection errors (exit code 1 + stderr mentions connection).
         if !exit.success() && log_tail.is_daemon_error() && attempt < MAX_DAEMON_RETRIES {
-            tracing::warn!(view = %view, drv = %drv_path, attempt, "daemon connection error, retrying");
+            let backoff_secs = 2u64.pow(attempt);
+            tracing::warn!(
+                view = %view,
+                drv = %drv_path,
+                attempt,
+                "daemon connection error, retrying"
+            );
             handle.emit(BuildEventKind::DaemonUnavailable {
                 attempt,
                 max_attempts: MAX_DAEMON_RETRIES,
-                message: format!("daemon unavailable, retrying in {}s", 2u64.pow(attempt)),
+                message: format!("daemon unavailable, retrying in {backoff_secs}s"),
             });
-            tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+            sleep_retry_backoff(attempt).await;
             attempt += 1;
             continue;
         }
@@ -252,74 +271,128 @@ pub(super) async fn run_build(
         break exit;
     };
 
-    let duration_secs = start.elapsed().as_secs();
-
     if !status.success() {
-        tracing::error!(view = %view, drv = %drv_path, exit_code = ?status.code(), duration_secs, "build failed");
-
-        handle.emit(BuildEventKind::Error {
-            drv: drv_path.to_string(),
+        let duration_secs = start.elapsed().as_secs();
+        tracing::error!(
+            view = %view,
+            drv = %drv_path,
+            exit_code = ?status.code(),
+            duration_secs,
+            "build failed"
+        );
+        return Err(BuildFailure {
             exit_code: status.code(),
             log_tail: log_tail.render(),
         });
-        return;
     }
 
-    // Query outputs separately.
-    let outputs = match query_outputs(drv_path).await {
-        Ok(paths) => paths,
-        Err(e) => {
-            handle.emit(BuildEventKind::Error {
-                drv: drv_path.to_string(),
-                exit_code: None,
-                log_tail: format!("querying outputs: {e}"),
-            });
-            return;
+    Ok(())
+}
+
+fn spawn_realise_child(drv_path: &str) -> std::io::Result<tokio::process::Child> {
+    nix_store_command()
+        .args(["--realise", drv_path])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+}
+
+async fn sleep_retry_backoff(attempt: u32) {
+    tokio::time::sleep(std::time::Duration::from_secs(2u64.pow(attempt))).await;
+}
+
+/// Streams child stderr as log events while concurrently draining stdout so
+/// large output lists cannot fill the 64 KiB OS pipe buffer and deadlock.
+async fn stream_and_wait_realise(
+    view: &str,
+    drv_path: &str,
+    handle: &Arc<BuildHandle>,
+    mut child: tokio::process::Child,
+    log_tail: &mut LogTail,
+) -> Result<std::process::ExitStatus, BuildFailure> {
+    let Some(stderr) = child.stderr.take() else {
+        tracing::error!(view = %view, drv = %drv_path, "failed to capture stderr from nix-store");
+        return Err(BuildFailure::internal(
+            "failed to capture stderr from nix-store",
+        ));
+    };
+    let stdout = child.stdout.take();
+    log_tail.clear();
+
+    let drain_stdout = async {
+        if let Some(mut stdout) = stdout {
+            let _ = tokio::io::copy(&mut stdout, &mut tokio::io::sink()).await?;
         }
+        Ok::<(), std::io::Error>(())
     };
 
-    // Query runtime closure and create GC roots.
-    let mut closure = Vec::new();
-    for out in &outputs {
-        match query_closure(out).await {
-            Ok(paths) => closure.extend(paths),
-            Err(e) => {
-                handle.emit(BuildEventKind::Error {
-                    drv: drv_path.to_string(),
-                    exit_code: None,
-                    log_tail: format!("querying closure: {e}"),
-                });
-                return;
-            }
-        }
+    if let Err(error) =
+        tokio::try_join!(stream_build_stderr(stderr, handle, log_tail), drain_stdout)
+    {
+        tracing::error!(
+            view = %view,
+            drv = %drv_path,
+            error = %error,
+            "failed reading nix-store output"
+        );
+        return Err(BuildFailure::internal(format!(
+            "reading nix-store output: {error}"
+        )));
     }
 
-    closure.sort();
-    closure.dedup();
+    child
+        .wait()
+        .await
+        .map_err(|error| BuildFailure::internal(format!("waiting for nix-store: {error}")))
+}
+
+/// Queries the realised outputs and runtime closure, then creates GC roots for
+/// every view awaiting this derivation.
+async fn finalize_build_outputs(
+    state: &Arc<AppState>,
+    drv_path: &str,
+    handle: &Arc<BuildHandle>,
+) -> Result<Vec<String>, BuildFailure> {
+    let outputs = query_outputs(drv_path)
+        .await
+        .map_err(|error| BuildFailure::internal(format!("querying outputs: {error}")))?;
+    let closure = collect_closure(&outputs)
+        .await
+        .map_err(|error| BuildFailure::internal(format!("querying closure: {error}")))?;
 
     let requesting_views = handle.finish_and_take_views(closure.clone());
-    tracing::debug!(views = ?requesting_views, drv = %drv_path, closure_size = closure.len(), "creating GC roots");
+    tracing::debug!(
+        views = ?requesting_views,
+        drv = %drv_path,
+        closure_size = closure.len(),
+        "creating GC roots"
+    );
 
     for target_view in &requesting_views {
-        if let Err(e) = root_closure_for_view(state, target_view, drv_path, &closure) {
-            tracing::error!(view = %target_view, drv = %drv_path, error = %e, "failed to create GC roots");
-            handle.emit(BuildEventKind::Error {
-                drv: drv_path.to_string(),
-                exit_code: None,
-                log_tail: format!("creating GC roots for view '{target_view}': {e}"),
-            });
-            return;
+        if let Err(error) = root_closure_for_view(state, target_view, drv_path, &closure) {
+            tracing::error!(
+                view = %target_view,
+                drv = %drv_path,
+                error = %error,
+                "failed to create GC roots"
+            );
+            return Err(BuildFailure::internal(format!(
+                "creating GC roots for view '{target_view}': {error}"
+            )));
         }
     }
 
-    tracing::info!(view = %view, drv = %drv_path, duration_secs, outputs = ?outputs, "build completed");
+    Ok(outputs)
+}
 
-    handle.emit(BuildEventKind::Complete {
-        success: true,
-        outputs,
-        duration_secs,
-    });
-    guard.mark_complete();
+async fn collect_closure(outputs: &[String]) -> Result<Vec<String>, String> {
+    let mut closure = Vec::new();
+    for out in outputs {
+        closure.extend(query_closure(out).await?);
+    }
+    closure.sort();
+    closure.dedup();
+    Ok(closure)
 }
 
 /// Roots a completed build's closure in `view`, cleans up temporary roots, and
@@ -360,39 +433,25 @@ fn schedule_cleanup(mgr: &Arc<BuildManager>, drv_path: &str) {
 
 /// Queries the output paths of a derivation via `nix-store -q --outputs`.
 async fn query_outputs(drv_path: &str) -> Result<Vec<String>, String> {
-    let output = nix_store_command()
-        .args(["-q", "--outputs", drv_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .map_err(|e| format!("spawning nix-store -q --outputs: {e}"))?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("nix-store -q --outputs failed: {stderr}"));
-    }
-
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect())
+    run_nix_store_query(&["-q", "--outputs", drv_path], "nix-store -q --outputs").await
 }
 
 /// Queries the runtime closure of a store path via `nix-store -qR`.
 async fn query_closure(store_path: &str) -> Result<Vec<String>, String> {
-    let output = nix_store_command()
-        .args(["-qR", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    run_nix_store_query(&["-qR", store_path], "nix-store -qR").await
+}
+
+async fn run_nix_store_query(args: &[&str], label: &str) -> Result<Vec<String>, String> {
+    let mut command = nix_store_command();
+    command.args(args);
+    let limits = aos_proc::CommandLimits::new().stdout_policy(aos_proc::CapturePolicy::Reject);
+    let output = aos_proc::run_bounded_async(command, &limits)
         .await
-        .map_err(|e| format!("spawning nix-store -qR: {e}"))?;
+        .map_err(|e| format!("spawning {label}: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("nix-store -qR failed: {stderr}"));
+        return Err(format!("{label} failed: {stderr}"));
     }
 
     Ok(String::from_utf8_lossy(&output.stdout)

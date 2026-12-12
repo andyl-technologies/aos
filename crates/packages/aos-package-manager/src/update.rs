@@ -47,6 +47,23 @@ fn format_sync_summary(registry: &str, result: &SyncResult) -> String {
 /// exist or is not enabled, if the filtered registry's tracking config is
 /// invalid, any registry's sync fails (signature verification, network, or git
 /// failures), or if the post-sync state file cannot be written.
+struct SyncContext<'a> {
+    config: &'a ApmConfig,
+    cache_dir: std::path::PathBuf,
+    registries_dir: std::path::PathBuf,
+    trusted_key_dirs: Vec<std::path::PathBuf>,
+    config_dir: std::path::PathBuf,
+    json_mode: bool,
+}
+
+enum RegistrySyncOutcome {
+    Done(Option<serde_json::Value>),
+    Failed {
+        error: anyhow::Error,
+        json: Option<serde_json::Value>,
+    },
+}
+
 async fn run_with_options(
     config: &ApmConfig,
     registry_filter: Option<&str>,
@@ -63,10 +80,15 @@ async fn run_with_options(
         .into());
     }
 
-    let cache_dir = config.cache_path();
-    let registries_dir = config.scope.registries_path();
-    let trusted_key_dirs = config.scope.trusted_keys_dirs();
-    let config_dir = config.scope.config_dir();
+    let ctx = SyncContext {
+        config,
+        cache_dir: config.cache_path(),
+        registries_dir: config.scope.registries_path(),
+        trusted_key_dirs: config.scope.trusted_keys_dirs(),
+        config_dir: config.scope.config_dir(),
+        json_mode: printer.mode() == OutputMode::Json,
+    };
+
     let mut any_synced = false;
     let mut failed_registries = Vec::new();
     // Set when a system-provisioned registry (one with no user-level config
@@ -74,16 +96,12 @@ async fn run_with_options(
     // Such a sync lands clones and state in the user tree rather than
     // `/var/lib/apm` + `/etc/apm`; nudge the operator toward `--system`.
     let mut nudge_system = false;
-    let json_mode = printer.mode() == OutputMode::Json;
     let mut json_registries = Vec::new();
 
     for (reg_config, existing_state) in &config.registries {
-        // Skip disabled registries.
         if !reg_config.enabled {
             continue;
         }
-
-        // If a filter is set, skip non-matching registries.
         if let Some(name) = registry_filter
             && reg_config.name != name
         {
@@ -91,152 +109,187 @@ async fn run_with_options(
         }
 
         any_synced = true;
-
-        // A user-scope sync of a registry that only exists in the system
-        // config (no user-level `registries.d/<name>.toml`) is the fallback
-        // path, not a true system update. Flag it when running as root so we
-        // can suggest `--system` once the loop finishes.
-        if config.scope == ProfileScope::User
-            && running_as_root()
-            && !config_dir
-                .join("registries.d")
-                .join(format!("{}.toml", reg_config.name))
-                .exists()
-        {
+        if should_nudge_system(config, &ctx.config_dir, &reg_config.name) {
             nudge_system = true;
         }
 
-        let state_path = config.registry_overlay_path(&reg_config.name);
-        let _transaction_lock = state::RegistryStateLock::acquire(&state_path)
-            .await
-            .with_context(|| format!("locking state for registry '{}'", reg_config.name))?;
-        let mut current_state = state::load_state(&state_path)?
-            .or_else(|| existing_state.clone())
-            .unwrap_or_default();
-
-        // Resolve tracking mode from config.
-        let tracking_mode = match reg_config.tracking_mode() {
-            Ok(m) => m,
-            Err(e) => {
-                if json_mode {
-                    json_registries.push(json!({
-                        "registry": &reg_config.name,
-                        "status": "error",
-                        "error": format!("invalid tracking config: {e}"),
-                    }));
-                } else {
-                    printer.error(&format!(
-                        "Registry '{}': invalid tracking config: {}",
-                        reg_config.name, e
-                    ));
+        match sync_single_registry(&ctx, reg_config, existing_state.as_ref(), printer).await? {
+            RegistrySyncOutcome::Done(entry) => {
+                if let Some(entry) = entry {
+                    json_registries.push(entry);
+                }
+            }
+            RegistrySyncOutcome::Failed { error, json } => {
+                if let Some(entry) = json {
+                    json_registries.push(entry);
                 }
                 if registry_filter.is_some() {
-                    return Err(e);
-                }
-                failed_registries.push(reg_config.name.clone());
-                continue;
-            }
-        };
-        let tracking = tracking_mode.to_string();
-
-        // For commit and tag modes, check if already at target.
-        match &tracking_mode {
-            TrackingMode::Commit(hash) => {
-                if current_state.last_commit.as_deref() == Some(hash.as_str()) {
-                    if json_mode {
-                        json_registries.push(json!({
-                            "registry": &reg_config.name,
-                            "status": "current",
-                            "tracking": tracking,
-                            "commit": hash,
-                        }));
-                    } else {
-                        printer.info(&format!(
-                            "Registry '{}': already at commit {}",
-                            reg_config.name,
-                            &hash[..hash.len().min(12)],
-                        ));
-                    }
-                    continue;
-                }
-            }
-            TrackingMode::Tag(tag) => {
-                // If we have a last_commit, we need to check if that commit
-                // corresponds to this tag. We can't easily check without
-                // the repo, so we proceed with the sync which will be a
-                // no-op if already up to date.
-                let _ = tag; // proceed to sync
-            }
-            _ => {}
-        }
-
-        let result = match reg_config.transport() {
-            Transport::Http | Transport::Git => {
-                git::sync_git(
-                    reg_config,
-                    &tracking_mode,
-                    &cache_dir,
-                    &registries_dir,
-                    &trusted_key_dirs,
-                    &mut current_state,
-                    printer,
-                )
-                .await
-            }
-        };
-
-        match result {
-            Ok(sync_result) => {
-                // Persist the updated sync state as a minimal delta in the
-                // writable config layer (`/var/lib/apm/config` for `--system`),
-                // never in the read-only `/etc/apm` seed. For a seeded registry
-                // this is a `[registry.state]`-only overlay; the registry's
-                // url/signing keep inheriting from the seed.
-                state::save_state(&state_path, &current_state)
-                    .with_context(|| format!("saving state for registry '{}'", reg_config.name))?;
-
-                if json_mode {
-                    json_registries.push(json!({
-                        "registry": &reg_config.name,
-                        "status": "updated",
-                        "tracking": tracking,
-                        "commit": &sync_result.new_commit,
-                        "packages": sync_result.packages_count,
-                        "added": sync_result.packages_added,
-                        "updated": sync_result.packages_updated,
-                        "removed": sync_result.packages_removed,
-                    }));
-                } else {
-                    printer.success(&format_sync_summary(&reg_config.name, &sync_result));
-                }
-            }
-            Err(e) => {
-                let message = e
-                    .downcast_ref::<RegistryVerificationError>()
-                    .map(verification_message)
-                    .unwrap_or_else(|| e.to_string());
-                if json_mode {
-                    json_registries.push(json!({
-                        "registry": &reg_config.name,
-                        "status": "error",
-                        "tracking": tracking,
-                        "error": message,
-                    }));
-                } else {
-                    printer.error(&format!(
-                        "Failed to sync registry '{}': {}",
-                        reg_config.name, message
-                    ));
-                }
-                // Continue with other registries rather than aborting.
-                if registry_filter.is_some() {
-                    // If the user asked for a specific registry, propagate the error.
-                    return Err(e);
+                    return Err(error);
                 }
                 failed_registries.push(reg_config.name.clone());
             }
         }
     }
+
+    finalize_update(
+        config,
+        registry_filter,
+        printer,
+        any_synced,
+        nudge_system && suggest_system_scope,
+        &failed_registries,
+        json_registries,
+    )
+}
+
+fn should_nudge_system(
+    config: &ApmConfig,
+    config_dir: &std::path::Path,
+    registry_name: &str,
+) -> bool {
+    // A user-scope sync of a registry that only exists in the system config
+    // (no user-level `registries.d/<name>.toml`) is the fallback path, not a
+    // true system update.
+    config.scope == ProfileScope::User
+        && running_as_root()
+        && !config_dir
+            .join("registries.d")
+            .join(format!("{registry_name}.toml"))
+            .exists()
+}
+
+async fn sync_single_registry(
+    ctx: &SyncContext<'_>,
+    reg_config: &aos_registry_format::consumer::RegistryConfig,
+    existing_state: Option<&aos_registry_format::consumer::RegistryState>,
+    printer: &Printer,
+) -> Result<RegistrySyncOutcome> {
+    let state_path = ctx.config.registry_overlay_path(&reg_config.name);
+    let _transaction_lock = state::RegistryStateLock::acquire(&state_path)
+        .await
+        .with_context(|| format!("locking state for registry '{}'", reg_config.name))?;
+    let mut current_state = state::load_state(&state_path)?
+        .or_else(|| existing_state.cloned())
+        .unwrap_or_default();
+
+    let tracking_mode = match reg_config.tracking_mode() {
+        Ok(mode) => mode,
+        Err(error) => {
+            let json = if ctx.json_mode {
+                Some(json!({
+                    "registry": &reg_config.name,
+                    "status": "error",
+                    "error": format!("invalid tracking config: {error}"),
+                }))
+            } else {
+                printer.error(&format!(
+                    "Registry '{}': invalid tracking config: {}",
+                    reg_config.name, error
+                ));
+                None
+            };
+            return Ok(RegistrySyncOutcome::Failed { error, json });
+        }
+    };
+    let tracking = tracking_mode.to_string();
+
+    if let TrackingMode::Commit(hash) = &tracking_mode
+        && current_state.last_commit.as_deref() == Some(hash.as_str())
+    {
+        let json = if ctx.json_mode {
+            Some(json!({
+                "registry": &reg_config.name,
+                "status": "current",
+                "tracking": tracking,
+                "commit": hash,
+            }))
+        } else {
+            printer.info(&format!(
+                "Registry '{}': already at commit {}",
+                reg_config.name,
+                &hash[..hash.len().min(12)],
+            ));
+            None
+        };
+        return Ok(RegistrySyncOutcome::Done(json));
+    }
+
+    let result = match reg_config.transport() {
+        Transport::Http | Transport::Git => {
+            git::sync_git(
+                reg_config,
+                &tracking_mode,
+                &ctx.cache_dir,
+                &ctx.registries_dir,
+                &ctx.trusted_key_dirs,
+                &mut current_state,
+                printer,
+            )
+            .await
+        }
+    };
+
+    match result {
+        Ok(sync_result) => {
+            // Persist the updated sync state as a minimal delta in the
+            // writable config layer (`/var/lib/apm/config` for `--system`),
+            // never in the read-only `/etc/apm` seed. For a seeded registry
+            // this is a `[registry.state]`-only overlay; the registry's
+            // url/signing keep inheriting from the seed.
+            state::save_state(&state_path, &current_state)
+                .with_context(|| format!("saving state for registry '{}'", reg_config.name))?;
+
+            let json = if ctx.json_mode {
+                Some(json!({
+                    "registry": &reg_config.name,
+                    "status": "updated",
+                    "tracking": tracking,
+                    "commit": &sync_result.new_commit,
+                    "packages": sync_result.packages_count,
+                    "added": sync_result.packages_added,
+                    "updated": sync_result.packages_updated,
+                    "removed": sync_result.packages_removed,
+                }))
+            } else {
+                printer.success(&format_sync_summary(&reg_config.name, &sync_result));
+                None
+            };
+            Ok(RegistrySyncOutcome::Done(json))
+        }
+        Err(error) => {
+            let message = error
+                .downcast_ref::<RegistryVerificationError>()
+                .map(verification_message)
+                .unwrap_or_else(|| error.to_string());
+            let json = if ctx.json_mode {
+                Some(json!({
+                    "registry": &reg_config.name,
+                    "status": "error",
+                    "tracking": tracking,
+                    "error": message,
+                }))
+            } else {
+                printer.error(&format!(
+                    "Failed to sync registry '{}': {}",
+                    reg_config.name, message
+                ));
+                None
+            };
+            Ok(RegistrySyncOutcome::Failed { error, json })
+        }
+    }
+}
+
+fn finalize_update(
+    config: &ApmConfig,
+    registry_filter: Option<&str>,
+    printer: &Printer,
+    any_synced: bool,
+    nudge_system: bool,
+    failed_registries: &[String],
+    json_registries: Vec<serde_json::Value>,
+) -> Result<()> {
+    let json_mode = printer.mode() == OutputMode::Json;
 
     if !any_synced {
         if let Some(name) = registry_filter {
@@ -264,12 +317,12 @@ async fn run_with_options(
             ));
         }
         Ok(_) => {}
-        Err(e) => printer.warning(&format!("could not prune orphaned overlays: {e}")),
+        Err(error) => printer.warning(&format!("could not prune orphaned overlays: {error}")),
     }
 
     // Containers intentionally inherit their system-provisioned registry into
     // user scope; recommending --system would suggest an unavailable operation.
-    if nudge_system && !json_mode && suggest_system_scope {
+    if nudge_system && !json_mode {
         printer.warning(
             "Synced a system registry into the root user's tree; \
              pass --system to update /var/lib/apm with state in /etc/apm.",

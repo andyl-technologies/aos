@@ -18,7 +18,7 @@ use connectrpc::{
     ServiceResult,
 };
 use futures_util::{Stream, StreamExt};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::{AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Semaphore;
 
 use aos_build_api::aos::cache::v1::*;
@@ -74,6 +74,7 @@ struct UploadSpool {
     path: PathBuf,
     file: tokio::fs::File,
     length: u64,
+    cleaned: bool,
 }
 
 impl UploadSpool {
@@ -102,6 +103,7 @@ impl UploadSpool {
             path,
             file,
             length: 0,
+            cleaned: false,
         })
     }
 
@@ -140,24 +142,49 @@ impl UploadSpool {
         let capacity = usize::try_from(self.length).map_err(|_| {
             ConnectError::new(ErrorCode::ResourceExhausted, "upload is too large to parse")
         })?;
-        let mut data = Vec::new();
-        data.try_reserve_exact(capacity).map_err(|_| {
-            ConnectError::new(
-                ErrorCode::ResourceExhausted,
-                "upload buffer allocation failed",
-            )
-        })?;
-        self.file
-            .read_to_end(&mut data)
+        let data = aos_proc::read_async_bounded(&mut self.file, capacity)
             .await
-            .map_err(internal_upload_error("reading RPC upload spool"))?;
+            .map_err(|error| match error {
+                aos_proc::ProcError::OutputLimitExceeded { .. } => ConnectError::new(
+                    ErrorCode::Internal,
+                    "RPC upload spool exceeded recorded length",
+                ),
+                other => ConnectError::new(
+                    ErrorCode::Internal,
+                    format!("reading RPC upload spool: {other}"),
+                ),
+            })?;
+        if data.len() != capacity {
+            return Err(ConnectError::new(
+                ErrorCode::Internal,
+                format!(
+                    "RPC upload spool truncated: expected {capacity} bytes, read {}",
+                    data.len()
+                ),
+            ));
+        }
         Ok(data)
+    }
+
+    async fn cleanup(mut self) {
+        self.cleaned = true;
+        if let Err(error) = tokio::fs::remove_file(&self.path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %self.path.display(),
+                %error,
+                "failed to remove RPC upload spool"
+            );
+        }
     }
 }
 
 impl Drop for UploadSpool {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        if !self.cleaned {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -409,70 +436,75 @@ async fn receive_nar_upload(
     }
     authorize_upload_view(service, context, &view)?;
 
-    let limits = &service.state.config.uploads;
     let mut spool = UploadSpool::create(service.state.views.root()).await?;
-    let mut expected_offset = 0u64;
-    let mut final_seen = false;
-    let mut next = Some(first);
+    let result = async {
+        let limits = &service.state.config.uploads;
+        let mut expected_offset = 0u64;
+        let mut final_seen = false;
+        let mut next = Some(first);
 
-    loop {
-        let Some(message) = next.take() else {
-            break;
-        };
-        let chunk = message.view();
-        if chunk.view != view || chunk.store_hash != store_hash {
+        loop {
+            let Some(message) = next.take() else {
+                break;
+            };
+            let chunk = message.view();
+            if chunk.view != view || chunk.store_hash != store_hash {
+                return Err(ConnectError::new(
+                    ErrorCode::InvalidArgument,
+                    "upload identity changed between chunks",
+                ));
+            }
+            if final_seen {
+                return Err(ConnectError::new(
+                    ErrorCode::InvalidArgument,
+                    "upload continued after final chunk",
+                ));
+            }
+            if chunk.offset < 0 || chunk.offset as u64 != expected_offset {
+                return Err(ConnectError::new(
+                    ErrorCode::InvalidArgument,
+                    "upload chunk offset is not contiguous",
+                ));
+            }
+            if chunk.data.len() as u64 > limits.max_chunk_bytes {
+                return Err(ConnectError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!("upload chunk exceeds {} byte limit", limits.max_chunk_bytes),
+                ));
+            }
+
+            spool.append(chunk.data, limits.max_bytes).await?;
+            expected_offset = spool.length;
+            final_seen = chunk.is_final;
+            next = requests.next().await.transpose()?;
+        }
+
+        if !final_seen {
             return Err(ConnectError::new(
                 ErrorCode::InvalidArgument,
-                "upload identity changed between chunks",
-            ));
-        }
-        if final_seen {
-            return Err(ConnectError::new(
-                ErrorCode::InvalidArgument,
-                "upload continued after final chunk",
-            ));
-        }
-        if chunk.offset < 0 || chunk.offset as u64 != expected_offset {
-            return Err(ConnectError::new(
-                ErrorCode::InvalidArgument,
-                "upload chunk offset is not contiguous",
-            ));
-        }
-        if chunk.data.len() as u64 > limits.max_chunk_bytes {
-            return Err(ConnectError::new(
-                ErrorCode::ResourceExhausted,
-                format!("upload chunk exceeds {} byte limit", limits.max_chunk_bytes),
+                "upload ended without a final chunk",
             ));
         }
 
-        spool.append(chunk.data, limits.max_bytes).await?;
-        expected_offset = spool.length;
-        final_seen = chunk.is_final;
-        next = requests.next().await.transpose()?;
+        spool
+            .file
+            .flush()
+            .await
+            .map_err(internal_upload_error("flushing RPC upload spool"))?;
+        let imported = ops::import_nar_file_with_offset(&spool.path, 0)
+            .await
+            .map_err(ops::OpsError::into_connect_error)?;
+        let imported = ops::register_imported_nar(&service.state.views, &view, imported, None)
+            .map_err(ops::OpsError::into_connect_error)?;
+
+        Ok(UploadResponse {
+            store_path: imported,
+            ..Default::default()
+        })
     }
-
-    if !final_seen {
-        return Err(ConnectError::new(
-            ErrorCode::InvalidArgument,
-            "upload ended without a final chunk",
-        ));
-    }
-
-    spool
-        .file
-        .flush()
-        .await
-        .map_err(internal_upload_error("flushing RPC upload spool"))?;
-    let imported = ops::import_nar_file_with_offset(&spool.path, 0)
-        .await
-        .map_err(ops::OpsError::into_connect_error)?;
-    let imported = ops::register_imported_nar(&service.state.views, &view, imported, None)
-        .map_err(ops::OpsError::into_connect_error)?;
-
-    Ok(UploadResponse {
-        store_path: imported,
-        ..Default::default()
-    })
+    .await;
+    spool.cleanup().await;
+    result
 }
 
 async fn receive_pack_upload(
@@ -494,53 +526,58 @@ async fn receive_pack_upload(
     }
     authorize_upload_view(service, context, &view)?;
 
-    let limits = &service.state.config.uploads;
     let mut spool = UploadSpool::create(service.state.views.root()).await?;
-    let mut final_seen = false;
-    let mut next = Some(first);
-    loop {
-        let Some(message) = next.take() else { break };
-        let chunk = message.view();
-        if chunk.view != view {
+    let result = async {
+        let limits = &service.state.config.uploads;
+        let mut final_seen = false;
+        let mut next = Some(first);
+        loop {
+            let Some(message) = next.take() else { break };
+            let chunk = message.view();
+            if chunk.view != view {
+                return Err(ConnectError::new(
+                    ErrorCode::InvalidArgument,
+                    "upload view changed between chunks",
+                ));
+            }
+            if final_seen {
+                return Err(ConnectError::new(
+                    ErrorCode::InvalidArgument,
+                    "upload continued after final chunk",
+                ));
+            }
+            if chunk.data.len() as u64 > limits.max_chunk_bytes {
+                return Err(ConnectError::new(
+                    ErrorCode::ResourceExhausted,
+                    format!("upload chunk exceeds {} byte limit", limits.max_chunk_bytes),
+                ));
+            }
+            spool.append(chunk.data, limits.max_bytes).await?;
+            final_seen = chunk.is_final;
+            next = requests.next().await.transpose()?;
+        }
+        if !final_seen {
             return Err(ConnectError::new(
                 ErrorCode::InvalidArgument,
-                "upload view changed between chunks",
+                "upload ended without a final chunk",
             ));
         }
-        if final_seen {
-            return Err(ConnectError::new(
-                ErrorCode::InvalidArgument,
-                "upload continued after final chunk",
-            ));
-        }
-        if chunk.data.len() as u64 > limits.max_chunk_bytes {
-            return Err(ConnectError::new(
-                ErrorCode::ResourceExhausted,
-                format!("upload chunk exceeds {} byte limit", limits.max_chunk_bytes),
-            ));
-        }
-        spool.append(chunk.data, limits.max_bytes).await?;
-        final_seen = chunk.is_final;
-        next = requests.next().await.transpose()?;
-    }
-    if !final_seen {
-        return Err(ConnectError::new(
-            ErrorCode::InvalidArgument,
-            "upload ended without a final chunk",
-        ));
-    }
 
-    let data = spool.read_bounded().await?;
-    let result = ops::import_pack_bytes(&service.state, &view, &data)
-        .await
-        .map_err(ops::OpsError::into_connect_error)?;
+        let data = spool.read_bounded().await?;
+        let result = ops::import_pack_bytes(&service.state, &view, &data)
+            .await
+            .map_err(ops::OpsError::into_connect_error)?;
 
-    Ok(UploadPackResponse {
-        accepted: result.accepted as i32,
-        rejected: 0,
-        paths: result.paths,
-        ..Default::default()
-    })
+        Ok(UploadPackResponse {
+            accepted: result.accepted as i32,
+            rejected: 0,
+            paths: result.paths,
+            ..Default::default()
+        })
+    }
+    .await;
+    spool.cleanup().await;
+    result
 }
 
 /// Converts a structured [`CoreNarInfo`] directly into the ConnectRPC proto

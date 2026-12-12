@@ -18,10 +18,7 @@ use super::*;
 /// Returns an error if the nonce is not hex, the wrapper did not provide
 /// trusted AOS-built tpm2-tools paths, the output directory cannot be written,
 /// or any TPM command fails.
-pub fn produce_package_quote(
-    nonce_hex: &str,
-    output_dir: &Path,
-) -> Result<PackageQuoteArtifacts> {
+pub fn produce_package_quote(nonce_hex: &str, output_dir: &Path) -> Result<PackageQuoteArtifacts> {
     let nonce = parse_quote_nonce_hex(nonce_hex)?;
     create_private_quote_output_dir(output_dir)?;
 
@@ -249,26 +246,7 @@ pub fn verify_attestation_quote_bundle(
 }
 
 pub(super) fn read_current_pcr15() -> Result<String> {
-    let pcrread = trusted_tpm2_tool_path(TPM2_PCRREAD_ENV, "tpm2_pcrread")?;
-    let tcti = tpm2_tcti()?;
-    let mut command = Command::new(&pcrread);
-    command.arg(format!("{PCR_BANK}:{PCR_INDEX}"));
-    if let Some(tcti) = tcti {
-        command.env("TPM2TOOLS_TCTI", tcti);
-    }
-    let output = command
-        .output()
-        .with_context(|| format!("running {}", pcrread.display()))?;
-    if !output.status.success() {
-        bail!(
-            "{} failed: {}\nstdout:\n{}\nstderr:\n{}",
-            pcrread.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-    }
-    parse_tpm2_pcrread_pcr15(&String::from_utf8_lossy(&output.stdout))
+    current_pcr_value(PCR_INDEX)
 }
 
 /// Reads the live SHA-256 PCR 11 value used by a generation quote.
@@ -304,6 +282,7 @@ pub(super) fn current_pcr_value(index: u8) -> Result<String> {
     parse_tpm2_pcrread_value(&String::from_utf8_lossy(&output.stdout), index)
 }
 
+#[cfg(test)]
 pub(super) fn parse_tpm2_pcrread_pcr15(output: &str) -> Result<String> {
     parse_tpm2_pcrread_value(output, PCR_INDEX)
 }
@@ -341,9 +320,16 @@ pub(super) fn quoted_pcrs_from_values_file(path: &Path) -> Result<PackageQuotedP
     const SHA256_SIZE: usize = 32;
     const QUOTED_PCR_COUNT: usize = 4;
 
-    let bytes =
-        fs::read(path).with_context(|| format!("reading quoted PCR values {}", path.display()))?;
     let expected = SHA256_SIZE * QUOTED_PCR_COUNT;
+    let bytes = aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(expected))
+        .map_err(|error| match error {
+            aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
+                "quoted PCR values file {} exceeds expected {expected} bytes",
+                path.display()
+            ),
+            other => anyhow::Error::new(other)
+                .context(format!("reading quoted PCR values {}", path.display())),
+        })?;
     if bytes.len() != expected {
         bail!(
             "quoted PCR values file {} is {} bytes, expected {expected}",

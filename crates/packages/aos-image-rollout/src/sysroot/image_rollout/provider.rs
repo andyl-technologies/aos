@@ -229,15 +229,18 @@ fn load_receipt(
     let path = backend
         .execution_directory(&input.rollout)?
         .join("native-receipt.json");
-    let bytes = match fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(bytes) =
+        aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(64 * 1024))
+            .map_err(|error| match error {
+                aos_fs::FsError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("rollout receipt exceeds its bound")
+                }
+                other => anyhow::Error::new(other)
+                    .context(format!("reading rollout receipt {}", path.display())),
+            })?
+    else {
+        return Ok(None);
     };
-    ensure!(
-        bytes.len() <= 64 * 1024,
-        "rollout receipt exceeds its bound"
-    );
     let receipt: Receipt = serde_json::from_slice(&bytes)?;
     ensure!(
         receipt.schema == RECEIPT_SCHEMA

@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use super::{ImageRolloutRequest, NativeImageRolloutBackend};
+use anyhow::{Context as _, Result, bail, ensure};
 use aos_package_manager::attestation::native::MeasuredImageEvidence;
 use aos_package_manager::types::{ImageGenerationState, ImageRolloutStatus};
-use anyhow::{Context as _, Result, bail, ensure};
 
 const IMAGE_PROFILE: &str = "/var/lib/profiles/image";
 const SYSTEM_PROFILE: &str = "/var/lib/profiles/system";
@@ -81,7 +81,9 @@ fn parse_command(arguments: &[String]) -> Result<BootCommand> {
             }
             "--boot-measurements-executable" if executable.is_none() => {
                 executable = Some(PathBuf::from(
-                    remaining.next().context("boot measurements executable is missing")?,
+                    remaining
+                        .next()
+                        .context("boot measurements executable is missing")?,
                 ));
             }
             "--pcr-public-key" if key.is_none() => {
@@ -138,8 +140,10 @@ fn commit(
     let generation = profile
         .current_generation()?
         .context("native profile has no current generation")?;
-    let committed =
-        aos_package_manager::profile::deployment::committed_generation(&paths.system_profile, generation.number)?;
+    let committed = aos_package_manager::profile::deployment::committed_generation(
+        &paths.system_profile,
+        generation.number,
+    )?;
     if qualified {
         verify_rollout_transaction(&committed, images.running, paths)?;
     }
@@ -315,11 +319,15 @@ fn finalize_state(images: &mut ImageGenerationState, qualified: bool) -> Result<
     Ok(())
 }
 
+const MAX_BOOT_JSON_BYTES: usize = 1024 * 1024;
+
 fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    serde_json::from_slice(
-        &std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_BOOT_JSON_BYTES),
     )
-    .with_context(|| format!("parsing {}", path.display()))
+    .with_context(|| format!("reading {}", path.display()))?;
+    serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))
 }
 
 #[cfg(test)]

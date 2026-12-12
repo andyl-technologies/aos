@@ -90,6 +90,18 @@ pub(crate) fn prepare(request: &PrepareRequest<'_>) -> Result<Prepared> {
     )
 }
 
+struct EvaluationContext {
+    evaluation_inputs: EvaluationInputs,
+    retained_modules: BTreeSet<String>,
+    retained_context: Option<(EvaluationInput, Deployment)>,
+}
+
+struct ScopeSelection {
+    roots: Vec<aos_deployment_format::model::Envelope>,
+    payloads: Vec<aos_deployment_format::model::Artifact>,
+    selected: BTreeSet<String>,
+}
+
 pub(super) fn prepare_with_inputs(
     request: &PrepareRequest<'_>,
     inputs: PrepareInputs<'_>,
@@ -112,13 +124,97 @@ pub(super) fn prepare_with_inputs(
     validate_package_envelopes(installed, closures)?;
 
     let executable = packaged_path("AOS_NIX_STORE")?;
-    let mut temporary_roots =
+    let temporary_roots =
         aos_deployment::store::temp_roots::TemporaryRoots::open(&executable, &Default::default())?;
-
     let mut admission = VerifiedRegistryRoots::new(
         executable.clone(),
         &profile.path.join("deployment/registry-admissions"),
     )?;
+
+    let context = load_evaluation_context(profile, &executable, &mut admission, base, runtime)?;
+    let mut resolver = NativeRegistry::new(registries, admission);
+    if let Some((descriptor, desired)) = &context.retained_context {
+        resolver.retain_modules(descriptor, desired)?;
+    }
+
+    let selection = collect_scope_selection(
+        &mut resolver,
+        installed,
+        closures,
+        realized_modules,
+        obsolete,
+        &context.retained_modules,
+        configured_names,
+    )?;
+
+    let solver_cancellation = crate::cancellation::AbilityCancellationGuard::install()?;
+    let system = aos_registry_format::platform::native_platform();
+    let (packages, resolution_lock) =
+        resolver.resolve_scope(crate::native_registry::ScopeResolutionRequest {
+            system: &system,
+            roots: selection.roots,
+            payloads: &selection.payloads,
+            allow_resolution: !closures.is_empty() || refresh_names.is_some(),
+            refresh_names,
+            cancellation: solver_cancellation.token(),
+            os_release: context.evaluation_inputs.os_release.as_ref(),
+        })?;
+    let packages = select_scope_payloads(packages, selection.payloads)?;
+    let additional = packages
+        .artifacts
+        .iter()
+        .filter(|artifact| !selection.selected.contains(&artifact.path))
+        .map(|artifact| resolver.metadata(&artifact.path))
+        .collect::<Result<Vec<_>>>()?;
+
+    let scope = profile_scope_components(profile)?;
+    let retained_inputs: Vec<PathBuf> = resolver
+        .retained_inputs()
+        .into_iter()
+        .chain(
+            context
+                .evaluation_inputs
+                .supplemental_inputs
+                .iter()
+                .cloned(),
+        )
+        .chain(runtime.map(|snapshot| snapshot.store_path.clone()))
+        .collect();
+    let module_envelopes = resolver.module_envelopes(&packages)?;
+    let package_envelopes = resolver.package_envelopes(&packages)?;
+    verify_chosen_companions(
+        config,
+        realized_modules,
+        &module_envelopes,
+        &package_envelopes,
+        resolution_lock.as_ref(),
+    )?;
+
+    let admission = resolver.into_admission();
+    evaluate_and_assemble_prepared(EvaluationAssembly {
+        config,
+        profile,
+        executable,
+        temporary_roots,
+        admission,
+        evaluation_inputs: context.evaluation_inputs,
+        scope,
+        packages,
+        module_envelopes,
+        package_envelopes,
+        resolution_lock,
+        retained_inputs,
+        additional,
+    })
+}
+
+fn load_evaluation_context(
+    profile: &Profile,
+    executable: &std::path::Path,
+    admission: &mut VerifiedRegistryRoots,
+    base: Option<(EvaluationInput, Deployment)>,
+    runtime: Option<&crate::runtime_modules::RuntimeModuleSnapshot>,
+) -> Result<EvaluationContext> {
     // A mutation snapshots the currently selected target once. Historical
     // descriptors remain unchanged for replay; their release is not a new solve's host.
     let current_os_release = crate::environment::os_release()?;
@@ -126,23 +222,9 @@ pub(super) fn prepare_with_inputs(
     let mut retained_context = None;
     let retained = match base {
         Some(retained) => Some(retained),
-        None => match profile.current_generation()? {
-            Some(generation) if generation.path.join("native-deployment.json").is_file() => {
-                let committed = crate::profile::deployment::committed_generation(
-                    &profile.path,
-                    generation.number,
-                )?;
-                let (_, descriptor) = crate::native_deployment::read_retained_evaluation_in(
-                    &generation.path.join("evaluation.json"),
-                    &committed.deployment,
-                    &executable,
-                    &aos_activation::adapter::CancellationToken::default(),
-                )?;
-                Some((descriptor, committed.deployment))
-            }
-            _ => None,
-        },
+        None => load_profile_retained_evaluation(profile, executable)?,
     };
+
     let mut evaluation_inputs = match retained {
         Some((descriptor, desired)) => {
             retained_modules.extend(
@@ -170,7 +252,7 @@ pub(super) fn prepare_with_inputs(
             }
             inputs
         }
-        _ => {
+        None => {
             let library = packaged_path("AOS_PACKAGE_MODULE_LIBRARY")?;
             let (root, _) = aos_deployment::nix::store_root_and_suffix(&library)?;
             admission.trust_runtime_input(root.to_str().context("module library is not UTF-8")?)?;
@@ -183,6 +265,7 @@ pub(super) fn prepare_with_inputs(
             }
         }
     };
+
     evaluation_inputs.os_release = current_os_release;
     if let Some(runtime) = runtime {
         admission.trust_runtime_input(
@@ -193,10 +276,43 @@ pub(super) fn prepare_with_inputs(
         )?;
         evaluation_inputs.runtime_configuration = runtime.entrypoints.clone();
     }
-    let mut resolver = NativeRegistry::new(registries, admission);
-    if let Some((descriptor, desired)) = &retained_context {
-        resolver.retain_modules(descriptor, desired)?;
+
+    Ok(EvaluationContext {
+        evaluation_inputs,
+        retained_modules,
+        retained_context,
+    })
+}
+
+fn load_profile_retained_evaluation(
+    profile: &Profile,
+    executable: &std::path::Path,
+) -> Result<Option<(EvaluationInput, Deployment)>> {
+    match profile.current_generation()? {
+        Some(generation) if generation.path.join("native-deployment.json").is_file() => {
+            let committed =
+                crate::profile::deployment::committed_generation(&profile.path, generation.number)?;
+            let (_, descriptor) = crate::native_deployment::read_retained_evaluation_in(
+                &generation.path.join("evaluation.json"),
+                &committed.deployment,
+                executable,
+                &aos_activation::adapter::CancellationToken::default(),
+            )?;
+            Ok(Some((descriptor, committed.deployment)))
+        }
+        _ => Ok(None),
     }
+}
+
+fn collect_scope_selection(
+    resolver: &mut NativeRegistry<'_>,
+    installed: &[InstalledPackageRecord],
+    closures: &[ResolvedClosure],
+    realized_modules: &[(String, PackageMeta)],
+    obsolete: &HashSet<String>,
+    retained_modules: &BTreeSet<String>,
+    configured_names: &BTreeSet<String>,
+) -> Result<ScopeSelection> {
     let mut original_packages = Vec::new();
     for meta in installed {
         let envelope = resolver.installed(meta)?;
@@ -208,9 +324,11 @@ pub(super) fn prepare_with_inputs(
             original_packages.push(envelope);
         }
     }
+
     let mut roots = Vec::new();
     let mut payloads = Vec::new();
     let mut selected = BTreeSet::new();
+
     for closure in closures {
         for meta in &closure.closure {
             let explicit_module = meta.store_path == closure.root.store_path;
@@ -223,6 +341,7 @@ pub(super) fn prepare_with_inputs(
             }
         }
     }
+
     for meta in installed {
         if !obsolete.contains(store_path_hash(&meta.store_path))
             && selected.insert(meta.store_path.clone())
@@ -240,6 +359,7 @@ pub(super) fn prepare_with_inputs(
             select_payload(&mut payloads, &envelope, &meta.store_path)?;
         }
     }
+
     for envelope in resolver.retained_roots(&original_packages)? {
         if roots
             .iter()
@@ -254,31 +374,22 @@ pub(super) fn prepare_with_inputs(
         }
         roots.push(envelope);
     }
+
     for (registry, meta) in realized_modules {
         // Companions populate the authenticated resolver and retention catalog.
         // Runtime payload metadata does not make its optional module a root.
         resolver.package(registry, meta)?;
     }
-    let solver_cancellation = crate::cancellation::AbilityCancellationGuard::install()?;
-    let system = aos_registry_format::platform::native_platform();
-    let (packages, resolution_lock) =
-        resolver.resolve_scope(crate::native_registry::ScopeResolutionRequest {
-            system: &system,
-            roots,
-            payloads: &payloads,
-            allow_resolution: !closures.is_empty() || refresh_names.is_some(),
-            refresh_names,
-            cancellation: solver_cancellation.token(),
-            os_release: evaluation_inputs.os_release.as_ref(),
-        })?;
-    let packages = select_scope_payloads(packages, payloads)?;
-    let additional = packages
-        .artifacts
-        .iter()
-        .filter(|artifact| !selected.contains(&artifact.path))
-        .map(|artifact| resolver.metadata(&artifact.path))
-        .collect::<Result<Vec<_>>>()?;
-    let scope = vec![
+
+    Ok(ScopeSelection {
+        roots,
+        payloads,
+        selected,
+    })
+}
+
+fn profile_scope_components(profile: &Profile) -> Result<Vec<String>> {
+    Ok(vec![
         "profile".into(),
         match profile.scope {
             aos_registry_client::types::ProfileScope::System => "system".into(),
@@ -288,15 +399,16 @@ pub(super) fn prepare_with_inputs(
                 .context("profile path is not UTF-8")?
                 .into(),
         },
-    ];
-    let retained_inputs: Vec<PathBuf> = resolver
-        .retained_inputs()
-        .into_iter()
-        .chain(evaluation_inputs.supplemental_inputs.iter().cloned())
-        .chain(runtime.map(|snapshot| snapshot.store_path.clone()))
-        .collect();
-    let module_envelopes = resolver.module_envelopes(&packages)?;
-    let package_envelopes = resolver.package_envelopes(&packages)?;
+    ])
+}
+
+fn verify_chosen_companions(
+    config: &ApmConfig,
+    realized_modules: &[(String, PackageMeta)],
+    module_envelopes: &std::collections::BTreeMap<String, PathBuf>,
+    package_envelopes: &std::collections::BTreeMap<String, PathBuf>,
+    resolution_lock: Option<&aos_deployment_format::resolution_lock::ResolutionLock>,
+) -> Result<()> {
     let chosen_companions = module_envelopes
         .values()
         .chain(package_envelopes.values())
@@ -317,7 +429,41 @@ pub(super) fn prepare_with_inputs(
             })
             .map(|(registry, meta)| (registry.as_str(), meta)),
     )?;
-    let mut admission = resolver.into_admission();
+    Ok(())
+}
+
+struct EvaluationAssembly<'a> {
+    config: &'a ApmConfig,
+    profile: &'a Profile,
+    executable: PathBuf,
+    temporary_roots: aos_deployment::store::temp_roots::TemporaryRoots,
+    admission: VerifiedRegistryRoots,
+    evaluation_inputs: EvaluationInputs,
+    scope: Vec<String>,
+    packages: aos_deployment_format::model::ResolvedPackages,
+    module_envelopes: std::collections::BTreeMap<String, PathBuf>,
+    package_envelopes: std::collections::BTreeMap<String, PathBuf>,
+    resolution_lock: Option<aos_deployment_format::resolution_lock::ResolutionLock>,
+    retained_inputs: Vec<PathBuf>,
+    additional: Vec<(String, PackageMeta)>,
+}
+
+fn evaluate_and_assemble_prepared(assembly: EvaluationAssembly<'_>) -> Result<Prepared> {
+    let EvaluationAssembly {
+        config,
+        profile,
+        executable,
+        mut temporary_roots,
+        mut admission,
+        evaluation_inputs,
+        scope,
+        packages,
+        module_envelopes,
+        package_envelopes,
+        resolution_lock,
+        retained_inputs,
+        additional,
+    } = assembly;
     let (library_root, _) = aos_deployment::nix::store_root_and_suffix(&evaluation_inputs.library)?;
     let (library_nar_hash, _) = aos_deployment::store::verification::dump_store_path_identity_in(
         library_root
@@ -339,6 +485,7 @@ pub(super) fn prepare_with_inputs(
         runtime_configuration: evaluation_inputs.runtime_configuration.clone(),
         supplemental_inputs: evaluation_inputs.supplemental_inputs.clone(),
     };
+
     let staging = tempfile::tempdir_in(&profile.path)?;
     let cancellation = crate::cancellation::AbilityCancellationGuard::install()?;
     temporary_roots.retain(
@@ -358,6 +505,7 @@ pub(super) fn prepare_with_inputs(
             .collect::<Result<Vec<_>>>()?,
         cancellation.token(),
     )?;
+
     let evaluation_input = aos_deployment::input::import_evaluation_input_retained(
         &descriptor,
         &executable,

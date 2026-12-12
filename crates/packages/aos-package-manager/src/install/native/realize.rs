@@ -60,272 +60,331 @@ pub(super) struct ModuleDiscoveryRequest<'a> {
     pub(super) download_only: bool,
 }
 
+type PackageKey = (String, String, String);
+
+struct DiscoveryState {
+    pending: Vec<(String, PackageMeta)>,
+    original_envelopes: Vec<aos_deployment_format::model::Envelope>,
+    required: BTreeSet<PackageKey>,
+    unavailable: BTreeSet<PackageKey>,
+    seen: BTreeSet<PackageKey>,
+    discovered: Vec<(String, PackageMeta)>,
+}
+
+impl DiscoveryState {
+    fn from_request(request: &ModuleDiscoveryRequest<'_>) -> Self {
+        let pending = request
+            .closures
+            .iter()
+            .flat_map(|closure| {
+                closure.closure.iter().filter_map(|meta| {
+                    meta.deployment
+                        .as_ref()
+                        .map(|_| (closure.registry_name.clone(), meta.clone()))
+                })
+            })
+            .collect::<Vec<_>>();
+        let required = pending
+            .iter()
+            .map(|(_, meta)| package_key(meta))
+            .collect::<BTreeSet<_>>();
+        Self {
+            pending,
+            original_envelopes: request.original_envelopes.to_vec(),
+            required,
+            unavailable: BTreeSet::new(),
+            seen: BTreeSet::new(),
+            discovered: Vec::new(),
+        }
+    }
+}
+
+fn package_key(meta: &PackageMeta) -> PackageKey {
+    (
+        meta.name.clone(),
+        meta.version.clone(),
+        meta.store_path.clone(),
+    )
+}
+
 pub(super) async fn discover_modules(
     request: &ModuleDiscoveryRequest<'_>,
     printer: &aos_cli_ui::output::Printer,
     temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
 ) -> Result<Vec<(String, PackageMeta)>> {
-    let ModuleDiscoveryRequest {
-        config,
-        registries,
-        closures,
-        original_envelopes,
-        retained_artifacts,
-        download_only,
-    } = *request;
-    let mut pending = closures
-        .iter()
-        .flat_map(|closure| {
-            closure.closure.iter().filter_map(|meta| {
-                meta.deployment
-                    .as_ref()
-                    .map(|_| (closure.registry_name.clone(), meta.clone()))
+    let mut state = DiscoveryState::from_request(request);
+
+    while let Some((envelope, requester_key, required_requester)) =
+        next_discovery_item(request, &mut state, printer, temporary_roots).await?
+    {
+        discover_module_dependencies(
+            request,
+            &mut state,
+            envelope.module_dependencies,
+            printer,
+            temporary_roots,
+        )
+        .await?;
+        discover_runtime_dependencies(
+            request,
+            &mut state,
+            envelope.runtime_dependencies.values(),
+            &requester_key,
+            required_requester,
+            printer,
+            temporary_roots,
+        )
+        .await?;
+    }
+
+    state
+        .discovered
+        .retain(|(_, meta)| !state.unavailable.contains(&package_key(meta)));
+    Ok(state.discovered)
+}
+
+async fn next_discovery_item(
+    request: &ModuleDiscoveryRequest<'_>,
+    state: &mut DiscoveryState,
+    printer: &aos_cli_ui::output::Printer,
+    temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
+) -> Result<Option<(aos_deployment_format::model::Envelope, PackageKey, bool)>> {
+    loop {
+        if let Some(envelope) = state.original_envelopes.pop() {
+            let key = (
+                envelope.package.name.clone(),
+                envelope.package.version.clone(),
+                envelope.package.canonical_catalog().path,
+            );
+            return Ok(Some((envelope, key, true)));
+        }
+
+        let Some((registry_name, meta)) = state.pending.pop() else {
+            return Ok(None);
+        };
+        let requester_key = package_key(&meta);
+        if !state.seen.insert(requester_key.clone()) {
+            continue;
+        }
+        ensure!(
+            state.seen.len() <= 16_384,
+            "native module companion closure exceeds its bound"
+        );
+        let envelope = load_envelope(
+            request,
+            &registry_name,
+            &meta,
+            request.download_only,
+            true,
+            printer,
+            temporary_roots,
+        )
+        .await?;
+        let required_requester = state.required.contains(&requester_key);
+        return Ok(Some((envelope, requester_key, required_requester)));
+    }
+}
+
+async fn discover_module_dependencies(
+    request: &ModuleDiscoveryRequest<'_>,
+    state: &mut DiscoveryState,
+    dependencies: Vec<aos_deployment_format::model::ModuleDependency>,
+    printer: &aos_cli_ui::output::Printer,
+    temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
+) -> Result<()> {
+    for dependency in dependencies {
+        let source = dependency.seed();
+        let candidates = request
+            .registries
+            .all_versions(&source.name)
+            .into_iter()
+            .filter(|(registry, meta)| {
+                registry.release_trust().is_some()
+                    && registry.store_map().is_present()
+                    && (dependency.is_ranged() || meta.version == source.version)
+                    && meta.deployment.is_some()
             })
-        })
-        .collect::<Vec<_>>();
-    let required = pending
-        .iter()
-        .map(|(_, meta)| {
-            (
-                meta.name.clone(),
-                meta.version.clone(),
-                meta.store_path.clone(),
-            )
-        })
-        .collect::<BTreeSet<_>>();
-    let mut unavailable = BTreeSet::new();
-    let mut seen = BTreeSet::new();
-    let mut discovered = Vec::new();
-    let mut original_envelopes = original_envelopes.to_vec();
-    while !pending.is_empty() || !original_envelopes.is_empty() {
-        let (envelope, requester_key, required_requester) =
-            if let Some(envelope) = original_envelopes.pop() {
-                let key = (
-                    envelope.package.name.clone(),
-                    envelope.package.version.clone(),
-                    envelope.package.canonical_catalog().path,
-                );
-                (envelope, key, true)
-            } else {
-                let (registry_name, meta) = pending.pop().context("discovery queue is empty")?;
-                if !seen.insert((
-                    meta.name.clone(),
-                    meta.version.clone(),
-                    meta.store_path.clone(),
-                )) {
+            .map(|(registry, meta)| (registry.config.name.clone(), meta.clone()))
+            .collect::<Vec<_>>();
+
+        let mut selected = None;
+        let mut selected_envelope = None;
+        for (registry_name, meta) in candidates {
+            if dependency.is_ranged() {
+                let mut catalog_source = source.clone();
+                catalog_source.version = meta.version.clone();
+                if !dependency.accepts(&catalog_source, &meta.version)? {
                     continue;
                 }
-                ensure!(
-                    seen.len() <= 16_384,
-                    "native module companion closure exceeds its bound"
-                );
-                let artifact = meta
-                    .deployment
-                    .as_ref()
-                    .context("native companion has no envelope")?;
-                let envelope = if download_only {
-                    let results = realize_companions(
-                        config,
-                        registries,
-                        &registry_name,
-                        &meta,
-                        printer,
-                        true,
-                        temporary_roots,
-                    )
-                    .await?;
-                    cached_envelope(artifact, &meta, &results)?
-                } else {
-                    aos_deployment::artifact::read_envelope(
-                        artifact,
-                        &meta.name,
-                        &meta.version,
-                        &meta.platform,
-                    )?
-                };
-                envelope.verify_catalog_resolution(
-                    meta.version_requirement.as_deref(),
-                    meta.os_version.as_deref(),
-                    &meta.module_dependencies,
-                )?;
-                let requester_key = (
-                    meta.name.clone(),
-                    meta.version.clone(),
-                    meta.store_path.clone(),
-                );
-                let required_requester = required.contains(&requester_key);
-                (envelope, requester_key, required_requester)
+            }
+            let candidate = load_envelope(
+                request,
+                &registry_name,
+                &meta,
+                true,
+                true,
+                printer,
+                temporary_roots,
+            )
+            .await?;
+            let compatible = match &candidate.module {
+                Some(module) => dependency.accepts(module, &candidate.package.version)?,
+                None => false,
             };
-        for dependency in envelope.module_dependencies {
-            let source = dependency.seed();
-            let candidates = registries
-                .all_versions(&source.name)
-                .into_iter()
-                .filter(|(registry, meta)| {
-                    registry.release_trust().is_some()
-                        && registry.store_map().is_present()
-                        && (dependency.is_ranged() || meta.version == source.version)
-                        && meta.deployment.is_some()
-                })
-                .map(|(registry, meta)| (registry.config.name.clone(), meta.clone()))
-                .collect::<Vec<_>>();
-            let mut selected = None;
-            let mut selected_envelope = None;
-            for (registry_name, meta) in candidates {
+            if compatible {
                 if dependency.is_ranged() {
-                    let mut catalog_source = source.clone();
-                    catalog_source.version = meta.version.clone();
-                    if !dependency.accepts(&catalog_source, &meta.version)? {
-                        continue;
-                    }
+                    state.discovered.push((registry_name.clone(), meta.clone()));
+                    state.pending.push((registry_name, meta));
+                    continue;
                 }
-                let results = realize_companions(
-                    config,
-                    registries,
-                    &registry_name,
-                    &meta,
-                    printer,
-                    download_only,
-                    temporary_roots,
-                )
-                .await?;
-                let artifact = meta
-                    .deployment
-                    .as_ref()
-                    .context("native dependency has no envelope")?;
-                let candidate = if download_only {
-                    cached_envelope(artifact, &meta, &results)?
+                if let Some(previous) = &selected_envelope {
+                    ensure!(
+                        crate::native_registry::same_package_context(previous, &candidate),
+                        "pinned native module source has ambiguous authenticated artifact contexts"
+                    );
                 } else {
-                    aos_deployment::artifact::read_envelope(
-                        artifact,
-                        &meta.name,
-                        &meta.version,
-                        &meta.platform,
-                    )?
-                };
-                candidate.verify_catalog_resolution(
-                    meta.version_requirement.as_deref(),
-                    meta.os_version.as_deref(),
-                    &meta.module_dependencies,
-                )?;
-                let compatible = match &candidate.module {
-                    Some(module) => dependency.accepts(module, &candidate.package.version)?,
-                    None => false,
-                };
-                if compatible {
-                    if dependency.is_ranged() {
-                        discovered.push((registry_name.clone(), meta.clone()));
-                        pending.push((registry_name, meta));
-                        continue;
-                    }
-                    if let Some(previous) = &selected_envelope {
-                        ensure!(
-                            crate::native_registry::same_package_context(previous, &candidate),
-                            "pinned native module source has ambiguous authenticated artifact contexts"
-                        );
-                    } else {
-                        selected_envelope = Some(candidate);
-                        selected = Some((registry_name, meta));
-                    }
+                    selected_envelope = Some(candidate);
+                    selected = Some((registry_name, meta));
                 }
             }
-            if dependency.is_ranged() {
-                // An empty alternative domain is a solver conflict, not a failure
-                // of discovery: another parent release can still be viable.
-                continue;
-            }
-            let Some(selected) = selected else {
-                continue;
-            };
-            discovered.push(selected.clone());
-            pending.push(selected);
         }
-        for dependency in envelope.runtime_dependencies.values() {
-            if retained_artifacts
-                .iter()
-                .any(|artifact| selected_artifact_matches(artifact, dependency))
-            {
-                continue;
-            }
-            if seen.iter().any(|(name, version, path)| {
-                name == &dependency.name
-                    && version == &dependency.version
-                    && path == &dependency.path
-            }) {
-                continue;
-            }
-            let candidates = registries
-                .all_versions(&dependency.name)
-                .into_iter()
-                .filter(|(registry, meta)| {
-                    registry.release_trust().is_some()
-                        && registry.store_map().is_present()
-                        && meta.version == dependency.version
-                        && meta.deployment.is_some()
-                })
-                .map(|(registry, meta)| (registry.config.name.clone(), meta.clone()))
-                .collect::<Vec<_>>();
-            let mut selected = None;
-            let mut selected_envelope = None;
-            for (registry, meta) in candidates {
-                let results = realize_companions(
-                    config,
-                    registries,
-                    &registry,
-                    &meta,
-                    printer,
-                    download_only,
-                    temporary_roots,
-                )
-                .await?;
-                let artifact = meta
-                    .deployment
-                    .as_ref()
-                    .context("native runtime package lacks its envelope")?;
-                let candidate = if download_only {
-                    cached_envelope(artifact, &meta, &results)?
-                } else {
-                    aos_deployment::artifact::read_envelope(
-                        artifact,
-                        &meta.name,
-                        &meta.version,
-                        &meta.platform,
-                    )?
-                };
-                if selected_artifact_matches(&candidate.package, dependency) {
-                    if let Some(previous) = &selected_envelope {
-                        ensure!(
-                            crate::native_registry::same_package_context(previous, &candidate),
-                            "native runtime artifact has ambiguous authenticated package contexts"
-                        );
-                    } else {
-                        selected_envelope = Some(candidate);
-                        selected = Some((registry, meta));
-                    }
-                }
-            }
-            let Some(selected) = selected else {
-                ensure!(
-                    !required_requester,
-                    "required native runtime dependency {}@{} lacks an authenticated exact envelope",
-                    dependency.name,
-                    dependency.version
-                );
-                unavailable.insert(requester_key.clone());
-                continue;
-            };
-            discovered.push(selected.clone());
-            pending.push(selected);
+
+        if dependency.is_ranged() {
+            // An empty alternative domain is a solver conflict, not a failure
+            // of discovery: another parent release can still be viable.
+            continue;
+        }
+        if let Some(selected) = selected {
+            state.discovered.push(selected.clone());
+            state.pending.push(selected);
         }
     }
-    discovered.retain(|(_, meta)| {
-        !unavailable.contains(&(
-            meta.name.clone(),
-            meta.version.clone(),
-            meta.store_path.clone(),
-        ))
-    });
-    Ok(discovered)
+    Ok(())
+}
+
+async fn discover_runtime_dependencies<'a>(
+    request: &ModuleDiscoveryRequest<'_>,
+    state: &mut DiscoveryState,
+    dependencies: impl Iterator<Item = &'a aos_deployment_format::model::Artifact>,
+    requester_key: &PackageKey,
+    required_requester: bool,
+    printer: &aos_cli_ui::output::Printer,
+    temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
+) -> Result<()> {
+    for dependency in dependencies {
+        if request
+            .retained_artifacts
+            .iter()
+            .any(|artifact| selected_artifact_matches(artifact, dependency))
+        {
+            continue;
+        }
+        if state.seen.iter().any(|(name, version, path)| {
+            name == &dependency.name && version == &dependency.version && path == &dependency.path
+        }) {
+            continue;
+        }
+
+        let candidates = request
+            .registries
+            .all_versions(&dependency.name)
+            .into_iter()
+            .filter(|(registry, meta)| {
+                registry.release_trust().is_some()
+                    && registry.store_map().is_present()
+                    && meta.version == dependency.version
+                    && meta.deployment.is_some()
+            })
+            .map(|(registry, meta)| (registry.config.name.clone(), meta.clone()))
+            .collect::<Vec<_>>();
+
+        let mut selected = None;
+        let mut selected_envelope = None;
+        for (registry, meta) in candidates {
+            let candidate = load_envelope(
+                request,
+                &registry,
+                &meta,
+                true,
+                false,
+                printer,
+                temporary_roots,
+            )
+            .await?;
+            if selected_artifact_matches(&candidate.package, dependency) {
+                if let Some(previous) = &selected_envelope {
+                    ensure!(
+                        crate::native_registry::same_package_context(previous, &candidate),
+                        "native runtime artifact has ambiguous authenticated package contexts"
+                    );
+                } else {
+                    selected_envelope = Some(candidate);
+                    selected = Some((registry, meta));
+                }
+            }
+        }
+
+        let Some(selected) = selected else {
+            ensure!(
+                !required_requester,
+                "required native runtime dependency {}@{} lacks an authenticated exact envelope",
+                dependency.name,
+                dependency.version
+            );
+            state.unavailable.insert(requester_key.clone());
+            continue;
+        };
+        state.discovered.push(selected.clone());
+        state.pending.push(selected);
+    }
+    Ok(())
+}
+
+async fn load_envelope(
+    request: &ModuleDiscoveryRequest<'_>,
+    registry_name: &str,
+    meta: &PackageMeta,
+    realize_before_read: bool,
+    verify_catalog: bool,
+    printer: &aos_cli_ui::output::Printer,
+    temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
+) -> Result<aos_deployment_format::model::Envelope> {
+    let results = if realize_before_read {
+        realize_companions(
+            request.config,
+            request.registries,
+            registry_name,
+            meta,
+            printer,
+            request.download_only,
+            temporary_roots,
+        )
+        .await?
+    } else {
+        Vec::new()
+    };
+    let artifact = meta
+        .deployment
+        .as_ref()
+        .context("native companion has no envelope")?;
+    let envelope = if request.download_only {
+        cached_envelope(artifact, meta, &results)?
+    } else {
+        aos_deployment::artifact::read_envelope(
+            artifact,
+            &meta.name,
+            &meta.version,
+            &meta.platform,
+        )?
+    };
+    if verify_catalog {
+        envelope.verify_catalog_resolution(
+            meta.version_requirement.as_deref(),
+            meta.os_version.as_deref(),
+            &meta.module_dependencies,
+        )?;
+    }
+    Ok(envelope)
 }
 
 async fn realize_companions(

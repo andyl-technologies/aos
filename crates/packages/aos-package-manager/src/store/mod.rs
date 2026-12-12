@@ -64,16 +64,21 @@ pub async fn import_nar(nar_path: &Path, info: &NarInfo) -> Result<String> {
     let cache = stage_import_cache(nar_path, info).await?;
     let cache_url = url::Url::from_directory_path(cache.path())
         .map_err(|()| anyhow::anyhow!("temporary cache path cannot be expressed as a file URL"))?;
-    let output = Command::new("nix")
-        .envs(aos_management_nix_env())
-        .args(["--extra-experimental-features", "nix-command", "copy"])
-        .arg("--from")
-        .arg(cache_url.as_str())
-        .arg("--no-recursive")
-        .arg(&info.store_path)
-        .output()
-        .await
-        .context("running nix copy from the staged NAR cache")?;
+    let output = run_nix_bounded(
+        "nix",
+        vec![
+            "--extra-experimental-features".to_owned(),
+            "nix-command".to_owned(),
+            "copy".to_owned(),
+            "--from".to_owned(),
+            cache_url.as_str().to_owned(),
+            "--no-recursive".to_owned(),
+            info.store_path.clone(),
+        ],
+        aos_proc::CommandLimits::new(),
+        "running nix copy from the staged NAR cache".to_owned(),
+    )
+    .await?;
 
     if !output.status.success() {
         bail!(
@@ -84,6 +89,22 @@ pub async fn import_nar(nar_path: &Path, info: &NarInfo) -> Result<String> {
     }
 
     Ok(info.store_path.clone())
+}
+
+async fn run_nix_bounded(
+    program: &'static str,
+    args: Vec<String>,
+    limits: aos_proc::CommandLimits<'static>,
+    context: String,
+) -> Result<aos_proc::CommandOutput> {
+    tokio::task::spawn_blocking(move || {
+        let mut command = std::process::Command::new(program);
+        command.envs(aos_management_nix_env()).args(&args);
+        aos_proc::run_bounded(command, &limits)
+    })
+    .await
+    .context("bounded nix command task panicked")?
+    .with_context(|| context)
 }
 
 /// Isolates the verified payload while retaining its signed path metadata.
@@ -415,7 +436,7 @@ pub fn create_image_gc_roots(
     for (name, path) in image_roots(image) {
         atomic_symlink(path, &image_gen_dir.join(name))?;
     }
-    sync_directory(image_gen_dir)
+    crate::sysroot_info::sync_directory(image_gen_dir)
 }
 
 fn image_roots(image: &crate::types::ImageGeneration) -> [(&str, &str); 5] {
@@ -507,7 +528,7 @@ pub fn reconcile_image_gc_roots(
             for (name, _) in image_roots(image) {
                 let root = directory.join(name);
                 match std::fs::remove_file(&root) {
-                    Ok(()) => sync_directory(&directory)?,
+                    Ok(()) => crate::sysroot_info::sync_directory(&directory)?,
                     Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                     Err(error) => {
                         return Err(error).with_context(|| {
@@ -519,10 +540,6 @@ pub fn reconcile_image_gc_roots(
         }
     }
     Ok(())
-}
-
-fn sync_directory(path: &Path) -> Result<()> {
-    aos_fs::sync_directory(path).with_context(|| format!("syncing directory {}", path.display()))
 }
 
 /// Create a symlink atomically by writing to a temp name and renaming.
@@ -559,14 +576,13 @@ fn atomic_symlink(target: &str, link_path: &Path) -> Result<()> {
 /// Returns an error if `nix-store` cannot be spawned or exits non-zero
 /// (e.g. the path is not valid in the store).
 pub async fn closure_paths(store_path: &str) -> Result<Vec<String>> {
-    let output = Command::new("nix-store")
-        .envs(aos_management_nix_env())
-        .args(["-qR", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("running nix-store -qR {store_path}"))?;
+    let output = run_nix_bounded(
+        "nix-store",
+        vec!["-qR".to_owned(), store_path.to_owned()],
+        aos_proc::CommandLimits::new().stdout_policy(aos_proc::CapturePolicy::Reject),
+        format!("running nix-store -qR {store_path}"),
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -585,14 +601,17 @@ pub async fn closure_paths(store_path: &str) -> Result<Vec<String>> {
 /// Returns an error if `nix-store` cannot be spawned or exits non-zero
 /// (e.g. the path is not valid in the store).
 pub async fn direct_references(store_path: &str) -> Result<Vec<String>> {
-    let output = Command::new("nix-store")
-        .envs(aos_management_nix_env())
-        .args(["-q", "--references", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .await
-        .with_context(|| format!("running nix-store -q --references {store_path}"))?;
+    let output = run_nix_bounded(
+        "nix-store",
+        vec![
+            "-q".to_owned(),
+            "--references".to_owned(),
+            store_path.to_owned(),
+        ],
+        aos_proc::CommandLimits::new().stdout_policy(aos_proc::CapturePolicy::Reject),
+        format!("running nix-store -q --references {store_path}"),
+    )
+    .await?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
