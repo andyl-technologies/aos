@@ -47,7 +47,7 @@ pub struct RegistryStaticSurfaceFile {
 }
 
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
-    aos_core::Sha256Digest::of_bytes(bytes).to_string()
+    format!("sha256:{}", aos_core::digest::sha256_hex(bytes))
 }
 
 pub(super) fn verify_catalog_metadata(directory: &Path) -> Result<()> {
@@ -113,7 +113,15 @@ pub fn collect_static_surface(directory: &Path) -> Result<Vec<RegistryStaticSurf
 }
 
 pub(super) fn sha256_file(path: &Path) -> Result<(u64, String)> {
-    crate::registry::publication_surface::hash_regular_file_prefixed(path)
+    let file = aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow())
+        .with_context(|| format!("opening {}", path.display()))?;
+    let expected_size = file.metadata()?.len();
+    let (digest, observed_size) =
+        aos_core::io::hash_reader(&file).with_context(|| format!("hashing {}", path.display()))?;
+    if observed_size != expected_size || file.metadata()?.len() != expected_size {
+        bail!("file changed while hashing: {}", path.display());
+    }
+    Ok((observed_size, digest.to_string()))
 }
 
 pub(super) fn validate_source(source: &Path, base_commit: &str, release: &str) -> Result<()> {

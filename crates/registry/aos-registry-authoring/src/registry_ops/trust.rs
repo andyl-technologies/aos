@@ -66,80 +66,7 @@ pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) 
 /// or object-store refresh fails.
 pub fn run_keys(config: &ApmConfig, command: &KeysCommand, printer: &Printer) -> Result<()> {
     match command {
-        KeysCommand::List { registry } => {
-            let registry_name = resolve_registry_name(config, registry.as_deref())?;
-            let dir = config.scope.registries_path().join(&registry_name);
-            let roster = load_committed_roster(&dir)?;
-            if printer.mode() == OutputMode::Json {
-                let active = roster
-                    .active
-                    .iter()
-                    .map(|entry| {
-                        let (_registry, algorithm, public_key) = parse_signing_key(&entry.key)
-                            .with_context(|| format!("invalid active key '{}'", entry.id))?;
-                        Ok(serde_json::json!({
-                            "id": &entry.id,
-                            "algorithm": algorithm,
-                            "fingerprint": key_fingerprint(&public_key),
-                            "key": &entry.key,
-                        }))
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                let revoked = roster
-                    .revoked
-                    .iter()
-                    .map(|entry| {
-                        serde_json::json!({
-                            "id": &entry.id,
-                            "reason": &entry.reason,
-                        })
-                    })
-                    .collect::<Vec<_>>();
-                printer.json(&serde_json::json!({
-                    "registry": registry_name,
-                    "active": active,
-                    "revoked": revoked,
-                }));
-                return Ok(());
-            }
-            if roster.active.is_empty() && roster.revoked.is_empty() {
-                printer.info(&format!(
-                    "Registry '{registry_name}' has no keys in keys.toml."
-                ));
-                return Ok(());
-            }
-
-            printer.header(&format!("keys.toml for registry '{registry_name}'"));
-            if roster.active.is_empty() {
-                printer.plain("active: none");
-            } else {
-                printer.plain("active:");
-                for entry in &roster.active {
-                    let (_registry, algorithm, public_key) = parse_signing_key(&entry.key)
-                        .with_context(|| format!("invalid active key '{}'", entry.id))?;
-                    printer.plain(&format!(
-                        "  {}: {} {}",
-                        entry.id,
-                        algorithm,
-                        key_fingerprint(&public_key),
-                    ));
-                }
-            }
-
-            if roster.revoked.is_empty() {
-                printer.plain("revoked: none");
-            } else {
-                printer.plain("revoked:");
-                for entry in &roster.revoked {
-                    if let Some(reason) = &entry.reason {
-                        printer.plain(&format!("  {}: {}", entry.id, reason));
-                    } else {
-                        printer.plain(&format!("  {}", entry.id));
-                    }
-                }
-            }
-            Ok(())
-        }
+        KeysCommand::List { registry } => list_roster_keys(config, registry.as_deref(), printer),
         KeysCommand::Generate {
             id,
             add,
@@ -179,62 +106,18 @@ pub fn run_keys(config: &ApmConfig, command: &KeysCommand, printer: &Printer) ->
             signing_key,
             signing_key_id,
             registry,
-        } => {
-            let registry_name = resolve_registry_name(config, registry.as_deref())?;
-            let dir = config.scope.registries_path().join(&registry_name);
-            let mut roster = load_committed_roster(&dir)?;
-            let commit_key = if *no_commit {
-                None
-            } else {
-                resolve_roster_commit_key(
-                    config,
-                    &dir,
-                    &registry_name,
-                    &roster,
-                    signing_key.as_deref(),
-                    signing_key_id.as_deref(),
-                )?
-            };
-            roster::add_roster_key(&mut roster, &registry_name, id, key)?;
-
-            if aos_registry_client::dry_run::active() {
-                printer.info(&format!(
-                    "Would add signing key '{id}' to the roster of registry '{registry_name}'"
-                ));
-                printer.kv("Key", key);
-                printer.kv("Active keys after", &roster.active.len().to_string());
-                printer.info(if *no_commit {
-                    "  --no-commit: keys.toml would be written without committing."
-                } else {
-                    "  A signed commit would record the roster change."
-                });
-                printer.info("Dry run: the roster is unchanged.");
-                return Ok(());
-            }
-
-            roster::persist_committed_roster(
-                &dir,
-                &roster,
-                *no_commit,
-                &format!("registry: add signing key {id}"),
-                commit_key.as_ref().map(|k| k.path()),
-            )?;
-            if printer.mode() == OutputMode::Json {
-                printer.json(&serde_json::json!({
-                    "action": "keys_add",
-                    "status": "added",
-                    "registry": registry_name,
-                    "id": id,
-                    "key": key,
-                    "committed": !*no_commit,
-                }));
-                return Ok(());
-            }
-            printer.success(&format!(
-                "Added active signing key '{id}' to registry '{registry_name}'."
-            ));
-            Ok(())
-        }
+        } => add_roster_key_command(
+            config,
+            &AddRosterKeyRequest {
+                id,
+                key,
+                no_commit: *no_commit,
+                signing_key: signing_key.as_deref(),
+                signing_key_id: signing_key_id.as_deref(),
+                registry: registry.as_deref(),
+            },
+            printer,
+        ),
         KeysCommand::Retire {
             id,
             reason,
@@ -264,4 +147,151 @@ pub fn run_keys(config: &ApmConfig, command: &KeysCommand, printer: &Printer) ->
             )
         }
     }
+}
+
+struct AddRosterKeyRequest<'a> {
+    id: &'a str,
+    key: &'a str,
+    no_commit: bool,
+    signing_key: Option<&'a str>,
+    signing_key_id: Option<&'a str>,
+    registry: Option<&'a str>,
+}
+
+fn list_roster_keys(config: &ApmConfig, registry: Option<&str>, printer: &Printer) -> Result<()> {
+    let registry_name = resolve_registry_name(config, registry)?;
+    let dir = config.scope.registries_path().join(&registry_name);
+    let roster = load_committed_roster(&dir)?;
+    if printer.mode() == OutputMode::Json {
+        let active = roster
+            .active
+            .iter()
+            .map(|entry| {
+                let (_registry, algorithm, public_key) = parse_signing_key(&entry.key)
+                    .with_context(|| format!("invalid active key '{}'", entry.id))?;
+                Ok(serde_json::json!({
+                    "id": &entry.id,
+                    "algorithm": algorithm,
+                    "fingerprint": key_fingerprint(&public_key),
+                    "key": &entry.key,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let revoked = roster
+            .revoked
+            .iter()
+            .map(|entry| {
+                serde_json::json!({
+                    "id": &entry.id,
+                    "reason": &entry.reason,
+                })
+            })
+            .collect::<Vec<_>>();
+        printer.json(&serde_json::json!({
+            "registry": registry_name,
+            "active": active,
+            "revoked": revoked,
+        }));
+        return Ok(());
+    }
+    if roster.active.is_empty() && roster.revoked.is_empty() {
+        printer.info(&format!(
+            "Registry '{registry_name}' has no keys in keys.toml."
+        ));
+        return Ok(());
+    }
+
+    printer.header(&format!("keys.toml for registry '{registry_name}'"));
+    if roster.active.is_empty() {
+        printer.plain("active: none");
+    } else {
+        printer.plain("active:");
+        for entry in &roster.active {
+            let (_registry, algorithm, public_key) = parse_signing_key(&entry.key)
+                .with_context(|| format!("invalid active key '{}'", entry.id))?;
+            printer.plain(&format!(
+                "  {}: {} {}",
+                entry.id,
+                algorithm,
+                key_fingerprint(&public_key),
+            ));
+        }
+    }
+
+    if roster.revoked.is_empty() {
+        printer.plain("revoked: none");
+    } else {
+        printer.plain("revoked:");
+        for entry in &roster.revoked {
+            if let Some(reason) = &entry.reason {
+                printer.plain(&format!("  {}: {}", entry.id, reason));
+            } else {
+                printer.plain(&format!("  {}", entry.id));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn add_roster_key_command(
+    config: &ApmConfig,
+    request: &AddRosterKeyRequest<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let registry_name = resolve_registry_name(config, request.registry)?;
+    let dir = config.scope.registries_path().join(&registry_name);
+    let mut roster = load_committed_roster(&dir)?;
+    let commit_key = if request.no_commit {
+        None
+    } else {
+        resolve_roster_commit_key(
+            config,
+            &dir,
+            &registry_name,
+            &roster,
+            request.signing_key,
+            request.signing_key_id,
+        )?
+    };
+    roster::add_roster_key(&mut roster, &registry_name, request.id, request.key)?;
+
+    if aos_registry_client::dry_run::active() {
+        printer.info(&format!(
+            "Would add signing key '{}' to the roster of registry '{registry_name}'",
+            request.id
+        ));
+        printer.kv("Key", request.key);
+        printer.kv("Active keys after", &roster.active.len().to_string());
+        printer.info(if request.no_commit {
+            "  --no-commit: keys.toml would be written without committing."
+        } else {
+            "  A signed commit would record the roster change."
+        });
+        printer.info("Dry run: the roster is unchanged.");
+        return Ok(());
+    }
+
+    roster::persist_committed_roster(
+        &dir,
+        &roster,
+        request.no_commit,
+        &format!("registry: add signing key {}", request.id),
+        commit_key.as_ref().map(|k| k.path()),
+    )?;
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "action": "keys_add",
+            "status": "added",
+            "registry": registry_name,
+            "id": request.id,
+            "key": request.key,
+            "committed": !request.no_commit,
+        }));
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Added active signing key '{}' to registry '{registry_name}'.",
+        request.id
+    ));
+    Ok(())
 }

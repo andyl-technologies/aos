@@ -3,14 +3,22 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use aos_nar::info::{basename, store_hash};
-use aos_nix::aos_nix_env;
+use aos_nix::{aos_nix_env, run_nix_bounded};
 use serde_json::Value as JsonValue;
 use toml::Value as TomlValue;
 
 use super::{CachePathInfo, CacheRootInventory};
+
+const NIX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
+const NIX_VALIDITY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_NIX_QUERY_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_NIX_PATH_INFO_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NIX_SMALL_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_NIX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Returns whether the registry references at least one cacheable store path.
 ///
@@ -99,11 +107,15 @@ pub(super) fn collect_store_path_closure(
     paths: &mut BTreeSet<String>,
 ) -> Result<()> {
     let store_dir = store_dir_of(store_path)?;
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["-qR", store_path])
-        .output()
-        .with_context(|| format!("running nix-store -qR {store_path}"))?;
+    let mut command = Command::new("nix-store");
+    command.envs(aos_nix_env()).args(["-qR", store_path]);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_QUERY_TIMEOUT),
+        MAX_NIX_QUERY_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix-store -qR {store_path}"),
+    )?;
     if !output.status.success() {
         bail!(
             "nix-store -qR failed for {store_path}: {}",
@@ -235,11 +247,15 @@ pub(super) fn collect_native_companion_roots(
 
 /// Assert that a store path is valid in the local Nix store.
 pub(super) fn check_store_path_valid(path: &str) -> Result<()> {
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["--check-validity", path])
-        .output()
-        .with_context(|| format!("running nix-store --check-validity {path}"))?;
+    let mut command = Command::new("nix-store");
+    command.envs(aos_nix_env()).args(["--check-validity", path]);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_VALIDITY_TIMEOUT),
+        MAX_NIX_SMALL_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix-store --check-validity {path}"),
+    )?;
     if !output.status.success() {
         bail!("registry store path {path} is not present in the local Nix store");
     }
@@ -248,11 +264,17 @@ pub(super) fn check_store_path_valid(path: &str) -> Result<()> {
 
 /// Query NAR metadata for one path via `nix path-info --json`.
 pub(super) fn query_path_info(path: &str) -> Result<CachePathInfo> {
-    let output = Command::new("nix")
+    let mut command = Command::new("nix");
+    command
         .envs(aos_nix_env())
-        .args(["path-info", "--json", path])
-        .output()
-        .with_context(|| format!("running nix path-info on {path}"))?;
+        .args(["path-info", "--json", path]);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_QUERY_TIMEOUT),
+        MAX_NIX_PATH_INFO_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix path-info on {path}"),
+    )?;
     if !output.status.success() {
         bail!(
             "nix path-info failed for {path}: {}",

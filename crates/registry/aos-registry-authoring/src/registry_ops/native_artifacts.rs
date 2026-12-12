@@ -22,6 +22,8 @@ use aos_deployment_format::model::Envelope;
 use aos_registry_format::consumer::NativeArtifactMeta;
 
 const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+const MAX_NIX_REALISE_STDOUT_BYTES: usize = 1024 * 1024;
+const MAX_NIX_REALISE_STDERR_BYTES: usize = 256 * 1024;
 
 /// Retains evaluator-owned deployment and documentation beside one package entry.
 ///
@@ -54,9 +56,18 @@ pub(super) fn publish_native_artifacts(
         .chain(package.module_documentation.iter())
         .chain(package.qualification.iter())
     {
-        let result = super::store_paths::nix_command("nix-store")?
-            .args(["--realise", &artifact.derivation])
-            .output()?;
+        let mut command = super::store_paths::nix_command("nix-store")?;
+        command.args(["--realise", &artifact.derivation]);
+        let result = aos_nix::run_nix_bounded(
+            command,
+            None,
+            MAX_NIX_REALISE_STDOUT_BYTES,
+            MAX_NIX_REALISE_STDERR_BYTES,
+            &format!(
+                "realising native publication artifact {}",
+                artifact.derivation
+            ),
+        )?;
         ensure!(
             result.status.success(),
             "building native publication artifact failed: {}",
@@ -159,20 +170,33 @@ pub(crate) fn publish_native_documents(
     store: &StoreQueries,
     printer: &Printer,
 ) -> Result<()> {
-    let NativeDocumentsInput {
-        coordinate:
-            crate::registry_ops::PackageCoordinate {
-                name,
-                version,
-                platform,
-            },
-        outputs,
-        deployment_path,
-        documentation_path,
-        qualification_path,
-    } = *input;
+    let (deployment_meta, envelope, mut roots) = decode_verified_envelope_and_roots(store, input)?;
+    let documentation = inspect_documentation_companion(store, input, &envelope, &mut roots)?;
+    let qualification = inspect_qualification_companion(store, input, &envelope, &mut roots)?;
+    retain_native_roots(store, directory, roots, printer)?;
+    record_native_catalog_entry(
+        directory,
+        input,
+        &envelope,
+        &deployment_meta,
+        documentation.as_ref(),
+        qualification.as_ref(),
+    )
+}
+
+/// Inspects the deployment companion, validates its release coordinates and
+/// frozen outputs, and collects the store roots embedded in its JSON payload.
+fn decode_verified_envelope_and_roots(
+    store: &StoreQueries,
+    input: &NativeDocumentsInput<'_>,
+) -> Result<(NativeArtifactMeta, Envelope, Vec<String>)> {
+    let PackageCoordinate {
+        name,
+        version,
+        platform,
+    } = input.coordinate;
     let (deployment_meta, deployment_bytes) =
-        inspect_native_artifact(store, deployment_path, "deployment.json")?;
+        inspect_native_artifact(store, input.deployment_path, "deployment.json")?;
     let envelope = Envelope::decode(&deployment_bytes)?;
     ensure!(
         envelope.package.name == name
@@ -181,12 +205,14 @@ pub(crate) fn publish_native_documents(
         "native envelope differs from its authenticated release coordinate"
     );
     ensure!(
-        &envelope.package.outputs == outputs,
+        &envelope.package.outputs == input.outputs,
         "native envelope differs from evaluated payload outputs"
     );
-
     ensure!(
-        outputs.values().any(|path| path == &envelope.package.path),
+        input
+            .outputs
+            .values()
+            .any(|path| path == &envelope.package.path),
         "native envelope selection differs from authenticated payload outputs"
     );
 
@@ -216,49 +242,81 @@ pub(crate) fn publish_native_documents(
             )
             .map(|module| module.source.clone()),
     );
-    roots.push(deployment_path.to_owned());
+    roots.push(input.deployment_path.to_owned());
 
-    let documentation = if let Some(artifact) = documentation_path {
-        let (metadata, bytes) = inspect_native_artifact(store, artifact, "options.json")?;
-        let reference = RuntimeDocument::from_json(&bytes)?;
-        reference.verify_package_identity(name, version, platform)?;
-        verify_documented_resolution(&envelope, &reference)?;
-        roots.push(artifact.to_owned());
-        Some(metadata)
-    } else {
+    Ok((deployment_meta, envelope, roots))
+}
+
+/// Validates an optional module documentation companion against the envelope.
+fn inspect_documentation_companion(
+    store: &StoreQueries,
+    input: &NativeDocumentsInput<'_>,
+    envelope: &Envelope,
+    roots: &mut Vec<String>,
+) -> Result<Option<NativeArtifactMeta>> {
+    let Some(artifact) = input.documentation_path else {
         ensure!(
             envelope.module.is_none(),
             "module package lacks generated reference documentation"
         );
-        None
+        return Ok(None);
     };
-    let qualification = if let Some(artifact) = qualification_path {
-        let (metadata, bytes) = inspect_native_artifact(store, artifact, "qualification.json")?;
-        let document = aos_release_format::qualification_document::QualificationDocument::decode(
-            &bytes, name, version,
-        )?;
-        for binding in document.artifacts() {
+    let PackageCoordinate {
+        name,
+        version,
+        platform,
+    } = input.coordinate;
+    let (metadata, bytes) = inspect_native_artifact(store, artifact, "options.json")?;
+    let reference = RuntimeDocument::from_json(&bytes)?;
+    reference.verify_package_identity(name, version, platform)?;
+    verify_documented_resolution(envelope, &reference)?;
+    roots.push(artifact.to_owned());
+    Ok(Some(metadata))
+}
+
+/// Validates an optional qualification companion and appends its bound payloads.
+fn inspect_qualification_companion(
+    store: &StoreQueries,
+    input: &NativeDocumentsInput<'_>,
+    envelope: &Envelope,
+    roots: &mut Vec<String>,
+) -> Result<Option<NativeArtifactMeta>> {
+    let Some(artifact) = input.qualification_path else {
+        return Ok(None);
+    };
+    let PackageCoordinate { name, version, .. } = input.coordinate;
+    let (metadata, bytes) = inspect_native_artifact(store, artifact, "qualification.json")?;
+    let document = aos_release_format::qualification_document::QualificationDocument::decode(
+        &bytes, name, version,
+    )?;
+    for binding in document.artifacts() {
+        ensure!(
+            metadata.references.contains(
+                &aos_registry_client::registry::store_path_hash(&binding.path).to_owned()
+            ),
+            "qualification payload is absent from artifact NAR references"
+        );
+        if binding.selector.package == name {
             ensure!(
-                metadata.references.contains(
-                    &aos_registry_client::registry::store_path_hash(&binding.path).to_owned()
-                ),
-                "qualification payload is absent from artifact NAR references"
+                input.outputs.get(&binding.selector.output) == Some(&binding.path),
+                "qualification owner binding differs from frozen output"
             );
-            if binding.selector.package == name {
-                ensure!(
-                    outputs.get(&binding.selector.output) == Some(&binding.path),
-                    "qualification owner binding differs from frozen output"
-                );
-            } else {
-                check_qualification_runtime_binding(&envelope, binding)?;
-            }
-            roots.push(binding.path.clone());
+        } else {
+            check_qualification_runtime_binding(envelope, binding)?;
         }
-        roots.push(artifact.to_owned());
-        Some(metadata)
-    } else {
-        None
-    };
+        roots.push(binding.path.clone());
+    }
+    roots.push(artifact.to_owned());
+    Ok(Some(metadata))
+}
+
+/// Deduplicates, policy-checks, and writes store graph records for all roots.
+fn retain_native_roots(
+    store: &StoreQueries,
+    directory: &Path,
+    mut roots: Vec<String>,
+    printer: &Printer,
+) -> Result<()> {
     roots.sort();
     roots.dedup();
     let root_paths = roots.iter().map(String::as_str).collect::<Vec<_>>();
@@ -268,7 +326,23 @@ pub(crate) fn publish_native_documents(
         validate_store_path_release_policy(store, &info)?;
         write_store_files(store, directory, &root, false, false, printer)?;
     }
+    Ok(())
+}
 
+/// Records the validated native artifacts into the package's catalog TOML file.
+fn record_native_catalog_entry(
+    directory: &Path,
+    input: &NativeDocumentsInput<'_>,
+    envelope: &Envelope,
+    deployment_meta: &NativeArtifactMeta,
+    documentation: Option<&NativeArtifactMeta>,
+    qualification: Option<&NativeArtifactMeta>,
+) -> Result<()> {
+    let PackageCoordinate {
+        name,
+        version,
+        platform,
+    } = input.coordinate;
     let path = directory
         .join("packages")
         .join(first_letter(name))
@@ -278,7 +352,8 @@ pub(crate) fn publish_native_documents(
         aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
     )
     .with_context(|| format!("reading {}", path.display()))?;
-    if outputs.get("out") != Some(&envelope.package.path) {
+
+    let updated = if input.outputs.get("out") != Some(&envelope.package.path) {
         let catalog = aos_registry_client::registry::parse::parse_package_file(&content)?;
         let primary = catalog
             .versions
@@ -291,46 +366,39 @@ pub(crate) fn publish_native_documents(
             primary.os_version.as_deref(),
             &primary.module_dependencies,
         )?;
-        let output = outputs
+        let output = input
+            .outputs
             .iter()
             .find(|(_, path)| *path == &envelope.package.path)
             .map(|(name, _)| name)
             .context("native selected output is absent")?;
-        let content = super::output_evidence::record_output_facts(
+        super::output_evidence::record_output_facts(
             &content,
             name,
             version,
             platform,
             output,
-            Some(&deployment_meta),
+            Some(deployment_meta),
             None,
-        )?;
-        return aos_fs::write_atomic(
-            &path,
-            content.as_bytes(),
-            aos_fs::AtomicWriteOptions::new().mode(0o644),
-        )
-        .with_context(|| format!("writing {}", path.display()));
-    }
-    let content = record_native_artifacts(
-        &content,
-        PackageCoordinate {
-            name,
-            version,
-            platform,
-        },
-        &NativeArtifactsRecord {
-            deployment: &deployment_meta,
-            documentation: documentation.as_ref(),
-            qualification: qualification.as_ref(),
-            version_requirement: envelope.version_requirement.as_deref(),
-            os_version: envelope.os_version.as_deref(),
-            dependencies: &envelope.module_dependencies,
-        },
-    )?;
+        )?
+    } else {
+        record_native_artifacts(
+            &content,
+            input.coordinate,
+            &NativeArtifactsRecord {
+                deployment: deployment_meta,
+                documentation,
+                qualification,
+                version_requirement: envelope.version_requirement.as_deref(),
+                os_version: envelope.os_version.as_deref(),
+                dependencies: &envelope.module_dependencies,
+            },
+        )?
+    };
+
     aos_fs::write_atomic(
         &path,
-        content.as_bytes(),
+        updated.as_bytes(),
         aos_fs::AtomicWriteOptions::new().mode(0o644),
     )
     .with_context(|| format!("writing {}", path.display()))

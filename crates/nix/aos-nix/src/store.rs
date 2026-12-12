@@ -14,12 +14,62 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::env::aos_nix_env;
+
+/// Captured output from a bounded Nix or helper subprocess invocation.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct NixCommandOutput {
+    /// Exit status of the child process.
+    pub status: ExitStatus,
+    /// Captured stdout bytes (strictly capped at `max_stdout_bytes`).
+    pub stdout: Vec<u8>,
+    /// Captured stderr bytes (truncated at `max_stderr_bytes`).
+    pub stderr: Vec<u8>,
+    /// `true` if stderr exceeded `max_stderr_bytes` and was truncated.
+    pub stderr_truncated: bool,
+}
+
+/// Runs `command` in an isolated Unix process group with bounded stdout/stderr
+/// capture and an optional wall-clock timeout.
+///
+/// Stdout enforces [`aos_proc::CapturePolicy::Reject`] so oversized structured
+/// output fails closed instead of silently truncating, while stderr enforces
+/// [`aos_proc::CapturePolicy::Truncate`] so diagnostic text remains bounded
+/// without aborting successful commands.
+///
+/// # Errors
+///
+/// Returns an error annotated with `context` if spawning fails, `timeout`
+/// expires, stdout exceeds `max_stdout_bytes`, or reading child pipes fails. A
+/// non-zero exit status is returned in [`NixCommandOutput::status`] rather than
+/// mapped to an error.
+pub fn run_nix_bounded(
+    command: Command,
+    timeout: Option<Duration>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    context: &str,
+) -> Result<NixCommandOutput> {
+    let limits = aos_proc::CommandLimits::new()
+        .optional_timeout(timeout)
+        .max_stdout_bytes(max_stdout_bytes)
+        .max_stderr_bytes(max_stderr_bytes)
+        .stdout_policy(aos_proc::CapturePolicy::Reject)
+        .stderr_policy(aos_proc::CapturePolicy::Truncate);
+    let output = aos_proc::run_bounded(command, &limits).with_context(|| context.to_owned())?;
+    Ok(NixCommandOutput {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        stderr_truncated: output.stderr_truncated,
+    })
+}
 
 /// Metadata for a store path, from nix-store queries or Nix DB.
 #[derive(Debug, Clone)]
@@ -557,5 +607,56 @@ mod tests {
         let err = parse_path_info_batch_json(b"{}", &["/nix/store/missing"])
             .expect_err("missing entry must error");
         assert!(err.to_string().contains("/nix/store/missing"));
+    }
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    #[test]
+    fn run_nix_bounded_captures_output_rejects_stdout_overflow_and_truncates_stderr() -> Result<()>
+    {
+        let Some(sh) = find_bin("sh") else {
+            return Ok(());
+        };
+
+        let mut ok_cmd = Command::new(&sh);
+        ok_cmd.args(["-c", "printf 'hello'; printf '0123456789abcdef' >&2"]);
+        let output = run_nix_bounded(ok_cmd, Some(Duration::from_secs(5)), 64, 8, "bounded test")?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hello");
+        assert_eq!(output.stderr, b"01234567");
+        assert!(output.stderr_truncated);
+
+        let mut overflow_cmd = Command::new(&sh);
+        overflow_cmd.args(["-c", "printf '0123456789'"]);
+        let err = run_nix_bounded(
+            overflow_cmd,
+            Some(Duration::from_secs(5)),
+            4,
+            64,
+            "stdout overflow context",
+        )
+        .expect_err("stdout exceeding cap must fail closed");
+        assert!(err.to_string().contains("stdout overflow context"));
+
+        if let Some(sleep) = find_bin("sleep") {
+            let mut timeout_cmd = Command::new(sleep);
+            timeout_cmd.arg("30");
+            let err = run_nix_bounded(
+                timeout_cmd,
+                Some(Duration::from_millis(100)),
+                64,
+                64,
+                "timeout context",
+            )
+            .expect_err("expired timeout must error");
+            assert!(err.to_string().contains("timeout context"));
+        }
+        Ok(())
     }
 }

@@ -21,6 +21,7 @@
 
 mod channel_sync;
 mod extract;
+mod resolve;
 mod trust;
 
 pub use channel_sync::{parse_tag_as_semver, tracking_mode_is_immutable_pin};
@@ -28,17 +29,19 @@ pub use extract::extract_registry_root;
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result};
 
-use crate::registry::{channel, fetch, keys, repo, tuf, verify};
+#[cfg(test)]
+use crate::registry::verify;
+use crate::registry::{channel, fetch, keys, repo};
 use crate::security::KeyStore;
 use crate::sync::{RegistryVerificationError, SyncResult};
 use crate::types::{RegistryConfig, RegistryState, TrackingMode};
-use aos_core::time::unix_now_secs;
 use aos_transfer::progress::TransferObserver;
 
 use channel_sync::*;
 use extract::*;
+use resolve::*;
 use trust::*;
 
 // Types
@@ -199,33 +202,19 @@ struct VerifiedSyncCommit {
     release: VerifiedReleaseStep,
 }
 
-struct PreparedSync {
-    git_url: String,
-    repo_dir: PathBuf,
-    key_store: KeyStore,
-    enforcing: bool,
-    trusted_keys: Vec<String>,
-    client: reqwest::Client,
-    implicit_default: bool,
-    tracking_mode: TrackingMode,
-    previous_selected_commit: Option<String>,
-    previous_floor: Option<String>,
-    retained_before: Vec<semver::Version>,
-    verified_objects: repo::VerifiedObjectGraph,
-}
-
-struct VerifiedRosterStep {
-    pre_resolved_head: Option<ResolvedHead>,
-    roster_commit: String,
-    post_pin_trusted_keys: Vec<String>,
-    pending_roster: Option<keys::KeysToml>,
-}
-
-struct VerifiedReleaseStep {
-    new_commit: String,
-    record_successful_freshness: bool,
-    release_trust: Option<crate::registry::ReleaseTrustReceipt>,
-    verified_tuf: Option<aos_registry_format::tuf::VerifiedMetadata>,
+pub(super) struct PreparedSync {
+    pub(super) git_url: String,
+    pub(super) repo_dir: PathBuf,
+    pub(super) key_store: KeyStore,
+    pub(super) enforcing: bool,
+    pub(super) trusted_keys: Vec<String>,
+    pub(super) client: reqwest::Client,
+    pub(super) implicit_default: bool,
+    pub(super) tracking_mode: TrackingMode,
+    pub(super) previous_selected_commit: Option<String>,
+    pub(super) previous_floor: Option<String>,
+    pub(super) retained_before: Vec<semver::Version>,
+    pub(super) verified_objects: repo::VerifiedObjectGraph,
 }
 
 async fn prepare_sync_context(
@@ -299,281 +288,6 @@ async fn prepare_sync_context(
         previous_floor,
         retained_before,
         verified_objects,
-    })
-}
-
-async fn fetch_and_verify_roster(
-    config: &RegistryConfig,
-    prepared: &mut PreparedSync,
-    state: &RegistryState,
-    continuity: &SyncContinuity<'_>,
-    progress: &aos_transfer::progress::TransferProgress,
-) -> Result<VerifiedRosterStep> {
-    progress.phase("Fetching registry objects");
-    let fetch_roster_head = prepared.enforcing && uses_remote_head_roster(&prepared.tracking_mode);
-    let fetched_roster_head = if matches!(prepared.tracking_mode, TrackingMode::Channel(_)) {
-        match fetch_refs(
-            &prepared.repo_dir,
-            &prepared.git_url,
-            &prepared.tracking_mode,
-            fetch_roster_head,
-            progress,
-            &mut prepared.verified_objects,
-            &prepared.client,
-        )
-        .await
-        {
-            Ok(fetched_roster_head) => fetched_roster_head,
-            Err(err) => {
-                return Err(channel_refresh_error(
-                    config,
-                    state,
-                    "fetching git refs",
-                    err,
-                ));
-            }
-        }
-    } else {
-        fetch_refs(
-            &prepared.repo_dir,
-            &prepared.git_url,
-            &prepared.tracking_mode,
-            fetch_roster_head,
-            progress,
-            &mut prepared.verified_objects,
-            &prepared.client,
-        )
-        .await?
-    };
-
-    progress.activity_phase("Verifying registry trust");
-    let channel_roster_head = if let TrackingMode::Channel(channel_name) = &prepared.tracking_mode {
-        if !fetched_roster_head {
-            Some(
-                resolve_ref_to_commit(
-                    &prepared.repo_dir,
-                    &format!("refs/remotes/origin/{channel_name}"),
-                )
-                .await?,
-            )
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    // Resolve the current roster head separately from the selected
-    // release. Tag, version, and channel tracking may keep package contents
-    // pinned to an old release while trust metadata continues to advance on
-    // the registry head.
-    let pre_resolved_head = if matches!(prepared.tracking_mode, TrackingMode::Channel(_)) {
-        None
-    } else {
-        Some(resolve_fetch_head(&prepared.repo_dir, &prepared.tracking_mode).await?)
-    };
-    let roster_commit = if fetched_roster_head {
-        resolve_origin_head(&prepared.repo_dir).await?
-    } else if let Some(commit) = channel_roster_head {
-        commit
-    } else {
-        pre_resolved_head
-            .as_ref()
-            .map(|head| head.commit.clone())
-            .unwrap_or_default()
-    };
-
-    // Pin the verified roster. The roster cursor has its own
-    // anti-rollback state because selected release commits can remain fixed
-    // under tag/version/channel tracking.
-    let mut post_pin_trusted_keys = prepared.trusted_keys.clone();
-    let mut pending_roster = None;
-    if prepared.enforcing {
-        verify_head_commit(&prepared.repo_dir, &roster_commit, &prepared.trusted_keys)?;
-        let previous_roster_commit = state
-            .last_roster_commit
-            .as_ref()
-            .or(state.last_commit.as_ref());
-        if let Some(old_commit) = previous_roster_commit {
-            enforce_fast_forward(&prepared.repo_dir, old_commit, &roster_commit).await?;
-        }
-        if let Some(anchor) = continuity.roster {
-            enforce_fast_forward(&prepared.repo_dir, anchor, &roster_commit).await?;
-        }
-        let roster = load_verified_roster(config, &prepared.repo_dir, &roster_commit)?;
-        post_pin_trusted_keys = trusted_keys_from_roster(config, &roster)?;
-        pending_roster = Some(roster);
-    }
-
-    Ok(VerifiedRosterStep {
-        pre_resolved_head,
-        roster_commit,
-        post_pin_trusted_keys,
-        pending_roster,
-    })
-}
-
-async fn resolve_and_verify_release(
-    config: &RegistryConfig,
-    prepared: &mut PreparedSync,
-    roster_step: &VerifiedRosterStep,
-    state: &mut RegistryState,
-    continuity: &SyncContinuity<'_>,
-    observer: &dyn TransferObserver,
-    progress: &aos_transfer::progress::TransferProgress,
-) -> Result<VerifiedReleaseStep> {
-    let mut record_successful_freshness = true;
-    let resolved_head = if let TrackingMode::Channel(channel_name) = &prepared.tracking_mode {
-        progress.activity_phase("Resolving signed release channel");
-        match resolve_channel_head(
-            config,
-            &prepared.git_url,
-            channel_name,
-            &prepared.repo_dir,
-            &roster_step.post_pin_trusted_keys,
-            state,
-            &prepared.client,
-        )
-        .await
-        {
-            Ok((resolved, _channel_oid)) => {
-                record_successful_freshness = channel_success_freshness_at(
-                    config,
-                    state,
-                    prepared.previous_floor.as_deref(),
-                    &resolved.semver,
-                    unix_now_secs(),
-                )?;
-                resolved_head_from_verified_release(resolved)
-            }
-            Err(err) => {
-                return Err(channel_refresh_error(
-                    config,
-                    state,
-                    "resolving channel partition",
-                    err,
-                ));
-            }
-        }
-    } else {
-        let Some(resolved) = roster_step.pre_resolved_head.as_ref() else {
-            bail!("internal error: non-channel tracking did not resolve before roster pinning");
-        };
-        ResolvedHead {
-            commit: resolved.commit.clone(),
-            release_tag: resolved.release_tag.clone(),
-        }
-    };
-    let ResolvedHead {
-        commit: new_commit,
-        release_tag,
-    } = resolved_head;
-
-    if matches!(prepared.tracking_mode, TrackingMode::Channel(_)) {
-        let target = state
-            .floor
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("channel resolution did not persist a semver floor"))?;
-        let target = semver::Version::parse(target)
-            .with_context(|| format!("parsing resolved channel release {target}"))?;
-        let release_ref = format!("refs/tags/{target}");
-        if !prepared
-            .verified_objects
-            .missing_objects(&[release_ref])
-            .await?
-            .is_empty()
-        {
-            fetch::resolve_objects_with_progress(
-                &prepared.repo_dir,
-                &prepared.git_url,
-                &target,
-                &prepared.retained_before,
-                observer,
-                Some(progress),
-            )
-            .await?;
-        }
-    }
-
-    progress.activity_phase("Verifying registry release");
-
-    // Verify the selected release commit. When the selected commit is also
-    // the roster commit, the pre-pin signature check above is the continuity
-    // check that authorizes the roster update; otherwise releases are checked
-    // against the freshly pinned roster.
-    if prepared.enforcing {
-        let selected_trusted_keys = if new_commit == roster_step.roster_commit {
-            &prepared.trusted_keys
-        } else {
-            &roster_step.post_pin_trusted_keys
-        };
-        verify_head_commit(&prepared.repo_dir, &new_commit, selected_trusted_keys)?;
-    }
-
-    // Enforce selected-release fast-forward and continuity anchors.
-    if let Some(ref old_commit) = state.last_commit {
-        enforce_fast_forward(&prepared.repo_dir, old_commit, &new_commit).await?;
-    }
-    if let Some(anchor) = continuity.selected {
-        enforce_fast_forward(&prepared.repo_dir, anchor, &new_commit).await?;
-    }
-    if let Some(anchor) = continuity.exact_selected {
-        ensure!(
-            anchor == new_commit,
-            "immutable image release changed its commit"
-        );
-    }
-
-    let release_trust = if prepared.enforcing {
-        if let Some(release_tag) = release_tag.as_deref() {
-            verify_release_tag(
-                &prepared.repo_dir,
-                release_tag,
-                &roster_step.post_pin_trusted_keys,
-            )?;
-            let tag_signer_key = verified_release_tag_signer(
-                &prepared.repo_dir,
-                release_tag,
-                &config.name,
-                &roster_step.post_pin_trusted_keys,
-            )?;
-            Some(crate::registry::ReleaseTrustReceipt {
-                schema: "aos.registry-release-trust/v1".to_string(),
-                registry: config.name.clone(),
-                release_tag: release_tag.to_string(),
-                commit: new_commit.clone(),
-                tag_signer_key,
-            })
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let verified_tuf = if prepared.enforcing {
-        let enforce_tuf_expiry = !tracking_mode_is_immutable_pin(&prepared.tracking_mode);
-        tuf::verify_commit_metadata(&tuf::CommitMetadataVerification {
-            repo_dir: &prepared.repo_dir,
-            registry: &config.name,
-            commit: &new_commit,
-            previous_commit: continuity
-                .tuf_previous
-                .or(prepared.previous_selected_commit.as_deref()),
-            trusted_keys: &roster_step.post_pin_trusted_keys,
-            state,
-            now_secs: unix_now_secs(),
-            enforce_expiry: enforce_tuf_expiry,
-        })?
-    } else {
-        None
-    };
-
-    Ok(VerifiedReleaseStep {
-        new_commit,
-        record_successful_freshness,
-        release_trust,
-        verified_tuf,
     })
 }
 
@@ -716,15 +430,6 @@ fn compute_package_delta(
         common
     };
     (added, updated, removed)
-}
-
-pub(super) fn resolved_head_from_verified_release(
-    resolved: verify::VerifiedRelease,
-) -> ResolvedHead {
-    ResolvedHead {
-        release_tag: Some(resolved.semver.to_string()),
-        commit: resolved.commit,
-    }
 }
 
 #[cfg(test)]

@@ -4,7 +4,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use aos_core::Sha256Digest;
 use aos_core::time::parse_iso8601_utc_secs;
 use aos_registry_format::tuf::{
     Envelope, ROLE_ROOT, ROOT_JSON, RootSigned, TufFileMeta, TufVersionedMeta,
@@ -122,7 +121,7 @@ fn verify_file_meta(path: &str, bytes: &[u8], length: u64, sha256: &str) -> Resu
 
 /// Returns the lowercase hexadecimal SHA-256 digest of the supplied bytes.
 pub fn sha256_digest(bytes: &[u8]) -> String {
-    Sha256Digest::of_bytes(bytes).to_string()
+    format!("sha256:{}", aos_core::digest::sha256_hex(bytes))
 }
 
 /// Reads a typed metadata envelope when its worktree path exists.

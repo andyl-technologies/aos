@@ -1,5 +1,7 @@
 //! Package removal (`apr unpublish`) for local registry authoring clones.
 
+use std::path::Path;
+
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::config::ApmConfig;
@@ -92,121 +94,19 @@ pub async fn unpublish(
     }
 
     if aos_registry_client::dry_run::active() {
-        let scope = match (version, platform) {
-            (None, None) => format!("all of package '{package}'"),
-            (Some(version), None) => format!("{package} {version} (every platform)"),
-            (Some(version), Some(platform)) => format!("{package} {version} ({platform})"),
-            (None, Some(platform)) => format!("{package} ({platform}, every version)"),
-        };
-        printer.info(&format!(
-            "Would unpublish {scope} from registry '{registry_name}'"
-        ));
-        printer.kv(
-            if version.is_none() && platform.is_none() {
-                "Would remove"
-            } else {
-                "Would rewrite"
-            },
-            &toml_path.display().to_string(),
+        print_unpublish_dry_run(
+            package,
+            version,
+            platform,
+            &registry_name,
+            &toml_path,
+            printer,
         );
-        printer.info("Dry run: nothing was removed or committed.");
         return Ok(());
     }
 
-    let mut package_file_removed = false;
-    let mut status = "updated";
-    if version.is_none() && platform.is_none() {
-        // Remove the entire file.
-        tokio::fs::remove_file(&toml_path).await?;
-        package_file_removed = true;
-        status = "removed";
-        printer.info(&format!("Removed package '{package}' entirely."));
-    } else {
-        // Parse and selectively remove.
-        let content = read_package_toml_async(toml_path.clone()).await?;
-        let mut toml_val: toml::Value = toml::from_str(&content)?;
-
-        if let Some(versions) = toml_val.get_mut("versions").and_then(|v| v.as_array_mut()) {
-            if let Some(ver) = version {
-                let idx = versions
-                    .iter()
-                    .position(|v| v.get("version").and_then(|s| s.as_str()) == Some(ver))
-                    .ok_or_else(|| {
-                        anyhow::anyhow!("package '{package}' does not contain version '{ver}'")
-                    })?;
-                if let Some(plat) = platform {
-                    // Remove specific platform from specific version.
-                    let remove_version = {
-                        let platforms = versions[idx]
-                            .as_table_mut()
-                            .and_then(|t| t.get_mut("platforms"))
-                            .and_then(|p| p.as_table_mut())
-                            .ok_or_else(|| {
-                                anyhow::anyhow!(
-                                    "package '{package}' version '{ver}' has no platform entries"
-                                )
-                            })?;
-                        if !platforms.contains_key(plat) {
-                            bail!(
-                                "package '{package}' version '{ver}' does not contain platform '{plat}'"
-                            );
-                        }
-                        platforms.remove(plat);
-                        platforms.is_empty()
-                    };
-                    if remove_version {
-                        versions.remove(idx);
-                    }
-                } else {
-                    // Remove entire version.
-                    versions.remove(idx);
-                }
-            } else if let Some(plat) = platform {
-                // Remove platform from all versions.
-                let mut removed = false;
-                for ver in versions.iter_mut() {
-                    if let Some(platforms) = ver
-                        .as_table_mut()
-                        .and_then(|t| t.get_mut("platforms"))
-                        .and_then(|p| p.as_table_mut())
-                    {
-                        removed |= platforms.remove(plat).is_some();
-                    }
-                }
-                if !removed {
-                    bail!("package '{package}' does not contain platform '{plat}'");
-                }
-                // Remove empty versions.
-                versions.retain(|v| {
-                    v.get("platforms")
-                        .and_then(|p| p.as_table())
-                        .is_some_and(|t| !t.is_empty())
-                });
-            }
-
-            if versions.is_empty() {
-                tokio::fs::remove_file(&toml_path).await?;
-                package_file_removed = true;
-                status = "removed";
-                printer.info(&format!(
-                    "Removed package '{package}' (no versions remaining)."
-                ));
-            } else {
-                let rendered = toml::to_string_pretty(&toml_val)?;
-                let write_path = toml_path.clone();
-                tokio::task::spawn_blocking(move || {
-                    aos_fs::write_atomic(
-                        &write_path,
-                        rendered.as_bytes(),
-                        aos_fs::AtomicWriteOptions::new().mode(0o644),
-                    )
-                })
-                .await
-                .context("package TOML writer worker panicked")??;
-                printer.info(&format!("Updated package '{package}'."));
-            }
-        }
-    }
+    let (package_file_removed, status) =
+        apply_unpublish_mutation(&toml_path, package, version, platform, printer).await?;
 
     let mut committed = false;
     let mut commit_message = None;
@@ -222,26 +122,192 @@ pub async fn unpublish(
     }
 
     if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "action": "unpublish",
-            "registry": registry_name,
-            "package": package,
-            "version": version,
-            "platform": platform,
-            "status": status,
-            "package_file": toml_path
-                .strip_prefix(&dir)
-                .unwrap_or(&toml_path)
-                .display()
-                .to_string(),
-            "package_file_removed": package_file_removed,
-            "committed": committed,
-            "commit_message": commit_message,
-            "current": current_git_branch(&dir)?,
-            "head": current_git_head(&dir)?,
-            "branches": git_branch_entries(&dir)?,
-        }));
+        emit_unpublish_json(
+            &UnpublishOutcome {
+                dir: &dir,
+                toml_path: &toml_path,
+                registry_name: &registry_name,
+                request,
+                status,
+                package_file_removed,
+                committed,
+                commit_message: commit_message.as_deref(),
+            },
+            printer,
+        )?;
     }
 
+    Ok(())
+}
+
+fn print_unpublish_dry_run(
+    package: &str,
+    version: Option<&str>,
+    platform: Option<&str>,
+    registry_name: &str,
+    toml_path: &Path,
+    printer: &Printer,
+) {
+    let scope = match (version, platform) {
+        (None, None) => format!("all of package '{package}'"),
+        (Some(version), None) => format!("{package} {version} (every platform)"),
+        (Some(version), Some(platform)) => format!("{package} {version} ({platform})"),
+        (None, Some(platform)) => format!("{package} ({platform}, every version)"),
+    };
+    printer.info(&format!(
+        "Would unpublish {scope} from registry '{registry_name}'"
+    ));
+    printer.kv(
+        if version.is_none() && platform.is_none() {
+            "Would remove"
+        } else {
+            "Would rewrite"
+        },
+        &toml_path.display().to_string(),
+    );
+    printer.info("Dry run: nothing was removed or committed.");
+}
+
+async fn apply_unpublish_mutation(
+    toml_path: &Path,
+    package: &str,
+    version: Option<&str>,
+    platform: Option<&str>,
+    printer: &Printer,
+) -> Result<(bool, &'static str)> {
+    if version.is_none() && platform.is_none() {
+        tokio::fs::remove_file(toml_path).await?;
+        printer.info(&format!("Removed package '{package}' entirely."));
+        return Ok((true, "removed"));
+    }
+
+    let content = read_package_toml_async(toml_path.to_path_buf()).await?;
+    let mut toml_val: toml::Value = toml::from_str(&content)?;
+    let Some(versions_empty) = prune_package_toml(&mut toml_val, package, version, platform)?
+    else {
+        return Ok((false, "updated"));
+    };
+
+    if versions_empty {
+        tokio::fs::remove_file(toml_path).await?;
+        printer.info(&format!(
+            "Removed package '{package}' (no versions remaining)."
+        ));
+        return Ok((true, "removed"));
+    }
+
+    let rendered = toml::to_string_pretty(&toml_val)?;
+    let write_path = toml_path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(
+            &write_path,
+            rendered.as_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+    })
+    .await
+    .context("package TOML writer worker panicked")??;
+    printer.info(&format!("Updated package '{package}'."));
+    Ok((false, "updated"))
+}
+
+/// Removes matching version/platform entries from `toml_val`, returning
+/// `Ok(Some(true))` if no versions remain, `Ok(Some(false))` if versions
+/// remain, or `Ok(None)` if the document had no `versions` array.
+fn prune_package_toml(
+    toml_val: &mut toml::Value,
+    package: &str,
+    version: Option<&str>,
+    platform: Option<&str>,
+) -> Result<Option<bool>> {
+    let Some(versions) = toml_val.get_mut("versions").and_then(|v| v.as_array_mut()) else {
+        return Ok(None);
+    };
+
+    if let Some(ver) = version {
+        let idx = versions
+            .iter()
+            .position(|v| v.get("version").and_then(|s| s.as_str()) == Some(ver))
+            .ok_or_else(|| {
+                anyhow::anyhow!("package '{package}' does not contain version '{ver}'")
+            })?;
+        if let Some(plat) = platform {
+            let remove_version = {
+                let platforms = versions[idx]
+                    .as_table_mut()
+                    .and_then(|t| t.get_mut("platforms"))
+                    .and_then(|p| p.as_table_mut())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "package '{package}' version '{ver}' has no platform entries"
+                        )
+                    })?;
+                if !platforms.contains_key(plat) {
+                    bail!("package '{package}' version '{ver}' does not contain platform '{plat}'");
+                }
+                platforms.remove(plat);
+                platforms.is_empty()
+            };
+            if remove_version {
+                versions.remove(idx);
+            }
+        } else {
+            versions.remove(idx);
+        }
+    } else if let Some(plat) = platform {
+        let mut removed = false;
+        for ver in versions.iter_mut() {
+            if let Some(platforms) = ver
+                .as_table_mut()
+                .and_then(|t| t.get_mut("platforms"))
+                .and_then(|p| p.as_table_mut())
+            {
+                removed |= platforms.remove(plat).is_some();
+            }
+        }
+        if !removed {
+            bail!("package '{package}' does not contain platform '{plat}'");
+        }
+        versions.retain(|v| {
+            v.get("platforms")
+                .and_then(|p| p.as_table())
+                .is_some_and(|t| !t.is_empty())
+        });
+    }
+
+    Ok(Some(versions.is_empty()))
+}
+
+struct UnpublishOutcome<'a> {
+    dir: &'a Path,
+    toml_path: &'a Path,
+    registry_name: &'a str,
+    request: &'a UnpublishRequest<'a>,
+    status: &'a str,
+    package_file_removed: bool,
+    committed: bool,
+    commit_message: Option<&'a str>,
+}
+
+fn emit_unpublish_json(outcome: &UnpublishOutcome<'_>, printer: &Printer) -> Result<()> {
+    printer.json(&serde_json::json!({
+        "action": "unpublish",
+        "registry": outcome.registry_name,
+        "package": outcome.request.package,
+        "version": outcome.request.version,
+        "platform": outcome.request.platform,
+        "status": outcome.status,
+        "package_file": outcome.toml_path
+            .strip_prefix(outcome.dir)
+            .unwrap_or(outcome.toml_path)
+            .display()
+            .to_string(),
+        "package_file_removed": outcome.package_file_removed,
+        "committed": outcome.committed,
+        "commit_message": outcome.commit_message,
+        "current": current_git_branch(outcome.dir)?,
+        "head": current_git_head(outcome.dir)?,
+        "branches": git_branch_entries(outcome.dir)?,
+    }));
     Ok(())
 }

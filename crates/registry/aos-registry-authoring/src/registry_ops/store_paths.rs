@@ -3,13 +3,18 @@
 use crate::registry::store::{self, DepEdge, NarBytes, Realisation, UpsertOutcome};
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
-use aos_nix::configure_aos_nix_store;
+use aos_nix::{configure_aos_nix_store, run_nix_bounded};
 use aos_registry_format::consumer::{package_name_bucket, validate_platform_name};
 use aos_registry_format::platform::native_platform;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+pub(in crate::registry_ops) const NIX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
+pub(in crate::registry_ops) const MAX_NIX_QUERY_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+pub(in crate::registry_ops) const MAX_NIX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Builds a `nix`/`nix-store` command for the selected AOS store.
 pub(in crate::registry_ops) fn nix_command(program: &str) -> Result<Command> {
@@ -47,11 +52,15 @@ pub(in crate::registry_ops) fn first_letter(name: &str) -> String {
 
 /// Runs one stable `nix-store --query` operation for the supplied paths.
 fn nix_store_query(query: &str, store_paths: &[&str]) -> Result<Vec<String>> {
-    let output = nix_command("nix-store")?
-        .args(["--query", query])
-        .args(store_paths)
-        .output()
-        .with_context(|| format!("running nix-store --query {query}"))?;
+    let mut command = nix_command("nix-store")?;
+    command.args(["--query", query]).args(store_paths);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_QUERY_TIMEOUT),
+        MAX_NIX_QUERY_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix-store --query {query}"),
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -437,7 +446,8 @@ fn make_content_addressed_paths(store_paths: &[&str]) -> Result<HashMap<String, 
         [store_path] => (*store_path).to_string(),
         _ => format!("{} roots", store_paths.len()),
     };
-    let output = nix_command("nix")?
+    let mut command = nix_command("nix")?;
+    command
         .args([
             "--extra-experimental-features",
             "nix-command ca-derivations",
@@ -445,9 +455,14 @@ fn make_content_addressed_paths(store_paths: &[&str]) -> Result<HashMap<String, 
             "make-content-addressed",
             "--json",
         ])
-        .args(store_paths)
-        .output()
-        .with_context(|| format!("running nix store make-content-addressed on {described}"))?;
+        .args(store_paths);
+    let output = run_nix_bounded(
+        command,
+        None,
+        MAX_NIX_QUERY_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix store make-content-addressed on {described}"),
+    )?;
     if !output.status.success() {
         bail!(
             "nix store make-content-addressed failed for {described}: {}",

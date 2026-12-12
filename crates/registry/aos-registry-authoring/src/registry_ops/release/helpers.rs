@@ -240,11 +240,12 @@ pub(super) fn attach_container_release(
         let existing_bytes =
             read_bounded_container_json(&path, "committed container release sidecar")?;
         if existing_bytes == attachment.canonical_bytes {
-            let path_commit = log_commits(dir, None, Some(CONTAINER_RELEASE_SIDECAR_PATH), Some(1))?
-                .into_iter()
-                .next()
-                .map(|commit| commit.hash)
-                .unwrap_or_default();
+            let path_commit =
+                log_commits(dir, None, Some(CONTAINER_RELEASE_SIDECAR_PATH), Some(1))?
+                    .into_iter()
+                    .next()
+                    .map(|commit| commit.hash)
+                    .unwrap_or_default();
             if path_commit.is_empty() {
                 bail!(
                     "{} exists but is not committed; refusing container release retry",
@@ -305,8 +306,12 @@ pub(super) fn attach_container_release(
     })?;
     fs::create_dir_all(parent)
         .with_context(|| format!("creating container release directory {}", parent.display()))?;
-    fs::write(&path, &attachment.canonical_bytes)
-        .with_context(|| format!("staging canonical container release {}", path.display()))?;
+    aos_fs::write_atomic(
+        &path,
+        &attachment.canonical_bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("staging canonical container release {}", path.display()))?;
     printer.success(&format!(
         "Attached canonical container sidecar for release {}.",
         options.version
@@ -363,7 +368,10 @@ pub(super) fn ensure_resumed_release_tag(
 
 /// Return the commit an existing release tag points at, or `None` when no
 /// tag exists; a non-tag ref carrying the release name is an error.
-pub(super) fn existing_release_tag_commit(dir: &Path, version: &semver::Version) -> Result<Option<String>> {
+pub(super) fn existing_release_tag_commit(
+    dir: &Path,
+    version: &semver::Version,
+) -> Result<Option<String>> {
     let tag = version.to_string();
     if rev_parse_optional(dir, &format!("{tag}^{{tag}}"))?.is_none() {
         if rev_parse_optional(dir, &format!("{tag}^{{commit}}"))?.is_some() {
@@ -395,7 +403,11 @@ pub(super) fn existing_release_tag_commit(dir: &Path, version: &semver::Version)
 /// Returns an error when `resume` is false and the release tag already exists,
 /// or when probing the tag fails (for example, a non-annotated tag of the same
 /// name).
-pub(super) fn ensure_release_tag_available(dir: &Path, version: &semver::Version, resume: bool) -> Result<()> {
+pub(super) fn ensure_release_tag_available(
+    dir: &Path,
+    version: &semver::Version,
+    resume: bool,
+) -> Result<()> {
     if resume {
         return Ok(());
     }
@@ -406,4 +418,3 @@ pub(super) fn ensure_release_tag_available(dir: &Path, version: &semver::Version
     }
     Ok(())
 }
-

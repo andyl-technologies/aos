@@ -38,24 +38,26 @@ pub(super) struct SignedFinalizationReceipt {
 
 fn receipt_path(directory: &Path, release: &str) -> Result<PathBuf> {
     semver::Version::parse(release)?;
-    Ok(
-        crate::registry::objectstore::repo_git_dir(directory)?
-            .join("apr/finalizations")
-            .join(format!("{release}.json")),
-    )
+    Ok(crate::registry::objectstore::repo_git_dir(directory)?
+        .join("apr/finalizations")
+        .join(format!("{release}.json")))
 }
 
 pub(super) fn read(directory: &Path, release: &str) -> Result<Option<SignedFinalizationReceipt>> {
     let path = receipt_path(directory, release)?;
-    let metadata = match fs::metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
-    };
-    if metadata.len() > MAX_RECEIPT_BYTES {
-        bail!("signed registry finalization receipt exceeds its size limit");
-    }
-    Ok(Some(serde_json::from_slice(&fs::read(path)?)?))
+    let max_bytes =
+        usize::try_from(MAX_RECEIPT_BYTES).context("finalization receipt limit overflow")?;
+    let bytes =
+        match aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(max_bytes))
+        {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => return Ok(None),
+            Err(error) if error.is_exceeds_limit() => {
+                bail!("signed registry finalization receipt exceeds its size limit");
+            }
+            Err(error) => return Err(error.into()),
+        };
+    Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
 pub(super) fn write(receipt: &SignedFinalizationReceipt) -> Result<()> {
@@ -341,9 +343,7 @@ mod tests {
             .iter()
             .find(|file| file.path.ends_with(".pack"))
             .context("optimized full pack")?;
-        fs::remove_file(
-            crate::registry::objectstore::repo_git_dir(&directory)?.join(&pack.path),
-        )?;
+        fs::remove_file(crate::registry::objectstore::repo_git_dir(&directory)?.join(&pack.path))?;
 
         let recovered = complete(receipt).await?;
 

@@ -186,7 +186,12 @@ pub fn write_thin_pack(
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::write(out_path, &pack).with_context(|| format!("writing {}", out_path.display()))?;
+    aos_fs::write_atomic(
+        out_path,
+        &pack,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", out_path.display()))?;
     Ok(())
 }
 
