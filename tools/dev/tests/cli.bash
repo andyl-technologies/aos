@@ -213,6 +213,7 @@ grep -Fxq 'fallback = true' "$AOS_DEV_TEST_NIX_CONFIG_LOG"
   aos_dev_image_cache=true
   source "$root/tools/dev/lib/common.bash"
   source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
   source "$root/tools/dev/lib/cache-report.bash"
   aos_dev_cache_dir=$scratch/cache
   aos_dev_cache_check_nix() { aos_dev_cache_nix_options=(--option extra-sandbox-paths "/aos-build-cache/go=$aos_dev_cache_dir/go"); }
@@ -359,6 +360,7 @@ printf '/nix/store/00000000000000000000000000000000-test\n' > "$scratch/outputs"
 (
   source "$root/tools/dev/lib/common.bash"
   source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
   source "$root/tools/dev/lib/cache-report.bash"
   aos_dev_cache_dir=$AOS_DEV_CACHE_DIR
   aos_dev_go_cache=true
@@ -582,6 +584,7 @@ export AOS_DEV_TEST_BAZEL_ARGS=$scratch/bazel-args.log
   aos_dev_bazel_remote=false
   source "$root/tools/dev/lib/common.bash"
   source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
   source "$root/tools/dev/lib/bazel.bash"
   aos_dev_cache_dir=$scratch/bazel-dev-cache
   aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_bazel_launcher"; }
@@ -598,6 +601,7 @@ grep -Fq -- '--no-batch -- build //tools/bazel/tests/fixture:package' "$AOS_DEV_
   aos_dev_bazel_remote=false
   source "$root/tools/dev/lib/common.bash"
   source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
   source "$root/tools/dev/lib/bazel.bash"
   aos_dev_cache_dir=$scratch/bazel-dev-cache
   aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_bazel_launcher"; }
@@ -617,6 +621,7 @@ grep -Fq -- '--batch -- build //tools/bazel/tests/fixture:package' "$AOS_DEV_TES
   aos_dev_bazel_remote=false
   source "$root/tools/dev/lib/common.bash"
   source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
   source "$root/tools/dev/lib/bazel.bash"
   aos_dev_cache_dir=$scratch/bazel-dev-cache
   aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_bazel_launcher"; }
@@ -666,6 +671,7 @@ export AOS_DEV_TEST_REAPI_ARGS=$scratch/reapi-args.log
   aos_dev_mode=development
   source "$root/tools/dev/lib/common.bash"
   source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
   aos_dev_cache_dir=$scratch/reapi-dev-cache
   aos_dev_nix_build_ordinary() { printf '%s\n' "$fake_reapi_pkg"; }
   aos_dev_cache_prepare() { mkdir -p "$aos_dev_cache_dir/bazel"; }

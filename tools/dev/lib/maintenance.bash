@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 aos_dev_cache_validate_tree() {
   # Destructive commands operate only below a complete, ordinary directory
   # tree. Refuse symlinks even when their targets are inside the cache root.
