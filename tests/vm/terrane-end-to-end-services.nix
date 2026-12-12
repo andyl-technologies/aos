@@ -223,6 +223,27 @@ testing.mkVMTest {
     ro_shown = json.loads(run_terrane("token", "show", str(ro_bundle), "--json").stdout)
     assert any(c.get("kind") == "provenance" for c in ro_shown["caveats"]), ro_shown
 
+    # Bootstrap genesis L1 manifest + signed Snapshot + Timestamp + Hotcache via terrane-compact --once
+    # with a short 2s lease so step 3 also exercises live lease takeover (epoch 1 -> epoch 2).
+    genesis_compact_at = time.monotonic()
+    genesis_compact = subprocess.run(
+        [
+            f"{TERRANE_BIN}/terrane-compact",
+            "--store", store_url,
+            "--domain", "public",
+            "--issuer-key", issuer_pub_hex,
+            "--snapshot-key-file", str(snapshot_seed),
+            "--ts-key-file", str(ts_seed),
+            "--lease-term", "2",
+            "--lease-margin", "1",
+            "--once",
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert "compacted=true" in genesis_compact.stderr, genesis_compact.stderr
+
     # 2. Boot live TLS terraned with [catalog] verification keys, QA quorum rule, and opt-in exposures.
     gw_cfg = WORK / "terraned.toml"
     gw_cfg.write_text(
@@ -449,8 +470,19 @@ testing.mkVMTest {
         )
         assert c2["seq"] == 2, c2
 
+        # Provenance-caveated ro_bundle MUST be refused when no matching selector is supplied.
+        ro_unsel = run_terrane(
+            "log", "--store", gw_url, "--token", str(ro_bundle), "heads/main", "--json",
+            check=False,
+        )
+        assert ro_unsel.returncode != 0, "provenance-caveated token unexpectedly succeeded without matching --selector"
+
+        ro_sel = "tier:1:origin.env=vm"
         log_out = json.loads(
-            run_terrane("log", "--store", gw_url, "--token", str(ro_bundle), "heads/main", "--json").stdout
+            run_terrane(
+                "log", "--store", gw_url, "--token", str(ro_bundle),
+                "--selector", ro_sel, "heads/main", "--json",
+            ).stdout
         )
         assert len(log_out["commits"]) == 2, log_out
         assert {row["commit"] for row in log_out["commits"]} == {c1["commit"], c2["commit"]}, log_out
@@ -465,7 +497,7 @@ testing.mkVMTest {
             st_out = json.loads(
                 run_terrane(
                     "status", "--store", gw_url, "--token", str(ro_bundle),
-                    "--ref", ref_name, "--json",
+                    "--selector", ro_sel, "--ref", ref_name, "--json",
                 ).stdout
             )
             assert st_out["target"] == c2["commit"], (ref_name, st_out)
@@ -507,7 +539,7 @@ testing.mkVMTest {
         merged_checkout = WORK / "checkout-https-merged"
         run_terrane(
             "checkout", "--store", gw_url, "--token", str(ro_bundle),
-            "heads/main", str(merged_checkout),
+            "--selector", ro_sel, "heads/main", str(merged_checkout),
         )
         assert (merged_checkout / "a.txt").read_text() == "alpha-v2\n"
         assert (merged_checkout / "dir" / "b.txt").read_text() == "beta\n"
@@ -537,6 +569,10 @@ testing.mkVMTest {
         assert "terrane_surface_requests_total" in metrics_body, metrics_body
 
         # 3. Live terrane-compact --once -> L1 manifest + Snapshot + Timestamp + Hotcache!
+        # Wait past the 2s genesis lease term + 1s margin so a fresh compactor takes over cleanly.
+        wait_remaining = (genesis_compact_at + 3.5) - time.monotonic()
+        if wait_remaining > 0:
+            time.sleep(wait_remaining)
         compact_res = subprocess.run(
             [
                 f"{TERRANE_BIN}/terrane-compact",
@@ -547,10 +583,10 @@ testing.mkVMTest {
                 "--ts-key-file", str(ts_seed),
                 "--once",
             ],
-            check=True,
             capture_output=True,
             text=True,
         )
+        assert compact_res.returncode == 0, f"terrane-compact failed: stdout={compact_res.stdout!r} stderr={compact_res.stderr!r}"
         assert "completed Terrane compaction tick" in compact_res.stderr, compact_res.stderr
         assert "compacted=true" in compact_res.stderr, compact_res.stderr
 
@@ -561,10 +597,10 @@ testing.mkVMTest {
             st_l1 = json.loads(
                 run_terrane(
                     "status", "--store", gw_url, "--token", str(ro_bundle),
-                    "--ref", "heads/main", "--json",
+                    "--selector", ro_sel, "--ref", "heads/main", "--json",
                 ).stdout
             )
-            if st_l1.get("manifest") is not None and st_l1["manifest"]["seq"] >= 1:
+            if st_l1.get("manifest") is not None and st_l1["manifest"]["seq"] >= 2:
                 manifest_seen = True
                 break
             time.sleep(0.25)
@@ -664,7 +700,7 @@ testing.mkVMTest {
         cold_checkout = WORK / "checkout-https-cold"
         run_terrane(
             "checkout", "--store", gw_url, "--token", str(ro_bundle),
-            "tags/v1.0", str(cold_checkout),
+            "--selector", ro_sel, "tags/v1.0", str(cold_checkout),
         )
         assert (cold_checkout / "a.txt").read_text() == "alpha-v2\n"
         assert (cold_checkout / "dir" / "b.txt").read_text() == "beta\n"
@@ -687,7 +723,7 @@ testing.mkVMTest {
             st = json.loads(
                 run_terrane(
                     "status", "--store", gw_url, "--token", str(ro_bundle),
-                    "--ref", "heads/replica2", "--json",
+                    "--selector", ro_sel, "--ref", "heads/replica2", "--json",
                 ).stdout
             )
             if st["target"] == c3["commit"]:

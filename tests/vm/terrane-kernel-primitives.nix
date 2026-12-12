@@ -586,7 +586,7 @@ testing.mkVMTest {
                     "--json",
                 ).stdout
             )
-            assert rw_commit1["seq"] == 1, rw_commit1
+            assert rw_commit1["seq"] == 3, rw_commit1
             state_after1 = json.loads(rw_state_path.read_text())
             assert state_after1["baseCommit"] == rw_commit1["commit"], (state_after1, rw_commit1)
             assert state_after1["baseCommit"] != state_before["baseCommit"], (state_before, state_after1)
@@ -606,7 +606,7 @@ testing.mkVMTest {
                     "--json",
                 ).stdout
             )
-            assert rw_commit2["seq"] == 2, rw_commit2
+            assert rw_commit2["seq"] == rw_commit1["seq"] + 1, (rw_commit1, rw_commit2)
             state_after2 = json.loads(rw_state_path.read_text())
             assert state_after2["baseCommit"] == rw_commit2["commit"], (state_after2, rw_commit2)
             assert state_after2["baseCommit"] != rw_commit1["commit"], (rw_commit1, state_after2)

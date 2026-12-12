@@ -28,7 +28,7 @@
 
 use js_sys::{Array, Date, Function, Object, Promise, Reflect, Uint8Array};
 use terrane_authz::{KEY_SIZE, parse_selector_header_bytes};
-use terrane_catalog::{QuorumPolicy, decode_selector};
+use terrane_catalog::{QuorumPolicy, Selector};
 use terrane_format::records::STORE_UUID_LEN;
 use terrane_wire::edge::PRIVATE_CACHE_CONTROL;
 use terrane_wire::errors::Outcome;
@@ -292,7 +292,7 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
             let cbor_bytes = parse_selector_header_bytes(trimmed.as_bytes()).map_err(|err| {
                 worker::Error::RustError(format!("invalid `{VAR_DEFAULT_SELECTOR}`: {err}"))
             })?;
-            let sel = decode_selector(&cbor_bytes).map_err(|err| {
+            let sel = Selector::decode(&cbor_bytes).map_err(|err| {
                 worker::Error::RustError(format!("invalid `{VAR_DEFAULT_SELECTOR}` CBOR: {err}"))
             })?;
             config.default_selector = sel;
@@ -317,7 +317,7 @@ fn build_config(env: &Env) -> WorkerResult<EdgeRuntimeConfig> {
                     parts[0]
                 )));
             };
-            let threshold = parts[1].trim().parse::<u64>().map_err(|err| {
+            let threshold = parts[1].trim().parse::<usize>().map_err(|err| {
                 worker::Error::RustError(format!("invalid `{VAR_QUORUM_RULES}` threshold: {err}"))
             })?;
             let endorsers = parse_key_list(VAR_QUORUM_RULES, parts[2])?;
