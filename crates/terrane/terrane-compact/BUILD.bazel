@@ -53,6 +53,8 @@ rust_binary(
     package = PACKAGE,
     deps = [
         ":terrane_compact",
+        "//crates/linux/aos-linux-seccomp:aos_linux_seccomp",
+        "//crates/terrane/terrane-config:terrane_config",
     ] + COMPACT_DEPS + aos_crates_deps([
         "clap",
     ]),
@@ -69,6 +71,9 @@ rust_test(
 rust_test(
     name = "terrane_compact_bin_test",
     crate = ":terrane-compact",
+    deps = aos_crates_deps([
+        "tempfile",
+    ]),
 )
 
 aos_rust_clippy(

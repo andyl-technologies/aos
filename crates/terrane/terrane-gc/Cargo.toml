@@ -12,6 +12,7 @@ bytes.workspace = true
 clap.workspace = true
 terrane-authz.workspace = true
 terrane-catalog.workspace = true
+terrane-config.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 terrane-pack = { path = "../terrane-pack" }

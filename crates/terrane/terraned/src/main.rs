@@ -414,12 +414,19 @@ async fn main() -> ExitCode {
         }
     };
 
-    let store_uuid = match nonces.next_nonce() {
-        Ok(uuid) => uuid,
-        Err(err) => {
-            eprintln!("terraned: failed to generate store UUID: {err}");
-            return ExitCode::from(6);
-        }
+    let store_uuid = match cfg
+        .catalog
+        .as_ref()
+        .and_then(|cat| <[u8; 16]>::try_from(cat.catalog_id.as_slice()).ok())
+    {
+        Some(configured_id) => configured_id,
+        None => match nonces.next_nonce() {
+            Ok(uuid) => uuid,
+            Err(err) => {
+                eprintln!("terraned: failed to generate store UUID: {err}");
+                return ExitCode::from(6);
+            }
+        },
     };
     let store_record = StoreRecord::new(store_uuid);
     let store_info = match store_record.encode() {

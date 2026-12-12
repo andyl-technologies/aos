@@ -36,4 +36,7 @@ pub use bpf::{
     SYS_FILE_SETATTR, SeccompAllowlist, SeccompDenylist, SeccompError, SeccompProgram,
     X32_SYSCALL_BIT, current_audit_arch, seccomp_ret_errno,
 };
-pub use profiles::{terrane_cached_profile, terrane_quota_escape_denylist, terrane_seal_profile};
+pub use profiles::{
+    terrane_cached_profile, terrane_compact_profile, terrane_quota_escape_denylist,
+    terrane_seal_profile,
+};

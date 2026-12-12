@@ -8353,6 +8353,7 @@ dependencies = [
 name = "terrane-compact"
 version = "0.1.0"
 dependencies = [
+ "aos-linux-seccomp",
  "blake3",
  "bytes",
  "clap",
@@ -8360,6 +8361,7 @@ dependencies = [
  "tempfile",
  "terrane-authz",
  "terrane-catalog",
+ "terrane-config",
  "terrane-core",
  "terrane-format",
  "terrane-pack",
@@ -8491,6 +8493,7 @@ dependencies = [
  "tempfile",
  "terrane-authz",
  "terrane-catalog",
+ "terrane-config",
  "terrane-core",
  "terrane-format",
  "terrane-pack",
