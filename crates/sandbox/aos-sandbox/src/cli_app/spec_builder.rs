@@ -293,6 +293,7 @@ fn default_spec(name: String, base: String) -> Spec {
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
     }
 }
 

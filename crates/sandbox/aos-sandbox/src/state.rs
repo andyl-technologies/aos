@@ -205,10 +205,7 @@ pub fn write_access_with_mappings(
             if let Some(guest_user) = guest_users.get(&grant.subject)
                 && let Some(obj) = val.as_object_mut()
             {
-                obj.insert(
-                    "guestUser".to_string(),
-                    Value::String(guest_user.clone()),
-                );
+                obj.insert("guestUser".to_string(), Value::String(guest_user.clone()));
             }
             val
         })

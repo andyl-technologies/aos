@@ -6,7 +6,7 @@
 use crate::alloc::host_uid;
 use crate::confine::{DENIED_SYSCALLS, DROPPED_CAPS, FAMILIES};
 use crate::layout::{Runtime, SLICE, netns};
-use crate::spec::Spec;
+use crate::spec::{InitMode, Spec};
 
 /// Host-supplied parameters for rendering a sandbox's transient unit.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -117,5 +117,8 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
 
     args.push("--".to_string());
     args.push(host.init.clone());
+    if spec.init_mode == InitMode::Ephemeral {
+        args.push("--ephemeral".to_string());
+    }
     args
 }
