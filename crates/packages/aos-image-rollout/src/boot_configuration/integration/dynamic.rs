@@ -72,7 +72,9 @@ pub(super) async fn run_dynamic_receipt_handoff() -> Result<()> {
             &executable,
             root.to_str().context("receipt UTF-8")?,
         )?;
-        let nar = dump.output()?;
+        let nar = tokio::task::spawn_blocking(move || dump.output())
+            .await
+            .context("joining source receipt NAR dump task")??;
         ensure!(nar.status.success(), "source receipt NAR read failed");
         source_bytes.push((bytes, nar.stdout));
     }
@@ -94,21 +96,23 @@ pub(super) async fn run_dynamic_receipt_handoff() -> Result<()> {
     );
 
     let target_uri = format!("local?root={}", target.display());
-    let target_command = |arguments: &[&str]| -> Result<std::process::Output> {
-        Ok(std::process::Command::new(&executable)
-            .args(["--store", &target_uri, "--option", "build-users-group", ""])
-            .args(arguments)
-            .output()?)
-    };
     ensure!(
-        target_command(&["--init"])?.status.success(),
+        run_target_command(&executable, &target_uri, &["--init"])
+            .await?
+            .status
+            .success(),
         "target initialization failed"
     );
     for root in &roots {
         ensure!(
-            !target_command(&["--check-validity", root.to_str().context("receipt UTF-8")?])?
-                .status
-                .success(),
+            !run_target_command(
+                &executable,
+                &target_uri,
+                &["--check-validity", root.to_str().context("receipt UTF-8")?],
+            )
+            .await?
+            .status
+            .success(),
             "dynamic receipt was registered before handoff"
         );
     }
@@ -123,26 +127,42 @@ pub(super) async fn run_dynamic_receipt_handoff() -> Result<()> {
         "receipt retry changed the authoritative journal"
     );
     ensure!(
-        target_command(&["--gc"])?.status.success(),
+        run_target_command(&executable, &target_uri, &["--gc"])
+            .await?
+            .status
+            .success(),
         "target GC failed"
     );
     let modern = aos_nix::identity::store_command(&executable)?;
     for (root, (bytes, nar)) in roots.iter().zip(source_bytes) {
         let root_text = root.to_str().context("receipt UTF-8")?;
-        let references = target_command(&["--query", "--references", root_text])?;
-        let target_nar = std::process::Command::new(modern.get_program())
-            .args([
-                "--store",
-                &target_uri,
-                "--extra-experimental-features",
-                "nix-command",
-                "store",
-                "dump-path",
-                root_text,
-            ])
-            .output()?;
+        let references = run_target_command(
+            &executable,
+            &target_uri,
+            &["--query", "--references", root_text],
+        )
+        .await?;
+        let modern_program = modern.get_program().to_os_string();
+        let target_uri_owned = target_uri.clone();
+        let root_text_owned = root_text.to_owned();
+        let target_nar = tokio::task::spawn_blocking(move || {
+            std::process::Command::new(modern_program)
+                .args([
+                    "--store",
+                    &target_uri_owned,
+                    "--extra-experimental-features",
+                    "nix-command",
+                    "store",
+                    "dump-path",
+                    &root_text_owned,
+                ])
+                .output()
+        })
+        .await
+        .context("joining target receipt NAR dump task")??;
         ensure!(
-            target_command(&["--check-validity", root_text])?
+            run_target_command(&executable, &target_uri, &["--check-validity", root_text])
+                .await?
                 .status
                 .success()
                 && references.status.success()
@@ -155,14 +175,38 @@ pub(super) async fn run_dynamic_receipt_handoff() -> Result<()> {
     }
     for original in [&fixture.authorization, &fixture.plan] {
         ensure!(
-            !target_command(&[
-                "--check-validity",
-                original.to_str().context("source UTF-8")?
-            ])?
+            !run_target_command(
+                &executable,
+                &target_uri,
+                &[
+                    "--check-validity",
+                    original.to_str().context("source UTF-8")?,
+                ],
+            )
+            .await?
             .status
             .success(),
             "handoff imported an unselected source root"
         );
     }
     Ok(())
+}
+
+async fn run_target_command(
+    executable: &std::path::Path,
+    target_uri: &str,
+    arguments: &[&str],
+) -> Result<std::process::Output> {
+    let executable = executable.to_path_buf();
+    let target_uri = target_uri.to_owned();
+    let args: Vec<String> = arguments.iter().map(|arg| (*arg).to_owned()).collect();
+    tokio::task::spawn_blocking(move || {
+        std::process::Command::new(&executable)
+            .args(["--store", &target_uri, "--option", "build-users-group", ""])
+            .args(&args)
+            .output()
+    })
+    .await
+    .context("joining target nix-store command task")?
+    .map_err(Into::into)
 }

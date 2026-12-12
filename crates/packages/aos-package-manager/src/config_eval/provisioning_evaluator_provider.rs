@@ -1,6 +1,6 @@
 //! Native process entry point for authorized provisioning evaluation.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::{Action, Invocation};
@@ -21,14 +21,14 @@ pub async fn run_from_process() -> Result<()> {
         arguments.len() == 1 && matches!(arguments[0].as_str(), "apply" | "remove" | "observe"),
         "expected one native invocation action"
     );
-    let mut bytes = Vec::new();
-    io::stdin()
-        .take(ABILITY_LIMITS_V1.max_document_bytes + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        u64::try_from(bytes.len())? <= ABILITY_LIMITS_V1.max_document_bytes,
-        "invocation exceeds the document bound"
-    );
+    let max_bytes = usize::try_from(ABILITY_LIMITS_V1.max_document_bytes)?;
+    let bytes =
+        aos_core::io::read_bounded(io::stdin(), max_bytes).map_err(|error| match error {
+            aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("invocation exceeds the document bound")
+            }
+            aos_core::io::BoundedReadError::Io(source) => source.into(),
+        })?;
     let invocation: Invocation = serde_json::from_slice(&bytes)?;
     let action = arguments[0].as_str();
     ensure!(

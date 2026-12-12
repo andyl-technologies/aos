@@ -110,14 +110,7 @@ pub async fn execute_action(
         ));
     }
 
-    let exec_temp = tempfile::tempdir_in(store.root().join("tmp"))?;
-    let exec_root = fs::canonicalize(exec_temp.path())?;
-
-    materialize_directory(store, input_root_digest, &exec_root, &exec_root)?;
-
     let work_rel = validate_relative_path(&command.working_directory)?;
-    let work_dir = create_dir_all_contained(&exec_root, &exec_root, &work_rel)?;
-
     let mut declared_outputs = BTreeSet::new();
     for path in command
         .output_paths
@@ -131,16 +124,13 @@ pub async fn execute_action(
         }
     }
 
-    // REAPI requires workers to pre-create parent directories for declared outputs.
-    // Walk component-by-component without following symlinks so a symlinked input
-    // directory cannot redirect mkdir outside `exec_root`.
-    for rel in &declared_outputs {
-        if let Some(parent) = rel.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_all_contained(&exec_root, &work_dir, parent)?;
-        }
-    }
+    let stage_store = store.clone();
+    let stage_input_root = input_root_digest.clone();
+    let (exec_temp, work_dir, declared_outputs) = tokio::task::spawn_blocking(move || {
+        stage_action_workspace(&stage_store, &stage_input_root, &work_rel, declared_outputs)
+    })
+    .await
+    .map_err(|err| ExecError::Io(std::io::Error::other(err)))??;
 
     let program = resolve_program(&work_dir, &command.arguments[0]);
     let mut child_cmd = TokioCommand::new(&program);
@@ -182,6 +172,9 @@ pub async fn execute_action(
     let capture_store = store.clone();
     let capture_work_dir = work_dir.clone();
     let action_result = tokio::task::spawn_blocking(move || {
+        // Keep the execution temp directory alive until blocking capture completes,
+        // and clean it up on the blocking pool rather than the async runtime.
+        let _exec_temp = exec_temp;
         capture_action_outputs(
             &capture_store,
             &capture_work_dir,
@@ -194,9 +187,33 @@ pub async fn execute_action(
     .await
     .map_err(|err| ExecError::Io(std::io::Error::other(err)))??;
 
-    // Keep the execution temp directory alive until blocking capture completes.
-    drop(exec_temp);
     Ok(action_result)
+}
+
+fn stage_action_workspace(
+    store: &LocalStore,
+    input_root_digest: &Digest,
+    work_rel: &Path,
+    declared_outputs: BTreeSet<PathBuf>,
+) -> Result<(tempfile::TempDir, PathBuf, BTreeSet<PathBuf>), ExecError> {
+    let exec_temp = tempfile::tempdir_in(store.root().join("tmp"))?;
+    let exec_root = fs::canonicalize(exec_temp.path())?;
+
+    materialize_directory(store, input_root_digest, &exec_root, &exec_root)?;
+    let work_dir = create_dir_all_contained(&exec_root, &exec_root, work_rel)?;
+
+    // REAPI requires workers to pre-create parent directories for declared outputs.
+    // Walk component-by-component without following symlinks so a symlinked input
+    // directory cannot redirect mkdir outside `exec_root`.
+    for rel in &declared_outputs {
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_contained(&exec_root, &work_dir, parent)?;
+        }
+    }
+
+    Ok((exec_temp, work_dir, declared_outputs))
 }
 
 fn capture_action_outputs(

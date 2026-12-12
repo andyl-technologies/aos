@@ -75,8 +75,7 @@ pub(crate) fn restore(worktree: &Path) -> Result<Option<PathBuf>> {
         .context("no active native profile generation")?;
     let staged = stage_generation(parent, &profile, Some(generation))?;
     let backup = if exists(worktree)? {
-        let backup = parent.join(format!("modules.backup.{}", std::process::id()));
-        publish(worktree, &backup)?;
+        let backup = move_to_unique_backup(worktree, parent)?;
         fs::File::open(parent)?.sync_all()?;
         Some(backup)
     } else {
@@ -85,6 +84,30 @@ pub(crate) fn restore(worktree: &Path) -> Result<Option<PathBuf>> {
     publish(&staged.path, worktree)?;
     fs::File::open(parent)?.sync_all()?;
     Ok(backup)
+}
+
+fn move_to_unique_backup(worktree: &Path, parent: &Path) -> Result<PathBuf> {
+    const MAX_BACKUP_ATTEMPTS: usize = 1024;
+    let pid = std::process::id();
+    for attempt in 0..MAX_BACKUP_ATTEMPTS {
+        let suffix = rand::random::<u64>();
+        let backup = parent.join(format!("modules.backup.{pid}.{suffix:016x}"));
+        match rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            worktree,
+            rustix::fs::CWD,
+            &backup,
+            rustix::fs::RenameFlags::NOREPLACE,
+        ) {
+            Ok(()) => return Ok(backup),
+            Err(rustix::io::Errno::EXIST) if attempt + 1 < MAX_BACKUP_ATTEMPTS => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("publishing authoring backup {}", backup.display()));
+            }
+        }
+    }
+    anyhow::bail!("exhausted backup names while restoring authoring worktree")
 }
 
 fn publish(source: &Path, destination: &Path) -> Result<()> {

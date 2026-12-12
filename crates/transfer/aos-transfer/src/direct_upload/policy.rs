@@ -10,7 +10,6 @@
 //! must independently authorize every placement, source and private-stage grant.
 
 use std::fs::File;
-use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path};
 
@@ -118,14 +117,8 @@ fn read_public_file(path: &Path, maximum: u64) -> Result<Vec<u8>, ProviderError>
     {
         return Err(ProviderError::InvalidGrant);
     }
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(maximum + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| ProviderError::InvalidGrant)?;
-    if bytes.len() as u64 > maximum {
-        return Err(ProviderError::InvalidGrant);
-    }
-    Ok(bytes)
+    let limit = usize::try_from(maximum).map_err(|_| ProviderError::InvalidGrant)?;
+    aos_core::io::read_bounded(file, limit).map_err(|_| ProviderError::InvalidGrant)
 }
 
 fn public_certificate_pem(bytes: &[u8]) -> Result<(), ProviderError> {
@@ -165,7 +158,7 @@ fn public_certificate_pem(bytes: &[u8]) -> Result<(), ProviderError> {
 mod tests {
     use super::*;
     use std::io::Write as _;
-    use std::os::unix::fs::{symlink, PermissionsExt as _};
+    use std::os::unix::fs::{PermissionsExt as _, symlink};
 
     #[test]
     fn explicit_policy_admits_fleet_origin_and_never_uses_server_or_environment_policy() {
@@ -209,9 +202,11 @@ mod tests {
             b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n-----BEGIN PRIVATE KEY-----\nYWJj\n-----END PRIVATE KEY-----\n",
             b"-----BEGIN CERTIFICATE-----\nYWJj\n",
         ] { assert!(public_certificate_pem(bytes).is_err()); }
-        assert!(public_certificate_pem(
-            b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
-        )
-        .is_ok());
+        assert!(
+            public_certificate_pem(
+                b"-----BEGIN CERTIFICATE-----\nYWJj\n-----END CERTIFICATE-----\n"
+            )
+            .is_ok()
+        );
     }
 }

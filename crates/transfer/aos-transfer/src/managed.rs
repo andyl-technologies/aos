@@ -533,13 +533,23 @@ async fn discard_complete_invalid_partial(
 
 /// Reads one checkpoint, treating absence as no resumable state.
 async fn read_checkpoint(path: &Path) -> Result<Option<DownloadCheckpoint>> {
-    let bytes = match tokio::fs::read(path).await {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    const MAX_CHECKPOINT_BYTES: usize = 64 * 1024;
+
+    let target = path.to_path_buf();
+    let Some(bytes) = tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular_optional(
+            &target,
+            aos_fs::RegularReadOptions::nofollow(MAX_CHECKPOINT_BYTES),
+        )
+    })
+    .await
+    .context("joining transfer checkpoint read task")?
+    .with_context(|| format!("reading transfer checkpoint {}", path.display()))?
+    else {
+        return Ok(None);
     };
     let checkpoint = serde_json::from_slice(&bytes)
-        .with_context(|| format!("reading transfer checkpoint {}", path.display()))?;
+        .with_context(|| format!("parsing transfer checkpoint {}", path.display()))?;
     Ok(Some(checkpoint))
 }
 

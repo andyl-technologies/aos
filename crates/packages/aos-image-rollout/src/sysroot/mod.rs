@@ -22,28 +22,24 @@
 //! `Reboot` drains when requested and queues a full reboot. Kexec and a live
 //! userspace-only switch are not valid for an immutable image transition.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_cli_ui::output::{OutputMode, Printer};
 
-use aos_package_manager::download::{
-    DownloadRequest, default_engine, download_nars, fetch_narinfos, resolve_mirror_chain,
-    split_mirror_chain,
-};
-#[cfg(test)]
-use aos_package_manager::types::ImageGeneration;
 use aos_package_manager::types::{ImageGenerationState, ImageRollout};
-use aos_package_manager::verify::verify_download_hash;
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::RegistrySet;
 use aos_registry_client::types::ProfileScope;
 use aos_registry_format::consumer::PackageMeta;
 
 mod activatability;
+mod download;
 mod image_prepare;
 pub(crate) mod image_rollout;
 mod image_stage;
+#[cfg(test)]
+mod tests;
 pub use image_prepare::{ImagePreparationPurpose, ImagePrepareOptions, prepare_image};
 pub use image_rollout::run_boot_commit_from_process as run_image_rollout_boot_commit;
 pub use image_rollout::run_observer_from_process as run_image_rollout_observer;
@@ -186,7 +182,7 @@ pub async fn install_system(
     );
 
     if let Some(format) = options.image_format {
-        return download_image(
+        return download::download_image(
             config,
             package,
             format,
@@ -484,353 +480,6 @@ pub async fn rollback_image_generation(
     image_rollout::submit_image_selection(config, candidate, transition_mode, drain, printer)
 }
 
-// Image download
-
-/// Ensures an authenticated image artifact is present in the local store.
-async fn download_image(
-    config: &ApmConfig,
-    meta: &PackageMeta,
-    format: &str,
-    output: Option<&str>,
-    dry_run: bool,
-    printer: &Printer,
-) -> Result<()> {
-    let img = meta
-        .images
-        .iter()
-        .find(|i| i.format == format)
-        .ok_or_else(|| {
-            let available: Vec<&str> = meta.images.iter().map(|i| i.format.as_str()).collect();
-            anyhow::anyhow!(
-                "image format '{}' not available for {} {}. Available: {}",
-                format,
-                meta.name,
-                meta.version,
-                if available.is_empty() {
-                    "none".to_string()
-                } else {
-                    available.join(", ")
-                },
-            )
-        })?;
-
-    let output_path = output.unwrap_or_else(|| {
-        // Default output name derived from package + format.
-        Box::leak(format!("{}-{}.{}", meta.name, meta.version, format).into_boxed_str())
-    });
-
-    printer.kv("Image format", format);
-    printer.kv("Store path", &img.store_path);
-    printer.kv("Size", &format_size(img.nar_size));
-    printer.kv("Output", output_path);
-
-    if dry_run {
-        if printer.mode() == OutputMode::Json {
-            printer.json(&serde_json::json!({
-                "action": "image_download",
-                "status": "planned",
-                "package": &meta.name,
-                "version": &meta.version,
-                "format": format,
-                "store_path": &img.store_path,
-                "nar_hash": &img.nar_hash,
-                "nar_size": img.nar_size,
-                "output": output_path,
-                "dry_run": true,
-                "downloads": {
-                    "planned": 1,
-                    "downloaded": 0,
-                    "imported": 0,
-                },
-            }));
-        } else {
-            printer.info("Dry run -- no download.");
-        }
-        return Ok(());
-    }
-
-    // Use the existing download pipeline — the image store path is just another
-    // store path in the cache.
-    let chain = resolve_image_mirror(config, meta);
-    let (mirror_url, fallback_mirrors) = split_mirror_chain(&chain);
-    let request = DownloadRequest {
-        store_path: img.store_path.clone(),
-        mirror_url,
-        fallback_mirrors,
-    };
-
-    let engine = std::sync::Arc::new(default_engine());
-    let resolved = fetch_narinfos(
-        std::sync::Arc::clone(&engine),
-        &[request],
-        config.settings.parallel_downloads,
-        printer,
-    )
-    .await?;
-
-    let nar_cache = config.nar_cache_path();
-
-    let results = download_nars(
-        &resolved,
-        &nar_cache,
-        config.settings.parallel_downloads,
-        printer,
-    )
-    .await?;
-
-    if results.is_empty() {
-        bail!("image download failed");
-    }
-
-    // Import NAR to get the store path, then copy image file out. The
-    // expected NAR hash is the image entry from the signed package TOML -
-    // not the cache-served narinfo - so the bytes are rooted at the
-    // registry signature (images sit outside the store/ graph).
-    let result = &results[0];
-    verify_download_hash(&result.local_path, &result.download_hash)?;
-    aos_package_manager::verify::verify_nar_hash_with_compression(
-        &result.local_path,
-        &img.nar_hash,
-        &result.compression,
-    )
-    .with_context(|| format!("verifying image NAR for {}", img.store_path))?;
-    aos_package_manager::store::import_nar(&result.local_path, &result.narinfo).await?;
-
-    // Copy the image file from the store path to the output off the async
-    // executor, staging through a unique sibling temporary file for atomic
-    // publication.
-    let store_path = PathBuf::from(&img.store_path);
-    let destination = PathBuf::from(output_path);
-    tokio::task::spawn_blocking(move || {
-        copy_image_from_store_atomically(&store_path, &destination)
-    })
-    .await
-    .context("image copy task failed")??;
-
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "action": "image_download",
-            "status": "downloaded",
-            "package": &meta.name,
-            "version": &meta.version,
-            "format": format,
-            "store_path": &img.store_path,
-            "nar_hash": &img.nar_hash,
-            "nar_size": img.nar_size,
-            "output": output_path,
-            "dry_run": false,
-            "downloads": {
-                "planned": resolved.len(),
-                "downloaded": results.len(),
-                "imported": results.len(),
-            },
-        }));
-    } else {
-        printer.success(&format!(
-            "Image {} {} ({}) written to {}.",
-            meta.name, meta.version, format, output_path,
-        ));
-    }
-
-    Ok(())
-}
-
-fn copy_image_from_store_atomically(store_path: &Path, destination: &Path) -> Result<()> {
-    let source = if store_path.is_dir() {
-        let mut found = None;
-        for entry in std::fs::read_dir(store_path)
-            .with_context(|| format!("reading store directory {}", store_path.display()))?
-        {
-            let entry = entry.with_context(|| {
-                format!("reading store directory entry in {}", store_path.display())
-            })?;
-            let path = entry.path();
-            if path.is_file() {
-                found = Some(path);
-                break;
-            }
-        }
-        found.ok_or_else(|| {
-            anyhow::anyhow!("no image file found in store path {}", store_path.display())
-        })?
-    } else {
-        store_path.to_path_buf()
-    };
-
-    let mut reader = std::fs::File::open(&source)
-        .with_context(|| format!("opening image source {}", source.display()))?;
-    let mut staged = aos_fs::StagedFile::new(
-        destination,
-        aos_fs::AtomicWriteOptions::new()
-            .mode(0o644)
-            .create_parents(true),
-    )
-    .with_context(|| format!("staging image output {}", destination.display()))?;
-    std::io::copy(&mut reader, staged.as_file_mut())
-        .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
-    staged
-        .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
-        .with_context(|| format!("publishing image to {}", destination.display()))
-}
-
 fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
     aos_package_manager::install::load_registries(config)
-}
-
-fn resolve_image_mirror(config: &ApmConfig, _meta: &PackageMeta) -> Vec<String> {
-    // Use the first configured registry's mirror chain.
-    if let Some((cfg, _)) = config.registries.first() {
-        return resolve_mirror_chain(&config.scope.registries_path(), cfg);
-    }
-    vec!["https://cache.aos.dev".to_string()]
-}
-
-use aos_cli_ui::format_size;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use aos_package_manager::types::BootProviderState;
-    use std::path::PathBuf;
-    use tempfile::TempDir;
-
-    fn boot_provider_state() -> BootProviderState {
-        BootProviderState {
-            schema: "aos.test.boot-generation-state/v1".into(),
-            evidence: serde_json::json!({"provider-identity": "test-entry-1"}),
-        }
-    }
-
-    fn running_identity_fixture() -> (TempDir, PathBuf, PathBuf, PathBuf) {
-        let temp = TempDir::new().unwrap();
-        let image_profile = temp.path().join("image");
-        let immutable_root = temp.path().join("sysroot");
-        let logical_toplevel =
-            PathBuf::from(format!("/nix/store/{}-running-toplevel", "0".repeat(32)));
-        let toplevel = immutable_root.join(logical_toplevel.strip_prefix("/").unwrap());
-        let toplevel_link = immutable_root.join("usr/lib/aos/toplevel");
-        std::fs::create_dir_all(toplevel_link.parent().unwrap()).unwrap();
-        std::fs::create_dir_all(&image_profile).unwrap();
-        std::fs::create_dir_all(toplevel.join("meta")).unwrap();
-        let image = ImageGeneration {
-            number: 1,
-            boot_artifact_contract: format!("/nix/store/{}-boot-contract", "3".repeat(32)),
-            boot_provider_state: boot_provider_state(),
-            toplevel: logical_toplevel.to_string_lossy().into_owned(),
-            package_name: "server".into(),
-            version: "1".into(),
-            state_version: "1".into(),
-            native_executor_ref: format!("/nix/store/{}-executor", "4".repeat(32)),
-            registry: "test".into(),
-            kernel_path: None,
-            module_library: aos_package_manager::types::ModuleLibraryIdentity {
-                store_path: format!("/nix/store/{}-library", "1".repeat(32)),
-                nar_hash: format!("sha256:{}", "0".repeat(64)),
-                nar_size: 1,
-            },
-            evaluation_descriptor: format!(
-                "/nix/store/{}-evaluation/evaluation.json",
-                "2".repeat(32)
-            ),
-            created_at: "2026-08-04T00:00:00Z".into(),
-        };
-        for (name, value) in [
-            (
-                "module-library.json",
-                serde_json::to_string(&image.module_library).unwrap(),
-            ),
-            ("evaluation-descriptor", image.evaluation_descriptor.clone()),
-            ("package-name", image.package_name.clone()),
-            ("version", image.version.clone()),
-            ("state-version", image.state_version.clone()),
-            ("native-executor-ref", image.native_executor_ref.clone()),
-        ] {
-            std::fs::write(toplevel.join("meta").join(name), value).unwrap();
-        }
-        std::os::unix::fs::symlink(&logical_toplevel, &toplevel_link).unwrap();
-        let state = ImageGenerationState {
-            schema: "aos.image-generation-state/v1".into(),
-            running: 1,
-            pending: Some(1),
-            boot_provider_state: boot_provider_state(),
-            active_rollout: None,
-            last_rollout: None,
-            generations: vec![image],
-        };
-        std::fs::write(
-            image_profile.join("state.json"),
-            serde_json::to_vec(&state).unwrap(),
-        )
-        .unwrap();
-        (temp, image_profile, immutable_root, toplevel_link)
-    }
-
-    fn load_running_image_generation_fixture(
-        image_profile: &Path,
-        immutable_root: &Path,
-        toplevel_link: &Path,
-    ) -> Result<ImageGeneration> {
-        load_running_image_generation_from(image_profile, toplevel_link, immutable_root)
-    }
-
-    #[test]
-    fn running_image_reads_native_identity_under_mounted_root() {
-        let (_temp, profile, root, link) = running_identity_fixture();
-
-        let image = load_running_image_generation_fixture(&profile, &root, &link).unwrap();
-
-        assert_eq!(image.package_name, "server");
-        assert_eq!(image.module_library.nar_size, 1);
-        assert!(image.evaluation_descriptor.ends_with("/evaluation.json"));
-    }
-
-    #[test]
-    fn running_image_rejects_metadata_symlink_escape() {
-        let (temp, profile, root, link) = running_identity_fixture();
-        let logical = std::fs::read_link(&link).unwrap();
-        let toplevel = root.join(logical.strip_prefix("/").unwrap());
-        let outside = temp.path().join("outside-version");
-        std::fs::write(&outside, "1").unwrap();
-        std::fs::remove_file(toplevel.join("meta/version")).unwrap();
-        std::os::unix::fs::symlink(&outside, toplevel.join("meta/version")).unwrap();
-
-        assert!(load_running_image_generation_fixture(&profile, &root, &link).is_err());
-    }
-
-    #[test]
-    fn running_image_rejects_metadata_parent_symlink_escape() {
-        let (temp, profile, root, link) = running_identity_fixture();
-        let logical = std::fs::read_link(&link).unwrap();
-        let toplevel = root.join(logical.strip_prefix("/").unwrap());
-        let outside = temp.path().join("outside-meta");
-        std::fs::rename(toplevel.join("meta"), &outside).unwrap();
-        std::os::unix::fs::symlink(&outside, toplevel.join("meta")).unwrap();
-
-        assert!(load_running_image_generation_fixture(&profile, &root, &link).is_err());
-    }
-
-    #[test]
-    fn running_image_rejects_tampered_var_index_metadata() {
-        let (_tmp, image_profile, immutable_root, toplevel_link) = running_identity_fixture();
-        let loaded =
-            load_running_image_generation_fixture(&image_profile, &immutable_root, &toplevel_link)
-                .unwrap();
-        assert_eq!(loaded.module_library.nar_size, 1);
-
-        let state_path = image_profile.join("state.json");
-        let mut state: ImageGenerationState =
-            serde_json::from_slice(&std::fs::read(&state_path).unwrap()).unwrap();
-        state.generations[0].package_name = "attacker".into();
-        std::fs::write(&state_path, serde_json::to_vec(&state).unwrap()).unwrap();
-        let error =
-            load_running_image_generation_fixture(&image_profile, &immutable_root, &toplevel_link)
-                .unwrap_err();
-        assert!(error.to_string().contains("immutable toplevel metadata"));
-    }
-
-    #[test]
-    fn system_transition_mode_default() {
-        let mode = SystemTransitionMode::default();
-        assert_eq!(mode, SystemTransitionMode::Advisory);
-    }
 }

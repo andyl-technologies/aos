@@ -13,7 +13,7 @@
 //! ```
 
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::path::Path;
 
 use anyhow::{Context, Result, ensure};
@@ -24,7 +24,9 @@ use sha2::{Digest, Sha256};
 use crate::download::resolve_mirror_chain;
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::{git, parse::parse_registry_all_platforms, state};
-use aos_registry_format::consumer::{RegistryState, SysrootImageEntry, TrackingMode};
+use aos_registry_format::consumer::{
+    ImageTarget, RegistryConfig, RegistryState, SysrootImageEntry, TrackingMode,
+};
 
 /// Selects a signed image catalog without changing package registry tracking.
 #[derive(Debug, Clone, Default)]
@@ -84,6 +86,89 @@ pub async fn list(
     selection: &ImageSelection,
     printer: &Printer,
 ) -> Result<Vec<VerifiedRegistryImage>> {
+    let query = resolve_image_query(config, selection)?;
+    let selector = selector_key(&query.tracking);
+    let registry_state_path = config.registry_overlay_path(&query.registry.name);
+    let _registry_transaction = state::RegistryStateLock::acquire(&registry_state_path)
+        .await
+        .with_context(|| format!("locking state for registry '{}'", query.registry.name))?;
+    let configured_state =
+        state::load_state(&registry_state_path)?.or_else(|| query.configured_state.cloned());
+
+    let root = config
+        .cache_path()
+        .join("image-catalog-v1")
+        .join(&query.registry.name);
+    let _lock = open_catalog_lock(&root).await?;
+    let state_path = root.join("state.json");
+    let mut saved = read_state(&state_path)?;
+    let immutable = git::tracking_mode_is_immutable_pin(&query.tracking);
+    let (mut state, previous) = prepare_catalog_sync_state(
+        &mut saved,
+        configured_state.as_ref(),
+        &selector,
+        &query.tracking,
+        &query.configured_tracking,
+        immutable,
+    )?;
+
+    let cache_dir = root.join(&selector).join("cache");
+    let registry_dir = root.join(&selector).join("registries");
+    let trusted_keys_dirs = config.scope.trusted_keys_dirs();
+    let sync_ctx = CatalogSyncContext {
+        registry: query.registry,
+        tracking: &query.tracking,
+        configured_tracking: &query.configured_tracking,
+        configured_state: configured_state.as_ref(),
+        previous: &previous,
+        saved: &saved,
+        immutable,
+    };
+    let result = sync_catalog_registry(
+        &sync_ctx,
+        git::GitSyncDirectories {
+            cache_dir: &cache_dir,
+            registries_dir: &registry_dir,
+            trusted_keys_dirs: &trusted_keys_dirs,
+        },
+        &mut state,
+        printer,
+    )
+    .await?;
+
+    persist_catalog_state(
+        &state_path,
+        &mut saved,
+        selector,
+        state,
+        &result.new_commit,
+        &query.tracking,
+        immutable,
+    )?;
+
+    let cache_urls = resolve_mirror_chain(&registry_dir, query.registry);
+    collect_matching_images(
+        &cache_dir.join(&query.registry.name),
+        &query.registry.name,
+        selection,
+        query.target,
+        &result.new_commit,
+        &cache_urls,
+    )
+}
+
+struct ResolvedImageQuery<'a> {
+    target: Option<ImageTarget>,
+    registry: &'a RegistryConfig,
+    configured_state: Option<&'a RegistryState>,
+    configured_tracking: TrackingMode,
+    tracking: TrackingMode,
+}
+
+fn resolve_image_query<'a>(
+    config: &'a ApmConfig,
+    selection: &ImageSelection,
+) -> Result<ResolvedImageQuery<'a>> {
     ensure!(
         selection.release.is_none() || selection.channel.is_none(),
         "release and channel are mutually exclusive"
@@ -92,9 +177,7 @@ pub async fn list(
         .target
         .as_ref()
         .map(|target| {
-            serde_json::from_value::<aos_registry_format::consumer::ImageTarget>(
-                serde_json::Value::String(target.clone()),
-            )
+            serde_json::from_value::<ImageTarget>(serde_json::Value::String(target.clone()))
         })
         .transpose()
         .context("unsupported image --target")?;
@@ -114,6 +197,7 @@ pub async fn list(
         "image discovery requires signed metadata; enable registry.signing.required for '{}'",
         registry.name
     );
+
     let configured_tracking = registry.tracking_mode()?;
     let tracking = if let Some(release) = &selection.release {
         semver::Version::parse(release)
@@ -125,18 +209,18 @@ pub async fn list(
     } else {
         configured_tracking.clone()
     };
-    let selector = selector_key(&tracking);
-    let registry_state_path = config.registry_overlay_path(&registry.name);
-    let _registry_transaction = state::RegistryStateLock::acquire(&registry_state_path)
-        .await
-        .with_context(|| format!("locking state for registry '{}'", registry.name))?;
-    let configured_state =
-        state::load_state(&registry_state_path)?.or_else(|| configured_state.clone());
-    let root = config
-        .cache_path()
-        .join("image-catalog-v1")
-        .join(&registry.name);
-    tokio::fs::create_dir_all(&root)
+
+    Ok(ResolvedImageQuery {
+        target,
+        registry,
+        configured_state: configured_state.as_ref(),
+        configured_tracking,
+        tracking,
+    })
+}
+
+async fn open_catalog_lock(root: &Path) -> Result<aos_fs::FileLock> {
+    tokio::fs::create_dir_all(root)
         .await
         .context("creating image catalog cache")?;
     let lock = OpenOptions::new()
@@ -146,29 +230,36 @@ pub async fn list(
         .write(true)
         .open(root.join("lock"))
         .context("opening image catalog lock")?;
-    let _lock = aos_fs::FileLock::try_lock_exclusive(lock)
-        .context("image catalog is busy; retry when the other registry query finishes")?;
-    let state_path = root.join("state.json");
-    let mut saved = read_state(&state_path)?;
-    if let Some(configured) = configured_state.as_ref()
+    aos_fs::FileLock::try_lock_exclusive(lock)
+        .context("image catalog is busy; retry when the other registry query finishes")
+}
+
+fn prepare_catalog_sync_state(
+    saved: &mut CatalogState,
+    configured_state: Option<&RegistryState>,
+    selector: &str,
+    tracking: &TrackingMode,
+    configured_tracking: &TrackingMode,
+    immutable: bool,
+) -> Result<(RegistryState, RegistryState)> {
+    if let Some(configured) = configured_state
         && configured.tuf_root_version.is_some()
         && (saved.tuf_commit.is_none()
             || configured.tuf_root_version > saved.trust.tuf_root_version)
     {
         saved.tuf_commit = configured.last_commit.clone();
     }
-    merge_configured_state(&mut saved.trust, configured_state.as_ref())?;
+    merge_configured_state(&mut saved.trust, configured_state)?;
     let previous = saved
         .selections
-        .get(&selector)
+        .get(selector)
         .cloned()
         .or_else(|| {
             (tracking == configured_tracking)
-                .then(|| configured_state.clone())
+                .then(|| configured_state.cloned())
                 .flatten()
         })
         .unwrap_or_default();
-    let immutable = git::tracking_mode_is_immutable_pin(&tracking);
     let mut state = saved.trust.clone();
     state.last_commit = previous.last_commit.clone();
     if immutable {
@@ -177,47 +268,70 @@ pub async fn list(
         // archive cannot lower live/channel TUF floors or renew freshness.
         copy_tuf_versions(&mut state, &previous);
     }
-    let cache_dir = root.join(&selector).join("cache");
-    let registry_dir = root.join(&selector).join("registries");
-    let configured_roster = configured_state.as_ref().and_then(|state| {
+    Ok((state, previous))
+}
+
+struct CatalogSyncContext<'a> {
+    registry: &'a RegistryConfig,
+    tracking: &'a TrackingMode,
+    configured_tracking: &'a TrackingMode,
+    configured_state: Option<&'a RegistryState>,
+    previous: &'a RegistryState,
+    saved: &'a CatalogState,
+    immutable: bool,
+}
+
+async fn sync_catalog_registry(
+    context: &CatalogSyncContext<'_>,
+    directories: git::GitSyncDirectories<'_>,
+    state: &mut RegistryState,
+    printer: &Printer,
+) -> Result<aos_registry_client::sync::SyncResult> {
+    let configured_roster = context.configured_state.and_then(|state| {
         state
             .last_roster_commit
             .as_deref()
             .or(state.last_commit.as_deref())
     });
-    let configured_selected = if tracking == configured_tracking {
-        configured_state
-            .as_ref()
+    let configured_selected = if context.tracking == context.configured_tracking {
+        context
+            .configured_state
             .and_then(|state| state.last_commit.as_deref())
     } else {
         None
     };
-    let trusted_keys_dirs = config.scope.trusted_keys_dirs();
-    let result = git::sync_git_with_continuity(
-        registry,
-        &tracking,
-        git::GitSyncDirectories {
-            cache_dir: &cache_dir,
-            registries_dir: &registry_dir,
-            trusted_keys_dirs: &trusted_keys_dirs,
-        },
-        &mut state,
+    git::sync_git_with_continuity(
+        context.registry,
+        context.tracking,
+        directories,
+        state,
         printer,
         git::SyncContinuity {
             roster: configured_roster,
             selected: configured_selected,
-            exact_selected: immutable
-                .then_some(previous.last_commit.as_deref())
+            exact_selected: context
+                .immutable
+                .then_some(context.previous.last_commit.as_deref())
                 .flatten(),
-            tuf_previous: if immutable {
+            tuf_previous: if context.immutable {
                 None
             } else {
-                saved.tuf_commit.as_deref()
+                context.saved.tuf_commit.as_deref()
             },
         },
     )
-    .await?;
+    .await
+}
 
+fn persist_catalog_state(
+    state_path: &Path,
+    saved: &mut CatalogState,
+    selector: String,
+    state: RegistryState,
+    new_commit: &str,
+    tracking: &TrackingMode,
+    immutable: bool,
+) -> Result<()> {
     saved.selections.insert(selector, state.clone());
     let previous_trust = saved.trust.clone();
     saved.trust = state.clone();
@@ -225,21 +339,29 @@ pub async fn list(
     if immutable {
         copy_tuf_versions(&mut saved.trust, &previous_trust);
     } else if state.tuf_root_version.is_some() {
-        saved.tuf_commit = Some(result.new_commit.clone());
+        saved.tuf_commit = Some(new_commit.to_owned());
     }
     if !matches!(tracking, TrackingMode::Channel(_)) {
         saved.trust.last_update = previous_trust.last_update;
     }
-    write_state(&state_path, &saved)?;
+    write_state(state_path, saved)
+}
 
+fn collect_matching_images(
+    registry_cache_dir: &Path,
+    registry_name: &str,
+    selection: &ImageSelection,
+    target: Option<ImageTarget>,
+    registry_commit: &str,
+    cache_urls: &[String],
+) -> Result<Vec<VerifiedRegistryImage>> {
     let receipt = aos_registry_client::registry::load_release_trust_receipt(
-        &cache_dir.join(&registry.name),
-        &registry.name,
+        registry_cache_dir,
+        registry_name,
     )?;
     let selected_release = receipt.as_ref().map(|receipt| receipt.release_tag.as_str());
-    let cache_urls = resolve_mirror_chain(&registry_dir, registry);
     let mut images = Vec::new();
-    for package in parse_registry_all_platforms(&cache_dir.join(&registry.name))? {
+    for package in parse_registry_all_platforms(registry_cache_dir)? {
         if !package.sysroot
             || selection
                 .package
@@ -267,9 +389,9 @@ pub async fn list(
             }
             images.push(VerifiedRegistryImage {
                 package: package.name.clone(),
-                registry_commit: result.new_commit.clone(),
+                registry_commit: registry_commit.to_owned(),
                 image,
-                cache_urls: cache_urls.clone(),
+                cache_urls: cache_urls.to_vec(),
             });
         }
     }
@@ -291,19 +413,22 @@ pub async fn list(
 }
 
 fn read_state(path: &Path) -> Result<CatalogState> {
-    match fs::read(path) {
-        Ok(bytes) => {
-            let state: CatalogState =
-                serde_json::from_slice(&bytes).context("reading image trust state")?;
-            ensure!(state.schema == 1, "unsupported image trust state schema");
-            Ok(state)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(CatalogState {
+    const MAX_CATALOG_STATE_BYTES: usize = 4 * 1024 * 1024;
+    let Some(bytes) = aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_CATALOG_STATE_BYTES),
+    )
+    .context("reading image trust state")?
+    else {
+        return Ok(CatalogState {
             schema: 1,
             ..Default::default()
-        }),
-        Err(error) => Err(error).context("reading image trust state"),
-    }
+        });
+    };
+    let state: CatalogState =
+        serde_json::from_slice(&bytes).context("reading image trust state")?;
+    ensure!(state.schema == 1, "unsupported image trust state schema");
+    Ok(state)
 }
 
 fn write_state(path: &Path, state: &CatalogState) -> Result<()> {

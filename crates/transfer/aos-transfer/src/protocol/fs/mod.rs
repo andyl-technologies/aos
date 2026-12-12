@@ -34,33 +34,17 @@ pub(super) const FS_CHUNK_SIZE: usize = 64 * 1024; // 64KB
 
 /// Reads `path` into memory while enforcing a hard byte ceiling.
 ///
-/// Fails fast when file metadata already exceeds `limit` and caps the stream
-/// at `limit + 1` bytes so a growing file cannot cause unbounded allocation.
+/// Opens with `O_NONBLOCK` so FIFOs fail closed immediately, checks file type
+/// and size before allocating, and caps streaming reads via `aos_fs::read_regular`.
 async fn read_memory_file_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let file = tokio::fs::File::open(path)
-        .await
-        .with_context(|| format!("opening {}", path.display()))?;
-    let metadata = file
-        .metadata()
-        .await
-        .with_context(|| format!("stat {}", path.display()))?;
-    if metadata.len() > limit {
-        anyhow::bail!(
-            "file {} size {} exceeds the {limit} byte limit",
-            path.display(),
-            metadata.len()
-        );
-    }
-
-    let mut data = Vec::new();
-    file.take(limit.saturating_add(1))
-        .read_to_end(&mut data)
-        .await
-        .with_context(|| format!("reading {}", path.display()))?;
-    if data.len() as u64 > limit {
-        anyhow::bail!("file {} exceeds the {limit} byte limit", path.display());
-    }
-    Ok(data)
+    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
+    let source = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular(&source, aos_fs::RegularReadOptions::follow(max_bytes))
+    })
+    .await
+    .context("joining local file read task")?
+    .with_context(|| format!("reading {}", path.display()))
 }
 
 /// Local filesystem protocol handler.

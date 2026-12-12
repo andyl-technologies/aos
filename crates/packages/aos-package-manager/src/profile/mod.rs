@@ -233,10 +233,14 @@ impl Profile {
     ///
     /// Returns an error if `state.json` cannot be read or parsed.
     pub fn state(&self) -> Result<ProfileState> {
+        const MAX_PROFILE_STATE_BYTES: usize = 64 * 1024;
         let state_path = self.path.join("state.json");
-        let data = std::fs::read_to_string(&state_path)
-            .with_context(|| format!("reading {}", state_path.display()))?;
-        let state: ProfileState = serde_json::from_str(&data)
+        let bytes = aos_fs::read_regular(
+            &state_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_PROFILE_STATE_BYTES),
+        )
+        .with_context(|| format!("reading {}", state_path.display()))?;
+        let state: ProfileState = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", state_path.display()))?;
         Ok(state)
     }

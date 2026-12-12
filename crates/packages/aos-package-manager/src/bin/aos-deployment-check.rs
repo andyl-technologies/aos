@@ -9,8 +9,6 @@
 //! Successful validation exits silently. Artifact authentication and outer image
 //! publication formats belong to the caller.
 
-use std::io::Read as _;
-
 use anyhow::{Context, Result, ensure};
 use aos_deployment_format::model::{Deployment, ResolvedPackages};
 use aos_module_docs::runtime::RuntimeDocument;
@@ -58,15 +56,15 @@ fn main() -> Result<()> {
         "usage: aos-deployment-check < native-check-input.json"
     );
     let limit = GRAPH_LIMITS.max_bytes * 3;
-    let mut bytes = Vec::new();
-    std::io::stdin()
-        .lock()
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= limit,
-        "native deployment check exceeds its byte limit"
-    );
+    let bytes =
+        aos_core::io::read_bounded(std::io::stdin().lock(), limit).map_err(
+            |error| match error {
+                aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("native deployment check exceeds its byte limit")
+                }
+                aos_core::io::BoundedReadError::Io(source) => source.into(),
+            },
+        )?;
     check(&bytes)
 }
 

@@ -11,6 +11,23 @@ use crate::boot_configuration::retained;
 use super::{AdoptionHarness, current, snapshot_host_nix};
 
 impl AdoptionHarness {
+    async fn check_store_validity(&self, path: &Path) -> Result<bool> {
+        let executable = self.executable.clone();
+        let target = path.to_path_buf();
+        tokio::task::spawn_blocking(move || -> Result<bool> {
+            let mut check = std::process::Command::new(&executable);
+            aos_nix::configure_aos_nix_store(&mut check)?;
+            Ok(check
+                .args(["--check-validity"])
+                .arg(&target)
+                .output()?
+                .status
+                .success())
+        })
+        .await
+        .context("joining nix-store validity check task")?
+    }
+
     pub(super) async fn verify_absent_package_acquisition(
         &self,
         initial: &EvaluationInput,
@@ -21,15 +38,8 @@ impl AdoptionHarness {
         // discovery must acquire its signed payload and module before full checking,
         // without publishing an intermediate package-only generation.
         for path in &self.fixture.acquired_runtime_payloads {
-            let mut check = std::process::Command::new(&self.executable);
-            aos_nix::configure_aos_nix_store(&mut check)?;
             ensure!(
-                check
-                    .args(["--check-validity"])
-                    .arg(path)
-                    .output()?
-                    .status
-                    .success(),
+                self.check_store_validity(path).await?,
                 "runtime dependency payload was not carried by the baseline: {}",
                 path.display()
             );
@@ -38,15 +48,8 @@ impl AdoptionHarness {
             &self.fixture.acquired_package,
             &self.fixture.acquired_envelope,
         ] {
-            let mut check = std::process::Command::new(&self.executable);
-            aos_nix::configure_aos_nix_store(&mut check)?;
             ensure!(
-                !check
-                    .args(["--check-validity"])
-                    .arg(path)
-                    .output()?
-                    .status
-                    .success(),
+                !self.check_store_validity(path).await?,
                 "unbundled acquisition input was already present: {}",
                 path.display()
             );
@@ -189,15 +192,10 @@ impl AdoptionHarness {
             .outputs
             .get("dev")
             .context("actual jq fixture lacks its named development output")?;
-        let mut check = std::process::Command::new(&self.executable);
-        aos_nix::configure_aos_nix_store(&mut check)?;
         ensure!(
-            !check
-                .args(["--check-validity"])
-                .arg(development_output)
-                .output()?
-                .status
-                .success(),
+            !self
+                .check_store_validity(Path::new(development_output))
+                .await?,
             "unused jq development output was realized during acquisition"
         );
         retained::verify(&self.host, acquired_generation)?;

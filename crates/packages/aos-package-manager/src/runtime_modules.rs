@@ -6,7 +6,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -387,9 +387,14 @@ fn valid_component_name(name: &str) -> bool {
 }
 
 fn copy_regular_file(source: OwnedFd, destination: &Path, expected_size: u64) -> Result<()> {
-    let mut source = File::from(source).take(MAX_FILE_BYTES + 1);
-    let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-    source.read_to_end(&mut bytes)?;
+    let max_bytes = usize::try_from(MAX_FILE_BYTES)?;
+    let bytes =
+        aos_core::io::read_bounded(File::from(source), max_bytes).map_err(|error| match error {
+            aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("runtime module changed size while its descriptor was being read")
+            }
+            aos_core::io::BoundedReadError::Io(source) => source.into(),
+        })?;
     if u64::try_from(bytes.len())? != expected_size {
         bail!("runtime module changed size while its descriptor was being read");
     }

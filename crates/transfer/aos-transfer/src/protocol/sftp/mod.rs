@@ -164,11 +164,22 @@ impl Protocol for SftpProtocol {
         if request.method == Method::Put
             && let Some(precondition) = WritePrecondition::from_headers(&request.headers)?
         {
+            const DEFAULT_MAX_CONDITIONAL_PUT_BYTES: usize = 64 * 1024 * 1024;
             let data = match &request.body {
                 Some(TransferBody::Bytes(data)) => data.clone(),
-                Some(TransferBody::File(path)) => tokio::fs::read(path)
+                Some(TransferBody::File(path)) => {
+                    let source = path.clone();
+                    let max_bytes = request
+                        .maximum_bytes
+                        .and_then(|limit| usize::try_from(limit).ok())
+                        .unwrap_or(DEFAULT_MAX_CONDITIONAL_PUT_BYTES);
+                    tokio::task::spawn_blocking(move || {
+                        aos_fs::read_regular(&source, aos_fs::RegularReadOptions::follow(max_bytes))
+                    })
                     .await
-                    .with_context(|| format!("reading {}", path.display()))?,
+                    .context("joining conditional SFTP upload read task")?
+                    .with_context(|| format!("reading {}", path.display()))?
+                }
                 Some(TransferBody::Stream(_)) => {
                     anyhow::bail!("stream body not supported for conditional SFTP writes");
                 }

@@ -14,15 +14,15 @@ use aos_core::Sha256Digest;
 
 use super::binding::{ArtifactIdentity, SourceAuthorization};
 use super::reader::VerifiedAuthorization;
-use aos_package_manager::config_eval::provisioning_sources::{
-    add_fixed_input_to_store, materialize_authorized_host_source,
-};
-use aos_package_manager::native_deployment::NativeDeploymentCommand;
 use aos_deployment::retention::{AdmittedArtifact, ArtifactAdmission};
 use aos_deployment::store::temp_roots::TemporaryRoots;
 use aos_deployment::store::verification::{
     dump_store_path_identity_in, query_reference_hashes_in, verify_store_object_in,
 };
+use aos_package_manager::config_eval::provisioning_sources::{
+    add_fixed_input_to_store, materialize_authorized_host_source,
+};
+use aos_package_manager::native_deployment::NativeDeploymentCommand;
 
 pub(super) const AUTHORITY_KIND: &str = "aos.boot.metadata";
 
@@ -103,9 +103,10 @@ pub(super) fn apply(
         "authorized boot facts are not canonical"
     );
     let facts_file = scratch.path().join("observational-facts.nix");
-    fs::write(
+    aos_fs::write_atomic(
         &facts_file,
-        aos_platform_metadata::facts_render::render_host_facts_nix(&facts),
+        aos_platform_metadata::facts_render::render_host_facts_nix(&facts).as_bytes(),
+        aos_fs::AtomicWriteOptions::new(),
     )?;
     let facts_path =
         add_fixed_input_to_store(&facts_file, 60_000, cancellation, &mut temporary_roots)?;
@@ -139,12 +140,16 @@ pub(super) fn apply(
     proof.validate(&descriptor)?;
     let bytes = aos_core::json::to_vec(&proof)?;
     let proof_file = scratch.path().join("boot-source-authorization.json");
-    fs::write(&proof_file, &bytes)?;
+    aos_fs::write_atomic(&proof_file, &bytes, aos_fs::AtomicWriteOptions::new())?;
     let proof_path =
         add_fixed_input_to_store(&proof_file, 60_000, cancellation, &mut temporary_roots)?;
     admission.add(&proof_path)?;
     let binding_file = scratch.path().join("source-authorization.nix");
-    fs::write(&binding_file, binding_module(&proof_path)?)?;
+    aos_fs::write_atomic(
+        &binding_file,
+        binding_module(&proof_path)?.as_bytes(),
+        aos_fs::AtomicWriteOptions::new(),
+    )?;
     let binding =
         add_fixed_input_to_store(&binding_file, 60_000, cancellation, &mut temporary_roots)?;
     admission.add(&binding)?;

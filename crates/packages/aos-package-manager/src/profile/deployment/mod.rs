@@ -286,8 +286,7 @@ impl<'a, S: DeploymentStore> ProfileDeployment<'a, S> {
             .transactions
             .pending()
             .context("pending sequence has no desired deployment")?;
-        let publication: Publication =
-            serde_json::from_slice(&fs::read(self.publication_path(sequence))?)?;
+        let publication = read_publication(&self.publication_path(sequence))?;
         ensure!(
             publication.sequence == sequence && publication.content == desired.id()?,
             "pending observer publication differs from its native journal"
@@ -296,8 +295,7 @@ impl<'a, S: DeploymentStore> ProfileDeployment<'a, S> {
             .profile
             .path
             .join(format!("gen-{}", publication.profile_generation));
-        let marker: Publication =
-            serde_json::from_slice(&fs::read(directory.join("native-deployment.json"))?)?;
+        let marker = read_publication(&directory.join("native-deployment.json"))?;
         ensure!(
             marker.sequence == publication.sequence
                 && marker.content == publication.content
@@ -321,10 +319,8 @@ impl<'a, S: DeploymentStore> ProfileDeployment<'a, S> {
             self.transactions.pending().is_none(),
             "cannot prune during pending activation"
         );
-        let marker: Publication =
-            serde_json::from_slice(&fs::read(generation.path.join("native-deployment.json"))?)?;
-        let publication: Publication =
-            serde_json::from_slice(&fs::read(self.publication_path(marker.sequence))?)?;
+        let marker = read_publication(&generation.path.join("native-deployment.json"))?;
+        let publication = read_publication(&self.publication_path(marker.sequence))?;
         ensure!(
             marker.sequence == publication.sequence
                 && marker.content == publication.content
@@ -439,10 +435,8 @@ impl<'a, S: DeploymentStore> ProfileDeployment<'a, S> {
         let Some(committed) = self.transactions.current() else {
             return Ok(());
         };
-        let publication: Publication = serde_json::from_slice(
-            &fs::read(self.publication_path(committed.sequence))
-                .context("reading committed profile publication")?,
-        )?;
+        let publication = read_publication(&self.publication_path(committed.sequence))
+            .context("reading committed profile publication")?;
         ensure!(
             publication.sequence == committed.sequence && publication.content == committed.content,
             "profile publication differs from committed deployment"
@@ -467,24 +461,21 @@ impl<'a, S: DeploymentStore> ProfileDeployment<'a, S> {
     }
 }
 
+fn read_publication(path: &std::path::Path) -> Result<Publication> {
+    const MAX_PUBLICATION_BYTES: usize = 64 * 1024;
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PUBLICATION_BYTES),
+    )
+    .with_context(|| format!("reading publication record {}", path.display()))?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("parsing publication record {}", path.display()))
+}
+
 /// Flushes staged profile entries without following their store-root symlinks.
 fn sync_tree(path: &std::path::Path) -> Result<()> {
-    for entry in fs::read_dir(path)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_dir() {
-            sync_tree(&entry.path())?;
-        } else if file_type.is_file() {
-            fs::File::open(entry.path())?.sync_all()?;
-        } else {
-            ensure!(
-                file_type.is_symlink(),
-                "staged profile contains a special file"
-            );
-        }
-    }
-    fs::File::open(path)?.sync_all()?;
-    Ok(())
+    aos_fs::tree::sync_directory_tree_with(path, true, aos_fs::tree::SymlinkPolicy::Skip)
+        .with_context(|| format!("syncing staged profile tree {}", path.display()))
 }
 
 #[cfg(test)]

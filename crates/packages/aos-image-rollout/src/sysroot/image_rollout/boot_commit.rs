@@ -159,7 +159,6 @@ fn commit(
                     "signed image verifier inputs are not canonical immutable files"
                 );
             }
-            use std::io::Read as _;
             let mut child = std::process::Command::new(executable)
                 .env_clear()
                 .arg("--pcr-public-key")
@@ -168,17 +167,19 @@ fn commit(
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::inherit())
                 .spawn()?;
-            let mut bytes = Vec::new();
-            child
+            let stdout = child
                 .stdout
                 .take()
-                .context("image verifier output is absent")?
-                .take(64 * 1024 + 1)
-                .read_to_end(&mut bytes)?;
-            ensure!(
-                child.wait()?.success() && bytes.len() <= 64 * 1024,
-                "signed image evidence verification failed"
-            );
+                .context("image verifier output is absent")?;
+            let read_result = aos_core::io::read_bounded(stdout, 64 * 1024);
+            let status = child.wait()?;
+            let bytes = match read_result {
+                Ok(bytes) if status.success() => bytes,
+                Ok(_) | Err(aos_core::io::BoundedReadError::ExceedsLimit { .. }) => {
+                    anyhow::bail!("signed image evidence verification failed");
+                }
+                Err(aos_core::io::BoundedReadError::Io(source)) => return Err(source.into()),
+            };
             let evidence: MeasuredImageEvidence = serde_json::from_slice(&bytes)?;
             ensure!(
                 evidence.toplevel == authenticated.toplevel

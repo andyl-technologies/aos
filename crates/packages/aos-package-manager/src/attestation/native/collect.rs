@@ -43,11 +43,14 @@ pub fn persist(
     let transaction_path = directory.join(".native-attestation.pending.json");
     let record_path = directory.join("gen-attestation.json");
     let mut record = collect(profile, generation, image)?;
-    let retained: Option<GenerationRecord> = match std::fs::read(&transaction_path) {
-        Ok(bytes) => Some(serde_json::from_slice(&bytes)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error).context("reading native quote transaction"),
-    };
+    const MAX_GENERATION_RECORD_BYTES: usize = 4 * 1024 * 1024;
+    let retained: Option<GenerationRecord> = aos_fs::read_regular_optional(
+        &transaction_path,
+        aos_fs::RegularReadOptions::nofollow(MAX_GENERATION_RECORD_BYTES),
+    )
+    .context("reading native quote transaction")?
+    .map(|bytes| serde_json::from_slice(&bytes))
+    .transpose()?;
     if let Some(previous) = &retained {
         record.activation_id = previous.activation_id;
     }

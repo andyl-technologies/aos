@@ -29,36 +29,131 @@ pub async fn list(
     // Load profile metadata for install/upgrade/held checks.
     let profile = Profile::open_readonly(config.scope);
     let meta_list = list_meta(&profile)?;
-    let running_sysroot = if config.scope == ProfileScope::System {
-        crate::sysroot_info::running_image_generation()
-            .ok()
-            .map(|generation| (generation.package_name, generation.version))
-    } else {
-        None
+    let context = ListContext::load(config, &meta_list)?;
+    let filters = ListFilters {
+        installed_only,
+        upgradable_only,
+        held_only,
+        registry_filter,
     };
 
-    // Installed state belongs to the registry that supplied the package. The
-    // same package name can exist in multiple registries with different store
-    // paths, versions, and priority.
-    let installed_by_source_map = installed_by_source(&meta_list);
+    let (mut entries, listed_installed_sources) =
+        collect_registry_list_entries(config, &registries, &context, &filters);
 
-    // Pre-load sysroot references and registry lookup for sysroot-lock checks.
-    let sysroot_info_for_lock = sysroot_lock::get_sysroot_references(config)?;
-    let registry_lookup = if sysroot_info_for_lock.is_some() {
-        sysroot_lock::build_registry_lookup(config)?
-    } else {
-        HashMap::new()
-    };
+    if (installed_only || held_only) && !upgradable_only {
+        append_unavailable_installed_entries(
+            &meta_list,
+            &listed_installed_sources,
+            &filters,
+            &mut entries,
+        );
+    }
 
-    // Collect entries: (name, registry_name, version, status).
-    let mut entries: Vec<(String, String, String, String)> = Vec::new();
+    // Sort by name while preserving registry priority order for duplicate
+    // names, because entries were collected from RegistrySet in priority order.
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+    // The default available-package view deduplicates duplicate names by
+    // priority. Filtered views are state-oriented and should not hide an
+    // installed or upgradable package from a lower-priority registry.
+    if !installed_only && !upgradable_only && !held_only {
+        entries.dedup_by(|b, a| a.name == b.name);
+    }
+
+    render_list_entries(&entries, printer);
+    Ok(())
+}
+
+struct ListEntry {
+    name: String,
+    registry: String,
+    version: String,
+    status: String,
+}
+
+struct ListFilters<'a> {
+    installed_only: bool,
+    upgradable_only: bool,
+    held_only: bool,
+    registry_filter: Option<&'a str>,
+}
+
+struct ListContext<'a> {
+    installed_by_source_map:
+        HashMap<(String, String), &'a aos_deployment_format::inventory::InstalledPackageRecord>,
+    running_sysroot: Option<(String, String)>,
+    sysroot_info_for_lock: Option<(Vec<String>, String, String)>,
+    registry_lookup: HashMap<String, (String, String, String)>,
+}
+
+impl<'a> ListContext<'a> {
+    fn load(
+        config: &ApmConfig,
+        meta_list: &'a [aos_deployment_format::inventory::InstalledPackageRecord],
+    ) -> Result<Self> {
+        let running_sysroot = if config.scope == ProfileScope::System {
+            crate::sysroot_info::running_image_generation()
+                .ok()
+                .map(|generation| (generation.package_name, generation.version))
+        } else {
+            None
+        };
+
+        // Installed state belongs to the registry that supplied the package. The
+        // same package name can exist in multiple registries with different store
+        // paths, versions, and priority.
+        let installed_by_source_map = installed_by_source(meta_list);
+
+        // Pre-load sysroot references and registry lookup for sysroot-lock checks.
+        let sysroot_info_for_lock = sysroot_lock::get_sysroot_references(config)?;
+        let registry_lookup = if sysroot_info_for_lock.is_some() {
+            sysroot_lock::build_registry_lookup(config)?
+        } else {
+            HashMap::new()
+        };
+
+        Ok(Self {
+            installed_by_source_map,
+            running_sysroot,
+            sysroot_info_for_lock,
+            registry_lookup,
+        })
+    }
+
+    fn lock_violation_names(&self, meta: &PackageMeta) -> Vec<String> {
+        let Some((ref sysroot_refs, _, _)) = self.sysroot_info_for_lock else {
+            return Vec::new();
+        };
+        let pkg_refs: Vec<String> = meta
+            .references
+            .iter()
+            .cloned()
+            .chain(std::iter::once(
+                store_path_hash(&meta.store_path).to_string(),
+            ))
+            .collect();
+        sysroot_lock::check_sysroot_lock(sysroot_refs, &pkg_refs, &self.registry_lookup)
+            .into_iter()
+            .map(|v| v.name)
+            .collect()
+    }
+}
+
+fn collect_registry_list_entries(
+    config: &ApmConfig,
+    registries: &RegistrySet,
+    context: &ListContext<'_>,
+    filters: &ListFilters<'_>,
+) -> (Vec<ListEntry>, HashSet<(String, String)>) {
+    let mut entries = Vec::new();
     let mut listed_installed_sources: HashSet<(String, String)> = HashSet::new();
 
     for reg in registries.registries() {
-        if let Some(filter) = registry_filter
-            && reg.config.name != filter {
-                continue;
-            }
+        if let Some(filter) = filters.registry_filter
+            && reg.config.name != filter
+        {
+            continue;
+        }
 
         let mut names: Vec<&str> = reg.names();
         names.sort();
@@ -67,174 +162,189 @@ pub async fn list(
             let Some(meta) = reg.get(name) else {
                 continue;
             };
-
-            let installed = installed_by_source_map
-                .get(&(name.to_string(), reg.config.name.clone()))
-                .copied();
-            let running_sysroot_version =
-                matching_running_sysroot_version(running_sysroot.as_ref(), name, meta);
-            let is_installed = installed.is_some() || running_sysroot_version.is_some();
-            if is_installed {
-                listed_installed_sources.insert((name.to_string(), reg.config.name.clone()));
+            if let Some(entry) = evaluate_registry_package(
+                config,
+                &reg.config.name,
+                name,
+                meta,
+                context,
+                filters,
+                &mut listed_installed_sources,
+            ) {
+                entries.push(entry);
             }
-
-            // Determine held status.
-            let is_held = installed
-                .and_then(|m| m.apm.as_ref())
-                .is_some_and(|a| a.held);
-
-            // Determine upgradable: installed but registry has different store path hash.
-            let is_upgradable = installed.map_or_else(
-                || running_sysroot_version.is_some_and(|version| version != &meta.version),
-                |installed| is_upgradable_installed_root(installed, meta),
-            );
-
-            // Apply filters.
-            if installed_only && !is_installed {
-                continue;
-            }
-            if upgradable_only && !is_upgradable {
-                continue;
-            }
-            if held_only && !is_held {
-                continue;
-            }
-
-            // Check sysroot containment for non-installed packages.
-            let sysroot_info = if !is_installed && installed_only {
-                crate::sysroot_info::check_sysroot_containment(meta, config)
-            } else {
-                None
-            };
-
-            // Check sysroot-lock violations for installed explicit packages.
-            let lock_violation_names: Vec<String> = if is_installed {
-                if let Some((ref sysroot_refs, _, _)) = sysroot_info_for_lock {
-                    let pkg_refs: Vec<String> = meta
-                        .references
-                        .iter()
-                        .cloned()
-                        .chain(std::iter::once(
-                            store_path_hash(&meta.store_path).to_string(),
-                        ))
-                        .collect();
-                    let violations =
-                        sysroot_lock::check_sysroot_lock(sysroot_refs, &pkg_refs, &registry_lookup);
-                    violations.iter().map(|v| v.name.clone()).collect()
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-
-            // Build status string.
-            let status = if let Some((sys_name, sys_ver)) = &sysroot_info {
-                format!("via {} {}", sys_name, sys_ver)
-            } else {
-                let mut base = build_status_string(
-                    is_installed,
-                    is_upgradable,
-                    is_held,
-                    if is_upgradable {
-                        Some(&meta.version)
-                    } else {
-                        None
-                    },
-                );
-                if !lock_violation_names.is_empty() {
-                    if !base.is_empty() {
-                        base.push_str(", ");
-                    }
-                    base.push_str(&format!(
-                        "sysroot-locked: {}",
-                        lock_violation_names.join(", "),
-                    ));
-                }
-                base
-            };
-
-            let display_version = installed
-                .and_then(|installed| installed.apm.as_ref().map(|apm| apm.version.clone()))
-                .or_else(|| running_sysroot_version.cloned())
-                .unwrap_or_else(|| meta.version.clone());
-
-            entries.push((
-                name.to_string(),
-                reg.config.name.clone(),
-                display_version,
-                status,
-            ));
         }
     }
 
-    if (installed_only || held_only) && !upgradable_only {
-        for meta in &meta_list {
-            let Some(apm) = meta.apm.as_ref() else {
-                continue;
-            };
-            if let Some(filter) = registry_filter
-                && apm.registry != filter {
-                    continue;
-                }
-            if held_only && !apm.held {
-                continue;
-            }
-            if listed_installed_sources.contains(&(apm.name.clone(), apm.registry.clone())) {
-                continue;
-            }
+    (entries, listed_installed_sources)
+}
 
-            let mut status = build_status_string(true, false, apm.held, None);
-            if !status.is_empty() {
-                status.push(',');
-            }
-            status.push_str("unavailable");
+fn evaluate_registry_package(
+    config: &ApmConfig,
+    registry_name: &str,
+    name: &str,
+    meta: &PackageMeta,
+    context: &ListContext<'_>,
+    filters: &ListFilters<'_>,
+    listed_installed_sources: &mut HashSet<(String, String)>,
+) -> Option<ListEntry> {
+    let installed = context
+        .installed_by_source_map
+        .get(&(name.to_string(), registry_name.to_string()))
+        .copied();
+    let running_sysroot_version =
+        matching_running_sysroot_version(context.running_sysroot.as_ref(), name, meta);
+    let is_installed = installed.is_some() || running_sysroot_version.is_some();
+    if is_installed {
+        listed_installed_sources.insert((name.to_string(), registry_name.to_string()));
+    }
 
-            entries.push((
-                apm.name.clone(),
-                apm.registry.clone(),
-                apm.version.clone(),
-                status,
-            ));
+    let is_held = installed
+        .and_then(|m| m.apm.as_ref())
+        .is_some_and(|a| a.held);
+    let is_upgradable = installed.map_or_else(
+        || running_sysroot_version.is_some_and(|version| version != &meta.version),
+        |installed| is_upgradable_installed_root(installed, meta),
+    );
+
+    if (filters.installed_only && !is_installed)
+        || (filters.upgradable_only && !is_upgradable)
+        || (filters.held_only && !is_held)
+    {
+        return None;
+    }
+
+    let sysroot_info = if !is_installed && filters.installed_only {
+        crate::sysroot_info::check_sysroot_containment(meta, config)
+    } else {
+        None
+    };
+
+    let status = format_package_status(
+        is_installed,
+        is_upgradable,
+        is_held,
+        meta,
+        sysroot_info.as_ref(),
+        if is_installed {
+            context.lock_violation_names(meta)
+        } else {
+            Vec::new()
+        },
+    );
+    let display_version = installed
+        .and_then(|installed| installed.apm.as_ref().map(|apm| apm.version.clone()))
+        .or_else(|| running_sysroot_version.cloned())
+        .unwrap_or_else(|| meta.version.clone());
+
+    Some(ListEntry {
+        name: name.to_string(),
+        registry: registry_name.to_string(),
+        version: display_version,
+        status,
+    })
+}
+
+fn format_package_status(
+    is_installed: bool,
+    is_upgradable: bool,
+    is_held: bool,
+    meta: &PackageMeta,
+    sysroot_info: Option<&(String, String)>,
+    lock_violation_names: Vec<String>,
+) -> String {
+    if let Some((sys_name, sys_ver)) = sysroot_info {
+        return format!("via {sys_name} {sys_ver}");
+    }
+
+    let mut base = build_status_string(
+        is_installed,
+        is_upgradable,
+        is_held,
+        if is_upgradable {
+            Some(&meta.version)
+        } else {
+            None
+        },
+    );
+    if !lock_violation_names.is_empty() {
+        if !base.is_empty() {
+            base.push_str(", ");
         }
+        base.push_str(&format!(
+            "sysroot-locked: {}",
+            lock_violation_names.join(", "),
+        ));
     }
+    base
+}
 
-    // Sort by name while preserving registry priority order for duplicate
-    // names, because entries were collected from RegistrySet in priority order.
-    entries.sort_by(|a, b| a.0.cmp(&b.0));
+fn append_unavailable_installed_entries(
+    meta_list: &[aos_deployment_format::inventory::InstalledPackageRecord],
+    listed_installed_sources: &HashSet<(String, String)>,
+    filters: &ListFilters<'_>,
+    entries: &mut Vec<ListEntry>,
+) {
+    for meta in meta_list {
+        let Some(apm) = meta.apm.as_ref() else {
+            continue;
+        };
+        if let Some(filter) = filters.registry_filter
+            && apm.registry != filter
+        {
+            continue;
+        }
+        if filters.held_only && !apm.held {
+            continue;
+        }
+        if listed_installed_sources.contains(&(apm.name.clone(), apm.registry.clone())) {
+            continue;
+        }
 
-    // The default available-package view deduplicates duplicate names by
-    // priority. Filtered views are state-oriented and should not hide an
-    // installed or upgradable package from a lower-priority registry.
-    if !installed_only && !upgradable_only && !held_only {
-        entries.dedup_by(|b, a| a.0 == b.0);
+        let mut status = build_status_string(true, false, apm.held, None);
+        if !status.is_empty() {
+            status.push(',');
+        }
+        status.push_str("unavailable");
+
+        entries.push(ListEntry {
+            name: apm.name.clone(),
+            registry: apm.registry.clone(),
+            version: apm.version.clone(),
+            status,
+        });
     }
+}
 
-    // Output.
+fn render_list_entries(entries: &[ListEntry], printer: &Printer) {
     if printer.mode() == OutputMode::Json {
         let json_entries: Vec<serde_json::Value> = entries
             .iter()
-            .map(|(name, registry, version, status)| {
+            .map(|entry| {
                 serde_json::json!({
-                    "name": name,
-                    "registry": registry,
-                    "version": version,
-                    "status": status,
+                    "name": entry.name,
+                    "registry": entry.registry,
+                    "version": entry.version,
+                    "status": entry.status,
                 })
             })
             .collect();
         printer.json(&serde_json::json!(json_entries));
     } else {
-        for (name, registry, version, status) in &entries {
-            if status.is_empty() {
-                printer.plain(&format!("{name}/{registry} {version}"));
+        for entry in entries {
+            if entry.status.is_empty() {
+                printer.plain(&format!(
+                    "{}/{} {}",
+                    entry.name, entry.registry, entry.version
+                ));
             } else {
-                printer.plain(&format!("{name}/{registry} {version} [{status}]"));
+                printer.plain(&format!(
+                    "{}/{} {} [{}]",
+                    entry.name, entry.registry, entry.version, entry.status
+                ));
             }
         }
     }
-
-    Ok(())
 }
 
 /// List installed packages whose source registry is no longer configured.
@@ -485,4 +595,3 @@ pub(super) fn build_status_string(
 }
 
 // Tests
-

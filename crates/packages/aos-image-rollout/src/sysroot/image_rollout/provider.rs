@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::{Component, Path};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,12 +67,13 @@ struct Receipt {
 pub fn run_from_process() -> Result<()> {
     let arguments: Vec<_> = std::env::args().skip(1).collect();
     ensure!(arguments.len() == 1, "expected apply, remove, or observe");
-    let mut bytes = Vec::new();
-    io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 1024 * 1024,
-        "rollout invocation exceeds its bound"
-    );
+    let bytes =
+        aos_core::io::read_bounded(io::stdin(), 1024 * 1024).map_err(|error| match error {
+            aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("rollout invocation exceeds its bound")
+            }
+            aos_core::io::BoundedReadError::Io(source) => source.into(),
+        })?;
     let invocation: Invocation = serde_json::from_slice(&bytes)?;
     let input: Input = serde_json::from_value(invocation.input.clone())?;
     validate_operation(&input, &invocation.effect.identity)?;
@@ -596,18 +597,16 @@ fn platform(input: &Input, operation: &str, entry: Option<&str>) -> Result<Value
         child.stdin.take().context("platform stdin is absent")?,
         &json!({"rollout":input.rollout,"entry":entry}),
     )?;
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("platform stdout is absent")?
-        .take(64 * 1024 + 1)
-        .read_to_end(&mut output)?;
+    let stdout = child.stdout.take().context("platform stdout is absent")?;
+    let read_result = aos_core::io::read_bounded(stdout, 64 * 1024);
     let status = child.wait()?;
-    ensure!(
-        status.success() && output.len() <= 64 * 1024,
-        "boot platform operation failed or exceeded its output bound"
-    );
+    let output = match read_result {
+        Ok(bytes) if status.success() => bytes,
+        Ok(_) | Err(aos_core::io::BoundedReadError::ExceedsLimit { .. }) => {
+            anyhow::bail!("boot platform operation failed or exceeded its output bound");
+        }
+        Err(aos_core::io::BoundedReadError::Io(source)) => return Err(source.into()),
+    };
     serde_json::from_slice(&output).context("decoding boot platform operation result")
 }
 

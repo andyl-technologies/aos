@@ -3,7 +3,6 @@
 //! These entry points append ordinary package configuration to the retained
 //! native profile descriptor. They never submit a caller-authored effect graph.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -148,12 +147,14 @@ pub(crate) fn submit_image_selection(
     let staging = tempfile::tempdir()?;
     let json = serde_json::to_string(&serde_json::json!({"rollout":request,"qualified":qualified,
         "restart":matches!(mode, SystemTransitionMode::Reboot)}))?;
-    fs::write(
-        source.path().join("image-selection.nix"),
-        format!(
-            "{{ ... }}: {{ aos.imageRollout.requests = [ (builtins.fromJSON {}) ]; }}\n",
-            aos_deployment::nix::nix_string(&json)
-        ),
+    let module = format!(
+        "{{ ... }}: {{ aos.imageRollout.requests = [ (builtins.fromJSON {}) ]; }}\n",
+        aos_deployment::nix::nix_string(&json)
+    );
+    aos_fs::write_atomic(
+        &source.path().join("image-selection.nix"),
+        module.as_bytes(),
+        aos_fs::AtomicWriteOptions::new(),
     )?;
     let snapshot =
         aos_package_manager::runtime_modules::snapshot(source.path(), staging.path(), true)?;

@@ -27,11 +27,9 @@ use super::output::{InstallResultSummary, install_result_json, print_summary};
 use super::provenance::verify_install_provenance_from_cache_with_policy;
 use super::{InstallOptions, InstallPlanOutcome, PlannedInstall};
 
-pub(crate) use closures::{
-    InstalledFlags, copy_roots_except_hashes, installed_flags_by_name,
-};
 #[cfg(test)]
 pub(super) use closures::obsolete_installed_hashes;
+pub(crate) use closures::{InstalledFlags, copy_roots_except_hashes, installed_flags_by_name};
 pub(super) use closures::{
     ensure_narinfo_references_present, ensure_reinstall_targets_installed,
     ensure_skipped_dependencies_present, installed_flags_by_hash,
@@ -63,17 +61,8 @@ pub(super) async fn plan_install(
     options: &InstallOptions<'_>,
     printer: &Printer,
 ) -> Result<InstallPlanOutcome> {
-    let json_mode = printer.mode() == OutputMode::Json;
     if packages.is_empty() {
-        if json_mode {
-            printer.json(&serde_json::json!({
-                "action": if options.reinstall { "reinstall" } else { "install" },
-                "status": "no_packages",
-                "requested": [],
-            }));
-        } else {
-            printer.info("No packages specified.");
-        }
+        emit_no_packages(options, printer);
         return Ok(InstallPlanOutcome::EarlyReturn);
     }
 
@@ -95,12 +84,119 @@ pub(super) async fn plan_install(
     }
 
     printer.step(2, 7, "Resolving dependencies...");
+    let Some(closures) =
+        resolve_and_verify_closures(config, packages, options, &registries, &installed, printer)
+            .await?
+    else {
+        return Ok(InstallPlanOutcome::EarlyReturn);
+    };
+
+    let all_metas = collect_unique_metas(&closures);
+    for meta in &all_metas {
+        ensure!(
+            meta.deployment.is_some(),
+            "package {}@{} has no native deployment envelope",
+            meta.name,
+            meta.version
+        );
+    }
+    let secondary_artifacts = collect_secondary_artifacts(&closures)?;
+    let store_paths = collect_required_store_paths(&all_metas, &secondary_artifacts);
+    let temporary_roots = retain_temporary_roots(options, &store_paths)?;
+    let missing = if options.reinstall {
+        Vec::new()
+    } else {
+        filter_missing(&store_paths).await?
+    };
+
+    if !options.reinstall
+        && missing.is_empty()
+        && requested_closures_already_installed(&closures, &installed)
+    {
+        verify_and_report_already_installed(
+            &inspect_profile,
+            packages,
+            &closures,
+            options,
+            printer,
+        )?;
+        return Ok(InstallPlanOutcome::EarlyReturn);
+    }
+
+    enforce_sysroot_lock(config, &closures, options.ignore_lock)?;
+
+    let (trust_roots_owned, engine, resolved) = prepare_trust_and_downloads(
+        &DownloadPlanInputs {
+            config,
+            registries: &registries,
+            closures: &closures,
+            all_metas: &all_metas,
+            secondary_artifacts: &secondary_artifacts,
+            missing: &missing,
+            options,
+        },
+        printer,
+    )
+    .await?;
+
+    print_summary(
+        &closures,
+        packages,
+        &resolved,
+        &all_metas,
+        options.reinstall,
+        options.download_only,
+        printer,
+    );
+
+    if options.dry_run {
+        emit_dry_run_plan(packages, &closures, options, &resolved, printer);
+        return Ok(InstallPlanOutcome::EarlyReturn);
+    }
+
+    if !options.yes && !config.settings.assume_yes {
+        crate::confirm::confirm()?;
+    }
+
+    Ok(InstallPlanOutcome::Ready(Box::new(PlannedInstall {
+        registries,
+        _profile_guard: profile_guard,
+        installed,
+        closures,
+        secondary_artifacts,
+        temporary_roots,
+        trust_roots: trust_roots_owned,
+        engine,
+        resolved,
+    })))
+}
+
+fn emit_no_packages(options: &InstallOptions<'_>, printer: &Printer) {
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "action": if options.reinstall { "reinstall" } else { "install" },
+            "status": "no_packages",
+            "requested": [],
+        }));
+    } else {
+        printer.info("No packages specified.");
+    }
+}
+
+async fn resolve_and_verify_closures(
+    config: &ApmConfig,
+    packages: &[String],
+    options: &InstallOptions<'_>,
+    registries: &RegistrySet,
+    installed: &[aos_deployment_format::inventory::InstalledPackageRecord],
+    printer: &Printer,
+) -> Result<Option<Vec<ResolvedClosure>>> {
     let mut closures = resolve_install_closures(
-        &registries,
+        registries,
         packages,
         options.registry_filter,
         options.reinstall && options.registry_filter.is_none(),
-        &installed,
+        installed,
     )?;
     // Images have boot and authentication invariants that runtime profiles cannot satisfy.
     if let Some(closure) = closures.iter().find(|closure| closure.root.sysroot) {
@@ -117,6 +213,7 @@ pub(super) async fn plan_install(
     }
     verify_install_provenance_from_cache_with_policy(config, &closures)?;
 
+    let json_mode = printer.mode() == OutputMode::Json;
     // Base-provided roots need no profile entry, but must not skip other requested packages.
     let provided = partition_base_provided_closures(&mut closures, |closure| {
         let (name, version) =
@@ -139,77 +236,97 @@ pub(super) async fn plan_install(
                 "sysroot": { "name": name, "version": version },
             }));
         }
-        return Ok(InstallPlanOutcome::EarlyReturn);
+        return Ok(None);
     }
 
-    let all_metas = collect_unique_metas(&closures);
-    for meta in &all_metas {
-        ensure!(
-            meta.deployment.is_some(),
-            "package {}@{} has no native deployment envelope",
-            meta.name,
-            meta.version
-        );
-    }
-    let secondary_artifacts = collect_secondary_artifacts(&closures)?;
+    Ok(Some(closures))
+}
+
+fn collect_required_store_paths(
+    all_metas: &[&PackageMeta],
+    secondary_artifacts: &[SecondaryArtifactDownload],
+) -> Vec<String> {
     let mut store_paths: Vec<String> = all_metas.iter().map(|m| m.store_path.clone()).collect();
     store_paths.extend(
         secondary_artifacts
             .iter()
             .map(|artifact| artifact.store_path.clone()),
     );
-    let temporary_roots = if !options.dry_run && !options.download_only {
-        let mut lease = aos_deployment::store::temp_roots::TemporaryRoots::open(
-            &crate::install::native::packaged_path("AOS_NIX_STORE")?,
-            &Default::default(),
-        )?;
-        lease.retain(store_paths.iter().cloned(), &Default::default())?;
-        Some(lease)
-    } else {
-        None
-    };
-    let missing = if options.reinstall {
-        Vec::new()
-    } else {
-        filter_missing(&store_paths).await?
-    };
-    if !options.reinstall
-        && missing.is_empty()
-        && requested_closures_already_installed(&closures, &installed)
-    {
-        let committed =
-            crate::profile::deployment::current_committed_generation(&inspect_profile.path)?
-                .context("installed packages have no committed native profile generation")?;
-        ensure!(
-            inspect_profile
-                .current_generation()?
-                .is_some_and(|generation| generation.number == committed),
-            "installed package pointer differs from committed native profile generation"
-        );
-        if json_mode {
-            printer.json(&install_result_json(&InstallResultSummary {
-                status: "current",
-                packages,
-                closures: &closures,
-                options,
-                dry_run: false,
-                resolved_downloads: &[],
-                downloaded: 0,
-                imported: 0,
-                generation: None,
-            }));
-        }
-        printer.info("All requested packages are already installed. No changes made.");
-        return Ok(InstallPlanOutcome::EarlyReturn);
+    store_paths
+}
+
+fn retain_temporary_roots(
+    options: &InstallOptions<'_>,
+    store_paths: &[String],
+) -> Result<Option<aos_deployment::store::temp_roots::TemporaryRoots>> {
+    if options.dry_run || options.download_only {
+        return Ok(None);
     }
+    let mut lease = aos_deployment::store::temp_roots::TemporaryRoots::open(
+        &crate::install::native::packaged_path("AOS_NIX_STORE")?,
+        &Default::default(),
+    )?;
+    lease.retain(store_paths.iter().cloned(), &Default::default())?;
+    Ok(Some(lease))
+}
 
-    enforce_sysroot_lock(config, &closures, options.ignore_lock)?;
+fn verify_and_report_already_installed(
+    inspect_profile: &Profile,
+    packages: &[String],
+    closures: &[ResolvedClosure],
+    options: &InstallOptions<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let committed =
+        crate::profile::deployment::current_committed_generation(&inspect_profile.path)?
+            .context("installed packages have no committed native profile generation")?;
+    ensure!(
+        inspect_profile
+            .current_generation()?
+            .is_some_and(|generation| generation.number == committed),
+        "installed package pointer differs from committed native profile generation"
+    );
+    if printer.mode() == OutputMode::Json {
+        printer.json(&install_result_json(&InstallResultSummary {
+            status: "current",
+            packages,
+            closures,
+            options,
+            dry_run: false,
+            resolved_downloads: &[],
+            downloaded: 0,
+            imported: 0,
+            generation: None,
+        }));
+    }
+    printer.info("All requested packages are already installed. No changes made.");
+    Ok(())
+}
 
-    let to_download: Vec<&PackageMeta> = if options.reinstall {
-        all_metas.clone()
+struct DownloadPlanInputs<'a> {
+    config: &'a ApmConfig,
+    registries: &'a RegistrySet,
+    closures: &'a [ResolvedClosure],
+    all_metas: &'a [&'a PackageMeta],
+    secondary_artifacts: &'a [SecondaryArtifactDownload],
+    missing: &'a [String],
+    options: &'a InstallOptions<'a>,
+}
+
+async fn prepare_trust_and_downloads(
+    inputs: &DownloadPlanInputs<'_>,
+    printer: &Printer,
+) -> Result<(
+    Vec<(String, String)>,
+    std::sync::Arc<aos_transfer::TransferEngine>,
+    Vec<ResolvedDownload>,
+)> {
+    let to_download: Vec<&PackageMeta> = if inputs.options.reinstall {
+        inputs.all_metas.to_vec()
     } else {
-        let missing_set: HashSet<&str> = missing.iter().map(|s| s.as_str()).collect();
-        all_metas
+        let missing_set: HashSet<&str> = inputs.missing.iter().map(|s| s.as_str()).collect();
+        inputs
+            .all_metas
             .iter()
             .filter(|m| missing_set.contains(m.store_path.as_str()))
             .copied()
@@ -220,7 +337,8 @@ pub(super) async fn plan_install(
     // each root (every reachable member, including anonymous non-package store
     // paths), so a stripped or partial graph fails loudly and every byte that
     // gets imported is enforced - not just the resolved packages.
-    let trust_roots: Vec<(&str, &str)> = closures
+    let trust_roots: Vec<(&str, &str)> = inputs
+        .closures
         .iter()
         .map(|closure| {
             (
@@ -229,7 +347,8 @@ pub(super) async fn plan_install(
             )
         })
         .chain(
-            secondary_artifacts
+            inputs
+                .secondary_artifacts
                 .iter()
                 .filter(|artifact| artifact.trust_graph_root)
                 .map(|artifact| {
@@ -240,26 +359,26 @@ pub(super) async fn plan_install(
                 }),
         )
         .collect();
-    let trust_ctx = registries.trust_context_for_roots(&trust_roots);
+    let trust_ctx = inputs.registries.trust_context_for_roots(&trust_roots);
     trust_ctx.enforce_totality()?;
 
-    let mut requests = build_download_requests(&closures, &to_download, config)?;
+    let mut requests = build_download_requests(inputs.closures, &to_download, inputs.config)?;
     requests.extend(build_secondary_artifact_download_requests(
-        &registries,
-        &secondary_artifacts,
-        &missing,
-        options.reinstall,
-        config,
+        inputs.registries,
+        inputs.secondary_artifacts,
+        inputs.missing,
+        inputs.options.reinstall,
+        inputs.config,
     )?);
     dedupe_download_requests(&mut requests);
     let engine = std::sync::Arc::new(default_engine());
     let resolved: Vec<ResolvedDownload> = if requests.is_empty() {
         Vec::new()
-    } else if options.no_deps {
+    } else if inputs.options.no_deps {
         let resolved = fetch_narinfos(
             std::sync::Arc::clone(&engine),
             &requests,
-            config.settings.parallel_downloads,
+            inputs.config.settings.parallel_downloads,
             printer,
         )
         .await?;
@@ -269,61 +388,41 @@ pub(super) async fn plan_install(
         fetch_narinfo_closure_for_trust(
             std::sync::Arc::clone(&engine),
             &requests,
-            config.settings.parallel_downloads,
+            inputs.config.settings.parallel_downloads,
             printer,
             &trust_ctx,
         )
         .await?
     };
 
-    print_summary(
-        &closures,
-        packages,
-        &resolved,
-        &all_metas,
-        options.reinstall,
-        options.download_only,
-        printer,
-    );
-
-    if options.dry_run {
-        if json_mode {
-            printer.json(&install_result_json(&InstallResultSummary {
-                status: "planned",
-                packages,
-                closures: &closures,
-                options,
-                dry_run: true,
-                resolved_downloads: &resolved,
-                downloaded: 0,
-                imported: 0,
-                generation: None,
-            }));
-        }
-        printer.info("Dry run -- no changes made.");
-        return Ok(InstallPlanOutcome::EarlyReturn);
-    }
-
-    if !options.yes && !config.settings.assume_yes {
-        crate::confirm::confirm()?;
-    }
-
     let trust_roots_owned: Vec<(String, String)> = trust_roots
         .iter()
         .map(|(registry, hash)| ((*registry).to_string(), (*hash).to_string()))
         .collect();
+    Ok((trust_roots_owned, engine, resolved))
+}
 
-    Ok(InstallPlanOutcome::Ready(Box::new(PlannedInstall {
-        registries,
-        _profile_guard: profile_guard,
-        installed,
-        closures,
-        secondary_artifacts,
-        temporary_roots,
-        trust_roots: trust_roots_owned,
-        engine,
-        resolved,
-    })))
+fn emit_dry_run_plan(
+    packages: &[String],
+    closures: &[ResolvedClosure],
+    options: &InstallOptions<'_>,
+    resolved: &[ResolvedDownload],
+    printer: &Printer,
+) {
+    if printer.mode() == OutputMode::Json {
+        printer.json(&install_result_json(&InstallResultSummary {
+            status: "planned",
+            packages,
+            closures,
+            options,
+            dry_run: true,
+            resolved_downloads: resolved,
+            downloaded: 0,
+            imported: 0,
+            generation: None,
+        }));
+    }
+    printer.info("Dry run -- no changes made.");
 }
 
 fn enforce_sysroot_lock(

@@ -17,9 +17,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail, ensure};
-use tokio::process::Command;
 
 use aos_nar::export::ExportTrailer;
 use aos_nar::info::{self as narinfo, NarInfo};
@@ -330,19 +330,23 @@ fn parse_import_output(stdout: &str) -> Result<String> {
 /// Returns an error if `nix-store` cannot be spawned. A non-zero exit for a
 /// path is not an error -- it marks the path as missing.
 pub async fn filter_missing(store_paths: &[String]) -> Result<Vec<String>> {
+    const CHECK_VALIDITY_TIMEOUT: Duration = Duration::from_secs(60);
     let mut missing = Vec::new();
 
     for path in store_paths {
-        let status = Command::new("nix-store")
-            .envs(aos_management_nix_env())
-            .args(["--check-validity", path])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .await
-            .with_context(|| format!("running nix-store --check-validity {path}"))?;
+        let limits = aos_proc::CommandLimits::new()
+            .timeout(CHECK_VALIDITY_TIMEOUT)
+            .max_stdout_bytes(4096)
+            .max_stderr_bytes(4096);
+        let output = run_nix_bounded(
+            "nix-store",
+            vec!["--check-validity".to_owned(), path.clone()],
+            limits,
+            format!("running nix-store --check-validity {path}"),
+        )
+        .await?;
 
-        if !status.success() {
+        if !output.status.success() {
             missing.push(path.clone());
         }
     }

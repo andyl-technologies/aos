@@ -21,7 +21,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, DirBuilder, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -196,10 +196,15 @@ fn generation_measurement_recovery(
     root: &Path,
     expected: &MeasurementEvent,
 ) -> Result<GenerationMeasurementRecovery> {
+    const MAX_EVENT_LOG_BYTES: usize = 64 * 1024 * 1024;
+
     let path = rooted_absolute_path(root, Path::new("/").join(AOS_PACKAGE_CEL_REL).as_path())?;
-    let log = match fs::read_to_string(&path) {
+    let log = match aos_fs::read_regular_to_string(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_EVENT_LOG_BYTES),
+    ) {
         Ok(log) => log,
-        Err(error) if error.kind() == ErrorKind::NotFound => String::new(),
+        Err(error) if error.is_not_found() => String::new(),
         Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
     };
     let mut pcr = [0_u8; 32];
