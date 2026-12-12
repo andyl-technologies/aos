@@ -1,0 +1,48 @@
+{
+  "parentSpec": {
+    "version": 1,
+    "name": "parent-priv",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 2048,
+      "disk": 10737418240
+    },
+    "network": {
+      "dns": false,
+      "allow": [],
+      "publish": []
+    }
+  },
+  "parentNesting": {
+    "maxDepth": 1,
+    "maxChildren": 2,
+    "diskPool": 4294967296
+  },
+  "parentDomain": "private/team-a",
+  "activeChildren": 0,
+  "usedDisk": 0,
+  "childSpec": {
+    "version": 1,
+    "name": "leaf-pub",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 536870912,
+      "cpu": 100,
+      "tasks": 512,
+      "disk": 1073741824
+    },
+    "network": {
+      "dns": false,
+      "allow": [],
+      "publish": []
+    }
+  },
+  "childNesting": {
+    "maxDepth": 0,
+    "maxChildren": 0,
+    "diskPool": 0
+  },
+  "childDomain": "public"
+}

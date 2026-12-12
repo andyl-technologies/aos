@@ -22,6 +22,7 @@
 //! - [`configure_net`]: `configure`, `allow`, `deny`, and `aos-sbx-net` firewall helpers.
 
 mod activation;
+mod child_listeners;
 mod config_modules;
 mod configure_net;
 mod context;
@@ -54,7 +55,7 @@ use crate::state::load_host_policy;
 use crate::sys::peer_cred;
 use crate::systemd::SystemdClient;
 
-use context::{AuditLogger, RequestCtx};
+use context::{AuditLogger, CallerOrigin, RequestCtx};
 pub use identity::{
     ResolvedGuestIdentity, resolve_guest_identity_from_root, select_login_shell_argv,
 };
@@ -261,6 +262,174 @@ async fn handle_connection(
     }
 
     let ctx = RequestCtx::new(config, &policy, cred, peer, peer_home, systemd, &raw_req);
+    dispatch_request(&ctx, request, &mut stream).await
+}
+
+/// Handles one RPC connection arriving on a per-sandbox attenuated socket
+/// (`/run/aos-sandbox/<parent_id>/child.sock`, bind-mounted at `/run/host/sandbox.sock`
+/// inside `parent_id`).
+///
+/// Enforces:
+/// - Caller identity is bound unforgeably to `parent_id` (never guest claims).
+/// - `Create` forces `child.spec.nesting.parent = Some(parent_id)` and checks
+///   [`aos_sandbox_core::nesting::check_child_attenuated`] (monotonic depth,
+///   active child count, disk pool budget, memory/CPU/tasks, network, domain,
+///   and zero host-authority surfaces).
+/// - Targeted operations are restricted strictly to `subtree_descendants(parent_id)`.
+pub(crate) async fn handle_connection_from_sandbox(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    parent_id: u64,
+    mut stream: UnixStream,
+) -> Result<(), String> {
+    use std::collections::BTreeMap;
+
+    use aos_sandbox_core::nesting::{check_child_attenuated, is_strict_ancestor};
+    use aos_sandbox_core::spec::parse_terrane_base;
+
+    use crate::state::{list_sandboxes, load_sandbox};
+    use crate::sys::lookup_user;
+
+    let cred = peer_cred(stream.as_fd()).map_err(|e| format!("SO_PEERCRED: {e}"))?;
+    let raw_req = match read_json_frame(&mut stream) {
+        Ok(val) => val,
+        Err(FrameError::TooLarge(_)) | Err(FrameError::Eof) => return Ok(()),
+        Err(_) => {
+            let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "invalid"}));
+            return Ok(());
+        }
+    };
+    let policy = match load_host_policy(Some(&config.policy_path)) {
+        Ok(pol) => pol,
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut stream,
+                &json!({"version": 1, "result": "unavailable", "message": err.to_string()}),
+            );
+            return Ok(());
+        }
+    };
+    let Some(parent) = load_sandbox(parent_id).ok().flatten() else {
+        let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "denied"}));
+        return Ok(());
+    };
+    if parent.spec.nesting.max_depth == 0 {
+        let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "denied"}));
+        return Ok(());
+    }
+
+    let request = match Request::from_json(&raw_req) {
+        Ok(req) => req,
+        Err(_) => {
+            let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "invalid"}));
+            return Ok(());
+        }
+    };
+
+    let (owner_home, _gid, owner_groups) = lookup_user(parent.meta.owner)
+        .unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let owner_peer = aos_sandbox_core::authz::Peer {
+        uid: parent.meta.owner,
+        groups: owner_groups,
+    };
+    let ctx = RequestCtx::with_origin(
+        config,
+        &policy,
+        cred,
+        owner_peer,
+        owner_home,
+        systemd,
+        &raw_req,
+        CallerOrigin::Sandbox { parent_id },
+    );
+
+    let all = list_sandboxes().unwrap_or_default();
+    let parents: BTreeMap<u64, Option<u64>> = all
+        .iter()
+        .map(|(&id, s)| (id, s.spec.nesting.parent))
+        .collect();
+
+    // Enforce strict subtree isolation on every targeted request (and forbid
+    // `Share` or cross-subtree `Fork` from a child socket).
+    if let Some(target_id) = target_sandbox_id(&request)
+        && !is_strict_ancestor(&parents, parent_id, target_id)
+    {
+        ctx.send_simple_audited(
+            &mut stream,
+            request.verb(),
+            Some(target_id),
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    }
+
+    let request = match request {
+        Request::Share { id, .. } => {
+            ctx.send_simple_audited(
+                &mut stream,
+                "share",
+                Some(id),
+                WireResult::Decided(Response::Denied),
+            );
+            return Ok(());
+        }
+        Request::Create {
+            mut spec,
+            grants,
+            seed,
+        } => {
+            spec.nesting.parent = Some(parent_id);
+            let active_children: u32 = all
+                .values()
+                .filter(|s| s.spec.nesting.parent == Some(parent_id))
+                .count()
+                .try_into()
+                .unwrap_or(u32::MAX);
+            let used_disk: u64 = all
+                .values()
+                .filter(|s| s.spec.nesting.parent == Some(parent_id))
+                .map(|s| s.spec.limits.disk)
+                .fold(0u64, u64::saturating_add);
+            let parent_domain = parse_terrane_base(&parent.spec.base)
+                .map_or_else(|| "public".to_string(), |(d, _)| d);
+            let child_domain =
+                parse_terrane_base(&spec.base).map_or_else(|| "public".to_string(), |(d, _)| d);
+
+            let refusals = check_child_attenuated(
+                &parent.spec,
+                &parent_domain,
+                active_children,
+                used_disk,
+                &spec,
+                &child_domain,
+            );
+            if !refusals.is_empty() {
+                let codes: Vec<&str> = refusals.iter().map(|r| r.code()).collect();
+                let record = AuditRecord {
+                    verb: "create".to_string(),
+                    sandbox: Some(parent_id),
+                    peer_uid: cred.uid,
+                    peer_pid: cred.pid,
+                    result: WireResult::Refused,
+                    created: None,
+                    detail: Some(codes.join(",")),
+                };
+                ctx.audit_and_send(
+                    &mut stream,
+                    record,
+                    json!({
+                        "version": 1,
+                        "result": "refused",
+                        "refusals": codes,
+                    }),
+                );
+                return Ok(());
+            }
+            Request::Create { spec, grants, seed }
+        }
+        other => other,
+    };
+
     dispatch_request(&ctx, request, &mut stream).await
 }
 

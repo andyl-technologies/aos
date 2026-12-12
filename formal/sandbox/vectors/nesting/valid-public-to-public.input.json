@@ -1,0 +1,105 @@
+{
+  "parentSpec": {
+    "version": 1,
+    "name": "parent-pub",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 4294967296,
+      "cpu": 400,
+      "tasks": 4096,
+      "disk": 21474836480
+    },
+    "network": {
+      "dns": true,
+      "allow": [
+        {
+          "to": "internet",
+          "port": 443,
+          "proto": "tcp"
+        }
+      ],
+      "publish": [
+        {
+          "hostAddress": "127.0.0.1",
+          "hostPort": 8080,
+          "sandboxPort": 80
+        }
+      ]
+    },
+    "attachments": [
+      {
+        "name": "src",
+        "host": "/home/u/src/proj",
+        "write": true
+      }
+    ],
+    "secrets": [
+      {
+        "name": "token",
+        "file": "/home/u/.config/aos/token",
+        "env": "API_TOKEN"
+      }
+    ],
+    "sockets": [
+      {
+        "name": "ssh-agent",
+        "path": "/run/user/1000/agent.sock",
+        "env": "SSH_AUTH_SOCK"
+      }
+    ]
+  },
+  "parentNesting": {
+    "maxDepth": 2,
+    "maxChildren": 4,
+    "diskPool": 10737418240
+  },
+  "parentDomain": "public",
+  "activeChildren": 1,
+  "usedDisk": 2147483648,
+  "childSpec": {
+    "version": 1,
+    "name": "child-pub",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 1073741824,
+      "cpu": 200,
+      "tasks": 1024,
+      "disk": 4294967296
+    },
+    "network": {
+      "dns": true,
+      "allow": [
+        {
+          "to": "cidr",
+          "range": "198.51.100.0/24",
+          "port": 443,
+          "proto": "tcp"
+        }
+      ],
+      "publish": []
+    },
+    "attachments": [
+      {
+        "name": "tree",
+        "terrane": "refs/heads/main",
+        "domain": "public",
+        "subpath": "src",
+        "follow": false,
+        "write": false
+      }
+    ],
+    "secrets": [
+      {
+        "name": "ephemeral",
+        "env": "EPHEMERAL_KEY"
+      }
+    ],
+    "sockets": []
+  },
+  "childNesting": {
+    "maxDepth": 1,
+    "maxChildren": 2,
+    "diskPool": 2147483648
+  },
+  "childDomain": "public"
+}
