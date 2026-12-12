@@ -42,7 +42,10 @@ rust_library(
     name = "aos_transfer_base",
     crate_name = "aos_transfer",
     srcs = glob(["src/**/*.rs"]),
-    crate_features = ["transfer"],
+    crate_features = [
+        "tls",
+        "transfer",
+    ],
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
@@ -57,6 +60,7 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_features = [
         "direct-upload",
+        "tls",
         "transfer",
     ],
     crate_root = "src/lib.rs",

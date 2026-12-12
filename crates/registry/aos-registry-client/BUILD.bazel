@@ -48,6 +48,7 @@ COMMON_DEPS = [
 
 rust_library(
     name = "aos_registry_client",
+    crate_features = ["signing"],
     crate_name = "aos_registry_client",
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
@@ -55,14 +56,9 @@ rust_library(
     deps = COMMON_DEPS,
 )
 
-rust_library(
+alias(
     name = "aos_registry_client_signing",
-    crate_name = "aos_registry_client",
-    srcs = glob(["src/**/*.rs"]),
-    crate_features = ["signing"],
-    crate_root = "src/lib.rs",
-    package = PACKAGE,
-    deps = COMMON_DEPS,
+    actual = ":aos_registry_client",
 )
 
 rust_library(

@@ -227,8 +227,13 @@ in
           # This incompressible PNG reaches compressed-to-raw fallback. Check
           # the published bytes, since structural fsck accepts a shifted tail.
           mkdir -p "$TMPDIR/erofs-raw-tail/root"
-          cp ${gawk.src}/doc/gawk_api-figure3.png \
-            "$TMPDIR/erofs-raw-tail/root/payload.png"
+          if [ -d ${gawk.src} ]; then
+            cp ${gawk.src}/doc/gawk_api-figure3.png \
+              "$TMPDIR/erofs-raw-tail/root/payload.png"
+          else
+            tar -xOf ${gawk.src} --wildcards '*/doc/gawk_api-figure3.png' \
+              > "$TMPDIR/erofs-raw-tail/root/payload.png"
+          fi
           for workers in 1 2; do
             env -i "$out/bin/mkfs.erofs" --all-root -T0 \
               -U bdfb6fc9-0000-4000-8000-000000000001 \

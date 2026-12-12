@@ -450,6 +450,7 @@
       {
         name = "create-cpio";
         script = ''
+          out="$out" \
           AOS_FIND=${findutils}/bin/find \
           AOS_SORT=${coreutils}/bin/sort \
           AOS_JQ=${jq}/bin/jq \

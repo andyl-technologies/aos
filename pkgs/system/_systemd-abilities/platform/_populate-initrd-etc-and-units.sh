@@ -141,17 +141,34 @@ test -f "root${AOS_PACKAGE_MODULE_LIBRARY}/default.nix"
 
 # Stage admission invokes the exact selected package handlers.
 # Resolve them from the sealed package documents after trimming.
-# A symlink could otherwise resolve against the build host's store
-# instead of an entry retained in the archive.
+# A symlink must stay a single-component sibling (multicall binary alias)
+# so it can never resolve against the build host's store instead of an
+# entry retained in the archive.
 "${AOS_JQ}" -r \
   '.graph.nodes[] | select(.handler.kind == "process") | .handler.executable' \
   "${AOS_DEPLOYMENT_BUNDLE}/transaction.json" \
   | sort -u \
   | while IFS= read -r executable; do
-      test ! -L "root$executable" \
-        && test -f "root$executable" \
-        && test -x "root$executable" || {
-        echo "initrd-builder: native handler $executable is absent" >&2
-        exit 1
-      }
+      if test -L "root$executable"; then
+        target="$(readlink "root$executable")"
+        case "$target" in
+          ""|/*|*/*|.|..)
+            echo "initrd-builder: native handler $executable symlink $target escapes its directory" >&2
+            exit 1
+            ;;
+        esac
+        resolved="$(dirname "root$executable")/$target"
+        test ! -L "$resolved" \
+          && test -f "$resolved" \
+          && test -x "$resolved" || {
+          echo "initrd-builder: native handler $executable target $target is absent" >&2
+          exit 1
+        }
+      else
+        test -f "root$executable" \
+          && test -x "root$executable" || {
+          echo "initrd-builder: native handler $executable is absent" >&2
+          exit 1
+        }
+      fi
     done
