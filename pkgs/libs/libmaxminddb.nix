@@ -1,13 +1,12 @@
 ##! libmaxminddb — MaxMind DB file reader
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "1.13.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libmaxminddb";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,11 +40,8 @@ in
       hash = "sha256-pmUC6nbq2+F/LNb9cIlGd3JTly0q6BV97hsjovtSgXE=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
-
-    configureFlags = "--disable-static";
 
     checks = {
       testing,

@@ -1,9 +1,8 @@
 ##! lvm2 — Logical Volume Manager 2 tools
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   libaio,
   util-linux,
@@ -11,7 +10,7 @@
 }: let
   version = "2.03.42";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "lvm2";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -41,10 +40,7 @@ in
       hash = "sha256-NScD71ty67ItTyUChKKbif5k1ASca/ZMaT+a9IbICB4=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       libaio
       util-linux
@@ -54,42 +50,19 @@ in
       device-mapper
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd LVM2.${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=/ \
-            --enable-pkgconfig \
-            --enable-cmdlib \
-            --enable-dmeventd=none \
-            --with-thin=none \
-            --with-cache=none \
-            --disable-selinux \
-            --disable-readline \
-            --disable-editline
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install DESTDIR=$out
-        '';
-      }
+    dontDisableStatic = true;
+    configureFlags = [
+      "--prefix=/"
+      "--enable-pkgconfig"
+      "--enable-cmdlib"
+      "--enable-dmeventd=none"
+      "--with-thin=none"
+      "--with-cache=none"
+      "--disable-selinux"
+      "--disable-readline"
+      "--disable-editline"
     ];
+    installFlags = [''DESTDIR="$out"''];
 
     meta = {
       description = "Logical Volume Manager 2 tools";

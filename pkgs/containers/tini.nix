@@ -1,14 +1,12 @@
 ##! tini — Minimal container init process
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
 }: let
   version = "0.19.0";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "tini";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -38,11 +36,14 @@ in
       hash = "sha256-D9NacDAFKs2fWJSNHZAP4eQy7jcQPFVhVUQIvaxrvw0=";
     };
 
-    buildDeps = [cmake ninja];
     runtimeDeps = [];
     propagatedDeps = [];
+    cmakeGenerator = "Ninja";
     # The upstream project predates CMake 4's minimum policy version.
-    cmakeFlags = "-DMINIMAL=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5";
+    cmakeFlags = [
+      "-DMINIMAL=OFF"
+      "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+    ];
 
     postInstall = ''
       test -x "$out/bin/tini"

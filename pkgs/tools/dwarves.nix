@@ -1,10 +1,8 @@
 ##! dwarves - DWARF/BTF inspection tools including pahole
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  ninja,
   pkg-config,
   patch,
   elfutils,
@@ -16,7 +14,7 @@
 }: let
   version = "1.31";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "dwarves";
     smokeTest = lib.qualification.commandProbe {
@@ -88,8 +86,6 @@ in
     };
 
     buildDeps = [
-      cmake
-      ninja
       pkg-config
       patch
     ];
@@ -103,51 +99,20 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd dwarves-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          # These trailing allocations are flexible arrays. Zero-length arrays
-          # have no writable elements under strict flex-array hardening.
-          patch -p1 < ${./dwarves-flexible-arrays.patch}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DLIB_INSTALL_DIR=lib \
-            -DLIBBPF_EMBEDDED=OFF \
-            -DDWARF_INCLUDE_DIR=${elfutils}/include \
-            -DLIBDW_INCLUDE_DIR=${elfutils}/include \
-            -DDWARF_LIBRARY=${elfutils}/lib/libdw.so \
-            -DELF_LIBRARY=${elfutils}/lib/libelf.so \
-            -DZLIB_LIBRARY=${zlib}/lib/libz.so \
-            -DZLIB_INCLUDE_DIR=${zlib}/include
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          ninja -C build install
-        '';
-      }
+    # These trailing allocations are flexible arrays. Zero-length arrays
+    # have no writable elements under strict flex-array hardening.
+    patches = [./dwarves-flexible-arrays.patch];
+
+    cmakeGenerator = "Ninja";
+    cmakeFlags = [
+      "-DLIB_INSTALL_DIR=lib"
+      "-DLIBBPF_EMBEDDED=OFF"
+      "-DDWARF_INCLUDE_DIR=${elfutils}/include"
+      "-DLIBDW_INCLUDE_DIR=${elfutils}/include"
+      "-DDWARF_LIBRARY=${elfutils}/lib/libdw.so"
+      "-DELF_LIBRARY=${elfutils}/lib/libelf.so"
+      "-DZLIB_LIBRARY=${zlib}/lib/libz.so"
+      "-DZLIB_INCLUDE_DIR=${zlib}/include"
     ];
 
     checks = {

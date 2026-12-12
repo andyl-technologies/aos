@@ -11,6 +11,7 @@
   popt,
 }: let
   version = "39";
+  mkCcForBuild = import ../build-support/_builders/_cc-for-build.nix;
 in
   mkDerivation {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
@@ -60,31 +61,19 @@ in
       {
         name = "build";
         script =
-          lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # makeguids runs during the build. Keep its native compiler clear
-            # of target include paths and link flags inherited from the stdenv.
-            mkdir -p .aos-build-tools
-            cat > .aos-build-tools/cc-for-build <<'EOF'
-            #!${buildPackages.bash}/bin/bash
-            native_hardening=
-            for flag in $AOS_HARDENING_ENABLE; do
-              case "$flag" in
-                pacret) ;;
-                *) native_hardening="$native_hardening $flag" ;;
-              esac
-            done
-            export AOS_HARDENING_ENABLE="$native_hardening"
-            unset AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-            unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
-            unset NIX_CFLAGS_COMPILE NIX_LDFLAGS
-            exec ${buildPackages.cc}/bin/cc "$@"
-            EOF
-            chmod +x .aos-build-tools/cc-for-build
-            export HOSTCC="$PWD/.aos-build-tools/cc-for-build"
-            export HOSTCCLD="$HOSTCC"
-            # Build generators must not depend on the builder's CPU features.
-            sed -i 's/HOST_MARCH=-march=native/HOST_MARCH=/' src/include/defaults.mk
-          ''
+          lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) (
+            ''
+              # makeguids runs during the build. Keep its native compiler clear
+              # of target include paths and link flags inherited from the stdenv.
+            ''
+            + mkCcForBuild {nativeCc = "${buildPackages.cc}/bin/cc";}
+            + ''
+              export HOSTCC="$CC_FOR_BUILD"
+              export HOSTCCLD="$HOSTCC"
+              # Build generators must not depend on the builder's CPU features.
+              sed -i 's/HOST_MARCH=-march=native/HOST_MARCH=/' src/include/defaults.mk
+            ''
+          )
           + ''
             make -j"$NIX_BUILD_CORES" \
               PREFIX="$out" \

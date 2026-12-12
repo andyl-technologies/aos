@@ -1,18 +1,14 @@
 ##! fuse-overlayfs — Overlay filesystem implementation for FUSE
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  autoconf,
-  automake,
-  libtool,
   pkg-config,
   fuse3,
 }: let
   version = "1.17";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "fuse-overlayfs";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -39,13 +35,15 @@ in
       hash = "sha256-zv/+z7sAGyeE8ZrzRPJ+rgezGk+qONNFtzivlrK+xZ4=";
     };
 
-    buildDeps = [gnumake autoconf automake libtool pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps = [fuse3];
     propagatedDeps = [];
 
+    autoreconf = true;
+    dontDisableStatic = true;
+
     preConfigure = ''
       export ACLOCAL_PATH="${pkg-config}/share/aclocal"
-      autoreconf -fiv
     '';
 
     checks = {

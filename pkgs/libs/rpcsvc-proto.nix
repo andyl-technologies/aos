@@ -1,9 +1,8 @@
 ##! rpcsvc-proto — RPC service protocol definitions and rpcgen
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   gettext,
   buildPackages,
   stdenv,
@@ -11,7 +10,7 @@
 }: let
   version = "1.4.4";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "rpcsvc-proto";
     smokeTest = lib.qualification.commandProbe {
@@ -91,10 +90,7 @@ in
     };
 
     buildDeps =
-      [
-        gnumake
-        gettext
-      ]
+      [gettext]
       ++ (
         if stdenv.isCross
         then [buildPackages.rpcsvc-proto]
@@ -103,75 +99,47 @@ in
     runtimeDeps = [gettext gcc];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd rpcsvc-proto-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          # The installed generator requires a real target-hosted preprocessor,
-          # independently of the build-local launcher used to generate headers.
-          sed -i 's|"/lib/cpp"|"${gcc}/bin/cpp"|' rpcgen/rpc_main.c
+    dontDisableStatic = true;
 
-          ./configure \
-            $configureFlags \
-            --prefix=$out
+    preConfigure = ''
+      # The installed generator requires a real target-hosted preprocessor,
+      # independently of the build-local launcher used to generate headers.
+      sed -i 's|"/lib/cpp"|"${gcc}/bin/cpp"|' rpcgen/rpc_main.c
+    '';
 
-          # rpcgen otherwise searches /lib/cpp and then PATH for a standalone
-          # cpp binary. The AOS compiler is intentionally exposed through its
-          # wrapper instead, so provide a build-local preprocessor launcher.
-          build_cpp="$CC"
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            build_cpp="$CC_FOR_BUILD"
-          fi
-          mkdir -p build-tools
-          cat > build-tools/cpp <<EOF
-          #!$CONFIG_SHELL
-          AOS_HARDENING_ENABLE= \
-          C_INCLUDE_PATH= \
-          CPLUS_INCLUDE_PATH= \
-          LIBRARY_PATH= \
-            exec "$build_cpp" -E "\$@"
-          EOF
-          chmod +x build-tools/cpp
-          sed -i \
-            's| -h -o| -Y $(top_builddir)/build-tools -h -o|' \
-            rpcsvc/Makefile
+    postConfigure = ''
+      # rpcgen otherwise searches /lib/cpp and then PATH for a standalone
+      # cpp binary. The AOS compiler is intentionally exposed through its
+      # wrapper instead, so provide a build-local preprocessor launcher.
+      build_cpp="$CC"
+      if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
+        build_cpp="$CC_FOR_BUILD"
+      fi
+      mkdir -p build-tools
+      cat > build-tools/cpp <<EOF
+      #!$CONFIG_SHELL
+      AOS_HARDENING_ENABLE= \
+      C_INCLUDE_PATH= \
+      CPLUS_INCLUDE_PATH= \
+      LIBRARY_PATH= \
+        exec "$build_cpp" -E "\$@"
+      EOF
+      chmod +x build-tools/cpp
+      sed -i \
+        's| -h -o| -Y $(top_builddir)/build-tools -h -o|' \
+        rpcsvc/Makefile
 
-          ${
-            if stdenv.isCross
-            then ''
-              # rpcsvc header generation executes rpcgen during `make`.
-              # Generate with the native tool while still building and
-              # installing the complete Darwin rpcgen executable.
-              sed -i \
-                's|$(top_builddir)/rpcgen/rpcgen|${buildPackages.rpcsvc-proto}/bin/rpcgen|g' \
-                rpcsvc/Makefile
-            ''
-            else ""
-          }
+      ${lib.optionalString stdenv.isCross ''
+        # rpcsvc header generation executes rpcgen during `make`.
+        # Generate with the native tool while still building and
+        # installing the complete Darwin rpcgen executable.
+        sed -i \
+          's|$(top_builddir)/rpcgen/rpcgen|${buildPackages.rpcsvc-proto}/bin/rpcgen|g' \
+          rpcsvc/Makefile
+      ''}
 
-          grep '^USE_NLS = yes$' Makefile
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
-    ];
+      grep '^USE_NLS = yes$' Makefile
+    '';
 
     meta = {
       description = "RPC service protocol definitions and rpcgen compiler";
