@@ -16,22 +16,63 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
+use super::super::response_file::read_bounded_response_file;
+pub use super::super::response_file::{MAX_RESPONSE_FILE_BYTES, MAX_RESPONSE_FILE_DEPTH};
 use crate::util::OsStrExt;
-use std::{ffi::OsString, fs::File, io::Read, path::Path};
+use std::{
+    collections::HashSet,
+    ffi::OsString,
+    fs,
+    path::{Path, PathBuf},
+};
+
+enum StackEntry {
+    Arg(OsString),
+    LeaveFile(PathBuf),
+}
 
 /// Iterator expanding GCC/Clang `@file` response-file arguments recursively.
+///
+/// Tracks the set of currently active canonical response-file paths so cyclic
+/// inclusions are rejected cleanly while repeated non-cyclic inclusions still
+/// expand. Nesting depth is bounded by [`MAX_RESPONSE_FILE_DEPTH`] and each
+/// file read is bounded by [`MAX_RESPONSE_FILE_BYTES`].
 pub struct ExpandIncludeFile<'a> {
     cwd: &'a Path,
-    stack: Vec<OsString>,
+    stack: Vec<StackEntry>,
+    active_files: HashSet<PathBuf>,
+    max_depth: usize,
+    max_bytes: u64,
 }
 
 impl<'a> ExpandIncludeFile<'a> {
     /// Creates an iterator expanding `@file` entries in `args` relative to `cwd`.
     pub fn new(cwd: &'a Path, args: &[OsString]) -> Self {
+        Self::with_limits(cwd, args, MAX_RESPONSE_FILE_DEPTH, MAX_RESPONSE_FILE_BYTES)
+    }
+
+    fn with_limits(cwd: &'a Path, args: &[OsString], max_depth: usize, max_bytes: u64) -> Self {
         ExpandIncludeFile {
-            stack: args.iter().rev().map(|a| a.to_owned()).collect(),
+            stack: args
+                .iter()
+                .rev()
+                .map(|a| StackEntry::Arg(a.to_owned()))
+                .collect(),
             cwd,
+            active_files: HashSet::new(),
+            max_depth,
+            max_bytes,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_limits(
+        cwd: &'a Path,
+        args: &[OsString],
+        max_depth: usize,
+        max_bytes: u64,
+    ) -> Self {
+        Self::with_limits(cwd, args, max_depth, max_bytes)
     }
 }
 
@@ -40,10 +81,21 @@ impl Iterator for ExpandIncludeFile<'_> {
 
     fn next(&mut self) -> Option<OsString> {
         loop {
-            let arg = self.stack.pop()?;
+            let arg = match self.stack.pop()? {
+                StackEntry::LeaveFile(path) => {
+                    self.active_files.remove(&path);
+                    continue;
+                }
+                StackEntry::Arg(arg) => arg,
+            };
+
             let Some(suffix) = arg.split_prefix("@") else {
                 return Some(arg);
             };
+            if suffix.is_empty() || self.active_files.len() >= self.max_depth {
+                return Some(arg);
+            }
+
             let file = self.cwd.join(suffix);
 
             // According to gcc [1], @file means:
@@ -62,28 +114,32 @@ impl Iterator for ExpandIncludeFile<'_> {
             //     @file options; any such options will be processed
             //     recursively.
             //
-            // So here we interpret any I/O errors as "just return this
-            // argument". On a successful read the contents are tokenized using
-            // the same rules GCC and Clang apply (quotes group an argument and
-            // a backslash escapes the next character) and spliced into the
-            // argument stream in place of the original `@file`. Because the
-            // local and distributed commands are later reconstructed from the
-            // parsed (expanded) arguments, the response file never needs to
-            // exist on a remote machine, so such compilations can be both
-            // cached and distributed.
-            //
-            // If the read fails we return the original `@file` argument, which
-            // the parser treats as `TooHard` and refuses to cache, so we fall
-            // back to invoking the compiler directly.
+            // If canonicalization fails, the file is already active on the
+            // recursion stack, nesting exceeds `max_depth`, or reading exceeds
+            // `max_bytes` or fails, we return the original `@file` argument.
+            // The parser treats any surviving `@file` as `TooHard` and refuses
+            // to cache, falling back to invoking the compiler directly.
             //
             // [1]: https://gcc.gnu.org/onlinedocs/gcc/Overall-Options.html#Overall-Options
-            let mut contents = String::new();
-            let res = File::open(&file).and_then(|mut f| f.read_to_string(&mut contents));
-            if res.is_err() {
+            let Ok(canonical) = fs::canonicalize(&file) else {
+                return Some(arg);
+            };
+            if self.active_files.contains(&canonical) {
                 return Some(arg);
             }
+
+            let Ok(contents) = read_bounded_response_file(&canonical, self.max_bytes) else {
+                return Some(arg);
+            };
             let new_args = split_gnu_response_file_args(&contents);
-            self.stack.extend(new_args.into_iter().rev());
+            if new_args.is_empty() {
+                continue;
+            }
+
+            self.active_files.insert(canonical.clone());
+            self.stack.push(StackEntry::LeaveFile(canonical));
+            self.stack
+                .extend(new_args.into_iter().rev().map(StackEntry::Arg));
         }
     }
 }
