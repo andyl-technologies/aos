@@ -12,31 +12,7 @@ LEAF_V2_HASH=$(basename "$LEAF_V2_STORE" | cut -d- -f1)
 ROOT_V2_HASH=$(basename "$ROOT_V2_STORE" | cut -d- -f1)
 ROOT_V2_SOURCE_HASH=$(basename "$ROOT_V2_SOURCE_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/staticreleaseuser"
-
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-cache_nar_http_get_count() {
-  grep -E 'GET /nar/.*\.nar\.zst HTTP/' /tmp/static-release-http.log 2>/dev/null | wc -l | tr -d ' '
-}
-
-generation_count() {
-  if [ -d "$PROFILE" ]; then
-    find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-  else
-    printf '0'
-  fi
-}
+APM_CACHE_HTTP_LOG="/tmp/static-release-http.log"
 
 wait_for_static_origin() {
   for _i in 1 2 3 4 5 6 7 8 9 10; do

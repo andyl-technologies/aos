@@ -6,17 +6,7 @@ echo "==> Test: real APR closure file generation and structure"
 
 LEAF_HASH=$(basename "$LEAF_STORE" | cut -d- -f1)
 ROOT_HASH=$(basename "$ROOT_STORE" | cut -d- -f1)
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/closure-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/closure-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
+APM_STORE_LOG_PREFIX="closure"
 
 publish_closure_package() {
   store="$1"

@@ -7,15 +7,6 @@ export GIT_MERGE_AUTOEDIT=no
 FEATURE_HASH=$(basename "$FEATURE_STORE" | cut -d- -f1)
 FEATURE_DEP_HASH=$(basename "$FEATURE_DEP_STORE" | cut -d- -f1)
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
 publish_feature_package() {
   publish_vm_package "$FEATURE_STORE" \
     --name featurepkg \

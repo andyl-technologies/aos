@@ -169,7 +169,7 @@
     GREP="${pkgs.grep}/bin/grep"
     AOS="${self}/bin/aos"
   '';
-  multiRegistryBody = builtins.readFile ./_multi-registry.bash;
+  multiRegistryCommon = builtins.readFile ./multi-registry/_common.bash;
 in {
   multi-registry-priority = testing.mkVMTest {
     name = "multi-registry-priority";
@@ -194,7 +194,9 @@ in {
         SWITCH_LOW_TOOL="${switchLowTool}"
         SWITCH_HIGH_TOOL="${switchHighTool}"
       ''
-      + multiRegistryBody
+      + builtins.readFile ./multi-registry/_priority-helpers.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority.bash
       + "\nrun_multi_registry_priority\n";
   };
 
@@ -204,7 +206,9 @@ in {
     memory = 1024;
     testScript =
       toolExports
-      + multiRegistryBody
+      + multiRegistryCommon
+      + "\n"
+      + builtins.readFile ./multi-registry/_cross-containment.bash
       + "\nrun_multi_registry_cross_containment\n";
   };
 
@@ -214,7 +218,9 @@ in {
     memory = 1024;
     testScript =
       toolExports
-      + multiRegistryBody
+      + multiRegistryCommon
+      + "\n"
+      + builtins.readFile ./multi-registry/_mirror.bash
       + "\nrun_multi_registry_mirror\n";
   };
 }

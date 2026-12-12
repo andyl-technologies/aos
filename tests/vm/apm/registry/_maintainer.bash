@@ -3,15 +3,6 @@
 
 echo "==> Test: full registry maintainer release and consumer install"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
 GIT_HASH=$(basename "$GIT_STORE" | cut -d- -f1)
 CURL_HASH=$(basename "$CURL_STORE" | cut -d- -f1)
 RUNNER_HASH=$(basename "$RUNNER_STORE" | cut -d- -f1)

@@ -9,25 +9,6 @@ export GIT_CONFIG_NOSYSTEM=1
 export GIT_CONFIG_GLOBAL=/tmp/empty-gitconfig
 : > "$GIT_CONFIG_GLOBAL"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18106/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 # `apr release` is the only producer command that seals TUF metadata
 # (root/targets/snapshot/timestamp) into a signed commit: it publishes the
 # store path, generates + uploads the static cache, signs the commit, and
@@ -200,7 +181,7 @@ push_branch
 PYTHONUNBUFFERED=1 python3 -m http.server 18106 --bind 127.0.0.1 \
   --directory /tmp/signed-cache > /tmp/signed-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18106; then
   pass "signed static cache HTTP server started"
 else
   cat /tmp/signed-cache-http.log || true

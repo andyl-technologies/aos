@@ -147,12 +147,11 @@
       pkgs.zstd
     ];
 
-  trackingBody = builtins.readFile ./_tracking.bash;
-
   mkTrackingTest = {
     name,
     pairs,
     exports,
+    script,
     entrypoint,
   }:
     testing.mkVMTest {
@@ -168,7 +167,7 @@
           IP="${pkgs.iproute2}/sbin/ip"
           ${exports}
         ''
-        + trackingBody
+        + builtins.readFile script
         + "\n${entrypoint}\n";
     };
 in {
@@ -183,6 +182,7 @@ in {
       BRANCH_TOOL_V9="${branchV9.root}"
       BRANCH_LEAF_V9="${branchV9.leaf}"
     '';
+    script = ./tracking/_branch.bash;
     entrypoint = "run_tracking_branch";
   };
 
@@ -195,6 +195,7 @@ in {
       TAG_TOOL_V2="${tagV2.root}"
       TAG_LEAF_V2="${tagV2.leaf}"
     '';
+    script = ./tracking/_tag.bash;
     entrypoint = "run_tracking_tag";
   };
 
@@ -215,6 +216,7 @@ in {
       VTILDE_TOOL_111="${vtilde111.root}"
       VTILDE_LEAF_111="${vtilde111.leaf}"
     '';
+    script = ./tracking/_version-tilde.bash;
     entrypoint = "run_tracking_version_tilde";
   };
 
@@ -233,6 +235,7 @@ in {
       VCARET_TOOL_210="${vcaret210.root}"
       VCARET_LEAF_210="${vcaret210.leaf}"
     '';
+    script = ./tracking/_version-caret.bash;
     entrypoint = "run_tracking_version_caret";
   };
 
@@ -245,6 +248,7 @@ in {
       COMMIT_TOOL_V2="${commitV2.root}"
       COMMIT_LEAF_V2="${commitV2.leaf}"
     '';
+    script = ./tracking/_commit.bash;
     entrypoint = "run_tracking_commit";
   };
 
@@ -257,6 +261,7 @@ in {
       DEFAULT_TOOL_V2="${defaultV2.root}"
       DEFAULT_LEAF_V2="${defaultV2.leaf}"
     '';
+    script = ./tracking/_default.bash;
     entrypoint = "run_tracking_default";
   };
 
@@ -271,6 +276,7 @@ in {
       GIT_NATIVE_TOOL_200="${gitNative200.root}"
       GIT_NATIVE_LEAF_200="${gitNative200.leaf}"
     '';
+    script = ./tracking/_bundle-sync.bash;
     entrypoint = "run_tracking_bundle_sync";
   };
 }

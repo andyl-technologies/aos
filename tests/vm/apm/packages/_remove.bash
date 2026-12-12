@@ -10,29 +10,6 @@ REMOVE_HASH=$(basename "$REMOVE_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/removebasicuser"
 REMOVE_BIN="$PROFILE/current/bin/remove-basic-tool"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18095/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 mount -o remount,rw / || true
 assert_store_valid "$REMOVE_STORE" "remove-basic-tool"
 
@@ -73,7 +50,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18095 --bind 127.0.0.1 \
   --directory /tmp/remove-basic-cache > /tmp/remove-basic-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18095; then
   pass "static cache HTTP server started"
 else
   cat /tmp/remove-basic-cache-http.log || true
@@ -262,29 +239,6 @@ LEFT_HASH=$(basename "$LEFT_STORE" | cut -d- -f1)
 RIGHT_HASH=$(basename "$RIGHT_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/removeuser"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18087/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 mount -o remount,rw / || true
 assert_store_valid "$DEP_STORE" "idempkg dependency"
 assert_store_valid "$LEFT_STORE" "remove-left wrapper"
@@ -357,7 +311,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18087 --bind 127.0.0.1 \
   --directory /tmp/remove-cache > /tmp/remove-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18087; then
   pass "static cache HTTP server started"
 else
   cat /tmp/remove-cache-http.log || true

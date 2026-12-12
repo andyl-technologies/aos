@@ -26,37 +26,6 @@ as_consumer() {
   mkdir -p "$HOME"
 }
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  if [ -d "$PROFILE" ]; then
-    find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-  else
-    printf '0'
-  fi
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18092/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
-
 publish_upgrade_tool() {
   store="$1"
   name="$2"
@@ -122,7 +91,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18092 --bind 127.0.0.1 \
   --directory /tmp/upgrade-cache > /tmp/upgrade-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18092; then
   pass "static cache HTTP server started"
 else
   cat /tmp/upgrade-cache-http.log || true

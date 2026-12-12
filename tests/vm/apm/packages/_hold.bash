@@ -7,60 +7,7 @@ HOLD_V1_HASH=$(basename "$HOLD_V1_STORE" | cut -d- -f1)
 HOLD_V2_HASH=$(basename "$HOLD_V2_STORE" | cut -d- -f1)
 PROFILE="/var/lib/profiles/per-user/holduser"
 PROFILE_BIN="$PROFILE/current/bin/hold-tool"
-
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/missing-$label.out" 2>&1; then
-    cat "/tmp/missing-$label.out"
-    fail "$label should be missing from store"
-  else
-    pass "$label missing from store"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  if nix-store --delete --ignore-liveness "$path" > "/tmp/delete-$label.out" 2>&1; then
-    pass "$label deleted before apm download"
-  else
-    cat "/tmp/delete-$label.out"
-    fail "$label should be deletable before apm download"
-    return 1
-  fi
-  assert_store_missing "$path" "$label"
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18085/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
+APM_STORE_LOG_PREFIX="hold"
 
 publish_hold_tool() {
   version="$1"
@@ -109,7 +56,7 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 PYTHONUNBUFFERED=1 python3 -m http.server 18085 --bind 127.0.0.1 \
   --directory /tmp/hold-cache > /tmp/hold-cache-http.log 2>&1 &
 CACHE_PID=$!
-if wait_for_cache_server; then
+if wait_for_cache_server 18085; then
   pass "static cache HTTP server started"
 else
   cat /tmp/hold-cache-http.log || true

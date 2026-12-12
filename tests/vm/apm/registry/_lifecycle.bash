@@ -72,15 +72,6 @@ check_fail
 run_registry_add_no_clone_publish_hint() {
 echo "==> Test: apr add --no-clone followed by update and apr publish"
 
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
 create_remote_registry /tmp/no-clone-registry.git
 
 $APM registry add --no-verify file:///tmp/no-clone-registry.git \
