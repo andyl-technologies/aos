@@ -1,5 +1,5 @@
 # Maintainer publication helpers for the multi-registry priority VM test.
-# Embedded by tests/vm/apm/multi_registry.nix before _priority.bash.
+# Embedded by tests/vm/apm/multi_registry.nix before _priority/*.bash.
 
 maintainer_apr() {
   HOME=/tmp \

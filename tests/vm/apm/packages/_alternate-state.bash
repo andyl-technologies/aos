@@ -10,17 +10,6 @@ SOURCE_BIN="$PROFILE/current/bin/sourceful"
 APM_NIX_STORE_CMD="alt_nix_store"
 APM_STORE_LOG_PREFIX="source-alt"
 
-run_ok() {
-  label="$1"
-  shift
-  if "$@" > "/tmp/source-alt-$label.out" 2>&1; then
-    pass "$label exits 0"
-  else
-    cat "/tmp/source-alt-$label.out"
-    fail "$label should exit 0"
-  fi
-}
-
 mount -o remount,rw / || true
 assert_store_valid "$SOURCE_STORE" "sourceful"
 

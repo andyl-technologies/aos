@@ -40,10 +40,11 @@
     pkgs.nix
   ];
 
-  cacheBody = builtins.readFile ./_cache.bash;
+  aosServeHelpers = builtins.readFile ./_aos-serve-helpers.bash;
 
   mkCacheTest = {
     name,
+    script,
     entrypoint,
   }:
     testing.mkVMTest {
@@ -52,32 +53,39 @@
       memory = 1024;
       testScript =
         toolExports
-        + cacheBody
+        + aosServeHelpers
+        + "\n"
+        + builtins.readFile script
         + "\n${entrypoint}\n";
     };
 in {
   cache-push-pull = mkCacheTest {
     name = "cache-push-pull";
+    script = ./_cache/_push-pull.bash;
     entrypoint = "run_cache_push_pull";
   };
 
   cache-push-http = mkCacheTest {
     name = "cache-push-http";
+    script = ./_cache/_push-http.bash;
     entrypoint = "run_cache_push_http";
   };
 
   cache-registry-integration = mkCacheTest {
     name = "cache-registry-integration";
+    script = ./_cache/_registry-integration.bash;
     entrypoint = "run_cache_registry_integration";
   };
 
   cache-dedup = mkCacheTest {
     name = "cache-dedup";
+    script = ./_cache/_dedup.bash;
     entrypoint = "run_cache_dedup";
   };
 
   cache-resume = mkCacheTest {
     name = "cache-resume";
+    script = ./_cache/_resume.bash;
     entrypoint = "run_cache_resume";
   };
 }

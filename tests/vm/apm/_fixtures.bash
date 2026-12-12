@@ -99,6 +99,30 @@ assert_cmd_fails() {
   fi
 }
 
+run_ok() {
+  local label="$1"
+  local prefix="${APM_STORE_LOG_PREFIX:-apm}"
+  shift
+  if "$@" > "/tmp/$prefix-$label.out" 2>&1; then
+    pass "$label exits 0"
+  else
+    cat "/tmp/$prefix-$label.out"
+    fail "$label should exit 0"
+  fi
+}
+
+run_fail() {
+  local label="$1"
+  local prefix="${APM_STORE_LOG_PREFIX:-apm}"
+  shift
+  if "$@" > "/tmp/$prefix-$label.out" 2>&1; then
+    cat "/tmp/$prefix-$label.out"
+    fail "$label should fail"
+  else
+    pass "$label fails as expected"
+  fi
+}
+
 check_fail() {
   if [ "$FAIL" -ne 0 ]; then
     echo "==> TESTS FAILED"

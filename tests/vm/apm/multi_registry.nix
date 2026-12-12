@@ -196,8 +196,20 @@ in {
       ''
       + builtins.readFile ./multi-registry/_priority-helpers.bash
       + "\n"
-      + builtins.readFile ./multi-registry/_priority.bash
-      + "\nrun_multi_registry_priority\n";
+      + builtins.readFile ./multi-registry/_priority/_setup-and-discovery.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_duplicate-lifecycle.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_high-priority-and-switch.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_low-priority-and-policy.bash
+      + ''
+
+        run_priority_setup_and_discovery
+        run_priority_duplicate_lifecycle
+        run_priority_high_and_switch
+        run_priority_low_and_policy
+      '';
   };
 
   multi-registry-cross-containment = testing.mkVMTest {

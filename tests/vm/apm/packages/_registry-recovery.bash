@@ -16,17 +16,6 @@ assert_dir_not_exists() {
   fi
 }
 
-run_ok() {
-  label="$1"
-  shift
-  if "$@" > "/tmp/readd-$label.out" 2>&1; then
-    pass "$label exits 0"
-  else
-    cat "/tmp/readd-$label.out"
-    fail "$label should exit 0"
-  fi
-}
-
 mount -o remount,rw / || true
 assert_store_valid "$TOOL_STORE" "readd-tool"
 
