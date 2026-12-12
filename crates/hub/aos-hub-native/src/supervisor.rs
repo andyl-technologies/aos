@@ -52,6 +52,8 @@ pub struct TaskStatus {
 pub struct SupervisorHealth {
     /// `true` when every registered task is running and within its heartbeat bound.
     pub healthy: bool,
+    /// `true` when the periodic schema-lineage monitor detected drift (`LIFE-4`).
+    pub schema_drifted: bool,
     /// Total number of registered background tasks.
     pub total_tasks: usize,
     /// Names of tasks that have stalled or exited unexpectedly.
@@ -103,6 +105,7 @@ pub struct TaskSupervisor {
     token: CancellationToken,
     statuses: Arc<Mutex<BTreeMap<String, TaskStatus>>>,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    schema_drift: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for TaskSupervisor {
@@ -119,7 +122,18 @@ impl TaskSupervisor {
             token: CancellationToken::new(),
             statuses: Arc::new(Mutex::new(BTreeMap::new())),
             handles: Arc::new(Mutex::new(Vec::new())),
+            schema_drift: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns `true` if the periodic schema-lineage drift monitor recorded a
+    /// serving-window violation (`LIFE-4`).
+    #[must_use]
+    pub fn is_schema_drifted(&self) -> bool {
+        self.schema_drift
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true)
     }
 
     /// Returns the supervisor's shared [`CancellationToken`].
@@ -132,17 +146,24 @@ impl TaskSupervisor {
     ///
     /// Every `interval`, calls [`aos_hub_db::db::Database::require_schema_identity`].
     /// If the database schema lineage drifts outside this binary's
-    /// `ServingVersionWindow`, logs a fatal error and cancels the supervisor's
-    /// [`CancellationToken`] so the process fails closed and stops serving.
+    /// `ServingVersionWindow`, records replica-visible drift status, logs a
+    /// fatal error, and cancels the supervisor's [`CancellationToken`] so the
+    /// process fails closed and stops serving.
     pub fn spawn_schema_drift_check(&self, db: Arc<aos_hub_db::db::Database>, interval: Duration) {
         let token = self.token.clone();
+        let schema_drift = Arc::clone(&self.schema_drift);
         self.spawn_periodic("schema-lineage-drift-check", interval, true, move || {
             let db = Arc::clone(&db);
             let token = token.clone();
+            let schema_drift = Arc::clone(&schema_drift);
             async move {
                 if let Err(error) = db.require_schema_identity().await {
+                    let detail = format!("{error:#}");
+                    if let Ok(mut guard) = schema_drift.lock() {
+                        *guard = Some(detail.clone());
+                    }
                     tracing::error!(
-                        error = %format!("{error:#}"),
+                        error = %detail,
                         "fatal: database schema identity drifted outside binary ServingVersionWindow; failing closed"
                     );
                     token.cancel();
@@ -294,11 +315,13 @@ impl TaskSupervisor {
     /// reported a heartbeat within its allowed stall window.
     #[must_use]
     pub fn health(&self, now_unix: i64) -> SupervisorHealth {
+        let schema_drifted = self.is_schema_drifted();
         let guard = match self.statuses.lock() {
             Ok(guard) => guard,
             Err(_) => {
                 return SupervisorHealth {
                     healthy: false,
+                    schema_drifted,
                     total_tasks: 0,
                     unhealthy_tasks: vec!["supervisor_lock_poisoned".to_string()],
                 };
@@ -318,8 +341,16 @@ impl TaskSupervisor {
                 unhealthy.push(name.clone());
             }
         }
+        if schema_drifted
+            && !unhealthy
+                .iter()
+                .any(|name| name == "schema-lineage-drift-check")
+        {
+            unhealthy.push("schema-lineage-drift-check".to_string());
+        }
         SupervisorHealth {
-            healthy: unhealthy.is_empty(),
+            healthy: !schema_drifted && unhealthy.is_empty(),
+            schema_drifted,
             total_tasks: guard.len(),
             unhealthy_tasks: unhealthy,
         }
@@ -489,6 +520,19 @@ mod tests {
         assert!(
             token.is_cancelled(),
             "schema drift outside ServingVersionWindow must fail closed"
+        );
+        assert!(
+            supervisor.is_schema_drifted(),
+            "supervisor must expose replica-visible schema drift status"
+        );
+        let drifted_health = supervisor.health(now_unix_secs());
+        assert!(!drifted_health.healthy);
+        assert!(drifted_health.schema_drifted);
+        assert!(
+            drifted_health
+                .unhealthy_tasks
+                .iter()
+                .any(|name| name == "schema-lineage-drift-check")
         );
         supervisor.shutdown(Duration::from_secs(2)).await;
     }

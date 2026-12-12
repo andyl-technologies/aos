@@ -11,6 +11,7 @@ pub mod dialect;
 pub mod value;
 
 pub mod application_body_observation;
+pub mod coordination_manifest;
 pub mod direct_upload;
 pub mod hybrid_ingress;
 pub mod hybrid_upload;

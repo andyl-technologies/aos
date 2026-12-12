@@ -7,7 +7,7 @@
 //! using [`WORKER_RESCAN_CACHE_BUDGET`] and enqueues a deterministic follow-up
 //! [`JobEnvelope`] whenever additional pages or finalization remain.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use aos_hub_service::cache_scan::{RescanCacheContinuation, WORKER_RESCAN_CACHE_BUDGET};
 use aos_hub_service::jobs::{Job, JobEnvelope};
 
@@ -86,6 +86,7 @@ pub(crate) async fn run_rescan_cache_job(
     db: std::sync::Arc<aos_hub_db::db::Database>,
     provider: &dyn aos_hub_service::fetch::SurfaceProvider,
     envelope: &JobEnvelope,
+    parent_claim_token: &str,
     cache_id: i64,
 ) -> worker::Result<()> {
     let Some(cache) = db.binary_cache_by_id(cache_id).await.map_err(|error| {
@@ -127,8 +128,12 @@ pub(crate) async fn run_rescan_cache_job(
                     "build cache rescan continuation {cache_id}: {error:#}"
                 ))
             })?;
-            crate::workerqueue::WorkerQueue::from_env(env)?
-                .enqueue_envelopes(&[follow_up])
+            crate::workerqueue::WorkerQueue::from_env_with_db(env, std::sync::Arc::clone(&db))?
+                .enqueue_envelopes_under_claim(
+                    &envelope.operation_id,
+                    parent_claim_token,
+                    &[follow_up],
+                )
                 .await
                 .map_err(|error| {
                     worker::Error::RustError(format!(
