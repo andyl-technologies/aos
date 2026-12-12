@@ -29,8 +29,7 @@ const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(5);
 /// Per REAPI v2, clients may omit uploading the empty blob to CAS while still
 /// referencing it in `ActionResult.stdout_digest`, `stderr_digest`, or empty
 /// output files.
-const EMPTY_BLOB_SHA256: &str =
-    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const EMPTY_BLOB_SHA256: &str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
 fn is_empty_blob(digest: &Digest) -> bool {
     digest.size_bytes == 0 && digest.hash == EMPTY_BLOB_SHA256
@@ -43,7 +42,9 @@ pub enum StoreError {
     #[error(transparent)]
     Proto(#[from] ProtoError),
     /// Blob content did not match the requested SHA-256 digest or length.
-    #[error("digest mismatch: expected {expected_hash}/{expected_size}, got {actual_hash}/{actual_size}")]
+    #[error(
+        "digest mismatch: expected {expected_hash}/{expected_size}, got {actual_hash}/{actual_size}"
+    )]
     DigestMismatch {
         /// Expected SHA-256 hash.
         expected_hash: String,
@@ -406,7 +407,10 @@ impl LocalStore {
     /// # Errors
     ///
     /// Returns [`StoreError`] on digest validation, I/O, or decode failure.
-    pub fn get_message<M: Message + Default>(&self, digest: &Digest) -> Result<Option<M>, StoreError> {
+    pub fn get_message<M: Message + Default>(
+        &self,
+        digest: &Digest,
+    ) -> Result<Option<M>, StoreError> {
         match self.get_blob(digest)? {
             Some(bytes) => Ok(Some(M::decode(bytes.as_slice())?)),
             None => Ok(None),
@@ -428,7 +432,10 @@ impl LocalStore {
     /// # Errors
     ///
     /// Returns [`StoreError`] if any directory digest is invalid or fails verification.
-    pub fn collect_tree_directories(&self, root_digest: &Digest) -> Result<Option<Vec<Directory>>, StoreError> {
+    pub fn collect_tree_directories(
+        &self,
+        root_digest: &Digest,
+    ) -> Result<Option<Vec<Directory>>, StoreError> {
         let mut queue = vec![root_digest.clone()];
         let mut visited = BTreeSet::new();
         let mut directories = Vec::new();
@@ -499,11 +506,15 @@ impl LocalStore {
         let store = self.clone();
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn_blocking(move || {
-                let _ = store.prune_if_over_limit(limit);
+                if let Err(err) = store.prune_if_over_limit(limit) {
+                    eprintln!("aos-reapi-local: warning: failed to prune CAS store: {err}");
+                }
                 store.state.prune_running.store(false, Ordering::Release);
             });
         } else {
-            let _ = store.prune_if_over_limit(limit);
+            if let Err(err) = store.prune_if_over_limit(limit) {
+                eprintln!("aos-reapi-local: warning: failed to prune CAS store: {err}");
+            }
             store.state.prune_running.store(false, Ordering::Release);
         }
     }
@@ -676,7 +687,13 @@ mod tests {
         let _pin = store.pin_digest(&d1.hash);
         store.prune_if_over_limit(1).unwrap();
 
-        assert!(store.has_blob(&d1).unwrap(), "pinned digest must survive prune");
-        assert!(!store.has_blob(&d2).unwrap(), "unpinned digest should be pruned");
+        assert!(
+            store.has_blob(&d1).unwrap(),
+            "pinned digest must survive prune"
+        );
+        assert!(
+            !store.has_blob(&d2).unwrap(),
+            "unpinned digest should be pruned"
+        );
     }
 }

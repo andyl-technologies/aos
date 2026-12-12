@@ -68,14 +68,14 @@ fn publish_metrics(pool: &str, destination: &Path) -> Result<()> {
     write_vm_metrics(&mut metrics, &vmstat)?;
     write_pool_metrics(&mut metrics, pool, health.trim(), fragmentation.trim())?;
 
-    let parent = destination
-        .parent()
-        .context("metrics destination has no parent")?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let staging = destination.with_extension("tmp");
-    fs::write(&staging, metrics).with_context(|| format!("writing {}", staging.display()))?;
-    fs::rename(&staging, destination)
-        .with_context(|| format!("publishing {}", destination.display()))
+    aos_fs::write_atomic(
+        destination,
+        metrics.as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("publishing {}", destination.display()))
 }
 
 fn zpool_output(arguments: &[&str]) -> Result<String> {

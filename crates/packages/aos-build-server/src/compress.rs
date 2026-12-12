@@ -234,89 +234,73 @@ pub async fn nar_stream(store_path: &str, compression: Compression) -> Result<Bo
             Ok(Body::from_stream(stream))
         }
         Compression::Zstd { level } => {
-            // Use std::process + ProcessGroupGuard for the dump command so we
-            // can pipe its ChildStdout directly into zstd as Stdio while still
-            // guaranteeing process-group cleanup on any early return.
-            let mut dump_cmd = std::process::Command::new("nix-store");
-            dump_cmd
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut dump = ProcessGroupGuard::spawn(&mut dump_cmd)
-                .context("spawning nix-store --dump")
-                .map_err(|e| {
-                    tracing::error!(store_path = %store_path, error = %e, "NAR dump failed to spawn");
-                    e
-                })?;
-
-            let dump_stdout: Stdio = dump.take_stdout().context("no stdout")?.into();
-
             let level_arg = format!("-{level}");
-            let mut zstd_child = Command::new("zstd")
-                .args(["-c", &level_arg])
-                .stdin(dump_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .context("spawning zstd compressor")
-                .map_err(|e| {
-                    tracing::error!(store_path = %store_path, error = %e, "zstd compressor failed to spawn");
-                    e
-                })?;
-
-            let zstd_stdout = match zstd_child.stdout.take() {
-                Some(stdout) => stdout,
-                None => {
-                    let _ = zstd_child.start_kill();
-                    anyhow::bail!("no stdout from zstd");
-                }
-            };
-            let stream = ManagedNarStream::new(zstd_stdout, Some(dump), zstd_child, "zstd");
-            Ok(Body::from_stream(stream))
+            spawn_compressed_nar_stream(store_path, "zstd", &["-c", &level_arg])
         }
         Compression::Xz { level } => {
-            let mut dump_cmd = std::process::Command::new("nix-store");
-            dump_cmd
-                .envs(aos_nix_env())
-                .args(["--dump", store_path])
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null());
-            let mut dump = ProcessGroupGuard::spawn(&mut dump_cmd)
-                .context("spawning nix-store --dump")
-                .map_err(|e| {
-                    tracing::error!(store_path = %store_path, error = %e, "NAR dump failed to spawn");
-                    e
-                })?;
-
-            let dump_stdout: Stdio = dump.take_stdout().context("no stdout")?.into();
-
             let level_arg = format!("-{level}");
-            let mut xz_child = Command::new("xz")
-                .args(["-c", "-T0", &level_arg])
-                .stdin(dump_stdout)
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .context("spawning xz compressor")
-                .map_err(|e| {
-                    tracing::error!(store_path = %store_path, error = %e, "xz compressor failed to spawn");
-                    e
-                })?;
-
-            let xz_stdout = match xz_child.stdout.take() {
-                Some(stdout) => stdout,
-                None => {
-                    let _ = xz_child.start_kill();
-                    anyhow::bail!("no stdout from xz");
-                }
-            };
-            let stream = ManagedNarStream::new(xz_stdout, Some(dump), xz_child, "xz");
-            Ok(Body::from_stream(stream))
+            spawn_compressed_nar_stream(store_path, "xz", &["-c", "-T0", &level_arg])
         }
     }
+}
+
+/// Spawns `nix-store --dump <store_path>` piped directly into `compressor` and
+/// returns the compressed output as a streaming response [`Body`].
+///
+/// # Errors
+///
+/// Returns an error if spawning `nix-store` or `compressor` fails, or if a
+/// child's stdout pipe is unavailable.
+fn spawn_compressed_nar_stream(
+    store_path: &str,
+    compressor: &'static str,
+    args: &[&str],
+) -> Result<Body> {
+    // Use std::process + ProcessGroupGuard for the dump command so we can pipe
+    // its ChildStdout directly into the compressor as Stdio while still
+    // guaranteeing process-group cleanup on any early return.
+    let mut dump_cmd = std::process::Command::new("nix-store");
+    dump_cmd
+        .envs(aos_nix_env())
+        .args(["--dump", store_path])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut dump = ProcessGroupGuard::spawn(&mut dump_cmd)
+        .context("spawning nix-store --dump")
+        .map_err(|e| {
+            tracing::error!(store_path = %store_path, error = %e, "NAR dump failed to spawn");
+            e
+        })?;
+
+    let dump_stdout: Stdio = dump.take_stdout().context("no stdout")?.into();
+
+    let mut comp_child = Command::new(compressor)
+        .args(args)
+        .stdin(dump_stdout)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawning {compressor} compressor"))
+        .map_err(|e| {
+            tracing::error!(
+                store_path = %store_path,
+                compressor = %compressor,
+                error = %e,
+                "compressor failed to spawn"
+            );
+            e
+        })?;
+
+    let comp_stdout = match comp_child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = comp_child.start_kill();
+            anyhow::bail!("no stdout from {compressor}");
+        }
+    };
+    let stream = ManagedNarStream::new(comp_stdout, Some(dump), comp_child, compressor);
+    Ok(Body::from_stream(stream))
 }
 
 /// Computes `(file_hash, file_size)` of a store path's compressed NAR —

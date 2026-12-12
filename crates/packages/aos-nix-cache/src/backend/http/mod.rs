@@ -336,7 +336,8 @@ impl CacheBackend for HttpBackend {
         {
             return Ok(());
         }
-        let size = std::fs::metadata(source)
+        let size = tokio::fs::metadata(source)
+            .await
             .with_context(|| format!("stat static file {}", source.display()))?
             .len();
 

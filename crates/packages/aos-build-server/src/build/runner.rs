@@ -43,7 +43,14 @@ impl<'a> BuildLifecycleGuard<'a> {
     ) -> Self {
         let root = state.views.root().to_path_buf();
         let build_state = BuildState::new(drv_path, view);
-        let _ = build_state.save(&root);
+        if let Err(error) = build_state.save(&root) {
+            tracing::warn!(
+                drv = %drv_path,
+                view = %view,
+                %error,
+                "failed to persist initial build recovery state"
+            );
+        }
         mgr.active_count.fetch_add(1, Ordering::Relaxed);
 
         Self {
@@ -59,7 +66,13 @@ impl<'a> BuildLifecycleGuard<'a> {
 
     fn mark_building(&mut self) {
         self.build_state.status = "building".to_string();
-        let _ = self.build_state.save(&self.root);
+        if let Err(error) = self.build_state.save(&self.root) {
+            tracing::warn!(
+                drv = %self.drv_path,
+                %error,
+                "failed to persist building recovery state"
+            );
+        }
     }
 
     fn mark_complete(&mut self) {

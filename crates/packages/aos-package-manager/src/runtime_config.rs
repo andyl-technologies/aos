@@ -3,7 +3,7 @@
 //! Owns exclusive worktree locking, safe module-name validation, private
 //! file publication, and native worktree application.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
@@ -43,7 +43,11 @@ fn validate_runtime_module_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn publish_runtime_module(source: &Path, destination: &Path, replace: bool) -> Result<()> {
+pub(crate) fn publish_runtime_module(
+    source: &Path,
+    destination: &Path,
+    replace: bool,
+) -> Result<()> {
     let bytes = std::fs::read(source)
         .with_context(|| format!("reading runtime module {}", source.display()))?;
     std::str::from_utf8(&bytes).context("runtime module source is not UTF-8")?;
@@ -63,6 +67,34 @@ pub(crate) fn publish_runtime_module(source: &Path, destination: &Path, replace:
         aos_fs::AtomicWriteOptions::new().mode(0o600),
     )
     .with_context(|| format!("installing runtime module {}", destination.display()))
+}
+
+fn remove_runtime_module(name: &str, worktree: &Path) -> Result<PathBuf> {
+    let _lock = acquire_runtime_config_lock(worktree)?;
+    validate_runtime_module_name(name)?;
+    runtime_authoring::initialize(worktree)?;
+    let source = worktree.join(name);
+    if !source.is_file() {
+        bail!("runtime module {} does not exist", source.display());
+    }
+
+    let trash = worktree
+        .parent()
+        .context("runtime worktree has no parent")?
+        .join("modules-trash");
+    std::fs::create_dir_all(&trash)?;
+    let destination = trash.join(format!("{}.{}.removed", name, std::process::id()));
+    if destination.exists() {
+        bail!(
+            "recoverable removal destination already exists: {}",
+            destination.display()
+        );
+    }
+
+    std::fs::rename(&source, &destination)?;
+    aos_fs::sync_directory(&trash)?;
+    aos_fs::sync_directory(worktree)?;
+    Ok(destination)
 }
 
 pub(crate) async fn run_runtime_config_command(
@@ -148,28 +180,13 @@ pub(crate) async fn run_runtime_config_command(
             Ok(())
         }
         RuntimeConfigCommand::Remove { name, worktree } => {
-            let _lock = acquire_runtime_config_lock(worktree)?;
-            validate_runtime_module_name(name)?;
-            runtime_authoring::initialize(worktree)?;
-            let source = worktree.join(name);
-            if !source.is_file() {
-                bail!("runtime module {} does not exist", source.display());
-            }
-            let trash = worktree
-                .parent()
-                .context("runtime worktree has no parent")?
-                .join("modules-trash");
-            std::fs::create_dir_all(&trash)?;
-            let destination = trash.join(format!("{}.{}.removed", name, std::process::id()));
-            if destination.exists() {
-                bail!(
-                    "recoverable removal destination already exists: {}",
-                    destination.display()
-                );
-            }
-            std::fs::rename(&source, &destination)?;
-            std::fs::File::open(&trash)?.sync_all()?;
-            std::fs::File::open(worktree)?.sync_all()?;
+            let name_owned = name.clone();
+            let worktree_owned = worktree.clone();
+            let destination = tokio::task::spawn_blocking(move || {
+                remove_runtime_module(&name_owned, &worktree_owned)
+            })
+            .await
+            .context("runtime module removal task failed")??;
             printer.success(&format!(
                 "Removed {name} to {}; run `apm config apply` to activate.",
                 destination.display()

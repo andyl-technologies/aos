@@ -22,7 +22,7 @@ fn format_sync_summary(registry: &str, result: &SyncResult) -> String {
         result.packages_added,
         result.packages_updated,
         result.packages_removed,
-        &result.new_commit[..result.new_commit.len().min(12)],
+        aos_core::text::truncate_chars(&result.new_commit, 12),
     )
 }
 
@@ -55,12 +55,13 @@ async fn run_with_options(
 ) -> Result<()> {
     // If a specific registry was requested, validate it exists.
     if let Some(name) = registry_filter
-        && config.find_registry(name).is_none() {
-            return Err(RegistrySyncError {
-                message: format!("registry '{name}' not found"),
-            }
-            .into());
+        && config.find_registry(name).is_none()
+    {
+        return Err(RegistrySyncError {
+            message: format!("registry '{name}' not found"),
         }
+        .into());
+    }
 
     let cache_dir = config.cache_path();
     let registries_dir = config.scope.registries_path();
@@ -84,9 +85,10 @@ async fn run_with_options(
 
         // If a filter is set, skip non-matching registries.
         if let Some(name) = registry_filter
-            && reg_config.name != name {
-                continue;
-            }
+            && reg_config.name != name
+        {
+            continue;
+        }
 
         any_synced = true;
 
