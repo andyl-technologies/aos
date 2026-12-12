@@ -26,6 +26,7 @@ use aos_boot_media::stderr_reason;
 
 use crate::device::discover_host_layout;
 use crate::trust;
+use crate::{HELPER_TIMEOUT, VERITY_TIMEOUT, run_bounded_helper};
 
 use esp::{ESP_MOUNT, bounded_file, extract_text_section, matching_ukis, mount_esp_read_only};
 
@@ -244,9 +245,10 @@ pub fn verify_slot(slot: BootSlot) -> Result<VerifiedSlot, VerificationError> {
         |uki| trust::verify_uki(uki).map_err(|_| VerificationError::UkiSignature),
         extract_text_section,
         |root_hash| {
-            run_success(
+            run_success_with_timeout(
                 "/bin/veritysetup",
                 ["verify", root_data, root_hash_device, root_hash],
+                VERITY_TIMEOUT,
             )
             .map_err(|_| VerificationError::Verity)
         },
@@ -324,9 +326,9 @@ fn read_manifest_slot(slot: BootSlot) -> Result<ManifestSlot, VerificationError>
         BootSlot::A => "A",
         BootSlot::B => "B",
     };
-    let output = Command::new("/bin/jq")
-        .args(["-er", "--arg", "slot", slot_name, MANIFEST_FILTER, MANIFEST])
-        .output()?;
+    let mut command = Command::new("/bin/jq");
+    command.args(["-er", "--arg", "slot", slot_name, MANIFEST_FILTER, MANIFEST]);
+    let output = run_bounded_helper(&mut command, HELPER_TIMEOUT)?;
     if !output.status.success() {
         return Err(VerificationError::Manifest(stderr_reason(&output)));
     }
@@ -385,13 +387,19 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = Command::new(program).args(args).output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(VerificationError::Helper(format!(
-            "{program}: {}",
-            stderr_reason(&output)
-        )))
-    }
+    run_success_with_timeout(program, args, HELPER_TIMEOUT)
+}
+
+fn run_success_with_timeout<I, S>(
+    program: &str,
+    args: I,
+    timeout: std::time::Duration,
+) -> Result<(), VerificationError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    crate::run_success(program, args, timeout, VerificationError::Io, |reason| {
+        VerificationError::Helper(format!("{program}: {reason}"))
+    })
 }

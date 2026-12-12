@@ -46,7 +46,9 @@ pub(super) fn validate_stage_authority(request: &Request) -> Result<StageAuthori
         "physical staging running identity is absent from the retained index"
     );
 
-    let active = parse_normal(&fs::read_to_string("/proc/cmdline")?)?;
+    let cmdline =
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/cmdline"), crate::MAX_CMDLINE_BYTES)?;
+    let active = parse_normal(&cmdline)?;
     let target = match active.slot {
         BootSlot::A => "b",
         BootSlot::B => "a",
@@ -175,7 +177,10 @@ pub(super) fn validate_candidate_metadata(mounted: &Path, candidate: &Value) -> 
 
 pub(super) fn validate_esp_mount(esp: &Path) -> Result<()> {
     let name = esp.file_name().context("ESP node has no name")?;
-    let id = fs::read_to_string(Path::new("/sys/class/block").join(name).join("dev"))?;
+    let id = crate::read_bounded_proc_or_sys_text(
+        &Path::new("/sys/class/block").join(name).join("dev"),
+        crate::MAX_SYSFS_ATTR_BYTES,
+    )?;
     let mounts = aos_boot_media::mountinfo::read_current()?;
     let matches = aos_boot_media::mountinfo::find_by_mount_point(&mounts, "/boot");
     ensure!(

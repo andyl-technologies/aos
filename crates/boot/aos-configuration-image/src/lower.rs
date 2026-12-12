@@ -108,7 +108,7 @@ pub fn prepare(input: &Input, effect: &str, revision: &str, tools: &Tools) -> Re
                 .into(),
             receipt_effect: effect.into(),
             input_sha256,
-            image_sha256: sha256_file(&image)?,
+            image_sha256: hash_regular_file(&image)?,
             tree_sha256: hash_tree(&tree)?,
         };
         let receipt = Receipt {
@@ -307,11 +307,7 @@ pub fn validate_beneath(lower: &Lower, effect: &str, tools: &Tools, root: &Path)
             .context("lower image is not absolute")?,
     );
     ensure!(
-        fs::symlink_metadata(&image)?.is_file(),
-        "retained lower image is not a regular file"
-    );
-    ensure!(
-        sha256_file(&image)? == lower.image_sha256,
+        hash_regular_file(&image)? == lower.image_sha256,
         "retained lower image checksum differs"
     );
     run_fsck(&tools.fsck, &image)
@@ -376,9 +372,11 @@ fn digest(value: &serde_json::Value) -> Result<String> {
     Ok(Sha256Digest::of_bytes(aos_core::json::canonical_json(value)?).to_string())
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let digest =
-        Sha256Digest::of_file(path).with_context(|| format!("hashing {}", path.display()))?;
+fn hash_regular_file(path: &Path) -> Result<String> {
+    let file = aos_fs::open_regular_nofollow(path, false)
+        .with_context(|| format!("opening regular file {}", path.display()))?;
+    let (digest, _) =
+        aos_core::io::hash_reader(file).with_context(|| format!("hashing {}", path.display()))?;
     Ok(digest.to_string())
 }
 
@@ -430,7 +428,7 @@ fn collect_tree_records(
                 relative,
                 "file",
                 format!("{mode:04o}"),
-                sha256_file(&path)?
+                hash_regular_file(&path)?
             ]));
         } else if metadata.file_type().is_char_device() && metadata.rdev() == 0 {
             records.push(serde_json::json!([relative, "whiteout"]));

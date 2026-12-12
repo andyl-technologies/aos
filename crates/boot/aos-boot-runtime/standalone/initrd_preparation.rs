@@ -10,6 +10,7 @@
 use std::error::Error;
 use std::fmt;
 use std::fs;
+use std::io::Read as _;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -18,6 +19,8 @@ const BOOT_CONFIGURATION: &str = env!("AOS_BOOT_CONFIGURATION");
 const CONFIGURATION_BOOT: &str = env!("AOS_CONFIGURATION_BOOT");
 const SYSROOT: &str = "/sysroot";
 const PROFILE_ENV: &str = "/run/aos-profile-gen.env";
+const MAX_MANIFEST_DIGEST_BYTES: u64 = 128;
+const MAX_PROFILE_ENV_BYTES: u64 = 4096;
 
 fn main() {
     if let Err(error) = run() {
@@ -114,16 +117,11 @@ fn run_deployment(
             "trusted artifact manifest digest is outside the immutable store",
         ));
     }
-    let metadata = fs::symlink_metadata(&digest_path).map_err(|error| {
-        PreparationError::io("inspecting trusted artifact manifest digest", error)
-    })?;
-    if !metadata.is_file() || metadata.len() > 128 {
-        return Err(PreparationError::message(
-            "trusted artifact manifest digest is not a bounded regular file",
-        ));
-    }
-    let digest = fs::read_to_string(&digest_path)
-        .map_err(|error| PreparationError::io("reading trusted artifact manifest digest", error))?;
+    let digest = read_bounded_regular_string(
+        &digest_path,
+        MAX_MANIFEST_DIGEST_BYTES,
+        "trusted artifact manifest digest",
+    )?;
     let digest = digest.trim_end_matches('\n');
     validate_manifest_digest(digest)?;
 
@@ -207,8 +205,11 @@ fn seed_configuration(root: &Path, profile_environment: &Path) -> Result<()> {
 }
 
 fn read_profile_generation(path: &Path) -> Result<u32> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| PreparationError::io("reading profile generation environment", error))?;
+    let text = read_bounded_regular_string(
+        path,
+        MAX_PROFILE_ENV_BYTES,
+        "profile generation environment",
+    )?;
     let mut lines = text.lines();
     let line = lines
         .next()
@@ -225,6 +226,30 @@ fn read_profile_generation(path: &Path) -> Result<u32> {
         PreparationError::message(format!("profile generation is not a u32: {error}"))
     })?;
     Ok(generation)
+}
+
+fn read_bounded_regular_string(path: &Path, limit: u64, label: &str) -> Result<String> {
+    let file = fs::File::open(path)
+        .map_err(|error| PreparationError::io(&format!("opening {label}"), error))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| PreparationError::io(&format!("inspecting {label}"), error))?;
+    if !metadata.is_file() {
+        return Err(PreparationError::message(format!(
+            "{label} is not a regular file"
+        )));
+    }
+    let mut bytes = Vec::new();
+    file.take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| PreparationError::io(&format!("reading {label}"), error))?;
+    if (bytes.len() as u64) > limit {
+        return Err(PreparationError::message(format!(
+            "{label} exceeds its {limit}-byte limit"
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|error| PreparationError::message(format!("{label} is not valid UTF-8: {error}")))
 }
 
 fn run_exact(

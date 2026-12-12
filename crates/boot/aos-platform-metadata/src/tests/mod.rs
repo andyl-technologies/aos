@@ -12,11 +12,7 @@ mod facts;
 mod http;
 mod offline;
 
-pub(super) fn sha256_hex(bytes: &[u8]) -> String {
-    use sha2::{Digest as _, Sha256};
-
-    format!("{:x}", Sha256::digest(bytes))
-}
+pub(super) use aos_core::digest::sha256_hex;
 
 pub(super) fn block_on<F: std::future::Future>(f: F) -> F::Output {
     tokio::runtime::Builder::new_current_thread()

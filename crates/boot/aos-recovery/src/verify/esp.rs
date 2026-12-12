@@ -8,6 +8,8 @@ use std::process::Command;
 use aos_boot_identity::pe::read_uki_text;
 use aos_boot_media::{MediaError, digest, mountinfo, stderr_reason};
 
+use crate::{HELPER_TIMEOUT, run_bounded_helper};
+
 use super::VerificationError;
 
 pub(super) const ESP_MOUNT: &str = "/run/aos-recovery/esp";
@@ -35,11 +37,12 @@ pub(super) fn mount_esp_read_only(device: &Path) -> Result<(), VerificationError
         };
     }
 
-    let output = Command::new("/bin/mount")
+    let mut command = Command::new("/bin/mount");
+    command
         .args(["-t", "vfat", "-o", "ro,nodev,nosuid,noexec"])
         .arg(device)
-        .arg(ESP_MOUNT)
-        .output()?;
+        .arg(ESP_MOUNT);
+    let output = run_bounded_helper(&mut command, HELPER_TIMEOUT)?;
     if output.status.success() {
         Ok(())
     } else {

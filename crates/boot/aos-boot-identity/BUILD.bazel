@@ -39,7 +39,10 @@ rust_binary(
     srcs = ["src/main.rs"],
     crate_root = "src/main.rs",
     package = PACKAGE,
-    deps = [":aos_boot_identity"],
+    deps = [
+        ":aos_boot_identity",
+        "//crates/core/aos-fs:aos_fs",
+    ],
 )
 
 rust_test(

@@ -21,6 +21,8 @@
 //! - [`block`] writes a byte stream to a block device and verifies it by
 //!   reading it back.
 //! - [`mountinfo`] parses `/proc/self/mountinfo` entries with octal unescaping.
+//! - [`process`] runs fixed helper executables with bounded stdout/stderr
+//!   capture, concurrent stdin streaming, and timeout enforcement.
 //! - [`trust`] verifies UKIs and detached signatures against a PEM db snapshot.
 //!
 //! All fallible operations return [`MediaError`].
@@ -32,6 +34,7 @@ pub mod device;
 pub mod digest;
 pub mod directory;
 pub mod mountinfo;
+pub mod process;
 pub mod trust;
 
 use std::error::Error;
@@ -195,6 +198,16 @@ mod tests {
 
         let missing = read_bounded_file(&dir.0.join("absent"), 16).unwrap_err();
         assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        Ok(())
+    }
+
+    #[test]
+    fn read_bounded_file_streams_procfs_pseudofile_with_zero_stat_len() -> io::Result<()> {
+        let cmdline = std::path::Path::new("/proc/cmdline");
+        if cmdline.exists() {
+            let bytes = read_bounded_file(cmdline, 64 * 1024)?;
+            assert!(!bytes.is_empty());
+        }
         Ok(())
     }
 }

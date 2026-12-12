@@ -12,10 +12,15 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::MediaError;
+use crate::process::run_bounded_output;
 
 const MAX_SYSFS_ATTR_BYTES: u64 = 4096;
+const BLKID_TIMEOUT: Duration = Duration::from_secs(30);
+const BLKID_MAX_STDOUT: usize = 256 * 1024;
+const BLKID_MAX_STDERR: usize = 64 * 1024;
 
 /// The GPT partition labels that identify an installed AOS disk.
 pub const INSTALLED_PARTITION_LABELS: [&str; 6] = [
@@ -130,10 +135,16 @@ pub fn matching_devices(
     field: &str,
     value: &str,
 ) -> Result<Vec<PathBuf>, MediaError> {
-    let output = Command::new(blkid)
+    let mut command = Command::new(blkid);
+    command
         .args(["-c", "/dev/null", "-o", "device", "-t"])
-        .arg(format!("{field}={value}"))
-        .output()?;
+        .arg(format!("{field}={value}"));
+    let output = run_bounded_output(
+        &mut command,
+        BLKID_TIMEOUT,
+        BLKID_MAX_STDOUT,
+        BLKID_MAX_STDERR,
+    )?;
     // blkid exits 2 when no device carries the requested tag.
     if output.status.code() == Some(2) {
         return Ok(Vec::new());
@@ -169,10 +180,16 @@ pub fn matching_devices(
 ///
 /// Returns [`MediaError`] when `blkid` cannot run or prints non-UTF-8 output.
 pub fn probe_type(blkid: &Path, device: &Path) -> Result<Option<String>, MediaError> {
-    let output = Command::new(blkid)
+    let mut command = Command::new(blkid);
+    command
         .args(["-c", "/dev/null", "-p", "-s", "TYPE", "-o", "value"])
-        .arg(device)
-        .output()?;
+        .arg(device);
+    let output = run_bounded_output(
+        &mut command,
+        BLKID_TIMEOUT,
+        BLKID_MAX_STDOUT,
+        BLKID_MAX_STDERR,
+    )?;
     if !output.status.success() {
         return Ok(None);
     }

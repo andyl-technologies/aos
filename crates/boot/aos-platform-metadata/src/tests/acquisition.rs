@@ -99,7 +99,7 @@ fn shared_bundle_pointer_checks_pin_and_entrypoint() {
         200,
         bytes,
     );
-    let digest = crate::bundle::sha256_hex(bytes);
+    let digest = aos_core::digest::sha256_hex(bytes);
     assert_eq!(
         block_on(pointer("host.nix", &digest).resolve(&http))
             .unwrap()

@@ -78,9 +78,10 @@ pub(crate) fn run(arguments: &[String]) -> Result<()> {
 
 fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
     validate_boot_mount()?;
-    let images: Value = serde_json::from_slice(&read_bounded(
+    let images: Value = serde_json::from_slice(&crate::read_bounded(
         &Path::new(IMAGE_PROFILE).join("state.json"),
         1024 * 1024,
+        "boot evidence",
     )?)?;
     let running_number = images
         .get("running")
@@ -126,8 +127,8 @@ fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
     let live_uki = resolve_unique_live_uki(Path::new(BOOT_ROOT), &installed)?;
     let measurement = PathBuf::from(format!("{}.measurement", recorded_uki.display()));
     let signature = PathBuf::from(format!("{}.sig", measurement.display()));
-    read_bounded(&signature, 16 * 1024)?;
-    let measurement_bytes = read_bounded(&measurement, 4096)?;
+    crate::read_bounded(&signature, 16 * 1024, "boot evidence")?;
+    let measurement_bytes = crate::read_bounded(&measurement, 4096, "boot evidence")?;
     // Verify the exact buffered document that is parsed below. Re-reading the
     // mutable payload path after verification would introduce a substitution race.
     let mut verifier = Command::new(openssl)
@@ -173,8 +174,9 @@ fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
         "signed UKI grew beyond its bound"
     );
     captured_file.sync_all()?;
+    let (captured_digest, _) = aos_core::io::hash_reader(fs::File::open(&captured)?)?;
     ensure!(
-        sha256_file(&captured)? == parsed.uki_sha256,
+        captured_digest.hex() == parsed.uki_sha256,
         "signed measurement belongs to a different boot artifact"
     );
 
@@ -219,21 +221,6 @@ fn unique_parameter(cmdline: &str, name: &str) -> Result<Option<String>> {
         [value] if !value.is_empty() => Ok(Some((*value).into())),
         _ => bail!("signed UKI command line has ambiguous or empty {name}"),
     }
-}
-
-fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
-        match error {
-            aos_fs::FsError::NotRegularFile => {
-                anyhow::anyhow!("boot evidence is not a bounded regular file")
-            }
-            aos_fs::FsError::ExceedsLimit { .. } => {
-                anyhow::anyhow!("boot evidence grew beyond its bound")
-            }
-            other => anyhow::Error::new(other),
-        }
-    })
 }
 
 fn validate_boot_mount() -> Result<()> {
@@ -386,10 +373,6 @@ fn parse_measurement(document: &str) -> Result<UkiMeasurement> {
         uki_sha256: uki_sha256.to_string(),
         expected_pcr11: format!("sha256:{expected_pcr11}"),
     })
-}
-
-fn sha256_file(path: &Path) -> Result<String> {
-    Ok(aos_core::Sha256Digest::of_file(path)?.hex())
 }
 
 #[cfg(test)]

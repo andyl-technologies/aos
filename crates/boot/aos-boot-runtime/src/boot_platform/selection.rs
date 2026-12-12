@@ -95,7 +95,9 @@ pub(super) fn exhausted_candidate_boot(rollout: &RolloutRequest) -> Result<bool>
         fs::read_link("/run/current-system")? == Path::new(&rollout.predecessor.toplevel),
         "running immutable root differs from retained predecessor"
     );
-    let active = aos_boot_identity::parse_normal(&fs::read_to_string("/proc/cmdline")?)?;
+    let cmdline =
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/cmdline"), crate::MAX_CMDLINE_BYTES)?;
+    let active = aos_boot_identity::parse_normal(&cmdline)?;
     let slot = match active.slot {
         aos_boot_identity::BootSlot::A => "A",
         aos_boot_identity::BootSlot::B => "B",
@@ -188,7 +190,9 @@ pub(super) fn validate_clean_running_boot(rollout: &RolloutRequest, stable: &str
     };
     let selected = firmware_entry("LoaderEntrySelected")?;
     let current = fs::read_link("/run/current-system")?;
-    let active = aos_boot_identity::parse_normal(&fs::read_to_string("/proc/cmdline")?)?;
+    let cmdline =
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/cmdline"), crate::MAX_CMDLINE_BYTES)?;
+    let active = aos_boot_identity::parse_normal(&cmdline)?;
     let slot = match active.slot {
         aos_boot_identity::BootSlot::A => "A",
         aos_boot_identity::BootSlot::B => "B",

@@ -15,11 +15,6 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-/// Computes the exact payload digest used by transport pins and source wrappers.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    aos_core::digest::sha256_hex(bytes)
-}
-
 /// Maximum encoded bundle size, also applied by the HTTP transport.
 pub const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
@@ -158,7 +153,7 @@ impl ConfigBundle {
     pub fn host_module(&self, bytes: &[u8]) -> String {
         format!(
             "# aos.config-bundle/v1 sha256:{}\nimport ./source/{}\n",
-            sha256_hex(bytes),
+            aos_core::digest::sha256_hex(bytes),
             self.entrypoint
         )
     }
@@ -323,7 +318,11 @@ mod tests {
 
         std::fs::write(root.join("data/settings.toml"), b"x = 2\n").unwrap();
         assert!(bundle.verify_tree(&root).is_err());
-        assert!(bundle.host_module(bytes).contains(&sha256_hex(bytes)));
+        assert!(
+            bundle
+                .host_module(bytes)
+                .contains(&aos_core::digest::sha256_hex(bytes))
+        );
     }
 
     #[test]

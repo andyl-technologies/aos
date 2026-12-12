@@ -9,6 +9,7 @@ use std::process::Command;
 use aos_boot_identity::{BootSlot, parse_normal, parse_recovery, pe::read_uki_text};
 
 use crate::trust;
+use crate::{HELPER_TIMEOUT, VERITY_TIMEOUT, run_bounded_helper};
 
 use super::{BUNDLE_DIR, Component, RestoreError, bounded_regular, sha256, stderr_reason};
 
@@ -67,10 +68,9 @@ pub(super) fn parse_manifest() -> Result<(String, BTreeMap<String, Component>), 
 }
 
 pub(super) fn project_manifest(jq: &Path, manifest: &Path) -> Result<String, RestoreError> {
-    let output = Command::new(jq)
-        .args(["-er", MANIFEST_FILTER])
-        .arg(manifest)
-        .output()?;
+    let mut command = Command::new(jq);
+    command.args(["-er", MANIFEST_FILTER]).arg(manifest);
+    let output = run_bounded_helper(&mut command, HELPER_TIMEOUT)?;
     if !output.status.success() {
         return Err(RestoreError::Manifest(stderr_reason(&output)));
     }
@@ -272,12 +272,13 @@ pub(super) fn verify_bundle_verity(
     let hash = components
         .get("root-verity")
         .ok_or_else(|| RestoreError::Manifest("bundle has no root-verity component".into()))?;
-    let output = Command::new("/bin/veritysetup")
+    let mut command = Command::new("/bin/veritysetup");
+    command
         .arg("verify")
         .arg(&root.path)
         .arg(&hash.path)
-        .arg(root_hash)
-        .output()?;
+        .arg(root_hash);
+    let output = run_bounded_helper(&mut command, VERITY_TIMEOUT)?;
     if !output.status.success() {
         return Err(RestoreError::Component(format!(
             "root image and verity tree are incoherent: {}",

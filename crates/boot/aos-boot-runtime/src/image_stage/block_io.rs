@@ -120,16 +120,7 @@ pub(super) fn digest_reader(reader: &mut impl Read) -> Result<String> {
 }
 
 pub(super) fn read_bounded(path: &Path, size: u64) -> Result<Vec<u8>> {
-    let max_bytes = usize::try_from(size).unwrap_or(usize::MAX);
-    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
-        match error {
-            aos_fs::FsError::NotRegularFile => anyhow::anyhow!("metadata is not a regular file"),
-            aos_fs::FsError::ExceedsLimit { .. } => {
-                anyhow::anyhow!("metadata exceeds its boundary")
-            }
-            other => anyhow::Error::new(other),
-        }
-    })
+    crate::read_bounded(path, size, "metadata")
 }
 
 pub(super) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {

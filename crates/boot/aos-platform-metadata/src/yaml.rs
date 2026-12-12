@@ -49,42 +49,49 @@ pub(super) fn parse_metadata(bytes: &[u8]) -> Result<NoCloudMetadata> {
 /// Parse the v2 netplan subset carried by NoCloud `network-config`.
 pub(super) fn parse_netplan(bytes: &[u8]) -> Result<StaticNetwork> {
     let lines = lines(bytes)?;
-    let mut ethernets_entry = None;
+    let Some((ethernets_index, ethernets_value)) = find_ethernets_entry(&lines)? else {
+        return parse_v1(&lines);
+    };
+
+    let candidates = if !ethernets_value.trim().is_empty() {
+        parse_v2_ethernets_flow(ethernets_value)?
+    } else {
+        parse_v2_ethernets_block(&lines, ethernets_index)?
+    };
+    Ok(select_seedable_interface(candidates))
+}
+
+fn find_ethernets_entry<'a>(lines: &[Line<'a>]) -> Result<Option<(usize, &'a str)>> {
     for (index, line) in lines.iter().enumerate() {
         if let Some((key, value)) = key_value(line.text)?
             && key == "ethernets"
         {
-            ethernets_entry = Some((index, value));
-            break;
+            return Ok(Some((index, value)));
         }
     }
-    let Some((ethernets_index, ethernets_value)) = ethernets_entry else {
-        return parse_v1(&lines);
-    };
-    if !ethernets_value.trim().is_empty() {
-        let mut candidates = Vec::new();
-        for (name, value) in flow_mapping(ethernets_value)? {
-            let mut network = parse_v2_interface_flow(&value)?;
-            network.interface_name = Some(name);
-            candidates.push(network);
-        }
-        candidates.sort_by(|left, right| left.interface_name.cmp(&right.interface_name));
-        return Ok(candidates
-            .into_iter()
-            .find(StaticNetwork::is_seedable)
-            .unwrap_or_default());
+    Ok(None)
+}
+
+fn parse_v2_ethernets_flow(value: &str) -> Result<Vec<StaticNetwork>> {
+    let mut candidates = Vec::new();
+    for (name, interface_value) in flow_mapping(value)? {
+        let mut network = parse_v2_interface_flow(&interface_value)?;
+        network.interface_name = Some(name);
+        candidates.push(network);
     }
+    Ok(candidates)
+}
+
+fn parse_v2_ethernets_block(
+    lines: &[Line<'_>],
+    ethernets_index: usize,
+) -> Result<Vec<StaticNetwork>> {
     let ethernets_indent = lines[ethernets_index].indent;
-    let ethernet_end = lines
-        .iter()
-        .enumerate()
-        .skip(ethernets_index + 1)
-        .find_map(|(index, line)| (line.indent <= ethernets_indent).then_some(index))
-        .unwrap_or(lines.len());
-    let ethernet_lines = &lines[ethernets_index + 1..ethernet_end];
+    let ethernet_lines = nested_block_slice(lines, ethernets_index, ethernets_indent);
     let Some(interface_indent) = ethernet_lines.iter().map(|line| line.indent).min() else {
-        return Ok(StaticNetwork::default());
+        return Ok(Vec::new());
     };
+
     let mut candidates = Vec::new();
     let mut index = 0;
     while index < ethernet_lines.len() {
@@ -99,12 +106,7 @@ pub(super) fn parse_netplan(bytes: &[u8]) -> Result<StaticNetwork> {
         };
         let interface_name = nonempty_scalar(name)?
             .ok_or_else(|| anyhow!("empty netplan ethernet interface name"))?;
-        let end = ethernet_lines
-            .iter()
-            .enumerate()
-            .skip(index + 1)
-            .find_map(|(next, nested)| (nested.indent <= interface_indent).then_some(next))
-            .unwrap_or(ethernet_lines.len());
+        let end = nested_block_end(ethernet_lines, index, interface_indent);
         let mut network = if value.trim().is_empty() {
             parse_v2_interface(&ethernet_lines[index + 1..end], interface_indent)?
         } else {
@@ -114,35 +116,25 @@ pub(super) fn parse_netplan(bytes: &[u8]) -> Result<StaticNetwork> {
         candidates.push(network);
         index = end;
     }
+    Ok(candidates)
+}
+
+fn select_seedable_interface(mut candidates: Vec<StaticNetwork>) -> StaticNetwork {
     // YAML mapping order is not semantic. Pick the lexicographically first
     // seedable interface so equivalent documents cannot change link selection
     // merely by reordering keys.
     candidates.sort_by(|left, right| left.interface_name.cmp(&right.interface_name));
-    Ok(candidates
+    candidates
         .into_iter()
         .find(StaticNetwork::is_seedable)
-        .unwrap_or_default())
+        .unwrap_or_default()
 }
 
 fn parse_v1(lines: &[Line<'_>]) -> Result<StaticNetwork> {
-    let Some((physical_index, physical_indent)) =
-        lines.iter().enumerate().find_map(|(index, line)| {
-            let item = line.text.strip_prefix('-')?.trim();
-            let (key, value) = key_value(item).ok().flatten()?;
-            (key == "type" && value == "physical").then_some((index, line.indent))
-        })
-    else {
+    let Some(physical) = find_typed_sequence_block(lines, "physical", false) else {
         return Ok(StaticNetwork::default());
     };
-    let physical_end = lines
-        .iter()
-        .enumerate()
-        .skip(physical_index + 1)
-        .find_map(|(index, line)| {
-            (line.indent == physical_indent && line.text.starts_with('-')).then_some(index)
-        })
-        .unwrap_or(lines.len());
-    let physical = &lines[physical_index + 1..physical_end];
+
     let mut network = StaticNetwork::default();
     for line in physical {
         if let Some((key, value)) = key_value(line.text)? {
@@ -156,31 +148,43 @@ fn parse_v1(lines: &[Line<'_>]) -> Result<StaticNetwork> {
         }
     }
 
-    let Some((subnet_index, subnet_indent)) =
-        physical.iter().enumerate().find_map(|(index, line)| {
-            let item = line.text.strip_prefix('-')?.trim();
-            let (key, value) = key_value(item).ok().flatten()?;
-            (key == "type" && value == "static").then_some((index, line.indent))
-        })
-    else {
-        return Ok(network);
-    };
-    let subnet_end = physical
+    if let Some(subnet) = find_typed_sequence_block(physical, "static", true) {
+        parse_v1_static_subnet(subnet, &mut network)?;
+    }
+    Ok(network)
+}
+
+fn find_typed_sequence_block<'a>(
+    lines: &'a [Line<'a>],
+    expected_type: &str,
+    stop_on_outdent: bool,
+) -> Option<&'a [Line<'a>]> {
+    let (start_index, item_indent) = lines.iter().enumerate().find_map(|(index, line)| {
+        let item = line.text.strip_prefix('-')?.trim();
+        let (key, value) = key_value(item).ok().flatten()?;
+        (key == "type" && value == expected_type).then_some((index, line.indent))
+    })?;
+    let end = lines
         .iter()
         .enumerate()
-        .skip(subnet_index + 1)
+        .skip(start_index + 1)
         .find_map(|(index, line)| {
-            (line.indent <= subnet_indent && line.text.starts_with('-')).then_some(index)
+            let at_boundary = if stop_on_outdent {
+                line.indent <= item_indent
+            } else {
+                line.indent == item_indent
+            };
+            (at_boundary && line.text.starts_with('-')).then_some(index)
         })
-        .unwrap_or(physical.len());
-    let subnet = &physical[subnet_index + 1..subnet_end];
+        .unwrap_or(lines.len());
+    Some(&lines[start_index + 1..end])
+}
+
+fn parse_v1_static_subnet(subnet: &[Line<'_>], network: &mut StaticNetwork) -> Result<()> {
     let mut address = None;
     let mut netmask = None;
-    let mut index = 0;
-    while index < subnet.len() {
-        let line = &subnet[index];
+    for (index, line) in subnet.iter().enumerate() {
         let Some((key, value)) = key_value(line.text)? else {
-            index += 1;
             continue;
         };
         match key {
@@ -193,7 +197,6 @@ fn parse_v1(lines: &[Line<'_>]) -> Result<StaticNetwork> {
             "dns_nameservers" => network.dns = inline_list(value)?,
             _ => {}
         }
-        index += 1;
     }
     if let Some(address) = address {
         network.addresses.push(match netmask {
@@ -204,7 +207,7 @@ fn parse_v1(lines: &[Line<'_>]) -> Result<StaticNetwork> {
             _ => address,
         });
     }
-    Ok(network)
+    Ok(())
 }
 
 fn parse_v2_interface(lines: &[Line<'_>], interface_indent: usize) -> Result<StaticNetwork> {
@@ -215,78 +218,91 @@ fn parse_v2_interface(lines: &[Line<'_>], interface_indent: usize) -> Result<Sta
         .map(|line| line.indent)
         .min()
         .unwrap_or(interface_indent + 1);
-    let mut index = 0;
-    while index < lines.len() {
-        let line = &lines[index];
+
+    for (index, line) in lines.iter().enumerate() {
         if line.indent != direct_indent {
-            index += 1;
             continue;
         }
         let Some((key, value)) = key_value(line.text)? else {
-            index += 1;
             continue;
         };
         if line.indent <= interface_indent {
             break;
         }
-        match key {
-            "addresses" if value.trim().is_empty() => {
-                network.addresses = block_list(lines, index, line.indent)?;
-            }
-            "addresses" => network.addresses = inline_list(value)?,
-            "gateway4" | "gateway6" if network.gateway.is_none() => {
-                network.gateway = nonempty_scalar(value)?;
-            }
-            "nameservers" if value.trim().is_empty() => {
-                if let Some((nested_index, nested)) = lines
-                    .iter()
-                    .enumerate()
-                    .skip(index + 1)
-                    .take_while(|(_, nested)| nested.indent > line.indent)
-                    .find_map(|(nested_index, nested)| {
-                        let (nested_key, nested_value) = key_value(nested.text).ok().flatten()?;
-                        (nested_key == "addresses")
-                            .then_some((nested_index, (nested, nested_value)))
-                    })
-                {
-                    network.dns = if nested.1.trim().is_empty() {
-                        block_list(lines, nested_index, nested.0.indent)?
-                    } else {
-                        inline_list(nested.1)?
-                    };
-                }
-            }
-            "nameservers" => {
-                let mapping = flow_mapping(value)?;
-                if let Some(addresses) = mapping.get("addresses") {
-                    network.dns = inline_list(addresses)?;
-                }
-            }
-            "match" if value.trim().is_empty() => {
-                network.mac = nested_scalar(lines, index, line.indent, "macaddress")?
-                    .map(|mac| mac.to_lowercase());
-            }
-            "match" => {
-                let mapping = flow_mapping(value)?;
-                network.mac = mapping
-                    .get("macaddress")
-                    .map(String::as_str)
-                    .map(nonempty_scalar)
-                    .transpose()?
-                    .flatten()
-                    .map(|mac| mac.to_lowercase());
-            }
-            "routes" if value.trim().starts_with('[') && network.gateway.is_none() => {
-                network.gateway = flow_routes_gateway(value)?;
-            }
-            "routes" if value.trim().is_empty() && network.gateway.is_none() => {
-                network.gateway = block_routes_gateway(lines, index, line.indent)?;
-            }
-            _ => {}
-        }
-        index += 1;
+        apply_v2_interface_field(&mut network, lines, index, line.indent, key, value)?;
     }
     Ok(network)
+}
+
+fn apply_v2_interface_field(
+    network: &mut StaticNetwork,
+    lines: &[Line<'_>],
+    index: usize,
+    indent: usize,
+    key: &str,
+    value: &str,
+) -> Result<()> {
+    match key {
+        "addresses" if value.trim().is_empty() => {
+            network.addresses = block_list(lines, index, indent)?;
+        }
+        "addresses" => network.addresses = inline_list(value)?,
+        "gateway4" | "gateway6" if network.gateway.is_none() => {
+            network.gateway = nonempty_scalar(value)?;
+        }
+        "nameservers" if value.trim().is_empty() => {
+            if let Some(dns) = parse_v2_nameservers_block(lines, index, indent)? {
+                network.dns = dns;
+            }
+        }
+        "nameservers" => {
+            let mapping = flow_mapping(value)?;
+            if let Some(addresses) = mapping.get("addresses") {
+                network.dns = inline_list(addresses)?;
+            }
+        }
+        "match" if value.trim().is_empty() => {
+            network.mac =
+                nested_scalar(lines, index, indent, "macaddress")?.map(|mac| mac.to_lowercase());
+        }
+        "match" => {
+            network.mac = parse_flow_mac(value)?;
+        }
+        "routes" if value.trim().starts_with('[') && network.gateway.is_none() => {
+            network.gateway = flow_routes_gateway(value)?;
+        }
+        "routes" if value.trim().is_empty() && network.gateway.is_none() => {
+            network.gateway = block_routes_gateway(lines, index, indent)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_v2_nameservers_block(
+    lines: &[Line<'_>],
+    parent_index: usize,
+    parent_indent: usize,
+) -> Result<Option<Vec<String>>> {
+    let Some((nested_index, nested_indent, nested_value)) = lines
+        .iter()
+        .enumerate()
+        .skip(parent_index + 1)
+        .take_while(|(_, nested)| nested.indent > parent_indent)
+        .find_map(|(nested_index, nested)| {
+            let (nested_key, nested_value) = key_value(nested.text).ok().flatten()?;
+            (nested_key == "addresses").then_some((nested_index, nested.indent, nested_value))
+        })
+    else {
+        return Ok(None);
+    };
+
+    let addresses = if nested_value.trim().is_empty() {
+        block_list(lines, nested_index, nested_indent)?
+    } else {
+        inline_list(nested_value)?
+    };
+    Ok(Some(addresses))
 }
 
 fn parse_v2_interface_flow(value: &str) -> Result<StaticNetwork> {
@@ -303,13 +319,7 @@ fn parse_v2_interface_flow(value: &str) -> Result<StaticNetwork> {
         .transpose()?
         .flatten();
     if let Some(match_value) = mapping.get("match") {
-        network.mac = flow_mapping(match_value)?
-            .get("macaddress")
-            .map(String::as_str)
-            .map(nonempty_scalar)
-            .transpose()?
-            .flatten()
-            .map(|mac| mac.to_lowercase());
+        network.mac = parse_flow_mac(match_value)?;
     }
     if let Some(nameservers) = mapping.get("nameservers")
         && let Some(addresses) = flow_mapping(nameservers)?.get("addresses")
@@ -324,15 +334,41 @@ fn parse_v2_interface_flow(value: &str) -> Result<StaticNetwork> {
     Ok(network)
 }
 
+fn parse_flow_mac(value: &str) -> Result<Option<String>> {
+    let mapping = flow_mapping(value)?;
+    Ok(mapping
+        .get("macaddress")
+        .map(String::as_str)
+        .map(nonempty_scalar)
+        .transpose()?
+        .flatten()
+        .map(|mac| mac.to_lowercase()))
+}
+
+#[derive(Default)]
+struct BlockRouteState {
+    is_default: bool,
+    via: Option<String>,
+}
+
+impl BlockRouteState {
+    fn into_gateway(self) -> Option<String> {
+        self.is_default.then_some(self.via).flatten()
+    }
+}
+
 fn block_routes_gateway(
     lines: &[Line<'_>],
     parent_index: usize,
     parent_indent: usize,
 ) -> Result<Option<String>> {
-    let mut default_route = false;
-    for line in lines.iter().skip(parent_index + 1) {
-        if line.indent <= parent_indent {
-            break;
+    let route_lines = nested_block_slice(lines, parent_index, parent_indent);
+    let mut current = BlockRouteState::default();
+
+    for line in route_lines {
+        let starts_item = line.text.starts_with('-');
+        if starts_item && let Some(gateway) = std::mem::take(&mut current).into_gateway() {
+            return Ok(Some(gateway));
         }
         let text = line
             .text
@@ -345,19 +381,27 @@ fn block_routes_gateway(
             }
             continue;
         }
-        let Some((key, value)) = key_value(text)? else {
-            continue;
-        };
-        match key {
-            "to" => {
-                default_route = nonempty_scalar(value)?
-                    .is_some_and(|to| matches!(to.as_str(), "default" | "0.0.0.0/0" | "::/0"));
-            }
-            "via" if default_route => return nonempty_scalar(value),
-            _ => {}
-        }
+        update_block_route_field(&mut current, text)?;
     }
-    Ok(None)
+
+    Ok(current.into_gateway())
+}
+
+fn update_block_route_field(state: &mut BlockRouteState, text: &str) -> Result<()> {
+    let Some((key, value)) = key_value(text)? else {
+        return Ok(());
+    };
+    match key {
+        "to" => {
+            state.is_default =
+                nonempty_scalar(value)?.is_some_and(|to| is_default_route_target(&to));
+        }
+        "via" => {
+            state.via = nonempty_scalar(value)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }
 
 fn flow_routes_gateway(value: &str) -> Result<Option<String>> {
@@ -371,8 +415,7 @@ fn flow_routes_gateway(value: &str) -> Result<Option<String>> {
 
 fn route_mapping_gateway(mapping: &BTreeMap<String, String>) -> Result<Option<String>> {
     let is_default = match mapping.get("to") {
-        Some(to) => nonempty_scalar(to)?
-            .is_some_and(|to| matches!(to.as_str(), "default" | "0.0.0.0/0" | "::/0")),
+        Some(to) => nonempty_scalar(to)?.is_some_and(|to| is_default_route_target(&to)),
         None => false,
     };
     if !is_default {
@@ -386,16 +429,35 @@ fn route_mapping_gateway(mapping: &BTreeMap<String, String>) -> Result<Option<St
         .map(Option::flatten)
 }
 
+fn is_default_route_target(target: &str) -> bool {
+    matches!(target, "default" | "0.0.0.0/0" | "::/0")
+}
+
+fn nested_block_end(lines: &[Line<'_>], parent_index: usize, parent_indent: usize) -> usize {
+    lines
+        .iter()
+        .enumerate()
+        .skip(parent_index + 1)
+        .find_map(|(index, line)| (line.indent <= parent_indent).then_some(index))
+        .unwrap_or(lines.len())
+}
+
+fn nested_block_slice<'a>(
+    lines: &'a [Line<'a>],
+    parent_index: usize,
+    parent_indent: usize,
+) -> &'a [Line<'a>] {
+    let end = nested_block_end(lines, parent_index, parent_indent);
+    &lines[parent_index + 1..end]
+}
+
 fn nested_scalar(
     lines: &[Line<'_>],
     parent_index: usize,
     parent_indent: usize,
     wanted: &str,
 ) -> Result<Option<String>> {
-    for line in lines.iter().skip(parent_index + 1) {
-        if line.indent <= parent_indent {
-            break;
-        }
+    for line in nested_block_slice(lines, parent_index, parent_indent) {
         if let Some((key, value)) = key_value(line.text)?
             && key == wanted
         {
@@ -411,10 +473,7 @@ fn block_list(
     parent_indent: usize,
 ) -> Result<Vec<String>> {
     let mut values = Vec::new();
-    for line in lines.iter().skip(parent_index + 1) {
-        if line.indent <= parent_indent {
-            break;
-        }
+    for line in nested_block_slice(lines, parent_index, parent_indent) {
         let Some(value) = line.text.strip_prefix('-') else {
             continue;
         };
@@ -636,6 +695,15 @@ mod tests {
         .unwrap();
         assert_eq!(parsed.addresses, ["192.0.2.2/24"]);
         assert_eq!(parsed.dns, ["1.1.1.1", "9.9.9.9"]);
+    }
+
+    #[test]
+    fn netplan_v2_block_routes_extract_default_gateway_regardless_of_key_order() {
+        let parsed = parse_netplan(
+            b"network:\n  version: 2\n  ethernets:\n    ens3:\n      addresses: [192.0.2.2/24]\n      routes:\n        - to: 10.0.0.0/8\n          via: 192.0.2.254\n        - via: 192.0.2.1\n          to: default\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.gateway.as_deref(), Some("192.0.2.1"));
     }
 
     #[test]
