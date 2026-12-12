@@ -81,47 +81,28 @@ in
       }
       {
         name = "configure";
-        script =
-          if isDarwin
-          then ''
-            ./configure \
-              --prefix=$out \
-              --sysconfdir=/etc \
-              --localstatedir=$out/var \
-              --with-pidfile=/run/chrony/chronyd.pid \
-              --host-system=Darwin \
-              --host-release=20.0.0 \
-              --host-machine=${stdenv.hostPlatform.darwinArch} \
-              --without-editline \
-              --without-readline
+        script = ''
+          ./configure \
+            --prefix=$out \
+            --sysconfdir=/etc \
+            --localstatedir=$out/var \
+            --with-pidfile=/run/chrony/chronyd.pid \
+            ${lib.optionalString isDarwin ''
+            --host-system=Darwin \
+            --host-release=20.0.0 \
+            --host-machine=${stdenv.hostPlatform.darwinArch} \
+          ''}--without-editline \
+            --without-readline
 
-            # NTS (RFC 8915) is on by default in chrony's configure, but it
-            # silently disables itself if no TLS library is detected. Fail the
-            # build loudly if gnutls was not picked up, so a broken NTS build is
-            # never shipped as a "successful" one.
-            grep -q '#define FEAT_NTS' config.h || {
-              echo "ERROR: chrony configured without NTS (gnutls not detected)" >&2
-              exit 1
-            }
-          ''
-          else ''
-            ./configure \
-              --prefix=$out \
-              --sysconfdir=/etc \
-              --localstatedir=$out/var \
-              --with-pidfile=/run/chrony/chronyd.pid \
-              --without-editline \
-              --without-readline
-
-            # NTS (RFC 8915) is on by default in chrony's configure, but it
-            # silently disables itself if no TLS library is detected. Fail the
-            # build loudly if gnutls was not picked up, so a broken NTS build is
-            # never shipped as a "successful" one.
-            grep -q '#define FEAT_NTS' config.h || {
-              echo "ERROR: chrony configured without NTS (gnutls not detected)" >&2
-              exit 1
-            }
-          '';
+          # NTS (RFC 8915) is on by default in chrony's configure, but it
+          # silently disables itself if no TLS library is detected. Fail the
+          # build loudly if gnutls was not picked up, so a broken NTS build is
+          # never shipped as a "successful" one.
+          grep -q '#define FEAT_NTS' config.h || {
+            echo "ERROR: chrony configured without NTS (gnutls not detected)" >&2
+            exit 1
+          }
+        '';
       }
       {
         name = "build";

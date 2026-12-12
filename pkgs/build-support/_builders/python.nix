@@ -17,6 +17,7 @@
     "buildMode"
     "sourceRoot"
     "postUnpack"
+    "unpackCmd"
     "extraBuildDeps"
     "buildPythonDeps"
     "pythonDeps"
@@ -146,6 +147,7 @@
           (mkUnpackPhase {
             sourceRoot = args.sourceRoot or null;
             postUnpack = args.postUnpack or "";
+            unpackCmd = args.unpackCmd or null;
           })
         ]
         ++ lib.optional (doCheck && (!stdenv.isCross || doCrossCheck)) {
@@ -171,6 +173,7 @@
         (mkUnpackPhase {
           sourceRoot = args.sourceRoot or null;
           postUnpack = args.postUnpack or "";
+          unpackCmd = args.unpackCmd or null;
         })
         {
           name = "build";
@@ -206,6 +209,7 @@
           (mkUnpackPhase {
             sourceRoot = args.sourceRoot or null;
             postUnpack = args.postUnpack or "";
+            unpackCmd = args.unpackCmd or null;
           })
           {
             name = "build";

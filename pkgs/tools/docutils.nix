@@ -1,18 +1,12 @@
 ##! docutils — reStructuredText processing tools
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
   buildPackages,
-  stdenv,
 }: let
   version = "0.23";
-  sitePackages = "lib/python3.14/site-packages";
-  buildPython =
-    if stdenv.isCross
-    then buildPackages.python3
-    else python3;
   entryPoints = {
     docutils = "docutils.__main__:main";
     rst2html = "docutils.core:rst2html";
@@ -26,8 +20,17 @@
     rst2xetex = "docutils.core:rst2xetex";
     rst2xml = "docutils.core:rst2xml";
   };
+  verifyInstalled = ''
+    # Exercise the installed Python sources with a native interpreter;
+    # the entry point scripts retain the target interpreter shebang.
+    printf 'Title\n=====\n' \
+      | PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$site" \
+        ${buildPackages.python3}/bin/python3 -c 'from docutils.core import rst2man; rst2man()' \
+      > test.1
+    grep -Fq '.TH "Title"' test.1
+  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "docutils";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -60,66 +63,48 @@ in
       ];
       hash = "sha256-dG9QYDIlESgKHlDrdoRu1r8jQphLKsBNxCyqGo14eZ4=";
     };
+    unpackCmd = ''tar xf "$src"'';
+    sourceRoot = "docutils-${version}";
 
-    buildDeps = [buildPython];
-    runtimeDeps = [python3];
-    propagatedDeps = [python3];
+    installModules = ["docutils"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd docutils-${version}
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          PYTHONPATH="$PWD" ${buildPython}/bin/python3 - <<'PY'
-          from docutils.core import publish_string
-          output = publish_string("Heading\n=======\n", writer_name="html5")
-          assert b"<h1" in output
-          PY
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/${sitePackages}" "$out/bin" "$out/share/doc/docutils"
-          cp -R docutils "$out/${sitePackages}/"
-          cp COPYING.rst README.rst "$out/share/doc/docutils/"
+    doCheck = true;
+    doCrossCheck = true;
+    checkPhase = ''
+      PYTHONPATH="$PWD" ${buildPackages.python3}/bin/python3 - <<'PY'
+      from docutils.core import publish_string
+      output = publish_string("Heading\n=======\n", writer_name="html5")
+      assert b"<h1" in output
+      PY
+    '';
 
-          ${builtins.concatStringsSep "\n" (
-            builtins.attrValues (
-              builtins.mapAttrs (name: target: let
-                parts = builtins.match "(.+):(.+)" target;
-                moduleName = builtins.elemAt parts 0;
-                functionName = builtins.elemAt parts 1;
-              in ''
-                cat > "$out/bin/${name}" <<'PY'
-                #!${python3}/bin/python3
-                import sys
-                sys.path.insert(0, "${builtins.placeholder "out"}/${sitePackages}")
-                from ${moduleName} import ${functionName}
-                ${functionName}()
-                PY
-                chmod 0755 "$out/bin/${name}"
-              '')
-              entryPoints
-            )
-          )}
+    postInstall = ''
+      mkdir -p "$out/bin" "$out/share/doc/docutils"
+      cp COPYING.rst README.rst "$out/share/doc/docutils/"
 
-          # Exercise the installed Python sources with a native interpreter;
-          # the entry point scripts retain the target interpreter shebang.
-          printf 'Title\n=====\n' \
-            | PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$out/${sitePackages}" \
-              ${buildPython}/bin/python3 -c 'from docutils.core import rst2man; rst2man()' \
-            > test.1
-          grep -Fq '.TH "Title"' test.1
-        '';
-      }
-    ];
+      ${builtins.concatStringsSep "\n" (
+        builtins.attrValues (
+          builtins.mapAttrs (name: target: let
+            parts = builtins.match "(.+):(.+)" target;
+            moduleName = builtins.elemAt parts 0;
+            functionName = builtins.elemAt parts 1;
+          in ''
+            cat > "$out/bin/${name}" <<PY
+            #!${python3}/bin/python3
+            import sys
+            sys.path.insert(0, "$site")
+            from ${moduleName} import ${functionName}
+            ${functionName}()
+            PY
+            chmod 0755 "$out/bin/${name}"
+          '')
+          entryPoints
+        )
+      )}
+    '';
+
+    installCheck = verifyInstalled;
+    crossInstallCheck = verifyInstalled;
 
     checks = {
       testing,
