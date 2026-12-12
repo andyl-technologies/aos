@@ -20,13 +20,13 @@ trust), [`publishing.md`](publishing.md) (publish pipeline),
 Neither `apr` nor `apm` shells out to `git`. The producer creates sha256
 repositories through libgit2, writes `info/refs` and `objects/info/packs` in
 `git update-server-info` format (`refresh_server_info` in
-`crates/registry/aos-registry-client/src/registry/objectstore.rs`), and writes
+`crates/registry/aos-registry-authoring/src/registry/objectstore.rs`), and writes
 host-independent relative `objects/info/alternates` entries.
 
 `apm update` syncs into a local bare sha256 repository managed through libgit2.
 Because libgit2 implements only the smart protocol, static `http(s)://` and
 exported local `file://` origins are read by a pure-Rust static reader
-(`crates/registry/aos-registry-client/src/registry/dumb_http.rs`), while
+(`crates/registry/aos-registry-client/src/registry/dumb_http/mod.rs`), while
 `git://` and `ssh://` origins use libgit2's smart transport.
 
 Plain `http(s)://` origins are first checked for `HEAD` and `info/refs`. If
@@ -171,7 +171,7 @@ assigns every path one of two `Cache-Control` values, applied by
 | `pack-<sha256>.idx` | Pack index (encoding may vary across Git versions) | low TTL |
 | `/channels/**` | 256 signed rollout partition tag objects per channel | low TTL |
 | `pack-<sha256>.pack`, `delta-*.pack.zst`, other `/releases/**` | Immutable pack, delta, and release-record payloads | immutable |
-| `/objects/aos-index-v1/<xx>`, `/objects/aos-index-v1/all` | Optional loose-object transport bundles (`object_bundle.rs`); clients hash-check every object and fall back to loose paths | low TTL |
+| `/objects/aos-index-v1/<xx>`, `/objects/aos-index-v1/all` | Optional loose-object transport bundles (`crates/registry/aos-registry-format/src/object_bundle.rs`); clients hash-check every object and fall back to loose paths | low TTL |
 | `/nar/**` | Compressed NAR blobs ([`nix-cache.md`](nix-cache.md)) | immutable |
 | `/<storehash>.narinfo`, `/nix-cache-info` | Static Nix binary-cache metadata | low TTL |
 | `/tuf/**` | AOS-TUF metadata: versioned files immutable; `tuf/timestamp.json` replaceable | immutable, except `timestamp.json` |

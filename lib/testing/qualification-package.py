@@ -26,13 +26,13 @@ if (_SUPPORT_ROOT / "aos_qualification").is_dir() and str(_SUPPORT_ROOT) not in 
 
 from aos_qualification.common import (
     MAX_I_JSON_INTEGER,
-    canonical as _common_canonical,
     decode_strict_json as decode_json,
-    digest as _common_digest,
     read_strict_json as read_json,
     run_bytes as run,
+    strict_canonical as canonical,
+    strict_digest as digest,
     unique_object,
-    validate_json_value,
+    write_strict_canonical as write_canonical,
 )
 from aos_qualification.nar import (
     NarInfo,
@@ -92,26 +92,6 @@ def load_subject_binder(path: str):
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
-
-
-def canonical(value: Any) -> bytes:
-    """Encodes the canonical JSON form used by release evidence."""
-
-    validate_json_value(value)
-    return _common_canonical(value)
-
-
-def digest(domain: str, value: Any) -> str:
-    """Computes a domain-separated canonical SHA-256 identity."""
-
-    validate_json_value(value)
-    return _common_digest(domain, value)
-
-
-def write_canonical(path: pathlib.Path, value: Any) -> None:
-    """Writes canonical JSON with the repository's required trailing newline."""
-
-    path.write_bytes(canonical(value) + b"\n")
 
 
 class PackageScenario:

@@ -6,6 +6,13 @@ dependency probing, hardening exceptions, parallelism, and fixed-output
 dependency fetches. The introductory packaging walkthrough is
 [Package an application for AOS](../../users/aos/package-authoring.md).
 
+The language-specific builders themselves live in focused modules under
+`pkgs/build-support/_builders/` (`cargo.nix`, `go.nix`, `bazel.nix`,
+`autotools.nix`, `cmake.nix`, `meson.nix`, and `python.nix`, plus shared
+`_common.nix`, `_cc-for-build.nix`, `_cargo-build-linker.nix`, and
+`_cross-introspection.nix` helpers) and are re-exported into the package set by
+the `pkgs/build-support/_language-builders.nix` facade.
+
 ## Dependencies, hardening, and parallelism
 
 `mkDerivation` already supplies the wrapped compiler and bootstrap tools.

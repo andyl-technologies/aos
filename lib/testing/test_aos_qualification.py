@@ -13,14 +13,19 @@ import unittest
 from aos_qualification.ability import check_detail as ability_check_detail
 from aos_qualification.common import (
     MAX_I_JSON_INTEGER,
+    ascii_hex_digest,
     canonical,
+    canonical_ascii,
     decode_strict_json,
     digest,
     raw_hex_digest,
     read_unique_json,
     sha256_bytes,
+    strict_canonical,
+    strict_digest,
     unique_object,
     validate_json_value,
+    write_strict_canonical,
 )
 from aos_qualification.image import CHECK_DETAILS as IMAGE_CHECK_DETAILS
 from aos_qualification.nar import (
@@ -272,6 +277,27 @@ class CommonAndSubpackageTests(unittest.TestCase):
                 canonical({"b": 1, "a": 2}, ensure_ascii=True, trailing_newline=True)
             ).hexdigest(),
         )
+        self.assertEqual(
+            canonical_ascii({"u": "\u00e9"}, trailing_newline=True),
+            b'{"u":"\\u00e9"}\n',
+        )
+        self.assertEqual(
+            ascii_hex_digest({"b": 1, "a": 2}, trailing_newline=True),
+            raw_hex_digest({"b": 1, "a": 2}, ensure_ascii=True, trailing_newline=True),
+        )
+        self.assertEqual(strict_canonical({"b": 1, "a": 2}), b'{"a":2,"b":1}')
+        self.assertEqual(
+            strict_digest("aos.test/v1", {"a": 1}),
+            digest("aos.test/v1", {"a": 1}),
+        )
+        with self.assertRaises(RuntimeError):
+            strict_canonical({"x": 1.5})
+        with self.assertRaises(RuntimeError):
+            strict_digest("aos.test/v1", {"x": MAX_I_JSON_INTEGER + 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out.json"
+            write_strict_canonical(out, {"b": 1, "a": 2})
+            self.assertEqual(out.read_bytes(), b'{"a":2,"b":1}\n')
 
     def test_image_and_ability_subpackages_expose_checks(self) -> None:
         self.assertIn("uefi-boot", IMAGE_CHECK_DETAILS)

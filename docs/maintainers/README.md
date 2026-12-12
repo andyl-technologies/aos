@@ -30,6 +30,7 @@ The sections [Build the source tree](#build-the-source-tree),
 | [Contributor authorization](contributor-licensing.md) | Decide whether a contribution may be merged; the check fails closed |
 | [Review package security](package-security.md) | Review build isolation, declared privileges, service confinement, and host effects |
 | [Dependency advisory gate](dependency-advisories.md) | Refresh the advisory snapshot and record dispositions for `checks.advisories` |
+| [Native Hub vulnerability scanning](grype-scanning.md) | Build Grype/Syft, refresh the pinned vulnerability database, and inspect OCI delivery scan coverage |
 | [Licensing](../legal/README.md) | Find the license that applies to a component and the Crucible/QEMU boundary rules |
 
 ## Maintain packages

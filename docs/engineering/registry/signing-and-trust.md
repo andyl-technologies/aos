@@ -78,10 +78,10 @@ Neither `apr` nor `apm` invokes `git` or `ssh-keygen`:
 
 ### 2.3 Trust store (`trusted-keys.d`) and `APM_SYSTEM_CONFIG_DIR`
 
-`KeyStore` (`security/mod.rs`) searches `<registry>.pub` files across a writable
-directory followed by a read-only image anchor
-(`ProfileScope::trusted_keys_dirs` in
-[`crates/registry/aos-registry-client/src/types.rs`](../../../crates/registry/aos-registry-client/src/types.rs)):
+`KeyStore` (`crates/registry/aos-registry-client/src/security/mod.rs`) searches
+`<registry>.pub` files across a writable directory followed by a read-only
+image anchor (`ProfileScope::trusted_keys_dirs` in
+[`crates/registry/aos-registry-client/src/types/mod.rs`](../../../crates/registry/aos-registry-client/src/types/mod.rs)):
 
 - **User scope:** `$XDG_CONFIG_HOME/apm/trusted-keys.d` (writable), then
   `/etc/apm/trusted-keys.d` (read-only anchor).
@@ -207,9 +207,10 @@ Channel rollout pointers layer three defenses:
 
 Each consumer persists the highest accepted semver and rejects any target lower
 than that floor even if validly signed and name-bound. Sync also enforces Git
-commit ancestry via libgit2 (`enforce_fast_forward` in `registry/git/`;
-`check_downgrade` in `security/mod.rs` classifies `FastForward`, `SameCommit`,
-`Downgrade`, or `Diverged`).
+commit ancestry via libgit2 (`enforce_fast_forward` in
+`crates/registry/aos-registry-client/src/registry/git/`; `check_downgrade` in
+`crates/registry/aos-registry-client/src/security/mod.rs` classifies
+`FastForward`, `SameCommit`, `Downgrade`, or `Diverged`).
 
 Because consumer floors never retreat, aborting a bad rollout is strictly
 **fix-forward**: publish a higher semver (e.g. `1.4.1`) and point affected
@@ -245,7 +246,7 @@ signatures ([`nix-cache.md`](nix-cache.md)).
 | Client sync, roster continuity, and fast-forward enforcement | `crates/registry/aos-registry-client/src/registry/git/` |
 | Roster key pinning | `crates/registry/aos-registry-client/src/registry/keys.rs` |
 | Baked image anchor module (`aos.apm.registries`) | `modules/base/apm-registries.nix` |
-| `APM_SYSTEM_CONFIG_DIR` and profile key search paths | `crates/registry/aos-registry-client/src/types.rs` |
+| `APM_SYSTEM_CONFIG_DIR` and profile key search paths | `crates/registry/aos-registry-client/src/types/mod.rs` |
 | Static narinfo signing (`NarInfoSigner`) | `crates/artifacts/aos-nar/src/cache.rs` |
 
 Note on tests: CLI unit tests exercise the in-process verifier directly, while
