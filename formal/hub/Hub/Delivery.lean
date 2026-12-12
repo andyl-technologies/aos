@@ -1,6 +1,5 @@
 import Hub.Delivery.Route
 import Hub.Delivery.Class
-import Hub.Delivery.OciNamespace
 import Hub.Delivery.Address
 import Hub.Delivery.Endpoint
 import Hub.Delivery.Ipv6Text
@@ -12,11 +11,6 @@ import Hub.Delivery.EntityTag
 import Hub.Delivery.Headers
 import Hub.Delivery.Response
 import Hub.Delivery.Placement
-import Hub.Delivery.Failover
-import Hub.Delivery.Redirect
-import Hub.Delivery.Outbound
-import Hub.Delivery.Image
-import Hub.Delivery.Resolved
 
 /-!
 # Delivery: the request path

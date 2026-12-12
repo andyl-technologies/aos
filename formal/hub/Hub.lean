@@ -1,58 +1,24 @@
 import Hub.Base
 import Hub.Cache
-import Hub.Cache.Accounting
-import Hub.Cache.Attempts
-import Hub.Cache.Check
 import Hub.Cache.Closure
-import Hub.Cache.Collect
-import Hub.Cache.Counterexample
-import Hub.Cache.Created
 import Hub.Cache.Deletion
-import Hub.Cache.Drain
-import Hub.Cache.Everywhere
 import Hub.Cache.Invariant
 import Hub.Cache.InvariantCollect
 import Hub.Cache.InvariantUpload
 import Hub.Cache.Inventory
-import Hub.Cache.Leak
-import Hub.Cache.Liveness
 import Hub.Cache.Mark
 import Hub.Cache.Objects
-import Hub.Cache.Orphan
 import Hub.Cache.Plan
 import Hub.Cache.Protocol
-import Hub.Cache.Quota
-import Hub.Cache.Ready
-import Hub.Cache.Reclaim
-import Hub.Cache.Residual
 import Hub.Cache.Roots
 import Hub.Cache.Safety
-import Hub.Cache.Sched
-import Hub.Cache.Settle
-import Hub.Cache.Stored
 import Hub.Cache.Tickets
-import Hub.Cache.Work
-import Hub.Cache.Worked
 import Hub.Clock
-import Hub.Clock.Deployment
 import Hub.Control
-import Hub.Control.Audit
 import Hub.Control.Canonical
-import Hub.Control.Config
-import Hub.Control.Counterexample
-import Hub.Control.CounterexampleRetry
 import Hub.Control.Operation
-import Hub.Control.Outbox
-import Hub.Control.OutboxInvariant
-import Hub.Control.OutboxRetention
-import Hub.Control.OutboxRetentionInvariant
 import Hub.Control.Plan
 import Hub.Control.PlanInvariant
-import Hub.Control.Quota
-import Hub.Control.Revision
-import Hub.Control.RevisionInvariant
-import Hub.Control.Subscription
-import Hub.Control.SubscriptionInvariant
 import Hub.Control.Version
 import Hub.Control.VersionSet
 import Hub.Control.Webhook
@@ -63,29 +29,18 @@ import Hub.Delivery.Class
 import Hub.Delivery.Endpoint
 import Hub.Delivery.EndpointIdentity
 import Hub.Delivery.EntityTag
-import Hub.Delivery.Failover
 import Hub.Delivery.Headers
 import Hub.Delivery.Http
 import Hub.Delivery.HttpDate
-import Hub.Delivery.Image
 import Hub.Delivery.Ipv6Text
-import Hub.Delivery.OciNamespace
-import Hub.Delivery.Outbound
 import Hub.Delivery.Placement
-import Hub.Delivery.Redirect
-import Hub.Delivery.Resolved
 import Hub.Delivery.Response
 import Hub.Delivery.Route
 import Hub.Effect
-import Hub.Effect.Accounting
-import Hub.Effect.Counterexample
-import Hub.Effect.Fair
 import Hub.Effect.Guard
 import Hub.Effect.Invariant
 import Hub.Effect.Receipt
-import Hub.Effect.Retirement
 import Hub.Effect.System
-import Hub.Effect.Transit
 import Hub.Epoch
 import Hub.Epoch.Invariant
 import Hub.Epoch.Protocol
@@ -95,40 +50,15 @@ import Hub.Iam
 import Hub.Iam.Artifacts
 import Hub.Iam.Canonical
 import Hub.Iam.Ceiling
-import Hub.Iam.Claims
 import Hub.Iam.Credentials
-import Hub.Iam.Devices
-import Hub.Iam.Ending
 import Hub.Iam.Gate
-import Hub.Iam.Identifiers
-import Hub.Iam.Identity
-import Hub.Iam.IdentityCore
-import Hub.Iam.IdentityInvariant
-import Hub.Iam.IdentityMemberships
-import Hub.Iam.IdentitySafety
-import Hub.Iam.IdentityUsable
-import Hub.Iam.Joined
-import Hub.Iam.JoinedCoupling
-import Hub.Iam.JoinedDecisions
-import Hub.Iam.JoinedExits
-import Hub.Iam.JoinedMinting
-import Hub.Iam.JoinedOwners
-import Hub.Iam.JoinedPasskeys
 import Hub.Iam.Kernel
-import Hub.Iam.Lifetimes
-import Hub.Iam.Linked
 import Hub.Iam.Minting
 import Hub.Iam.Owners
-import Hub.Iam.Password
 import Hub.Iam.Refresh
-import Hub.Iam.Reparent
-import Hub.Iam.Restore
-import Hub.Iam.Reuse
 import Hub.Iam.Sessions
-import Hub.Iam.Signup
 import Hub.Iam.Timing
 import Hub.Job
-import Hub.Job.Counterexample
 import Hub.Job.Invariant
 import Hub.Job.Liveness
 import Hub.Job.Protocol
@@ -136,26 +66,16 @@ import Hub.Job.Scheduled
 import Hub.Job.Timed
 import Hub.Lease
 import Hub.Lease.Acting
-import Hub.Lease.Counterexample
 import Hub.Lease.Invariant
 import Hub.Lease.Protocol
 import Hub.Lease.Timed
 import Hub.Lifecycle
 import Hub.Lifecycle.Backup
-import Hub.Lifecycle.Fleet
 import Hub.Lifecycle.Floor
-import Hub.Lifecycle.Ledger
-import Hub.Lifecycle.Prune
 import Hub.Lifecycle.Reconcile
 import Hub.Lifecycle.ReconcileInvariant
-import Hub.Lifecycle.Registration
-import Hub.Lifecycle.RegistrationInvariant
 import Hub.Lifecycle.Restore
-import Hub.Lifecycle.RestoreEpoch
 import Hub.Lifecycle.RestoreInvariant
-import Hub.Lifecycle.RestoreJob
-import Hub.Lifecycle.RestoreLease
-import Hub.Lifecycle.RestoreSystem
 import Hub.Lifecycle.Schema
 import Hub.Lifecycle.SchemaInvariant
 import Hub.Lifecycle.Seal
@@ -164,22 +84,12 @@ import Hub.Lifecycle.Trace
 import Hub.Lifecycle.Versions
 import Hub.Machine
 import Hub.Oci
-import Hub.Oci.Action
 import Hub.Oci.Catalog
-import Hub.Oci.Collect
-import Hub.Oci.CollectTrail
-import Hub.Oci.Counterexample
-import Hub.Oci.Footprint
 import Hub.Oci.Gc
 import Hub.Oci.Invariant
-import Hub.Oci.Inventory
 import Hub.Oci.Liveness
 import Hub.Oci.Manifest
 import Hub.Oci.Preserve
-import Hub.Oci.Purge
-import Hub.Oci.Quota
-import Hub.Oci.Repair
-import Hub.Oci.Rules
 import Hub.Oci.Safety
 import Hub.Oci.Upload
 import Hub.Oci.Writers
@@ -187,53 +97,19 @@ import Hub.Programs
 import Hub.Publish
 import Hub.Publish.Authority
 import Hub.Publish.Channel
-import Hub.Publish.ChannelHistory
-import Hub.Publish.Counterexample
 import Hub.Publish.HeadExit
-import Hub.Publish.History
 import Hub.Publish.Index
 import Hub.Publish.Invariant
-import Hub.Publish.LeaseShape
 import Hub.Publish.Liveness
 import Hub.Publish.Manifest
-import Hub.Publish.Placements
-import Hub.Publish.PlacementsCounterexample
-import Hub.Publish.PlacementsInvariant
-import Hub.Publish.PlacementsLiveness
-import Hub.Publish.PlacementsSafety
 import Hub.Publish.PointerEffect
 import Hub.Publish.Publication
-import Hub.Publish.RecoveryJob
-import Hub.Publish.Registry
-import Hub.Publish.RegistryCounterexample
-import Hub.Publish.RegistryInvariant
-import Hub.Publish.RegistryLiveness
-import Hub.Publish.RegistryLivenessRecovery
-import Hub.Publish.RegistryLivenessSteps
-import Hub.Publish.RegistryShape
-import Hub.Publish.RegistryUpkeep
-import Hub.Publish.RegistryUpkeepCounterexample
-import Hub.Publish.RegistryUpkeepInvariant
-import Hub.Publish.RegistryUpkeepSafety
-import Hub.Publish.RegistryUpkeepStored
 import Hub.Publish.Release
-import Hub.Publish.Restore
-import Hub.Publish.RestoreCounterexample
-import Hub.Publish.RestoreInvariant
-import Hub.Publish.Rollout
-import Hub.Publish.RolloutInvariant
-import Hub.Publish.SessionLease
-import Hub.Publish.SlotLease
 import Hub.Publish.Snapshot
 import Hub.Publish.Staged
-import Hub.Publish.Upkeep
-import Hub.Publish.UpkeepCounterexample
-import Hub.Publish.UpkeepInvariant
-import Hub.Publish.UpkeepLiveness
 import Hub.Relation
 import Hub.Retention
 import Hub.Retention.Document
-import Hub.Retention.DocumentInjective
 import Hub.Retention.DocumentJson
 import Hub.Retention.Order
 import Hub.Retention.Requirement
@@ -242,23 +118,12 @@ import Hub.Retention.Semver
 import Hub.Retention.Stability
 import Hub.Retention.Text
 import Hub.Runtime
-import Hub.Runtime.Counterexample
-import Hub.Runtime.Drain
-import Hub.Runtime.DrainLiveness
-import Hub.Runtime.DrainRules
 import Hub.Runtime.EdgeCache
 import Hub.Runtime.EdgePurge
 import Hub.Runtime.Egress
-import Hub.Runtime.EgressRules
 import Hub.Runtime.Ingress
 import Hub.Runtime.KeyRotation
-import Hub.Runtime.Liveness
-import Hub.Runtime.LoopRollout
-import Hub.Runtime.Loops
-import Hub.Runtime.Mutation
-import Hub.Runtime.Negotiation
 import Hub.Runtime.Placement
-import Hub.Runtime.Restore
 import Hub.Runtime.Result
 import Hub.Runtime.RollingDeploy
 import Hub.Runtime.Startup
@@ -269,41 +134,20 @@ import Hub.Sql.Batch
 import Hub.Sql.Guard
 import Hub.Sql.Isolation
 import Hub.Sql.LockOrder
-import Hub.Sql.LockRows
 import Hub.Sql.Locks
-import Hub.Sql.Repeatable
-import Hub.Sql.RowSet
-import Hub.Sql.Rows
 import Hub.Sql.WriteSkew
 import Hub.Store
 import Hub.Upload
 import Hub.Upload.Cleanup
 import Hub.Upload.Complete
-import Hub.Upload.Counterexample
-import Hub.Upload.Denial
-import Hub.Upload.Fairness
 import Hub.Upload.Invariant
-import Hub.Upload.Journal
-import Hub.Upload.Keys
-import Hub.Upload.Lifecycle
-import Hub.Upload.LifecycleInvariant
-import Hub.Upload.LifecycleLiveness
 import Hub.Upload.Liveness
 import Hub.Upload.Local
-import Hub.Upload.Native
 import Hub.Upload.Reaper
 import Hub.Upload.Reservation
-import Hub.Upload.Restore
-import Hub.Upload.RestoreGuard
-import Hub.Upload.RestoreReconcile
-import Hub.Upload.Runtimes
 import Hub.Upload.Safety
 import Hub.Upload.Session
 import Hub.Upload.Staging
-import Hub.Upload.Token
-import Hub.Upload.TokenInvariant
-import Hub.Upload.TokenLiveness
-import Hub.Upload.TokenRefusal
 
 /-!
 # AOS Hub
@@ -316,9 +160,8 @@ service (`aos-hub`), the edge Worker (`aos-hub-worker`), the database host
 of how those components coordinate, with machine-checked proofs of what the
 coordination guarantees.
 
-`docs/engineering/hub/formal-model.md` is the guide to this library, and
-`docs/engineering/hub/formal-model-conformance/README.md` tracks conformance
-against the implementation.
+`docs/engineering/hub/formal-model.md` is the guide to this library, including
+its headline theorem summary and known conformance limits.
 
 ## What it is for
 
@@ -365,12 +208,11 @@ it can never reclaim. Every protocol here is held to the same rules.
    root a cache), and `Hub.Delivery` (routes, read eligibility, and HTTP
    semantics).
 4. The protocols: `Hub.Cache` (binary-cache tickets, inventory, roots, and
-   collection), `Hub.Oci` (uploads, manifests, collection, and registry
-   deletion), `Hub.Upload` (direct uploads), `Hub.Publish` (publication,
-   write authority, the index, channels, and releases), `Hub.Control`
-   (plan and apply, operations, revisions, the outbox, webhooks, and quota),
-   and `Hub.Runtime` (deployment modes, ingress, storage work, key rotation,
-   rolling deploys, background loops, placements, and the edge cache).
+   collection), `Hub.Oci` (uploads, manifests, and collection), `Hub.Upload`
+   (direct uploads), `Hub.Publish` (publication, write authority, the index,
+   channels, and releases), `Hub.Control` (plan and apply, operations, and
+   webhooks), and `Hub.Runtime` (deployment modes, ingress, egress, storage
+   work, key rotation, rolling deploys, placements, and the edge cache).
 5. `Hub.Lifecycle`: what happens to one deployment over time: schema
    upgrades, version skew during a rollout, sealed-secret key rotation, and
    restore.
@@ -399,7 +241,7 @@ it can never reclaim. Every protocol here is held to the same rules.
 * **Only granted access.** A request is admitted only by a grant on an
   ancestor of its target whose role confers the permission
   (`Hub.Iam.allow_iff`), and no membership step creates authority beyond the
-  actor's ceiling (`Hub.Iam.Joined.membership_step_no_new_authority`).
+  actor's ceiling (`Hub.Iam.Gate.membership_step_no_new_authority`).
 * **An upgrade never strands a database, a rotation never strands a secret,
   and a rolling deploy never deadlocks.**
   (`Hub.Lifecycle.Schema.upgrade_reachable`,

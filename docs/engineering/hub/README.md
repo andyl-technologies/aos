@@ -22,7 +22,7 @@ earlier one defines. Terms used across pages are collected in the
 | Page | What it covers |
 |---|---|
 | [runtime.md](runtime.md) | The shared application core, runtime ports, the database backend, how the native server and the Worker execute requests, and the Worker outbound boundary and egress gateway. |
-| [hybrid/README.md](hybrid/README.md) | The Native + Cloudflare Workers hybrid runtime topology: edge ingress, PostgreSQL SQL authority, bounded storage-work protocol, direct uploads, physical storage authority, and qualification gates. |
+| [hybrid/README.md](hybrid/README.md) | The Native + Cloudflare Workers hybrid runtime topology: edge ingress, PostgreSQL SQL authority, authenticated storage-work protocol, direct uploads, and deployment operations. |
 | [tenancy-and-auth.md](tenancy-and-auth.md) | Organizations, projects, principals, the role ladder and scope grammar, credentials and authentication methods, and audit. |
 | [topology.md](topology.md) | Goals, terminology, and invariants of the surface topology: surfaces, bindings, placements, routes, and their separation of effects. |
 | [domain-model.md](domain-model.md) | The topology records and their identities. |
@@ -31,11 +31,9 @@ earlier one defines. Terms used across pages are collected in the
 | [retention-and-gc.md](retention-and-gc.md) | Release artifact snapshots, retention roots, and fail-closed cache garbage collection. |
 | [oci-gc-and-registry-deletion.md](oci-gc-and-registry-deletion.md) | The OCI blob inventory, OCI GC run states, and the `delete_registry` operation and its blockers. |
 | [configuration.md](configuration.md) | SQL configuration change-sets and revert, git-backed change requests, and webhook events, signing, and durable delivery. |
-| [control-plane.md](control-plane.md) | The API, CLI, and web console parity contract, the plan/apply mutation protocol, CLI and browser authentication flows, the checked manifests, and the public browser's release, support, and Docs views. |
-| [formal-model.md](formal-model.md) | The Lean specification the Hub is being brought into conformance with: how it is organized, the longevity rules every protocol is held to, its areas, composite machines, fairness and timed bounds, restore, limits, and conformance vectors. |
-| [formal-model-assumptions.md](formal-model-assumptions.md) | The platform facts the formal model takes as given, by area, with where the model relies on each and how an implementation confirms it, and the constants the specification chose. |
-| [formal-model-theorems/README.md](formal-model-theorems/README.md) | What the formal model proves: the headline theorems across areas, and one page per area with every module, its headline theorems, its exits, and its counterexamples. |
-| [formal-model-conformance/README.md](formal-model-conformance/README.md) | Where the implementation stands against the formal model today: a ranked summary and one page per area, each difference with its code location, status, consequence, and supporting theorem. |
+| [control-plane.md](control-plane.md) | The API, CLI, and web console parity contract, the plan/apply mutation protocol, CLI and browser authentication flows, and the public browser's release, support, and Docs views. |
+| [formal-model.md](formal-model.md) | The Lean 4 specification of AOS Hub: layers, programs, headline theorems, Rust-replayed conformance vectors, and known limits. |
+| [formal-model-assumptions.md](formal-model-assumptions.md) | The platform facts the formal model takes as given, by area, and how an implementation confirms each. |
 
 ## Crates
 

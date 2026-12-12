@@ -1,4 +1,5 @@
 import Hub.Iam.Kernel
+import Hub.Iam.Ceiling
 import Hub.Machine
 import Hub.Iam.Timing
 
@@ -858,5 +859,44 @@ theorem signature_only_admits_revoked :
     signatureOnly publishRequest = true ∧
       admits (apply Timing.standard promoted (.revokeToken 1)) publishRequest = false := by
   decide
+
+/-! ## Membership ceiling on the gate -/
+
+/-- A membership grant in the gate that satisfies the membership-management
+ceiling never creates authority: whatever `principal` can do at a context
+`targetCtx` whose ancestor closure contains the written scope's ancestors after
+the step, either `principal` or the acting principal `actor` could already do
+before. -/
+theorem membership_step_no_new_authority {tm : Timing} {s : State}
+    {actor actorInc target : Nat} {scope : Scope} {role : Role}
+    {currentRole : Option Role} {ctx : Context}
+    (ceil : Ceiling.mayManage (grantsOf s actor actorInc) ctx currentRole (some role) = true)
+    {principal inc : Nat} {permission : Permission} {targetCtx : Context}
+    (sub : ∀ sc ∈ ctx.ancestors, sc ∈ targetCtx.ancestors)
+    (after :
+      allow (grantsOf (apply tm s (.grant target scope role)) principal inc) permission targetCtx =
+        true) :
+    allow (grantsOf s principal inc) permission targetCtx = true ∨
+      allow (grantsOf s actor actorInc) permission targetCtx = true := by
+  obtain ⟨grant, held, covered, conferred⟩ := allow_iff.mp after
+  have held' : grant ∈ grantsOf s principal inc ∨ grant = (scope, role) := by
+    simp only [apply, grantsOf, others, List.filter_append, List.map_append,
+      List.mem_append, List.mem_map, List.mem_filter, Bool.and_eq_true, decide_eq_true_eq] at held
+    rcases held with ⟨m, ⟨⟨inOld, _⟩, mine⟩, rfl⟩ | ⟨m, ⟨inNew, _⟩, rfl⟩
+    · exact .inl (by
+        simp only [grantsOf, List.mem_map, List.mem_filter, Bool.and_eq_true, decide_eq_true_eq]
+        exact ⟨m, ⟨inOld, mine⟩, rfl⟩)
+    · simp only [List.mem_singleton] at inNew
+      subst inNew
+      exact .inr rfl
+  rcases held' with old | rfl
+  · exact .inl (allow_iff.mpr ⟨grant, old, covered, conferred⟩)
+  · have actorHoldsAtScope :
+        allow (grantsOf s actor actorInc) permission ctx = true := by
+      have parts := Ceiling.mayManage_iff.mp ceil
+      have contained := parts.2.2.2 role rfl
+      simp only [Ceiling.contains, List.all_eq_true] at contained
+      exact contained permission conferred
+    exact .inr (allow_inherits sub actorHoldsAtScope)
 
 end Hub.Iam.Gate
