@@ -161,8 +161,9 @@ the exception.
 
 ## Inventory
 
-The workspace has 126 member packages. Packages inherit the workspace
-`Apache-2.0` license unless the table lists another one.
+The workspace inventory below lists 130 member packages (including all 30
+Terrane crates). Packages inherit the workspace `Apache-2.0` license unless the
+table lists another one.
 
 | Package | Directory | Responsibility |
 |---|---|---|
@@ -265,33 +266,34 @@ The workspace has 126 member packages. Packages inherit the workspace
 | `aos-release-signer` | [release/aos-release-signer](../../crates/release/aos-release-signer/Cargo.toml) | File-backed signing process for the release signer-exchange protocol |
 | `aos-sandbox` | [sandbox/aos-sandbox](../../crates/sandbox/aos-sandbox/Cargo.toml) | Local isolated sandbox runtime, helper processes, and CLI execution |
 | `aos-sandbox-core` | [sandbox/aos-sandbox-core](../../crates/sandbox/aos-sandbox-core/Cargo.toml) | Pure sandbox domain model, policy, and formal-conformance logic |
-| `terrane-authz` | [terrane/terrane-authz](../../crates/terrane/terrane-authz/Cargo.toml) | Ref-name patterns, attenuated capability tokens, proof-of-possession codecs, and replay protection for Terrane |
-| `terrane-cache-core` | [terrane/terrane-cache-core](../../crates/terrane/terrane-cache-core/Cargo.toml) | Shared cache tree layout, side-file retention tracking, rebase-safe history cuts, and CAS write coalescing for Terrane |
+| `terrane-authz` | [terrane/terrane-authz](../../crates/terrane/terrane-authz/Cargo.toml) | Ref-name patterns, attenuated capability tokens (`RootBlock.claims`, `Caveat::Provenance`), `Terrane-Selector` header, proof-of-possession codecs, and replay protection for Terrane |
+| `terrane-cache-core` | [terrane/terrane-cache-core](../../crates/terrane/terrane-cache-core/Cargo.toml) | Shared cache tree layout helpers for Terrane protocol surfaces |
 | `terrane-cached` | [terrane/terrane-cached](../../crates/terrane/terrane-cached/Cargo.toml) | Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover |
-| `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec for Terrane objects |
+| `terrane-catalog` | [terrane/terrane-catalog](../../crates/terrane/terrane-catalog/Cargo.toml) | WASM-clean L0 WAL, L1 Prolly labeled multimap, Hotcache, `pack-dir`, CRDT refs, provenance (endorsements, quorums, recalls), compaction retention, promotion, and catalog GC state machine |
+| `terrane-cbor` | [terrane/terrane-cbor](../../crates/terrane/terrane-cbor/Cargo.toml) | Strict deterministic 5-type CBOR codec (`MAX_CBOR_DEPTH = 32`, UTF-8 validated text) for Terrane objects |
 | `terrane-checkout` | [terrane/terrane-checkout](../../crates/terrane/terrane-checkout/Cargo.toml) | Safe descriptor-relative directory checkout and `lstat` tree ingestion for Terrane |
-| `terrane-cli` | [terrane/terrane-cli](../../crates/terrane/terrane-cli/Cargo.toml) | Terrane client command-line parser, mode-`0600` token bundle codec, and `terrane` executable |
+| `terrane-cli` | [terrane/terrane-cli](../../crates/terrane/terrane-cli/Cargo.toml) | Terrane 29-command client CLI parser, mode-`0600` token bundle codec, and `terrane` executable |
+| `terrane-compact` | [terrane/terrane-compact](../../crates/terrane/terrane-compact/Cargo.toml) | Non-deleting L0 WAL to L1 Prolly multimap compactor, retention engine, and `Snapshot`/`Timestamp` signing daemon (`terrane-compact`) |
 | `terrane-config` | [terrane/terrane-config](../../crates/terrane/terrane-config/Cargo.toml) | Daemon configuration schema, validator, and strict JSON/TOML parsers for Terrane |
-| `terrane-conformance` | [terrane/terrane-conformance](../../crates/terrane/terrane-conformance/Cargo.toml) | Terrane formal specification vector loader, JSON translators, and conformance suites |
-| `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and ref rules for Terrane |
-| `terrane-edge` | [terrane/terrane-edge](../../crates/terrane/terrane-edge/Cargo.toml) | WebAssembly-clean read-only edge worker runtime and AWS SigV4 presigner for Terrane |
-| `terrane-format` | [terrane/terrane-format](../../crates/terrane/terrane-format/Cargo.toml) | Canonical wire formats, tree node codecs, commit signing, store keys, and records for Terrane |
+| `terrane-conformance` | [terrane/terrane-conformance](../../crates/terrane/terrane-conformance/Cargo.toml) | Terrane formal specification vector loader, JSON translators, 65-suite replay tests, and 100% completeness gate |
+| `terrane-core` | [terrane/terrane-core](../../crates/terrane/terrane-core/Cargo.toml) | Portable core data models, hashing, chunking, tree algebra, history, and CRDT `RefOp` codecs for Terrane |
+| `terrane-edge` | [terrane/terrane-edge](../../crates/terrane/terrane-edge/Cargo.toml) | WebAssembly-clean zero-trust Hotcache read-only edge worker runtime and AWS SigV4 presigner for Terrane |
+| `terrane-format` | [terrane/terrane-format](../../crates/terrane/terrane-format/Cargo.toml) | Canonical wire formats, tree node codecs, commit signing, store/catalog/WAL keys, and records for Terrane |
 | `terrane-fuse` | [terrane/terrane-fuse](../../crates/terrane/terrane-fuse/Cargo.toml) | Read-only Linux FUSE 7.40 server over validated Terrane structural indexes with refcounted passthrough |
-| `terrane-gc` | [terrane/terrane-gc](../../crates/terrane/terrane-gc/Cargo.toml) | Two-mark garbage collection protocol state machine, lease-fenced collector engine, and `terrane-gc` binary |
+| `terrane-gc` | [terrane/terrane-gc](../../crates/terrane/terrane-gc/Cargo.toml) | Unified two-mark catalog garbage collector protocol wrapper, lease-fenced collector engine, and `terrane-gc` binary |
 | `terrane-host-ipc` | [terrane/terrane-host-ipc](../../crates/terrane/terrane-host-ipc/Cargo.toml) | Canonical CBOR Unix-socket framing, `SCM_RIGHTS` descriptor handover, and `SO_PEERCRED` auth for Terrane host daemons |
-| `terrane-host-model` | [terrane/terrane-host-model](../../crates/terrane/terrane-host-model/Cargo.toml) | Pure state models for Terrane host sealing, cache ledger, S3-FIFO eviction, recovery, and quota setup |
+| `terrane-host-model` | [terrane/terrane-host-model](../../crates/terrane/terrane-host-model/Cargo.toml) | Pure state models for Terrane host sealing, cache ledger, S3-FIFO eviction, verity recovery, and quota setup |
 | `terrane-index` | [terrane/terrane-index](../../crates/terrane/terrane-index/Cargo.toml) | Binary structural index compiler, single-pass validator, and zero-copy metadata reader for Terrane mounts |
-| `terrane-jobs` | [terrane/terrane-jobs](../../crates/terrane/terrane-jobs/Cargo.toml) | Sharded resumable tree-job planner, canonical CBOR cursor codec, fold-back engine, and `terrane-job` runner |
+| `terrane-jobs` | [terrane/terrane-jobs](../../crates/terrane/terrane-jobs/Cargo.toml) | WAL-backed (`ns = "jobs"`) sharded resumable tree-job planner, canonical CBOR cursor codec, fold-back engine, and `terrane-job` runner |
 | `terrane-mount` | [terrane/terrane-mount](../../crates/terrane/terrane-mount/Cargo.toml) | Mount configurations, view confinement, overlayfs upper-layer commits, composefs dumps, and Linux mount realization for Terrane |
 | `terrane-nar` | [terrane/terrane-nar](../../crates/terrane/terrane-nar/Cargo.toml) | Canonical Nix archive (NAR), Nix base-32, store paths, and narinfo codecs for Terrane |
 | `terrane-pack` | [terrane/terrane-pack](../../crates/terrane/terrane-pack/Cargo.toml) | Content-addressed pack framing, binary-search pack indexes, and hardened pack verification for Terrane |
-| `terrane-procedure` | [terrane/terrane-procedure](../../crates/terrane/terrane-procedure/Cargo.toml) | Ordered mutating command procedures, transport adaptation, ref-swap builders, and collector cycle planning for Terrane |
-| `terrane-publish` | [terrane/terrane-publish](../../crates/terrane/terrane-publish/Cargo.toml) | Crash-safe commit publication planner, bounded multi-pack sharding, and suspend-aware publish sessions for Terrane |
+| `terrane-procedure` | [terrane/terrane-procedure](../../crates/terrane/terrane-procedure/Cargo.toml) | Ordered 17-effect mutating command procedures, pack sharding planner, transport adaptation, and catalog GC cycle planning for Terrane |
 | `terrane-seal` | [terrane/terrane-seal](../../crates/terrane/terrane-seal/Cargo.toml) | Unprivileged network-less fs-verity file sealer daemon for Terrane host caches |
-| `terrane-store` | [terrane/terrane-store](../../crates/terrane/terrane-store/Cargo.toml) | Object store primitives, conditional-write startup probe, and local FS, S3, and HTTP gateway backends for Terrane |
-| `terrane-surfaces` | [terrane/terrane-surfaces](../../crates/terrane/terrane-surfaces/Cargo.toml) | Nix binary cache, REAPI v2, OCI Distribution v1.1, and GitHub Actions v2 protocol surfaces over Terrane trees |
-| `terrane-tiers` | [terrane/terrane-tiers](../../crates/terrane/terrane-tiers/Cargo.toml) | Verified read-through and write-home-first tiered content cache stack for Terrane |
+| `terrane-store` | [terrane/terrane-store](../../crates/terrane/terrane-store/Cargo.toml) | Object store primitives, `ReadWrite`/`CreateSwap`/`CreateOnly` startup probes, and local FS, S3/GCS, and 15-route HTTP gateway backends for Terrane |
+| `terrane-surfaces` | [terrane/terrane-surfaces](../../crates/terrane/terrane-surfaces/Cargo.toml) | Unified WAL + L1 multimap Nix binary cache, REAPI v2, OCI Distribution v1.1, and GitHub Actions v2 protocol surfaces |
+| `terrane-tiers` | [terrane/terrane-tiers](../../crates/terrane/terrane-tiers/Cargo.toml) | Verified read-through blob cache and home-only WAL/catalog tiered store stack for Terrane |
 | `terrane-trust` | [terrane/terrane-trust](../../crates/terrane/terrane-trust/Cargo.toml) | Disclosure domain isolation, commit trust selectors, verified commit stores, and filtered tree views for Terrane |
-| `terrane-wire` | [terrane/terrane-wire](../../crates/terrane/terrane-wire/Cargo.toml) | HTTP routes, status and error codecs, canonical wire bodies, pure gateway semantics, and edge reader semantics for Terrane |
-| `terraned` | [terrane/terraned](../../crates/terrane/terraned/Cargo.toml) | Terrane HTTP gateway daemon wrapping raw-URI wire protocol handling and Nix/REAPI/OCI/Actions surfaces |
+| `terrane-wire` | [terrane/terrane-wire](../../crates/terrane/terrane-wire/Cargo.toml) | 15-route HTTP wire surface, status and error codecs, canonical catalog bodies, pure gateway semantics, and 6-route edge reader semantics |
+| `terraned` | [terrane/terraned](../../crates/terrane/terraned/Cargo.toml) | Terrane HTTP/2 gateway daemon serving the 15-route WAL/catalog/provenance protocol and Nix/REAPI/OCI/Actions surfaces |
 | `aos-transfer` | [transfer/aos-transfer](../../crates/transfer/aos-transfer/Cargo.toml) | Connection-pooled resumable downloads, multipart uploads, progress reporting, and HTTP/S3/SFTP/file transports layered over `aos-http` |

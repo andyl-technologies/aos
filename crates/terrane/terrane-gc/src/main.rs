@@ -13,6 +13,7 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 use std::fmt::{self, Write as _};
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -20,6 +21,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use clap::Parser;
+use terrane_config::parse_config_toml;
 use terrane_core::ident::hex_encode;
 use terrane_gc::{ActiveLease, CatalogTiming, Collector, GcConfig, GcError};
 use terrane_store::{
@@ -129,6 +131,10 @@ impl Subscriber for StderrSubscriber {
     about = "Terrane unified two-mark catalog garbage collector"
 )]
 struct Cli {
+    /// Optional TOML configuration file path (`/etc/terrane/config.toml`).
+    #[arg(long)]
+    config: Option<PathBuf>,
+
     /// Local filesystem store root directory.
     #[arg(long, conflicts_with_all = ["s3_bucket", "gs_bucket"])]
     fs_root: Option<PathBuf>,
@@ -167,16 +173,16 @@ struct Cli {
 
     /// Operator-facing lease holder prefix written to `gc/lease` (a unique
     /// per-process PID and random nonce suffix is appended automatically).
-    #[arg(long, default_value = "terrane-gc")]
-    holder: String,
+    #[arg(long)]
+    holder: Option<String>,
 
     /// Lease duration in seconds per acquisition or renewal.
-    #[arg(long, default_value_t = 300)]
-    lease_term_secs: u64,
+    #[arg(long)]
+    lease_term_secs: Option<u64>,
 
     /// Monotonic `CLOCK_BOOTTIME` fencing safety margin in seconds.
-    #[arg(long, default_value_t = 30)]
-    safety_margin_secs: u64,
+    #[arg(long)]
+    safety_margin_secs: Option<u64>,
 
     /// Plan collection without mutating or deleting store objects.
     #[arg(long, default_value_t = false)]
@@ -187,8 +193,8 @@ struct Cli {
     once: bool,
 
     /// Sleep interval in seconds between collection cycles when not using `--once`.
-    #[arg(long, default_value_t = 300)]
-    interval_secs: u64,
+    #[arg(long)]
+    interval_secs: Option<u64>,
 }
 
 fn is_transient_daemon_error(err: &GcError) -> bool {
@@ -393,28 +399,117 @@ fn resolve_gs_target(bucket_arg: &str, prefix_arg: &str) -> Result<(String, Stri
         .ok_or_else(|| format!("invalid --gs-bucket `{bucket_arg}` or --gs-prefix `{prefix_arg}`"))
 }
 
+struct ResolvedGcArgs {
+    holder_prefix: String,
+    timing: CatalogTiming,
+    lease_term_secs: u64,
+    safety_margin_secs: u64,
+    interval_secs: u64,
+    fs_root: Option<PathBuf>,
+    s3_bucket: Option<String>,
+    s3_prefix: String,
+    gs_bucket: Option<String>,
+    gs_prefix: String,
+}
+
+fn resolve_gc_args(cli: &Cli) -> Result<ResolvedGcArgs, String> {
+    let loaded = match &cli.config {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .map_err(|err| format!("read config `{}`: {err}", path.display()))?;
+            let cfg = parse_config_toml(&text)
+                .map_err(|err| format!("parse config `{}`: {err}", path.display()))?;
+            Some(cfg)
+        }
+        None => None,
+    };
+
+    let cfg_gc = loaded.as_ref().and_then(|c| c.gc.as_ref());
+    let holder_prefix = cli
+        .holder
+        .clone()
+        .or_else(|| cfg_gc.map(|g| g.holder.clone()))
+        .unwrap_or_else(|| "terrane-gc".to_owned());
+    let timing = loaded
+        .as_ref()
+        .map_or_else(CatalogTiming::standard, |c| c.timing);
+    let lease_term_secs = cli
+        .lease_term_secs
+        .or_else(|| cfg_gc.map(|g| g.lease_term))
+        .unwrap_or(300);
+    let safety_margin_secs = cli
+        .safety_margin_secs
+        .or_else(|| cfg_gc.map(|g| g.lease_margin))
+        .unwrap_or(30);
+    let interval_secs = cli
+        .interval_secs
+        .or_else(|| cfg_gc.map(|g| g.sweep_seconds))
+        .unwrap_or(300);
+
+    let mut fs_root = cli.fs_root.clone();
+    let mut s3_bucket = cli.s3_bucket.clone();
+    let mut s3_prefix = cli.s3_prefix.clone();
+    let mut gs_bucket = cli.gs_bucket.clone();
+    let gs_prefix = cli.gs_prefix.clone();
+
+    if fs_root.is_none()
+        && s3_bucket.is_none()
+        && gs_bucket.is_none()
+        && let Some(home) = loaded
+            .as_ref()
+            .and_then(|c| c.tiers.iter().find(|t| t.home))
+    {
+        if let Some(path) = home.location.strip_prefix("file://") {
+            fs_root = Some(PathBuf::from(path));
+        } else if let Some(rest) = home.location.strip_prefix("s3://") {
+            let (b, p) = match rest.split_once('/') {
+                Some((b, p)) => (b.to_owned(), p.trim_matches('/').to_owned()),
+                None => (rest.to_owned(), String::new()),
+            };
+            s3_bucket = Some(b);
+            s3_prefix = p;
+        } else if home.location.starts_with("gs://") {
+            gs_bucket = Some(home.location.clone());
+        }
+    }
+
+    Ok(ResolvedGcArgs {
+        holder_prefix,
+        timing,
+        lease_term_secs,
+        safety_margin_secs,
+        interval_secs,
+        fs_root,
+        s3_bucket,
+        s3_prefix,
+        gs_bucket,
+        gs_prefix,
+    })
+}
+
 async fn execute(cli: Cli) -> Result<(), String> {
+    let resolved = resolve_gc_args(&cli)?;
     let clock = Arc::new(SystemClock::new());
     let nonces = Arc::new(OsNonceSource::new());
 
     let nonce = nonces.next_nonce().map_err(|err| err.to_string())?;
     let holder = format!(
         "{}-{}-{}",
-        cli.holder,
+        resolved.holder_prefix,
         std::process::id(),
         hex_encode(&nonce[..4])
     );
 
     let config = GcConfig {
         holder,
-        timing: CatalogTiming::standard(),
-        lease_term_secs: cli.lease_term_secs,
-        safety_margin_secs: cli.safety_margin_secs,
+        timing: resolved.timing,
+        lease_term_secs: resolved.lease_term_secs,
+        safety_margin_secs: resolved.safety_margin_secs,
         dry_run: cli.dry_run,
     };
     config.validate().map_err(|err| err.to_string())?;
 
-    if let Some(root) = cli.fs_root {
+    if let Some(root) = resolved.fs_root {
         let backend = FsStore::open(root).map_err(|err| err.to_string())?;
         let store = TypedStore::open(backend, nonces.as_ref())
             .await
@@ -423,13 +518,13 @@ async fn execute(cli: Cli) -> Result<(), String> {
             return Err("filesystem store failed conditional-write startup probe".to_owned());
         }
         let collector = Collector::new(store, clock, nonces, config);
-        run_loop(collector, cli.once, cli.interval_secs)
+        run_loop(collector, cli.once, resolved.interval_secs)
             .await
             .map_err(|err| err.to_string())
-    } else if let Some(bucket) = cli.s3_bucket {
+    } else if let Some(bucket) = resolved.s3_bucket {
         let s3_cfg = resolve_s3_config(
             bucket,
-            cli.s3_prefix,
+            resolved.s3_prefix,
             cli.s3_region,
             cli.s3_endpoint,
             cli.s3_path_style,
@@ -443,11 +538,11 @@ async fn execute(cli: Cli) -> Result<(), String> {
             return Err("S3 store failed conditional-write startup probe".to_owned());
         }
         let collector = Collector::new(store, clock, nonces, config);
-        run_loop(collector, cli.once, cli.interval_secs)
+        run_loop(collector, cli.once, resolved.interval_secs)
             .await
             .map_err(|err| err.to_string())
-    } else if let Some(gs_bucket) = cli.gs_bucket {
-        let (bucket, prefix) = resolve_gs_target(&gs_bucket, &cli.gs_prefix)?;
+    } else if let Some(gs_bucket) = resolved.gs_bucket {
+        let (bucket, prefix) = resolve_gs_target(&gs_bucket, &resolved.gs_prefix)?;
         let endpoint_url = cli
             .gs_endpoint
             .or_else(|| std::env::var("GCS_ENDPOINT_URL").ok())
@@ -462,12 +557,12 @@ async fn execute(cli: Cli) -> Result<(), String> {
             return Err("GCS store failed conditional-write startup probe".to_owned());
         }
         let collector = Collector::new(store, clock, nonces, config);
-        run_loop(collector, cli.once, cli.interval_secs)
+        run_loop(collector, cli.once, resolved.interval_secs)
             .await
             .map_err(|err| err.to_string())
     } else {
         Err(
-            "specify one of --fs-root <PATH>, --s3-bucket <BUCKET>, or --gs-bucket <BUCKET>"
+            "specify one of --fs-root <PATH>, --s3-bucket <BUCKET>, --gs-bucket <BUCKET>, or --config <PATH>"
                 .to_owned(),
         )
     }

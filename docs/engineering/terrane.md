@@ -1,11 +1,13 @@
 # Terrane content-addressed tree store
 
-Terrane is a content-addressed object store with branchable filesystem trees.
-Bytes live in an object store — an S3/R2/GCS bucket or a local POSIX directory —
-with no external database beside it. Every filesystem namespace is a Merkle
-tree, a view of it is a compare-and-swap ref to a signed commit, and forking,
-merging, diffing, and materializing trees take time proportional to what
-changed.
+Terrane is a content-addressed object store with branchable filesystem trees
+and a unified labeled-multimap catalog. Bytes live in an object store — an
+S3/R2/GCS bucket or a local POSIX directory — with no external database beside
+it. Every filesystem namespace is a Merkle tree, every mutable namespace (branch
+and tag CRDT refs, sharded job cursors, Nix/REAPI/OCI/Actions artifact caches,
+and LRU access touches) is written as signed L0 write-ahead log (WAL) segments
+and compacted into L1 Prolly labeled-multimap shards with provenance-aware
+routing, cryptographic endorsements, and fail-closed recalls.
 
 The Lean 4 formal model under [`formal/terrane/`](../../formal/terrane/Terrane.lean)
 is the single specification of Terrane's wire formats, state machines, ordering
@@ -21,18 +23,18 @@ layers:
 
 | Layer | Formal modules (`formal/terrane/Terrane/`) | Implementation crates | Responsibility |
 | --- | --- | --- | --- |
-| 1. Core primitives & canonical CBOR | `Base`, `Ident`, `Blake3`, `Sha256`, `Cbor` | `terrane-cbor`, `terrane-core` | 32-byte BLAKE3/SHA-256 domain-separated object IDs and strict 5-type deterministic CBOR (RFC 8949 core deterministic encoding subset) |
-| 2. Content, Prolly trees & algebra | `Chunker`, `Content`, `Tree`, `Algebra`, `Prolly`, `History`, `Refs` | `terrane-core` | FastCDC gear-hash chunking, file manifests, Prolly directory trees, three-way merge, commit history, and compare-and-swap ref records |
-| 3. Binary & key formats | `Format.*` (`Gear`, `Manifest`, `Node`, `Commit`, `RefRecord`, `Pack`, `PackIndex`, `Keys`, `Records`, `Token`, `Index.*`) | `terrane-format`, `terrane-pack`, `terrane-index` | Wire codecs for stored objects, bucket key layout, pack framing and `.idx` tables, and validated flat structural indexes |
-| 4. Authorization, trust & disclosure | `Authz.*`, `Trust.*`, `Domains` | `terrane-authz`, `terrane-trust` | Attenuated Ed25519 capability tokens, possession proofs, replay windows, disclosure domains, and existence-hiding views |
-| 5. HTTP wire protocol & edge reader | `Wire.*`, `Edge` | `terrane-wire`, `terrane-edge` | Raw-URI 10-route HTTP protocol, pure gateway state machine, stateless 5-route WebAssembly edge worker, and SigV4 presigning |
-| 6. Object storage, tiers, publish & GC | `Store`, `Tiers`, `Publish`, `Collect.*` | `terrane-store`, `terrane-tiers`, `terrane-publish`, `terrane-gc` | Conditional-write startup probe, FS/S3/HTTP backends, read-through tiers, crash-safe publish sessions, and two-mark lease-fenced GC |
-| 7. Linux kernel primitives | Platform assumptions in `Host.*`, `Fuse`, `Mount`, `Realize` | `aos-linux-fsverity`, `aos-linux-project-quota`, `aos-linux-seccomp` | Narrow wrappers for `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`, ext4 `FS_IOC_FSSETXATTR` / `quotactl` project quotas, and `TSYNC` seccomp-bpf filters |
-| 8. Host cache, sealing & FUSE/composefs | `Host.*`, `Surface`, `Overlay`, `Mount`, `Fuse.*`, `Composefs`, `Realize` | `terrane-host-model`, `terrane-host-ipc`, `terrane-seal`, `terrane-cached`, `terrane-mount`, `terrane-fuse` | Privilege-separated sealed host cache, `SCM_RIGHTS` + `SO_PEERCRED` IPC, FUSE 7.40 passthrough server, and composefs/overlayfs writable mounts |
-| 9. Protocol surfaces & retention | `Nar`, `Nix.*`, `Cache.*` | `terrane-nar`, `terrane-cache-core`, `terrane-surfaces` | Nix binary cache, REAPI v2 gRPC CAS/AC, OCI Distribution v1.1 registry, GitHub Actions Cache v2, and retention policies |
-| 10. Config, procedures, jobs & daemons | `Config`, `Cli`, `Procedure`, `Checkout`, `Jobs`, `Programs` | `terrane-config`, `terrane-procedure`, `terrane-checkout`, `terrane-jobs`, `terraned`, `terrane-cli`, `terrane-conformance` | Strict TOML/JSON config validation, 4-phase CLI procedures, descriptor-relative checkout, resumable sharded tree jobs, Axum HTTP gateway, and conformance replay |
+| 1. Core primitives & canonical CBOR | `Base`, `Ident`, `Blake3`, `Sha256`, `Cbor` | `terrane-cbor`, `terrane-core` | 32-byte BLAKE3/SHA-256 domain-separated object IDs and strict 5-type deterministic CBOR (RFC 8949 core deterministic encoding subset, max depth `32`, UTF-8 validated text) |
+| 2. Content, Prolly trees & algebra | `Chunker`, `Content`, `Tree`, `Algebra`, `Prolly`, `History`, `Refs` | `terrane-core` | FastCDC gear-hash chunking, file manifests (`MAX_CHUNKS = 381_300`), Prolly directory trees, three-way merge, commit history, and CRDT `RefOp` codecs (`ns = "refs"`) |
+| 3. Binary & key formats | `Format.*` (`Gear`, `Manifest`, `Node`, `TreeLoad`, `Commit`, `Pack`, `PackIndex`, `Keys`, `KeyListing`, `Records`, `Token`, `Index.*`), `Wal.Keys` | `terrane-format`, `terrane-pack`, `terrane-index` | Wire codecs for stored objects, unified bucket/catalog/WAL key layout, `StoreRecord.catalog_id`, pack framing and `.idx` tables, and validated flat structural indexes |
+| 4. Authorization, trust & unified catalog | `Authz.*`, `Trust.*`, `Domains.*`, `Wal.*`, `Multimap.*`, `Provenance.*`, `Collect.Catalog.*` | `terrane-authz`, `terrane-trust`, `terrane-catalog` | Attenuated Ed25519 capability tokens (`RootBlock.claims`, `Caveat::Provenance`, `Terrane-Selector` header), disclosure domains, WASM-clean L0 WAL validation, L1 Prolly labeled multimap, Hotcache + `pack-dir`, endorsements/quorums/recalls, compaction retention, and catalog GC/promotion state machines |
+| 5. HTTP wire protocol & edge reader | `Wire.*`, `Edge` | `terrane-wire`, `terrane-edge` | Raw-URI 15-route HTTP protocol, pure gateway state machine with active token revocation and stale-shelf gap quarantine, stateless 6-route WebAssembly zero-trust Hotcache edge worker, and SigV4 presigning |
+| 6. Object storage, tiers, compaction & GC | `Store`, `Tiers`, `Collect.*` | `terrane-store`, `terrane-tiers`, `terrane-compact`, `terrane-gc` | `ReadWrite` / `CreateSwap` / `CreateOnly` / `ReadOnly` conditional-write probes, FS/S3/GCS/HTTP backends, read-through tiers with home-only catalog writes, non-deleting L0->L1 compactor, and lease-fenced two-mark catalog collector |
+| 7. Linux kernel primitives | Platform assumptions in `Host.*`, `Fuse`, `Mount`, `Realize` | `aos-linux-fsverity`, `aos-linux-project-quota`, `aos-linux-seccomp` | Narrow wrappers for `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`, ext4 `FS_IOC_FSSETXATTR` / `quotactl` project quotas, and `TSYNC` seccomp-bpf allowlists (`terrane_seal_profile`, `terrane_cached_profile`, `terrane_compact_profile`) |
+| 8. Host cache, sealing & FUSE/composefs | `Host.*`, `Surface`, `Overlay`, `Mount`, `Fuse.*`, `Composefs`, `Realize` | `terrane-host-model`, `terrane-host-ipc`, `terrane-seal`, `terrane-cached`, `terrane-mount`, `terrane-fuse` | Privilege-separated sealed host cache with verity digest verification, `SCM_RIGHTS` + `SO_PEERCRED` IPC, FUSE 7.40 passthrough server, and composefs/overlayfs writable mounts |
+| 9. Protocol surfaces | `Nar`, `Nix.*`, `Cache.*` | `terrane-nar`, `terrane-cache-core`, `terrane-surfaces` | Unified WAL + L1 multimap Nix binary cache (NAR/narinfo), REAPI v2 CAS/AC, OCI Distribution v1.1 registry, and GitHub Actions Cache v2 with `ContentRef` emission and compaction-driven retention |
+| 10. Config, procedures, jobs & daemons | `Config`, `Cli`, `Procedure`, `Checkout`, `Jobs`, `Programs` | `terrane-config`, `terrane-procedure`, `terrane-checkout`, `terrane-jobs`, `terraned`, `terrane-cli`, `terrane-conformance` | Strict TOML/JSON config validation, 17-effect CLI procedures, descriptor-relative checkout, WAL-backed sharded tree jobs (`ns = "jobs"`), Axum HTTP/2 gateway, 29-command CLI, and 100% conformance replay |
 
-All 29 Terrane crates under `crates/terrane/` use deterministic `BTreeMap` /
+All 30 Terrane crates under `crates/terrane/` use deterministic `BTreeMap` /
 `BTreeSet` collections, forbid `.unwrap()` and `.expect()` in production code,
 and enforce `#![forbid(unsafe_code)]` everywhere except narrow kernel-API
 wrappers in `terrane-mount`, `terrane-fuse`, `terrane-seal`, and the three
@@ -44,14 +46,15 @@ wrappers in `terrane-mount`, `terrane-fuse`, `terrane-seal`, and the three
   as errors and an axiom audit (`TerraneAudit`) that rejects any axiom beyond
   Lean's standard three. Platform properties enter only as explicit hypotheses
   and are qualified against the live Linux kernel in VM tests.
-- `crates/terrane/terrane-conformance` replays all **598** checked-in vector
-  pairs (597 model vectors across 62 `modelCommands` plus `programs/table`)
-  generated by `terrane-model`, and `tests/completeness_gate.rs` fails closed if
-  any command or vector pair is missing, unpaired, or untested.
+- `crates/terrane/terrane-conformance` replays all **862** checked-in vector
+  pairs (**861** model vectors across **65** `modelCommands` plus
+  `programs/table` across **66** vector directories) generated by
+  `terrane-model`, and `tests/completeness_gate.rs` fails closed if any command
+  or vector pair is missing, unpaired, or untested.
 
-## Data model, publication, and garbage collection
+## Data model, unified catalog, compaction, and garbage collection
 
-### Gear-hash CDC chunking and Prolly trees
+### Gear-hash CDC chunking, Prolly trees, and CRDT refs
 
 Every file's content identity is a pure function of its bytes:
 
@@ -62,192 +65,184 @@ Every file's content identity is a pure function of its bytes:
   `mask_small = 0x0000_b6db_6db7_0000` (while `len <= target`), and
   `mask_large = 0x0000_aab5_56ab_0000` (after `target`). Single-chunk files
   store a direct chunk reference; multi-chunk files store a canonical CBOR
-  manifest referencing their ordered chunks.
-- **Prolly directory trees (`terrane-core::prolly`)**: Every directory is its
-  own history-independent search tree following the NAR data model (regular
-  files with executable bit, symlinks, and nested directories — no owners,
-  timestamps, hard links, extended attributes, or ACLs). Levels partition
-  lexicographically ordered entries into nodes of at most `1024` items, closing
-  a node early across levels `0..8` when the natural boundary predicate
-  `u32le(BLAKE3("terrane-boundary-v1\0" || [level] || name)[0..4]) < 2^32 / 64`
-  holds (1-in-64 expected fanout). Because tree shape depends solely on entry
-  names, equal trees always produce identical root digests regardless of edit
-  history (`Prolly.shape_unique`, `Format.Node.rootId_injective`), allowing
-  diff and three-way merge to skip unchanged subtrees in O(1).
-- **Commits and refs**: A commit binds a tree root digest, parent commit
-  digests, timestamp, token identifier, and strict Ed25519 signature (RFC 8032).
-  Refs (`heads/...`, `tags/...`, `jobs/...`) store a sequence number `seq`,
-  epoch counter `epoch`, and `retired` list of recently replaced commit targets.
-  Tags are immutable once created (`Refs.tag_fixed`); mutable refs advance only
-  via conditional compare-and-swap on `seq`.
+  manifest referencing up to `381_300` ordered chunks.
+- **Prolly directory trees (`terrane-core::prolly`, `terrane-format::tree_load`)**:
+  Every directory is its own history-independent search tree following the NAR
+  data model (regular files with executable bit, symlinks up to `4095` bytes,
+  and nested directories). Levels (`<= 16`) partition lexicographically ordered
+  entries into nodes of at most `1024` items with disjoint `(lo, hi]` sibling
+  key-bound verification on load. Equal trees always produce identical root
+  digests regardless of edit history (`Prolly.shape_unique`,
+  `Format.Node.rootId_injective`), allowing diff and three-way merge to skip
+  unchanged subtrees in O(1).
+- **Commits and CRDT refs (`terrane-core::refs`, `terrane-catalog::refs`)**: A
+  commit binds a tree root digest, parent commit digests, timestamp, token
+  identifier, and strict Ed25519 signature (RFC 8032). Branch and tag refs live
+  in the unified catalog under `ns = "refs"` as `RefOp::Advance` and
+  `RefOp::Delete` entries. Branch resolution computes minimal active DAG heads
+  from authenticated commit ancestry (filtering tombstoned variants first so
+  post-tombstone re-creation succeeds); tag resolution deterministically picks
+  the earliest admitted variant (`tag_earlier`).
 
-### Crash-safe pack publication and read-through tiers
+### L0 WAL, L1 Prolly labeled multimap, Hotcache, and `terrane-compact`
 
 Objects are grouped into immutable zstd-or-raw framed packs paired with sorted
 binary `.idx` tables (`terrane-pack`). Every store backend (`FsStore` on local
 POSIX directories or `S3Store` on S3/R2/GCS-compatible object stores) runs a
-startup probe (`Store.probe`) confirming create-if-absent (`If-None-Match: *`)
-and conditional compare-and-swap (`If-Match: "<etag>"`) before serving traffic.
-For `gs://bucket[/prefix]` Google Cloud Storage URLs, `S3Store` (`S3Config::for_gcs`)
-uses GCS's XML S3-interoperability endpoint (`https://storage.googleapis.com` by
-default, overridable via `GCS_ENDPOINT_URL`) with path-style addressing and
-emits `x-goog-if-generation-match` preconditions for conditional create/CAS
-operations alongside `terraned`, `terrane-gc` (`--gs-bucket`/`--gs-prefix`), and
-`terrane-cached`.
+role-specific startup probe (`Terrane.Store`) before serving traffic:
 
-Publication (`terrane-publish`) strictly follows the three-step commit order:
+- **`terraned` (`OpenMode::CreateOnly`)**: 3-step `probe_create_only` — creates
+  packs, WAL delta packs, signed WAL segments, endorsements, and recalls using
+  `If-None-Match: *` without ever issuing `swap` or `delete`.
+- **`terrane-compact` (`OpenMode::CreateSwap`)**: 9-step `probe_create_swap`
+  using non-zero absent-swap sentinel tag `"1"` (never `"0"`, preventing GCS
+  `x-goog-if-generation-match: 0` creation) — structurally incapable of issuing
+  `DELETE`.
+- **`terrane-gc` (`OpenMode::ReadWrite`)**: 11-step `probe_store` — the sole
+  program permitted to delete objects.
 
-1. **`putPack`**: Upload the content-addressed pack object under a unique
-   random nonce key (`<domain>/packs/<fan>/<pack_id>-<nonce>.pack`) using
-   create-if-absent.
-2. **`putIndex`**: Write the matching `<pack_id>-<nonce>.idx` table only after
-   the pack upload completes. Packs without an index are never discoverable by
-   readers.
-3. **`swapRef`**: Atomically advance `<domain>/refs/<name>` via compare-and-swap
-   (`If-Match` or `If-None-Match: *`), appending the previous target to the
-   ref's `retired` list for collector safety.
+Writers publish immutable data packs and append signed sequential L0 WAL
+segments (`<domain>/wal/<writer>/<seq20>.wal`, chained via `prev_wal_hash`,
+bound to `StoreRecord.catalog_id()` and a capability token). `terrane-compact`
+(UID `425`, running under `terrane_compact_profile()` `TSYNC` seccomp) acquires
+the per-domain `<domain>/leases/compact` lease (`CLOCK_BOOTTIME` fenced), folds
+validated L0 WAL segments into the L1 Prolly labeled multimap, enforces
+compaction-driven retention (TTL, byte quotas, priority-LRU using server-clamped
+`ns = "access"` touches from `trusted_touch_writers`), and commits in strict
+crash-safe order:
 
-Because each step depends on the durability of the previous step, a crash at any
-point leaves every ref either unchanged or pointing to a fully reachable closure
-(`Publish.crash_safe`). Multi-tier readers (`terrane-tiers`) consult configured
-read-through tiers in order ending with the single `home = true` tier, verifying
-every fetched object's cryptographic digest before acceptance
-(`Tiers.read_exact`).
+1. Immutable `pack-dir` shards and root (`<domain>/catalog/pack-dir/<id>.cbor`)
+2. Immutable multimap shards (`<domain>/catalog/shards/<id>.cbor`)
+3. Immutable `Hotcache` with LSB-first Bloom filter (`<domain>/catalog/hotcache/<digest>.cbor`)
+4. Immutable epoch-keyed L1 `Manifest` (`<domain>/manifests/<epoch20>-<seq20>.manifest`)
+5. Signed epoch-keyed `Snapshot` (`<domain>/provenance/snapshots/<epoch20>-<seq20>.cbor`, signed by `snapshotKeyFile`)
+6. Signed short-TTL `Timestamp` (`<domain>/provenance/timestamp.cbor`, signed by distinct `tsKeyFile`) and best-effort `_latest` hint
 
-### Two-mark garbage collection (`terrane-gc`)
+Multi-tier readers (`terrane-tiers`) consult read-through blob cache tiers in
+order ending with the single `home = true` tier while keeping WAL and catalog
+operations strictly home-only (`catalog_home_only`).
 
-Object stores lack multi-object transactions across concurrent writers and a
-collector, so a single mark pass or unretained ref swaps can delete live objects
-(`Collect.single_mark_unsafe`, `Collect.unretained_swap_unsafe`). `terrane-gc`
-(the sole program permitted to delete packs, running as UID `421` with no ref
-write privileges) enforces a lease-fenced two-mark protocol:
+### Two-mark catalog garbage collection (`terrane-gc`)
 
-1. **Mark 1**: Snapshot all refs (including their `retired` target lists) across
-   domains, walk every reachable commit, tree node, manifest, and chunk, and
-   record the set of live packs.
-2. **Wait and fence**: Respect the configured collector timing invariants
-   validated by `Terrane.Config.timingProblems`:
-   - `window + skew + listLag < delay`
-   - `window + skew <= grace`
-   Production defaults are `window = 6h`, `grace = 24h`, `delay = 8h`,
-   `skew = 300s`, and `listLag = 1h`.
-3. **Mark 2 and sweep**: Re-snapshot refs and confirm that any candidate pack is
-   unreachable in both marks and older than the pack `grace` period before
-   deleting it under the collector lease. Cross-domain references (for example a
-   `private/<name>` commit referencing chunks published in `public`) are traced
-   during marking so shared public packs remain live while referenced.
+`terrane-gc` (UID `421`) enforces a lease-fenced two-mark catalog protocol
+(`Terrane.Collect.Catalog` / `Terrane.Collect.Check`) governed by
+`CatalogTiming` (`writerTtl = 3600`, `readerTtl = 3600`, `listLag = 3600`,
+`grace = 86400`, `variantTtl = 2592000`, satisfying
+`writerTtl + 2 * listLag < grace` and `readerTtl + 2 * listLag < grace`):
 
-## Authorization, disclosure domains, wire protocol, and edge reader
+1. **Mark phase (`markStart` -> `markEnd`)**: Acquires `gc/lease`, walks latest
+   accepted L1 manifests, uncompacted L0 WALs, `ContentRef` closures across all
+   domains (preserving cross-domain `private/<name> -> public` references),
+   active recalls, and probes within `timing.mark_budget()`.
+2. **Two-phase pack and metadata reclamation**: Unreachable packs and
+   `StoredMeta` (manifests, hotcaches, shards, pack-dirs, snapshots) past grace
+   are first tombstoned under `gc/trash/`, `gc/trash-wal/`, and `gc/trash-meta/`
+   (restorable on mark resurgence) and only deleted in strict `.idx` -> `.pack`
+   -> tombstone order once aged past the second grace check.
+3. **WAL quarantine and recall drain**: Compacted WAL segments are deleted once
+   superseded; corrupt or gap-blocked WAL segments are quarantined under
+   `gc/quarantine-wal/` only on concrete evidence before eventual deletion.
+   `ContentDigest` and `UnsignedPayload` recalls are never auto-pruned; only
+   drained `TokenId` recalls past expiry may be pruned.
 
-### Capability tokens and possession proofs (`terrane-authz`)
+## Authorization, provenance, wire protocol, and edge reader
 
-Authorization uses chained, offline-attenuable Ed25519 capability tokens:
+### Capability tokens, provenance selectors, endorsements, and recalls
 
-- **Root block**: Signed by one of the gateway's configured 32-byte Ed25519
-  issuer public keys, naming a `subject`, `grants` (`domain`, glob `pattern`,
-  and allowed `verbs`: `read`, `fork`, `commit`, `tag`, `admin`), hard `expiry`,
-  and the `holder` Ed25519 public key.
+Authorization uses chained, offline-attenuable Ed25519 capability tokens
+(`terrane-authz`) paired with unified provenance routing (`terrane-catalog`):
+
+- **Root block**: Signed by a configured 32-byte Ed25519 issuer public key,
+  naming `subject`, `grants` (`domain`, glob `pattern`, and `verbs`: `read`,
+  `fork`, `commit`, `tag`, `admin`), hard `expiry`, `holder` public key, and
+  optional sorted `claims` (`<= 64`, including `writer_id` for WAL writers).
 - **Attenuation links**: Any holder may derive a narrower token offline by
-  appending a link signed by the current holder key that delegates to a new
-  holder key, intersects the grant set (`attenuation_monotone`), and adds
-  caveats: `Before(timestamp)`, `Ref(pattern)`, or `Epoch { name, expected }`
-  (which binds the token to a ref's current epoch for instant fencing).
-- **Possession proof (`Terrane-Proof`)**: Every authenticated HTTP request
-  carries a fresh timestamp (within the clock-skew window), random nonce, and
-  Ed25519 signature by the final holder key over the canonical request envelope
-  (HTTP method, exact raw request target, request body digest, and previous
-  signature). `terraned` tracks seen nonces in a bounded replay cache; the
-  stateless edge relies on the freshness window for read-only requests.
+  appending a link intersecting grants (`attenuation_monotone`) and adding
+  `Caveat::Before(timestamp)`, `Caveat::Ref(pattern)`, or
+  `Caveat::Provenance(labels)` (`origin.*` and `endorsed.*` keys only; CBOR
+  tag `2` is permanently reserved and rejected).
+- **Possession proof & `Terrane-Selector`**: Authenticated HTTP requests carry
+  `Terrane-Proof` (Ed25519 signature over method, raw target, SHA-256 body hash,
+  timestamp, nonce, and optional BLAKE3 hash of canonical CBOR `Terrane-Selector`
+  bytes encoded as unpadded base64url, RFC 4648 section 5). Active caller token
+  revocation (`RecallTarget::TokenId`) is enforced on every authenticated
+  request.
+- **Endorsements, quorums, promotion, and recalls**: Authorized endorsers sign
+  `Endorsement` objects verified against `[catalog.quorumRules]`; tiered
+  `Selector` evaluation admits variants matching tier requirements while
+  enforcing fail-closed deny-overrides on `RecallTarget::{ContentDigest,
+  UnsignedPayload, TokenId}`. Cross-domain `promote` checks live recalls and
+  copies required objects so recalled content can never be laundered across
+  domains.
 
 ### Disclosure domains and existence hiding
 
-Every store object and route lives in a disclosure domain: either `public` or
-`private/<name>` (where `<name>` is 1-63 lowercase ASCII characters from
-`[a-z0-9.-]`, excluding `.` and `..`). Separate domains never share packs.
+Every store object and domain route lives in either `public` or
+`private/<name>` (`1..=63` bytes from `[a-z0-9.-]`, excluding `.`, `..`, and
+`"public"`). Unauthorized requests on any domain route return an
+existence-hiding **`404 Not Found`**, and every `/v1/private/...` response
+emits `Cache-Control: private, no-store`. Route parsing operates strictly on
+raw wire targets before URL normalization and rejects `%2F`.
 
-To prevent unauthorized callers from probing whether a private domain, ref, or
-pack exists (`Domains.observe_agree`, `Wire.Gateway.handle_agree`):
-
-- Any missing, malformed, expired, forged, or out-of-scope credential on a
-  domain route returns an existence-hiding **`404 Not Found`** indistinguishable
-  from a genuinely absent object.
-- Every response addressing `/v1/private/...` — including `200`, `304`, `307`,
-  `404`, and `421` — MUST emit `Cache-Control: private, no-store` so shared
-  intermediaries and CDN caches never retain private metadata or redirects.
-- Route parsing operates strictly on the raw wire target before any URL
-  normalization: paths are split at `/` first, each component is percent-decoded
-  second, and any percent-encoded slash (`%2F`) is rejected.
-
-### The 10-route HTTP wire protocol (`Terrane.Wire`)
+### The 15-route HTTP wire protocol (`Terrane.Wire`)
 
 `terraned` (Axum over HTTP/1.1 and HTTP/2 with optional `rustls` TLS advertising
-ALPN `["h2", "http/1.1"]`) serves the complete 10-route protocol:
+ALPN `["h2", "http/1.1"]`) serves the complete 15-route protocol:
 
 | Method | Route | Purpose | Served by `terrane-edge`? |
 | --- | --- | --- | --- |
-| `GET` | `/v1/store` | Unauthenticated canonical CBOR `StoreRecord` (`STORE` UUID) | Yes (`200`) |
+| `GET` | `/v1/store` | Unauthenticated canonical CBOR `StoreRecord` (`STORE` UUID + `catalog_id`) | Yes (`200`) |
 | `POST` | `/v1/<domain>/has` | Batch existence check for object IDs | No (`421`) |
-| `GET` | `/v1/<domain>/packs/<id>` | Fetch pack bytes (or `307` SigV4 redirect) | Yes (`307` redirect) |
+| `GET` | `/v1/<domain>/packs/<id>` | Fetch pack bytes (validated byte range or `307` SigV4 redirect) | Yes (`307` redirect) |
 | `PUT` | `/v1/<domain>/packs/<id>` | Upload verified pack (`maxPack` limit) | No (`421`) |
 | `GET` | `/v1/<domain>/packs/<id>.idx` | Fetch binary pack index (`application/octet-stream`) | Yes (`200`) |
-| `GET` | `/v1/<domain>/refs/<name>` | Read ref record (`ETag: "<seq>"`, `If-None-Match` -> `304`) | Yes (`200` / `304`) |
-| `PUT` | `/v1/<domain>/refs/<name>` | Conditional ref CAS (`If-Match: "<seq>"` or `If-None-Match: *`) | No (`421`) |
-| `GET` | `/v1/<domain>/refs?prefix=<prefix>` | List refs matching prefix | No (`421`) |
-| `GET` | `/v1/<domain>/logs/<name>?from=<start>` | Read append-only ref update log | No (`421`) |
-| `POST` | `/v1/<domain>/presign` | Batch presigned GET URLs (up to `256` ranges per request) | Yes (`200`) |
+| `POST` | `/v1/<domain>/presign` | Batch presigned GET URLs (up to `256` validated ranges) | Yes (`200`) |
+| `GET` | `/v1/<domain>/wal/<writer>` | Read writer's next expected WAL `(seq, prev_hash)` | No (`421`) |
+| `POST` | `/v1/<domain>/wal/<writer>` | Create-if-absent (`If-None-Match: *`) signed L0 WAL append | No (`421`) |
+| `PUT` | `/v1/<domain>/wal/<writer>/packs/<id>` | Upload writer-scoped WAL delta pack (returns 16-byte nonce) | No (`421`) |
+| `GET` | `/v1/<domain>/catalog/<ns>/<key>[?all=1]` | Point lookup of winning variant (or all admitted variants with `?all=1`) | Yes when `?all=1` is absent and no uncompacted WALs exist (`200`, else `421`) |
+| `GET` | `/v1/<domain>/catalog/<ns>?prefix=<p>&n=<k>[&after=<a>]` | Sorted catalog prefix scan with cursor pagination | No (`421`) |
+| `GET` | `/v1/<domain>/catalog/_manifest` | Read latest verified L1 manifest, snapshot, and timestamp summary | Yes (`200`) |
+| `POST` | `/v1/<domain>/provenance/endorse` | Submit policy-bound Ed25519 endorsement | No (`421`) |
+| `POST` | `/v1/<domain>/provenance/recall` | Submit domain-scoped content, payload, or token recall | No (`421`) |
+| `POST` | `/v1/provenance/recall` | Submit global content, payload, or token recall | No (`421`) |
 
-Outside `/v1/`, `terraned` exposes two unauthenticated operational endpoints and
-periodic multi-replica store hydration:
+Outside `/v1/`, `terraned` exposes `GET /healthz` (`status`, `packs`,
+`wal_segments`), `GET /metrics` (Prometheus request counters), periodic
+multi-replica hydration via `refresh_from_store`
+(`TERRANE_REFRESH_INTERVAL_SECS`), stale-shelf WAL gap quarantine retry, and
+optional authenticated `ns = "access"` LRU touch emission
+(`gateway.accessTouchTokenFile`).
 
-- **`GET /healthz`**: Returns JSON health and store hydration counts (`status`,
-  `packs`, `refs`) for readiness and liveness probes.
-- **`GET /metrics`**: Exports Prometheus text-format request counters
-  (`terrane_gateway_requests_total`, `terrane_surface_requests_total`) and
-  daemon telemetry.
-- **Multi-replica refresh (`TERRANE_REFRESH_INTERVAL_SECS`)**: A background task
-  periodically calls `TerranedService::refresh_from_store` (default `15` seconds;
-  set `TERRANE_REFRESH_INTERVAL_SECS=0` to disable) so peer gateway replicas
-  converge on packs and refs written to a shared backing store.
-
-### Stateless read-only edge worker (`terrane-edge`)
+### Stateless zero-trust Hotcache edge worker (`terrane-edge`)
 
 `terrane-edge` compiles to `wasm32-unknown-unknown` and is packaged by
 [`pkgs/tools/terrane-edge-dist.nix`](../../pkgs/tools/terrane-edge-dist.nix)
 into a Cloudflare Worker bundle (`shim.mjs` + `index.wasm`). Its object-store
-port (`EdgeBucketReader`) exposes only `get_object` and `list_prefix` — never
-write, swap, or delete — enforcing the zero-effect edge boundary by
-construction:
-
-- Unserved routes (`POST /v1/<domain>/has`, all `PUT` routes, ref listings,
-  logs, and unknown or malformed targets) return `421 Misdirected Request`
-  (`Outcome::NotServed(home_gateway)`) before inspecting tokens or touching the
-  bucket.
-- Credentials (timestamp freshness, token expiry, grant scope, static caveats,
-  Ed25519 issuer/attenuation chain, and Ed25519 possession signature) are
-  verified **before** issuing any bucket read or prefix listing, preventing
-  unauthenticated Class-A listing amplification and private-domain timing side
-  channels.
-- `GET /v1/<domain>/packs/<id>` returns `307 Temporary Redirect` and
-  `POST /v1/<domain>/presign` returns canonical CBOR presigned links signed with
-  AWS SigV4 (`terrane-edge::sigv4`) using a `900`-second default lifetime and
-  `X-Amz-SignedHeaders=host` only — intentionally omitting `Range` from the
-  signature so clients can issue arbitrary HTTP byte-range fetches directly
-  against R2/S3.
+port exposes only `get_object` and `list_prefix` — never write, swap, or
+delete — and serves the 6 read-only routes (`Store`, `PackGet`, `Index`,
+`Presign`, `CatalogManifest`, and single-variant `CatalogGet`). On catalog
+lookups it verifies `Snapshot` and `Timestamp` signatures, checks that
+`hotcache_digest(&hc) == manifest.hotcache_hash` and
+`shard_tree_root(&hc.shards) == manifest.tree_root`, applies immediate global
+and domain recalls, checks active caller token revocation, and returns
+`421 Misdirected Request` (`NotServed(home)`) whenever uncompacted L0 WAL
+segments exist for the domain or an unserved route is requested.
 
 ## Host cache security boundary
 
-On a Linux host mounting Terrane trees, content verification, disk accounting,
-and filesystem presentation are split across privilege-separated system accounts
-(`Terrane.Programs`) so no single compromised daemon can forge cached bytes,
-escape its disk quota, or exfiltrate credentials:
+On a Linux host running Terrane daemons, content verification, disk accounting,
+compaction signing authority, and filesystem presentation are split across six
+privilege-separated system accounts (`Terrane.Programs`):
 
 | Account | UID:GID | Extra groups | Network | Exclusive write ownership |
 | --- | --- | --- | --- | --- |
-| `terraned` | `420:420` | none | `AF_INET`, `AF_INET6`, `AF_UNIX` | Local `file://` home store (when `storeKind = "directory"`) |
-| `terrane-gc` | `421:421` | `terraned` (directory store) | `AF_INET`, `AF_INET6`, `AF_UNIX` | Pack deletion only (never writes refs) |
+| `terraned` | `420:420` | none | `AF_INET`, `AF_INET6`, `AF_UNIX` | Local `file://` home store (`CreateOnly` — packs, WALs, provenance) |
+| `terrane-gc` | `421:421` | `terraned` (directory store) | `AF_INET`, `AF_INET6`, `AF_UNIX` | `gc/lease`, tombstones, quarantine, and pack/meta deletion (`ReadWrite`) |
 | `terrane-cache` | `422:422` | `terraned` (directory store) | `AF_INET`, `AF_INET6`, `AF_UNIX` | Cache `chunks/`, `quarantine/`, `state/` |
 | `terrane-seal` | `423:423` | `terrane-cache` | `PrivateNetwork=yes`, `AF_UNIX` only | Cache `staging/`, `sealed/`, `pending/` |
 | `terrane-fuse` | `424:424` | `terrane-cache` | `AF_UNIX` only (`RestrictAddressFamilies=AF_UNIX`, host mount namespace) | None (read-only FUSE server over `/dev/fuse`) |
+| `terrane-compact` | `425:425` | `terraned` (directory store) | `AF_INET`, `AF_INET6`, `AF_UNIX` (client-only seccomp) | L1 manifests, shards, Hotcache, `pack-dir`, signed `Snapshot`/`Timestamp`, `<domain>/leases/compact` (`CreateSwap` — never deletes); exclusive read access (`0400`) to `snapshotKeyFile` and `tsKeyFile` |
 
 ### Directory layout, ext4 project quotas, and fs-verity sealing
 
@@ -259,138 +254,69 @@ before either cache daemon starts:
    `project_id` with `FS_XFLAG_PROJINHERIT` (`aos-linux-project-quota`), and
    installs the kernel hard byte and inode limits via `quotactl(Q_SETQUOTA)`.
 2. Creates the privilege-separated directory hierarchy inside one filesystem
-   mount (ensuring atomic `linkat` / `renameat` without `EXDEV`):
-   - `<root>` (`422:422`, mode `0750`)
-   - `staging/` (`423:422`, mode `2700` setgid) — sealer-only temporary files
-   - `sealed/` and 256 fanout subdirectories `00`..`ff` (`423:422`, mode `2750`
-     setgid) — immutable fs-verity files (`0440`, group `terrane-cache`)
-   - `pending/` (`423:422`, mode `0700`) — sealer-owned staging area for
-     evicted files awaiting unlink
-   - `chunks/`, `quarantine/`, `state/` (`422:422`, mode `0700`) — cache-owned
-     verified chunks, eviction quarantine, and lease/S3-FIFO state
+   mount (`<root>` `422:422 0750`, `staging/` `423:422 2700`, `sealed/`
+   `423:422 2750` with 256 fanout buckets, `pending/` `423:422 0700`, and
+   `chunks/` / `quarantine/` / `state/` `422:422 0700`).
 
-When `terrane-cached` materializes a file for a reader:
-
-1. It streams and verifies chunks from the store, deduplicating concurrent
-   fetches with singleflight coordination, and passes a read-only file
-   descriptor or chunk stream to `terrane-seal` over `/run/terrane/seal.sock`
-   (`terrane-host-ipc` framing authenticated via `SO_PEERCRED` UID checks and
-   `SCM_RIGHTS` descriptor passing).
-2. `terrane-seal` writes the complete file inside `staging/`, re-hashes the
-   bytes to confirm the expected content digest, closes all writable
-   descriptors, calls `FS_IOC_ENABLE_VERITY` and verifies `FS_IOC_MEASURE_VERITY`
-   (`aos-linux-fsverity`), applies mode `0440` (inheriting group `terrane-cache`
-   from the setgid parent), and publishes the file via `linkat(staging -> sealed)`
-   which never overwrites an existing sealed entry (`Host.Seal.reachable_inv`).
-3. Eviction moves unleased entries past their `grace` window via S3-FIFO policy
-   (`terrane-host-model`), requesting `terrane-seal` to unlink retired sealed
-   files through `pending/` while never removing any file pinned by an active
-   lease. Crash recovery (`Host.Recover`) sweeps `staging/`, `pending/`, and
-   `quarantine/` on startup while preserving same-boot leases.
+`terrane-seal` re-hashes staged files, enables and verifies `FS_IOC_ENABLE_VERITY`
+/ `FS_IOC_MEASURE_VERITY`, publishes immutable `0440` sealed files via `linkat`,
+and enforces fail-closed verity digest verification during crash recovery
+(`Reason::VerityDigestMismatch`).
 
 ### Seccomp-bpf confinement and systemd lifecycle coupling
 
-- Both `terrane-seal` and `terrane-cached` install default-deny `SECCOMP_MODE_FILTER`
-  BPF allowlists with `SECCOMP_FILTER_FLAG_TSYNC` (`aos-linux-seccomp`) so every
-  thread shares the syscall filter (`Seccomp: 2`). Notably, `FS_IOC_FSSETXATTR`
-  and `quotactl` are excluded from the runtime allowlists so neither daemon can
-  relabel files out of its project quota (`Host.System.kernel`).
-- `terrane-cached.service` declares `BindsTo=terrane-seal.service` and
-  `PartOf=terrane-seal.service` (and `terrane-seal.service` declares
-  `PartOf=terrane-cached.service`), ensuring a restart or failure of the sealer
-  immediately cycles the cache daemon and prevents orphaned IPC handles.
+- `terrane-seal`, `terrane-cached`, and `terrane-compact` each install a
+  default-deny `SECCOMP_MODE_FILTER` classic-BPF allowlist with
+  `SECCOMP_FILTER_FLAG_TSYNC` (`aos-linux-seccomp`) so every thread shares the
+  filter (`Seccomp: 2`):
+  - `terrane_seal_profile()`: already-bound Unix-socket server IPC + fs-verity
+    ioctls; excludes `socket`, `bind`, `listen`, `connect`, and all quota escapes.
+  - `terrane_cached_profile()`: local cache + outbound client/IPC sockets +
+    read-only `FS_IOC_MEASURE_VERITY`; excludes `FS_IOC_ENABLE_VERITY` and all
+    quota escapes.
+  - `terrane_compact_profile()`: local store + outbound client sockets only +
+    `FIONBIO`/`FIOCLEX`; intentionally denies `bind`, `listen`, `accept`,
+    `accept4`, `execve`/`fork`/`vfork`/`unshare`/`setns`, quota escapes, and
+    all `FS_IOC_*_VERITY` ioctls.
+- `terrane-cached.service` and `terrane-seal.service` remain coupled via
+  `BindsTo=` / `PartOf=`.
 
 ## FUSE 7.40 passthrough, composefs, and writable mounts
 
 Terrane supports two observationally equivalent read-only mount realizations
 (`Realize.same_view`) plus writable overlayfs mounts:
 
-### FUSE 7.40 passthrough (`terrane-fuse`)
+- **FUSE 7.40 passthrough (`terrane-fuse`)**: Runs as UID `424`, GID `424` with
+  supplementary group `terrane-cache` (`422`), `RestrictAddressFamilies=AF_UNIX`,
+  `DeviceAllow=/dev/fuse rw`, ambient `CAP_SYS_ADMIN`, and zero mount-namespace
+  directives so mounts propagate into the host mount namespace. Uses unlimited
+  kernel entry/attribute timeouts (`Timeout::Unlimited`), reuses existing
+  `backing(ino)` descriptors across concurrent opens without redundant IPC,
+  closes backing descriptors only on `1 -> 0` refcount transition or `Destroy`,
+  and rejects all post-destroy requests with `EIO`. Supports `--mode pinned`
+  and `--mode following` (`SIGHUP` atomic `MOVE_MOUNT_BENEATH` swap).
+- **Composefs and writable overlayfs (`terrane-mount`)**: Emits deterministic
+  11-field `mkcomposefs --from-file` dumps for EROFS + overlayfs
+  `verity=require`, and mounts writable upperdirs with
+  `redirect_dir=nofollow,metacopy=off,index=off,userxattr`, committing mutations
+  under per-mountpoint `flock` and swapping atomically via `MOVE_MOUNT_BENEATH`.
 
-`terrane-fuse` runs as UID `424`, GID `424` with supplementary group
-`terrane-cache` (`422`), `RestrictAddressFamilies=AF_UNIX`, `DevicePolicy=closed`,
-`DeviceAllow=/dev/fuse rw`, and ambient `CAP_SYS_ADMIN` (required by Linux for
-`FUSE_DEV_IOC_BACKING_OPEN` and `allow_other` mounts):
+## Protocol surfaces and compaction-driven retention
 
-- **Safe index loading and following-mode live reload**: At startup,
-  `LoadedIndex::load_file` optionally asserts `FS_IOC_MEASURE_VERITY` on the
-  binary structural index (`terrane-index`), reads it into a private owned byte
-  buffer (preventing `SIGBUS` or TOCTOU truncation), and validates entry 0 as a
-  directory. Both `--mode pinned` and `--mode following` use unlimited (136-year)
-  kernel entry/attribute timeouts; in `--mode following`, replacing the index
-  and signaling `SIGHUP` (wired to systemd `ExecReload=` when
-  `fuseMount.mode = "following"`) triggers an atomic `MOVE_MOUNT_BENEATH` mount
-  replacement so new path lookups immediately see updated file contents and
-  never observe stale kernel page or dentry caches.
-- **Host mount-namespace propagation**: `terrane-fuse.service` deliberately omits
-  all systemd filesystem-namespacing directives (`ProtectSystem`, `ProtectHome`,
-  `PrivateTmp`, `ProtectKernelModules`, `ProtectControlGroups`, `PrivateDevices`),
-  because any mount-namespace directive forces `CLONE_NEWNS` + `MS_SLAVE` and
-  prevents FUSE mounts and `MOVE_MOUNT_BENEATH` swaps from propagating into the
-  host mount namespace.
-- **Lock-free blocking IPC**: `OPEN`, `READ`, `RELEASE`, and `DESTROY` drop the
-  in-memory state mutex before calling `terrane-cached` (`OpenSealed`,
-  `CloseHandle`, `ReleaseLease`) or `pread`, keeping concurrent metadata
-  operations (`LOOKUP`, `GETATTR`, `READDIR`) responsive.
-- **Refcounted `FOPEN_PASSTHROUGH`**: On a file's `0 -> 1` concurrent open
-  transition, `terrane-fuse` calls `FUSE_DEV_IOC_BACKING_OPEN` (`0x4010_E501`)
-  with the sealed `0440` descriptor received via `SCM_RIGHTS` and returns the
-  kernel-assigned `backing_id` with `FOPEN_PASSTHROUGH` so subsequent page-cache
-  reads bypass userspace completely. Subsequent concurrent opens (`n -> n + 1`)
-  reuse the same `backing_id` (preventing Linux 6.9+ `-EBUSY`), and the `1 -> 0`
-  release transition (or `FUSE_DESTROY`) invokes `FUSE_DEV_IOC_BACKING_CLOSE`
-  (`0x4004_E502`).
-- **Mount options**: Mounts attach with `default_permissions` and `allow_other`
-  so unprivileged host users read verity-sealed files through standard POSIX
-  permission checks while all writes fail with `EROFS`.
-- **Automatic leases**: Unless an explicit `--lease` ID is supplied,
-  `terrane-fuse` acquires a host-cache lease before serving and releases it
-  cleanly on `SIGTERM` unmount.
+`terraned` exposes four opt-in, fail-closed artifact-cache protocols backed
+directly by the unified L0 WAL + L1 multimap catalog (`terrane-nar`,
+`terrane-cache-core`, `terrane-surfaces`). Every surface emits real
+`Format::Manifest::ContentRef` metadata so `terrane-gc` traces all live blobs
+uniformly, filters reads through canonical attribution and `RecallSet` barriers,
+and enforces retention (`retention` TTL and `quotaBytes`) during
+`terrane-compact` compaction runs:
 
-### Composefs and writable overlayfs mounts (`terrane-mount`)
-
-- **Composefs read-only images**: `terrane-mount::composefs` emits a
-  deterministic 11-field `mkcomposefs --from-file` dump mapping tree entries to
-  their fs-verity digests in `sealed/`. `mkcomposefs` compiles an EROFS metadata
-  image, which is mounted beneath overlayfs with `verity=require` so the kernel
-  enforces fs-verity digests on every opened backing file.
-- **Writable mounts and atomic replacement**: Writable exposures stack an
-  overlayfs upperdir and workdir over the read-only lower mount with explicit
-  mount options `redirect_dir=nofollow,metacopy=off,index=off,userxattr` and
-  Linux 6.7+ `user.overlay.whiteout` xwhiteouts (in addition to char `0:0`
-  whiteouts). Committing (`Overlay.commit_eq_merged`) walks the upperdir with
-  `O_NOFOLLOW` under a per-mountpoint `flock`, converts mutations into
-  deterministic tree edits confined to the view subdirectory
-  (`Surface.resolve_confined`), publishes a new commit, advances `baseCommit` in
-  `<mountpoint>.terrane-state/state.json`, and replaces the mount stack
-  atomically via `fsopen`/`fsconfig`/`fsmount`/`move_mount` (`MOVE_MOUNT_BENEATH`)
-  so readers never observe an empty directory (`Realize.replace`).
-
-## Protocol surfaces and retention policies
-
-`terraned` exposes four standard artifact-cache protocols backed by Terrane
-trees (`terrane-nar`, `terrane-cache-core`, `terrane-surfaces`). All four
-surfaces are **opt-in and fail closed**: a protocol surface is disabled unless
-explicitly declared in `[[exposures]]` in `/etc/terrane/config.toml` (with its
-domain, target view ref, reader mode, optional writer mode, and `tokenFile`).
-
-| Surface | `surface` value | Wire protocol | Key invariant |
+| Surface | `surface` value | Catalog namespace(s) | Key invariant |
 | --- | --- | --- | --- |
-| Nix binary cache | `nix` | `/nix-cache-info`, `<hash>.narinfo`, `/nar/<id>.nar` | Served NAR archives verify against narinfo hashes and preserve existing Nix signatures (`Nix.Cache.getNar_verifies`, `Narinfo.fingerprint_rewrite`) |
-| REAPI v2 | `reapi` | gRPC `Capabilities`, `ContentAddressableStorage`, `ByteStream`, `ActionCache` over HTTP/2 | An `ActionResult` is returned only when every referenced output file and directory blob is present (`Cache.Reapi.getActionResult_complete`) |
-| OCI Distribution v1.1 | `oci` | `/v2/` manifest and blob upload/download API | Any served manifest's config and layer blobs are guaranteed present in the tree (`Cache.Oci.blobs_present`) |
-| GitHub Actions Cache v2 | `actions` | Twirp/JSON cache reserve, upload chunk, commit, and lookup endpoints | Exact and prefix-ordered key matching (`Terrane.Cache.Actions.Order`) |
-
-### Retention policies
-
-Expiring cache surfaces (`reapi`, `oci`, and `actions`) accept an optional
-positive `retention` duration in seconds (`Terrane.Cache.Retention`). Non-cache
-surfaces (`mount`, `image`, `nix`) reject `retention` during configuration
-validation (`Problem::RetentionNotCache`). When retention cuts run, expired
-cache entries are pruned from the surface's tree ref while preserving surface
-invariants (for example, keeping OCI blobs referenced by surviving manifests and
-keeping REAPI blobs referenced by surviving action results) so subsequent
-`terrane-gc` cycles reclaim their underlying packs safely.
+| Nix binary cache | `nix` | `nix` | Wire-hash checked before NAR parse, co-signer token tracking, bounded staging with fixed-point settlement, pinned/unpinned recall barriers (`Nix.Catalog`, `Nix.Serve`) |
+| REAPI v2 | `reapi` | `reapi-ac`, `reapi-cas` | Fail-closed transitive `ActionResult` output blob/tree verification and recall barrier; priority-stratified retention (`reapi-ac = 0`, `reapi-cas = 1`) |
+| OCI Distribution v1.1 | `oci` | `oci` (`b/`, `m/`, `t/`, `r/`) | Manifest blobs guaranteed present; content-recalled tags refused; 6-stratum acyclic DAG retention policy |
+| GitHub Actions Cache v2 | `actions` | `actions` | Exact and native `Multimap::prefix_scan` restore lookup with `%00`/`%25`/`%2F` escaping; baseline vs PR priority retention |
 
 ## AOS module, packaging, and qualification suites
 
@@ -399,42 +325,30 @@ keeping REAPI blobs referenced by surviving action results) so subsequent
 `modules/services/terrane.nix` is an opt-in Dendritic service module gated by
 `options.aos.terrane.enable`:
 
-- **Store and tiers**: `storeKind` (`directory`, `bucket`, `gateway`) and
-  `storeLocation` (`file:///...`, `s3://...`, `gs://...`, or `https://host[:port][/]`
-  with no path suffix) define the `home = true` tier; `storeKind = "gateway"`
-  cannot be paired with `gateway.enable = true`. `extraTiers` renders additional
-  read-through `[[tiers]]` (`home = false`, supporting `directory`, `shared`,
-  `bucket`, `gateway`) strictly ahead of the home tier to satisfy
-  `Terrane.Config.tierProblems`, and passes local `directory`/`shared` tier
-  paths to `terrane-cached` via `--tier` and systemd `ReadOnlyPaths=`.
-- **Protocol and mount exposures**: `exposures` renders opt-in `[[exposures]]`
-  blocks matching `terrane-config`'s exact strict-schema TOML keys (`view`,
-  `domain`, `surface`, `endpoint`, `reader`, optional `writer`, `tokenFile`,
-  and optional `retention`) with evaluation-time assertions mirroring
-  `Terrane.Config` (including ref/commit prefix checks, rejecting writable or
-  following commit views, and rejecting `cache.directory = "/"`).
-- **Credential injection**: `environmentFile` (nullable clean absolute path)
-  wires systemd `EnvironmentFile=` exclusively onto the network/store daemons
-  (`terraned`, `terrane-gc`, `terrane-cached`) so S3/R2/GCS credentials never
-  enter the Nix store and are never exposed to `terrane-seal` or `terrane-fuse`.
-- **Daemons and system accounts**: Provisions UIDs/GIDs `420..424` via
-  `aos.users` and `sysusers.d/terrane.conf`, installs `pkgs.terrane` and
-  `pkgs.composefs`, renders `/etc/terrane/config.toml` and
-  `/etc/tmpfiles.d/terrane.conf` (including the `terrane-fuse` mountpoint when
-  `fuseMount.enable` is true), enforces `UMask = "0007"` on `terraned`,
-  `terrane-gc`, and `terrane-cached` for shared `terraned`-group directory store
-  access, and wires `terrane-accounts`, `terraned`, `terrane-gc`,
-  `terrane-cache-setup`, `terrane-seal`, `terrane-cached`, and optional
-  `terrane-fuse` (`aos.terrane.fuseMount` with `mode = "pinned"` or
-  `"following"` and `ExecReload=` `SIGHUP`).
+- **Store, tiers, and timing**: `storeKind` / `storeLocation` define the
+  `home = true` tier; `extraTiers` prepend read-through tiers; `timing`
+  configures `CatalogTiming` (`writerTtl`, `readerTtl`, `listLag`, `grace`,
+  `variantTtl`) with evaluation-time grace-margin assertions.
+- **Catalog, compactor, gateway, and GC**: `catalog` renders `[catalog]`
+  (`catalogId`, `snapshotKeys`, `tsKeys`, `compactLeaseTerm`,
+  `compactLeaseMargin`, `minFreshness`, `quorumRules`, `routes`); `compactor`
+  provisions UID `425` and hardened `terrane-compact.service` (`ReadOnlyPaths=`
+  for signing keys, `TSYNC` seccomp); `gateway` renders `defaultSelector`,
+  `maxScanLimit`, and `accessTouchTokenFile`; `gc` renders `[gc]` for
+  `terrane-gc --config /etc/terrane/config.toml`; `exposures` supports
+  `selector`, `freshness`, `retention`, and `quotaBytes` across all four
+  expiring surfaces (`nix`, `reapi`, `oci`, `actions`).
+- **Accounts and credential isolation**: Provisions UIDs/GIDs `420..425` via
+  `aos.users` and `sysusers.d/terrane.conf`; `environmentFile` is scoped only to
+  `terraned`, `terrane-gc`, `terrane-compact`, and `terrane-cached`.
 
 ### Packaging
 
 - [`pkgs/tools/terrane.nix`](../../pkgs/tools/terrane.nix) builds
   `//crates/terrane:package` via `mkAosBazelPackage` (`-c opt`, `x86_64-linux`
-  and `aarch64-linux`), bundling all seven native binaries (`terrane`,
-  `terraned`, `terrane-gc`, `terrane-cached`, `terrane-seal`, `terrane-fuse`,
-  `terrane-job`).
+  and `aarch64-linux`), bundling all **eight** native binaries (`terrane`,
+  `terraned`, `terrane-gc`, `terrane-compact`, `terrane-cached`, `terrane-seal`,
+  `terrane-fuse`, `terrane-job`).
 - [`pkgs/tools/terrane-edge-dist.nix`](../../pkgs/tools/terrane-edge-dist.nix)
   builds `//crates/terrane/terrane-edge:wasm_package` for
   `wasm32-unknown-unknown` and packages the Cloudflare Worker bundle (`shim.mjs`
@@ -444,9 +358,9 @@ keeping REAPI blobs referenced by surviving action results) so subsequent
 
 | Check attribute | Scope |
 | --- | --- |
-| `checks.formal.terrane` | Builds `formal/terrane/`, checks every Lean 4 proof with `-Werror`, runs `TerraneAudit`, and replays all 598 vectors in `terrane-model` |
-| `checks.build.bazel.terrane` | Runs all 29 Terrane crate unit suites (including `terrane-cached:terrane_cached_test`, `terrane-gc:terrane_gc_test`, `terrane-jobs:terrane_jobs_test`), integration suites (`terrane-store:s3_live`, `terrane-cli:cli_e2e_test`, `terraned:gateway_http_test`, `terrane-host-ipc:unix_ipc`), all 3 `aos-linux-*` unit suites, all 9 `terrane-conformance` vector suites (including `completeness_gate`), and `//crates/terrane:package` |
+| `checks.formal.terrane` | Builds `formal/terrane/`, checks every Lean 4 proof with `-Werror`, runs `TerraneAudit`, and replays all 862 vectors in `terrane-model` |
+| `checks.build.bazel.terrane` | Runs all 30 Terrane crate unit suites, integration suites (`terrane-store:s3_live`, `terrane-cli:cli_e2e_test`, `terraned:gateway_http_test`, `terrane-host-ipc:unix_ipc`), all 3 `aos-linux-*` unit suites (including live kernel `terrane_compact_profile` TSYNC tests), all 10 `terrane-conformance` test targets (`862/862` vectors + `completeness_gate`), and `//crates/terrane:package` |
 | `checks.build.kernel-config` | Verifies `CONFIG_FS_VERITY=y` and `CONFIG_FUSE_PASSTHROUGH=y` in the AOS kernel |
-| `checks.vm.terrane-kernel-primitives` | Boots a headless Firecracker KVM microVM to qualify ext4 `-O verity,project,quota` + `prjquota`, `terrane-cached --setup-root` quota enforcement (`EDQUOT`/`ENOSPC`), live `terrane-seal` + `terrane-cached` under `TSYNC` seccomp with `FS_IOC_ENABLE_VERITY` / `FS_IOC_MEASURE_VERITY`, live `terrane-fuse --passthrough` (`FUSE_DEV_IOC_BACKING_OPEN`, concurrent refcounting, `allow_other`, `EROFS`, `--mode following` + `SIGHUP` `MOVE_MOUNT_BENEATH` reload of modified and added files), writable overlay (`redirect_dir=nofollow,metacopy=off,index=off,userxattr`) multi-commit `baseCommit` advancement, crash recovery, and `mkcomposefs` + EROFS + overlayfs `verity=require` (including negative `EIO` digest-mismatch enforcement) + `userxattr` |
-| `checks.vm.terrane-end-to-end-services` | Qualifies live TLS `terraned` (`rustls`, ALPN HTTP/2 negotiation, `/healthz`, `/metrics`, periodic `TERRANE_REFRESH_INTERVAL_SECS` `refresh_from_store`), explicit opt-in `[[exposures]]` across Nix/REAPI gRPC (`GetCapabilities` + unauthenticated `BatchUpdateBlobs` rejection)/OCI/Actions, full `terrane` CLI token/commit/branch/merge/checkout lifecycle over HTTPS, resumable `terrane-job` shard execution with CBOR cursor checkpoints, `terrane-gc --once` orphan reclamation with cross-domain `private/team -> public` retention, and `pkgs.terrane-edge-dist` bundle verification |
-| `checks.vm.terrane-systemd-stack` | Boots a full systemd AOS server VM with `aos.terrane.enable = true` and `fuseMount.enable = true`, verifying all module units active under systemd hardening, UIDs `420..424`, `Seccomp: 2` across all threads, `PrivateNetwork=yes` on `terrane-seal`, `RestrictAddressFamilies=AF_UNIX` on `terrane-fuse`, `UMask=0007` shared-group store access without manual `chmod`, live TLS `terrane commit` through `terraned`, systemd-managed `terrane-fuse.service` propagating mounts into the host mount namespace (readable by `nobody`), `BindsTo=`/`PartOf=` restart coupling, and clean shutdown |
+| `checks.vm.terrane-kernel-primitives` | Boots a headless Firecracker KVM microVM to qualify ext4 `-O verity,project,quota` + `prjquota`, `terrane-cached --setup-root` quota enforcement, live `terrane-seal` + `terrane-cached` under `TSYNC` seccomp with fs-verity, live `terrane-fuse --passthrough` (`--mode following` + `SIGHUP` `MOVE_MOUNT_BENEATH`), writable overlayfs multi-commit advancement, crash recovery, and `mkcomposefs` + EROFS + overlayfs `verity=require` |
+| `checks.vm.terrane-end-to-end-services` | Qualifies live TLS HTTP/2 `terraned` with `[catalog]` verification keys & QA quorum rule and opt-in Nix/REAPI/OCI/Actions surfaces, full HTTPS CLI workflow (`init` `catalogId`, `token issue --claim`, `token attenuate --provenance`, `commit`, `log`, `tag`, `fork`, `merge`, `diff`, `status`, `checkout`), live `terrane-compact --once` -> `GET /v1/public/catalog/_manifest` (`200`), `endorse` -> `--selector` -> `promote` -> `recall` deny-overrides & blocked recall laundering, `terrane-job` `ns = "jobs"` WAL cursor resume + fold, `terrane-gc --once`, and `pkgs.terrane-edge-dist` |
+| `checks.vm.terrane-systemd-stack` | Boots a full systemd AOS server VM with `aos.terrane.enable = true`, `catalog.enable = true`, `compactor.enable = true`, `collector.enable = true`, `cache.enable = true`, and `fuseMount.enable = true`, verifying all 8 boot-time units, UIDs `420..425`, `Seccomp: 2` on `terrane-seal`/`terrane-cached`/`terrane-compact`, mode-`0400` signing key isolation, live HTTPS commit -> `terrane-compact.service` L1 compaction -> `GET /v1/public/catalog/_manifest`, `endorse`/`recall`, `terrane-fuse.service` (UID `424`), `BindsTo=`/`PartOf=` coupling, and clean shutdown across all 6 daemons |

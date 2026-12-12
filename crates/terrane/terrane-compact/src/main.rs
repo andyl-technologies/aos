@@ -12,19 +12,25 @@
 #![deny(rustdoc::broken_intra_doc_links)]
 
 use std::fmt::{self, Write as _};
+use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use aos_linux_seccomp::terrane_compact_profile;
 use clap::Parser;
+use terrane_catalog::NsRetention;
 use terrane_compact::{
     ActiveCompactLease, CompactError, Compactor, CompactorConfig, CompactorKeys,
     DEFAULT_BLOOM_BITS, DEFAULT_LEASE_MARGIN_SECS, DEFAULT_LEASE_TERM_SECS,
     DEFAULT_TIMESTAMP_TTL_SECS,
 };
-use terrane_core::ident::hex_encode;
+use terrane_config::{SurfaceKind, parse_config_toml};
+use terrane_core::base::Digest;
+use terrane_core::ident::{hex_decode, hex_encode, parse_digest};
 use terrane_format::domain::Domain;
 use terrane_store::{
     Clock, FsStore, NonceSource, OsNonceSource, S3Config, S3Store, SystemClock, parse_gs_url,
@@ -128,7 +134,7 @@ impl Subscriber for StderrSubscriber {
     about = "Non-deleting Terrane L0 WAL to L1 Prolly multimap compactor and Snapshot/Timestamp authority"
 )]
 struct Cli {
-    /// Optional configuration file path (reserved for future TOML defaults).
+    /// Optional TOML configuration file path (`/etc/terrane/config.toml`).
     #[arg(long)]
     config: Option<PathBuf>,
 
@@ -173,8 +179,8 @@ struct Cli {
     gs_endpoint: Option<String>,
 
     /// Operator-facing compaction lease holder prefix (PID + nonce appended automatically).
-    #[arg(long, default_value = "terrane-compact")]
-    holder: String,
+    #[arg(long)]
+    holder: Option<String>,
 
     /// Disclosure domain to compact (`public` or a private domain name).
     #[arg(long, default_value = "public")]
@@ -182,31 +188,31 @@ struct Cli {
 
     /// Path to 32-byte Ed25519 Snapshot signing seed (raw or 64-char hex).
     #[arg(long)]
-    snapshot_key_file: PathBuf,
+    snapshot_key_file: Option<PathBuf>,
 
     /// Path to 32-byte Ed25519 Timestamp signing seed (must differ from `--snapshot-key-file`).
     #[arg(long)]
-    ts_key_file: PathBuf,
+    ts_key_file: Option<PathBuf>,
 
     /// Polling interval in seconds between compaction/timestamp-refresh ticks.
-    #[arg(long, default_value_t = 30)]
-    poll_seconds: u64,
+    #[arg(long)]
+    poll_seconds: Option<u64>,
 
     /// Short-TTL signed Timestamp validity duration in seconds.
-    #[arg(long, default_value_t = DEFAULT_TIMESTAMP_TTL_SECS)]
-    timestamp_ttl: u64,
+    #[arg(long)]
+    timestamp_ttl: Option<u64>,
 
     /// Hotcache Bloom filter size in bits.
-    #[arg(long, default_value_t = DEFAULT_BLOOM_BITS)]
-    bloom_bits: usize,
+    #[arg(long)]
+    bloom_bits: Option<usize>,
 
     /// Per-domain compaction lease term in seconds.
-    #[arg(long, default_value_t = DEFAULT_LEASE_TERM_SECS)]
-    lease_term: u64,
+    #[arg(long)]
+    lease_term: Option<u64>,
 
     /// Monotonic `CLOCK_BOOTTIME` fencing safety margin in seconds.
-    #[arg(long, default_value_t = DEFAULT_LEASE_MARGIN_SECS)]
-    lease_margin: u64,
+    #[arg(long)]
+    lease_margin: Option<u64>,
 
     /// Run a single compaction/timestamp-refresh tick and exit.
     #[arg(long, default_value_t = false)]
@@ -215,6 +221,20 @@ struct Cli {
     /// Plan compaction without writing objects to the store.
     #[arg(long, default_value_t = false)]
     dry_run: bool,
+}
+
+fn install_seccomp_profile() -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    {
+        let filter = terrane_compact_profile()
+            .compile()
+            .map_err(|err| format!("compile terrane-compact seccomp profile: {err}"))?;
+        filter
+            .install()
+            .map_err(|err| format!("install terrane-compact seccomp profile: {err}"))?;
+        tracing::info!("installed terrane-compact TSYNC seccomp allowlist");
+    }
+    Ok(())
 }
 
 fn parse_domain_arg(raw: &str) -> Result<Domain, String> {
@@ -232,7 +252,8 @@ fn parse_domain_arg(raw: &str) -> Result<Domain, String> {
 fn is_transient_error(err: &CompactError) -> bool {
     matches!(
         err,
-        CompactError::LeaseHeldByOther { .. }
+        CompactError::MissingStoreRecord
+            | CompactError::LeaseHeldByOther { .. }
             | CompactError::LeaseLost
             | CompactError::LeaseFencingExpired
             | CompactError::Store(_)
@@ -385,35 +406,210 @@ fn build_s3_config(
     }
 }
 
+struct ResolvedCompactorArgs {
+    store_url: Option<String>,
+    holder_prefix: String,
+    snapshot_key_file: PathBuf,
+    ts_key_file: PathBuf,
+    poll_seconds: u64,
+    timestamp_ttl: u64,
+    bloom_bits: usize,
+    lease_term: u64,
+    lease_margin: u64,
+    issuer_keys: Vec<Vec<u8>>,
+    trusted_touch_writers: std::collections::BTreeSet<Digest>,
+    retention_by_ns: std::collections::BTreeMap<Vec<u8>, NsRetention>,
+}
+
+fn parse_touch_writer_digest(raw: &[u8]) -> Option<Digest> {
+    if raw.len() == 32 {
+        let arr: [u8; 32] = raw.try_into().ok()?;
+        return Some(Digest::new(arr));
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    if let Ok(d) = parse_digest(text) {
+        return Some(d);
+    }
+    if text.len() == 64
+        && let Ok(bytes) = hex_decode(text)
+        && let Ok(arr) = <[u8; 32]>::try_from(bytes.as_slice())
+    {
+        return Some(Digest::new(arr));
+    }
+    None
+}
+
+fn surface_namespaces(surface: SurfaceKind) -> &'static [&'static [u8]] {
+    match surface {
+        SurfaceKind::Nix => &[b"nix"],
+        SurfaceKind::Reapi => &[b"reapi-ac", b"reapi-cas"],
+        SurfaceKind::Oci => &[b"oci"],
+        SurfaceKind::Actions => &[b"actions"],
+        SurfaceKind::Mount | SurfaceKind::Image => &[],
+    }
+}
+
+fn resolve_args(cli: &Cli, domain: &Domain) -> Result<ResolvedCompactorArgs, String> {
+    let loaded = match &cli.config {
+        Some(path) => {
+            let text = fs::read_to_string(path)
+                .map_err(|err| format!("read config `{}`: {err}", path.display()))?;
+            let cfg = parse_config_toml(&text)
+                .map_err(|err| format!("parse config `{}`: {err}", path.display()))?;
+            Some(cfg)
+        }
+        None => None,
+    };
+
+    let cfg_comp = loaded.as_ref().and_then(|c| c.compactor.as_ref());
+    let cfg_cat = loaded.as_ref().and_then(|c| c.catalog.as_ref());
+
+    let store_url = if cli.store.is_some()
+        || cli.fs_root.is_some()
+        || cli.s3_bucket.is_some()
+        || cli.gs_bucket.is_some()
+    {
+        cli.store.clone()
+    } else {
+        loaded
+            .as_ref()
+            .and_then(|c| c.tiers.iter().find(|t| t.home))
+            .map(|t| t.location.clone())
+    };
+
+    let holder_prefix = cli
+        .holder
+        .clone()
+        .or_else(|| cfg_comp.map(|c| c.holder.clone()))
+        .unwrap_or_else(|| "terrane-compact".to_owned());
+
+    let snapshot_key_file = cli
+        .snapshot_key_file
+        .clone()
+        .or_else(|| cfg_comp.map(|c| PathBuf::from(&c.snapshot_key_file)))
+        .ok_or_else(|| {
+            "missing --snapshot-key-file (or `[compactor].snapshotKeyFile` in --config)".to_owned()
+        })?;
+
+    let ts_key_file = cli
+        .ts_key_file
+        .clone()
+        .or_else(|| cfg_comp.map(|c| PathBuf::from(&c.ts_key_file)))
+        .ok_or_else(|| {
+            "missing --ts-key-file (or `[compactor].tsKeyFile` in --config)".to_owned()
+        })?;
+
+    let poll_seconds = cli
+        .poll_seconds
+        .or_else(|| cfg_comp.map(|c| c.poll_seconds))
+        .unwrap_or(30);
+
+    let timestamp_ttl = cli
+        .timestamp_ttl
+        .or_else(|| cfg_comp.map(|c| c.timestamp_ttl))
+        .unwrap_or(DEFAULT_TIMESTAMP_TTL_SECS);
+
+    let bloom_bits = match cli.bloom_bits {
+        Some(bits) => bits,
+        None => match cfg_comp {
+            Some(c) => usize::try_from(c.bloom_bits)
+                .map_err(|_| format!("bloomBits out of range: {}", c.bloom_bits))?,
+            None => DEFAULT_BLOOM_BITS,
+        },
+    };
+
+    let lease_term = cli
+        .lease_term
+        .or_else(|| cfg_cat.map(|c| c.compact_lease_term))
+        .unwrap_or(DEFAULT_LEASE_TERM_SECS);
+
+    let lease_margin = cli
+        .lease_margin
+        .or_else(|| cfg_cat.map(|c| c.compact_lease_margin))
+        .unwrap_or(DEFAULT_LEASE_MARGIN_SECS);
+
+    let issuer_keys = loaded
+        .as_ref()
+        .map(|c| c.issuers.clone())
+        .unwrap_or_default();
+
+    let mut trusted_touch_writers = std::collections::BTreeSet::new();
+    if let Some(c) = cfg_comp {
+        for raw in &c.trusted_touch_writers {
+            if let Some(d) = parse_touch_writer_digest(raw) {
+                trusted_touch_writers.insert(d);
+            }
+        }
+    }
+
+    let mut retention_by_ns = std::collections::BTreeMap::new();
+    if let Some(cfg) = &loaded {
+        for exp in &cfg.exposures {
+            if exp.domain == *domain && (exp.retention.is_some() || exp.quota_bytes.is_some()) {
+                for &ns in surface_namespaces(exp.surface) {
+                    retention_by_ns.insert(
+                        ns.to_vec(),
+                        NsRetention {
+                            idle_ttl: exp.retention,
+                            quota_bytes: exp.quota_bytes,
+                        },
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(ResolvedCompactorArgs {
+        store_url,
+        holder_prefix,
+        snapshot_key_file,
+        ts_key_file,
+        poll_seconds,
+        timestamp_ttl,
+        bloom_bits,
+        lease_term,
+        lease_margin,
+        issuer_keys,
+        trusted_touch_writers,
+        retention_by_ns,
+    })
+}
+
 async fn execute(cli: Cli) -> Result<(), String> {
+    let domain = parse_domain_arg(&cli.domain)?;
+    let resolved = resolve_args(&cli, &domain)?;
+
     let clock = Arc::new(SystemClock::new());
     let nonces = OsNonceSource::new();
     let nonce = nonces.next_nonce().map_err(|err| err.to_string())?;
     let holder = format!(
         "{}-{}-{}",
-        cli.holder,
+        resolved.holder_prefix,
         std::process::id(),
         hex_encode(&nonce[..4])
     );
 
-    let domain = parse_domain_arg(&cli.domain)?;
-    let keys = CompactorKeys::from_files(&cli.snapshot_key_file, &cli.ts_key_file)
+    let keys = CompactorKeys::from_files(&resolved.snapshot_key_file, &resolved.ts_key_file)
         .map_err(|err| err.to_string())?;
     let mut config = CompactorConfig::with_defaults(holder, domain, keys);
-    config.bloom_bits = cli.bloom_bits;
-    config.timestamp_ttl_secs = cli.timestamp_ttl;
-    config.lease_term_secs = cli.lease_term;
-    config.lease_margin_secs = cli.lease_margin;
+    config.issuer_keys = resolved.issuer_keys;
+    config.bloom_bits = resolved.bloom_bits;
+    config.timestamp_ttl_secs = resolved.timestamp_ttl;
+    config.lease_term_secs = resolved.lease_term;
+    config.lease_margin_secs = resolved.lease_margin;
     config.dry_run = cli.dry_run;
+    config.trusted_touch_writers = resolved.trusted_touch_writers;
+    config.retention_by_ns = resolved.retention_by_ns;
     config.validate().map_err(|err| err.to_string())?;
 
-    if let Some(store_url) = cli.store {
+    if let Some(store_url) = resolved.store_url {
         if let Some(path) = store_url.strip_prefix("file://") {
             let backend = FsStore::open(PathBuf::from(path)).map_err(|err| err.to_string())?;
             let compactor = Compactor::open(backend, "", &nonces, clock, config)
                 .await
                 .map_err(|err| err.to_string())?;
-            return run_loop(compactor, cli.once, cli.poll_seconds)
+            install_seccomp_profile()?;
+            return run_loop(compactor, cli.once, resolved.poll_seconds)
                 .await
                 .map_err(|err| err.to_string());
         } else if let Some(rest) = store_url.strip_prefix("s3://") {
@@ -432,7 +628,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let compactor = Compactor::open(backend, "", &nonces, clock, config)
                 .await
                 .map_err(|err| err.to_string())?;
-            return run_loop(compactor, cli.once, cli.poll_seconds)
+            install_seccomp_profile()?;
+            return run_loop(compactor, cli.once, resolved.poll_seconds)
                 .await
                 .map_err(|err| err.to_string());
         } else if store_url.starts_with("gs://") {
@@ -448,7 +645,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
             let compactor = Compactor::open(backend, "", &nonces, clock, config)
                 .await
                 .map_err(|err| err.to_string())?;
-            return run_loop(compactor, cli.once, cli.poll_seconds)
+            install_seccomp_profile()?;
+            return run_loop(compactor, cli.once, resolved.poll_seconds)
                 .await
                 .map_err(|err| err.to_string());
         }
@@ -462,7 +660,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
         let compactor = Compactor::open(backend, "", &nonces, clock, config)
             .await
             .map_err(|err| err.to_string())?;
-        run_loop(compactor, cli.once, cli.poll_seconds)
+        install_seccomp_profile()?;
+        run_loop(compactor, cli.once, resolved.poll_seconds)
             .await
             .map_err(|err| err.to_string())
     } else if let Some(bucket) = cli.s3_bucket {
@@ -477,7 +676,8 @@ async fn execute(cli: Cli) -> Result<(), String> {
         let compactor = Compactor::open(backend, "", &nonces, clock, config)
             .await
             .map_err(|err| err.to_string())?;
-        run_loop(compactor, cli.once, cli.poll_seconds)
+        install_seccomp_profile()?;
+        run_loop(compactor, cli.once, resolved.poll_seconds)
             .await
             .map_err(|err| err.to_string())
     } else if let Some(gs_bucket) = cli.gs_bucket {
@@ -500,12 +700,13 @@ async fn execute(cli: Cli) -> Result<(), String> {
         let compactor = Compactor::open(backend, "", &nonces, clock, config)
             .await
             .map_err(|err| err.to_string())?;
-        run_loop(compactor, cli.once, cli.poll_seconds)
+        install_seccomp_profile()?;
+        run_loop(compactor, cli.once, resolved.poll_seconds)
             .await
             .map_err(|err| err.to_string())
     } else {
         Err(
-            "specify one of --store <URL>, --fs-root <PATH>, --s3-bucket <BUCKET>, or --gs-bucket <BUCKET>"
+            "specify one of --store <URL>, --fs-root <PATH>, --s3-bucket <BUCKET>, --gs-bucket <BUCKET>, or --config <PATH>"
                 .to_owned(),
         )
     }
@@ -562,13 +763,78 @@ mod tests {
         ])?;
         assert_eq!(cli.store.as_deref(), Some("file:///tmp/store"));
         assert_eq!(cli.domain, "public");
-        assert_eq!(cli.poll_seconds, 15);
-        assert_eq!(cli.timestamp_ttl, 300);
-        assert_eq!(cli.bloom_bits, 8192);
-        assert_eq!(cli.lease_term, 120);
-        assert_eq!(cli.lease_margin, 20);
+        assert_eq!(cli.poll_seconds, Some(15));
+        assert_eq!(cli.timestamp_ttl, Some(300));
+        assert_eq!(cli.bloom_bits, Some(8192));
+        assert_eq!(cli.lease_term, Some(120));
+        assert_eq!(cli.lease_margin, Some(20));
         assert!(cli.once);
         assert!(cli.dry_run);
+        Ok(())
+    }
+
+    #[test]
+    fn config_toml_resolves_store_keys_and_lease_parameters() -> TestResult {
+        let tmp = tempfile::TempDir::new()?;
+        let cfg_path = tmp.path().join("config.toml");
+        fs::write(
+            &cfg_path,
+            r#"
+issuers = ["79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"]
+ipcDir = "/run/terrane"
+
+[[tiers]]
+kind = "directory"
+location = "file:///var/lib/terrane/store"
+home = true
+
+[catalog]
+catalogId = "0102030405060708090a0b0c0d0e0f10"
+snapshotKeys = ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+tsKeys = ["bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"]
+compactLeaseTerm = 240
+compactLeaseMargin = 25
+
+[compactor]
+holder = "compact-node-1"
+snapshotKeyFile = "/var/lib/terrane/keys/snapshot.key"
+tsKeyFile = "/var/lib/terrane/keys/timestamp.key"
+pollSeconds = 10
+timestampTtl = 180
+bloomBits = 16384
+trustedTouchWriters = ["cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"]
+"#,
+        )?;
+        let cli = Cli::try_parse_from([
+            "terrane-compact",
+            "--config",
+            &cfg_path.display().to_string(),
+        ])?;
+        let resolved = resolve_args(&cli, &Domain::Public)?;
+        assert_eq!(
+            resolved.store_url.as_deref(),
+            Some("file:///var/lib/terrane/store")
+        );
+        assert_eq!(resolved.holder_prefix, "compact-node-1");
+        assert_eq!(
+            resolved.snapshot_key_file,
+            PathBuf::from("/var/lib/terrane/keys/snapshot.key")
+        );
+        assert_eq!(
+            resolved.ts_key_file,
+            PathBuf::from("/var/lib/terrane/keys/timestamp.key")
+        );
+        assert_eq!(resolved.poll_seconds, 10);
+        assert_eq!(resolved.timestamp_ttl, 180);
+        assert_eq!(resolved.bloom_bits, 16384);
+        assert_eq!(resolved.lease_term, 240);
+        assert_eq!(resolved.lease_margin, 25);
+        assert_eq!(resolved.issuer_keys.len(), 1);
+        assert!(
+            resolved
+                .trusted_touch_writers
+                .contains(&Digest::new([0xCC; 32]))
+        );
         Ok(())
     }
 }

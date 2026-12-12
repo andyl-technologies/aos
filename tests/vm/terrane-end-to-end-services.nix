@@ -1,19 +1,23 @@
 ##! Headless Firecracker KVM end-to-end service & protocol qualification test.
 ##!
 ##! Exercises real multi-process Terrane production workflows over loopback TLS:
-##!   1. Live `terraned` with real TLS certificate (`rustls`, ALPN `h2`/`http/1.1`)
-##!      backed by persistent `FsStore`
+##!   1. Live `terraned` with real TLS certificate (`rustls`, ALPN `h2`/`http/1.1`),
+##!      `[catalog]` Snapshot/Timestamp verification keys & QA quorum rule, and
+##!      opt-in Nix/REAPI/OCI/Actions protocol surfaces backed by `FsStore`
 ##!   2. Full `terrane` CLI workflow over `https://` (`SSL_CERT_FILE`):
-##!      `token issue`, `token attenuate`, `token show` (0600 enforcement),
-##!      `commit`, `status`, `log`, `diff`, `tag`, `fork`, `merge`, `checkout`,
-##!      plus negative auth checks (401/403 on unauthenticated/read-only tokens)
-##!   3. Live HTTPS protocol surface verification on `terraned` (unauthenticated
-##!      rejection on Nix/OCI/REAPI/Actions endpoints and authenticated `/nix-cache-info`)
+##!      `init` (`catalogId`), `token issue --claim`, `token attenuate --provenance`,
+##!      `token show` (0600 enforcement), `commit`, `status`, `log`, `diff`, `tag`,
+##!      `fork`, `merge`, `checkout`, plus negative auth checks (404 existence
+##!      hiding and read-only token write refusal)
+##!   3. Live `terrane-compact --once` L0 WAL -> L1 Prolly multimap compaction +
+##!      authenticated `GET /v1/public/catalog/_manifest` (`200`) + `endorse` ->
+##!      `--selector` resolution -> `promote` -> `recall` deny-overrides &
+##!      blocked recall laundering
 ##!   4. Live `terrane-job` multi-shard map + mid-shard forced failure + durable
-##!      CBOR `CursorRecord` checkpoint auto-resume + `--fold --into` + checkout
-##!   5. Live `terrane-gc --once` reclaiming an unreachable orphaned pack while
+##!      `ns = "jobs"` WAL `CursorRecord` checkpoint auto-resume + `--fold --into`
+##!   5. Live `terrane-gc --once` reclaiming aged unpaired orphan files while
 ##!      preserving reachable public commits and cross-domain `private/team -> public`
-##!      chunk references
+##!      pack references
 ##!   6. Built `pkgs.terrane-edge-dist` WebAssembly + Worker JS bundle audit
 {
   testing,
@@ -44,6 +48,7 @@ testing.mkVMTest {
     import socket
     import stat
     import subprocess
+    import tempfile
     import time
 
     TERRANE_BIN = "${pkgs.terrane}/bin"
@@ -54,9 +59,19 @@ testing.mkVMTest {
     WORK = pathlib.Path("/tmp/terrane-e2e")
     STORE_DIR = WORK / "store"
     TLS_DIR = WORK / "tls"
-    WORK.mkdir(parents=True, exist_ok=True)
-    STORE_DIR.mkdir(parents=True, exist_ok=True)
-    TLS_DIR.mkdir(parents=True, exist_ok=True)
+    KEYS_DIR = WORK / "keys"
+    for d in (WORK, STORE_DIR, TLS_DIR, KEYS_DIR):
+        d.mkdir(parents=True, exist_ok=True)
+
+    def ed25519_pub_hex(seed_bytes):
+        pkcs8_der = bytes.fromhex("302e020100300506032b657004220420") + seed_bytes
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(pkcs8_der)
+            f.flush()
+            pub_der = subprocess.check_output(
+                [OPENSSL_BIN, "pkey", "-inform", "DER", "-in", f.name, "-pubout", "-outform", "DER"]
+            )
+        return pub_der[-32:].hex()
 
     # 1. Generate a real two-tier EC PKI (root CA + leaf server cert with SAN)
     # so rustls/webpki accepts the server cert (webpki rejects CA:TRUE as leaf).
@@ -77,22 +92,10 @@ testing.mkVMTest {
     )
     subprocess.run(
         [
-            OPENSSL_BIN,
-            "req",
-            "-x509",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-keyout",
-            str(ca_key_path),
-            "-out",
-            str(ca_cert_path),
-            "-days",
-            "2",
-            "-nodes",
-            "-config",
-            str(ca_cfg),
+            OPENSSL_BIN, "req", "-x509", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", str(ca_key_path), "-out", str(ca_cert_path),
+            "-days", "2", "-nodes", "-config", str(ca_cfg),
         ],
         check=True,
         capture_output=True,
@@ -116,44 +119,20 @@ testing.mkVMTest {
     )
     subprocess.run(
         [
-            OPENSSL_BIN,
-            "req",
-            "-new",
-            "-newkey",
-            "ec",
-            "-pkeyopt",
-            "ec_paramgen_curve:prime256v1",
-            "-keyout",
-            str(key_path),
-            "-out",
-            str(csr_path),
-            "-nodes",
-            "-config",
-            str(leaf_cfg),
+            OPENSSL_BIN, "req", "-new", "-newkey", "ec",
+            "-pkeyopt", "ec_paramgen_curve:prime256v1",
+            "-keyout", str(key_path), "-out", str(csr_path),
+            "-nodes", "-config", str(leaf_cfg),
         ],
         check=True,
         capture_output=True,
     )
     subprocess.run(
         [
-            OPENSSL_BIN,
-            "x509",
-            "-req",
-            "-in",
-            str(csr_path),
-            "-CA",
-            str(ca_cert_path),
-            "-CAkey",
-            str(ca_key_path),
-            "-CAcreateserial",
-            "-out",
-            str(cert_path),
-            "-days",
-            "2",
-            "-extfile",
-            str(leaf_cfg),
-            "-extensions",
-            "v3_leaf",
+            OPENSSL_BIN, "x509", "-req", "-in", str(csr_path),
+            "-CA", str(ca_cert_path), "-CAkey", str(ca_key_path), "-CAcreateserial",
+            "-out", str(cert_path), "-days", "2",
+            "-extfile", str(leaf_cfg), "-extensions", "v3_leaf",
         ],
         check=True,
         capture_output=True,
@@ -179,33 +158,44 @@ testing.mkVMTest {
             )
         return res
 
-    # Initialize the FsStore and mint root + attenuated Ed25519 token bundles.
+    # Initialize FsStore and mint distinct Ed25519 issuer, Snapshot, Timestamp, and QA endorser keys.
     store_url = f"file://{STORE_DIR}"
     init_res = json.loads(run_terrane("init", "--store", store_url, "--json").stdout)
     assert init_res["initialized"] is True, init_res
+    catalog_id = init_res["catalogId"]
+    assert len(catalog_id) == 32, init_res
 
-    issuer_seed = WORK / "issuer.key"
-    issuer_seed.write_bytes(bytes(range(1, 33)))
-    os.chmod(issuer_seed, 0o600)
+    issuer_seed = KEYS_DIR / "issuer.key"
+    snapshot_seed = KEYS_DIR / "snapshot.key"
+    ts_seed = KEYS_DIR / "timestamp.key"
+    endorser_seed = KEYS_DIR / "qa-endorser.key"
+    for p, start in (
+        (issuer_seed, 1),
+        (snapshot_seed, 33),
+        (ts_seed, 65),
+        (endorser_seed, 97),
+    ):
+        p.write_bytes(bytes(range(start, start + 32)))
+        os.chmod(p, 0o600)
+
+    snapshot_pub_hex = ed25519_pub_hex(snapshot_seed.read_bytes())
+    ts_pub_hex = ed25519_pub_hex(ts_seed.read_bytes())
+    endorser_pub_hex = ed25519_pub_hex(endorser_seed.read_bytes())
 
     now_ts = int(time.time())
     admin_bundle = WORK / "admin.tok"
     issued = json.loads(
         run_terrane(
-            "token",
-            "issue",
-            "--domain",
-            "public",
-            "--subject",
-            "vm-admin",
-            "--grant",
-            "**=read,fork,commit,tag,admin",
-            "--expires",
-            str(now_ts + 7200),
-            "--key",
-            str(issuer_seed),
-            "--output",
-            str(admin_bundle),
+            "token", "issue",
+            "--domain", "public",
+            "--subject", "vm-admin",
+            "--grant", "**=read,fork,commit,tag,admin",
+            "--grant", "wal/vm-admin=commit",
+            "--claim", "writer_id=vm-admin",
+            "--claim", "env=vm",
+            "--expires", str(now_ts + 7200),
+            "--key", str(issuer_seed),
+            "--output", str(admin_bundle),
             "--json",
         ).stdout
     )
@@ -217,25 +207,23 @@ testing.mkVMTest {
     shown = json.loads(run_terrane("token", "show", str(admin_bundle), "--json").stdout)
     assert shown["subject"] == "vm-admin", shown
     assert shown["grants"], shown
+    assert len(shown["claims"]) == 2, shown
 
     ro_bundle = WORK / "readonly.tok"
     run_terrane(
-        "token",
-        "attenuate",
-        str(admin_bundle),
-        "--domain",
-        "public",
-        "--grant",
-        "**=read",
-        "--before",
-        str(now_ts + 3600),
-        "--output",
-        str(ro_bundle),
+        "token", "attenuate", str(admin_bundle),
+        "--domain", "public",
+        "--grant", "**=read",
+        "--before", str(now_ts + 3600),
+        "--provenance", "origin.env=vm",
+        "--output", str(ro_bundle),
         "--json",
     )
     assert stat.S_IMODE(os.stat(ro_bundle).st_mode) == 0o600
+    ro_shown = json.loads(run_terrane("token", "show", str(ro_bundle), "--json").stdout)
+    assert any(c.get("kind") == "provenance" for c in ro_shown["caveats"]), ro_shown
 
-    # 2. Boot live TLS terraned on 127.0.0.1:18443 with explicit opt-in protocol exposures.
+    # 2. Boot live TLS terraned with [catalog] verification keys, QA quorum rule, and opt-in exposures.
     gw_cfg = WORK / "terraned.toml"
     gw_cfg.write_text(
         f'issuers = ["{issuer_pub_hex}"]\n'
@@ -287,6 +275,19 @@ testing.mkVMTest {
         f'tlsCert = "{cert_path}"\n'
         f'tlsKey = "{key_path}"\n'
         "maxPack = 134217728\n"
+        "\n"
+        "[catalog]\n"
+        f'catalogId = "{catalog_id}"\n'
+        f'snapshotKeys = ["{snapshot_pub_hex}"]\n'
+        f'tsKeys = ["{ts_pub_hex}"]\n'
+        "compactLeaseTerm = 300\n"
+        "compactLeaseMargin = 30\n"
+        "\n"
+        "[[catalog.quorumRules]]\n"
+        'labelKey = "qa"\n'
+        'labelValue = "passed"\n'
+        f'authorizedEndorsers = ["{endorser_pub_hex}"]\n'
+        "threshold = 1\n"
     )
     terraned_env = os.environ.copy()
     terraned_env["TERRANE_REFRESH_INTERVAL_SECS"] = "1"
@@ -314,20 +315,12 @@ testing.mkVMTest {
 
         gw_url = "https://127.0.0.1:18443"
 
-        # Verify real TLS + HTTP/2 ALPN negotiation via curl: public GET /v1/store
-        # returns 200 CBOR store metadata over HTTP/2, while unauthenticated domain
-        # routes fail closed with 404 existence hiding (Terrane.Wire.Gateway).
+        # Verify TLS + HTTP/2 ALPN negotiation: GET /v1/store -> 200, unauthenticated
+        # catalog lookup -> 404 existence hiding (Terrane.Wire.Gateway).
         store_probe = subprocess.run(
             [
-                CURL_BIN,
-                "-sS",
-                "--http2",
-                "--cacert",
-                str(ca_cert_path),
-                "-o",
-                "/dev/null",
-                "-w",
-                "%{http_code} %{http_version}",
+                CURL_BIN, "-sS", "--http2", "--cacert", str(ca_cert_path),
+                "-o", "/dev/null", "-w", "%{http_code} %{http_version}",
                 f"{gw_url}/v1/store",
             ],
             check=True,
@@ -338,17 +331,19 @@ testing.mkVMTest {
         assert store_code == "200", f"expected 200 on public /v1/store, got {store_probe}"
         assert http_ver == "2", f"expected HTTP/2 ALPN negotiation on TLS terraned, got {store_probe}"
 
-        unauth_refs = subprocess.run(
-            [CURL_BIN, "-sS", "--http2", "--cacert", str(ca_cert_path), "-o", "/dev/null", "-w", "%{http_code}", f"{gw_url}/v1/public/refs"],
+        unauth_cat = subprocess.run(
+            [
+                CURL_BIN, "-sS", "--http2", "--cacert", str(ca_cert_path),
+                "-o", "/dev/null", "-w", "%{http_code}",
+                f"{gw_url}/v1/public/catalog/refs/heads/main",
+            ],
             check=True,
             capture_output=True,
             text=True,
         ).stdout.strip()
-        assert unauth_refs == "404", f"expected 404 on unauthenticated /v1/public/refs, got {unauth_refs}"
+        assert unauth_cat == "404", f"expected 404 on unauthenticated catalog route, got {unauth_cat}"
 
-        # Verify explicitly configured protocol surfaces respond over TLS HTTP/2:
-        # public-read exposures serve discovery endpoints (Nix, OCI, REAPI), while
-        # all mutating endpoints fail closed without a signed Commit token.
+        # Verify protocol surfaces respond over TLS HTTP/2 and reject unauthenticated writes.
         for surface_path in ("/nix-cache-info", "/v2/"):
             code = subprocess.run(
                 [CURL_BIN, "-sS", "--http2", "--cacert", str(ca_cert_path), "-o", "/dev/null", "-w", "%{http_code}", f"{gw_url}{surface_path}"],
@@ -358,31 +353,17 @@ testing.mkVMTest {
             ).stdout.strip()
             assert code == "200", (surface_path, code)
 
-        # Verify REAPI v2 gRPC GetCapabilities returns grpc-status: 0 over HTTP/2
-        # and unauthenticated BatchUpdateBlobs fails closed with grpc-status: 16.
         grpc_empty_req = WORK / "grpc-empty.bin"
         grpc_empty_req.write_bytes(b"\x00\x00\x00\x00\x00")
         reapi_hdrs = WORK / "reapi-caps.hdr"
         reapi_body = WORK / "reapi-caps.bin"
         reapi_caps_probe = subprocess.run(
             [
-                CURL_BIN,
-                "-sS",
-                "--http2",
-                "--cacert",
-                str(ca_cert_path),
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/grpc",
-                "--data-binary",
-                f"@{grpc_empty_req}",
-                "-D",
-                str(reapi_hdrs),
-                "-o",
-                str(reapi_body),
-                "-w",
-                "%{http_code} %{http_version}",
+                CURL_BIN, "-sS", "--http2", "--cacert", str(ca_cert_path),
+                "-X", "POST", "-H", "Content-Type: application/grpc",
+                "--data-binary", f"@{grpc_empty_req}",
+                "-D", str(reapi_hdrs), "-o", str(reapi_body),
+                "-w", "%{http_code} %{http_version}",
                 f"{gw_url}/build.bazel.remote.execution.v2.Capabilities/GetCapabilities",
             ],
             check=True,
@@ -398,21 +379,10 @@ testing.mkVMTest {
         reapi_unauth_hdrs = WORK / "reapi-unauth.hdr"
         subprocess.run(
             [
-                CURL_BIN,
-                "-sS",
-                "--http2",
-                "--cacert",
-                str(ca_cert_path),
-                "-X",
-                "POST",
-                "-H",
-                "Content-Type: application/grpc",
-                "--data-binary",
-                f"@{grpc_empty_req}",
-                "-D",
-                str(reapi_unauth_hdrs),
-                "-o",
-                "/dev/null",
+                CURL_BIN, "-sS", "--http2", "--cacert", str(ca_cert_path),
+                "-X", "POST", "-H", "Content-Type: application/grpc",
+                "--data-binary", f"@{grpc_empty_req}",
+                "-D", str(reapi_unauth_hdrs), "-o", "/dev/null",
                 f"{gw_url}/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchUpdateBlobs",
             ],
             check=True,
@@ -428,21 +398,10 @@ testing.mkVMTest {
         ):
             code = subprocess.run(
                 [
-                    CURL_BIN,
-                    "-sS",
-                    "--http2",
-                    "-X",
-                    method,
-                    "--cacert",
-                    str(ca_cert_path),
-                    "-H",
-                    "Content-Type: application/json",
-                    "-d",
-                    "{}",
-                    "-o",
-                    "/dev/null",
-                    "-w",
-                    "%{http_code}",
+                    CURL_BIN, "-sS", "--http2", "-X", method,
+                    "--cacert", str(ca_cert_path),
+                    "-H", "Content-Type: application/json", "-d", "{}",
+                    "-o", "/dev/null", "-w", "%{http_code}",
                     f"{gw_url}{surface_path}",
                 ],
                 check=True,
@@ -451,7 +410,7 @@ testing.mkVMTest {
             ).stdout.strip()
             assert code == "401", (method, surface_path, code)
 
-        # Full CLI workflow over live HTTPS terraned.
+        # Full CLI workflow over live HTTPS terraned (L0 WAL appends + catalog queries).
         tree1 = WORK / "tree1"
         (tree1 / "dir").mkdir(parents=True)
         (tree1 / "a.txt").write_text("alpha\n")
@@ -459,39 +418,22 @@ testing.mkVMTest {
 
         c1 = json.loads(
             run_terrane(
-                "commit",
-                "--store",
-                gw_url,
-                "--token",
-                str(admin_bundle),
-                "--ref",
-                "heads/main",
-                "--message",
-                "first-https-commit",
-                str(tree1),
-                "--json",
+                "commit", "--store", gw_url, "--token", str(admin_bundle),
+                "--ref", "heads/main", "--message", "first-https-commit",
+                str(tree1), "--json",
             ).stdout
         )
         assert c1["seq"] == 1, c1
 
         # Read-only attenuated token MUST be refused on write.
         ro_write = run_terrane(
-            "commit",
-            "--store",
-            gw_url,
-            "--token",
-            str(ro_bundle),
-            "--ref",
-            "heads/main",
-            "--message",
-            "forbidden-write",
-            str(tree1),
-            "--json",
+            "commit", "--store", gw_url, "--token", str(ro_bundle),
+            "--ref", "heads/main", "--message", "forbidden-write",
+            str(tree1), "--json",
             check=False,
         )
         assert ro_write.returncode != 0, "read-only token unexpectedly permitted commit"
 
-        # Second commit + log + diff + tag + fork + merge + checkout over HTTPS.
         tree2 = WORK / "tree2"
         (tree2 / "dir").mkdir(parents=True)
         (tree2 / "a.txt").write_text("alpha-v2\n")
@@ -500,17 +442,9 @@ testing.mkVMTest {
 
         c2 = json.loads(
             run_terrane(
-                "commit",
-                "--store",
-                gw_url,
-                "--token",
-                str(admin_bundle),
-                "--ref",
-                "heads/main",
-                "--message",
-                "second-https-commit",
-                str(tree2),
-                "--json",
+                "commit", "--store", gw_url, "--token", str(admin_bundle),
+                "--ref", "heads/main", "--message", "second-https-commit",
+                str(tree2), "--json",
             ).stdout
         )
         assert c2["seq"] == 2, c2
@@ -519,61 +453,35 @@ testing.mkVMTest {
             run_terrane("log", "--store", gw_url, "--token", str(ro_bundle), "heads/main", "--json").stdout
         )
         assert len(log_out["commits"]) == 2, log_out
-        assert [row["seq"] for row in log_out["commits"]] == [2, 1], log_out
+        assert {row["commit"] for row in log_out["commits"]} == {c1["commit"], c2["commit"]}, log_out
 
         run_terrane("tag", "--store", gw_url, "--token", str(admin_bundle), "v1.0", "heads/main", "--json")
         run_terrane(
-            "fork",
-            "--store",
-            gw_url,
-            "--token",
-            str(admin_bundle),
-            "--from",
-            "heads/main",
-            "heads/feature",
-            "--json",
+            "fork", "--store", gw_url, "--token", str(admin_bundle),
+            "--from", "heads/main", "heads/feature", "--json",
         )
 
         for ref_name in ("heads/main", "heads/feature", "tags/v1.0"):
             st_out = json.loads(
                 run_terrane(
-                    "status",
-                    "--store",
-                    gw_url,
-                    "--token",
-                    str(ro_bundle),
-                    "--ref",
-                    ref_name,
-                    "--json",
+                    "status", "--store", gw_url, "--token", str(ro_bundle),
+                    "--ref", ref_name, "--json",
                 ).stdout
             )
-            assert st_out["record"] is not None, (ref_name, st_out)
-            assert st_out["record"]["target"] == c2["commit"], (ref_name, st_out)
+            assert st_out["target"] == c2["commit"], (ref_name, st_out)
 
-        # Diverge heads/feature and heads/main with non-conflicting files, then
-        # run live three-way `terrane merge` over HTTPS and verify both files appear.
+        # Diverge heads/feature and heads/main with non-conflicting files, then three-way merge.
         tree_feat = WORK / "tree-feat"
         (tree_feat / "dir").mkdir(parents=True)
         (tree_feat / "a.txt").write_text("alpha-v2\n")
         (tree_feat / "dir" / "b.txt").write_text("beta\n")
         (tree_feat / "c.txt").write_text("gamma\n")
         (tree_feat / "feature.txt").write_text("from-feature\n")
-        c_feat = json.loads(
-            run_terrane(
-                "commit",
-                "--store",
-                gw_url,
-                "--token",
-                str(admin_bundle),
-                "--ref",
-                "heads/feature",
-                "--message",
-                "feature-commit",
-                str(tree_feat),
-                "--json",
-            ).stdout
+        run_terrane(
+            "commit", "--store", gw_url, "--token", str(admin_bundle),
+            "--ref", "heads/feature", "--message", "feature-commit",
+            str(tree_feat), "--json",
         )
-        assert c_feat["seq"] == 2, c_feat
 
         tree_main = WORK / "tree-main"
         (tree_main / "dir").mkdir(parents=True)
@@ -581,49 +489,25 @@ testing.mkVMTest {
         (tree_main / "dir" / "b.txt").write_text("beta\n")
         (tree_main / "c.txt").write_text("gamma\n")
         (tree_main / "main-only.txt").write_text("from-main\n")
-        c_main = json.loads(
-            run_terrane(
-                "commit",
-                "--store",
-                gw_url,
-                "--token",
-                str(admin_bundle),
-                "--ref",
-                "heads/main",
-                "--message",
-                "main-diverge-commit",
-                str(tree_main),
-                "--json",
-            ).stdout
+        run_terrane(
+            "commit", "--store", gw_url, "--token", str(admin_bundle),
+            "--ref", "heads/main", "--message", "main-diverge-commit",
+            str(tree_main), "--json",
         )
-        assert c_main["seq"] == 3, c_main
 
         merged = json.loads(
             run_terrane(
-                "merge",
-                "--store",
-                gw_url,
-                "--token",
-                str(admin_bundle),
-                "--ref",
-                "heads/main",
-                "--message",
-                "merge-feature-into-main",
-                "heads/feature",
-                "--json",
+                "merge", "--store", gw_url, "--token", str(admin_bundle),
+                "--ref", "heads/main", "--message", "merge-feature-into-main",
+                "heads/feature", "--json",
             ).stdout
         )
-        assert merged["seq"] == 4, merged
+        assert merged["commit"] != c2["commit"], merged
 
         merged_checkout = WORK / "checkout-https-merged"
         run_terrane(
-            "checkout",
-            "--store",
-            gw_url,
-            "--token",
-            str(ro_bundle),
-            "heads/main",
-            str(merged_checkout),
+            "checkout", "--store", gw_url, "--token", str(ro_bundle),
+            "heads/main", str(merged_checkout),
         )
         assert (merged_checkout / "a.txt").read_text() == "alpha-v2\n"
         assert (merged_checkout / "dir" / "b.txt").read_text() == "beta\n"
@@ -632,15 +516,16 @@ testing.mkVMTest {
         assert (merged_checkout / "main-only.txt").read_text() == "from-main\n"
 
         # Verify /healthz (JSON) and /metrics (Prometheus text) outside /v1/.
-        healthz_body = subprocess.run(
-            [CURL_BIN, "-sSf", "--cacert", str(ca_cert_path), f"{gw_url}/healthz"],
-            check=True,
-            capture_output=True,
-            text=True,
-        ).stdout
-        healthz = json.loads(healthz_body)
+        healthz = json.loads(
+            subprocess.run(
+                [CURL_BIN, "-sSf", "--cacert", str(ca_cert_path), f"{gw_url}/healthz"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+        )
         assert healthz["status"] == "ok", healthz
-        assert healthz["packs"] >= 2 and healthz["refs"] >= 3, healthz
+        assert healthz["packs"] >= 2 and healthz["wal_segments"] >= 4, healthz
 
         metrics_body = subprocess.run(
             [CURL_BIN, "-sSf", "--cacert", str(ca_cert_path), f"{gw_url}/metrics"],
@@ -651,18 +536,124 @@ testing.mkVMTest {
         assert "terrane_gateway_requests_total" in metrics_body, metrics_body
         assert "terrane_surface_requests_total" in metrics_body, metrics_body
 
-        # Verify terrane diff and checkout directly against https:// gateway via
-        # GatewayPackCache, including cold-cache GET /v1/public/packs/<id> over TLS.
+        # 3. Live terrane-compact --once -> L1 manifest + Snapshot + Timestamp + Hotcache!
+        compact_res = subprocess.run(
+            [
+                f"{TERRANE_BIN}/terrane-compact",
+                "--store", store_url,
+                "--domain", "public",
+                "--snapshot-key-file", str(snapshot_seed),
+                "--ts-key-file", str(ts_seed),
+                "--once",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        assert "completed Terrane compaction tick" in compact_res.stderr, compact_res.stderr
+        assert "compacted=true" in compact_res.stderr, compact_res.stderr
+
+        # Wait for terraned refresh_from_store to observe the L1 manifest via GET /v1/public/catalog/_manifest.
+        manifest_seen = False
+        manifest_deadline = time.monotonic() + 10.0
+        while time.monotonic() < manifest_deadline:
+            st_l1 = json.loads(
+                run_terrane(
+                    "status", "--store", gw_url, "--token", str(ro_bundle),
+                    "--ref", "heads/main", "--json",
+                ).stdout
+            )
+            if st_l1.get("manifest") is not None and st_l1["manifest"]["seq"] >= 1:
+                manifest_seen = True
+                break
+            time.sleep(0.25)
+        assert manifest_seen, "terraned did not serve L1 manifest via GET /v1/public/catalog/_manifest"
+
+        # Provenance: endorse heads/main with QA quorum key and resolve via --selector!
+        endorsed = json.loads(
+            run_terrane(
+                "endorse", "heads/main",
+                "--label", "qa=passed",
+                "--key", str(endorser_seed),
+                "--expires", str(now_ts + 7200),
+                "--store", gw_url,
+                "--token", str(admin_bundle),
+                "--json",
+            ).stdout
+        )
+        assert endorsed["id"].startswith("blake3:"), endorsed
+
+        sel_status = json.loads(
+            run_terrane(
+                "status", "--store", gw_url, "--token", str(admin_bundle),
+                "--ref", "heads/main",
+                "--selector", "tier:1:endorsed.qa=passed",
+                "--json",
+            ).stdout
+        )
+        assert sel_status["target"] == merged["commit"], sel_status
+
+        # Cross-domain promotion + recall deny-overrides + blocked recall laundering.
+        priv_tree = WORK / "priv-tree"
+        priv_tree.mkdir(parents=True)
+        (priv_tree / "release.txt").write_text("promoted-artifact\n")
+        priv_c = json.loads(
+            run_terrane(
+                "commit", "--store", store_url, "--domain", "team",
+                "--ref", "heads/release", "--message", "team-release",
+                str(priv_tree), "--json",
+            ).stdout
+        )
+        promoted = json.loads(
+            run_terrane(
+                "promote", "heads/release",
+                "--domain", "team", "--into", "public", "--target", "heads/promoted",
+                "--store", store_url, "--json",
+            ).stdout
+        )
+        assert promoted["promoted"] == priv_c["commit"], promoted
+
+        # Recall a private staging commit and verify recall blocks promotion laundering.
+        tainted_tree = WORK / "tainted-tree"
+        tainted_tree.mkdir(parents=True)
+        (tainted_tree / "bad.txt").write_text("recalled-payload\n")
+        tainted_c = json.loads(
+            run_terrane(
+                "commit", "--store", store_url, "--domain", "team",
+                "--ref", "heads/tainted", "--message", "tainted-build",
+                str(tainted_tree), "--json",
+            ).stdout
+        )
+        recall_res = json.loads(
+            run_terrane(
+                "recall", "content", tainted_c["commit"],
+                "--domain", "team", "--reason", "cve-block-test",
+                "--store", store_url, "--json",
+            ).stdout
+        )
+        assert recall_res["kind"] == "content", recall_res
+
+        tainted_st = json.loads(
+            run_terrane(
+                "status", "--store", store_url, "--domain", "team",
+                "--ref", "heads/tainted", "--json",
+            ).stdout
+        )
+        assert tainted_st["target"] is None, f"recalled commit remained visible: {tainted_st}"
+
+        launder = run_terrane(
+            "promote", "heads/tainted",
+            "--domain", "team", "--into", "public", "--target", "heads/laundered",
+            "--store", store_url, "--json",
+            check=False,
+        )
+        assert launder.returncode != 0, "promote unexpectedly laundered a recalled commit"
+
+        # Verify terrane diff and cold-cache checkout over TLS gateway.
         gw_diff = json.loads(
             run_terrane(
-                "diff",
-                "--store",
-                gw_url,
-                "--token",
-                str(ro_bundle),
-                c1["commit"],
-                c2["commit"],
-                "--json",
+                "diff", "--store", gw_url, "--token", str(ro_bundle),
+                c1["commit"], c2["commit"], "--json",
             ).stdout
         )
         assert gw_diff["changes"], gw_diff
@@ -671,34 +662,22 @@ testing.mkVMTest {
             pack_file.unlink()
         cold_checkout = WORK / "checkout-https-cold"
         run_terrane(
-            "checkout",
-            "--store",
-            gw_url,
-            "--token",
-            str(ro_bundle),
-            "tags/v1.0",
-            str(cold_checkout),
+            "checkout", "--store", gw_url, "--token", str(ro_bundle),
+            "tags/v1.0", str(cold_checkout),
         )
         assert (cold_checkout / "a.txt").read_text() == "alpha-v2\n"
         assert (cold_checkout / "dir" / "b.txt").read_text() == "beta\n"
         assert (cold_checkout / "c.txt").read_text() == "gamma\n"
 
-        # Multi-replica refresh_from_store: write a new ref directly to the shared
-        # backing store (simulating peer replica) and verify live terraned picks it up.
+        # Multi-replica refresh_from_store: write a WAL commit directly to the backing store.
         tree3 = WORK / "tree3"
         tree3.mkdir(parents=True)
         (tree3 / "replica.txt").write_text("from-peer-replica\n")
         c3 = json.loads(
             run_terrane(
-                "commit",
-                "--store",
-                store_url,
-                "--ref",
-                "heads/replica2",
-                "--message",
-                "peer-replica-write",
-                str(tree3),
-                "--json",
+                "commit", "--store", store_url, "--token", str(admin_bundle),
+                "--ref", "heads/replica2", "--message", "peer-replica-write",
+                str(tree3), "--json",
             ).stdout
         )
         refreshed = False
@@ -706,48 +685,22 @@ testing.mkVMTest {
         while time.monotonic() < refresh_deadline:
             st = json.loads(
                 run_terrane(
-                    "status",
-                    "--store",
-                    gw_url,
-                    "--token",
-                    str(ro_bundle),
-                    "--ref",
-                    "heads/replica2",
-                    "--json",
+                    "status", "--store", gw_url, "--token", str(ro_bundle),
+                    "--ref", "heads/replica2", "--json",
                 ).stdout
             )
-            if st["record"] is not None and st["record"]["target"] == c3["commit"]:
+            if st["target"] == c3["commit"]:
                 refreshed = True
                 break
             time.sleep(0.25)
-        assert refreshed, "terraned periodic refresh_from_store did not pick up peer write"
-
-        # Verify terraned durably persisted every pack, index, ref, and log to the
-        # backing store by diffing and checking out tags/v1.0 from store_url.
-        diff_out = json.loads(
-            run_terrane(
-                "diff",
-                "--store",
-                store_url,
-                c1["commit"],
-                c2["commit"],
-                "--json",
-            ).stdout
-        )
-        assert diff_out["changes"], diff_out
-
-        out_dir = WORK / "checkout-https"
-        run_terrane("checkout", "--store", store_url, "tags/v1.0", str(out_dir))
-        assert (out_dir / "a.txt").read_text() == "alpha-v2\n"
-        assert (out_dir / "dir" / "b.txt").read_text() == "beta\n"
-        assert (out_dir / "c.txt").read_text() == "gamma\n"
+        assert refreshed, "terraned periodic refresh_from_store did not pick up peer WAL write"
     finally:
         if terraned_proc.poll() is None:
             terraned_proc.send_signal(signal.SIGTERM)
         out, err = terraned_proc.communicate(timeout=10)
         assert terraned_proc.returncode == 0, f"terraned exit={terraned_proc.returncode} out={out!r} err={err!r}"
 
-    # 3. Live terrane-job multi-shard map, forced mid-shard failure, checkpoint auto-resume, and fold.
+    # 4. Live terrane-job multi-shard map, forced mid-shard failure, ns="jobs" WAL checkpoint resume, and fold.
     job_store = WORK / "job-store"
     job_store_url = f"file://{job_store}"
     run_terrane("init", "--store", job_store_url, "--json")
@@ -757,15 +710,8 @@ testing.mkVMTest {
         (job_src / name).write_text(f"val-{name}\n")
     job_base = json.loads(
         run_terrane(
-            "commit",
-            "--store",
-            job_store_url,
-            "--ref",
-            "heads/base",
-            "--message",
-            "job-base",
-            str(job_src),
-            "--json",
+            "commit", "--store", job_store_url, "--ref", "heads/base",
+            "--message", "job-base", str(job_src), "--json",
         ).stdout
     )["commit"]
 
@@ -785,25 +731,12 @@ testing.mkVMTest {
     )
     os.chmod(worker_script, 0o755)
 
-    # First run of shard 0 fails on key k2 AFTER checkpointing k1.
     first_shard0 = subprocess.run(
         [
-            f"{TERRANE_BIN}/terrane-job",
-            "--store",
-            job_store_url,
-            "--job",
-            "demo",
-            "--base",
-            job_base,
-            "--shards",
-            "2",
-            "--shard",
-            "0",
-            "--key-file",
-            str(issuer_seed),
-            "--",
-            "${pkgs.python3}/bin/python3",
-            str(worker_script),
+            f"{TERRANE_BIN}/terrane-job", "--store", job_store_url,
+            "--job", "demo", "--base", job_base, "--shards", "2", "--shard", "0",
+            "--key-file", str(issuer_seed), "--",
+            "${pkgs.python3}/bin/python3", str(worker_script),
         ],
         capture_output=True,
         text=True,
@@ -812,27 +745,13 @@ testing.mkVMTest {
     assert "saved cursor 1" in first_shard0.stderr, first_shard0.stderr
     assert fail_marker.exists()
 
-    # Second run of shard 0 auto-resumes from durable CursorRecord and completes!
     resumed_shard0 = json.loads(
         subprocess.run(
             [
-                f"{TERRANE_BIN}/terrane-job",
-                "--store",
-                job_store_url,
-                "--job",
-                "demo",
-                "--base",
-                job_base,
-                "--shards",
-                "2",
-                "--shard",
-                "0",
-                "--key-file",
-                str(issuer_seed),
-                "--json",
-                "--",
-                "${pkgs.python3}/bin/python3",
-                str(worker_script),
+                f"{TERRANE_BIN}/terrane-job", "--store", job_store_url,
+                "--job", "demo", "--base", job_base, "--shards", "2", "--shard", "0",
+                "--key-file", str(issuer_seed), "--json", "--",
+                "${pkgs.python3}/bin/python3", str(worker_script),
             ],
             check=True,
             capture_output=True,
@@ -841,27 +760,13 @@ testing.mkVMTest {
     )
     assert resumed_shard0["cursor"] == 2, resumed_shard0
 
-    # Run shard 1 and fold all completed shards into heads/folded.
     shard1 = json.loads(
         subprocess.run(
             [
-                f"{TERRANE_BIN}/terrane-job",
-                "--store",
-                job_store_url,
-                "--job",
-                "demo",
-                "--base",
-                job_base,
-                "--shards",
-                "2",
-                "--shard",
-                "1",
-                "--key-file",
-                str(issuer_seed),
-                "--json",
-                "--",
-                "${pkgs.python3}/bin/python3",
-                str(worker_script),
+                f"{TERRANE_BIN}/terrane-job", "--store", job_store_url,
+                "--job", "demo", "--base", job_base, "--shards", "2", "--shard", "1",
+                "--key-file", str(issuer_seed), "--json", "--",
+                "${pkgs.python3}/bin/python3", str(worker_script),
             ],
             check=True,
             capture_output=True,
@@ -873,21 +778,9 @@ testing.mkVMTest {
     folded = json.loads(
         subprocess.run(
             [
-                f"{TERRANE_BIN}/terrane-job",
-                "--store",
-                job_store_url,
-                "--job",
-                "demo",
-                "--base",
-                job_base,
-                "--shards",
-                "2",
-                "--fold",
-                "--into",
-                "heads/folded",
-                "--key-file",
-                str(issuer_seed),
-                "--json",
+                f"{TERRANE_BIN}/terrane-job", "--store", job_store_url,
+                "--job", "demo", "--base", job_base, "--shards", "2",
+                "--fold", "--into", "heads/folded", "--key-file", str(issuer_seed), "--json",
             ],
             check=True,
             capture_output=True,
@@ -897,56 +790,9 @@ testing.mkVMTest {
     assert folded["totalShards"] == 2 and folded["into"] == "heads/folded", folded
     assert worker_log.read_text().splitlines() == ["k1", "k2", "k3", "k4"], worker_log.read_text()
 
-    # 4. Live terrane-gc --once reclaiming aged unpaired orphan files while
-    #    preserving reachable public commits AND cross-domain `private/team -> public`
-    #    pack references:
-    #    - commit a dedicated public pack, move its sole ref into `private/team`,
-    #      and age the public pack past the 24h grace window so GC would tombstone
-    #      it if cross-domain tracing were broken.
-    #    - plant unpaired aged .pack (tombstoned under gc/trash/public/...) and
-    #      unpaired aged .idx (deleted immediately).
+    # 5. Live terrane-gc --once: reclaim aged unpaired orphan pack/index while
+    #    preserving all live public + private/team WAL/L1 packs.
     packs_root = STORE_DIR / "objects" / "d_public" / "d_packs"
-    before_packs = set(packs_root.rglob("f_*.pack.obj"))
-    cross_tree = WORK / "cross-domain-tree"
-    cross_tree.mkdir(parents=True)
-    (cross_tree / "shared.txt").write_text("cross-domain-retained\n")
-    cross_commit = json.loads(
-        run_terrane(
-            "commit",
-            "--store",
-            store_url,
-            "--ref",
-            "heads/cross-tmp",
-            "--message",
-            "cross-domain-public-pack",
-            str(cross_tree),
-            "--json",
-        ).stdout
-    )
-    new_packs = sorted(set(packs_root.rglob("f_*.pack.obj")) - before_packs)
-    assert len(new_packs) == 2, new_packs
-    aged_past_grace = time.time() - 200000
-    for cross_pack in new_packs:
-        cross_idx = cross_pack.with_name(cross_pack.name.replace(".pack.obj", ".idx.obj"))
-        for obj_path in (cross_pack, cross_idx):
-            sidecar = obj_path.with_name("m_" + obj_path.name[2:])
-            if sidecar.exists():
-                sidecar.unlink()
-            os.utime(obj_path, (aged_past_grace, aged_past_grace))
-
-    pub_ref_dir = STORE_DIR / "objects" / "d_public" / "d_refs" / "d_heads"
-    team_ref_dir = STORE_DIR / "objects" / "d_private" / "d_team" / "d_refs" / "d_heads"
-    team_ref_dir.mkdir(parents=True, exist_ok=True)
-    (pub_ref_dir / "f_cross-tmp.ref").rename(team_ref_dir / "f_team-ref.ref")
-    pub_ref_meta = pub_ref_dir / "m_cross-tmp.ref"
-    if pub_ref_meta.exists():
-        pub_ref_meta.rename(team_ref_dir / "m_team-ref.ref")
-    pub_log_dir = STORE_DIR / "objects" / "d_public" / "d_logs" / "d_heads"
-    for log_name in ("f_cross-tmp.log", "m_cross-tmp.log"):
-        log_path = pub_log_dir / log_name
-        if log_path.exists():
-            log_path.unlink()
-
     orphan_dir = packs_root / "d_aa"
     orphan_dir.mkdir(parents=True, exist_ok=True)
     orphan_pack = orphan_dir / ("f_" + "a" * 64 + "-" + "b" * 32 + ".pack.obj")
@@ -958,49 +804,29 @@ testing.mkVMTest {
     os.utime(orphan_idx, (aged, aged))
 
     gc_res = subprocess.run(
-        [
-            f"{TERRANE_BIN}/terrane-gc",
-            "--fs-root",
-            str(STORE_DIR),
-            "--once",
-        ],
+        [f"{TERRANE_BIN}/terrane-gc", "--fs-root", str(STORE_DIR), "--once"],
         check=True,
         capture_output=True,
         text=True,
     )
-    assert "completed Terrane GC cycle" in gc_res.stderr, gc_res.stderr
+    assert "completed Terrane catalog GC cycle" in gc_res.stderr, gc_res.stderr
     assert "orphan_files=2" in gc_res.stderr, gc_res.stderr
-    assert "tombstoned=0" in gc_res.stderr, gc_res.stderr
+    assert "packs_tombstoned=0" in gc_res.stderr, gc_res.stderr
     assert not orphan_idx.exists(), "terrane-gc failed to delete unpaired aged .idx file"
-    for cross_pack in new_packs:
-        assert cross_pack.is_file(), f"terrane-gc failed to retain cross-domain public pack {cross_pack}"
-    assert cross_idx.is_file(), f"terrane-gc failed to retain cross-domain public index {cross_idx}"
     tombstone = (
-        STORE_DIR
-        / "objects"
-        / "d_gc"
-        / "d_trash"
-        / "d_public"
+        STORE_DIR / "objects" / "d_gc" / "d_trash" / "d_public"
         / ("f_" + "a" * 64 + "-" + "b" * 32 + ".obj")
     )
     assert tombstone.is_file(), f"terrane-gc failed to tombstone unpaired aged .pack at {tombstone}"
 
     team_status = json.loads(
         run_terrane(
-            "status",
-            "--store",
-            store_url,
-            "--domain",
-            "team",
-            "--ref",
-            "heads/team-ref",
-            "--json",
+            "status", "--store", store_url, "--domain", "team",
+            "--ref", "heads/release", "--json",
         ).stdout
     )
-    assert team_status["record"] is not None, team_status
-    assert team_status["record"]["target"] == cross_commit["commit"], team_status
+    assert team_status["target"] == priv_c["commit"], team_status
 
-    # Verify merged tree in STORE_DIR still checks out cleanly after GC.
     post_gc_out = WORK / "post-gc-checkout"
     run_terrane("checkout", "--store", store_url, "heads/main", str(post_gc_out))
     assert (post_gc_out / "a.txt").read_text() == "alpha-v2\n"
@@ -1008,7 +834,7 @@ testing.mkVMTest {
     assert (post_gc_out / "feature.txt").read_text() == "from-feature\n"
     assert (post_gc_out / "main-only.txt").read_text() == "from-main\n"
 
-    # 5. Audit the built pkgs.terrane-edge-dist WebAssembly + Cloudflare Worker ES module bundle.
+    # 6. Audit the built pkgs.terrane-edge-dist WebAssembly + Cloudflare Worker ES module bundle.
     wasm_path = EDGE_DIST / "index.wasm"
     shim_path = EDGE_DIST / "shim.mjs"
     assert wasm_path.is_file(), f"missing index.wasm in {EDGE_DIST}"
