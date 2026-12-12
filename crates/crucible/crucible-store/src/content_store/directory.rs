@@ -29,7 +29,6 @@ use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 #[cfg(feature = "destructive-recovery-faults")]
@@ -987,15 +986,6 @@ impl Read for AuthenticatingFileReader {
         }
         self.finalize()?;
         Ok(0)
-    }
-}
-
-fn read_at_retry(file: &File, buffer: &mut [u8], offset: u64) -> io::Result<usize> {
-    loop {
-        match file.read_at(buffer, offset) {
-            Err(source) if source.kind() == io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
     }
 }
 

@@ -17,7 +17,6 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -555,15 +554,6 @@ fn read_exact_at(file: &File, mut output: &mut [u8], mut offset: u64) -> std::io
         output = &mut output[read..];
     }
     Ok(())
-}
-
-fn read_at_retry(file: &File, output: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    loop {
-        match file.read_at(output, offset) {
-            Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
 }
 
 struct CompressedDirectoryInventoryFence<'a> {

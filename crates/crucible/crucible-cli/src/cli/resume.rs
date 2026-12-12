@@ -326,14 +326,18 @@ where
     let actor = crucible_session::SessionActor::new(engine, receiver);
     let live = actor.live_snapshot();
     let actor_task = tokio::task::spawn(async move { actor.run().await });
+    let source_checkpoint = evidence.checkpoint.id;
+    let resumed_configuration = evidence.configuration.id();
     drive_resumed_actor_to_report(
         plan,
-        evidence.checkpoint.id,
-        evidence.configuration.id(),
-        evidence,
-        sender,
-        live,
-        actor_task,
+        ResumedActorHandle {
+            source_checkpoint,
+            resumed_configuration,
+            evidence,
+            sender,
+            live,
+            actor_task,
+        },
         interactive_driver,
     )
     .await
@@ -371,20 +375,20 @@ pub(super) async fn run_resumed_savepoint_actor_with_driver_async(
     let actor_task = tokio::task::spawn(async move { resumed.session_actor.run().await });
     drive_resumed_actor_to_report(
         plan,
-        source_checkpoint,
-        resumed_configuration,
-        evidence,
-        sender,
-        live,
-        actor_task,
+        ResumedActorHandle {
+            source_checkpoint,
+            resumed_configuration,
+            evidence,
+            sender,
+            live,
+            actor_task,
+        },
         interactive_driver,
     )
     .await
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn drive_resumed_actor_to_report(
-    plan: &ResumeInvocationPlan,
+struct ResumedActorHandle {
     source_checkpoint: crucible_engine::ContentHash,
     resumed_configuration: crucible_engine::ContentHash,
     evidence: ResumeHandleEvidence,
@@ -393,8 +397,21 @@ async fn drive_resumed_actor_to_report(
     actor_task: tokio::task::JoinHandle<
         Result<crucible_session::SessionRunReport, crucible_session::SessionError>,
     >,
+}
+
+async fn drive_resumed_actor_to_report(
+    plan: &ResumeInvocationPlan,
+    handle: ResumedActorHandle,
     interactive_driver: ResumeInteractiveCommandDriver<'_>,
 ) -> Result<ResumeWorkflowReport, CliError> {
+    let ResumedActorHandle {
+        source_checkpoint,
+        resumed_configuration,
+        evidence,
+        sender,
+        live,
+        actor_task,
+    } = handle;
     let mut acknowledged_commands = Vec::new();
     let mut state_updates = vec![format!("{:?}", live.read().state_kind).to_ascii_lowercase()];
     let mut watch_statuses = Vec::new();

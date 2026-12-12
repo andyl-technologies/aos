@@ -565,15 +565,18 @@ where
     let mut expected_virtual_boundary = None;
 
     let boundary = if matches!(resume_plan.execution_mode, RunExecutionMode::Interactive) {
+        let mut interactive_state = RemoteResumeInteractiveState {
+            command_id: &mut command_id,
+            acknowledged_commands: &mut acknowledged_commands,
+            state_updates: &mut state_updates,
+            watch_statuses: &mut watch_statuses,
+            watch_streams_live_status: resume_plan.watch_streams_live_status,
+        };
         drive_remote_resume_interactive_commands(
             client,
             resumed.session,
             interactive_driver,
-            &mut command_id,
-            &mut acknowledged_commands,
-            &mut state_updates,
-            &mut watch_statuses,
-            resume_plan.watch_streams_live_status,
+            &mut interactive_state,
         )
         .await?;
         let boundary = current_remote_resume_summary(client, resumed.session).await?;
@@ -867,14 +870,17 @@ where
     let mut event_cursor = 0;
     let terminal_event_log_len = u64::try_from(snapshot.event_log_len)
         .map_err(|_| backend_error("remote resume event-log length cannot be represented"))?;
+    let mut stream_state = ControlStreamState {
+        streamed_events: &mut streamed_events,
+        streamed_event_frames: &mut streamed_event_frames,
+        coverage_events: &mut coverage_events,
+        streamed_event_cursor: &mut event_cursor,
+    };
     drain_terminal_event_log(
         &mut event_control,
         terminal_event_log_len,
         VERIFY_BASELINE_PROFILE.event_timeout_ms,
-        &mut streamed_events,
-        &mut streamed_event_frames,
-        &mut coverage_events,
-        &mut event_cursor,
+        &mut stream_state,
     )
     .await?;
     if !matches!(
@@ -987,17 +993,20 @@ pub(super) fn remote_resume_observed_outcome(
     }
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
+/// Mutable command and observation state for interactive remote-resume loops.
+pub(super) struct RemoteResumeInteractiveState<'a> {
+    pub(super) command_id: &'a mut u64,
+    pub(super) acknowledged_commands: &'a mut Vec<SessionCommandKind>,
+    pub(super) state_updates: &'a mut Vec<String>,
+    pub(super) watch_statuses: &'a mut Vec<String>,
+    pub(super) watch_streams_live_status: bool,
+}
+
 pub(super) async fn drive_remote_resume_interactive_commands<C>(
     client: &C,
     session: SessionRef,
     interactive_driver: ResumeInteractiveCommandDriver<'_>,
-    command_id: &mut u64,
-    acknowledged_commands: &mut Vec<SessionCommandKind>,
-    state_updates: &mut Vec<String>,
-    watch_statuses: &mut Vec<String>,
-    watch_streams_live_status: bool,
+    state: &mut RemoteResumeInteractiveState<'_>,
 ) -> Result<(), CliError>
 where
     C: ControlClient + Sync,
@@ -1007,37 +1016,28 @@ where
             for command in commands {
                 if *command == SessionCommandKind::Stop {
                     let boundary = current_remote_resume_summary(client, session).await?;
-                    if watch_streams_live_status {
-                        watch_statuses.push(run_watch_status(&boundary));
+                    if state.watch_streams_live_status {
+                        state.watch_statuses.push(run_watch_status(&boundary));
                     }
                     break;
                 }
                 let boundary = acknowledge_remote_resume_command_kind(
                     client,
                     session,
-                    command_id,
+                    state.command_id,
                     *command,
-                    acknowledged_commands,
-                    state_updates,
+                    state.acknowledged_commands,
+                    state.state_updates,
                 )
                 .await?;
-                if watch_streams_live_status {
-                    watch_statuses.push(run_watch_status(&boundary));
+                if state.watch_streams_live_status {
+                    state.watch_statuses.push(run_watch_status(&boundary));
                 }
             }
             Ok(())
         }
         ResumeInteractiveCommandDriver::Stdin => {
-            drive_remote_resume_interactive_stdin_commands(
-                client,
-                session,
-                command_id,
-                acknowledged_commands,
-                state_updates,
-                watch_statuses,
-                watch_streams_live_status,
-            )
-            .await
+            drive_remote_resume_interactive_stdin_commands(client, session, state).await
         }
     }
 }
@@ -1045,11 +1045,7 @@ where
 pub(super) async fn drive_remote_resume_interactive_stdin_commands<C>(
     client: &C,
     session: SessionRef,
-    command_id: &mut u64,
-    acknowledged_commands: &mut Vec<SessionCommandKind>,
-    state_updates: &mut Vec<String>,
-    watch_statuses: &mut Vec<String>,
-    watch_streams_live_status: bool,
+    state: &mut RemoteResumeInteractiveState<'_>,
 ) -> Result<(), CliError>
 where
     C: ControlClient + Sync,
@@ -1059,27 +1055,17 @@ where
     drive_remote_resume_interactive_command_reader(
         client,
         session,
-        command_id,
-        acknowledged_commands,
-        state_updates,
-        watch_statuses,
-        watch_streams_live_status,
+        state,
         stdin.lock(),
         &mut stdout,
     )
     .await
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn drive_remote_resume_interactive_command_reader<R, W, C>(
     client: &C,
     session: SessionRef,
-    command_id: &mut u64,
-    acknowledged_commands: &mut Vec<SessionCommandKind>,
-    state_updates: &mut Vec<String>,
-    watch_statuses: &mut Vec<String>,
-    watch_streams_live_status: bool,
+    state: &mut RemoteResumeInteractiveState<'_>,
     reader: R,
     writer: &mut W,
 ) -> Result<(), CliError>
@@ -1096,8 +1082,8 @@ where
         cli_stream_command(command)?;
         if command == SessionCommandKind::Stop {
             let boundary = current_remote_resume_summary(client, session).await?;
-            if watch_streams_live_status {
-                watch_statuses.push(run_watch_status(&boundary));
+            if state.watch_streams_live_status {
+                state.watch_statuses.push(run_watch_status(&boundary));
             }
             writeln!(
                 writer,
@@ -1110,14 +1096,14 @@ where
         let boundary = acknowledge_remote_resume_command_kind(
             client,
             session,
-            command_id,
+            state.command_id,
             command,
-            acknowledged_commands,
-            state_updates,
+            state.acknowledged_commands,
+            state.state_updates,
         )
         .await?;
-        if watch_streams_live_status {
-            watch_statuses.push(run_watch_status(&boundary));
+        if state.watch_streams_live_status {
+            state.watch_statuses.push(run_watch_status(&boundary));
         }
         writeln!(
             writer,
