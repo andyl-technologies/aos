@@ -7,7 +7,10 @@
 //! pack, large sources individually), then streams the remote build's
 //! log and status events back to the terminal.
 
+use std::process::Stdio;
+
 use anyhow::{Context, Result, bail};
+use tokio::io::{AsyncRead, AsyncReadExt as _};
 
 use crate::error::CliError;
 use aos_build_client::AosClient;
@@ -249,14 +252,7 @@ pub async fn run_remote_attr(
         let mut large_paths = Vec::new();
 
         for path in &missing {
-            let output = std::process::Command::new("nix-store")
-                .args(["--export", path])
-                .output()
-                .with_context(|| format!("exporting {path}"))?;
-
-            if !output.status.success() {
-                bail!("nix-store --export failed for {path}");
-            }
+            let exported = export_store_path_bounded(path).await?;
 
             let hash = path
                 .rsplit('/')
@@ -265,13 +261,13 @@ pub async fn run_remote_attr(
                 .unwrap_or("unknown")
                 .to_string();
 
-            if path.ends_with(".drv") && output.stdout.len() < PACK_SIZE_LIMIT {
+            if path.ends_with(".drv") && exported.len() < PACK_SIZE_LIMIT {
                 pack_paths.push(aos_nar::pack::PackPath {
                     hash,
-                    nar_data: output.stdout,
+                    nar_data: exported,
                 });
             } else {
-                large_paths.push((hash, output.stdout));
+                large_paths.push((hash, exported));
             }
         }
 
@@ -382,4 +378,122 @@ fn build_all(nix: &NixRunner, printer: &Printer, target: Option<&str>) -> Result
     printer.success(&format!("Built {} packages", paths.len()));
 
     Ok(())
+}
+
+/// Maximum bytes captured from a single `nix-store --export` stream (512 MiB).
+const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
+
+/// Maximum stderr diagnostic bytes retained from a failing `nix-store --export`.
+const MAX_EXPORT_STDERR_BYTES: usize = 64 * 1024;
+
+/// Exports one Nix store path asynchronously with bounded stdout and stderr
+/// capture so an unexpectedly huge export cannot exhaust memory and the Tokio
+/// runtime worker is never blocked on subprocess I/O.
+async fn export_store_path_bounded(path: &str) -> Result<Vec<u8>> {
+    let mut child = tokio::process::Command::new("nix-store")
+        .args(["--export", path])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("spawning nix-store --export for {path}"))?;
+
+    let stdout = child
+        .stdout
+        .take()
+        .context("nix-store --export child missing stdout pipe")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("nix-store --export child missing stderr pipe")?;
+
+    let capture = tokio::try_join!(
+        read_bounded_strict(stdout, MAX_EXPORT_BYTES),
+        read_bounded_draining(stderr, MAX_EXPORT_STDERR_BYTES),
+    );
+    let (stdout_bytes, stderr_bytes) = match capture {
+        Ok(pair) => pair,
+        Err(err) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err(err).with_context(|| format!("exporting {path}"));
+        }
+    };
+
+    let status = child
+        .wait()
+        .await
+        .with_context(|| format!("waiting for nix-store --export for {path}"))?;
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        let detail = stderr_text.trim();
+        if detail.is_empty() {
+            bail!("nix-store --export failed for {path} ({status})");
+        }
+        bail!("nix-store --export failed for {path} ({status}): {detail}");
+    }
+
+    Ok(stdout_bytes)
+}
+
+/// Reads an async stream into memory, failing closed if it exceeds `limit` bytes.
+async fn read_bounded_strict<R: AsyncRead + Unpin>(mut reader: R, limit: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 8192];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            return Ok(out);
+        }
+        let next_len = out
+            .len()
+            .checked_add(count)
+            .context("subprocess output size overflow")?;
+        if next_len > limit {
+            bail!("subprocess output exceeded {limit}-byte limit");
+        }
+        out.extend_from_slice(&chunk[..count]);
+    }
+}
+
+/// Reads up to `limit` bytes from an async stream and drains any remainder so
+/// the writer never stalls on a full OS pipe.
+async fn read_bounded_draining<R: AsyncRead + Unpin>(
+    mut reader: R,
+    limit: usize,
+) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let count = reader.read(&mut chunk).await?;
+        if count == 0 {
+            return Ok(out);
+        }
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            out.extend_from_slice(&chunk[..count.min(remaining)]);
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_bounded_strict_accepts_exact_limit_and_rejects_overflow() {
+        let exact = read_bounded_strict(&b"abcd"[..], 4).await.unwrap();
+        assert_eq!(exact, b"abcd");
+
+        let err = read_bounded_strict(&b"abcde"[..], 4).await.unwrap_err();
+        assert!(err.to_string().contains("4-byte limit"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn read_bounded_draining_caps_retained_bytes_and_drains_tail() {
+        let retained = read_bounded_draining(&b"hello world"[..], 5).await.unwrap();
+        assert_eq!(retained, b"hello");
+    }
 }

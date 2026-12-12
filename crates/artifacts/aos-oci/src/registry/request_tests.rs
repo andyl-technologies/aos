@@ -5,6 +5,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aos_http::test_server::{CapturedRequest, TestHttpServer, TestResponse};
 use axum::Router;
 use axum::body::Bytes;
 use axum::http::header::CONTENT_LENGTH;
@@ -12,7 +13,7 @@ use axum::http::{HeaderMap, StatusCode, Version};
 use axum::routing::post;
 use reqwest::Method;
 use reqwest::redirect::Policy;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
 
@@ -62,9 +63,15 @@ async fn bodyless_head_recovers_once_after_consumed_request_reset() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
-    assert!(requests[0].starts_with("HEAD /v2/aos/blobs/sha256:fixture?probe=1 HTTP/1.1\r\n"));
-    assert!(requests[0].contains("authorization: Bearer fixture-token\r\n"));
-    assert!(requests[0].contains("x-fixture-probe: exact-value\r\n"));
+    assert_eq!(
+        requests[0].request_line(),
+        "HEAD /v2/aos/blobs/sha256:fixture?probe=1 HTTP/1.1"
+    );
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer fixture-token")
+    );
+    assert_eq!(requests[0].header("x-fixture-probe"), Some("exact-value"));
 }
 
 #[tokio::test]
@@ -149,7 +156,10 @@ async fn head_transport_retry_preserves_token_across_concurrent_cache_refresh() 
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
-    assert!(requests[1].contains("authorization: Bearer original-token\r\n"));
+    assert_eq!(
+        requests[1].header("authorization"),
+        Some("Bearer original-token")
+    );
 }
 
 #[tokio::test]
@@ -174,8 +184,11 @@ async fn reset_after_provider_effect_post_is_not_retried() {
     assert!(result.is_err());
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].starts_with("POST /v2/aos/blobs/uploads/ HTTP/1.1\r\n"));
-    assert!(requests[0].ends_with("\r\n\r\nprovider-effect"));
+    assert_eq!(
+        requests[0].request_line(),
+        "POST /v2/aos/blobs/uploads/ HTTP/1.1"
+    );
+    assert_eq!(requests[0].body, b"provider-effect");
 }
 
 #[tokio::test]
@@ -200,7 +213,7 @@ async fn head_with_a_request_body_is_not_retried() {
     assert!(result.is_err());
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].ends_with("\r\n\r\nrequest-body"));
+    assert_eq!(requests[0].body, b"request-body");
 }
 
 #[tokio::test]
@@ -238,22 +251,22 @@ async fn immutable_manifest_read_recovers_before_one_exact_put() {
     let requests = server.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0], requests[1]);
-    assert!(requests[0].starts_with("HEAD /v2/aos/manifests/sha256:"));
-    assert!(requests[2].starts_with("PUT /v2/aos/manifests/sha256:"));
-    assert!(requests[2].ends_with("\r\n\r\n{\"schemaVersion\":2}"));
+    assert_eq!(requests[0].method, "HEAD");
+    assert!(requests[0].target.starts_with("/v2/aos/manifests/sha256:"));
+    assert_eq!(requests[2].method, "PUT");
+    assert!(requests[2].target.starts_with("/v2/aos/manifests/sha256:"));
+    assert_eq!(requests[2].body, br#"{"schemaVersion":2}"#);
 }
 
 #[tokio::test]
 async fn immutable_manifest_reuses_only_an_exact_head_projection() {
     let digest = aos_oci_types::Sha256Digest::digest(FIXTURE_MANIFEST);
-    let server = FaultServer::start(|_| {
-        vec![Reply::Head {
-            status: 200,
-            headers: format!(
-                "Docker-Content-Digest: {digest}\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\n"
-            ),
-            length: FIXTURE_MANIFEST.len(),
-        }]
+    let server = FaultServer::start(move |_| {
+        vec![Reply::Response(
+            TestResponse::head_status(200, "Fixture", FIXTURE_MANIFEST.len())
+                .with_header("Docker-Content-Digest", digest.to_string())
+                .with_header("Content-Type", "application/vnd.oci.image.manifest.v1+json"),
+        )]
     })
     .await;
 
@@ -262,20 +275,18 @@ async fn immutable_manifest_reuses_only_an_exact_head_projection() {
         .expect("exact manifest already present");
 
     assert_eq!(server.requests().len(), 1);
-    assert!(server.requests()[0].starts_with("HEAD "));
+    assert_eq!(server.requests()[0].method, "HEAD");
 }
 
 #[tokio::test]
 async fn immutable_manifest_rejects_a_changed_head_digest() {
     let digest = aos_oci_types::Sha256Digest::digest(b"different manifest");
-    let server = FaultServer::start(|_| {
-        vec![Reply::Head {
-            status: 200,
-            headers: format!(
-                "Docker-Content-Digest: {digest}\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\n"
-            ),
-            length: FIXTURE_MANIFEST.len(),
-        }]
+    let server = FaultServer::start(move |_| {
+        vec![Reply::Response(
+            TestResponse::head_status(200, "Fixture", FIXTURE_MANIFEST.len())
+                .with_header("Docker-Content-Digest", digest.to_string())
+                .with_header("Content-Type", "application/vnd.oci.image.manifest.v1+json"),
+        )]
     })
     .await;
 
@@ -303,8 +314,8 @@ async fn immutable_manifest_unknown_put_is_not_replayed() {
     assert!(error.downcast_ref::<reqwest::Error>().is_some());
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
-    assert!(requests[0].starts_with("HEAD "));
-    assert!(requests[1].starts_with("PUT "));
+    assert_eq!(requests[0].method, "HEAD");
+    assert_eq!(requests[1].method, "PUT");
 }
 
 #[tokio::test]
@@ -317,7 +328,8 @@ async fn manifest_tag_keeps_its_original_put() {
 
     let requests = server.requests();
     assert_eq!(requests.len(), 1);
-    assert!(requests[0].starts_with("PUT /v2/aos/manifests/latest "));
+    assert_eq!(requests[0].method, "PUT");
+    assert_eq!(requests[0].target, "/v2/aos/manifests/latest");
 }
 
 const FIXTURE_MANIFEST: &[u8] = b"{\"schemaVersion\":2}";
@@ -382,21 +394,23 @@ async fn head_cancelled_while_waiting_for_response_is_not_retried() {
 
 #[tokio::test]
 async fn head_transport_retry_budget_survives_authentication_exchange() {
-    let server = FaultServer::start(|origin| vec![
-        Reply::Reset,
-        Reply::Http {
-            status: 401,
-            headers: format!("WWW-Authenticate: Bearer realm=\"{origin}token\",service=\"fixture\",scope=\"repository:aos:pull\"\r\n"),
-            body: String::new(),
-        },
-        Reply::Http {
-            status: 200,
-            headers: "Content-Type: application/json\r\n".into(),
-            body: r#"{"token":"fixture-authorized-token"}"#.into(),
-        },
-        Reply::Reset,
-        Reply::status(200),
-    ]).await;
+    let server = FaultServer::start(|origin| {
+        vec![
+            Reply::Reset,
+            Reply::Response(
+                TestResponse::status(401, "Fixture", Vec::new()).with_header(
+                    "WWW-Authenticate",
+                    format!(
+                        "Bearer realm=\"{origin}token\",service=\"fixture\",scope=\"repository:aos:pull\""
+                    ),
+                ),
+            ),
+            token_reply(),
+            Reply::Reset,
+            Reply::status(200),
+        ]
+    })
+    .await;
     let client = server.client();
 
     let result = tokio::time::timeout(
@@ -416,9 +430,14 @@ async fn head_transport_retry_budget_survives_authentication_exchange() {
     assert!(result.is_err());
     let requests = server.requests();
     assert_eq!(requests.len(), 4);
-    assert!(requests[2].starts_with("GET /token?"));
-    assert!(requests[3].starts_with("HEAD /v2/"));
-    assert!(requests[3].contains("authorization: Bearer fixture-authorized-token\r\n"));
+    assert_eq!(requests[2].method, "GET");
+    assert!(requests[2].target.starts_with("/token?"));
+    assert_eq!(requests[3].method, "HEAD");
+    assert!(requests[3].target.starts_with("/v2/"));
+    assert_eq!(
+        requests[3].header("authorization"),
+        Some("Bearer fixture-authorized-token")
+    );
 }
 
 #[tokio::test]
@@ -464,8 +483,12 @@ async fn bearer_token_get_recovers_once_with_identical_request() {
     let requests = server.requests();
     assert_eq!(requests.len(), 2);
     assert_eq!(requests[0], requests[1]);
-    assert!(requests[0].starts_with("GET /token?"));
-    assert!(requests[0].contains("authorization: Bearer fixture-seed\r\n"));
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].target.starts_with("/token?"));
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer fixture-seed")
+    );
 }
 
 #[tokio::test]
@@ -537,7 +560,7 @@ async fn bearer_token_get_bounds_resets_during_https_establishment() {
     assert!(
         requests
             .iter()
-            .all(|r| r.starts_with("CONNECT fixture.invalid:443 HTTP/1.1\r\n"))
+            .all(|r| r.request_line() == "CONNECT fixture.invalid:443 HTTP/1.1")
     );
 }
 
@@ -580,139 +603,79 @@ fn token_challenge(origin: &str) -> String {
 }
 
 fn token_reply() -> Reply {
-    Reply::Http {
-        status: 200,
-        headers: "Content-Type: application/json\r\n".into(),
-        body: r#"{"token":"fixture-authorized-token"}"#.into(),
-    }
+    Reply::Response(
+        TestResponse::status(200, "Fixture", br#"{"token":"fixture-authorized-token"}"#)
+            .with_header("Content-Type", "application/json"),
+    )
 }
 
 enum Reply {
     Reset,
     ResetAfter(Box<dyn FnOnce() + Send>),
     Hold(tokio::sync::oneshot::Sender<()>),
-    Head {
-        status: u16,
-        headers: String,
-        length: usize,
-    },
-    Http {
-        status: u16,
-        headers: String,
-        body: String,
-    },
+    Response(TestResponse),
 }
 
 impl Reply {
     fn status(status: u16) -> Self {
-        Self::Http {
-            status,
-            headers: String::new(),
-            body: String::new(),
-        }
+        Self::Response(TestResponse::status(status, "Fixture", Vec::new()))
     }
 }
 
 struct FaultServer {
     origin: String,
-    requests: Arc<Mutex<Vec<String>>>,
-    task: tokio::task::JoinHandle<()>,
+    requests: Arc<Mutex<Vec<CapturedRequest>>>,
+    _server: TestHttpServer,
 }
 
 impl FaultServer {
     async fn start(replies: impl FnOnce(&str) -> Vec<Reply>) -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("listener");
-        let origin = format!(
-            "http://{}/",
-            listener.local_addr().expect("listener address")
-        );
-        let replies = replies(&origin);
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = Arc::clone(&requests);
-        let task = tokio::spawn(async move {
-            for reply in replies {
-                let (mut stream, _) = listener.accept().await.expect("accepted connection");
-                let mut request = Vec::new();
-                let mut buffer = [0; 4096];
-                loop {
-                    let count = stream.read(&mut buffer).await.expect("request bytes");
-                    assert_ne!(count, 0, "client closed before complete request");
-                    request.extend_from_slice(&buffer[..count]);
-                    assert!(request.len() < 65536, "bounded fixture request");
-                    if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
-                        let headers = std::str::from_utf8(&request[..end]).expect("HTTP headers");
-                        let length = headers
-                            .lines()
-                            .find_map(|line| {
-                                let (name, value) = line.split_once(':')?;
-                                name.eq_ignore_ascii_case("content-length")
-                                    .then(|| value.trim().parse::<usize>().expect("body length"))
-                            })
-                            .unwrap_or(0);
-                        if request.len() >= end + 4 + length {
-                            break;
+
+        let server = TestHttpServer::serve_scripted(
+            move |addr| {
+                let origin = format!("http://{addr}/");
+                replies(&origin)
+            },
+            move |reply, request, mut stream| {
+                let observed = Arc::clone(&observed);
+                async move {
+                    observed.lock().expect("request observations").push(request);
+
+                    match reply {
+                        Reply::Reset => {
+                            // Reset only after consuming the whole request, so the
+                            // failure cannot be mistaken for an undispatched send.
+                            rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO))
+                                .expect("reset linger");
+                        }
+                        Reply::ResetAfter(before) => {
+                            before();
+                            rustix::net::sockopt::set_socket_linger(&stream, Some(Duration::ZERO))
+                                .expect("reset linger");
+                        }
+                        Reply::Hold(consumed) => {
+                            consumed.send(()).expect("consumed request observer");
+                            std::future::pending::<()>().await;
+                        }
+                        Reply::Response(response) => {
+                            let wire = response.into_bytes();
+                            stream.write_all(&wire).await.expect("response bytes");
+                            let _ = stream.shutdown().await;
                         }
                     }
                 }
-                observed
-                    .lock()
-                    .expect("request observations")
-                    .push(String::from_utf8(request).expect("fixture request"));
+            },
+        )
+        .await
+        .expect("fault server");
 
-                match reply {
-                    Reply::Reset => {
-                        // Reset only after consuming the whole request, so the
-                        // failure cannot be mistaken for an undispatched send.
-                        #[allow(deprecated)]
-                        stream
-                            .set_linger(Some(Duration::ZERO))
-                            .expect("reset linger");
-                    }
-                    Reply::ResetAfter(before) => {
-                        before();
-                        #[allow(deprecated)]
-                        stream
-                            .set_linger(Some(Duration::ZERO))
-                            .expect("reset linger");
-                    }
-                    Reply::Hold(consumed) => {
-                        consumed.send(()).expect("consumed request observer");
-                        std::future::pending::<()>().await;
-                    }
-                    Reply::Head {
-                        status,
-                        headers,
-                        length,
-                    } => {
-                        let response = format!(
-                            "HTTP/1.1 {status} Fixture\r\nContent-Length: {length}\r\nConnection: close\r\n{headers}\r\n"
-                        );
-                        stream
-                            .write_all(response.as_bytes())
-                            .await
-                            .expect("HEAD response bytes");
-                    }
-                    Reply::Http {
-                        status,
-                        headers,
-                        body,
-                    } => {
-                        let response = format!(
-                            "HTTP/1.1 {status} Fixture\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n{body}",
-                            body.len()
-                        );
-                        stream
-                            .write_all(response.as_bytes())
-                            .await
-                            .expect("response bytes");
-                    }
-                }
-            }
-        });
+        let origin = format!("{}/", server.base_url());
         Self {
             origin,
             requests,
-            task,
+            _server: server,
         }
     }
 
@@ -735,14 +698,8 @@ impl FaultServer {
         client
     }
 
-    fn requests(&self) -> Vec<String> {
+    fn requests(&self) -> Vec<CapturedRequest> {
         self.requests.lock().expect("request observations").clone()
-    }
-}
-
-impl Drop for FaultServer {
-    fn drop(&mut self) {
-        self.task.abort();
     }
 }
 

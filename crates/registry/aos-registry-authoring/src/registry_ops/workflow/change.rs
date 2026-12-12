@@ -143,7 +143,7 @@ async fn change_list(config: &ApmConfig, registry: Option<&str>, printer: &Print
     for change in &changes {
         printer.plain(&format!(
             "{}  {}  {}",
-            &change.commit[..change.commit.len().min(12)],
+            short_commit(&change.commit),
             change.id,
             change.summary
         ));
@@ -271,7 +271,27 @@ async fn change_merge(
     }
     printer.info(&format!(
         "Promoted change request {id} as {} on {branch} (pushed).",
-        &new_commit[..new_commit.len().min(12)]
+        short_commit(&new_commit)
     ));
     Ok(())
+}
+
+fn short_commit(commit: &str) -> &str {
+    aos_core::text::truncate_chars(commit, 12)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::short_commit;
+
+    #[test]
+    fn short_commit_truncates_multibyte_utf8_without_panicking() {
+        // 11 ASCII bytes followed by a multi-byte UTF-8 character straddling byte 12.
+        let multibyte = "12345678901éabcdef";
+        assert_eq!(short_commit(multibyte), "12345678901é");
+
+        let emoji = "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀";
+        assert_eq!(short_commit(emoji), "🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀");
+        assert_eq!(short_commit("short"), "short");
+    }
 }

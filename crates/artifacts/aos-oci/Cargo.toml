@@ -49,9 +49,11 @@ url = { workspace = true }
 zeroize = { workspace = true }
 
 [dev-dependencies]
+aos-http = { workspace = true, features = ["test-support"] }
 axum = { workspace = true, features = ["http2"] }
 ed25519-dalek = { workspace = true }
 flate2 = { workspace = true }
 reqwest = { workspace = true, features = ["http2"] }
+rustix = { workspace = true, features = ["net"] }
 tar = { workspace = true }
 zstd = { workspace = true }

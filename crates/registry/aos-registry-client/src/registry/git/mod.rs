@@ -160,18 +160,86 @@ pub async fn sync_git_with_continuity(
     observer: &dyn TransferObserver,
     continuity: SyncContinuity<'_>,
 ) -> Result<SyncResult> {
-    let GitSyncDirectories {
-        cache_dir,
-        registries_dir,
-        trusted_keys_dirs,
-    } = directories;
-    let git_url = normalize_git_url(&config.url);
-    let repo_dir = cache_dir.join(&config.name).join("repo.git");
     let progress = observer.transfer(&format!("Updating registry '{}'", config.name), 0);
 
-    // Ensure repo; assemble the trusted key set.
+    let mut prepared =
+        prepare_sync_context(config, tracking_mode, &directories, state, &progress).await?;
+
+    let roster_step =
+        fetch_and_verify_roster(config, &mut prepared, state, &continuity, &progress).await?;
+
+    let release_step = resolve_and_verify_release(
+        config,
+        &mut prepared,
+        &roster_step,
+        state,
+        &continuity,
+        observer,
+        &progress,
+    )
+    .await?;
+
+    install_catalog_and_update_state(
+        config,
+        &directories,
+        &mut prepared,
+        VerifiedSyncCommit {
+            roster: roster_step,
+            release: release_step,
+        },
+        state,
+        observer,
+        &progress,
+    )
+    .await
+}
+
+struct VerifiedSyncCommit {
+    roster: VerifiedRosterStep,
+    release: VerifiedReleaseStep,
+}
+
+struct PreparedSync {
+    git_url: String,
+    repo_dir: PathBuf,
+    key_store: KeyStore,
+    enforcing: bool,
+    trusted_keys: Vec<String>,
+    client: reqwest::Client,
+    implicit_default: bool,
+    tracking_mode: TrackingMode,
+    previous_selected_commit: Option<String>,
+    previous_floor: Option<String>,
+    retained_before: Vec<semver::Version>,
+    verified_objects: repo::VerifiedObjectGraph,
+}
+
+struct VerifiedRosterStep {
+    pre_resolved_head: Option<ResolvedHead>,
+    roster_commit: String,
+    post_pin_trusted_keys: Vec<String>,
+    pending_roster: Option<keys::KeysToml>,
+}
+
+struct VerifiedReleaseStep {
+    new_commit: String,
+    record_successful_freshness: bool,
+    release_trust: Option<crate::registry::ReleaseTrustReceipt>,
+    verified_tuf: Option<aos_registry_format::tuf::VerifiedMetadata>,
+}
+
+async fn prepare_sync_context(
+    config: &RegistryConfig,
+    tracking_mode: &TrackingMode,
+    directories: &GitSyncDirectories<'_>,
+    state: &RegistryState,
+    progress: &aos_transfer::progress::TransferProgress,
+) -> Result<PreparedSync> {
+    let git_url = normalize_git_url(&config.url);
+    let repo_dir = directories.cache_dir.join(&config.name).join("repo.git");
+
     progress.activity_phase("Preparing registry update");
-    let key_store = KeyStore::new(trusted_keys_dirs.to_vec());
+    let key_store = KeyStore::new(directories.trusted_keys_dirs.to_vec());
     let enforcing = signing_enforced(config);
     let trusted_keys = assemble_trusted_set(&key_store, config)?;
     if enforcing && trusted_keys.is_empty() {
@@ -180,11 +248,13 @@ pub async fn sync_git_with_continuity(
         }
         .into());
     }
+
     let client = aos_transfer::http_client::default_client()?;
     if is_plain_http_url(&config.url) {
         preflight_git_native_http_origin(&client, &git_url).await?;
     }
     ensure_repo(&repo_dir, &git_url).await?;
+
     // HEAD identifies a channel; its frontier commit supplies trust metadata,
     // while package contents are selected only by the signed partition chain.
     let implicit_default = matches!(tracking_mode, TrackingMode::Default);
@@ -201,7 +271,7 @@ pub async fn sync_git_with_continuity(
     } else {
         tracking_mode.clone()
     };
-    let tracking_mode = &effective_tracking;
+
     let previous_selected_commit = state.last_commit.clone();
     let previous_floor = state.floor.clone();
     let mut retained_before = fetch::parse_retained(&state.retained)?;
@@ -214,20 +284,42 @@ pub async fn sync_git_with_continuity(
     }
 
     // Reuse prior graph checks only when all object database bytes still match.
-    let mut verified_objects = repo::VerifiedObjectGraph::load(&repo_dir).await;
+    let verified_objects = repo::VerifiedObjectGraph::load(&repo_dir).await;
 
-    // Fetch refs.
+    Ok(PreparedSync {
+        git_url,
+        repo_dir,
+        key_store,
+        enforcing,
+        trusted_keys,
+        client,
+        implicit_default,
+        tracking_mode: effective_tracking,
+        previous_selected_commit,
+        previous_floor,
+        retained_before,
+        verified_objects,
+    })
+}
+
+async fn fetch_and_verify_roster(
+    config: &RegistryConfig,
+    prepared: &mut PreparedSync,
+    state: &RegistryState,
+    continuity: &SyncContinuity<'_>,
+    progress: &aos_transfer::progress::TransferProgress,
+) -> Result<VerifiedRosterStep> {
     progress.phase("Fetching registry objects");
-    let fetch_roster_head = enforcing && uses_remote_head_roster(tracking_mode);
-    let fetched_roster_head = if matches!(tracking_mode, TrackingMode::Channel(_)) {
+    let fetch_roster_head = prepared.enforcing && uses_remote_head_roster(&prepared.tracking_mode);
+    let fetched_roster_head = if matches!(prepared.tracking_mode, TrackingMode::Channel(_)) {
         match fetch_refs(
-            &repo_dir,
-            &git_url,
-            tracking_mode,
+            &prepared.repo_dir,
+            &prepared.git_url,
+            &prepared.tracking_mode,
             fetch_roster_head,
-            &progress,
-            &mut verified_objects,
-            &client,
+            progress,
+            &mut prepared.verified_objects,
+            &prepared.client,
         )
         .await
         {
@@ -243,23 +335,26 @@ pub async fn sync_git_with_continuity(
         }
     } else {
         fetch_refs(
-            &repo_dir,
-            &git_url,
-            tracking_mode,
+            &prepared.repo_dir,
+            &prepared.git_url,
+            &prepared.tracking_mode,
             fetch_roster_head,
-            &progress,
-            &mut verified_objects,
-            &client,
+            progress,
+            &mut prepared.verified_objects,
+            &prepared.client,
         )
         .await?
     };
 
     progress.activity_phase("Verifying registry trust");
-    let channel_roster_head = if let TrackingMode::Channel(channel_name) = tracking_mode {
+    let channel_roster_head = if let TrackingMode::Channel(channel_name) = &prepared.tracking_mode {
         if !fetched_roster_head {
             Some(
-                resolve_ref_to_commit(&repo_dir, &format!("refs/remotes/origin/{channel_name}"))
-                    .await?,
+                resolve_ref_to_commit(
+                    &prepared.repo_dir,
+                    &format!("refs/remotes/origin/{channel_name}"),
+                )
+                .await?,
             )
         } else {
             None
@@ -272,13 +367,13 @@ pub async fn sync_git_with_continuity(
     // release. Tag, version, and channel tracking may keep package contents
     // pinned to an old release while trust metadata continues to advance on
     // the registry head.
-    let pre_resolved_head = if matches!(tracking_mode, TrackingMode::Channel(_)) {
+    let pre_resolved_head = if matches!(prepared.tracking_mode, TrackingMode::Channel(_)) {
         None
     } else {
-        Some(resolve_fetch_head(&repo_dir, tracking_mode).await?)
+        Some(resolve_fetch_head(&prepared.repo_dir, &prepared.tracking_mode).await?)
     };
     let roster_commit = if fetched_roster_head {
-        resolve_origin_head(&repo_dir).await?
+        resolve_origin_head(&prepared.repo_dir).await?
     } else if let Some(commit) = channel_roster_head {
         commit
     } else {
@@ -291,37 +386,53 @@ pub async fn sync_git_with_continuity(
     // Pin the verified roster. The roster cursor has its own
     // anti-rollback state because selected release commits can remain fixed
     // under tag/version/channel tracking.
-    let mut post_pin_trusted_keys = trusted_keys.clone();
+    let mut post_pin_trusted_keys = prepared.trusted_keys.clone();
     let mut pending_roster = None;
-    if enforcing {
-        verify_head_commit(&repo_dir, &roster_commit, &trusted_keys)?;
+    if prepared.enforcing {
+        verify_head_commit(&prepared.repo_dir, &roster_commit, &prepared.trusted_keys)?;
         let previous_roster_commit = state
             .last_roster_commit
             .as_ref()
             .or(state.last_commit.as_ref());
         if let Some(old_commit) = previous_roster_commit {
-            enforce_fast_forward(&repo_dir, old_commit, &roster_commit).await?;
+            enforce_fast_forward(&prepared.repo_dir, old_commit, &roster_commit).await?;
         }
         if let Some(anchor) = continuity.roster {
-            enforce_fast_forward(&repo_dir, anchor, &roster_commit).await?;
+            enforce_fast_forward(&prepared.repo_dir, anchor, &roster_commit).await?;
         }
-        let roster = load_verified_roster(config, &repo_dir, &roster_commit)?;
+        let roster = load_verified_roster(config, &prepared.repo_dir, &roster_commit)?;
         post_pin_trusted_keys = trusted_keys_from_roster(config, &roster)?;
         pending_roster = Some(roster);
     }
 
-    // Determine the selected release commit.
+    Ok(VerifiedRosterStep {
+        pre_resolved_head,
+        roster_commit,
+        post_pin_trusted_keys,
+        pending_roster,
+    })
+}
+
+async fn resolve_and_verify_release(
+    config: &RegistryConfig,
+    prepared: &mut PreparedSync,
+    roster_step: &VerifiedRosterStep,
+    state: &mut RegistryState,
+    continuity: &SyncContinuity<'_>,
+    observer: &dyn TransferObserver,
+    progress: &aos_transfer::progress::TransferProgress,
+) -> Result<VerifiedReleaseStep> {
     let mut record_successful_freshness = true;
-    let resolved_head = if let TrackingMode::Channel(channel_name) = tracking_mode {
+    let resolved_head = if let TrackingMode::Channel(channel_name) = &prepared.tracking_mode {
         progress.activity_phase("Resolving signed release channel");
         match resolve_channel_head(
             config,
-            &git_url,
+            &prepared.git_url,
             channel_name,
-            &repo_dir,
-            &post_pin_trusted_keys,
+            &prepared.repo_dir,
+            &roster_step.post_pin_trusted_keys,
             state,
-            &client,
+            &prepared.client,
         )
         .await
         {
@@ -329,7 +440,7 @@ pub async fn sync_git_with_continuity(
                 record_successful_freshness = channel_success_freshness_at(
                     config,
                     state,
-                    previous_floor.as_deref(),
+                    prepared.previous_floor.as_deref(),
                     &resolved.semver,
                     unix_now_secs(),
                 )?;
@@ -345,17 +456,20 @@ pub async fn sync_git_with_continuity(
             }
         }
     } else {
-        let Some(resolved) = pre_resolved_head else {
+        let Some(resolved) = roster_step.pre_resolved_head.as_ref() else {
             bail!("internal error: non-channel tracking did not resolve before roster pinning");
         };
-        resolved
+        ResolvedHead {
+            commit: resolved.commit.clone(),
+            release_tag: resolved.release_tag.clone(),
+        }
     };
     let ResolvedHead {
         commit: new_commit,
         release_tag,
     } = resolved_head;
 
-    if matches!(tracking_mode, TrackingMode::Channel(_)) {
+    if matches!(prepared.tracking_mode, TrackingMode::Channel(_)) {
         let target = state
             .floor
             .as_deref()
@@ -363,18 +477,19 @@ pub async fn sync_git_with_continuity(
         let target = semver::Version::parse(target)
             .with_context(|| format!("parsing resolved channel release {target}"))?;
         let release_ref = format!("refs/tags/{target}");
-        if !verified_objects
+        if !prepared
+            .verified_objects
             .missing_objects(&[release_ref])
             .await?
             .is_empty()
         {
             fetch::resolve_objects_with_progress(
-                &repo_dir,
-                &git_url,
+                &prepared.repo_dir,
+                &prepared.git_url,
                 &target,
-                &retained_before,
+                &prepared.retained_before,
                 observer,
-                Some(&progress),
+                Some(progress),
             )
             .await?;
         }
@@ -386,24 +501,22 @@ pub async fn sync_git_with_continuity(
     // the roster commit, the pre-pin signature check above is the continuity
     // check that authorizes the roster update; otherwise releases are checked
     // against the freshly pinned roster.
-    if enforcing {
-        let selected_trusted_keys = if new_commit == roster_commit {
-            &trusted_keys
+    if prepared.enforcing {
+        let selected_trusted_keys = if new_commit == roster_step.roster_commit {
+            &prepared.trusted_keys
         } else {
-            &post_pin_trusted_keys
+            &roster_step.post_pin_trusted_keys
         };
-        verify_head_commit(&repo_dir, &new_commit, selected_trusted_keys)?;
+        verify_head_commit(&prepared.repo_dir, &new_commit, selected_trusted_keys)?;
     }
 
-    // Enforce selected-release fast-forward.
+    // Enforce selected-release fast-forward and continuity anchors.
     if let Some(ref old_commit) = state.last_commit {
-        enforce_fast_forward(&repo_dir, old_commit, &new_commit).await?;
+        enforce_fast_forward(&prepared.repo_dir, old_commit, &new_commit).await?;
     }
-
     if let Some(anchor) = continuity.selected {
-        enforce_fast_forward(&repo_dir, anchor, &new_commit).await?;
+        enforce_fast_forward(&prepared.repo_dir, anchor, &new_commit).await?;
     }
-
     if let Some(anchor) = continuity.exact_selected {
         ensure!(
             anchor == new_commit,
@@ -411,14 +524,18 @@ pub async fn sync_git_with_continuity(
         );
     }
 
-    let release_trust = if enforcing {
+    let release_trust = if prepared.enforcing {
         if let Some(release_tag) = release_tag.as_deref() {
-            verify_release_tag(&repo_dir, release_tag, &post_pin_trusted_keys)?;
+            verify_release_tag(
+                &prepared.repo_dir,
+                release_tag,
+                &roster_step.post_pin_trusted_keys,
+            )?;
             let tag_signer_key = verified_release_tag_signer(
-                &repo_dir,
+                &prepared.repo_dir,
                 release_tag,
                 &config.name,
-                &post_pin_trusted_keys,
+                &roster_step.post_pin_trusted_keys,
             )?;
             Some(crate::registry::ReleaseTrustReceipt {
                 schema: "aos.registry-release-trust/v1".to_string(),
@@ -434,16 +551,16 @@ pub async fn sync_git_with_continuity(
         None
     };
 
-    let verified_tuf = if enforcing {
-        let enforce_tuf_expiry = !tracking_mode_is_immutable_pin(tracking_mode);
+    let verified_tuf = if prepared.enforcing {
+        let enforce_tuf_expiry = !tracking_mode_is_immutable_pin(&prepared.tracking_mode);
         tuf::verify_commit_metadata(&tuf::CommitMetadataVerification {
-            repo_dir: &repo_dir,
+            repo_dir: &prepared.repo_dir,
             registry: &config.name,
             commit: &new_commit,
             previous_commit: continuity
                 .tuf_previous
-                .or(previous_selected_commit.as_deref()),
-            trusted_keys: &post_pin_trusted_keys,
+                .or(prepared.previous_selected_commit.as_deref()),
+            trusted_keys: &roster_step.post_pin_trusted_keys,
             state,
             now_secs: unix_now_secs(),
             enforce_expiry: enforce_tuf_expiry,
@@ -452,9 +569,37 @@ pub async fn sync_git_with_continuity(
         None
     };
 
+    Ok(VerifiedReleaseStep {
+        new_commit,
+        record_successful_freshness,
+        release_trust,
+        verified_tuf,
+    })
+}
+
+async fn install_catalog_and_update_state(
+    config: &RegistryConfig,
+    directories: &GitSyncDirectories<'_>,
+    prepared: &mut PreparedSync,
+    verified: VerifiedSyncCommit,
+    state: &mut RegistryState,
+    observer: &dyn TransferObserver,
+    progress: &aos_transfer::progress::TransferProgress,
+) -> Result<SyncResult> {
+    let VerifiedSyncCommit {
+        roster: roster_step,
+        release:
+            VerifiedReleaseStep {
+                new_commit,
+                record_successful_freshness,
+                release_trust,
+                verified_tuf,
+            },
+    } = verified;
+
     // Extract authenticated tree files used by consumers.
     progress.activity_phase("Installing registry catalog");
-    let registry_cache_dir = cache_dir.join(&config.name);
+    let registry_cache_dir = directories.cache_dir.join(&config.name);
     let packages_dir = registry_cache_dir.join("packages");
     let old_packages = count_toml_files(&packages_dir).await;
     let release_trust_path = registry_cache_dir.join(crate::registry::RELEASE_TRUST_RECEIPT);
@@ -462,10 +607,21 @@ pub async fn sync_git_with_continuity(
     // previous one before replacing any member. A failed or interrupted
     // extraction must never leave old release identity beside new bytes.
     remove_release_trust_receipt(&release_trust_path)?;
-    extract_packages(&repo_dir, &new_commit, &packages_dir).await?;
-    extract_store(&repo_dir, &new_commit, &registry_cache_dir.join("store")).await?;
-    extract_provenance(&repo_dir, &new_commit, &packages_dir, &registry_cache_dir).await?;
-    extract_registry_cache_trust(&repo_dir, &new_commit, &registry_cache_dir).await?;
+    extract_packages(&prepared.repo_dir, &new_commit, &packages_dir).await?;
+    extract_store(
+        &prepared.repo_dir,
+        &new_commit,
+        &registry_cache_dir.join("store"),
+    )
+    .await?;
+    extract_provenance(
+        &prepared.repo_dir,
+        &new_commit,
+        &packages_dir,
+        &registry_cache_dir,
+    )
+    .await?;
+    extract_registry_cache_trust(&prepared.repo_dir, &new_commit, &registry_cache_dir).await?;
     if let Some(receipt) = release_trust {
         write_release_trust_receipt(
             &release_trust_path,
@@ -474,32 +630,20 @@ pub async fn sync_git_with_continuity(
     }
     let new_packages = count_toml_files(&packages_dir).await;
 
-    // Step 7b: Materialise root registry files so resolve_mirror and trust
-    // roster helpers can read the authenticated tree after sync. Without
+    // Materialise root registry files so resolve_mirror and trust roster
+    // helpers can read the authenticated tree after sync. Without
     // registry.toml, the only cache fallback is the registry URL itself, which
     // fails for git:// transports.
-    let registry_root_target = registries_dir.join(&config.name);
-    extract_registry_root(&repo_dir, &new_commit, &registry_root_target).await?;
+    let registry_root_target = directories.registries_dir.join(&config.name);
+    extract_registry_root(&prepared.repo_dir, &new_commit, &registry_root_target).await?;
 
-    // Compute rough stats. Without a detailed diff we approximate:
-    // - If this is the first sync, everything is "added"
-    // - Otherwise, we report the delta
-    let (added, updated, removed) = if state.last_commit.is_none() {
-        (new_packages, 0, 0)
-    } else {
-        let added = new_packages.saturating_sub(old_packages);
-        let removed = old_packages.saturating_sub(new_packages);
-        let common = new_packages.min(old_packages);
-        // Approximate: if the commit changed, assume some packages were updated
-        let updated = if state.last_commit.as_deref() == Some(&new_commit) {
-            0
-        } else {
-            common
-        };
-        (added, updated, removed)
-    };
+    let (added, updated, removed) = compute_package_delta(
+        state.last_commit.as_deref(),
+        &new_commit,
+        old_packages,
+        new_packages,
+    );
 
-    // Update state.
     if let Some(version) = state.floor.as_deref() {
         let version = semver::Version::parse(version)
             .with_context(|| format!("parsing retained target release {version}"))?;
@@ -508,9 +652,9 @@ pub async fn sync_git_with_continuity(
             .map(|version| version.to_string())
             .collect();
     }
-    prune_unretained_release_dirs(&repo_dir, &state.retained).await?;
-    if let Some(roster) = pending_roster.as_ref() {
-        let report = keys::pin_rotated_keys(&key_store, &config.name, roster)?;
+    prune_unretained_release_dirs(&prepared.repo_dir, &state.retained).await?;
+    if let Some(roster) = roster_step.pending_roster.as_ref() {
+        let report = keys::pin_rotated_keys(&prepared.key_store, &config.name, roster)?;
         if !report.is_noop() {
             observer.info(&format!(
                 "Registry '{}': trust roster updated ({} pinned, {} unpinned, {} masked)",
@@ -518,18 +662,19 @@ pub async fn sync_git_with_continuity(
             ));
         }
     }
+
     state.last_commit = Some(new_commit.clone());
-    state.selected_channel = match tracking_mode {
+    state.selected_channel = match &prepared.tracking_mode {
         TrackingMode::Channel(channel) => Some(channel.clone()),
         _ => None,
     };
-    state.default_channel = if implicit_default {
+    state.default_channel = if prepared.implicit_default {
         state.selected_channel.clone()
     } else {
         None
     };
-    if enforcing {
-        state.last_roster_commit = Some(roster_commit);
+    if prepared.enforcing {
+        state.last_roster_commit = Some(roster_step.roster_commit);
     }
     if record_successful_freshness {
         state.last_update = Some(chrono_now());
@@ -541,7 +686,7 @@ pub async fn sync_git_with_continuity(
         state.tuf_timestamp_version = Some(verified_tuf.timestamp_version);
     }
 
-    verified_objects.persist().await;
+    prepared.verified_objects.persist().await;
     progress.finish();
 
     Ok(SyncResult {
@@ -551,6 +696,26 @@ pub async fn sync_git_with_continuity(
         packages_updated: updated,
         packages_removed: removed,
     })
+}
+
+fn compute_package_delta(
+    last_commit: Option<&str>,
+    new_commit: &str,
+    old_packages: usize,
+    new_packages: usize,
+) -> (usize, usize, usize) {
+    if last_commit.is_none() {
+        return (new_packages, 0, 0);
+    }
+    let added = new_packages.saturating_sub(old_packages);
+    let removed = old_packages.saturating_sub(new_packages);
+    let common = new_packages.min(old_packages);
+    let updated = if last_commit == Some(new_commit) {
+        0
+    } else {
+        common
+    };
+    (added, updated, removed)
 }
 
 pub(super) fn resolved_head_from_verified_release(
