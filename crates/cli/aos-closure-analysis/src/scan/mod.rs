@@ -17,13 +17,34 @@ pub mod classify;
 pub mod elf;
 
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, Read, Seek as _, SeekFrom};
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use aos_core::io::{BoundedReadError, read_bounded};
 use serde::Serialize;
 
 pub use classify::{FileCategory, RefLocus, split_store_path, store_hash, store_name};
+
+/// Maximum file size buffered completely in memory for ELF/script section
+/// classification. Larger regular files fall back to bounded chunked streaming.
+const MAX_IN_MEMORY_SCAN_BYTES: usize = 64 * 1024 * 1024;
+
+/// Chunk size read per iteration when streaming files larger than
+/// [`MAX_IN_MEMORY_SCAN_BYTES`].
+const STREAM_SCAN_CHUNK_BYTES: usize = 256 * 1024;
+
+/// Trailing overlap carried between streaming chunks so 32-byte Nix store
+/// hashes straddling a chunk boundary are still matched.
+const STREAM_SCAN_OVERLAP_BYTES: usize = 31;
+
+/// Precomputed multi-pattern search state shared across a directory walk.
+struct SearchIndex<'a> {
+    hashes: &'a [(String, String)],
+    needles: &'a [&'a [u8]],
+    first_byte: &'a [Vec<usize>; 256],
+}
 
 /// One place a reference to a target path was found.
 #[derive(Debug, Clone, Serialize)]
@@ -36,6 +57,34 @@ pub struct RefSite {
     pub locus: RefLocus,
 }
 
+/// Recursively walks `root` without following symlinks and returns whether any
+/// regular file satisfies `predicate`.
+fn walk_regular_files<F>(root: &Path, predicate: &F) -> bool
+where
+    F: Fn(&Path, &fs::Metadata) -> bool,
+{
+    let Ok(entries) = fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&p) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if meta.is_dir() {
+            if walk_regular_files(&p, predicate) {
+                return true;
+            }
+        } else if meta.is_file() && predicate(&p, &meta) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns whether `path` ships any shared library (an `*.so*` file).
 ///
 /// Used to recognise *dead* RPATH/RUNPATH entries: an RPATH that points
@@ -44,31 +93,11 @@ pub struct RefSite {
 /// load-bearing. Header-only and build-tool packages are the usual
 /// culprits.
 pub fn provides_shared_lib(path: &str) -> bool {
-    fn walk(dir: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if walk(&p) {
-                    return true;
-                }
-            } else if let Some(name) = p.file_name().and_then(|n| n.to_str())
-                && is_shared_object(name)
-            {
-                return true;
-            }
-        }
-        false
-    }
-    walk(Path::new(path))
+    walk_regular_files(Path::new(path), &|p, _| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(is_shared_object)
+    })
 }
 
 /// Returns whether `path` ships any executable file.
@@ -79,29 +108,10 @@ pub fn provides_shared_lib(path: &str) -> bool {
 /// data, source) whose presence in a runtime closure is suspect.
 pub fn provides_executable(path: &str) -> bool {
     use std::os::unix::fs::PermissionsExt;
-    fn walk(dir: &Path) -> bool {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return false;
-        };
-        for entry in entries.flatten() {
-            let p = entry.path();
-            let Ok(meta) = fs::symlink_metadata(&p) else {
-                continue;
-            };
-            if meta.file_type().is_symlink() {
-                continue;
-            }
-            if meta.is_dir() {
-                if walk(&p) {
-                    return true;
-                }
-            } else if meta.is_file() && meta.permissions().mode() & 0o111 != 0 {
-                return true;
-            }
-        }
-        false
-    }
-    walk(Path::new(path))
+
+    walk_regular_files(Path::new(path), &|_, meta| {
+        meta.permissions().mode() & 0o111 != 0
+    })
 }
 
 /// Returns whether a filename names an ELF shared object.
@@ -146,24 +156,22 @@ pub fn scan_path(
         .collect();
     let needles: Vec<&[u8]> = hashes.iter().map(|(h, _)| h.as_bytes()).collect();
     let first_byte = build_first_byte_index(&needles);
+    let index = SearchIndex {
+        hashes: &hashes,
+        needles: &needles,
+        first_byte: &first_byte,
+    };
 
     let mut out: HashMap<String, Vec<RefSite>> = HashMap::new();
     let mut seen: HashMap<String, std::collections::HashSet<(String, RefLocus)>> = HashMap::new();
     let root = Path::new(referrer);
 
-    visit(
-        root,
-        root,
-        &hashes,
-        &needles,
-        &first_byte,
-        &mut |target, site| {
-            let key = (site.file.clone(), site.locus);
-            if seen.entry(target.clone()).or_default().insert(key) {
-                out.entry(target).or_default().push(site);
-            }
-        },
-    )
+    visit(root, root, &index, &mut |target, site| {
+        let key = (site.file.clone(), site.locus);
+        if seen.entry(target.clone()).or_default().insert(key) {
+            out.entry(target).or_default().push(site);
+        }
+    })
     .with_context(|| format!("scanning {referrer}"))?;
 
     Ok(out)
@@ -173,9 +181,7 @@ pub fn scan_path(
 fn visit(
     root: &Path,
     dir: &Path,
-    hashes: &[(String, String)],
-    needles: &[&[u8]],
-    first_byte: &[Vec<usize>; 256],
+    index: &SearchIndex<'_>,
     emit: &mut dyn FnMut(String, RefSite),
 ) -> Result<()> {
     let entries = match fs::read_dir(dir) {
@@ -197,8 +203,8 @@ fn visit(
         if meta.file_type().is_symlink() {
             if let Ok(target) = fs::read_link(&path) {
                 let bytes = target.to_string_lossy();
-                for (idx, _) in find_all(bytes.as_bytes(), needles, first_byte) {
-                    let (_, full) = &hashes[idx];
+                for (idx, _) in find_all(bytes.as_bytes(), index.needles, index.first_byte) {
+                    let (_, full) = &index.hashes[idx];
                     emit(
                         full.clone(),
                         RefSite {
@@ -210,49 +216,96 @@ fn visit(
                 }
             }
         } else if meta.is_dir() {
-            visit(root, &path, hashes, needles, first_byte, emit)?;
+            visit(root, &path, index, emit)?;
         } else if meta.is_file() {
-            scan_file(&path, &rel, hashes, needles, first_byte, emit);
+            scan_file(&path, &rel, index, emit);
         }
     }
     Ok(())
 }
 
 /// Reads one regular file and emits a site for every reference found.
+///
+/// Files up to [`MAX_IN_MEMORY_SCAN_BYTES`] are buffered via [`read_bounded`]
+/// so ELF section tables and shebangs can be classified precisely. Larger
+/// regular files are stream-scanned in [`STREAM_SCAN_CHUNK_BYTES`] windows
+/// carrying [`STREAM_SCAN_OVERLAP_BYTES`] of overlap so 32-byte store hashes
+/// straddling chunk boundaries are matched without loading multi-hundred-MiB
+/// blobs into RAM.
 fn scan_file(
     path: &Path,
     rel: &str,
-    hashes: &[(String, String)],
-    needles: &[&[u8]],
-    first_byte: &[Vec<usize>; 256],
+    index: &SearchIndex<'_>,
     emit: &mut dyn FnMut(String, RefSite),
 ) {
-    let data = match fs::read(path) {
-        Ok(d) => d,
+    let mut file = match File::open(path) {
+        Ok(f) => f,
         Err(_) => return,
     };
-    let hits = find_all(&data, needles, first_byte);
+    let meta = match file.metadata() {
+        Ok(m) if m.is_file() => m,
+        _ => return,
+    };
+
+    if meta.len() > MAX_IN_MEMORY_SCAN_BYTES as u64 {
+        scan_file_streaming(
+            &mut file,
+            rel,
+            index,
+            STREAM_SCAN_CHUNK_BYTES,
+            STREAM_SCAN_OVERLAP_BYTES,
+            emit,
+        );
+        return;
+    }
+
+    match read_bounded(&mut file, MAX_IN_MEMORY_SCAN_BYTES) {
+        Ok(data) => scan_in_memory(&data, rel, index, emit),
+        Err(BoundedReadError::ExceedsLimit { .. }) => {
+            if file.seek(SeekFrom::Start(0)).is_ok() {
+                scan_file_streaming(
+                    &mut file,
+                    rel,
+                    index,
+                    STREAM_SCAN_CHUNK_BYTES,
+                    STREAM_SCAN_OVERLAP_BYTES,
+                    emit,
+                );
+            }
+        }
+        Err(BoundedReadError::Io(_)) => {}
+    }
+}
+
+/// Classifies and emits all reference hits in a buffered regular file.
+fn scan_in_memory(
+    data: &[u8],
+    rel: &str,
+    index: &SearchIndex<'_>,
+    emit: &mut dyn FnMut(String, RefSite),
+) {
+    let hits = find_all(data, index.needles, index.first_byte);
     if hits.is_empty() {
         return;
     }
 
     let head = &data[..data.len().min(2)];
     let base_category = classify::classify_file(rel, head);
-    let elf = elf::parse(&data);
+    let elf = elf::parse(data);
     let category = match &elf {
         Some(info) if info.is_shared => FileCategory::SharedLib,
         Some(_) => FileCategory::ElfExecutable,
         None => base_category,
     };
     let shebang_end = if base_category == FileCategory::Script {
-        data.iter().position(|&b| b == b'\n').unwrap_or(data.len())
+        data.iter().position(|&b| b == b'\n').unwrap_or(data.len()) as u64
     } else {
         0
     };
 
     for (idx, offset) in hits {
-        let (hash, full) = &hashes[idx];
-        let locus = locus_for(&elf, base_category, offset, shebang_end, hash);
+        let (hash, full) = &index.hashes[idx];
+        let locus = locus_for(&elf, base_category, offset as u64, shebang_end, hash);
         emit(
             full.clone(),
             RefSite {
@@ -264,12 +317,110 @@ fn scan_file(
     }
 }
 
+/// Streams `reader` in fixed-size chunks with a trailing overlap window so
+/// needles straddling a chunk boundary are still matched without buffering the
+/// whole file in RAM.
+fn scan_file_streaming(
+    reader: &mut dyn Read,
+    rel: &str,
+    index: &SearchIndex<'_>,
+    chunk_bytes: usize,
+    overlap_bytes: usize,
+    emit: &mut dyn FnMut(String, RefSite),
+) {
+    let chunk_size = chunk_bytes.max(1);
+    let mut buffer = vec![0_u8; overlap_bytes.saturating_add(chunk_size)];
+    let mut carry_len = 0_usize;
+    let mut file_offset = 0_u64;
+    let mut base_category: Option<FileCategory> = None;
+    let mut shebang_end: Option<u64> = None;
+
+    loop {
+        let read_len = match read_up_to(reader, &mut buffer[carry_len..carry_len + chunk_size]) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return,
+        };
+
+        let total = carry_len + read_len;
+        let window = &buffer[..total];
+
+        let category = match base_category {
+            Some(cat) => cat,
+            None => {
+                let head = &window[..window.len().min(2)];
+                let cat = classify::classify_file(rel, head);
+                base_category = Some(cat);
+                if cat == FileCategory::Script {
+                    shebang_end = window
+                        .iter()
+                        .position(|&b| b == b'\n')
+                        .map(|pos| pos as u64);
+                }
+                cat
+            }
+        };
+
+        if category == FileCategory::Script
+            && shebang_end.is_none()
+            && let Some(pos) = window[carry_len..].iter().position(|&b| b == b'\n')
+        {
+            shebang_end = Some(file_offset.saturating_add(pos as u64));
+        }
+
+        let window_start = file_offset.saturating_sub(carry_len as u64);
+        let effective_shebang_end = shebang_end.unwrap_or(u64::MAX);
+        for (idx, pos) in find_all(window, index.needles, index.first_byte) {
+            // Skip matches wholly contained in the carried overlap prefix; they
+            // were already reported on the previous chunk.
+            if pos.saturating_add(index.needles[idx].len()) <= carry_len {
+                continue;
+            }
+            let (hash, full) = &index.hashes[idx];
+            let abs_offset = window_start.saturating_add(pos as u64);
+            let locus = locus_for(&None, category, abs_offset, effective_shebang_end, hash);
+            emit(
+                full.clone(),
+                RefSite {
+                    file: rel.to_string(),
+                    category,
+                    locus,
+                },
+            );
+        }
+
+        file_offset = file_offset.saturating_add(read_len as u64);
+        let next_carry = total.min(overlap_bytes);
+        if next_carry > 0 {
+            buffer.copy_within(total - next_carry..total, 0);
+        }
+        carry_len = next_carry;
+    }
+}
+
+/// Fills `buf` from `reader` until full or EOF, retrying `EINTR`.
+fn read_up_to(reader: &mut dyn Read, mut buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0;
+    while !buf.is_empty() {
+        match reader.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                buf = &mut buf[n..];
+            }
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(total)
+}
+
 /// Determines the [`RefLocus`] of a hit at `offset` in a file.
 fn locus_for(
     elf: &Option<elf::ElfInfo>,
     category: FileCategory,
-    offset: usize,
-    shebang_end: usize,
+    offset: u64,
+    shebang_end: u64,
     hash: &str,
 ) -> RefLocus {
     if let Some(info) = elf {
@@ -281,7 +432,7 @@ fn locus_for(
         if info.runpaths.iter().any(|r| r.contains(hash)) {
             return RefLocus::ElfRunpath;
         }
-        return match info.section_at(offset as u64) {
+        return match info.section_at(offset) {
             Some(".interp") => RefLocus::ElfInterp,
             Some(".dynstr") => RefLocus::ElfRunpath,
             Some(".comment") => RefLocus::ElfComment,
@@ -387,5 +538,80 @@ mod tests {
         let sites = found.get(&dep).expect("dep found");
         assert_eq!(sites.len(), 1);
         assert_eq!(sites[0].locus, RefLocus::PkgConfig);
+    }
+
+    #[test]
+    fn streaming_scan_matches_hashes_straddling_chunk_boundaries() {
+        let hash_split_31_1 = "1111111111111111111111111111aaaa";
+        let hash_split_16_16 = "2222222222222222222222222222bbbb";
+        let hash_split_1_31 = "3333333333333333333333333333cccc";
+        let hash_exact_end = "4444444444444444444444444444dddd";
+
+        let hashes = vec![
+            (
+                hash_split_31_1.to_string(),
+                format!("/nix/store/{hash_split_31_1}-a"),
+            ),
+            (
+                hash_split_16_16.to_string(),
+                format!("/nix/store/{hash_split_16_16}-b"),
+            ),
+            (
+                hash_split_1_31.to_string(),
+                format!("/nix/store/{hash_split_1_31}-c"),
+            ),
+            (
+                hash_exact_end.to_string(),
+                format!("/nix/store/{hash_exact_end}-d"),
+            ),
+        ];
+        let needles: Vec<&[u8]> = hashes.iter().map(|(h, _)| h.as_bytes()).collect();
+        let first_byte = build_first_byte_index(&needles);
+        let index = SearchIndex {
+            hashes: &hashes,
+            needles: &needles,
+            first_byte: &first_byte,
+        };
+
+        // Construct a 4-chunk buffer using the production chunk and overlap constants,
+        // placing one 32-byte hash across each chunk boundary in all edge splits.
+        let chunk = STREAM_SCAN_CHUNK_BYTES;
+        let mut payload = vec![b'.'; chunk * 4 + 64];
+        // Boundary 1: 31 bytes in chunk 0, 1 byte in chunk 1.
+        payload[chunk - 31..chunk + 1].copy_from_slice(hash_split_31_1.as_bytes());
+        // Boundary 2: 16 bytes in chunk 1, 16 bytes in chunk 2.
+        payload[chunk * 2 - 16..chunk * 2 + 16].copy_from_slice(hash_split_16_16.as_bytes());
+        // Boundary 3: 1 byte in chunk 2, 31 bytes in chunk 3.
+        payload[chunk * 3 - 1..chunk * 3 + 31].copy_from_slice(hash_split_1_31.as_bytes());
+        // Ends exactly on boundary 4 (all 32 bytes inside chunk 3) — must match once.
+        payload[chunk * 4 - 32..chunk * 4].copy_from_slice(hash_exact_end.as_bytes());
+
+        let mut cursor = io::Cursor::new(payload);
+        let mut emitted = Vec::new();
+        scan_file_streaming(
+            &mut cursor,
+            "share/blob.dat",
+            &index,
+            STREAM_SCAN_CHUNK_BYTES,
+            STREAM_SCAN_OVERLAP_BYTES,
+            &mut |target, site| emitted.push((target, site)),
+        );
+
+        let targets_found: Vec<&str> = emitted.iter().map(|(t, _)| t.as_str()).collect();
+        assert_eq!(
+            targets_found,
+            vec![
+                hashes[0].1.as_str(),
+                hashes[1].1.as_str(),
+                hashes[2].1.as_str(),
+                hashes[3].1.as_str(),
+            ]
+        );
+        assert!(
+            emitted
+                .iter()
+                .all(|(_, site)| site.category == FileCategory::Data
+                    && site.locus == RefLocus::PlainData)
+        );
     }
 }

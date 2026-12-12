@@ -45,6 +45,12 @@
         JQ="${pkgs.jq}/bin/jq"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_command-surface.bash;
+      + builtins.readFile ./_command-surface/_setup-and-publish.bash
+      + "\n"
+      + builtins.readFile ./_command-surface/_install-and-query.bash
+      + "\n"
+      + builtins.readFile ./_command-surface/_upgrade-and-sourceful.bash
+      + "\n"
+      + builtins.readFile ./_command-surface/_disable-and-remove.bash;
   };
 }

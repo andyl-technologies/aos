@@ -349,8 +349,7 @@ pub(super) async fn upload_part(
         part_number: u32,
         etag: String,
     }
-    let resp: PartResp =
-        serde_json::from_slice(&body).context("parsing upload-part response")?;
+    let resp: PartResp = serde_json::from_slice(&body).context("parsing upload-part response")?;
     Ok((resp.part_number, resp.etag))
 }
 

@@ -17,7 +17,6 @@ use super::{
     run_view_completion, state,
 };
 
-
 pub(super) fn prepare_pr_command(
     args: &MaintainArgs,
     command: &crate::options::MaintainRunIdentityArgs,
@@ -179,23 +178,10 @@ pub(super) async fn publish_pr_command(
     let candidate = readiness::completed_candidate(&store, &plan.plan_id, &run)?;
     let draft = pull_request_draft(&coordinates, &plan, &run, &candidate)?;
     if let Some(publication) = store.read_publication(run.run_id.as_str())? {
-        if publication.head.value != draft.head
-            || publication.branch != draft.branch
-            || publication.base_branch != draft.base_branch
-            || publication.gate_results_digest != draft.gate_results_digest
-        {
-            anyhow::bail!("retained publication disagrees with the current exact candidate");
-        }
-        advance_published_state(&store, &mut run)?;
-        let mut completion = run_view_completion("publish-pr", &store, run, None)?;
-        completion.result.data.pull_request = Some(draft);
-        completion.result.data.publication = Some(publication.clone());
-        completion.result.primary_values.push(PrimaryValue {
-            name: "pullRequestUrl".to_string(),
-            value: publication.pull_request_url,
-        });
-        return CommandCompletion::new(completion.result);
+        verify_retained_publication(&publication, &draft)?;
+        return finalize_published_pr(&store, &mut run, draft, publication);
     }
+
     let expected = parse_expected_remote_head(&run, &command.expected_remote_head)?;
     let request_digest = remote::publication_request_digest(
         &coordinates,
@@ -206,45 +192,7 @@ pub(super) async fn publish_pr_command(
     )?;
     let request_digest_text = request_digest.to_string();
     if command.confirm.as_deref() != Some(request_digest_text.as_str()) {
-        let mut preview = run_view_completion(
-            "publish-pr",
-            &store,
-            run.clone(),
-            Some((
-                CommandDisposition::ActionRequired,
-                "Review and confirm the exact remote branch and pull-request effect",
-            )),
-        )?;
-        preview.result.data.pull_request = Some(draft.clone());
-        preview.result.primary_values.push(PrimaryValue {
-            name: "publicationRequestDigest".to_string(),
-            value: request_digest_text.clone(),
-        });
-        preview.result.next_actions = vec![NextAction {
-            label: "Publish this exact branch and pull request".to_string(),
-            argv: vec![
-                "aos".to_string(),
-                "maintain".to_string(),
-                "publish-pr".to_string(),
-                run.run_id.to_string(),
-                "--expected-remote-head".to_string(),
-                command.expected_remote_head.clone(),
-                "--token-env".to_string(),
-                command.token_env.clone(),
-                "--confirm".to_string(),
-                request_digest_text.clone(),
-            ],
-            reason: "the confirmation binds the remote, ref, expected prior head, candidate, evidence, and PR text".to_string(),
-            prerequisites: vec![
-                format!(
-                    "load a GitHub token with branch-write and pull-request access into {}",
-                    command.token_env
-                ),
-            ],
-            effect_class: EffectClass::RemoteMutation,
-            bound_context: Some(request_digest_text.clone()),
-        }];
-        let preview = CommandCompletion::new(preview.result)?;
+        let preview = build_publish_preview(&store, &run, &draft, command, &request_digest_text)?;
         if let Some(stopped) = confirm_or_preview(
             cli,
             args,
@@ -258,41 +206,16 @@ pub(super) async fn publish_pr_command(
         }
     }
 
-    let intent = store.effect_intent(
-        &run,
-        "publish-pull-request",
-        ActorClass::Maintainer,
-        request_digest,
-    )?;
-    let published = remote::publish(
+    let published = execute_and_record_publish(
+        &store,
         &coordinates,
         &run,
         &draft,
         expected.as_deref(),
         &command.token_env,
+        request_digest,
     )
-    .await;
-    let (outcome, output) = match &published {
-        Ok(publication) => (
-            aos_package_maintenance::workflow::GateOutcome::Success,
-            Some(Sha256Digest::of_canonical(
-                aos_package_maintenance::PACKAGE_UPDATE_PR_PUBLICATION_V2,
-                publication,
-            )?),
-        ),
-        Err(_) => (
-            aos_package_maintenance::workflow::GateOutcome::Failure,
-            None,
-        ),
-    };
-    store.effect_result(
-        &run,
-        "publish-pull-request",
-        ActorClass::Maintainer,
-        intent,
-        outcome,
-        output,
-    )?;
+    .await?;
     let publication = match published {
         Ok(publication) => publication,
         Err(error) => {
@@ -307,8 +230,117 @@ pub(super) async fn publish_pr_command(
     if store.read_publication(run.run_id.as_str())?.is_none() {
         store.write_publication(&publication, draft.gate_results_digest)?;
     }
-    advance_published_state(&store, &mut run)?;
-    let mut completion = run_view_completion("publish-pr", &store, run, None)?;
+    finalize_published_pr(&store, &mut run, draft, publication)
+}
+
+fn verify_retained_publication(
+    publication: &aos_package_maintenance::remote::PullRequestPublicationV2,
+    draft: &PullRequestDraft,
+) -> Result<()> {
+    if publication.head.value != draft.head
+        || publication.branch != draft.branch
+        || publication.base_branch != draft.base_branch
+        || publication.gate_results_digest != draft.gate_results_digest
+    {
+        anyhow::bail!("retained publication disagrees with the current exact candidate");
+    }
+    Ok(())
+}
+
+fn build_publish_preview(
+    store: &state::StateStore,
+    run: &aos_package_maintenance::run::PackageUpdateRunV1,
+    draft: &PullRequestDraft,
+    command: &crate::options::MaintainPublishPrArgs,
+    request_digest_text: &str,
+) -> Result<CommandCompletion> {
+    let mut preview = run_view_completion(
+        "publish-pr",
+        store,
+        run.clone(),
+        Some((
+            CommandDisposition::ActionRequired,
+            "Review and confirm the exact remote branch and pull-request effect",
+        )),
+    )?;
+    preview.result.data.pull_request = Some(draft.clone());
+    preview.result.primary_values.push(PrimaryValue {
+        name: "publicationRequestDigest".to_string(),
+        value: request_digest_text.to_string(),
+    });
+    preview.result.next_actions = vec![NextAction {
+        label: "Publish this exact branch and pull request".to_string(),
+        argv: vec![
+            "aos".to_string(),
+            "maintain".to_string(),
+            "publish-pr".to_string(),
+            run.run_id.to_string(),
+            "--expected-remote-head".to_string(),
+            command.expected_remote_head.clone(),
+            "--token-env".to_string(),
+            command.token_env.clone(),
+            "--confirm".to_string(),
+            request_digest_text.to_string(),
+        ],
+        reason: "the confirmation binds the remote, ref, expected prior head, candidate, evidence, and PR text".to_string(),
+        prerequisites: vec![format!(
+            "load a GitHub token with branch-write and pull-request access into {}",
+            command.token_env
+        )],
+        effect_class: EffectClass::RemoteMutation,
+        bound_context: Some(request_digest_text.to_string()),
+    }];
+    CommandCompletion::new(preview.result)
+}
+
+async fn execute_and_record_publish(
+    store: &state::StateStore,
+    coordinates: &inventory::RepositoryCoordinates,
+    run: &aos_package_maintenance::run::PackageUpdateRunV1,
+    draft: &PullRequestDraft,
+    expected: Option<&str>,
+    token_env: &str,
+    request_digest: Sha256Digest,
+) -> Result<Result<aos_package_maintenance::remote::PullRequestPublicationV2>> {
+    let intent = store.effect_intent(
+        run,
+        "publish-pull-request",
+        ActorClass::Maintainer,
+        request_digest,
+    )?;
+    let published = remote::publish(coordinates, run, draft, expected, token_env).await;
+    let (outcome, output) = match &published {
+        Ok(publication) => (
+            aos_package_maintenance::workflow::GateOutcome::Success,
+            Some(Sha256Digest::of_canonical(
+                aos_package_maintenance::PACKAGE_UPDATE_PR_PUBLICATION_V2,
+                publication,
+            )?),
+        ),
+        Err(_) => (
+            aos_package_maintenance::workflow::GateOutcome::Failure,
+            None,
+        ),
+    };
+    store.effect_result(
+        run,
+        "publish-pull-request",
+        ActorClass::Maintainer,
+        intent,
+        outcome,
+        output,
+    )?;
+    Ok(published)
+}
+
+fn finalize_published_pr(
+    store: &state::StateStore,
+    run: &mut aos_package_maintenance::run::PackageUpdateRunV1,
+    draft: PullRequestDraft,
+    publication: aos_package_maintenance::remote::PullRequestPublicationV2,
+) -> Result<CommandCompletion> {
+    advance_published_state(store, run)?;
+    let mut completion = run_view_completion("publish-pr", store, run.clone(), None)?;
     completion.result.data.pull_request = Some(draft);
     completion.result.data.publication = Some(publication.clone());
     completion.result.primary_values.push(PrimaryValue {

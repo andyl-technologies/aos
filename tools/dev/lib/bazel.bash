@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Bazel development shares action results while keeping each worktree's mutable
 # execution state separate. Credentials and ambient compiler flags are removed
 # by the AOS launcher before Bazel starts.

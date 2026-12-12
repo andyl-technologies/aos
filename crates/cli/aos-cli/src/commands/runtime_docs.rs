@@ -54,8 +54,12 @@ pub(crate) fn emit_document(
 
     if let Some(output_path) = output {
         let rendered = render_document(document, format)?;
-        std::fs::write(output_path, rendered)
-            .with_context(|| format!("writing {}", output_path.display()))?;
+        aos_fs::write_atomic(
+            output_path,
+            rendered.as_bytes(),
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("writing {}", output_path.display()))?;
         return Ok(());
     }
 

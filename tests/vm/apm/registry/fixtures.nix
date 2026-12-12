@@ -29,147 +29,53 @@
     program ? pname,
   }:
     fixtures.mkDummyPkg {inherit pname version program;};
+  mkClosureRoot = {
+    pname ? "closure-root",
+    version,
+    leaf,
+  }:
+    fixtures.mkDummyPkg {
+      inherit pname version;
+      program = "closure-root";
+      runtimeDeps = [leaf];
+      body = ''
+        leaf_output="$(${leaf}/bin/closure-leaf)"
+        printf "closure-root ${version} via %s\n" "$leaf_output"
+      '';
+    };
   closureLeafTool = mkRegistryTool {
     pname = "closure-leaf";
     version = "1.0.0";
   };
-  closureRootTool = pkgs.mkDerivation {
-    pname = "closure-root";
+  closureRootTool = mkClosureRoot {
     version = "1.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      closureLeafTool
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'leaf_output="$(${closureLeafTool}/bin/closure-leaf)"' \
-            'printf "closure-root 1.0.0 via %s\n" "$leaf_output"' \
-            > "$out/bin/closure-root"
-          chmod +x "$out/bin/closure-root"
-        '';
-      }
-    ];
+    leaf = closureLeafTool;
   };
-  closureRootSourceTool = pkgs.mkDerivation {
+  closureRootSourceTool = mkClosureRoot {
     pname = "closure-root-source";
     version = "1.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      closureLeafTool
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'leaf_output="$(${closureLeafTool}/bin/closure-leaf)"' \
-            'printf "closure-root 1.0.0 via %s\n" "$leaf_output"' \
-            > "$out/bin/closure-root"
-          chmod +x "$out/bin/closure-root"
-        '';
-      }
-    ];
+    leaf = closureLeafTool;
   };
   closureLeafToolV2 = mkRegistryTool {
     pname = "closure-leaf";
     version = "2.0.0";
   };
-  closureRootToolV2 = pkgs.mkDerivation {
-    pname = "closure-root";
+  closureRootToolV2 = mkClosureRoot {
     version = "2.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      closureLeafToolV2
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'leaf_output="$(${closureLeafToolV2}/bin/closure-leaf)"' \
-            'printf "closure-root 2.0.0 via %s\n" "$leaf_output"' \
-            > "$out/bin/closure-root"
-          chmod +x "$out/bin/closure-root"
-        '';
-      }
-    ];
+    leaf = closureLeafToolV2;
   };
-  closureRootSourceToolV2 = pkgs.mkDerivation {
+  closureRootSourceToolV2 = mkClosureRoot {
     pname = "closure-root-source";
     version = "2.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      closureLeafToolV2
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'leaf_output="$(${closureLeafToolV2}/bin/closure-leaf)"' \
-            'printf "closure-root 2.0.0 via %s\n" "$leaf_output"' \
-            > "$out/bin/closure-root"
-          chmod +x "$out/bin/closure-root"
-        '';
-      }
-    ];
+    leaf = closureLeafToolV2;
   };
   closureLeafToolV3 = mkRegistryTool {
     pname = "closure-leaf";
     version = "3.0.0";
   };
-  closureRootToolV3 = pkgs.mkDerivation {
-    pname = "closure-root";
+  closureRootToolV3 = mkClosureRoot {
     version = "3.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      closureLeafToolV3
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'leaf_output="$(${closureLeafToolV3}/bin/closure-leaf)"' \
-            'printf "closure-root 3.0.0 via %s\n" "$leaf_output"' \
-            > "$out/bin/closure-root"
-          chmod +x "$out/bin/closure-root"
-        '';
-      }
-    ];
+    leaf = closureLeafToolV3;
   };
   mkSignedLeafTool = version:
     mkRegistryTool {
@@ -181,33 +87,19 @@
     version,
     leaf,
   }:
-    pkgs.mkDerivation {
+    fixtures.mkDummyPkg {
       pname = "signed-tool";
       inherit version;
-      src = null;
-      buildDeps = [
-        pkgs.coreutils
-        pkgs.bash
-      ];
-      runtimeDeps = [
-        leaf
-      ];
-      phases = [
-        {
-          name = "build";
-          script = ''
-            mkdir -p "$out/bin" "$out/share/signed-tool"
-            printf '%s\n' \
-              '#!${pkgs.bash}/bin/bash' \
-              'leaf_output="$(${leaf}/bin/signed-leaf)"' \
-              'printf "signed-tool ${version} via %s\n" "$leaf_output"' \
-              > "$out/bin/signed-tool"
-            chmod +x "$out/bin/signed-tool"
-            printf '%s\n' "signed-tool payload ${version}" \
-              > "$out/share/signed-tool/payload.txt"
-          '';
-        }
-      ];
+      runtimeDeps = [leaf];
+      body = ''
+        leaf_output="$(${leaf}/bin/signed-leaf)"
+        printf "signed-tool ${version} via %s\n" "$leaf_output"
+      '';
+      extraScript = ''
+        mkdir -p "$out/share/signed-tool"
+        printf '%s\n' "signed-tool payload ${version}" \
+          > "$out/share/signed-tool/payload.txt"
+      '';
     };
   signedLeafToolV1 = mkSignedLeafTool "1.0.0";
   signedToolV1 = mkSignedRootTool {
@@ -238,65 +130,34 @@
     pname = "maint-runner-dep";
     version = "1.0.0";
   };
-  maintRunnerTool = pkgs.mkDerivation {
+  maintRunnerTool = fixtures.mkDummyPkg {
     pname = "maint-runner";
     version = "1.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      maintRunnerDepTool
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin" "$out/share/maint-runner"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'dep_output="$(${maintRunnerDepTool}/bin/maint-runner-dep)"' \
-            'printf "maint-runner 1.0.0 via %s\n" "$dep_output"' \
-            > "$out/bin/maint-runner"
-          chmod +x "$out/bin/maint-runner"
-          ln -s maint-runner "$out/bin/maint-runner-link"
-          dd if=/dev/zero of="$out/share/maint-runner/payload.bin" \
-            bs=1M count=12
-          ln -s . "$out/share/maint-runner/current"
-        '';
-      }
-    ];
+    runtimeDeps = [maintRunnerDepTool];
+    body = ''
+      dep_output="$(${maintRunnerDepTool}/bin/maint-runner-dep)"
+      printf "maint-runner 1.0.0 via %s\n" "$dep_output"
+    '';
+    extraScript = ''
+      mkdir -p "$out/share/maint-runner"
+      ln -s maint-runner "$out/bin/maint-runner-link"
+      dd if=/dev/zero of="$out/share/maint-runner/payload.bin" \
+        bs=1M count=12
+      ln -s . "$out/share/maint-runner/current"
+    '';
   };
   retireDepTool = mkRegistryTool {
     pname = "retire-dep";
     version = "1.0.0";
   };
-  retireTool = pkgs.mkDerivation {
+  retireTool = fixtures.mkDummyPkg {
     pname = "retire-tool";
     version = "1.0.0";
-    src = null;
-    buildDeps = [
-      pkgs.coreutils
-      pkgs.bash
-    ];
-    runtimeDeps = [
-      retireDepTool
-    ];
-    phases = [
-      {
-        name = "build";
-        script = ''
-          mkdir -p "$out/bin"
-          printf '%s\n' \
-            '#!${pkgs.bash}/bin/bash' \
-            'dep_output="$(${retireDepTool}/bin/retire-dep)"' \
-            'printf "retire-tool 1.0.0 via %s\n" "$dep_output"' \
-            > "$out/bin/retire-tool"
-          chmod +x "$out/bin/retire-tool"
-        '';
-      }
-    ];
+    runtimeDeps = [retireDepTool];
+    body = ''
+      dep_output="$(${retireDepTool}/bin/retire-dep)"
+      printf "retire-tool 1.0.0 via %s\n" "$dep_output"
+    '';
   };
   closureWorkflowDeps =
     publishDeps

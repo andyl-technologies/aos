@@ -4,11 +4,16 @@
 //! `/boot`, leaving the sealed initrd state directory's separate mount read-only.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use aos_proc::{CommandLimits, run_bounded};
 
 use crate::image_profile::BOOT_ROOT;
+
+const REMOUNT_TIMEOUT: Duration = Duration::from_secs(30);
+const REMOUNT_MAX_STDOUT_BYTES: usize = 4096;
 
 /// Runs an operation with writable boot storage and restores read-only access.
 ///
@@ -24,15 +29,21 @@ pub(crate) fn with_writable_boot<T>(mount: &Path, effect: impl FnOnce() -> Resul
             } else {
                 ("remount,ro", "remounting boot storage read-only")
             };
-            let status = Command::new(mount)
-                .env_clear()
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::inherit())
-                .args(["-o", options, BOOT_ROOT])
-                .status()
-                .with_context(|| action.to_string())?;
-            ensure!(status.success(), "{action} failed with {status}");
+            let mut command = Command::new(mount);
+            command.env_clear().args(["-o", options, BOOT_ROOT]);
+            let output = run_bounded(
+                command,
+                &CommandLimits::new()
+                    .timeout(REMOUNT_TIMEOUT)
+                    .max_stdout_bytes(REMOUNT_MAX_STDOUT_BYTES)
+                    .inherit_stderr(true),
+            )
+            .with_context(|| action.to_string())?;
+            ensure!(
+                output.status.success(),
+                "{action} failed with {}",
+                output.status
+            );
             Ok(())
         },
         effect,

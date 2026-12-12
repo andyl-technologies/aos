@@ -14,8 +14,11 @@
   stdenv,
 }: let
   version = "R2025_04_04";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "acpica";
     smokeTest = lib.qualification.commandProbe {
@@ -79,8 +82,7 @@ in
       hash = "sha256-mZHsEDs2YNF3FXgEBu50CfcFz4esVemjI3Sv/hpvJ1o=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       flex
       bison
       m4
@@ -88,37 +90,20 @@ in
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd acpica-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES iasl \
-            ${
-            if stdenv.hostPlatform.isDarwin
-            then "ACPI_HOST=_APPLE"
-            else ""
-          } \
-            YACC=bison \
-            LEX=flex \
-            NOWERROR=TRUE \
-            NOFORTIFY=TRUE
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          cp generate/unix/bin/iasl $out/bin/
-        '';
-      }
-    ];
+    sourceRoot = "acpica-${version}";
+    buildTargets = ["iasl"];
+    buildFlags =
+      lib.optional stdenv.hostPlatform.isDarwin "ACPI_HOST=_APPLE"
+      ++ [
+        "YACC=bison"
+        "LEX=flex"
+        "NOWERROR=TRUE"
+        "NOFORTIFY=TRUE"
+      ];
+    installPhase = ''
+      mkdir -p $out/bin
+      cp generate/unix/bin/iasl $out/bin/
+    '';
 
     meta = {
       description = "acpica — ACPI source-language compiler (iasl)";

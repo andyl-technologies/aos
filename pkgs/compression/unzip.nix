@@ -7,8 +7,11 @@
   stdenv,
 }: let
   version = "6.0";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "unzip";
     smokeTest = lib.qualification.commandProbe {
@@ -85,98 +88,76 @@ in
       hash = "sha256-A22WmRZG0ESe0KqVLk++IbR2zplKvCduSdMOaGcIvTc=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
     hardeningDisable = ["format"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd unzip60
-        '';
+    sourceRoot = "unzip60";
+    postPatch = ''
+      # Remove hardcoded CC so ccWrapper is used
+      sed -i 's/^CC = cc$//' unix/Makefile
+
+      # CVE-2014-8139: validate extra field length >= EB_HEADSIZE
+      sed -i '/ef_len < EB_HEADSIZE/!b; n; s/break;/{ Trace((stderr, "\\nextra field block length too short (%u)\\n", eb_len)); break; }/' extract.c 2>/dev/null || true
+
+      # CVE-2018-18384: prevent buffer overflow in list.c cfactorstr
+      sed -i 's/sprintf(cfactorstr,/snprintf(cfactorstr, sizeof(cfactorstr),/g' list.c 2>/dev/null || true
+
+      # CVE-2016-9844: prevent buffer overflow in zipinfo when method > 999
+      sed -i 's/sprintf(methbuf, "%03u"/snprintf(methbuf, sizeof(methbuf), "%03u"/g' zipinfo.c 2>/dev/null || true
+
+      # Fix implicit function declarations for modern compilers (C23/Clang16+)
+      # Add missing includes
+      sed -i '1i #include <dirent.h>' unix/unix.c 2>/dev/null || true
+      sed -i '1i #include <sys/types.h>' unix/unix.c 2>/dev/null || true
+
+      # Remove obsolete no-argument declarations rejected by C23 compilers.
+      sed -i '/struct tm \*gmtime(), \*localtime();/d' unix/unxcfg.h
+
+      # Large file support + no lchmod
+      sed -i 's/^CF = /CF = -DLARGE_FILE_SUPPORT -D_FILE_OFFSET_BITS=64 -DNO_LCHMOD /' unix/Makefile 2>/dev/null || true
+      sed -i 's/CFLAGS="-O -Wall"/CFLAGS="-O -Wall -std=gnu17"/' unix/Makefile
+
+      ${
+        if stdenv.hostPlatform.isDarwin
+        then ''
+          # BSD4_4 uses tm_gmtoff rather than the obsolete ftime API, so
+          # its configuration must not include Darwin's removed timeb.h.
+          sed -i '/#  include <sys\/timeb.h>/i\#  ifndef BSD4_4' unix/unxcfg.h
+          sed -i '/#  include <sys\/timeb.h>/a\#  endif' unix/unxcfg.h
+        ''
+        else ""
       }
-      {
-        name = "patch";
-        script = ''
-          # Remove hardcoded CC so ccWrapper is used
-          sed -i 's/^CC = cc$//' unix/Makefile
 
-          # CVE-2014-8139: validate extra field length >= EB_HEADSIZE
-          sed -i '/ef_len < EB_HEADSIZE/!b; n; s/break;/{ Trace((stderr, "\\nextra field block length too short (%u)\\n", eb_len)); break; }/' extract.c 2>/dev/null || true
+      # Fix directory attribute bookkeeping allocation: defer_dir_attribs()
+      # stores strlen(filename) plus the trailing NUL in uxdirattr.fnbuf.
+      sed -i 's/malloc(sizeof(uxdirattr) + strlen(G.filename))/malloc(sizeof(uxdirattr) + strlen(G.filename) + 1)/' unix/unix.c
 
-          # CVE-2018-18384: prevent buffer overflow in list.c cfactorstr
-          sed -i 's/sprintf(cfactorstr,/snprintf(cfactorstr, sizeof(cfactorstr),/g' list.c 2>/dev/null || true
-
-          # CVE-2016-9844: prevent buffer overflow in zipinfo when method > 999
-          sed -i 's/sprintf(methbuf, "%03u"/snprintf(methbuf, sizeof(methbuf), "%03u"/g' zipinfo.c 2>/dev/null || true
-
-          # Fix implicit function declarations for modern compilers (C23/Clang16+)
-          # Add missing includes
-          sed -i '1i #include <dirent.h>' unix/unix.c 2>/dev/null || true
-          sed -i '1i #include <sys/types.h>' unix/unix.c 2>/dev/null || true
-
-          # Remove obsolete no-argument declarations rejected by C23 compilers.
-          sed -i '/struct tm \*gmtime(), \*localtime();/d' unix/unxcfg.h
-
-          # Large file support + no lchmod
-          sed -i 's/^CF = /CF = -DLARGE_FILE_SUPPORT -D_FILE_OFFSET_BITS=64 -DNO_LCHMOD /' unix/Makefile 2>/dev/null || true
-          sed -i 's/CFLAGS="-O -Wall"/CFLAGS="-O -Wall -std=gnu17"/' unix/Makefile
-
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # BSD4_4 uses tm_gmtoff rather than the obsolete ftime API, so
-              # its configuration must not include Darwin's removed timeb.h.
-              sed -i '/#  include <sys\/timeb.h>/i\#  ifndef BSD4_4' unix/unxcfg.h
-              sed -i '/#  include <sys\/timeb.h>/a\#  endif' unix/unxcfg.h
-            ''
-            else ""
-          }
-
-          # Fix directory attribute bookkeeping allocation: defer_dir_attribs()
-          # stores strlen(filename) plus the trailing NUL in uxdirattr.fnbuf.
-          sed -i 's/malloc(sizeof(uxdirattr) + strlen(G.filename))/malloc(sizeof(uxdirattr) + strlen(G.filename) + 1)/' unix/unix.c
-
-          # GCC's Fortify treats the historical one-byte struct-hack buffer
-          # as a real one-byte object when defer_dir_attribs() copies the
-          # directory name. Use an explicit path-sized buffer instead.
-          sed -i 's/char fnbuf\[1\];/char fnbuf[FILNAMSIZ + 1];/' unix/unix.c
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          # unzip embeds __DATE__ in its version banner.
-          export SOURCE_DATE_EPOCH=1
-
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # The upstream macosx preset predates modern Darwin headers, and
-              # its configure script executes target programs and misdetects
-              # declared POSIX functions with modern Clang. Select the known
-              # Darwin feature surface directly without disabling APIs.
-              make -f unix/Makefile unzips -j$NIX_BUILD_CORES \
-                CFLAGS="-O3 -Wall -DBSD4_4 -DUNICODE_SUPPORT -DUTF8_MAYBE_NATIVE" \
-                LFLAGS2="$NIX_LDFLAGS"
-            ''
-            else ''
-              make -f unix/Makefile linux_noasm -j$NIX_BUILD_CORES \
-                LFLAGS2="$NIX_LDFLAGS"
-            ''
-          }
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make -f unix/Makefile prefix=$out install INSTALL=cp
-        '';
-      }
+      # GCC's Fortify treats the historical one-byte struct-hack buffer
+      # as a real one-byte object when defer_dir_attribs() copies the
+      # directory name. Use an explicit path-sized buffer instead.
+      sed -i 's/char fnbuf\[1\];/char fnbuf[FILNAMSIZ + 1];/' unix/unix.c
+    '';
+    preBuild = ''
+      # unzip embeds __DATE__ in its version banner.
+      export SOURCE_DATE_EPOCH=1
+    '';
+    makeFlags = ["-f unix/Makefile"];
+    # On Darwin, the upstream macosx preset predates modern headers and its
+    # configure script executes target programs and misdetects declared POSIX
+    # functions with modern Clang; select the known Darwin feature surface
+    # directly without disabling APIs.
+    buildTargets = [
+      (
+        if stdenv.hostPlatform.isDarwin
+        then "unzips"
+        else "linux_noasm"
+      )
     ];
+    buildFlags =
+      lib.optional stdenv.hostPlatform.isDarwin ''CFLAGS="-O3 -Wall -DBSD4_4 -DUNICODE_SUPPORT -DUTF8_MAYBE_NATIVE"''
+      ++ [''LFLAGS2="$NIX_LDFLAGS"''];
+    installFlags = [''prefix="$out"'' "INSTALL=cp"];
 
     meta = {
       description = "unzip — extract files from ZIP archives";

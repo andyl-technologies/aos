@@ -11,6 +11,8 @@ use anyhow::{Context, Result};
 
 pub use aos_registry_client::registry::store::*;
 
+const MAX_STORE_RECORD_BYTES: usize = 4 * 1024 * 1024;
+
 /// Outcome of [`upsert_realisation`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpsertOutcome {
@@ -42,9 +44,10 @@ pub fn upsert_realisation(
     bless: bool,
 ) -> Result<UpsertOutcome> {
     let path = entry_path(registry_dir, ia_hash)?;
-    let mut entry = if path.exists() {
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading store record {}", path.display()))?;
+    let mut entry = if let Some(content) =
+        crate::fs_io::read_bounded_utf8_optional(&path, MAX_STORE_RECORD_BYTES)
+            .with_context(|| format!("reading store record {}", path.display()))?
+    {
         parse_entry(&content).with_context(|| format!("parsing store record {}", path.display()))?
     } else {
         StoreEntry::default()
@@ -82,11 +85,11 @@ pub fn upsert_realisation(
 /// removed, or if `ia_hash` cannot be sharded.
 pub fn remove_realisations(registry_dir: &Path, ia_hash: &str, ca: Option<&str>) -> Result<bool> {
     let path = entry_path(registry_dir, ia_hash)?;
-    if !path.exists() {
+    let Some(content) = crate::fs_io::read_bounded_utf8_optional(&path, MAX_STORE_RECORD_BYTES)
+        .with_context(|| format!("reading store record {}", path.display()))?
+    else {
         return Ok(false);
-    }
-    let content = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading store record {}", path.display()))?;
+    };
     let mut entry = parse_entry(&content)
         .with_context(|| format!("parsing store record {}", path.display()))?;
 
@@ -114,10 +117,15 @@ pub fn remove_realisations(registry_dir: &Path, ia_hash: &str, ca: Option<&str>)
 }
 
 fn write_entry(path: &Path, entry: &StoreEntry) -> Result<()> {
-    let parent = path.parent().context("store record path has no parent")?;
-    std::fs::create_dir_all(parent)?;
-    std::fs::write(path, serialize_entry(entry))
-        .with_context(|| format!("writing store record {}", path.display()))
+    let serialized = serialize_entry(entry);
+    aos_fs::write_atomic(
+        path,
+        serialized.as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("writing store record {}", path.display()))
 }
 
 #[cfg(test)]

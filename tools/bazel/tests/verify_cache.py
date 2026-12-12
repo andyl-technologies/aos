@@ -7,18 +7,7 @@ import json
 from pathlib import Path
 import subprocess
 
-
-def execution_events(build):
-    """Reads Bazel's stream of successive JSON execution records."""
-    text = (build / "evidence/execution.json").read_text()
-    decoder = json.JSONDecoder()
-    events = []
-    while text.strip():
-        text = text.lstrip()
-        event, length = decoder.raw_decode(text)
-        events.append(event)
-        text = text[length:]
-    return events
+from _events import execution_events
 
 
 def package_files(build):

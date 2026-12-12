@@ -225,7 +225,7 @@ pub(super) fn final_gates(
         .candidate_commit
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("committed run has no candidate commit identity"))?;
-    let head = git_text(
+    let head = crate::git::git_text(
         Path::new(&run.worktree),
         &["rev-parse", "--verify", "HEAD^{commit}"],
     )?;
@@ -382,8 +382,10 @@ fn execute_gate(
     let executable = resolve_gate_executable(gate)?;
     let started = Instant::now();
     let profile = ConfinementProfile::Gates;
-    let arguments: Vec<std::ffi::OsString> =
-        gate.argv[1..].iter().map(std::ffi::OsString::from).collect();
+    let arguments: Vec<std::ffi::OsString> = gate.argv[1..]
+        .iter()
+        .map(std::ffi::OsString::from)
+        .collect();
     let (mut command, confinement) = backend.command(
         &executable,
         &arguments,
@@ -527,16 +529,6 @@ fn verified_existing(
         bail!("run state claims successful gates but retained results failed");
     }
     Ok(record)
-}
-
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {

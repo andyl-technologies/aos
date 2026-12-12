@@ -188,8 +188,12 @@ impl BuildState {
                 if let Ok(builds) = std::fs::read_dir(&builds_dir) {
                     for build_entry in builds.flatten() {
                         let path = build_entry.path();
+                        const MAX_BUILD_STATE_BYTES: usize = 1024 * 1024;
                         if path.extension().is_some_and(|e| e == "json")
-                            && let Ok(data) = std::fs::read_to_string(&path)
+                            && let Ok(data) = aos_fs::read_regular_to_string(
+                                &path,
+                                aos_fs::RegularReadOptions::nofollow(MAX_BUILD_STATE_BYTES),
+                            )
                             && let Ok(state) = serde_json::from_str::<BuildState>(&data)
                             && (state.status == "building" || state.status == "queued")
                         {

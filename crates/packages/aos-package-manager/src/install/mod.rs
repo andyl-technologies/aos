@@ -67,9 +67,7 @@ use {
     aos_nar::info as narinfo,
     output::{InstallResultSummary, install_result_json, install_size_summary},
     plan::{
-        build_download_requests, collect_secondary_artifacts, ensure_reinstall_targets_installed,
-        installed_flags_by_hash, obsolete_installed_hashes,
-        obsolete_installed_hashes_after_install, partition_base_provided_closures,
+        installed_flags_by_hash, obsolete_installed_hashes, partition_base_provided_closures,
         prune_dependency_members, requested_closures_already_installed, resolve_install_closures,
     },
     provenance::verify_install_provenance_from_cache,

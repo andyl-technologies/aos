@@ -25,7 +25,7 @@ pub(super) async fn observe(
 ) -> Result<Observation> {
     let Some(owned_state) = owned_state else {
         ensure!(
-            read_regular(&unit_path(desired), 262_144)?.is_none() && !check_link(desired)?,
+            read_regular(&unit_path(desired), 262_144)?.is_none() && !check_link(desired).await?,
             "unowned unit exists"
         );
         ensure!(
@@ -56,7 +56,7 @@ pub(super) async fn observe(
                 owned_identity(manager, definition).await?;
             }
         } else {
-            ensure!(!check_link(definition)?, "orphan enablement link");
+            ensure!(!check_link(definition).await?, "orphan enablement link");
             if manager_absent(manager, definition).await? {
                 // Unit files live in the volatile /etc upper. A retained ownership record
                 // can outlive them across boot; proven manager absence permits
@@ -96,7 +96,7 @@ pub(super) async fn observe(
     }
 
     ensure!(
-        owned_file(desired)? && check_link(desired)? == desired.enabled,
+        owned_file(desired)? && check_link(desired).await? == desired.enabled,
         "owned resource is incomplete"
     );
     if let Some(trigger) = &desired.trigger {

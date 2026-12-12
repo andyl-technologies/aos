@@ -1,13 +1,23 @@
 ##! setuptools — Python build system and package installer
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
-  python3,
+  buildPackages,
 }: let
   version = "84.0.0";
+  verifyInstalled = ''
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 - <<'PY'
+    import importlib.metadata
+    import setuptools
+
+    assert setuptools.__version__ == "${version}"
+    commands = importlib.metadata.entry_points(group="distutils.commands")
+    assert any(command.name == "editable_wheel" for command in commands)
+    PY
+  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "setuptools";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -45,59 +55,28 @@ in
       hash = "sha256-9GlcISV/DZtTfsJpLJQdAu4UO3zBJ2lBNJpUZXOy73M=";
     };
 
-    buildDeps = [
-      python3
+    # Setuptools is pure Python. Copy its source package and complete
+    # entry-point metadata directly so it can bootstrap PEP 517 builds
+    # without first requiring another Python build backend.
+    installModules = [
+      "setuptools"
+      "_distutils_hack"
     ];
-    runtimeDeps = [
-      python3
-    ];
-    propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd setuptools-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          # Setuptools is pure Python. Copy its source package and complete
-          # entry-point metadata directly so it can bootstrap PEP 517 builds
-          # without first requiring another Python build backend.
-          SITE=$out/lib/python3.14/site-packages
-          mkdir -p $SITE
+    postInstall = ''
+      # Install the distutils hack .pth file so that importing setuptools
+      # automatically provides a distutils compatibility shim
+      printf 'import _distutils_hack; _distutils_hack.do_override()\n' \
+        > "$site/distutils-precedence.pth"
 
-          cp -r setuptools $SITE/
-          cp -r _distutils_hack $SITE/
+      metadata="$site/setuptools-${version}.dist-info"
+      cp -r setuptools.egg-info "$metadata"
+      mv "$metadata/PKG-INFO" "$metadata/METADATA"
+      touch "$metadata/INSTALLER"
+    '';
 
-          # Install the distutils hack .pth file so that importing setuptools
-          # automatically provides a distutils compatibility shim
-          printf 'import _distutils_hack; _distutils_hack.do_override()\n' \
-            > $SITE/distutils-precedence.pth
-
-          metadata=$SITE/setuptools-${version}.dist-info
-          cp -r setuptools.egg-info "$metadata"
-          mv "$metadata/PKG-INFO" "$metadata/METADATA"
-          touch "$metadata/INSTALLER"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          PYTHONPATH=$out/lib/python3.14/site-packages python3 - <<'PY'
-          import importlib.metadata
-          import setuptools
-
-          assert setuptools.__version__ == "${version}"
-          commands = importlib.metadata.entry_points(group="distutils.commands")
-          assert any(command.name == "editable_wheel" for command in commands)
-          PY
-        '';
-      }
-    ];
+    installCheck = verifyInstalled;
+    crossInstallCheck = verifyInstalled;
 
     meta = {
       description = "Python build system and package installer";

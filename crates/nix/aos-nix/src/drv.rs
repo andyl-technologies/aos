@@ -17,6 +17,9 @@
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 
+/// Maximum `.drv` ATerm file size read into memory (32 MiB).
+const MAX_DRV_BYTES: usize = 32 * 1024 * 1024;
+
 /// A fixed-output derivation discovered from a .drv file.
 #[derive(Debug, Clone)]
 pub struct FixedOutputDrv {
@@ -51,8 +54,10 @@ pub struct FixedOutputDrv {
 /// cannot be parsed (missing env section, no outputs, or malformed
 /// strings).
 pub fn parse_drv_for_fod(drv_path: &str) -> Result<Option<FixedOutputDrv>> {
-    let content =
-        std::fs::read_to_string(drv_path).with_context(|| format!("reading {drv_path}"))?;
+    let file = std::fs::File::open(drv_path).with_context(|| format!("opening {drv_path}"))?;
+    let bytes = aos_core::io::read_bounded(file, MAX_DRV_BYTES)
+        .with_context(|| format!("reading {drv_path}"))?;
+    let content = String::from_utf8(bytes).with_context(|| format!("decoding {drv_path}"))?;
 
     // Quick check: if no outputHash, not a FOD.
     if !content.contains("\"outputHash\"") {

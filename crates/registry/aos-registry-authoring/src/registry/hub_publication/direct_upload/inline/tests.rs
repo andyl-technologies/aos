@@ -1,9 +1,9 @@
 //! Drives the pointer pass against a local Hub that offers inline publication.
 
-use std::io::Write as _;
-use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::{Arc, Mutex};
 
+use aos_http::test_server::{TestHttpServer, TestResponse};
 use aos_hub_client::HubClient;
 use aos_hub_client::hub_types::direct_upload::*;
 use aos_transfer::direct_upload::{DirectClientError, ProviderOptions};
@@ -117,55 +117,6 @@ fn capabilities() -> DirectUploadCapabilities {
     }
 }
 
-/// Accepts one control request and returns its connection, method and body.
-fn request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(std::time::Instant::now() < deadline, "expected request");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("local listener: {error}"),
-        }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-
-    let mut bytes = Vec::new();
-    loop {
-        let mut chunk = [0; 4096];
-        let count = stream.read(&mut chunk).unwrap();
-        assert_ne!(count, 0);
-        bytes.extend_from_slice(&chunk[..count]);
-        let Some(end) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&bytes[..end]);
-        let length = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length: ")
-                    .and_then(|value| value.parse::<usize>().ok())
-            })
-            .unwrap();
-        if bytes.len() == end + 4 + length {
-            let method = headers
-                .split_whitespace()
-                .nth(1)
-                .unwrap()
-                .rsplit('/')
-                .next()
-                .unwrap()
-                .to_owned();
-            return (stream, method, bytes[end + 4..].to_vec());
-        }
-    }
-}
-
 fn committed(intent: &DirectUploadIntent) -> DirectSessionStatus {
     DirectSessionStatus {
         session: DirectSessionRef {
@@ -193,38 +144,69 @@ fn committed(intent: &DirectUploadIntent) -> DirectSessionStatus {
     }
 }
 
-/// Answers one inline batch, refusing the items at `staged` paths.
-fn answer_inline(listener: &TcpListener, staged: &[&str]) -> DirectInlineBatch {
-    let (mut stream, method, body) = request(listener);
-    assert_eq!(method, DIRECT_INLINE_METHOD);
-    let batch: DirectInlineBatch = decode_direct_inline_control(&body).unwrap();
-    batch.validate().unwrap();
+#[derive(Default)]
+struct InlineHubState {
+    methods: Vec<String>,
+    inline: Option<DirectInlineBatch>,
+    begin: Option<DirectBeginBatch>,
+}
 
-    let mut sessions = Vec::new();
-    let mut errors = Vec::new();
-    for item in &batch.items {
-        let DirectUploadTarget::PublicationObject { path, .. } = &item.intent.target else {
-            panic!("inline target changed");
-        };
-        if staged.contains(&path.as_str()) {
-            errors.push(DirectItemError {
-                item_id: item.intent.client_operation_id.clone(),
-                code: DirectItemErrorCode::StagedRequired,
-            });
+async fn local_hub(
+    staged: &'static [&'static str],
+) -> (TestHttpServer, HubClient, Arc<Mutex<InlineHubState>>) {
+    let state = Arc::new(Mutex::new(InlineHubState::default()));
+    let recorded = Arc::clone(&state);
+
+    let server = TestHttpServer::serve_handler(move |req| {
+        let method = req.path().rsplit('/').next().unwrap_or_default().to_owned();
+        recorded.lock().unwrap().methods.push(method.clone());
+
+        if method == DIRECT_INLINE_METHOD {
+            let batch: DirectInlineBatch = decode_direct_inline_control(&req.body).unwrap();
+            batch.validate().unwrap();
+
+            let mut sessions = Vec::new();
+            let mut errors = Vec::new();
+            for item in &batch.items {
+                let DirectUploadTarget::PublicationObject { path, .. } = &item.intent.target else {
+                    panic!("inline target changed");
+                };
+                if staged.contains(&path.as_str()) {
+                    errors.push(DirectItemError {
+                        item_id: item.intent.client_operation_id.clone(),
+                        code: DirectItemErrorCode::StagedRequired,
+                    });
+                } else {
+                    sessions.push(committed(&item.intent));
+                }
+            }
+
+            let bytes = encode_direct_inline_control(&DirectUploadResponse {
+                operation_id: batch.operation_id.clone(),
+                sessions,
+                grants: Vec::new(),
+                errors,
+            })
+            .unwrap();
+            recorded.lock().unwrap().inline = Some(batch);
+            TestResponse::status(200, "OK", bytes).with_header("Content-Type", "application/json")
+        } else if method == "BeginBatch" {
+            let begin: DirectBeginBatch = decode_direct_control(&req.body).unwrap();
+            recorded.lock().unwrap().begin = Some(begin);
+            // Refuse before provider effects with a non-authentication error.
+            TestResponse::status(409, "Conflict", Vec::new())
         } else {
-            sessions.push(committed(&item.intent));
+            panic!(
+                "unexpected direct inline request: {} {}",
+                req.method, req.target
+            );
         }
-    }
-    let bytes = encode_direct_inline_control(&DirectUploadResponse {
-        operation_id: batch.operation_id.clone(),
-        sessions,
-        grants: Vec::new(),
-        errors,
     })
+    .await
     .unwrap();
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
-    stream.write_all(&bytes).unwrap();
-    batch
+
+    let hub = HubClient::connect_with_token(&server.base_url(), "original-owned-bearer").unwrap();
+    (server, hub, state)
 }
 
 async fn publish(publication: &Publication, hub: &HubClient) -> Result<bool> {
@@ -253,18 +235,10 @@ async fn publish(publication: &Publication, hub: &HubClient) -> Result<bool> {
     .await
 }
 
-fn local_hub() -> (TcpListener, HubClient) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let hub = HubClient::connect_with_token(&origin, "original-owned-bearer").unwrap();
-    (listener, hub)
-}
-
 #[tokio::test]
 async fn inline_committed_pointers_need_no_staging_or_final_barrier() {
     let publication = publication();
-    let (listener, hub) = local_hub();
+    let (server, hub, state) = local_hub(&[]).await;
     let pointer_count = publication
         .prepared
         .publication
@@ -274,47 +248,35 @@ async fn inline_committed_pointers_need_no_staging_or_final_barrier() {
         .count();
     assert!(pointer_count >= 2);
 
-    let worker = std::thread::spawn(move || {
-        let batch = answer_inline(&listener, &[]);
-        (listener, batch)
-    });
     let result = publish(&publication, &hub).await;
-    let (listener, batch) = worker.join().unwrap();
 
     assert!(result.unwrap());
-    assert_eq!(batch.items.len(), pointer_count);
+    let recorded = state.lock().unwrap();
     // Nothing staged, so no Begin and no final Complete follows.
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    assert_eq!(recorded.methods, vec![DIRECT_INLINE_METHOD.to_string()]);
+    assert_eq!(recorded.inline.as_ref().unwrap().items.len(), pointer_count);
+    drop(recorded);
+    drop(server);
 }
 
 #[tokio::test]
 async fn staged_required_pointers_fall_back_to_staging_under_a_staged_operation() {
     let publication = publication();
-    let (listener, hub) = local_hub();
+    let (server, hub, state) = local_hub(&["info/refs"]).await;
 
-    let worker = std::thread::spawn(move || {
-        let inline = answer_inline(&listener, &["info/refs"]);
-
-        // The refused pointer alone is admitted through the staged lifecycle.
-        // Refuse it before provider effects with a non-authentication error.
-        let (mut stream, method, body) = request(&listener);
-        assert_eq!(method, "BeginBatch");
-        let begin: DirectBeginBatch = decode_direct_control(&body).unwrap();
-        stream
-            .write_all(b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .unwrap();
-        (listener, inline, begin)
-    });
     let result = publish(&publication, &hub).await;
-    let (listener, inline, begin) = worker.join().unwrap();
 
     assert_eq!(
         result.unwrap_err().downcast_ref::<DirectClientError>(),
         Some(&DirectClientError::Blocked)
     );
+    let recorded = state.lock().unwrap();
+    assert_eq!(
+        recorded.methods,
+        vec![DIRECT_INLINE_METHOD.to_string(), "BeginBatch".to_string()]
+    );
+    let inline = recorded.inline.as_ref().unwrap();
+    let begin = recorded.begin.as_ref().unwrap();
     assert_eq!(begin.items.len(), 1);
     let staged = &begin.items[0];
     let DirectUploadTarget::PublicationObject { path, .. } = &staged.target else {
@@ -334,8 +296,6 @@ async fn staged_required_pointers_fall_back_to_staging_under_a_staged_operation(
         staged.client_operation_id
     );
     assert_eq!(original.intent.expected_sha256, staged.expected_sha256);
-    assert_eq!(
-        listener.accept().unwrap_err().kind(),
-        std::io::ErrorKind::WouldBlock
-    );
+    drop(recorded);
+    drop(server);
 }

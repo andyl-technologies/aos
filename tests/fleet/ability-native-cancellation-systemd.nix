@@ -86,6 +86,10 @@ in
       MOUNT = "${pkgs.util-linux}/bin/mount"
       UMOUNT = "${pkgs.util-linux}/bin/umount"
       SERVICE_RENDERER = "${pkgs.systemd.handlers}/bin/aos-service-handler"
+      NATIVE_SERVICE_ORACLE = types.ModuleType("_native_service_oracle")
+      sys.modules[NATIVE_SERVICE_ORACLE.__name__] = NATIVE_SERVICE_ORACLE
+      exec(compile(${builtins.toJSON (builtins.readFile ./_native_service_oracle.py)},
+          "_native_service_oracle.py", "exec"), NATIVE_SERVICE_ORACLE.__dict__)
       SERVICE_FLIGHTS = types.ModuleType("native_reference_service_flights")
       SERVICE_FLIGHTS.__dict__.update(globals())
       exec(compile(${builtins.toJSON (builtins.readFile ./native-reference-service-flights.py)},

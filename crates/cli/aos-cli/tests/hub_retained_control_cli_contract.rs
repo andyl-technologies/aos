@@ -4,10 +4,7 @@ use std::ffi::OsString;
 
 use clap::{Command, CommandFactory, Parser};
 
-#[path = "../src/cli/mod.rs"]
-mod cli;
-
-use cli::Cli;
+use aos_cli::cli::Cli;
 
 fn parse_cli<I, T>(args: I) -> Result<Cli, clap::Error>
 where

@@ -99,6 +99,11 @@ impl EntryHeader {
     }
 }
 
+enum FeedStep {
+    Continue(State),
+    NeedMoreInput(State),
+}
+
 impl PackStream {
     pub(super) fn new(expected_checksum: [u8; 32]) -> Self {
         Self {
@@ -152,220 +157,284 @@ impl PackStream {
 
         while !input.is_empty() || matches!(self.state, State::Inflate(_)) {
             let state = std::mem::replace(&mut self.state, State::Failed);
-            self.state = match state {
-                State::Header {
-                    mut bytes,
-                    mut length,
-                } => {
-                    let count = (12 - length).min(input.len());
-                    bytes[length..length + count].copy_from_slice(&input[..count]);
-                    self.consume(&input[..count]);
-                    input = &input[count..];
-                    length += count;
-                    if length < 12 {
-                        State::Header { bytes, length }
-                    } else {
-                        ensure!(&bytes[..4] == b"PACK", "pack stream header is invalid");
-                        let version = u32::from_be_bytes(bytes[4..8].try_into()?);
-                        ensure!(
-                            matches!(version, 2 | 3),
-                            "pack stream version is unsupported"
-                        );
-                        self.expected_count = u32::from_be_bytes(bytes[8..12].try_into()?) as usize;
-                        ensure!(
-                            self.expected_count <= MAX_PUBLISHED_PACK_OBJECTS,
-                            "pack stream exceeds its object-count limit"
-                        );
-                        self.next_entry()
-                    }
+            let step = match state {
+                State::Header { bytes, length } => {
+                    FeedStep::Continue(self.feed_header(bytes, length, &mut input)?)
                 }
-                State::Object(mut header) => {
-                    let byte = input[0];
-                    header.crc.update(&input[..1]);
-                    self.consume(&input[..1]);
-                    input = &input[1..];
-                    if header.first {
-                        header.first = false;
-                        header.type_code = (byte >> 4) & 7;
-                        header.declared_size = usize::from(byte & 0x0f);
-                    } else {
-                        let factor = 1_usize
-                            .checked_shl(header.shift)
-                            .context("packed object size overflows")?;
-                        let part = usize::from(byte & 0x7f)
-                            .checked_mul(factor)
-                            .context("packed object size overflows")?;
-                        header.declared_size = header
-                            .declared_size
-                            .checked_add(part)
-                            .context("packed object size overflows")?;
-                        header.shift = header
-                            .shift
-                            .checked_add(7)
-                            .context("packed object size overflows")?;
-                    }
-                    ensure!(
-                        header.declared_size <= MAX_PACK_OBJECT_BYTES,
-                        "packed object exceeds its decoded-size limit"
-                    );
-                    if byte & 0x80 != 0 {
-                        ensure!(header.shift < usize::BITS, "packed object size overflows");
-                        State::Object(header)
-                    } else {
-                        match header.type_code {
-                            1 => header.inflate(PackedKind::Base(ObjectKind::Commit)),
-                            2 => header.inflate(PackedKind::Base(ObjectKind::Tree)),
-                            3 => header.inflate(PackedKind::Base(ObjectKind::Blob)),
-                            4 => header.inflate(PackedKind::Base(ObjectKind::Tag)),
-                            6 => State::Offset {
-                                header,
-                                distance: 0,
-                                first: true,
-                            },
-                            7 => State::Reference {
-                                header,
-                                bytes: [0; 32],
-                                length: 0,
-                            },
-                            _ => bail!("pack stream contains a reserved object type"),
-                        }
-                    }
-                }
-                State::Offset {
-                    mut header,
-                    mut distance,
-                    first,
-                } => {
-                    let byte = input[0];
-                    header.crc.update(&input[..1]);
-                    self.consume(&input[..1]);
-                    input = &input[1..];
-                    distance = if first {
-                        u64::from(byte & 0x7f)
-                    } else {
-                        distance
-                            .checked_add(1)
-                            .and_then(|value| value.checked_mul(128))
-                            .and_then(|value| value.checked_add(u64::from(byte & 0x7f)))
-                            .context("offset-delta distance overflows")?
-                    };
-                    if byte & 0x80 != 0 {
-                        State::Offset {
-                            header,
-                            distance,
-                            first: false,
-                        }
-                    } else {
-                        ensure!(distance > 0, "offset delta has no earlier base");
-                        let base = header
-                            .offset
-                            .checked_sub(distance)
-                            .context("offset-delta base precedes the pack")?;
-                        header.inflate(PackedKind::OffsetDelta(base))
-                    }
-                }
-                State::Reference {
-                    mut header,
-                    mut bytes,
-                    mut length,
-                } => {
-                    let count = (32 - length).min(input.len());
-                    bytes[length..length + count].copy_from_slice(&input[..count]);
-                    header.crc.update(&input[..count]);
-                    self.consume(&input[..count]);
-                    input = &input[count..];
-                    length += count;
-                    if length < 32 {
-                        State::Reference {
-                            header,
-                            bytes,
-                            length,
-                        }
-                    } else {
-                        header.inflate(PackedKind::ReferenceDelta(bytes))
-                    }
-                }
-                State::Inflate(mut entry) => {
-                    let mut scratch = [0_u8; CHUNK_BYTES];
-                    let before_in = entry.decoder.total_in();
-                    let before_out = entry.decoder.total_out();
-                    let status = entry
-                        .decoder
-                        .decompress(input, &mut scratch, FlushDecompress::None)
-                        .context("inflating streamed packed object")?;
-                    let consumed = usize::try_from(entry.decoder.total_in() - before_in)?;
-                    let produced = usize::try_from(entry.decoder.total_out() - before_out)?;
-                    let size = entry
-                        .data
-                        .len()
-                        .checked_add(produced)
-                        .context("decoded pack size overflows")?;
-                    ensure!(
-                        size <= entry.header.declared_size,
-                        "packed object inflates past its declared size"
-                    );
-                    ensure!(
-                        self.decoded_bytes
-                            .checked_add(size)
-                            .is_some_and(|total| total <= MAX_DECODED_PACK_BYTES),
-                        "pack stream exceeds its aggregate decoded-size limit"
-                    );
-                    // Reserve only the independently bounded output being retained.
-                    entry.data.try_reserve_exact(produced)?;
-                    entry.data.extend_from_slice(&scratch[..produced]);
-                    entry.header.crc.update(&input[..consumed]);
-                    self.consume(&input[..consumed]);
-                    input = &input[consumed..];
-                    if status == Status::StreamEnd {
-                        ensure!(
-                            size == entry.header.declared_size,
-                            "packed object does not match its declared size"
-                        );
-                        ensure!(
-                            entry.decoder.total_in() > 0,
-                            "packed object zlib stream is empty"
-                        );
-                        self.decoded_bytes += size;
-                        self.entries.push(PackedEntry {
-                            offset: entry.header.offset,
-                            crc: entry.header.crc.finalize(),
-                            kind: entry.kind,
-                            data: entry.data,
-                        });
-                        self.next_entry()
-                    } else if consumed == 0 && produced == 0 {
-                        ensure!(input.is_empty(), "packed object inflater made no progress");
-                        self.state = State::Inflate(entry);
-                        break;
-                    } else {
-                        State::Inflate(entry)
-                    }
-                }
-                State::Trailer {
-                    mut bytes,
-                    mut length,
-                } => {
-                    let count = (32 - length).min(input.len());
-                    bytes[length..length + count].copy_from_slice(&input[..count]);
-                    input = &input[count..];
-                    length += count;
-                    if length < 32 {
-                        State::Trailer { bytes, length }
-                    } else {
-                        ensure!(
-                            bytes == self.expected_checksum
-                                && self.payload_hash.clone().finalize()[..]
-                                    == self.expected_checksum,
-                            "pack bytes do not match their filename checksum"
-                        );
-                        State::Complete
-                    }
+                entry_state @ (State::Object(_)
+                | State::Offset { .. }
+                | State::Reference { .. }
+                | State::Inflate(_)) => self.feed_entry(entry_state, &mut input)?,
+                State::Trailer { bytes, length } => {
+                    FeedStep::Continue(self.feed_trailer(bytes, length, &mut input)?)
                 }
                 State::Complete => bail!("pack stream has trailing bytes"),
                 State::Failed => bail!("pack stream previously failed"),
             };
+
+            match step {
+                FeedStep::Continue(next) => self.state = next,
+                FeedStep::NeedMoreInput(next) => {
+                    self.state = next;
+                    break;
+                }
+            }
         }
         Ok(())
+    }
+
+    fn feed_header(
+        &mut self,
+        mut bytes: [u8; 12],
+        mut length: usize,
+        input: &mut &[u8],
+    ) -> Result<State> {
+        let count = (12 - length).min(input.len());
+        bytes[length..length + count].copy_from_slice(&input[..count]);
+        self.consume(&input[..count]);
+        *input = &input[count..];
+        length += count;
+
+        if length < 12 {
+            return Ok(State::Header { bytes, length });
+        }
+
+        ensure!(&bytes[..4] == b"PACK", "pack stream header is invalid");
+        let version = u32::from_be_bytes(bytes[4..8].try_into()?);
+        ensure!(
+            matches!(version, 2 | 3),
+            "pack stream version is unsupported"
+        );
+        self.expected_count = u32::from_be_bytes(bytes[8..12].try_into()?) as usize;
+        ensure!(
+            self.expected_count <= MAX_PUBLISHED_PACK_OBJECTS,
+            "pack stream exceeds its object-count limit"
+        );
+        Ok(self.next_entry())
+    }
+
+    fn feed_entry(&mut self, state: State, input: &mut &[u8]) -> Result<FeedStep> {
+        match state {
+            State::Object(header) => {
+                Ok(FeedStep::Continue(self.feed_object_header(header, input)?))
+            }
+            State::Offset {
+                header,
+                distance,
+                first,
+            } => Ok(FeedStep::Continue(
+                self.feed_offset_delta(header, distance, first, input)?,
+            )),
+            State::Reference {
+                header,
+                bytes,
+                length,
+            } => Ok(FeedStep::Continue(
+                self.feed_reference_delta(header, bytes, length, input),
+            )),
+            State::Inflate(entry) => self.feed_inflate(entry, input),
+            _ => bail!("pack stream reached invalid entry state"),
+        }
+    }
+
+    fn feed_object_header(&mut self, mut header: EntryHeader, input: &mut &[u8]) -> Result<State> {
+        let byte = input[0];
+        header.crc.update(&input[..1]);
+        self.consume(&input[..1]);
+        *input = &input[1..];
+
+        if header.first {
+            header.first = false;
+            header.type_code = (byte >> 4) & 7;
+            header.declared_size = usize::from(byte & 0x0f);
+        } else {
+            let factor = 1_usize
+                .checked_shl(header.shift)
+                .context("packed object size overflows")?;
+            let part = usize::from(byte & 0x7f)
+                .checked_mul(factor)
+                .context("packed object size overflows")?;
+            header.declared_size = header
+                .declared_size
+                .checked_add(part)
+                .context("packed object size overflows")?;
+            header.shift = header
+                .shift
+                .checked_add(7)
+                .context("packed object size overflows")?;
+        }
+        ensure!(
+            header.declared_size <= MAX_PACK_OBJECT_BYTES,
+            "packed object exceeds its decoded-size limit"
+        );
+
+        if byte & 0x80 != 0 {
+            ensure!(header.shift < usize::BITS, "packed object size overflows");
+            return Ok(State::Object(header));
+        }
+
+        match header.type_code {
+            1 => Ok(header.inflate(PackedKind::Base(ObjectKind::Commit))),
+            2 => Ok(header.inflate(PackedKind::Base(ObjectKind::Tree))),
+            3 => Ok(header.inflate(PackedKind::Base(ObjectKind::Blob))),
+            4 => Ok(header.inflate(PackedKind::Base(ObjectKind::Tag))),
+            6 => Ok(State::Offset {
+                header,
+                distance: 0,
+                first: true,
+            }),
+            7 => Ok(State::Reference {
+                header,
+                bytes: [0; 32],
+                length: 0,
+            }),
+            _ => bail!("pack stream contains a reserved object type"),
+        }
+    }
+
+    fn feed_offset_delta(
+        &mut self,
+        mut header: EntryHeader,
+        mut distance: u64,
+        first: bool,
+        input: &mut &[u8],
+    ) -> Result<State> {
+        let byte = input[0];
+        header.crc.update(&input[..1]);
+        self.consume(&input[..1]);
+        *input = &input[1..];
+
+        distance = if first {
+            u64::from(byte & 0x7f)
+        } else {
+            distance
+                .checked_add(1)
+                .and_then(|value| value.checked_mul(128))
+                .and_then(|value| value.checked_add(u64::from(byte & 0x7f)))
+                .context("offset-delta distance overflows")?
+        };
+
+        if byte & 0x80 != 0 {
+            return Ok(State::Offset {
+                header,
+                distance,
+                first: false,
+            });
+        }
+
+        ensure!(distance > 0, "offset delta has no earlier base");
+        let base = header
+            .offset
+            .checked_sub(distance)
+            .context("offset-delta base precedes the pack")?;
+        Ok(header.inflate(PackedKind::OffsetDelta(base)))
+    }
+
+    fn feed_reference_delta(
+        &mut self,
+        mut header: EntryHeader,
+        mut bytes: [u8; 32],
+        mut length: usize,
+        input: &mut &[u8],
+    ) -> State {
+        let count = (32 - length).min(input.len());
+        bytes[length..length + count].copy_from_slice(&input[..count]);
+        header.crc.update(&input[..count]);
+        self.consume(&input[..count]);
+        *input = &input[count..];
+        length += count;
+
+        if length < 32 {
+            State::Reference {
+                header,
+                bytes,
+                length,
+            }
+        } else {
+            header.inflate(PackedKind::ReferenceDelta(bytes))
+        }
+    }
+
+    fn feed_inflate(&mut self, mut entry: Inflating, input: &mut &[u8]) -> Result<FeedStep> {
+        let mut scratch = [0_u8; CHUNK_BYTES];
+        let before_in = entry.decoder.total_in();
+        let before_out = entry.decoder.total_out();
+        let status = entry
+            .decoder
+            .decompress(input, &mut scratch, FlushDecompress::None)
+            .context("inflating streamed packed object")?;
+        let consumed = usize::try_from(entry.decoder.total_in() - before_in)?;
+        let produced = usize::try_from(entry.decoder.total_out() - before_out)?;
+        let size = entry
+            .data
+            .len()
+            .checked_add(produced)
+            .context("decoded pack size overflows")?;
+
+        ensure!(
+            size <= entry.header.declared_size,
+            "packed object inflates past its declared size"
+        );
+        ensure!(
+            self.decoded_bytes
+                .checked_add(size)
+                .is_some_and(|total| total <= MAX_DECODED_PACK_BYTES),
+            "pack stream exceeds its aggregate decoded-size limit"
+        );
+
+        // Reserve only the independently bounded output being retained.
+        entry.data.try_reserve_exact(produced)?;
+        entry.data.extend_from_slice(&scratch[..produced]);
+        entry.header.crc.update(&input[..consumed]);
+        self.consume(&input[..consumed]);
+        *input = &input[consumed..];
+
+        if status == Status::StreamEnd {
+            ensure!(
+                size == entry.header.declared_size,
+                "packed object does not match its declared size"
+            );
+            ensure!(
+                entry.decoder.total_in() > 0,
+                "packed object zlib stream is empty"
+            );
+            self.decoded_bytes += size;
+            self.entries.push(PackedEntry {
+                offset: entry.header.offset,
+                crc: entry.header.crc.finalize(),
+                kind: entry.kind,
+                data: entry.data,
+            });
+            Ok(FeedStep::Continue(self.next_entry()))
+        } else if consumed == 0 && produced == 0 {
+            ensure!(input.is_empty(), "packed object inflater made no progress");
+            Ok(FeedStep::NeedMoreInput(State::Inflate(entry)))
+        } else {
+            Ok(FeedStep::Continue(State::Inflate(entry)))
+        }
+    }
+
+    fn feed_trailer(
+        &mut self,
+        mut bytes: [u8; 32],
+        mut length: usize,
+        input: &mut &[u8],
+    ) -> Result<State> {
+        let count = (32 - length).min(input.len());
+        bytes[length..length + count].copy_from_slice(&input[..count]);
+        *input = &input[count..];
+        length += count;
+
+        if length < 32 {
+            return Ok(State::Trailer { bytes, length });
+        }
+
+        ensure!(
+            bytes == self.expected_checksum
+                && self.payload_hash.clone().finalize()[..] == self.expected_checksum,
+            "pack bytes do not match their filename checksum"
+        );
+        Ok(State::Complete)
     }
 
     fn next_entry(&self) -> State {

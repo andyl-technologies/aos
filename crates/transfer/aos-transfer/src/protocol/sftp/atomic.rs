@@ -51,13 +51,12 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sha2::{Digest as _, Sha256};
 use ssh2::{ErrorCode, OpenFlags, OpenType, RenameFlags, Session, Sftp};
 
 use super::SFTP_CHUNK_SIZE;
 use crate::protocol::conditional::{
-    content_version, lock_attempts, lock_file_contents, lock_file_name, lock_timeout_error,
-    precondition_failed_result, written_result, WritePrecondition, LOCK_POLL,
+    LOCK_POLL, WritePrecondition, content_version, lock_attempts, lock_file_contents,
+    lock_file_name, lock_timeout_error, precondition_failed_result, written_result,
 };
 use crate::types::TransferResult;
 
@@ -224,26 +223,15 @@ fn read_version(sftp: &Sftp, path: &Path) -> Result<Option<String>> {
         Err(error) => return Err(error).with_context(|| format!("opening {}", path.display())),
     };
 
-    let version = stream_content_version(&mut file)
-        .with_context(|| format!("reading {}", path.display()))?;
+    let version =
+        stream_content_version(&mut file).with_context(|| format!("reading {}", path.display()))?;
     Ok(Some(version))
 }
 
 /// Computes [`content_version`] by streaming chunks directly into SHA-256
 /// instead of buffering the entire remote file in memory.
 fn stream_content_version(reader: &mut impl Read) -> std::io::Result<String> {
-    let mut hasher = Sha256::new();
-    let mut buffer = vec![0_u8; SFTP_CHUNK_SIZE];
-
-    loop {
-        let count = reader.read(&mut buffer)?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-    }
-
-    Ok(hex::encode(hasher.finalize()))
+    Ok(aos_core::digest::Sha256Digest::from_reader(reader)?.hex())
 }
 
 /// Exclusively creates a fresh temporary sibling of `filename` in `parent`.

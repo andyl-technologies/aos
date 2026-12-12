@@ -130,14 +130,22 @@ fn current_process_ready(marker: &Path, stat: &Path) -> Result<bool> {
 }
 
 fn current_process_ready_with_schema(marker: &Path, stat: &Path, schema: &str) -> Result<bool> {
-    let bytes = match fs::read(marker) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => {
-            return Err(error).with_context(|| format!("reading {}", marker.display()));
-        }
+    const MAX_MARKER_BYTES: usize = 16 * 1024;
+    const MAX_PROC_STAT_BYTES: usize = 16 * 1024;
+
+    let Some(bytes) = aos_fs::read_regular_optional(
+        marker,
+        aos_fs::RegularReadOptions::nofollow(MAX_MARKER_BYTES),
+    )
+    .with_context(|| format!("reading {}", marker.display()))?
+    else {
+        return Ok(false);
     };
-    let stat = fs::read_to_string(stat).context("reading container PID-1 identity")?;
+    let stat = aos_fs::read_regular_to_string(
+        stat,
+        aos_fs::RegularReadOptions::nofollow(MAX_PROC_STAT_BYTES),
+    )
+    .context("reading container PID-1 identity")?;
     let (_, fields) = stat
         .rsplit_once(") ")
         .context("container PID-1 identity has no command terminator")?;

@@ -5,6 +5,15 @@
   trial ? "qualification-v1",
 }: let
   lib = pkgs.lib;
+  verifyScripts = builtins.path {
+    path = ../../tools/bazel/tests;
+    name = "aos-bazel-cache-verify-scripts";
+    filter = path: _type:
+      lib.elem (baseNameOf path) [
+        "_events.py"
+        "verify_cache.py"
+      ];
+  };
   toolchains = pkgs.mkAosBazelToolchains {identity = "cache-proof:${trial}";};
   configured = pkgs.mkAosBazelWorkspace {
     root = ../..;
@@ -45,7 +54,7 @@ in rec {
     pkgs.runCommand "aos-bazel-cross-derivation-cache-proof" {
       buildDeps = [pkgs.python3];
     } ''
-      ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_cache.py} \
+      ${pkgs.python3}/bin/python3 ${verifyScripts}/verify_cache.py \
         --producer ${producer} --consumer ${consumer} --uncached ${uncached} --output "$out"
     '';
 }

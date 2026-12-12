@@ -6,9 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
+use aos_fs::AtomicWriteOptions;
 use aos_nar::cache::NarInfoSigner;
 use aos_nar::info;
-use aos_registry_authoring::registry::nixcache::generate_static_cache_with_roots;
+use aos_registry_authoring::registry::nixcache::{
+    StaticCacheOptions, generate_static_cache_with_roots,
+};
 use aos_registry_authoring::registry::release::verify_release_entries;
 use aos_registry_format::release::RegistryReleaseEntry;
 use aos_release_format::build::BuildReportV1;
@@ -59,16 +62,18 @@ pub(super) async fn run(
         .collect::<Vec<_>>();
     verify_release_entries(&args.registry, &entries)?;
 
-    let (key_id, key_path) = parse_key_spec(&args.cache_key)?;
+    let cache_spec = aos_crypto::key_spec::parse_key_spec(&args.cache_key)
+        .context("cache key must use nonempty KEY_ID=PATH")?;
+    let (key_id, key_path) = (cache_spec.key_id, Path::new(cache_spec.path));
     let requirement = plan
         .signers
         .iter()
         .find(|requirement| requirement.role == SignerRole::Cache)
         .context("release plan lacks cache signer policy")?;
-    if requirement.threshold != 1 || requirement.key_ids.as_slice() != [key_id.as_str()] {
+    if requirement.threshold != 1 || requirement.key_ids.as_slice() != [key_id] {
         bail!("Nix narinfo format requires the plan's one exact cache signer key");
     }
-    let trusted_key = load_cache_public_key(&key_id, &key_path)?;
+    let trusted_key = load_cache_public_key(key_id, key_path)?;
     let external = ExternalSigner::resolve(
         args.signer_executable.as_deref(),
         args.signer_config.as_deref(),
@@ -79,11 +84,17 @@ pub(super) async fn run(
         .output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".aos-release-cache-")
-        .tempdir_in(parent)?;
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    tokio::fs::create_dir_all(&parent).await?;
+    let parent_for_temp = parent.clone();
+    let temporary = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".aos-release-cache-")
+            .tempdir_in(&parent_for_temp)
+    })
+    .await
+    .context("joining cache staging tempdir worker")??;
     let cache = temporary.path().join("cache");
     let source_roots = report
         .sources
@@ -93,11 +104,13 @@ pub(super) async fn run(
     let report = generate_static_cache_with_roots(
         &args.registry,
         &cache,
-        None,
-        args.priority,
-        args.jobs,
-        None,
-        true,
+        &StaticCacheOptions {
+            key_path: None,
+            priority: args.priority,
+            jobs: args.jobs,
+            membership: None,
+            no_skip: true,
+        },
         &source_roots,
         printer,
     )
@@ -115,15 +128,21 @@ pub(super) async fn run(
     if operation_ids.len() != report.narinfos {
         bail!("cache signer count differs from generated narinfo count");
     }
-    File::open(&cache)?.sync_all()?;
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        &cache,
-        rustix::fs::CWD,
-        &args.output,
-        rustix::fs::RenameFlags::NOREPLACE,
-    )?;
-    File::open(parent)?.sync_all()?;
+    let output_path = args.output.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        File::open(&cache)?.sync_all()?;
+        rustix::fs::renameat_with(
+            rustix::fs::CWD,
+            &cache,
+            rustix::fs::CWD,
+            &output_path,
+            rustix::fs::RenameFlags::NOREPLACE,
+        )?;
+        File::open(&parent)?.sync_all()?;
+        Ok(())
+    })
+    .await
+    .context("joining cache publish worker")??;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.cache-finalization-result/v1",
@@ -153,11 +172,26 @@ async fn sign_narinfos(
     provider_revision: &str,
     external: &ExternalSigner,
 ) -> Result<Vec<String>> {
-    let mut paths = fs::read_dir(cache)?
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    paths.retain(|path| path.extension().and_then(|value| value.to_str()) == Some("narinfo"));
-    paths.sort();
+    let cache_dir = cache.to_path_buf();
+    let unsigned_narinfos =
+        tokio::task::spawn_blocking(move || -> Result<Vec<(PathBuf, Vec<u8>)>> {
+            let mut paths = fs::read_dir(&cache_dir)?
+                .map(|entry| entry.map(|entry| entry.path()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            paths.retain(|path| {
+                path.extension().and_then(|value| value.to_str()) == Some("narinfo")
+            });
+            paths.sort();
+
+            let mut loaded = Vec::with_capacity(paths.len());
+            for path in paths {
+                let body = capture::control_file(&path, "unsigned narinfo")?;
+                loaded.push((path, body));
+            }
+            Ok(loaded)
+        })
+        .await
+        .context("joining narinfo discovery worker")??;
 
     struct PendingNarInfo {
         path: PathBuf,
@@ -167,9 +201,8 @@ async fn sign_narinfos(
     }
 
     let mut nonces = BTreeSet::new();
-    let mut pending = Vec::with_capacity(paths.len());
-    for path in paths {
-        let body = capture::control_file(&path, "unsigned narinfo")?;
+    let mut pending = Vec::with_capacity(unsigned_narinfos.len());
+    for (path, body) in unsigned_narinfos {
         let text = std::str::from_utf8(&body).context("narinfo is not UTF-8")?;
         let parsed = info::parse(text)?;
         if !parsed.signatures.is_empty() {
@@ -229,10 +262,10 @@ async fn sign_narinfos(
         bail!("cache signer batch response count differs from narinfo count");
     }
 
+    let mut signed_writes = Vec::with_capacity(pending.len());
     let mut operations = Vec::with_capacity(pending.len());
     for (item, response) in pending.into_iter().zip(responses) {
-        let signature =
-            aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
+        let signature = aos_core::encoding::decode_base64_canonical(&response.signature_base64)?;
         if signature.len() != 64 {
             bail!("cache provider returned a non-Ed25519 signature length");
         }
@@ -243,16 +276,21 @@ async fn sign_narinfos(
         signed.extend_from_slice(
             format!("Sig: {}:{}\n", key.key_id, response.signature_base64).as_bytes(),
         );
-        fs::write(&item.path, signed)?;
+        signed_writes.push((item.path, signed));
         operations.push(response.provider_operation_id);
     }
-    Ok(operations)
-}
 
-pub(super) fn parse_key_spec(value: &str) -> Result<(String, PathBuf)> {
-    let spec = aos_crypto::key_spec::parse_key_spec(value)
-        .context("cache key must use nonempty KEY_ID=PATH")?;
-    Ok((spec.key_id.to_owned(), PathBuf::from(spec.path)))
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        for (path, signed) in signed_writes {
+            aos_fs::write_atomic(&path, &signed, AtomicWriteOptions::new())
+                .with_context(|| format!("atomically writing signed narinfo {}", path.display()))?;
+        }
+        Ok(())
+    })
+    .await
+    .context("joining signed narinfo writer worker")??;
+
+    Ok(operations)
 }
 
 pub(super) fn load_cache_public_key(key_id: &str, path: &Path) -> Result<TrustedEd25519Key> {

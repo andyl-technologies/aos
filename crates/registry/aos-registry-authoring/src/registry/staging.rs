@@ -26,6 +26,7 @@ pub use aos_registry_format::staging::{
     STAGE_SCHEMA, StageContainerGraph, StageObject, StagePointer, StageRecord, StageRevision,
     StageState, inventory_digest, validate_stage_id,
 };
+pub use capture::StageCaptureRequest;
 
 /// Stores immutable candidate bytes and compare-and-swap stage records locally.
 #[derive(Clone, Debug)]
@@ -267,10 +268,12 @@ impl LocalStageStore {
     fn optional_record(&self, id: &str) -> Result<Option<StageRecord>> {
         validate_stage_id(id)?;
         let path = self.root.join("records").join(format!("{id}.json"));
-        let bytes = match fs::read(path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        let Some(bytes) = crate::fs_io::read_bounded_bytes_optional(
+            &path,
+            aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES,
+        )?
+        else {
+            return Ok(None);
         };
         let record: StageRecord = serde_json::from_slice(&bytes)?;
         record.revision.validate()?;
@@ -283,7 +286,10 @@ impl LocalStageStore {
         {
             bail!("candidate record identity or release state is inconsistent");
         }
-        let frozen = fs::read(self.revision_path(id, record.revision.revision))?;
+        let frozen = crate::fs_io::read_bounded_bytes(
+            &self.revision_path(id, record.revision.revision),
+            aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES,
+        )?;
         if serde_json::from_slice::<StageRevision>(&frozen)? != record.revision {
             bail!("mutable stage record differs from immutable revision");
         }
@@ -312,8 +318,11 @@ impl LocalStageStore {
     }
 
     fn require_targets(&self, id: &str, revision: u64, destinations: &[String]) -> Result<()> {
-        let expected: StageTargets =
-            serde_json::from_slice(&fs::read(self.targets_path(id, revision))?)?;
+        let bytes = crate::fs_io::read_bounded_bytes(
+            &self.targets_path(id, revision),
+            aos_registry_format::staging::wire::MAX_DECODED_REVISION_BYTES,
+        )?;
+        let expected: StageTargets = serde_json::from_slice(&bytes)?;
         if normalized_targets(destinations)? != expected.destinations {
             bail!("candidate destinations differ from the frozen revision; capture a new revision");
         }
@@ -338,11 +347,15 @@ impl LocalStageStore {
 
     fn write_new(&self, path: &Path, bytes: &[u8]) -> Result<()> {
         aos_registry_client::dry_run::refuse_mutation("persist immutable candidate bytes")?;
-        if path.exists() {
-            if fs::read(path)? == bytes {
-                return Ok(());
+        match aos_fs::read_regular_optional(path, aos_fs::RegularReadOptions::nofollow(bytes.len()))
+        {
+            Ok(Some(existing)) if existing == bytes => return Ok(()),
+            Ok(Some(_)) => bail!("immutable stage revision already exists with different bytes"),
+            Err(error) if error.is_exceeds_limit() => {
+                bail!("immutable stage revision already exists with different bytes")
             }
-            bail!("immutable stage revision already exists with different bytes");
+            Err(error) => return Err(error).with_context(|| format!("reading {}", path.display())),
+            Ok(None) => {}
         }
         crate::registry::publication_surface::write_new_durable(path, bytes)
     }

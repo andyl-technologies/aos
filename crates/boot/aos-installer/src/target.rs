@@ -146,7 +146,10 @@ pub fn parse_size(value: &str) -> Result<u64> {
 fn partition_labels(disk: &Path) -> Result<Vec<String>> {
     let mut labels = Vec::new();
     for partition in device::partitions(disk)? {
-        let uevent = fs::read_to_string(partition.join("uevent"))?;
+        let uevent = crate::read_bounded_sysfs_text(
+            &partition.join("uevent"),
+            crate::MAX_SYSFS_UEVENT_BYTES,
+        )?;
         if let Some(label) = uevent
             .lines()
             .find_map(|line| line.strip_prefix("PARTNAME="))
@@ -158,7 +161,7 @@ fn partition_labels(disk: &Path) -> Result<Vec<String>> {
 }
 
 fn read_attribute(path: &Path) -> Option<String> {
-    fs::read_to_string(path)
+    crate::read_bounded_sysfs_text(path, crate::MAX_SYSFS_ATTR_BYTES)
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())

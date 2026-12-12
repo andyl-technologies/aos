@@ -1,13 +1,16 @@
 //! `cargo-deny` JSONL report parsing, disposition matching, and unused-exception enforcement.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::PathBuf;
 
 use anyhow::{Context, Result, bail};
+use aos_fs::RegularReadOptions;
 use serde_json::Value;
 
 use super::CheckAccumulator;
+
+/// Upper bound on `cargo-deny -f json` JSONL report files loaded into memory.
+const MAX_CARGO_DENY_REPORT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Evaluates `cargo-deny` JSONL reports against active exceptions and, when all
 /// inputs are valid, verifies that no active exception is unused.
@@ -97,8 +100,11 @@ pub(super) fn evaluate_cargo_reports(
 pub fn parse_cargo_deny_reports(reports: &[PathBuf]) -> Result<BTreeSet<(String, String)>> {
     let mut findings = BTreeSet::new();
     for report in reports {
-        let source = fs::read_to_string(report)
-            .with_context(|| format!("cannot read cargo-deny report {}", report.display()))?;
+        let source = aos_fs::read_regular_to_string(
+            report,
+            RegularReadOptions::nofollow(MAX_CARGO_DENY_REPORT_BYTES),
+        )
+        .with_context(|| format!("cannot read cargo-deny report {}", report.display()))?;
         let label = report.display().to_string();
         let report_findings = parse_cargo_deny_jsonl(&source, &label)?;
         findings.extend(report_findings);

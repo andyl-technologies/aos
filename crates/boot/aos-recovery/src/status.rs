@@ -3,8 +3,8 @@
 //! Status is assembled only from fixed firmware and signed-UKI paths. It does
 //! not accept caller-provided paths and never returns raw file contents.
 
-use std::fs;
 use std::io;
+use std::path::Path;
 
 use crate::RecoverySession;
 use aos_boot_identity::BootSlot;
@@ -13,6 +13,8 @@ const OS_RELEASE: &str = "/etc/os-release";
 const SECURE_BOOT: &str =
     "/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c";
 const SETUP_MODE: &str = "/sys/firmware/efi/efivars/SetupMode-8be4df61-93ca-11d2-aa0d-00e098032b8c";
+const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
+const MAX_EFI_BOOL_BYTES: u64 = 64;
 
 /// Names the independently installed recovery copy that is currently running.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -102,7 +104,9 @@ impl RecoveryStatus {
     /// Returns [`StatusError`] when the signed recovery os-release cannot be
     /// read or does not carry exactly one canonical `AOS_RECOVERY_COPY` field.
     pub fn collect(session: &RecoverySession) -> Result<Self, StatusError> {
-        let os_release = fs::read_to_string(OS_RELEASE)?;
+        let bytes = aos_boot_media::read_bounded_file(Path::new(OS_RELEASE), MAX_OS_RELEASE_BYTES)?;
+        let os_release = String::from_utf8(bytes)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         let copy = recovery_copy(&os_release)?;
         let firmware = match (efi_boolean(SECURE_BOOT), efi_boolean(SETUP_MODE)) {
             (Some(true), Some(false)) => FirmwarePosture::Enforcing,
@@ -130,7 +134,7 @@ fn slot_posture(session: &RecoverySession, slot: BootSlot) -> SlotPosture {
 }
 
 fn efi_boolean(path: &str) -> Option<bool> {
-    let bytes = fs::read(path).ok()?;
+    let bytes = aos_boot_media::read_bounded_file(Path::new(path), MAX_EFI_BOOL_BYTES).ok()?;
     if bytes.len() != 5 {
         return None;
     }

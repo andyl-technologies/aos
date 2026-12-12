@@ -7,6 +7,9 @@
 
 use super::*;
 
+const MAX_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+const MAX_QUOTE_ARTIFACT_BYTES: usize = 1024 * 1024;
+
 /// Enrolls a quote bundle identity in a verifier trust catalog.
 ///
 /// The supplied evidence file is an operator- or privacy-CA-produced proof that
@@ -80,20 +83,34 @@ pub fn enroll_quote_identity(
 pub(super) fn read_or_create_quote_identity_catalog(
     path: &Path,
 ) -> Result<PackageQuoteIdentityCatalog> {
-    match fs::read_to_string(path) {
-        Ok(content) => parse_quote_identity_catalog(path, &content),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(PackageQuoteIdentityCatalog {
+    match aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_CATALOG_BYTES),
+    )
+    .with_context(|| format!("reading package quote identity catalog {}", path.display()))?
+    {
+        Some(bytes) => {
+            let content = String::from_utf8(bytes).with_context(|| {
+                format!(
+                    "decoding UTF-8 package quote identity catalog {}",
+                    path.display()
+                )
+            })?;
+            parse_quote_identity_catalog(path, &content)
+        }
+        None => Ok(PackageQuoteIdentityCatalog {
             version: 1,
             anchors: Vec::new(),
         }),
-        Err(err) => Err(err)
-            .with_context(|| format!("reading package quote identity catalog {}", path.display())),
     }
 }
 
 pub(super) fn read_quote_identity_catalog(path: &Path) -> Result<PackageQuoteIdentityCatalog> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("reading package quote identity catalog {}", path.display()))?;
+    let content = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_CATALOG_BYTES),
+    )
+    .with_context(|| format!("reading package quote identity catalog {}", path.display()))?;
     let catalog = parse_quote_identity_catalog(path, &content)?;
     if catalog.anchors.is_empty() {
         bail!(
@@ -124,16 +141,16 @@ pub(super) fn write_quote_identity_catalog(
     path: &Path,
     catalog: &PackageQuoteIdentityCatalog,
 ) -> Result<()> {
-    if let Some(parent) = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-    {
-        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    }
     let content = serde_json::to_string_pretty(catalog)
         .context("serializing package quote identity catalog")?;
-    fs::write(path, format!("{content}\n"))
-        .with_context(|| format!("writing package quote identity catalog {}", path.display()))
+    aos_fs::write_atomic(
+        path,
+        format!("{content}\n").as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("writing package quote identity catalog {}", path.display()))
 }
 
 pub(super) fn validate_quote_identity_pin(anchor: &PackageQuoteIdentityPin) -> Result<()> {
@@ -164,15 +181,22 @@ pub(super) fn validate_quote_enrollment_method(method: &str) -> Result<&'static 
 }
 
 pub(super) fn enrollment_evidence_digest(path: &Path) -> Result<String> {
-    let meta = fs::symlink_metadata(path)
-        .with_context(|| format!("reading enrollment evidence metadata {}", path.display()))?;
-    if !meta.file_type().is_file() {
-        bail!(
-            "enrollment evidence {} must be a regular file",
-            path.display()
-        );
-    }
-    file_sha256_digest(path)
+    let file =
+        aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow()).map_err(|error| {
+            match error {
+                aos_fs::FsError::NotRegularFile => {
+                    anyhow::anyhow!(
+                        "enrollment evidence {} must be a regular file",
+                        path.display()
+                    )
+                }
+                other => anyhow::Error::new(other)
+                    .context(format!("opening enrollment evidence {}", path.display())),
+            }
+        })?;
+    let (digest, _) = aos_core::io::hash_reader(file)
+        .with_context(|| format!("hashing enrollment evidence {}", path.display()))?;
+    Ok(digest.to_string())
 }
 
 pub(super) fn quote_identity_digests(dir: &Path) -> Result<PackageQuoteIdentityDigests> {
@@ -193,9 +217,12 @@ pub(super) fn file_sha256_digest(path: &Path) -> Result<String> {
 }
 
 pub(super) fn file_hex(path: &Path) -> Result<String> {
-    fs::read(path)
-        .with_context(|| format!("reading {}", path.display()))
-        .map(hex::encode)
+    aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_QUOTE_ARTIFACT_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))
+    .map(hex::encode)
 }
 
 pub(super) fn validate_quote_identity_digests(

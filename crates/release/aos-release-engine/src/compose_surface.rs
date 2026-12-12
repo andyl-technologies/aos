@@ -23,34 +23,21 @@ use crate::options::ReleaseComposeSurfaceArgs;
 
 use super::{capture, verify};
 
-pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result<()> {
-    if args.output.exists() {
-        bail!(
-            "composed release surface already exists: {}",
-            args.output.display()
-        );
-    }
-    let plan_bytes = crate::read_canonical(&args.plan, "release plan")?;
-    let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
-    plan.validate()?;
-    let destination = plan.destination(&args.to)?;
-    let captured = capture::bundle(&args.bundle)?;
-    if captured.plan_bytes != plan_bytes {
-        bail!("release bundle plan differs from the surface plan");
-    }
-    let manifest_keys = verify::load_trusted_keys(&args.manifest_keys)?;
-    let summary = aos_release_format::verify::verify_release(
-        &captured.plan_bytes,
-        &captured.manifest_bytes,
-        &captured.files,
-        &manifest_keys,
-    )?;
-    let manifest: ManifestEnvelopeV1 =
-        canonical::from_slice(&captured.manifest_bytes, "release manifest")?;
-    if manifest.payload.release_id != plan.release_id {
-        bail!("release manifest identity differs from the surface plan");
-    }
+struct VerifiedTufSurface {
+    set: ImmutableTufSetV1,
+    root_bytes: Vec<u8>,
+    targets_bytes: Vec<u8>,
+    delegated_bytes: Vec<u8>,
+    snapshot_bytes: Vec<u8>,
+    timestamp_version: u64,
+    timestamp_bytes: Vec<u8>,
+}
 
+fn load_and_verify_tuf_surface(
+    args: &ReleaseComposeSurfaceArgs,
+    plan: &ReleasePlan,
+    manifest_envelope_digest: Sha256Digest,
+) -> Result<VerifiedTufSurface> {
     let (root, root_bytes) = read_envelope(&args.root, "TUF root")?;
     let previous_root = args
         .previous_root
@@ -67,13 +54,13 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
         delegated,
         snapshot,
     };
-    let now = parse_utc(&args.now)?;
+    let now =
+        aos_release_format::validation::parse_utc_rfc3339(&args.now, "surface verification time")?;
     let root_keys = verify::load_trusted_keys(&args.trusted_root_keys)?;
     let root_trust = TufRootTrust {
         keys: &root_keys,
         threshold: args.trusted_root_threshold,
     };
-    let manifest_envelope_digest = Sha256Digest::of_bytes(&captured.manifest_bytes);
     verify_immutable_set(
         &set,
         &root_trust,
@@ -102,6 +89,115 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
         bail!("composed timestamp version must increase by exactly one");
     }
 
+    Ok(VerifiedTufSurface {
+        set,
+        root_bytes,
+        targets_bytes,
+        delegated_bytes,
+        snapshot_bytes,
+        timestamp_version: timestamp.signed.version,
+        timestamp_bytes,
+    })
+}
+
+fn install_authorized_release_record(
+    surface: &Path,
+    plan: &ReleasePlan,
+    set: &ImmutableTufSetV1,
+    release_record: Option<&Path>,
+) -> Result<()> {
+    // The record is installed only as the delegated role authorized it: the
+    // exact bytes named by the target entry, at the entry's path. A record
+    // supplied without an entry, or an entry without a record, fails closed.
+    let authorized_record = set
+        .delegated
+        .signed
+        .targets
+        .iter()
+        .find(|target| target.release_id == plan.release_id)
+        .and_then(|target| target.record.as_ref());
+    match (authorized_record, release_record) {
+        (None, None) => Ok(()),
+        (Some(entry), Some(path)) => {
+            let bytes = crate::read_canonical(path, "release record")?;
+            if Sha256Digest::of_bytes(&bytes) != entry.digest
+                || bytes.len() as u64 != entry.length
+                || entry.path
+                    != aos_release_format::record::record_path(plan.release_class, &plan.version)
+            {
+                bail!("release record does not match its delegated TUF target");
+            }
+            install_immutable(&surface.join(&entry.path), &bytes)
+        }
+        (Some(_), None) => {
+            bail!("delegated TUF targets authorize a release record that was not supplied")
+        }
+        (None, Some(_)) => bail!("release record supplied without a delegated TUF target entry"),
+    }
+}
+
+fn install_tuf_metadata(surface: &Path, tuf_surface: &VerifiedTufSurface) -> Result<()> {
+    let tuf = surface.join("tuf");
+    fs::create_dir_all(&tuf)?;
+    let set = &tuf_surface.set;
+    for (name, bytes) in [
+        (
+            format!("{}.root.json", set.root.signed.version),
+            tuf_surface.root_bytes.as_slice(),
+        ),
+        (
+            format!("{}.targets.json", set.targets.signed.version),
+            tuf_surface.targets_bytes.as_slice(),
+        ),
+        (
+            format!(
+                "{}.{}.json",
+                set.delegated.signed.version,
+                set.delegated.signed.role.as_str()
+            ),
+            tuf_surface.delegated_bytes.as_slice(),
+        ),
+        (
+            format!("{}.snapshot.json", set.snapshot.signed.version),
+            tuf_surface.snapshot_bytes.as_slice(),
+        ),
+    ] {
+        install_immutable(&tuf.join(name), bytes)?;
+    }
+    install_mutable(&tuf.join("timestamp.json"), &tuf_surface.timestamp_bytes)
+}
+
+pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result<()> {
+    if args.output.exists() {
+        bail!(
+            "composed release surface already exists: {}",
+            args.output.display()
+        );
+    }
+    let plan_bytes = crate::read_canonical(&args.plan, "release plan")?;
+    let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
+    plan.validate()?;
+    let destination = plan.destination(&args.to)?;
+    let captured = capture::bundle(&args.bundle)?;
+    if captured.plan_bytes != plan_bytes {
+        bail!("release bundle plan differs from the surface plan");
+    }
+    let manifest_keys = verify::load_trusted_keys(&args.manifest_keys)?;
+    let summary = aos_release_format::verify::verify_release(
+        &captured.plan_bytes,
+        &captured.manifest_bytes,
+        &captured.files,
+        &manifest_keys,
+    )?;
+    let manifest: ManifestEnvelopeV1 =
+        canonical::from_slice(&captured.manifest_bytes, "release manifest")?;
+    if manifest.payload.release_id != plan.release_id {
+        bail!("release manifest identity differs from the surface plan");
+    }
+
+    let manifest_envelope_digest = Sha256Digest::of_bytes(&captured.manifest_bytes);
+    let tuf_surface = load_and_verify_tuf_surface(args, &plan, manifest_envelope_digest)?;
+
     let parent = args
         .output
         .parent()
@@ -117,63 +213,18 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
     install_immutable(
         &surface.join(format!(
             "releases/{}/{}/release-manifest.json",
-            set.delegated.signed.role.as_str(),
+            tuf_surface.set.delegated.signed.role.as_str(),
             plan.version
         )),
         &captured.manifest_bytes,
     )?;
-    // The record is installed only as the delegated role authorized it: the
-    // exact bytes named by the target entry, at the entry's path. A record
-    // supplied without an entry, or an entry without a record, fails closed.
-    let authorized_record = set
-        .delegated
-        .signed
-        .targets
-        .iter()
-        .find(|target| target.release_id == plan.release_id)
-        .and_then(|target| target.record.as_ref());
-    match (authorized_record, args.release_record.as_deref()) {
-        (None, None) => {}
-        (Some(entry), Some(path)) => {
-            let bytes = crate::read_canonical(path, "release record")?;
-            if Sha256Digest::of_bytes(&bytes) != entry.digest
-                || bytes.len() as u64 != entry.length
-                || entry.path
-                    != aos_release_format::record::record_path(plan.release_class, &plan.version)
-            {
-                bail!("release record does not match its delegated TUF target");
-            }
-            install_immutable(&surface.join(&entry.path), &bytes)?;
-        }
-        (Some(_), None) => {
-            bail!("delegated TUF targets authorize a release record that was not supplied")
-        }
-        (None, Some(_)) => bail!("release record supplied without a delegated TUF target entry"),
-    }
-    let tuf = surface.join("tuf");
-    fs::create_dir_all(&tuf)?;
-    for (name, bytes) in [
-        (format!("{}.root.json", set.root.signed.version), root_bytes),
-        (
-            format!("{}.targets.json", set.targets.signed.version),
-            targets_bytes,
-        ),
-        (
-            format!(
-                "{}.{}.json",
-                set.delegated.signed.version,
-                set.delegated.signed.role.as_str()
-            ),
-            delegated_bytes,
-        ),
-        (
-            format!("{}.snapshot.json", set.snapshot.signed.version),
-            snapshot_bytes,
-        ),
-    ] {
-        install_immutable(&tuf.join(name), &bytes)?;
-    }
-    install_mutable(&tuf.join("timestamp.json"), &timestamp_bytes)?;
+    install_authorized_release_record(
+        &surface,
+        &plan,
+        &tuf_surface.set,
+        args.release_record.as_deref(),
+    )?;
+    install_tuf_metadata(&surface, &tuf_surface)?;
     sync_directories(&surface)?;
     rustix::fs::renameat_with(
         rustix::fs::CWD,
@@ -189,8 +240,8 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
         "destination": destination.name,
         "release_id": summary.release_id,
         "manifest_envelope_digest": manifest_envelope_digest,
-        "snapshot_version": set.snapshot.signed.version,
-        "timestamp_version": timestamp.signed.version,
+        "snapshot_version": tuf_surface.set.snapshot.signed.version,
+        "timestamp_version": tuf_surface.timestamp_version,
         "output": args.output,
     })) {
         return Ok(());
@@ -198,8 +249,8 @@ pub(super) fn run(args: &ReleaseComposeSurfaceArgs, printer: &Printer) -> Result
     printer.success(&format!(
         "Composed release {} with TUF snapshot {} and timestamp {} at {}",
         plan.release_id,
-        set.snapshot.signed.version,
-        timestamp.signed.version,
+        tuf_surface.set.snapshot.signed.version,
+        tuf_surface.timestamp_version,
         args.output.display()
     ));
     Ok(())
@@ -212,10 +263,6 @@ where
     let bytes = crate::read_canonical(path, label)?;
     let envelope = canonical::from_slice(&bytes, label)?;
     Ok((envelope, bytes))
-}
-
-fn parse_utc(value: &str) -> Result<std::time::SystemTime> {
-    aos_release_format::validation::parse_utc_rfc3339(value, "surface verification time")
 }
 
 fn install_immutable(path: &Path, bytes: &[u8]) -> Result<()> {

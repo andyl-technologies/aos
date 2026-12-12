@@ -285,6 +285,7 @@ in {
       SECURE_BOOT_TEST_KEYS = "${pkgs.secure-boot-test-keys}"
       SYSTEMD = "${pkgs.systemd}"
       MEASURED_BOOT_LIB = ${builtins.toJSON "${./_measured_boot_lib.py}"}
+      MEASURED_BOOT_DIR = ${builtins.toJSON "${./_measured_boot}"}
     ''
     + builtins.readFile ./_measured-boot.py;
 }

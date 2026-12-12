@@ -11,16 +11,15 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
-use aos_activation::adapter::CancellationToken;
+use aos_activation::adapter::{CancellationToken, FixedRuntimeControl};
 use aos_core::Sha256Digest;
 use aos_module_format::graph::GRAPH_LIMITS;
 use clap::Parser as _;
 
 use super::{binding, reader};
-use aos_package_manager::native_deployment::{NativeDeploymentArgs, NativeDeploymentCommand};
-use aos_deployment::input::ImportControl;
 use aos_deployment::process::run_bounded_with_input_limit;
 use aos_deployment::store::temp_roots::TemporaryRoots;
+use aos_package_manager::native_deployment::{NativeDeploymentArgs, NativeDeploymentCommand};
 
 const TRANSFER_LIMIT: usize = 8 * 1024 * 1024;
 const RECEIPT_LIMIT: u64 = reader::AUTHORIZATION_LIMIT;
@@ -251,7 +250,7 @@ fn run(
         input,
         TRANSFER_LIMIT,
         TRANSFER_LIMIT,
-        &ImportControl(cancellation),
+        &FixedRuntimeControl::new(60_000).with_cancellation(cancellation),
         &environment,
     )?;
     ensure!(

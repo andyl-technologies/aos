@@ -1,16 +1,20 @@
 //! Nix store introspection, release-policy checks, and realisation graph publication.
 
+use crate::registry::store::{self, DepEdge, NarBytes, Realisation, UpsertOutcome};
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
-use aos_nix::configure_aos_nix_store;
-use crate::registry::store::{self, DepEdge, NarBytes, Realisation, UpsertOutcome};
+use aos_nix::{configure_aos_nix_store, run_nix_bounded};
 use aos_registry_format::consumer::{package_name_bucket, validate_platform_name};
 use aos_registry_format::platform::native_platform;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
+
+pub(in crate::registry_ops) const NIX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
+pub(in crate::registry_ops) const MAX_NIX_QUERY_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+pub(in crate::registry_ops) const MAX_NIX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Builds a `nix`/`nix-store` command for the selected AOS store.
 pub(in crate::registry_ops) fn nix_command(program: &str) -> Result<Command> {
@@ -48,11 +52,15 @@ pub(in crate::registry_ops) fn first_letter(name: &str) -> String {
 
 /// Runs one stable `nix-store --query` operation for the supplied paths.
 fn nix_store_query(query: &str, store_paths: &[&str]) -> Result<Vec<String>> {
-    let output = nix_command("nix-store")?
-        .args(["--query", query])
-        .args(store_paths)
-        .output()
-        .with_context(|| format!("running nix-store --query {query}"))?;
+    let mut command = nix_command("nix-store")?;
+    command.args(["--query", query]).args(store_paths);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_QUERY_TIMEOUT),
+        MAX_NIX_QUERY_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix-store --query {query}"),
+    )?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -165,15 +173,13 @@ pub(in crate::registry_ops) fn resolve_publish_platform(
     store_path: &str,
     platform_override: Option<&str>,
 ) -> Result<String> {
+    const MAX_MARKER_BYTES: usize = 64 * 1024;
     let marker = Path::new(store_path).join(TARGET_PLATFORM_RELATIVE_PATH);
-    let marker_exists = marker
-        .try_exists()
-        .with_context(|| format!("checking target platform marker {}", marker.display()))?;
-    let stamped = if marker_exists {
-        let platform = fs::read_to_string(&marker)
+    let stamped = if let Some(raw) =
+        crate::fs_io::read_bounded_utf8_optional_follow(&marker, MAX_MARKER_BYTES)
             .with_context(|| format!("reading target platform marker {}", marker.display()))?
-            .trim()
-            .to_string();
+    {
+        let platform = raw.trim().to_string();
         validate_platform_name(&platform)
             .with_context(|| format!("invalid target platform marker {}", marker.display()))?;
         Some(platform)
@@ -205,12 +211,14 @@ pub(in crate::registry_ops) fn resolve_publish_platform(
 /// that exact component and its identity-matched corresponding-source companion
 /// so static cache generation cannot omit either artifact.
 fn read_release_policy(store_path: &Path) -> Result<Option<BTreeMap<String, String>>> {
+    const MAX_POLICY_BYTES: usize = 256 * 1024;
     let policy_path = store_path.join(RELEASE_POLICY_RELATIVE_PATH);
-    if !policy_path.exists() {
+    let Some(policy_text) =
+        crate::fs_io::read_bounded_utf8_optional_follow(&policy_path, MAX_POLICY_BYTES)
+            .with_context(|| format!("reading release policy {}", policy_path.display()))?
+    else {
         return Ok(None);
-    }
-    let policy_text = fs::read_to_string(&policy_path)
-        .with_context(|| format!("reading release policy {}", policy_path.display()))?;
+    };
     let mut policy = BTreeMap::new();
     for (index, line) in policy_text.lines().enumerate() {
         let line = line.trim();
@@ -351,8 +359,10 @@ fn validate_store_path_release_policy_in_closure(
                 );
             }
         }
-        let source_info = fs::read_to_string(
-            Path::new(source_path).join("nix-support/qemu-crucible-source-build-info"),
+        const MAX_SOURCE_INFO_BYTES: usize = 256 * 1024;
+        let source_info = crate::fs_io::read_bounded_utf8_follow(
+            &Path::new(source_path).join("nix-support/qemu-crucible-source-build-info"),
+            MAX_SOURCE_INFO_BYTES,
         )
         .with_context(|| format!("reading corresponding-source identity from {source_path}"))?;
         if !source_info
@@ -436,7 +446,8 @@ fn make_content_addressed_paths(store_paths: &[&str]) -> Result<HashMap<String, 
         [store_path] => (*store_path).to_string(),
         _ => format!("{} roots", store_paths.len()),
     };
-    let output = nix_command("nix")?
+    let mut command = nix_command("nix")?;
+    command
         .args([
             "--extra-experimental-features",
             "nix-command ca-derivations",
@@ -444,9 +455,14 @@ fn make_content_addressed_paths(store_paths: &[&str]) -> Result<HashMap<String, 
             "make-content-addressed",
             "--json",
         ])
-        .args(store_paths)
-        .output()
-        .with_context(|| format!("running nix store make-content-addressed on {described}"))?;
+        .args(store_paths);
+    let output = run_nix_bounded(
+        command,
+        None,
+        MAX_NIX_QUERY_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix store make-content-addressed on {described}"),
+    )?;
     if !output.status.success() {
         bail!(
             "nix store make-content-addressed failed for {described}: {}",
@@ -626,8 +642,8 @@ pub(in crate::registry_ops) fn collect_package_store_paths(dir: &Path) -> Result
             if path.extension().and_then(|e| e.to_str()) != Some("toml") {
                 continue;
             }
-            let content = std::fs::read_to_string(&path)
-                .with_context(|| format!("reading {}", path.display()))?;
+            const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+            let content = crate::fs_io::read_bounded_utf8(&path, MAX_PACKAGE_TOML_BYTES)?;
             let value: toml::Value =
                 toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
             let Some(versions) = value.get("versions").and_then(|v| v.as_array()) else {

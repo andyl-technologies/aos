@@ -48,6 +48,14 @@
     module = ./modules/backend-registry;
     src = ./modules/backend-registry;
   };
+  writeWrapper = name: envLines: ''
+    {
+      printf '%s\n' '#!${bash}/bin/bash'
+      ${builtins.concatStringsSep "\n" (map (line: "printf '%s\\n' '${line}'") envLines)}
+      cat ${./bin + "/${name}.sh"}
+    } > "$out/bin/${name}"
+    chmod 0555 "$out/bin/${name}"
+  '';
 in {
   consumer = mkFixture {
     pname = "ability-reference-nginx-consumer";
@@ -78,84 +86,12 @@ in {
         name = "install";
         script = ''
           mkdir -p "$out/bin"
-
-          cat > "$out/bin/ability-reference-setup" <<'SCRIPT'
-          #!${bash}/bin/bash
-          set -eu
-
-          ${coreutils}/bin/install -d -o root -g root -m 0700 \
-            /var/lib/aos \
-            /var/lib/aos/ability-reference \
-            /var/lib/aos/ability-reference/nginx-main \
-            /var/lib/aos/ability-reference/nginx-secondary \
-            /var/lib/aos/ability-runtime/managed-configuration \
-            /var/lib/aos/ability-runtime/managed-configuration/candidates \
-            /var/lib/aos/ability-runtime/managed-configuration/revisions \
-            /var/lib/aos/ability-runtime/nginx \
-            /var/lib/aos/ability-runtime/nginx/candidates \
-            /var/lib/aos/ability-runtime/nginx/validations \
-            /var/lib/aos/ability-runtime/nginx/associations \
-            /var/lib/aos/ability-runtime/nginx/sandbox
-          ${coreutils}/bin/install -d -o root -g root -m 0755 \
-            /var/lib/aos/ability-reference/backends \
-            /var/lib/aos/ability-reference/backends/app-a \
-            /var/lib/aos/ability-reference/backends/app-b \
-            /var/lib/aos/ability-reference/backends/app-c
-          SCRIPT
-
-          cat > "$out/bin/ability-reference-matrix-start" <<'SCRIPT'
-          #!${bash}/bin/bash
-          exec ${coreutils}/bin/sleep infinity
-          SCRIPT
-
-          cat > "$out/bin/ability-reference-matrix-reload" <<'SCRIPT'
-          #!${bash}/bin/bash
-          set -eu
-
-          ${coreutils}/bin/touch "/run/$1.reloaded"
-          SCRIPT
-
-          cat > "$out/bin/ability-reference-nginx-start" <<'SCRIPT'
-          #!${bash}/bin/bash
-          set -eu
-
-          instance=$1
-          exec ${nginx}/bin/nginx \
-            -c "/var/lib/aos/ability-reference/$instance.conf" \
-            -p "/var/lib/aos/ability-reference/$instance" \
-            -g 'daemon off;'
-          SCRIPT
-
-          cat > "$out/bin/ability-reference-nginx-reload" <<'SCRIPT'
-          #!${bash}/bin/bash
-          set -eu
-
-          instance=$1
-          printf '%s\n' "$instance" >> /run/ability-nginx-reload.calls
-          if [ "$instance" = nginx-secondary ] \
-              && [ -e /run/ability-force-native-reload-failure ]; then
-            echo "deliberate native reload failure for $instance" >&2
-            exit 70
-          fi
-
-          exec ${nginx}/bin/nginx \
-            -c "/var/lib/aos/ability-reference/$instance.conf" \
-            -p "/var/lib/aos/ability-reference/$instance" \
-            -s reload
-          SCRIPT
-
-          cat > "$out/bin/ability-reference-http-backend" <<'SCRIPT'
-          #!${bash}/bin/bash
-          set -eu
-
-          application=$1
-          port=$2
-          exec ${python3}/bin/python3 -m http.server "$port" \
-            --bind 127.0.0.1 \
-            --directory "/var/lib/aos/ability-reference/backends/$application"
-          SCRIPT
-
-          chmod 0555 "$out"/bin/*
+          ${writeWrapper "ability-reference-setup" ["COREUTILS=${coreutils}"]}
+          ${writeWrapper "ability-reference-matrix-start" ["COREUTILS=${coreutils}"]}
+          ${writeWrapper "ability-reference-matrix-reload" ["COREUTILS=${coreutils}"]}
+          ${writeWrapper "ability-reference-nginx-start" ["NGINX=${nginx}"]}
+          ${writeWrapper "ability-reference-nginx-reload" ["NGINX=${nginx}"]}
+          ${writeWrapper "ability-reference-http-backend" ["PYTHON3=${python3}"]}
         '';
       }
     ];

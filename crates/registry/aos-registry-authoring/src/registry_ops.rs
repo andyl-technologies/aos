@@ -53,6 +53,7 @@ mod git;
 mod images;
 mod inventory_publish;
 mod lifecycle;
+mod lock;
 mod metadata;
 mod native_artifacts;
 mod output_evidence;
@@ -70,6 +71,7 @@ mod tags;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod trust;
+mod unpublish;
 mod workflow;
 
 pub use cache_validation::validate;
@@ -103,10 +105,10 @@ pub(crate) use publish::{
     publish_canonical_release_entry,
 };
 pub use publish::{PublishRequest, publish};
-pub use query::{packages, show, unpublish, verify};
+pub use query::{packages, show, verify};
 pub use release::{
-    ContainerReleaseAttachment, ReleaseReport, ReleaseStorePublish, ReleaseTreeOptions,
-    load_container_release_attachment, release, release_registry_tree,
+    ContainerReleaseAttachment, ReleaseReport, ReleaseRequest, ReleaseStorePublish,
+    ReleaseTreeOptions, load_container_release_attachment, release, release_registry_tree,
 };
 pub use staging::run_stage;
 pub use store_commands::run_store;
@@ -114,6 +116,7 @@ pub(crate) use store_paths::StoreQueries;
 pub(crate) use tags::release_commit;
 pub use tags::{sign, tag};
 pub use trust::{run_keys, run_trust};
+pub use unpublish::{UnpublishRequest, unpublish};
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     aos_core::digest::sha256_hex(bytes)

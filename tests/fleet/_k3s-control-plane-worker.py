@@ -1,64 +1,16 @@
 # Fleet test script extracted from tests/fleet/k3s-control-plane-worker.nix.
-# Embedded via builtins.readFile after k3s-lifecycle.py and tool path exports.
+# Embedded via builtins.readFile after k3s-lifecycle.py, tool path exports,
+# and _k3s-fleet-helpers.py.
 
 import base64
 import hashlib
 import json
 import shlex
 
-
-def apply_k3s_module(machine, name, module, replace=False):
-    encoded = base64.b64encode(module.encode()).decode()
-    path = f"/run/{name}.nix"
-    cache = f"/run/{name}-cache"
-    edit = (
-        f"{APM} config replace {name}.nix {path}"
-        if replace
-        else f"{APM} config add {path} --name {name}.nix"
-    )
-    machine.succeed(
-        f"mkdir -p {cache} && "
-        f"printf '%s' '{encoded}' | base64 -d > {path} && "
-        f"XDG_CACHE_HOME={cache} {edit} && "
-        f"XDG_CACHE_HOME={cache} {APM} config apply "
-        f"--eval-root /run/{name}-eval || {{ "
-        "systemctl status --no-pager -l aos-activate.service; "
-        "journalctl -u aos-activate.service --no-pager -n 200; "
-        "exit 1; }",
-        timeout=600,
-    )
-
-
-# Generate the token inside the control-plane guest and copy it to the
-# worker's platform credential namespace through the test channel.
-token = controlplane.succeed(
-    f"{COREUTILS_PKG}/bin/head -c 24 /dev/urandom | "
-    f"{COREUTILS_PKG}/bin/od -An -tx1 | "
-    f"{COREUTILS_PKG}/bin/tr -d ' \\n'"
-).strip()
-assert len(token) == 48, token
-for machine in (controlplane, worker):
-    machine.succeed(
-        "mkdir -p /run/credentials/@system && "
-        f"printf %s {shlex.quote(token)} > "
-        "/run/credentials/@system/k3s-token && "
-        "chmod 0600 /run/credentials/@system/k3s-token"
-    )
-
-controlplane.wait_until_succeeds(
-    "systemctl is-active --quiet aos-config.target", timeout=300
-)
-worker.wait_until_succeeds(
-    "systemctl is-active --quiet aos-config.target", timeout=300
-)
-
-# The fleet test network is intentionally gateway-less. k3s still requires
-# a default route while discovering the host interface, even when node-ip
-# and flannel-iface are pinned, so provide a link-scope route for discovery.
-for machine in (controlplane, worker):
-    machine.succeed(f"{IPROUTE2_PKG}/sbin/ip route replace default dev eth0")
-
-apply_k3s_module(controlplane, "k3s-control-plane", """{
+bootstrap_k3s_cluster(
+    controlplane,
+    "k3s-control-plane",
+    """{
   aos.apm.desiredPackages = [ "k3s-control-plane" "longhorn-manager" ];
   longhorn = {
     enable = true;
@@ -71,8 +23,10 @@ apply_k3s_module(controlplane, "k3s-control-plane", """{
     networking.flannelInterface = "eth0";
   };
 }
-""")
-apply_k3s_module(worker, "k3s-worker", """{
+""",
+    worker,
+    "k3s-worker",
+    """{
   aos.apm.desiredPackages = [ "k3s-worker" ];
   k3s = {
     enable = true;
@@ -85,43 +39,8 @@ apply_k3s_module(worker, "k3s-worker", """{
     networking.flannelInterface = "eth0";
   };
 }
-""")
-
-for machine in (controlplane, worker):
-    manifest = machine.succeed("cat /run/aos/manifest.json")
-    assert token not in manifest, "cluster token leaked into the manifest"
-
-
-def dump_unit(machine, unit):
-    print(f"--- {machine.name}: systemctl status {unit} ---")
-    print(
-        machine.succeed(
-            f"systemctl status --no-pager -l {unit} 2>&1 || true",
-            timeout=30,
-        )
-    )
-    print(f"--- {machine.name}: journalctl -u {unit} ---")
-    print(
-        machine.succeed(
-            f"journalctl -u {unit} --no-pager -n 200 2>&1 || true",
-            timeout=30,
-        )
-    )
-
-
-def wait_unit_active(machine, unit, timeout):
-    try:
-        machine.wait_until_succeeds(
-            f"systemctl is-active {unit}", timeout=timeout
-        )
-    except Exception:
-        dump_unit(machine, unit)
-        print(f"--- {machine.name}: failed units ---")
-        print(machine.succeed("systemctl --failed --no-pager 2>&1 || true"))
-        print(f"--- {machine.name}: pending jobs ---")
-        print(machine.succeed("systemctl list-jobs --no-pager 2>&1 || true"))
-        raise
-
+""",
+)
 
 # Control-plane service active
 # `Type=notify` flips active once k3s emits READY=1 on its

@@ -21,12 +21,13 @@
 //! reason = "planned retirement"
 //! ```
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 
 use crate::security::{KeySource, KeyStore, TrustedKey, key_fingerprint, parse_signing_key};
+
+const MAX_KEYS_TOML_BYTES: usize = 1024 * 1024;
 
 // The committed-roster schema (`KeysToml`, `RosterKey`, `RevokedKey`, and the
 // `KEYS_TOML_SCHEMA` version) moved to the wasm-clean `aos-registry-format`
@@ -49,11 +50,16 @@ pub use aos_registry_format::manifest::{KEYS_TOML_SCHEMA, KeysToml, RevokedKey, 
 /// `registry:Ed25519:<base64>` form.
 pub fn load_keys_toml(root: &Path) -> Result<Option<KeysToml>> {
     let path = root.join("keys.toml");
-    if !path.exists() {
+    let Some(bytes) = aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_KEYS_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+    else {
         return Ok(None);
-    }
+    };
     let content =
-        fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        String::from_utf8(bytes).with_context(|| format!("reading {} as UTF-8", path.display()))?;
     let roster: KeysToml =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
     validate_roster(&roster)?;
@@ -92,8 +98,13 @@ pub fn load_keys_toml_at_commit(repo_dir: &Path, commit: &str) -> Result<Option<
 pub fn write_keys_toml(root: &Path, roster: &KeysToml) -> Result<()> {
     validate_roster(roster)?;
     let content = toml::to_string_pretty(roster).context("serializing keys.toml")?;
-    fs::write(root.join("keys.toml"), content)
-        .with_context(|| format!("writing {}", root.join("keys.toml").display()))?;
+    let path = root.join("keys.toml");
+    aos_fs::write_atomic(
+        &path,
+        content.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -186,6 +197,8 @@ fn validate_roster(roster: &KeysToml) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use tempfile::TempDir;
 

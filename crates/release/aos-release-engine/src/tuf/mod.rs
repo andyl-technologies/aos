@@ -13,7 +13,7 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::time::SystemTime;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::manifest::ManifestEnvelopeV1;
@@ -75,7 +75,8 @@ pub(super) async fn run(
 }
 
 fn load_tuf_context(args: &ReleaseTufArgs) -> Result<LoadedTufContext> {
-    let now = parse_utc(&args.now, "TUF verification time")?;
+    let now =
+        aos_release_format::validation::parse_utc_rfc3339(&args.now, "TUF verification time")?;
     let plan_bytes = crate::read_canonical(&args.plan, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
@@ -246,25 +247,29 @@ pub(super) fn persist_set(output: &Path, root_bytes: &[u8], set: &ImmutableTufSe
         .tempdir_in(parent)?;
     let sealed = temporary.path().join("metadata");
     fs::create_dir(&sealed)?;
-    write_new(
+    crate::write_new_file_mode(
         &sealed.join(format!("{}.root.json", set.root.signed.version)),
         root_bytes,
+        0o644,
     )?;
-    write_new(
+    crate::write_new_file_mode(
         &sealed.join(format!("{}.targets.json", set.targets.signed.version)),
         &canonical::to_vec(&set.targets)?,
+        0o644,
     )?;
-    write_new(
+    crate::write_new_file_mode(
         &sealed.join(format!(
             "{}.{}.json",
             set.delegated.signed.version,
             set.delegated.signed.role.as_str()
         )),
         &canonical::to_vec(&set.delegated)?,
+        0o644,
     )?;
-    write_new(
+    crate::write_new_file_mode(
         &sealed.join(format!("{}.snapshot.json", set.snapshot.signed.version)),
         &canonical::to_vec(&set.snapshot)?,
+        0o644,
     )?;
     File::open(&sealed)?.sync_all()?;
     rustix::fs::renameat_with(
@@ -278,15 +283,6 @@ pub(super) fn persist_set(output: &Path, root_bytes: &[u8], set: &ImmutableTufSe
     Ok(())
 }
 
-pub(super) fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_new(path, bytes, 0o644)
-        .with_context(|| format!("writing new TUF file {}", path.display()))
-}
-
 fn read_tuf_root(path: &Path, label: &str) -> Result<TufEnvelopeV1<RootMetadataV1>> {
     canonical::from_slice(&crate::read_canonical(path, label)?, label)
-}
-
-pub(super) fn parse_utc(value: &str, label: &str) -> Result<SystemTime> {
-    aos_release_format::validation::parse_utc_rfc3339(value, label)
 }

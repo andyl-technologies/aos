@@ -43,8 +43,8 @@ pub fn acceptor_from_pem(cert_path: &Path, key_path: &Path) -> Result<TlsAccepto
 ///
 /// The certificate is valid for the given `san` subjects (DNS names and/or
 /// IPs). If `san` is empty, `["localhost", "127.0.0.1", "::1"]` is used.
-/// Parent directories are created as needed, and the key file is restricted
-/// to mode `0600` on Unix (best-effort).
+/// Parent directories are created as needed, and both files are written
+/// atomically (certificate mode `0644`, private key mode `0600`).
 ///
 /// # Errors
 ///
@@ -77,53 +77,24 @@ pub fn generate_self_signed(
         .self_signed(&key_pair)
         .context("signing certificate")?;
 
-    // Ensure parent directories exist.
-    if let Some(parent) = cert_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
-    }
-    if let Some(parent) = key_path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating directory {}", parent.display()))?;
-    }
-
-    std::fs::write(cert_path, cert.pem())
-        .with_context(|| format!("writing certificate to {}", cert_path.display()))?;
-    write_private_key_file(key_path, key_pair.serialize_pem().as_bytes())?;
+    aos_fs::write_atomic(
+        cert_path,
+        cert.pem().as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("writing certificate to {}", cert_path.display()))?;
+    aos_fs::write_atomic(
+        key_path,
+        key_pair.serialize_pem().as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o600)
+            .create_parents(true),
+    )
+    .with_context(|| format!("writing private key to {}", key_path.display()))?;
 
     acceptor_from_pem(cert_path, key_path)
-}
-
-/// Creates or overwrites `key_path` with `0600` permissions on Unix and
-/// propagates any permission-enforcement error.
-fn write_private_key_file(key_path: &Path, pem_bytes: &[u8]) -> Result<()> {
-    use std::io::Write as _;
-
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt as _;
-        options.mode(0o600);
-    }
-
-    let mut file = options
-        .open(key_path)
-        .with_context(|| format!("opening private key file {}", key_path.display()))?;
-    file.write_all(pem_bytes)
-        .with_context(|| format!("writing private key to {}", key_path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("syncing private key {}", key_path.display()))?;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        std::fs::set_permissions(key_path, std::fs::Permissions::from_mode(0o600)).with_context(
-            || format!("setting 0600 permissions on private key {}", key_path.display()),
-        )?;
-    }
-
-    Ok(())
 }
 
 /// Loads an existing cert/key pair, or generates a self-signed one.

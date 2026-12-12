@@ -6,7 +6,6 @@
 //! consumers. Realized-file evidence is owned by `aos-artifact-evidence`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -60,14 +59,11 @@ pub struct SearchDocument {
 /// segments or accepting author-supplied HTML attribute syntax.
 #[must_use]
 pub fn documentation_anchor(kind: &str, key: &str) -> String {
-    let mut anchor = String::from("doc");
-    for value in [kind, key] {
-        anchor.push(':');
-        for byte in value.bytes() {
-            let _ = write!(anchor, "{byte:02x}");
-        }
-    }
-    anchor
+    format!(
+        "doc:{}:{}",
+        aos_core::digest::encode_hex(kind.as_bytes()),
+        aos_core::digest::encode_hex(key.as_bytes()),
+    )
 }
 
 /// Tokenizes bounded document text into deterministic lowercase search terms.

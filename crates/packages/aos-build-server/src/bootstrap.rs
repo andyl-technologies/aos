@@ -113,11 +113,12 @@ impl BootstrapResponse {
 /// socket cannot be bound, or `accept` fails.
 pub async fn run_bootstrap_listener(state: Arc<AppState>, socket_path: &Path) -> Result<()> {
     // Remove stale socket file if it exists.
-    let _ = std::fs::remove_file(socket_path);
+    let _ = tokio::fs::remove_file(socket_path).await;
 
     // Ensure parent directory exists.
     if let Some(parent) = socket_path.parent() {
-        std::fs::create_dir_all(parent)
+        tokio::fs::create_dir_all(parent)
+            .await
             .with_context(|| format!("creating {}", parent.display()))?;
     }
 
@@ -312,7 +313,13 @@ async fn handle_request(
 ///
 /// Returns `None` if the file cannot be read or the group is not listed.
 fn resolve_group_gid(group_name: &str) -> Option<u32> {
-    let contents = std::fs::read_to_string("/etc/group").ok()?;
+    const MAX_ETC_GROUP_BYTES: usize = 1024 * 1024;
+    let bytes = aos_fs::read_regular(
+        Path::new("/etc/group"),
+        aos_fs::RegularReadOptions::follow(MAX_ETC_GROUP_BYTES),
+    )
+    .ok()?;
+    let contents = String::from_utf8(bytes).ok()?;
     for line in contents.lines() {
         // Format: group_name:password:GID:user_list
         let fields: Vec<&str> = line.splitn(4, ':').collect();

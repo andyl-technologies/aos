@@ -29,10 +29,20 @@
 //! | `config-2` | `config-drive` |
 
 use std::collections::HashMap;
+use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+
+const BLKID_TIMEOUT: Duration = Duration::from_secs(30);
+const BLKID_MAX_STDOUT: usize = 256 * 1024;
+const BLKID_MAX_STDERR: usize = 64 * 1024;
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const IO_CHUNK_BYTES: usize = 8 * 1024;
 
 /// The labels probed for an offline config-drive, in priority order.
 ///
@@ -99,12 +109,142 @@ impl BlkidProbe {
     /// `blkid -L` silently picks one device when several share a label, so the
     /// probe lists every match and rejects ambiguity instead.
     fn device_for_label(&self, label: &str) -> Result<Option<String>> {
-        let out = Command::new(&self.blkid)
+        let mut command = Command::new(&self.blkid);
+        command
             .args(["-c", "/dev/null", "-o", "device", "-t"])
-            .arg(format!("LABEL={label}"))
-            .output()
-            .with_context(|| format!("running {} -t LABEL={label}", self.blkid.display()))?;
+            .arg(format!("LABEL={label}"));
+        let out = run_bounded_output(
+            &mut command,
+            BLKID_TIMEOUT,
+            BLKID_MAX_STDOUT,
+            BLKID_MAX_STDERR,
+        )
+        .with_context(|| format!("running {} -t LABEL={label}", self.blkid.display()))?;
         interpret_blkid_output(&self.blkid, label, &out)
+    }
+}
+
+enum WaitOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    Overflow,
+}
+
+fn run_bounded_output(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("blkid stdout pipe was not created"))?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("blkid stderr pipe was not created"))?;
+    let overflow = AtomicBool::new(false);
+
+    let (wait_outcome, stdout_result, stderr_result) = thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(|| drain_pipe(child_stdout, max_stdout, &overflow, "stdout"));
+        let stderr_handle =
+            scope.spawn(|| drain_pipe(child_stderr, max_stderr, &overflow, "stderr"));
+
+        let wait_outcome = wait_with_timeout(&mut child, timeout, &overflow);
+        let stdout_result = stdout_handle
+            .join()
+            .map_err(|_| io::Error::other("blkid stdout reader thread panicked"))
+            .and_then(|inner| inner);
+        let stderr_result = stderr_handle
+            .join()
+            .map_err(|_| io::Error::other("blkid stderr reader thread panicked"))
+            .and_then(|inner| inner);
+
+        (wait_outcome, stdout_result, stderr_result)
+    });
+
+    let status = match wait_outcome? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("blkid timed out after {} ms", timeout.as_millis()),
+            ));
+        }
+        WaitOutcome::Overflow => {
+            let _ = stdout_result?;
+            let _ = stderr_result?;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "blkid output exceeded byte limit",
+            ));
+        }
+    };
+
+    Ok(Output {
+        status,
+        stdout: stdout_result?,
+        stderr: stderr_result?,
+    })
+}
+
+fn wait_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    overflow: &AtomicBool,
+) -> io::Result<WaitOutcome> {
+    let mut remaining = timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(WaitOutcome::Exited(status));
+        }
+        if overflow.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(WaitOutcome::Overflow);
+        }
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(WaitOutcome::TimedOut);
+        }
+        let step = POLL_INTERVAL.min(remaining);
+        thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
+
+fn drain_pipe(
+    mut pipe: impl io::Read,
+    max_bytes: usize,
+    overflow: &AtomicBool,
+    stream_name: &'static str,
+) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; IO_CHUNK_BYTES];
+    loop {
+        let read = match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let remaining = max_bytes.saturating_sub(buffer.len());
+        if read > remaining {
+            overflow.store(true, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("blkid {stream_name} exceeded {max_bytes}-byte limit"),
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
     }
 }
 
@@ -225,11 +365,21 @@ impl ConfigDriveProbe for FakeProbe {
 #[cfg(test)]
 #[allow(clippy::expect_used)]
 mod tests {
+    use std::io;
     use std::os::unix::process::ExitStatusExt as _;
-    use std::path::Path;
-    use std::process::{ExitStatus, Output};
+    use std::path::{Path, PathBuf};
+    use std::process::{Command, ExitStatus, Output};
+    use std::time::Duration;
 
-    use super::{interpret_blkid_output, single_device};
+    use super::{interpret_blkid_output, run_bounded_output, single_device};
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
 
     fn output(raw_status: i32, stdout: &[u8], stderr: &[u8]) -> Output {
         Output {
@@ -277,6 +427,25 @@ mod tests {
                 error.to_string().contains("failed with"),
                 "unexpected error for {label}: {error}"
             );
+        }
+    }
+
+    #[test]
+    fn bounded_blkid_helper_enforces_timeout_and_output_cap() {
+        if let Some(sleep) = find_bin("sleep") {
+            let mut command = Command::new(sleep);
+            command.arg("30");
+            let error = run_bounded_output(&mut command, Duration::from_millis(120), 64, 64)
+                .expect_err("sleeping probe must time out");
+            assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        }
+
+        if let Some(shell) = find_bin("sh") {
+            let mut command = Command::new(shell);
+            command.args(["-c", "printf '0123456789abcdef'"]);
+            let error = run_bounded_output(&mut command, Duration::from_secs(5), 8, 64)
+                .expect_err("oversized probe output must fail closed");
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
         }
     }
 }

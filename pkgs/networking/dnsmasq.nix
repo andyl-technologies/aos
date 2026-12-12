@@ -19,8 +19,11 @@
   service-management,
 }: let
   version = "2.93";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "dnsmasq";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -51,7 +54,7 @@ in
       hash = "sha256-DADU5cl8gwbl+5MrNIs0JpycKaDn3w6OgpWLQHCSvBk=";
     };
 
-    buildDeps = [gnumake gettext pkg-config];
+    extraBuildDeps = [gettext pkg-config];
     runtimeDeps = [
       libidn2
       lua
@@ -68,41 +71,24 @@ in
     module = ./_dnsmasq;
     moduleDeps = [aos-runtime-checks service-management nftables];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd dnsmasq-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES" all-i18n \
-            COPTS="-DHAVE_LIBIDN2 -DHAVE_LUASCRIPT -DHAVE_DNSSEC -DHAVE_DBUS -DHAVE_CONNTRACK -DHAVE_NFTSET" \
-            LOCALEDIR="$out/share/locale" \
-            LUA=lua \
-            PKG_CONFIG=pkg-config
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install-i18n \
-            COPTS="-DHAVE_LIBIDN2 -DHAVE_LUASCRIPT -DHAVE_DNSSEC -DHAVE_DBUS -DHAVE_CONNTRACK -DHAVE_NFTSET" \
-            DESTDIR= \
-            BINDIR="$out/bin" \
-            MANDIR="$out/share/man" \
-            LOCALEDIR="$out/share/locale" \
-            LUA=lua \
-            PKG_CONFIG=pkg-config
-
-          install -Dm644 trust-anchors.conf "$out/share/dnsmasq/trust-anchors.conf"
-          install -Dm644 dbus/dnsmasq.conf "$out/share/dbus-1/system.d/dnsmasq.conf"
-        '';
-      }
+    sourceRoot = "dnsmasq-${version}";
+    makeFlags = [
+      ''COPTS="-DHAVE_LIBIDN2 -DHAVE_LUASCRIPT -DHAVE_DNSSEC -DHAVE_DBUS -DHAVE_CONNTRACK -DHAVE_NFTSET"''
+      ''LOCALEDIR="$out/share/locale"''
+      "LUA=lua"
+      "PKG_CONFIG=pkg-config"
     ];
+    buildTargets = ["all-i18n"];
+    installTargets = ["install-i18n"];
+    installFlags = [
+      "DESTDIR="
+      ''BINDIR="$out/bin"''
+      ''MANDIR="$out/share/man"''
+    ];
+    postInstall = ''
+      install -Dm644 trust-anchors.conf "$out/share/dnsmasq/trust-anchors.conf"
+      install -Dm644 dbus/dnsmasq.conf "$out/share/dbus-1/system.d/dnsmasq.conf"
+    '';
 
     checks = {
       testing,

@@ -156,18 +156,23 @@ pub fn reconfigure_at(
         }
     }
     let packages = configuration::acquire(config, names, &installed, printer)?;
+    let obsolete = HashSet::new();
     let prepared = prepare_with_inputs(
-        config,
-        profile,
-        &packages.registries,
-        &installed,
-        &packages.closures,
-        &packages.modules,
-        &HashSet::new(),
-        None,
-        Some(runtime),
-        None,
-        &packages.names,
+        &super::PrepareRequest {
+            config,
+            profile,
+            registries: &packages.registries,
+            installed: &installed,
+            closures: &packages.closures,
+            realized_modules: &packages.modules,
+            obsolete: &obsolete,
+            refresh_names: None,
+        },
+        super::PrepareInputs {
+            runtime: Some(runtime),
+            base: None,
+            configured_names: &packages.names,
+        },
     )?;
     let before: BTreeSet<_> = base.deployment.graph().graph().nodes.keys().collect();
     let after: BTreeSet<_> = prepared.deployment.graph().graph().nodes.keys().collect();
@@ -237,18 +242,25 @@ pub fn append_runtime_snapshot(
         .chain(snapshot.entrypoints.iter().cloned())
         .collect();
     let installed = crate::profile::meta::list_meta(&profile)?;
+    let registries = RegistrySet::new(Vec::new());
+    let obsolete = HashSet::new();
+    let configured_names = BTreeSet::new();
     let prepared = prepare_with_inputs(
-        config,
-        &profile,
-        &RegistrySet::new(Vec::new()),
-        &installed,
-        &[],
-        &[],
-        &HashSet::new(),
-        None,
-        Some(&combined),
-        None,
-        &BTreeSet::new(),
+        &super::PrepareRequest {
+            config,
+            profile: &profile,
+            registries: &registries,
+            installed: &installed,
+            closures: &[],
+            realized_modules: &[],
+            obsolete: &obsolete,
+            refresh_names: None,
+        },
+        super::PrepareInputs {
+            runtime: Some(&combined),
+            base: None,
+            configured_names: &configured_names,
+        },
     )?;
     ensure!(
         prepared.additional.is_empty(),

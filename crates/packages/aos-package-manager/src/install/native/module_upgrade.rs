@@ -14,22 +14,33 @@ use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::RegistrySet;
 use aos_registry_format::consumer::PackageMeta;
 
+pub(crate) struct ModuleUpgradeRequest<'a> {
+    pub(crate) config: &'a ApmConfig,
+    pub(crate) profile: &'a Profile,
+    pub(crate) registries: &'a RegistrySet,
+    pub(crate) installed: &'a [InstalledPackageRecord],
+    pub(crate) refresh_names: &'a BTreeSet<String>,
+    pub(crate) download_only: bool,
+}
+
 /// Discovers trusted release alternatives for selected retained interface owners.
 ///
 /// # Errors
 /// Returns an error for invalid original admission or companion identity,
 /// untrusted or malformed release metadata, failed transport, or cancellation.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn realize_module_upgrades(
-    config: &ApmConfig,
-    profile: &Profile,
-    registries: &RegistrySet,
-    installed: &[InstalledPackageRecord],
-    refresh_names: &BTreeSet<String>,
+    request: &ModuleUpgradeRequest<'_>,
     printer: &aos_cli_ui::output::Printer,
-    download_only: bool,
     temporary_roots: &mut Option<aos_deployment::store::temp_roots::TemporaryRoots>,
 ) -> Result<Vec<(String, PackageMeta)>> {
+    let ModuleUpgradeRequest {
+        config,
+        profile,
+        registries,
+        installed,
+        refresh_names,
+        download_only,
+    } = *request;
     if refresh_names.is_empty() {
         return Ok(Vec::new());
     }
@@ -61,13 +72,15 @@ pub(crate) async fn realize_module_upgrades(
     }
     originals.retain(|envelope| eligible.contains(&envelope.package.name));
     discover_modules(
-        config,
-        registries,
-        &[],
-        &originals,
-        &retained_artifacts,
+        &super::ModuleDiscoveryRequest {
+            config,
+            registries,
+            closures: &[],
+            original_envelopes: &originals,
+            retained_artifacts: &retained_artifacts,
+            download_only,
+        },
         printer,
-        download_only,
         temporary_roots,
     )
     .await
@@ -109,26 +122,29 @@ pub(crate) async fn prepare_module_upgrade(
     }
     let mut temporary_roots = None;
     let candidates = realize_module_upgrades(
-        config,
-        profile,
-        registries,
-        installed,
-        refresh_names,
+        &ModuleUpgradeRequest {
+            config,
+            profile,
+            registries,
+            installed,
+            refresh_names,
+            download_only: false,
+        },
         printer,
-        false,
         &mut temporary_roots,
     )
     .await?;
-    let prepared = prepare(
+    let obsolete = HashSet::new();
+    let prepared = prepare(&super::PrepareRequest {
         config,
         profile,
         registries,
         installed,
-        &[],
-        &candidates,
-        &HashSet::new(),
-        Some(refresh_names),
-    )?;
+        closures: &[],
+        realized_modules: &candidates,
+        obsolete: &obsolete,
+        refresh_names: Some(refresh_names),
+    })?;
     let next = aos_deployment::input::read_evaluation_input_in(
         &prepared.evaluation_input,
         &prepared.executable,

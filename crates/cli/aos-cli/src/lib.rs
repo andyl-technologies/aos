@@ -9,7 +9,8 @@
 //! bounded. Its entry-point name selects only the parser; signed artifacts and
 //! current operator authority still select native effects.
 
-mod cli;
+#[doc(hidden)]
+pub mod cli;
 mod commands;
 pub mod entry;
 mod error;

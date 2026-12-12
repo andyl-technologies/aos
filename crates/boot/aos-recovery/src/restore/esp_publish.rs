@@ -11,6 +11,7 @@ use std::process::Command;
 use aos_boot_identity::{BootSlot, parse_normal, pe::read_uki_text};
 
 use crate::trust;
+use crate::{HELPER_TIMEOUT, run_bounded_helper};
 
 use super::{
     Component, ESP_MOUNT, RestoreError, VerifiedBundle, mount_is_read_only_filesystem, run_success,
@@ -247,11 +248,12 @@ pub(super) fn mount_esp_read_only(device: &Path) -> Result<(), RestoreError> {
     if mount_is_read_only_filesystem(ESP_MOUNT, device, "vfat")? {
         return Ok(());
     }
-    let output = Command::new("/bin/mount")
+    let mut command = Command::new("/bin/mount");
+    command
         .args(["-t", "vfat", "-o", "ro,nodev,nosuid,noexec"])
         .arg(device)
-        .arg(ESP_MOUNT)
-        .output()?;
+        .arg(ESP_MOUNT);
+    let output = run_bounded_helper(&mut command, HELPER_TIMEOUT)?;
     if output.status.success() {
         Ok(())
     } else {

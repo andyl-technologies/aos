@@ -137,8 +137,12 @@ impl StoreMap {
                             .with_context(|| format!("invalid record name {}", path.display()));
                     }
                 }
-                let content = std::fs::read_to_string(&path)
-                    .with_context(|| format!("reading store record {}", path.display()))?;
+                const MAX_STORE_RECORD_BYTES: usize = 4 * 1024 * 1024;
+                let content = aos_fs::read_regular_to_string(
+                    &path,
+                    aos_fs::RegularReadOptions::nofollow(MAX_STORE_RECORD_BYTES),
+                )
+                .with_context(|| format!("reading store record {}", path.display()))?;
                 let entry = parse_entry(&content)
                     .with_context(|| format!("parsing store record {}", path.display()))?;
                 entries.insert(ia.to_string(), entry);

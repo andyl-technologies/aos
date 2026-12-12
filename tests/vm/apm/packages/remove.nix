@@ -24,7 +24,7 @@
         REMOVE_STORE="${removeBasicTool}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_remove.bash
+      + builtins.readFile ./_remove/_basic.bash
       + "\nrun_remove_basic\n";
   };
 
@@ -44,7 +44,7 @@
         RIGHT_STORE="${removeRightTool}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_remove.bash
+      + builtins.readFile ./_remove/_autoremove.bash
       + "\nrun_remove_autoremove\n";
   };
 }

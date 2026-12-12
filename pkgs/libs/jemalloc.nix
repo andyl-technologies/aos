@@ -1,9 +1,8 @@
 ##! jemalloc — general-purpose scalable concurrent malloc implementation
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   mkGithubUpstream,
-  gnumake,
   bash,
   perl,
   stdenv,
@@ -53,7 +52,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "jemalloc";
     smokeTest = lib.qualification.cCompileProbe {
@@ -80,75 +79,34 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [gnumake];
-    runtimeDeps =
-      if stdenv.hostPlatform.isDarwin
-      then [bash perl]
-      else [];
+    runtimeDeps = lib.optionals stdenv.hostPlatform.isDarwin [bash perl];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd jemalloc-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          patch -p1 < ${./jemalloc-gcc-16.patch}
-        '';
-      }
-      {
-        name = "configure";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            # jemalloc's C++ allocator API hard-codes GNU libstdc++ for its
-            # link probe and shared library. Darwin's ABI uses libc++, and
-            # its C++ driver supplies the target runtime search path.
-            sed -i 's|-lstdc++|-lc++|g' configure
-            sed -i \
-              's|^\t$(CC) $(DSO_LDFLAGS)|\t$(CXX) $(DSO_LDFLAGS)|' \
-              Makefile.in
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --enable-static
-          ''
-          else ''
-            ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --enable-shared \
-              --enable-static
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            for script in "$out/bin/jemalloc-config" "$out/bin/jemalloc.sh"; do
-              sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$script"
-            done
-            sed -i "1s|^#!.*|#!${perl}/bin/perl|" "$out/bin/jeprof"
-          ''
-          else ''
-            make install
-          '';
-      }
+    patches = [./jemalloc-gcc-16.patch];
+
+    dontDisableStatic = true;
+
+    preConfigure = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      # jemalloc's C++ allocator API hard-codes GNU libstdc++ for its
+      # link probe and shared library. Darwin's ABI uses libc++, and
+      # its C++ driver supplies the target runtime search path.
+      sed -i 's|-lstdc++|-lc++|g' configure
+      sed -i \
+        's|^\t$(CC) $(DSO_LDFLAGS)|\t$(CXX) $(DSO_LDFLAGS)|' \
+        Makefile.in
+    '';
+
+    configureFlags = [
+      "--enable-shared"
+      "--enable-static"
     ];
+
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      for script in "$out/bin/jemalloc-config" "$out/bin/jemalloc.sh"; do
+        sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$script"
+      done
+      sed -i "1s|^#!.*|#!${perl}/bin/perl|" "$out/bin/jeprof"
+    '';
 
     checks = {
       testing,

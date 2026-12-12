@@ -11,6 +11,8 @@ use std::process::ExitCode;
 
 use aos_boot_identity::parse_normal;
 
+const MAX_CMDLINE_BYTES: usize = 64 * 1024;
+
 fn main() -> ExitCode {
     let arguments = env::args_os().skip(1).collect::<Vec<_>>();
     if arguments
@@ -25,7 +27,7 @@ fn main() -> ExitCode {
         _ => return usage(),
     };
 
-    let cmdline = match fs::read_to_string(path) {
+    let cmdline = match read_cmdline_bounded(path) {
         Ok(cmdline) => cmdline,
         Err(error) => {
             eprintln!("aos-boot-identity: cannot read {}: {error}", path.display());
@@ -40,6 +42,13 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn read_cmdline_bounded(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let bytes =
+        aos_fs::read_bounded(&mut file, MAX_CMDLINE_BYTES).map_err(|error| error.to_string())?;
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 fn usage() -> ExitCode {

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, bail};
 
 use crate::assembly::ImageLayoutV1;
+use crate::io_util::{path_text, write_new};
 use crate::tools::PinnedTool;
 
 const MAX_VERITY_OUTPUT_BYTES: u64 = 1024 * 1024;
@@ -149,16 +150,6 @@ fn require_root_hash(value: &str) -> Result<()> {
         bail!("dm-verity root hash must be 64 lowercase hexadecimal digits");
     }
     Ok(())
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_new(path, bytes, 0o644)
-        .with_context(|| format!("writing dm-verity file {}", path.display()))
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("dm-verity path is not UTF-8"))
 }
 
 #[cfg(test)]

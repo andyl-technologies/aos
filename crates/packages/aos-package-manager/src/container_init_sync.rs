@@ -149,30 +149,45 @@ fn wait_for_ready(paths: &RuntimePaths, pid1_start_time: &str, timeout: Duration
     }
 }
 
+const MAX_CONTAINER_MARKER_BYTES: usize = 16 * 1024;
+const MAX_PROC_STAT_BYTES: usize = 16 * 1024;
+
 fn ready_marker_matches(path: &Path, pid1_start_time: &str) -> Result<bool> {
     let expected = format!("schema={READY_SCHEMA}\npid1_start_time={pid1_start_time}\n");
-    match fs::read(path) {
-        Ok(bytes) => Ok(bytes == expected.as_bytes()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error)
-            .with_context(|| format!("reading container readiness marker {}", path.display())),
-    }
+    let Some(bytes) = aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_CONTAINER_MARKER_BYTES),
+    )
+    .with_context(|| format!("reading container readiness marker {}", path.display()))?
+    else {
+        return Ok(false);
+    };
+    Ok(bytes == expected.as_bytes())
 }
 
 fn read_read_only_marker(path: &Path) -> Result<bool> {
     let expected = format!("schema={READ_ONLY_SCHEMA}\n");
-    match fs::read(path) {
-        Ok(bytes) if bytes == expected.as_bytes() => Ok(true),
-        Ok(_) => bail!("container read-only marker {} is malformed", path.display()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error)
-            .with_context(|| format!("reading container read-only marker {}", path.display())),
+    let Some(bytes) = aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_CONTAINER_MARKER_BYTES),
+    )
+    .with_context(|| format!("reading container read-only marker {}", path.display()))?
+    else {
+        return Ok(false);
+    };
+    if bytes == expected.as_bytes() {
+        Ok(true)
+    } else {
+        bail!("container read-only marker {} is malformed", path.display());
     }
 }
 
 fn read_start_time(path: &Path) -> Result<String> {
-    let stat = fs::read_to_string(path)
-        .with_context(|| format!("reading PID-1 identity from {}", path.display()))?;
+    let stat = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PROC_STAT_BYTES),
+    )
+    .with_context(|| format!("reading PID-1 identity from {}", path.display()))?;
     let command_end = stat
         .rfind(") ")
         .with_context(|| format!("PID-1 stat {} has no command terminator", path.display()))?;

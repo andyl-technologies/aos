@@ -15,6 +15,7 @@
 //! connections are shut down gracefully.
 
 use std::path::Path;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -24,7 +25,19 @@ use aos_build_server::{
     self, bootstrap, build, config, drain, routes, sign, store, tls, tokens, views,
 };
 use aos_cli_ui::output::Printer;
+use aos_core::io::read_bounded;
 use aos_nix::aos_nix_env;
+
+use crate::commands::input::read_bounded_file;
+
+/// Maximum accepted size for a configured JWT HMAC secret file (64 KiB).
+const MAX_JWT_SECRET_BYTES: u64 = 64 * 1024;
+
+/// Maximum captured stdout from `nix-store -q --outputs` (1 MiB).
+const MAX_NIX_STORE_STDOUT_BYTES: usize = 1024 * 1024;
+
+/// Maximum captured stderr from `nix-store -q --outputs` (64 KiB).
+const MAX_NIX_STORE_STDERR_BYTES: usize = 64 * 1024;
 
 /// `aos serve` — start the HTTP binary cache server.
 ///
@@ -58,7 +71,8 @@ pub async fn run(printer: &Printer, config_path: &Path) -> Result<()> {
 
     // Initialize the token database.
     let meta_dir = root.join("meta");
-    std::fs::create_dir_all(&meta_dir)
+    tokio::fs::create_dir_all(&meta_dir)
+        .await
         .with_context(|| format!("creating {}", meta_dir.display()))?;
     let token_db_path = meta_dir.join("tokens.db");
     printer.info(&format!("Opening token DB at {}", token_db_path.display()));
@@ -202,11 +216,7 @@ pub async fn run(printer: &Printer, config_path: &Path) -> Result<()> {
 /// random ephemeral secret if no file is configured.
 fn load_jwt_secret(cfg: &config::ServerConfig) -> Result<Vec<u8>> {
     match &cfg.oauth2.jwt_secret_file {
-        Some(path) => {
-            let data = std::fs::read(path)
-                .with_context(|| format!("reading JWT secret from {}", path.display()))?;
-            Ok(data)
-        }
+        Some(path) => read_bounded_file(path, MAX_JWT_SECRET_BYTES, "JWT secret"),
         None => {
             // No secret file configured — generate a random 32-byte key.
             // Tokens signed with this key become invalid on server restart.
@@ -300,22 +310,51 @@ async fn serve_h2(
 /// Runs `nix-store -q --outputs <drv>` to get output paths, then
 /// `nix-store --check-validity` to see if they actually exist.
 fn check_store_outputs(drv: &str) -> bool {
-    let output = match std::process::Command::new("nix-store")
+    let mut child = match Command::new("nix-store")
         .envs(aos_nix_env())
         .args(["-q", "--outputs", drv])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
     {
-        Ok(o) if o.status.success() => o,
-        _ => return false,
+        Ok(child) => child,
+        Err(_) => return false,
     };
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    };
+
+    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(move || read_bounded(stdout_pipe, MAX_NIX_STORE_STDOUT_BYTES));
+        let stderr_handle =
+            scope.spawn(move || read_bounded(stderr_pipe, MAX_NIX_STORE_STDERR_BYTES));
+        (stdout_handle.join(), stderr_handle.join())
+    });
+
+    let stdout_bytes = match (stdout_res, stderr_res) {
+        (Ok(Ok(bytes)), Ok(Ok(_))) => bytes,
+        _ => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+    };
+
+    if !child.wait().is_ok_and(|status| status.success()) {
+        return false;
+    }
+
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
     let paths: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
     if paths.is_empty() {
         return false;
     }
 
-    let mut cmd = std::process::Command::new("nix-store");
+    let mut cmd = Command::new("nix-store");
     cmd.envs(aos_nix_env());
     cmd.arg("--check-validity");
     for p in &paths {

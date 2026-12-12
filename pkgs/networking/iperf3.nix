@@ -1,15 +1,14 @@
 ##! iperf3 — Network throughput measurement tool
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   openssl,
   lksctp-tools,
 }: let
   version = "3.21";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "iperf3";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -36,10 +35,11 @@ in
       hash = "sha256-ZW5EBevWIBId587KPq9DqI956huFfQQaagsTFIAazdg=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [openssl lksctp-tools];
     propagatedDeps = [];
-    configureFlags = "--with-openssl=${openssl}";
+
+    dontDisableStatic = true;
+    configureFlags = ["--with-openssl=${openssl}"];
 
     postInstall = ''ln -s iperf3 "$out/bin/iperf"'';
 

@@ -92,7 +92,10 @@
       imageQcow2Info
     ];
 
-  imageBody = builtins.readFile ./_image.bash;
+  imageBody =
+    builtins.readFile ./_image/_setup.bash
+    + "\n"
+    + builtins.readFile ./_image/_pull-and-list.bash;
 
   mkImageTest = {
     name,

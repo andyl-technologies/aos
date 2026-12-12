@@ -1,10 +1,9 @@
 //! Materialization records, preimage intents, candidate patches, and repair attempt persistence.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use aos_core::Sha256Digest;
 use aos_package_maintenance::agent::{AgentResultV1, AgentTaskV1};
 use aos_package_maintenance::run::{MaterializationRecordV1, PackageUpdateRunV1, RepairAttemptV1};
@@ -144,19 +143,14 @@ impl StateStore {
             .join("attempts")
             .join(run.attempt.to_string())
             .join("patch.diff");
-        match path.symlink_metadata() {
-            Ok(metadata) => {
-                if !metadata.is_file()
-                    || metadata.file_type().is_symlink()
-                    || metadata.len() > MAX_STATE_DOCUMENT_BYTES
-                {
-                    bail!("retained maintenance patch is unsafe or oversized");
+        let max_bytes = usize::try_from(MAX_STATE_DOCUMENT_BYTES).unwrap_or(usize::MAX);
+        aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(max_bytes))
+            .map_err(|error| match error {
+                aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("retained maintenance patch is unsafe or oversized")
                 }
-                Ok(Some(fs::read(path)?))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).context("inspecting retained maintenance patch"),
-        }
+                other => anyhow::Error::new(other).context("reading retained maintenance patch"),
+            })
     }
 
     /// Stores one immutable untrusted adapter proposal before human acceptance.

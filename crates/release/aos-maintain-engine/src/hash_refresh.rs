@@ -7,7 +7,6 @@
 //! Every edit is restored if evaluation or realization fails.
 
 use std::collections::BTreeSet;
-use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -18,10 +17,7 @@ use anyhow::{Context as _, Result, bail};
 use aos_nix::drv::parse_drv_for_fod;
 use aos_nix::{NixCli, aos_nix_env};
 use aos_package_maintenance::envelope::InventoryEnvelopeV1;
-use rnix::StrPart;
-use rnix::types::{
-    Apply, AttrSet, EntryHolder as _, Ident, Str, TokenWrapper as _, TypedNode as _,
-};
+use rnix::types::{Apply, AttrSet, EntryHolder as _, Ident, TokenWrapper as _, TypedNode as _};
 
 use super::materialize::parse_hash_mismatch;
 
@@ -207,24 +203,39 @@ pub(super) async fn execute(
 
     let root = PathBuf::from(&envelope.repository_root);
     let owner = root.join(&unit.owner);
-    let metadata = owner
-        .symlink_metadata()
-        .with_context(|| format!("inspecting package owner {}", unit.owner))?;
-    if !metadata.is_file() || metadata.file_type().is_symlink() {
-        bail!(
-            "package owner {} is not a regular non-symlink file",
-            unit.owner
-        );
-    }
-    if metadata.len() > MAX_OWNER_BYTES {
-        bail!(
-            "package owner {} exceeds the hash refresh size limit",
-            unit.owner
-        );
-    }
+    let owner_path = owner.clone();
+    let owner_label = unit.owner.clone();
+    let (original, mode) = tokio::task::spawn_blocking(move || -> Result<(String, u32)> {
+        let mut file = aos_fs::open_regular(&owner_path, aos_fs::OpenRegularOptions::nofollow())
+            .map_err(|error| match error {
+                aos_fs::FsError::NotRegularFile => {
+                    anyhow::anyhow!("package owner {owner_label} is not a regular non-symlink file")
+                }
+                other => anyhow::Error::new(other)
+                    .context(format!("opening package owner {owner_label}")),
+            })?;
+        let metadata = file
+            .metadata()
+            .with_context(|| format!("inspecting package owner {owner_label}"))?;
+        if metadata.len() > MAX_OWNER_BYTES {
+            bail!("package owner {owner_label} exceeds the hash refresh size limit");
+        }
+        let max_bytes = usize::try_from(MAX_OWNER_BYTES).unwrap_or(usize::MAX);
+        let bytes = aos_fs::read_bounded(&mut file, max_bytes).map_err(|error| match error {
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("package owner {owner_label} exceeds the hash refresh size limit")
+            }
+            other => {
+                anyhow::Error::new(other).context(format!("reading package owner {owner_label}"))
+            }
+        })?;
+        let original = String::from_utf8(bytes)
+            .with_context(|| format!("reading package owner {owner_label}"))?;
+        Ok((original, metadata.permissions().mode()))
+    })
+    .await
+    .context("joining package owner reader task")??;
 
-    let original = fs::read_to_string(&owner)
-        .with_context(|| format!("reading package owner {}", unit.owner))?;
     let locations = hash_locations(&original)?;
     if locations.is_empty() {
         bail!(
@@ -241,7 +252,6 @@ pub(super) async fn execute(
 
     let evaluation_roots = evaluation_roots(&unit.members, &unit.platforms, target);
     let owner_rel = unit.owner.clone();
-    let mode = metadata.permissions().mode();
     let hash_count = locations.len();
 
     // Hold one guard on the async future so Ctrl-C cancellation restores the
@@ -446,13 +456,7 @@ fn hash_locations(source: &str) -> Result<Vec<HashLocation>> {
     Ok(locations)
 }
 
-fn string_literal(node: &rnix::SyntaxNode) -> Option<String> {
-    let string = Str::cast(node.clone())?;
-    match string.parts().as_slice() {
-        [StrPart::Literal(value)] => Some(value.to_string()),
-        _ => None,
-    }
-}
+use super::mutation::string_literal;
 
 fn valid_sha256(value: &str) -> bool {
     if let Some(encoded) = value.strip_prefix("sha256-") {
@@ -612,6 +616,8 @@ fn replace_file(path: &Path, mode: u32, contents: &[u8]) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]

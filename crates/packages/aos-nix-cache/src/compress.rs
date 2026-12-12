@@ -42,12 +42,16 @@ use aos_nix::{NixCli, aos_nix_env};
 /// Returns an error if `nix-store` cannot be spawned or exits with a
 /// non-zero status (e.g. the path is not valid in the local store).
 pub fn streaming_export(store_path: &str) -> Result<Vec<u8>> {
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["--export", store_path])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let mut cmd = Command::new("nix-store");
+    cmd.envs(aos_nix_env()).args(["--export", store_path]);
+
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(MAX_DECOMPRESSED_NAR_BYTES)
+        .max_stderr_bytes(256 * 1024)
+        .stdout_policy(aos_proc::CapturePolicy::Reject)
+        .stderr_policy(aos_proc::CapturePolicy::Truncate);
+
+    let output = aos_proc::run_bounded(cmd, &limits)
         .with_context(|| format!("nix-store --export {store_path}"))?;
 
     if !output.status.success() {
@@ -255,7 +259,9 @@ mod tests {
     fn decompress_nar_round_trips_zstd_and_xz_larger_than_pipe_buffer() {
         // Larger than a typical 64 KiB OS pipe buffer so an unpiped subprocess
         // implementation would have deadlocked.
-        let payload: Vec<u8> = (0..200_000_usize).map(|index| (index % 251) as u8).collect();
+        let payload: Vec<u8> = (0..200_000_usize)
+            .map(|index| (index % 251) as u8)
+            .collect();
 
         let zstd_compressed = compress_zstd(&payload);
         assert_eq!(

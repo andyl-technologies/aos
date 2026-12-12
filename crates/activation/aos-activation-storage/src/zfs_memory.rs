@@ -6,6 +6,8 @@ use std::path::Path;
 use anyhow::{Context as _, Result, bail, ensure};
 
 const MIB: u64 = 1_048_576;
+const MAX_PROC_MEMORY_BYTES: usize = 1024 * 1024;
+const MAX_SYSFS_PARAMETER_BYTES: usize = 4096;
 
 /// Bounded OpenZFS memory allocation percentages and reserve thresholds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -201,7 +203,9 @@ fn percentage(value: u64, percent: u64) -> Result<u64> {
 }
 
 fn read_memory_bytes() -> Result<u64> {
-    let meminfo = fs::read_to_string("/proc/meminfo").context("reading /proc/meminfo")?;
+    let meminfo =
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/meminfo"), MAX_PROC_MEMORY_BYTES)
+            .context("reading /proc/meminfo")?;
     let kilobytes = meminfo
         .lines()
         .find_map(|line| line.strip_prefix("MemTotal:"))
@@ -214,7 +218,7 @@ fn read_memory_bytes() -> Result<u64> {
 
 fn read_parameter(path: impl AsRef<Path>) -> Result<u64> {
     let path = path.as_ref();
-    fs::read_to_string(path)
+    crate::read_bounded_proc_or_sys_text(path, MAX_SYSFS_PARAMETER_BYTES)
         .with_context(|| format!("reading {}", path.display()))?
         .trim()
         .parse::<u64>()
@@ -258,7 +262,9 @@ fn check_at_most(path: impl AsRef<Path>, ceiling: u64) -> Result<()> {
 }
 
 fn reject_zvol_swap() -> Result<()> {
-    let swaps = fs::read_to_string("/proc/swaps").context("reading /proc/swaps")?;
+    let swaps =
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/swaps"), MAX_PROC_MEMORY_BYTES)
+            .context("reading /proc/swaps")?;
     for device in swaps
         .lines()
         .skip(1)
@@ -306,8 +312,11 @@ fn verify_module_version(package_version: &str) -> Result<()> {
         !package_version.is_empty(),
         "packaged OpenZFS version is empty"
     );
-    let running = fs::read_to_string("/sys/module/zfs/version")
-        .context("reading running OpenZFS module version")?;
+    let running = crate::read_bounded_proc_or_sys_text(
+        Path::new("/sys/module/zfs/version"),
+        MAX_SYSFS_PARAMETER_BYTES,
+    )
+    .context("reading running OpenZFS module version")?;
     ensure!(
         running.trim() == package_version,
         "running OpenZFS module {} differs from packaged version {package_version}",

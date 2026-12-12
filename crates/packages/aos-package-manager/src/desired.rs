@@ -132,8 +132,12 @@ struct DesiredFile {
 
 impl DesiredFile {
     fn from_path(path: &Path) -> Result<Self> {
-        let content = std::fs::read_to_string(path)
-            .with_context(|| format!("reading desired package file {}", path.display()))?;
+        const MAX_DESIRED_FILE_BYTES: usize = 1024 * 1024;
+        let content = aos_fs::read_regular_to_string(
+            path,
+            aos_fs::RegularReadOptions::follow(MAX_DESIRED_FILE_BYTES),
+        )
+        .with_context(|| format!("reading desired package file {}", path.display()))?;
         Self::from_str(&content).with_context(|| format!("parsing {}", path.display()))
     }
 

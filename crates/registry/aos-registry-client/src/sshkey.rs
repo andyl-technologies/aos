@@ -9,7 +9,6 @@
 //! halves without shelling out to `ssh-keygen`, so key generation works on
 //! minimal hosts.
 
-use base64::Engine;
 use rand::RngCore;
 
 /// An Ed25519 keypair held as raw seed and public-key bytes.
@@ -54,7 +53,7 @@ impl Ed25519Keypair {
 
     /// The base64-encoded SSH public key blob.
     pub fn public_key_base64(&self) -> String {
-        base64::engine::general_purpose::STANDARD.encode(self.public_key_blob())
+        aos_core::encoding::encode_base64(&self.public_key_blob())
     }
 
     /// The `registry:Ed25519:<base64>` trust-key line for this keypair.
@@ -102,7 +101,7 @@ impl Ed25519Keypair {
         push_ssh_string(&mut blob, &public_blob);
         push_ssh_string(&mut blob, &private);
 
-        let encoded = base64::engine::general_purpose::STANDARD.encode(blob);
+        let encoded = aos_core::encoding::encode_base64(&blob);
         let mut out = "-----BEGIN OPENSSH PRIVATE KEY-----\n".to_string();
         for chunk in encoded.as_bytes().chunks(70) {
             // Base64 output is pure ASCII, so byte-wise chunking cannot

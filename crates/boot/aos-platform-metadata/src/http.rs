@@ -4,11 +4,11 @@
 //! and a hard per-request deadline. This module isolates that behind one
 //! object-safe trait so the fetchers are testable off-box:
 //!
-//! - [`EngineHttp`] — production. Wraps a shared `aos_transfer::TransferEngine` and
-//!   `RetryConfig`, and the net-new `tokio::time::timeout` shim around every
-//!   `engine.execute(...)`. The engine's client is a process-wide singleton
-//!   with only a connect timeout, so a black-hole metadata endpoint could
-//!   otherwise wedge boot; the shim bounds each call.
+//! - [`EngineHttp`] — production. Wraps a shared `aos_transfer::TransferEngine`
+//!   and enforces a per-request `tokio::time::timeout` around every
+//!   `engine.execute(...)`. The engine's client exposes only a connect timeout,
+//!   so a black-hole metadata endpoint could otherwise wedge boot; the timeout
+//!   bounds each call.
 //! - [`RecordedHttp`] — test double. Answers from a fixture map keyed by
 //!   `(method, url)`, so the AWS IMDSv2 token dance and every cloud GET are
 //!   replayable with no network.
@@ -127,9 +127,9 @@ pub trait MetadataHttp: Send + Sync {
 
 /// Production [`MetadataHttp`] over a shared `aos_transfer::TransferEngine`.
 ///
-/// Every call is wrapped in `tokio::time::timeout(self.timeout, …)` — the
-/// net-new shim from the build spec — because the engine's HTTP client exposes
-/// only a connect timeout, not a whole-request one.
+/// Every call is bounded by `tokio::time::timeout(self.timeout, ...)` because
+/// the engine's HTTP client enforces only a connect timeout, not a
+/// whole-request deadline.
 pub struct EngineHttp {
     engine: TransferEngine,
     timeout: Duration,
@@ -137,12 +137,10 @@ pub struct EngineHttp {
 }
 
 impl EngineHttp {
-    /// Build an adapter over `engine` using the given retry policy and the
-    /// default per-request timeout.
+    /// Builds an adapter over `engine` with [`DEFAULT_REQUEST_TIMEOUT`].
     ///
-    /// The retry policy is threaded into the engine config by the caller; it
-    /// is accepted here for API symmetry with the build-spec reuse map and to
-    /// document that retries live below this shim.
+    /// Retry behavior is configured on `engine` by the caller before passing it
+    /// here (see [`Self::default_retry`]).
     pub fn new(engine: TransferEngine) -> Self {
         Self {
             engine,

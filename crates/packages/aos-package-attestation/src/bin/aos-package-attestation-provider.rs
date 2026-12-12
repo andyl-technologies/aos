@@ -10,6 +10,7 @@ const NONCE_PATH: &str = "/run/aos-attest/nonce";
 const EVENT_LOG_PATH: &str = "/run/log/aos-packages.cel";
 const OUTPUT_DIRECTORY: &str = "/var/lib/aos-attest/quote";
 const RESULT_PATH: &str = "/var/lib/aos-attest/quote.json";
+const MAX_NONCE_FILE_BYTES: usize = 4096;
 
 fn main() {
     if let Err(error) = run() {
@@ -29,8 +30,11 @@ fn run() -> Result<()> {
             return Ok(());
         }
 
-        let nonce = fs::read_to_string(nonce_path)
-            .with_context(|| format!("reading verifier nonce {}", nonce_path.display()))?;
+        let nonce = aos_fs::read_regular_to_string(
+            nonce_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_NONCE_FILE_BYTES),
+        )
+        .with_context(|| format!("reading verifier nonce {}", nonce_path.display()))?;
         let event_log = fs::metadata(event_log_path).with_context(|| {
             format!("inspecting package event log {}", event_log_path.display())
         })?;

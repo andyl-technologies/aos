@@ -12,10 +12,11 @@
 //! superblock options. Octal escape sequences (`\040`, `\011`, `\012`, `\134`)
 //! emitted by Linux `mangle_path` / `seq_show_option` are decoded cleanly.
 
-use std::fs;
 use std::io;
+use std::path::Path;
 
 const PROC_MOUNTINFO: &str = "/proc/self/mountinfo";
+const MAX_MOUNTINFO_BYTES: u64 = 4 * 1024 * 1024;
 
 /// One parsed mount table entry from `/proc/self/mountinfo`.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -74,11 +75,8 @@ pub fn unescape_octal(raw: &str) -> String {
     while index < bytes.len() {
         if bytes[index] == b'\\'
             && index + 3 < bytes.len()
-            && let Some(value) = decode_octal_triplet(
-                bytes[index + 1],
-                bytes[index + 2],
-                bytes[index + 3],
-            )
+            && let Some(value) =
+                decode_octal_triplet(bytes[index + 1], bytes[index + 2], bytes[index + 3])
         {
             decoded.push(value);
             index += 4;
@@ -88,15 +86,12 @@ pub fn unescape_octal(raw: &str) -> String {
         index += 1;
     }
 
-    String::from_utf8(decoded).unwrap_or_else(|error| {
-        String::from_utf8_lossy(error.as_bytes()).into_owned()
-    })
+    String::from_utf8(decoded)
+        .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
 }
 
 fn decode_octal_triplet(d0: u8, d1: u8, d2: u8) -> Option<u8> {
-    if !(b'0'..=b'3').contains(&d0)
-        || !(b'0'..=b'7').contains(&d1)
-        || !(b'0'..=b'7').contains(&d2)
+    if !(b'0'..=b'3').contains(&d0) || !(b'0'..=b'7').contains(&d1) || !(b'0'..=b'7').contains(&d2)
     {
         return None;
     }
@@ -147,13 +142,18 @@ pub fn parse(content: &str) -> Vec<MountEntry> {
 ///
 /// Returns any I/O error raised while reading `/proc/self/mountinfo`.
 pub fn read_current() -> io::Result<Vec<MountEntry>> {
-    let content = fs::read_to_string(PROC_MOUNTINFO)?;
+    let bytes = crate::read_bounded_file(Path::new(PROC_MOUNTINFO), MAX_MOUNTINFO_BYTES)?;
+    let content = String::from_utf8(bytes)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
     Ok(parse(&content))
 }
 
 /// Returns all entries whose unescaped mount point equals `mount_point`.
 #[must_use]
-pub fn find_by_mount_point<'a>(entries: &'a [MountEntry], mount_point: &str) -> Vec<&'a MountEntry> {
+pub fn find_by_mount_point<'a>(
+    entries: &'a [MountEntry],
+    mount_point: &str,
+) -> Vec<&'a MountEntry> {
     entries
         .iter()
         .filter(|entry| entry.mount_point == mount_point)

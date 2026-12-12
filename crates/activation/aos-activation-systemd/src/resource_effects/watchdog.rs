@@ -3,7 +3,6 @@
 //! The private ownership record precedes every file mutation and retains both sides of
 //! an update. A foreign configuration or edited ownership record never grants authority.
 
-use std::fs::{self, File};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -14,6 +13,7 @@ use aos_activation::provider::Observation;
 use aos_systemd_client::PinnedSystemdManager;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::fs::{self, File};
 
 use super::{STATE_ROOT, atomic_write, read_regular, reject_symlink_ancestors};
 
@@ -193,17 +193,19 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
         owned_state.complete = false;
         atomic_write(&path, &serde_json::to_vec(&owned_state)?, 0o600)?;
         if configuration.is_some() {
-            fs::remove_file(CONFIGURATION)?;
+            fs::remove_file(CONFIGURATION).await?;
             File::open(
                 Path::new(CONFIGURATION)
                     .parent()
                     .context("watchdog path has no parent")?,
-            )?
-            .sync_all()?;
+            )
+            .await?
+            .sync_all()
+            .await?;
         }
         reexecute().await?;
-        fs::remove_file(&path)?;
-        File::open(STATE_ROOT)?.sync_all()?;
+        fs::remove_file(&path).await?;
+        File::open(STATE_ROOT).await?.sync_all().await?;
         return Ok(json!({}));
     }
 
@@ -255,8 +257,8 @@ pub(super) async fn execute(invocation: &Invocation, action: &str) -> Result<Val
         .parent()
         .context("watchdog path has no parent")?;
     reject_symlink_ancestors(Path::new(CONFIGURATION))?;
-    fs::create_dir_all(parent)?;
-    let metadata = fs::symlink_metadata(parent)?;
+    fs::create_dir_all(parent).await?;
+    let metadata = fs::symlink_metadata(parent).await?;
     ensure!(
         metadata.is_dir() && !metadata.file_type().is_symlink() && metadata.uid() == 0,
         "watchdog configuration directory is not owned by root"

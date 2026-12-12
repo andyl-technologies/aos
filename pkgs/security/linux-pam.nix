@@ -1,16 +1,12 @@
 ##! linux-pam — Pluggable Authentication Modules
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   mkGithubUpstream,
   stdenv,
-  meson,
-  ninja,
-  pkg-config,
   flex,
   bison,
   gettext,
-  python3,
   libxcrypt,
   audit,
   service-management,
@@ -93,7 +89,7 @@
   };
   inherit (upstream) version;
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "linux-pam";
     smokeTest = lib.qualification.cCompileProbe {
@@ -122,14 +118,10 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [
-      meson
-      ninja
-      pkg-config
+    extraBuildDeps = [
       flex
       bison
       gettext
-      python3
     ];
     runtimeDeps = [
       libxcrypt
@@ -139,61 +131,31 @@ in
     module = ./_linux-pam;
     moduleDeps = [service-management];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd Linux-PAM-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          # Meson needs to find its own Python modules (ninja invokes
-          # python3 -m mesonbuild.mesonmain directly).
-          nativeMesonRoot=$(dirname "$(dirname "$(command -v meson)")")
-          export PYTHONPATH="$nativeMesonRoot/lib/python3/site-packages''${PYTHONPATH:+:$PYTHONPATH}"
+    preConfigure =
+      ''
+        # Meson removes build-tree RPATHs when installing libpam. Preserve
+        # its direct runtime libraries so downstream link probes can resolve
+        # libaudit through libpam regardless of the selected C launcher.
+        export LDFLAGS="''${LDFLAGS:-} -Wl,-rpath,${audit}/lib -Wl,-rpath,${libxcrypt}/lib"
+      ''
+      + lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+        export PKG_CONFIG_PATH="${audit}/lib/pkgconfig:${libxcrypt}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      '';
 
-          # Meson removes build-tree RPATHs when installing libpam. Preserve
-          # its direct runtime libraries so downstream link probes can resolve
-          # libaudit through libpam regardless of the selected C launcher.
-          export LDFLAGS="''${LDFLAGS:-} -Wl,-rpath,${audit}/lib -Wl,-rpath,${libxcrypt}/lib"
-
-          ${lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            export PKG_CONFIG_PATH="${audit}/lib/pkgconfig:${libxcrypt}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-          ''}meson setup build \
-            $mesonFlags \
-            --prefix=$out \
-            --sysconfdir=$out/etc \
-            --buildtype=release \
-            --libdir=lib \
-            -Ddefault_library=both \
-            -Ddocs=disabled \
-            -Dexamples=false \
-            -Dxtests=false \
-            -Dnis=disabled \
-            -Dselinux=disabled \
-            -Delogind=disabled \
-            -Dlogind=disabled \
-            -Dopenssl=disabled \
-            -Dpam_userdb=disabled \
-            -Dpam_unix=enabled \
-            -Daudit=enabled
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          ninja -C build install
-        '';
-      }
+    mesonFlags = [
+      "--sysconfdir=${builtins.placeholder "out"}/etc"
+      "-Ddefault_library=both"
+      "-Ddocs=disabled"
+      "-Dexamples=false"
+      "-Dxtests=false"
+      "-Dnis=disabled"
+      "-Dselinux=disabled"
+      "-Delogind=disabled"
+      "-Dlogind=disabled"
+      "-Dopenssl=disabled"
+      "-Dpam_userdb=disabled"
+      "-Dpam_unix=enabled"
+      "-Daudit=enabled"
     ];
 
     meta = {

@@ -22,13 +22,14 @@
 //! ```
 
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
 use aos_registry_format::manifest::RegistryRootConfig;
 use aos_registry_format::support::{SupportDefault, SupportPolicy, SupportTrain, parse_train};
 use serde::{Deserialize, Serialize};
+
+const MAX_REGISTRY_TOML_BYTES: usize = 4 * 1024 * 1024;
 
 /// The support tables one release publication is allowed to write.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -96,8 +97,11 @@ pub fn apply_support_section(directory: &Path, write: &SupportSectionWrite) -> R
     let train = parse_train(&write.train)
         .with_context(|| format!("support train {:?} is not major.minor", write.train))?;
     let path = directory.join("registry.toml");
-    let original = fs::read_to_string(&path)
-        .with_context(|| format!("reading {} for the support policy", path.display()))?;
+    let original = aos_fs::read_regular_to_string(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {} for the support policy", path.display()))?;
     let before: RegistryRootConfig = toml::from_str(&original)
         .with_context(|| format!("parsing {} before the support policy write", path.display()))?;
 
@@ -149,7 +153,12 @@ pub fn apply_support_section(directory: &Path, write: &SupportSectionWrite) -> R
     let after: RegistryRootConfig = toml::from_str(&text)
         .with_context(|| format!("parsing {} after the support policy write", path.display()))?;
     verify_owned_change(&before, &after, write)?;
-    fs::write(&path, text).with_context(|| format!("writing {}", path.display()))?;
+    aos_fs::write_atomic(
+        &path,
+        text.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -215,6 +224,8 @@ fn strip_table(text: &str, header: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
     use aos_registry_format::support::SupportKind;
 

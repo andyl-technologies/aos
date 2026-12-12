@@ -8,13 +8,15 @@
 //!   image objects with their committed byte identities
 //! ```
 
-use anyhow::{Context, Result, bail};
 use crate::registry::objectstore;
+use anyhow::{Context, Result, bail};
 use aos_registry_format::consumer::RegistryRootConfig;
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+
+const MAX_IMAGE_PUBLICATION_RECEIPT_BYTES: usize = 32 * 1024 * 1024;
 
 /// Persists the deterministic transaction marker uploaded after image/catalog
 /// immutables and before any release or channel pointer.
@@ -56,23 +58,29 @@ pub(in crate::registry_ops) fn persist_image_publication_receipt(
     let destination = git_dir
         .join("aos-static-origin/publication-receipts")
         .join(format!("{commit_id}.json"));
-    if let Some(existing) = fs::read(&destination)
-        .ok()
-        .filter(|existing| existing == &bytes)
-    {
-        let _ = existing;
-        return Ok(());
-    }
-    if destination.exists() {
-        bail!("image publication receipt for commit {commit_id} has conflicting bytes");
-    }
     let parent = destination
         .parent()
         .context("publication receipt has no parent")?;
     fs::create_dir_all(parent)?;
-    aos_fs::write_new(&destination, &bytes, 0o644)
-        .with_context(|| format!("persisting image publication receipt for {commit_id}"))?;
-    Ok(())
+    match aos_fs::write_new(&destination, &bytes, 0o644) {
+        Ok(()) => Ok(()),
+        Err(error) if error.is_already_exists() => {
+            let max_bytes = MAX_IMAGE_PUBLICATION_RECEIPT_BYTES.max(bytes.len());
+            let existing = aos_fs::read_regular_optional(
+                &destination,
+                aos_fs::RegularReadOptions::nofollow(max_bytes),
+            )
+            .with_context(|| {
+                format!("reading existing image publication receipt for {commit_id}")
+            })?;
+            if existing.as_deref() == Some(bytes.as_slice()) {
+                return Ok(());
+            }
+            bail!("image publication receipt for commit {commit_id} has conflicting bytes");
+        }
+        Err(error) => Err(error)
+            .with_context(|| format!("persisting image publication receipt for {commit_id}")),
+    }
 }
 
 #[derive(Serialize)]

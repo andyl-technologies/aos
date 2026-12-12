@@ -160,7 +160,7 @@ can commit the root `registry.toml` `[caches]` pointer.
 |---|---|
 | `NarInfo` parsing and formatting | `crates/artifacts/aos-nar/src/info.rs` |
 | Static narinfo rendering, `nar_url`, `nix_cache_info`, `NarInfoSigner` | `crates/artifacts/aos-nar/src/cache.rs` |
-| `apr cache generate` orchestration and completeness checks | `crates/registry/aos-registry-authoring/src/registry/nixcache/`, `registry_ops/distribution.rs` |
+| `apr cache generate` orchestration and completeness checks | `crates/registry/aos-registry-authoring/src/registry/nixcache/`, `registry_ops/distribution/` |
 | Static object upload backends (`fs`, `http`, `s3`, `sftp`) | `crates/packages/aos-nix-cache/src/backend/` |
 | Narinfo-driven consumer download | `crates/packages/aos-package-manager/src/download/` |
 

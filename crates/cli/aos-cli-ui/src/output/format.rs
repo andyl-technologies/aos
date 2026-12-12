@@ -5,10 +5,17 @@ use console::{Style, measure_text_width};
 pub use aos_core::fmt::format_bytes_iec as format_size;
 pub(super) use aos_core::fmt::format_bytes_iec as format_bytes;
 
-pub(super) fn format_table(
+/// Formats an aligned plain-text table from `headers` and `rows` using terminal
+/// display widths (UTF-8 and ANSI-escape aware).
+#[must_use]
+pub fn format_table(headers: &[&str], rows: &[Vec<String>]) -> Vec<String> {
+    format_styled_table(headers, rows, None)
+}
+
+pub(super) fn format_styled_table(
     headers: &[&str],
     rows: &[Vec<String>],
-    header_style: &Style,
+    header_style: Option<&Style>,
 ) -> Vec<String> {
     let column_count = headers
         .len()
@@ -29,8 +36,7 @@ pub(super) fn format_table(
 
     let mut lines = Vec::with_capacity(rows.len() + usize::from(!headers.is_empty()));
     if !headers.is_empty() {
-        let header_line =
-            format_table_row(headers.iter().copied(), &widths, Some(header_style));
+        let header_line = format_table_row(headers.iter().copied(), &widths, header_style);
         lines.push(header_line);
     }
     for row in rows {

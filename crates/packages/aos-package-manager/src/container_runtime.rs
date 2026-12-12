@@ -75,25 +75,31 @@ pub(crate) fn run(
         .context("writing selected container init")
 }
 
+const MAX_INIT_CONFIG_BYTES: usize = 64 * 1024;
+const MAX_READINESS_MARKER_BYTES: usize = 16 * 1024;
+const MAX_PROC_STAT_BYTES: usize = 16 * 1024;
+
 fn read_init(path: &Path) -> Result<Vec<u8>> {
     read_init_command(path)?.map_or_else(|| Ok(Vec::new()), |command| encode_init(&command))
 }
 
 fn read_init_command(path: &Path) -> Result<Option<InitCommand>> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error).context("reading selected init configuration"),
+    let Some(bytes) = aos_fs::read_regular_optional(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_INIT_CONFIG_BYTES),
+    )
+    .map_err(|error| match error {
+        aos_fs::FsError::NotRegularFile => {
+            anyhow::anyhow!("init configuration must be a bounded regular file")
+        }
+        aos_fs::FsError::ExceedsLimit { .. } => {
+            anyhow::anyhow!("init configuration exceeds its byte bound")
+        }
+        other => anyhow::Error::new(other).context("reading selected init configuration"),
+    })?
+    else {
+        return Ok(None);
     };
-    ensure!(
-        metadata.is_file() && metadata.len() <= 64 * 1024,
-        "init configuration must be a bounded regular file"
-    );
-    let bytes = fs::read(path)?;
-    ensure!(
-        bytes.len() <= 64 * 1024,
-        "init configuration exceeds its byte bound"
-    );
     let command: InitCommand =
         serde_json::from_slice(&bytes).context("decoding selected init configuration")?;
     encode_init(&command)?;
@@ -199,10 +205,13 @@ pub(crate) fn service_ready(
     executable: &Path,
     configuration: &Path,
 ) -> Result<bool> {
-    let bytes = match fs::read(marker) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error).context("reading container service readiness"),
+    let Some(bytes) = aos_fs::read_regular_optional(
+        marker,
+        aos_fs::RegularReadOptions::nofollow(MAX_READINESS_MARKER_BYTES),
+    )
+    .context("reading container service readiness")?
+    else {
+        return Ok(false);
     };
     let Some(command) = read_init_command(configuration)? else {
         return Ok(false);
@@ -230,13 +239,14 @@ fn publish_ready(
         "selected init differs from the running PID-1; restart the container to activate it"
     );
     let bytes = readiness_identity(stat, &selected, &encode_init(&command)?)?;
-    let directory = marker
-        .parent()
-        .context("container readiness marker has no parent")?;
-    fs::create_dir_all(directory)?;
-    let temporary = directory.join(format!(".container-service-ready-{}", std::process::id()));
-    fs::write(&temporary, bytes)?;
-    fs::rename(temporary, marker)?;
+    aos_fs::write_atomic(
+        marker,
+        &bytes,
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .context("publishing container service readiness")?;
     Ok(())
 }
 
@@ -245,7 +255,11 @@ fn running_selected_init(executable: &Path, selected: &Path) -> Result<bool> {
 }
 
 fn readiness_identity(stat: &Path, selected: &Path, command: &[u8]) -> Result<Vec<u8>> {
-    let identity = fs::read_to_string(stat).context("reading container PID-1 identity")?;
+    let identity = aos_fs::read_regular_to_string(
+        stat,
+        aos_fs::RegularReadOptions::nofollow(MAX_PROC_STAT_BYTES),
+    )
+    .context("reading container PID-1 identity")?;
     let (_, fields) = identity
         .rsplit_once(") ")
         .context("container PID-1 identity has no command terminator")?;

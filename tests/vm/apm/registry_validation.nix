@@ -60,7 +60,7 @@
     ${fixtures.setupNixEnv}
   '';
 
-  validationBody = builtins.readFile ./_registry-validation.bash;
+  mockServers = builtins.readFile ./registry-validation/_mock-servers.bash;
 in {
   registry-validation-stock-nix-backend-array = testing.mkVMTest {
     name = "apm-registry-validation-stock-nix-backend-array";
@@ -75,7 +75,9 @@ in {
         BACKEND_ROOT_TOOL="${backendRootTool}"
         BACKEND_LEAF_TOOL="${backendLeafTool}"
       ''
-      + validationBody
+      + mockServers
+      + "\n"
+      + builtins.readFile ./registry-validation/_stock-nix-backend-array.bash
       + "\nrun_stock_nix_backend_array\n";
   };
 
@@ -92,7 +94,9 @@ in {
         BACKEND_ROOT_TOOL="${backendRootTool}"
         BACKEND_LEAF_TOOL="${backendLeafTool}"
       ''
-      + validationBody
+      + mockServers
+      + "\n"
+      + builtins.readFile ./registry-validation/_origin-cdn-layout.bash
       + "\nrun_origin_cdn_layout\n";
   };
 
@@ -113,7 +117,7 @@ in {
         GIT_FLOOR="${gitFloor}/bin/git"
         GIT_CURRENT="${pkgs.git}/bin/git"
       ''
-      + validationBody
+      + builtins.readFile ./registry-validation/_stock-git-matrix.bash
       + "\nrun_stock_git_matrix\n";
   };
 
@@ -128,7 +132,7 @@ in {
     memory = 1024;
     testScript =
       gitEnv
-      + validationBody
+      + builtins.readFile ./registry-validation/_pack-delta-perf.bash
       + "\nrun_pack_delta_perf\n";
   };
 }

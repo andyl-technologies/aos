@@ -7,10 +7,18 @@
 
 use std::fs::{self, File};
 use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
+use crate::process::{run_bounded_output, run_bounded_with_stdin};
 use crate::{MediaError, Tools, stderr_reason};
+
+const DIGEST_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const DIGEST_MAX_STDOUT: usize = 4096;
+const DIGEST_MAX_STDERR: usize = 64 * 1024;
 
 /// Returns whether `value` is a canonical lowercase SHA-256 hex digest.
 #[must_use]
@@ -28,10 +36,14 @@ pub fn is_canonical(value: &str) -> bool {
 /// Returns [`MediaError`] when `openssl` cannot run, fails, or prints a
 /// malformed digest.
 pub fn sha256_file(tools: &Tools, path: &Path) -> Result<String, MediaError> {
-    let output = Command::new(&tools.openssl)
-        .args(["dgst", "-sha256", "-r"])
-        .arg(path)
-        .output()?;
+    let mut command = Command::new(&tools.openssl);
+    command.args(["dgst", "-sha256", "-r"]).arg(path);
+    let output = run_bounded_output(
+        &mut command,
+        DIGEST_TIMEOUT,
+        DIGEST_MAX_STDOUT,
+        DIGEST_MAX_STDERR,
+    )?;
     parse_openssl_digest(&output)
 }
 
@@ -42,21 +54,22 @@ pub fn sha256_file(tools: &Tools, path: &Path) -> Result<String, MediaError> {
 /// Returns [`MediaError::Rejected`] when fewer than `length` bytes can be read,
 /// and other [`MediaError`] variants when `openssl` fails.
 pub fn sha256_prefix(tools: &Tools, path: &Path, length: u64) -> Result<String, MediaError> {
-    let mut input = File::open(path)?.take(length);
-    let mut child = Command::new(&tools.openssl)
-        .args(["dgst", "-sha256", "-r"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| MediaError::Helper("openssl stdin was not created".into()))?;
-    let copied = io::copy(&mut input, &mut stdin)?;
-    drop(stdin);
-
-    let output = child.wait_with_output()?;
+    let file = File::open(path)?;
+    let copied = AtomicU64::new(0);
+    let reader = CountingReader {
+        inner: file.take(length),
+        bytes_read: &copied,
+    };
+    let mut command = Command::new(&tools.openssl);
+    command.args(["dgst", "-sha256", "-r"]);
+    let output = run_bounded_with_stdin(
+        &mut command,
+        reader,
+        DIGEST_TIMEOUT,
+        DIGEST_MAX_STDOUT,
+        DIGEST_MAX_STDERR,
+    )?;
+    let copied = copied.load(Ordering::Acquire);
     if copied != length {
         return Err(MediaError::Rejected(format!(
             "short read-back of {}: expected {length} bytes, read {copied}",
@@ -68,7 +81,8 @@ pub fn sha256_prefix(tools: &Tools, path: &Path, length: u64) -> Result<String, 
 
 /// Verifies that a regular file has exactly the expected size and digest.
 ///
-/// Symbolic links are rejected rather than followed.
+/// Symbolic links are rejected rather than followed, and the size and digest
+/// are verified on the same open file descriptor to prevent TOCTOU races.
 ///
 /// # Errors
 ///
@@ -80,21 +94,53 @@ pub fn verify_file(
     byte_size: u64,
     sha256: &str,
 ) -> Result<(), MediaError> {
-    let metadata = fs::symlink_metadata(path)?;
-    if !metadata.file_type().is_file() {
+    let link_meta = fs::symlink_metadata(path)?;
+    if !link_meta.file_type().is_file() {
         return Err(MediaError::Rejected(format!(
             "{} is not a regular file",
             path.display()
         )));
     }
-    if metadata.len() != byte_size {
+
+    let file = File::open(path)?;
+    let fd_meta = file.metadata()?;
+    if !fd_meta.is_file() || (fd_meta.dev(), fd_meta.ino()) != (link_meta.dev(), link_meta.ino()) {
+        return Err(MediaError::Rejected(format!(
+            "{} is not a regular file or changed while opening",
+            path.display()
+        )));
+    }
+    if fd_meta.len() != byte_size {
         return Err(MediaError::Rejected(format!(
             "{} size differs: expected {byte_size} bytes, found {}",
             path.display(),
-            metadata.len()
+            fd_meta.len()
         )));
     }
-    if sha256_file(tools, path)? != sha256 {
+
+    let copied = AtomicU64::new(0);
+    let reader = CountingReader {
+        inner: file.take(byte_size.saturating_add(1)),
+        bytes_read: &copied,
+    };
+    let mut command = Command::new(&tools.openssl);
+    command.args(["dgst", "-sha256", "-r"]);
+    let output = run_bounded_with_stdin(
+        &mut command,
+        reader,
+        DIGEST_TIMEOUT,
+        DIGEST_MAX_STDOUT,
+        DIGEST_MAX_STDERR,
+    )?;
+
+    let actual_size = copied.load(Ordering::Acquire);
+    if actual_size != byte_size {
+        return Err(MediaError::Rejected(format!(
+            "{} size changed while hashing: expected {byte_size} bytes, read {actual_size}",
+            path.display()
+        )));
+    }
+    if parse_openssl_digest(&output)? != sha256 {
         return Err(MediaError::Rejected(format!(
             "{} digest differs",
             path.display()
@@ -120,6 +166,19 @@ pub fn bounded_regular(path: &Path, maximum: u64) -> Result<(), MediaError> {
     Ok(())
 }
 
+struct CountingReader<'a, R> {
+    inner: R,
+    bytes_read: &'a AtomicU64,
+}
+
+impl<R: Read> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.bytes_read.fetch_add(count as u64, Ordering::Release);
+        Ok(count)
+    }
+}
+
 fn parse_openssl_digest(output: &Output) -> Result<String, MediaError> {
     if !output.status.success() {
         return Err(MediaError::Helper(stderr_reason(output)));
@@ -141,7 +200,35 @@ fn parse_openssl_digest(output: &Output) -> Result<String, MediaError> {
 
 #[cfg(test)]
 mod tests {
-    use super::is_canonical;
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::{is_canonical, verify_file};
+    use crate::{MediaError, Tools};
+
+    struct ScratchDir(PathBuf);
+
+    impl ScratchDir {
+        fn new(label: &str) -> io::Result<Self> {
+            static SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "aos-boot-media-digest-{label}-{}-{}",
+                std::process::id(),
+                SEQ.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir_all(&dir)?;
+            Ok(Self(dir))
+        }
+    }
+
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn canonical_digests_are_lowercase_hex_of_exact_length() {
@@ -149,5 +236,22 @@ mod tests {
         assert!(!is_canonical(&"A".repeat(64)));
         assert!(!is_canonical(&"a".repeat(63)));
         assert!(!is_canonical(&format!("sha256:{}", "a".repeat(57))));
+    }
+
+    #[test]
+    fn verify_file_rejects_symlinks_and_size_mismatch() -> io::Result<()> {
+        let dir = ScratchDir::new("verify")?;
+        let target = dir.0.join("payload.bin");
+        let link = dir.0.join("payload.link");
+        fs::write(&target, b"hello")?;
+        symlink(&target, &link)?;
+
+        let tools = Tools::initrd();
+        let symlink_result = verify_file(&tools, &link, 5, &"0".repeat(64));
+        assert!(matches!(symlink_result, Err(MediaError::Rejected(_))));
+
+        let size_result = verify_file(&tools, &target, 4, &"0".repeat(64));
+        assert!(matches!(size_result, Err(MediaError::Rejected(_))));
+        Ok(())
     }
 }

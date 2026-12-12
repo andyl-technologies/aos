@@ -22,8 +22,7 @@
 //!
 //! Only set fields are emitted, so the output is stable across boots for a
 //! fixed input. Strings are escaped for the Nix `"…"` literal; no fact value
-//! is ever interpreted as a security decision (review M-gen0key) — the
-//! renderer is pure text.
+//! is ever interpreted as a security decision — the renderer is pure text.
 
 use std::collections::{BTreeMap, BTreeSet};
 

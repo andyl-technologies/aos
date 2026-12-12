@@ -5,7 +5,7 @@
 //! 32-byte Ed25519 public key, the committed OpenSSH trust line, an X.509
 //! certificate PEM, or a bare SubjectPublicKeyInfo PEM.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Read as _;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
@@ -23,6 +23,9 @@ use crate::config::KeyMaterial;
 
 /// Upper bound for any private-key file read into memory.
 const MAX_PRIVATE_KEY_BYTES: u64 = 256 * 1024;
+
+/// Upper bound for any public certificate or public-key file read into memory.
+const MAX_PUBLIC_MATERIAL_BYTES: usize = 256 * 1024;
 
 /// A private key resolved from configuration together with its public identity.
 pub enum LoadedKey {
@@ -109,11 +112,11 @@ impl LoadedKey {
         Ok(match self {
             Self::Ed25519(key) => Sha256Digest::of_bytes(key.verifying_key().to_bytes()),
             Self::Openssh { trust_line, .. } => Sha256Digest::of_bytes(trust_line.as_bytes()),
-            Self::Rsa { public_path, .. } => {
-                Sha256Digest::of_bytes(fs::read(public_path).with_context(|| {
-                    format!("reading public material {}", public_path.display())
-                })?)
-            }
+            Self::Rsa { public_path, .. } => Sha256Digest::of_bytes(crate::read_regular_file(
+                public_path,
+                MAX_PUBLIC_MATERIAL_BYTES,
+                "public material",
+            )?),
         })
     }
 
@@ -265,6 +268,8 @@ fn require_trust_line_match(key: &PrivateKey, trust_line: &str) -> Result<()> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use std::fs;
+
     use super::*;
     use ssh_key::private::{Ed25519Keypair, KeypairData};
 
@@ -429,12 +434,22 @@ pub(crate) mod tests {
         let oversize_len = usize::try_from(MAX_PRIVATE_KEY_BYTES).unwrap() + 1;
         fs::write(&oversized, vec![b'A'; oversize_len]).unwrap();
         fs::set_permissions(&oversized, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: oversized }).is_err());
+        assert!(
+            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem {
+                private_key: oversized
+            })
+            .is_err()
+        );
 
         let non_utf8 = dir.path().join("binary.pem");
         fs::write(&non_utf8, [0xff, 0xfe, 0x00, 0x01]).unwrap();
         fs::set_permissions(&non_utf8, fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: non_utf8 }).is_err());
+        assert!(
+            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem {
+                private_key: non_utf8
+            })
+            .is_err()
+        );
 
         let headered_pem = dir.path().join("headered.pem");
         fs::write(
@@ -488,8 +503,10 @@ pub(crate) mod tests {
         }
 
         let ed_path = write_ed25519_pem(dir.path(), [12_u8; 32]);
-        let ed_loaded =
-            LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem { private_key: ed_path }).unwrap();
+        let ed_loaded = LoadedKey::load(&KeyMaterial::Ed25519Pkcs8Pem {
+            private_key: ed_path,
+        })
+        .unwrap();
         assert!(ed_loaded.public_summary().starts_with("ed25519 "));
 
         let ssh_loaded = LoadedKey::load(&KeyMaterial::OpensshEd25519 {

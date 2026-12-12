@@ -10,8 +10,11 @@
 }: let
   version = "5.5.1";
   abiVersion = "5.5";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lua";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -39,101 +42,87 @@ in
       hash = "sha256-HEtAaNZwYfKiIxrStUIud6zqFIfqmJD2Mgr2FPQ3Pc4=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [readline ncurses];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd lua-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          sed -i "s@#define LUA_ROOT.*@#define LUA_ROOT \"$out/\"@" src/luaconf.h
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              make -j"$NIX_BUILD_CORES" macosx \
-                MYCFLAGS="-fPIC" \
-                MYLIBS="-lm -lreadline -lncurses"
-
-              objects=$(ar t src/liblua.a)
-              object_paths=""
-              for object in $objects; do
-                object_paths="$object_paths src/$object"
-              done
-              cc -dynamiclib \
-                -Wl,-install_name,$out/lib/liblua.${abiVersion}.dylib \
-                -o src/liblua.${version}.dylib \
-                $object_paths \
-                -lm -lreadline -lncurses
-            ''
-            else ''
-              make -j"$NIX_BUILD_CORES" linux \
-                MYCFLAGS="-fPIC" \
-                MYLIBS="-ldl -lm -lreadline -lncurses"
-
-              objects=$(ar t src/liblua.a)
-              object_paths=""
-              for object in $objects; do
-                object_paths="$object_paths src/$object"
-              done
-              cc -shared \
-                -Wl,-soname,liblua.so.${abiVersion} \
-                -o src/liblua.so.${version} \
-                $object_paths \
-                -ldl -lm -lreadline -lncurses
-            ''
-          }
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install INSTALL_TOP="$out"
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              install -m 755 src/liblua.${version}.dylib "$out/lib/"
-              ln -s liblua.${version}.dylib "$out/lib/liblua.${abiVersion}.dylib"
-              ln -s liblua.${abiVersion}.dylib "$out/lib/liblua.dylib"
-            ''
-            else ''
-              install -m 755 src/liblua.so.${version} "$out/lib/"
-              ln -s liblua.so.${version} "$out/lib/liblua.so.${abiVersion}"
-              ln -s liblua.so.${abiVersion} "$out/lib/liblua.so"
-            ''
-          }
-
-          mkdir -p "$out/lib/pkgconfig"
-          cat > "$out/lib/pkgconfig/lua.pc" << EOF
-          prefix=$out
-          libdir=$out/lib
-          includedir=$out/include
-
-          Name: Lua
-          Description: Embeddable scripting language
-          Version: ${version}
-          Libs: -L$out/lib -llua -lm${
-            if stdenv.hostPlatform.isDarwin
-            then ""
-            else " -ldl"
-          }
-          Cflags: -I$out/include
-          EOF
-        '';
-      }
+    sourceRoot = "lua-${version}";
+    postPatch = ''
+      sed -i "s@#define LUA_ROOT.*@#define LUA_ROOT \"$out/\"@" src/luaconf.h
+    '';
+    buildTargets = [
+      (
+        if stdenv.hostPlatform.isDarwin
+        then "macosx"
+        else "linux"
+      )
     ];
+    buildFlags = [
+      ''MYCFLAGS="-fPIC"''
+      (
+        if stdenv.hostPlatform.isDarwin
+        then ''MYLIBS="-lm -lreadline -lncurses"''
+        else ''MYLIBS="-ldl -lm -lreadline -lncurses"''
+      )
+    ];
+    postBuild =
+      if stdenv.hostPlatform.isDarwin
+      then ''
+        objects=$(ar t src/liblua.a)
+        object_paths=""
+        for object in $objects; do
+          object_paths="$object_paths src/$object"
+        done
+        cc -dynamiclib \
+          -Wl,-install_name,$out/lib/liblua.${abiVersion}.dylib \
+          -o src/liblua.${version}.dylib \
+          $object_paths \
+          -lm -lreadline -lncurses
+      ''
+      else ''
+        objects=$(ar t src/liblua.a)
+        object_paths=""
+        for object in $objects; do
+          object_paths="$object_paths src/$object"
+        done
+        cc -shared \
+          -Wl,-soname,liblua.so.${abiVersion} \
+          -o src/liblua.so.${version} \
+          $object_paths \
+          -ldl -lm -lreadline -lncurses
+      '';
+    installFlags = [''INSTALL_TOP="$out"''];
+    postInstall = ''
+      ${
+        if stdenv.hostPlatform.isDarwin
+        then ''
+          install -m 755 src/liblua.${version}.dylib "$out/lib/"
+          ln -s liblua.${version}.dylib "$out/lib/liblua.${abiVersion}.dylib"
+          ln -s liblua.${abiVersion}.dylib "$out/lib/liblua.dylib"
+        ''
+        else ''
+          install -m 755 src/liblua.so.${version} "$out/lib/"
+          ln -s liblua.so.${version} "$out/lib/liblua.so.${abiVersion}"
+          ln -s liblua.so.${abiVersion} "$out/lib/liblua.so"
+        ''
+      }
+
+      mkdir -p "$out/lib/pkgconfig"
+      cat > "$out/lib/pkgconfig/lua.pc" << EOF
+      prefix=$out
+      libdir=$out/lib
+      includedir=$out/include
+
+      Name: Lua
+      Description: Embeddable scripting language
+      Version: ${version}
+      Libs: -L$out/lib -llua -lm${
+        if stdenv.hostPlatform.isDarwin
+        then ""
+        else " -ldl"
+      }
+      Cflags: -I$out/include
+      EOF
+    '';
 
     checks = {
       testing,

@@ -26,6 +26,10 @@
         JQ="${pkgs.jq}/bin/jq"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_rollback.bash;
+      + builtins.readFile ./_rollback/_helpers.bash
+      + "\n"
+      + builtins.readFile ./_rollback/_publish-and-upgrade.bash
+      + "\n"
+      + builtins.readFile ./_rollback/_rollback-and-gc.bash;
   };
 }

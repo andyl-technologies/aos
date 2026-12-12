@@ -26,6 +26,8 @@ mod io;
 
 type Invocation = ProviderInvocation<Input>;
 
+const MAX_RECEIPT_BYTES: usize = 1024 * 1024;
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct Input {
@@ -113,7 +115,11 @@ pub fn handle(action: &str, document: &[u8], state_directory: &Path) -> Result<V
     let receipt_path =
         state_directory.join(format!("{}.json", io::digest(invocation.id.as_bytes())));
     let mut receipt = match io::regular(&receipt_path)? {
-        Some(file) => Some(serde_json::from_reader::<_, Receipt>(file)?),
+        Some(mut file) => {
+            let bytes = aos_fs::read_bounded(&mut file, MAX_RECEIPT_BYTES)
+                .context("reading ownership receipt")?;
+            Some(serde_json::from_slice::<Receipt>(&bytes)?)
+        }
         None => None,
     };
     if let Some(receipt) = &mut receipt {
@@ -296,9 +302,10 @@ fn apply(
         {
             continue;
         }
-        let other: Value = serde_json::from_reader(
-            io::regular(&entry.path())?.context("ownership receipt is absent")?,
-        )?;
+        let mut file = io::regular(&entry.path())?.context("ownership receipt is absent")?;
+        let bytes = aos_fs::read_bounded(&mut file, MAX_RECEIPT_BYTES)
+            .context("reading peer ownership receipt")?;
+        let other: Value = serde_json::from_slice(&bytes)?;
         let claims = other["owned_paths"]
             .as_array()
             .context("native receipt has no owned paths")?;

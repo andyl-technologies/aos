@@ -6,8 +6,11 @@
   gnumake,
 }: let
   version = "9.65";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "hdparm";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -36,30 +39,15 @@ in
       hash = "sha256-0Ukp+RDQYJMucX6TgkJdR8LnFEI1pTcT1VqU995TWks=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd hdparm-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install prefix=$out sbindir=$out/sbin bindir=$out/bin mandir=$out/share/man
-        '';
-      }
+    sourceRoot = "hdparm-${version}";
+    installFlags = [
+      ''prefix="$out"''
+      ''sbindir="$out/sbin"''
+      ''bindir="$out/bin"''
+      ''mandir="$out/share/man"''
     ];
 
     meta = {

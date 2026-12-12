@@ -8,7 +8,7 @@ use console::Style;
 use indicatif::MultiProgress;
 use serde::Serialize;
 
-use super::format::format_table;
+use super::format::format_styled_table;
 use super::progress::{ActivityProgress, ItemProgress, TransferProgress};
 
 /// Determines how the CLI renders output.
@@ -204,13 +204,11 @@ impl Printer {
     /// Writes exact machine-readable text to stdout in every output mode.
     ///
     /// This is reserved for commands with an explicit raw-data contract. It
-    /// performs no JSON reserialization and appends one newline only when the
-    /// supplied text does not already end with one.
+    /// performs no JSON reserialization, appends one newline only when the
+    /// supplied text does not already end with one, and ignores closed
+    /// downstream pipes (`ErrorKind::BrokenPipe`) cleanly.
     pub fn raw(&self, value: &str) {
-        print!("{value}");
-        if !value.ends_with('\n') {
-            println!();
-        }
+        let _ = write_stdout_raw(value);
     }
 
     /// Prints an indented `key: value` pair with a bold key to stderr.
@@ -273,7 +271,7 @@ impl Printer {
         if matches!(self.mode, OutputMode::Quiet | OutputMode::Json) {
             return;
         }
-        for line in format_table(headers, rows, &self.style_bold) {
+        for line in format_styled_table(headers, rows, Some(&self.style_bold)) {
             self.write_human(line);
         }
     }
@@ -283,6 +281,27 @@ impl Printer {
         let line = line.to_string();
         self.progress.suspend(|| eprintln!("{line}"));
     }
+}
+
+fn write_raw_to(writer: &mut impl Write, value: &str) -> io::Result<()> {
+    let result = writer.write_all(value.as_bytes()).and_then(|()| {
+        if value.ends_with('\n') {
+            Ok(())
+        } else {
+            writer.write_all(b"\n")
+        }
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::BrokenPipe => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
+fn write_stdout_raw(value: &str) -> io::Result<()> {
+    let stdout = io::stdout();
+    let mut handle = stdout.lock();
+    write_raw_to(&mut handle, value)
 }
 
 fn write_stdout_line(line: &str) -> io::Result<()> {
@@ -311,5 +330,40 @@ impl aos_transfer::progress::TransferObserver for Printer {
 
     fn transfer(&self, label: &str, total_bytes: u64) -> aos_transfer::progress::TransferProgress {
         Printer::transfer(self, label, total_bytes).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct FailingWriter(ErrorKind);
+
+    impl Write for FailingWriter {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::new(self.0, "simulated write error"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_raw_to_appends_single_newline_and_ignores_broken_pipe() {
+        let mut buffer = Vec::new();
+        write_raw_to(&mut buffer, "plain").unwrap();
+        assert_eq!(buffer, b"plain\n");
+
+        buffer.clear();
+        write_raw_to(&mut buffer, "already-terminated\n").unwrap();
+        assert_eq!(buffer, b"already-terminated\n");
+
+        let mut broken = FailingWriter(ErrorKind::BrokenPipe);
+        assert!(write_raw_to(&mut broken, "ignored").is_ok());
+
+        let mut denied = FailingWriter(ErrorKind::PermissionDenied);
+        let error = write_raw_to(&mut denied, "propagated").unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::PermissionDenied);
     }
 }

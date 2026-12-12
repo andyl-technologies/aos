@@ -97,13 +97,15 @@ pub fn apply_with_sources<A: ArtifactAdmission>(
     };
     super::apply_profile(
         command,
-        path,
-        &deployment,
-        admission,
-        &evaluation,
-        cancellation,
-        Some(sources),
-        None,
+        super::profile::ProfileApplyRequest {
+            path,
+            deployment: &deployment,
+            image_admission: admission,
+            image_evaluation: &evaluation,
+            cancellation,
+            sources: Some(sources),
+            recovered: None,
+        },
     )
 }
 

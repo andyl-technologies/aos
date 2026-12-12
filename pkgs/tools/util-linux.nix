@@ -2,9 +2,8 @@
 {
   lib,
   service-management,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   zlib,
   ncurses,
@@ -28,7 +27,7 @@
   # stage-2 /etc swap (spec v12 §7.1 Phase B).
   version = "2.42.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "util-linux";
     smokeTest = lib.qualification.cCompileProbe {
@@ -66,7 +65,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       pkg-config
       gettext
       python3
@@ -96,102 +94,80 @@ in
     module = ./_util-linux-getty;
     moduleDeps = [service-management];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd util-linux-${version}
-          # Fix shebangs: /bin/bash doesn't exist in Nix sandbox
-          for f in tools/all_syscalls tools/all_errnos tools/config-gen tools/git-tp-sync tools/*.sh; do
-            if [ -f "$f" ]; then
-              sed -i "1s|#!/bin/bash|#!$CONFIG_SHELL|" "$f"
-              sed -i "1s|#!/usr/bin/bash|#!$CONFIG_SHELL|" "$f"
-            fi
-          done
+    postUnpack = ''
+      # Fix shebangs: /bin/bash doesn't exist in Nix sandbox
+      for f in tools/all_syscalls tools/all_errnos tools/config-gen tools/git-tp-sync tools/*.sh; do
+        if [ -f "$f" ]; then
+          sed -i "1s|#!/bin/bash|#!$CONFIG_SHELL|" "$f"
+          sed -i "1s|#!/usr/bin/bash|#!$CONFIG_SHELL|" "$f"
+        fi
+      done
 
-          # The 2.42.3 tarball omitted the common fallback definitions from
-          # this new caller. Upstream now includes fileutils.h here as well.
-          test "$(grep -c '^#include "all-io.h"' libmount/src/hook_idmap.c)" -eq 1
-          sed -i '/^#include "all-io.h"/a #include "fileutils.h"' libmount/src/hook_idmap.c
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --disable-static \
-            --enable-shared \
-            --with-python=3 \
-            --without-systemd \
-            --without-ncurses \
-            --with-ncursesw \
-            --with-readline \
-            --without-slang \
-            --with-utempter \
-            --without-btrfs \
-            --with-selinux \
-            --with-audit \
-            --without-udev \
-            --without-cryptsetup \
-            --without-econf \
-            --enable-libblkid \
-            --enable-libmount \
-            --enable-libfdisk \
-            --enable-libuuid \
-            --enable-libsmartcols \
-            --enable-fsck \
-            --enable-mount \
-            --enable-losetup \
-            --enable-blkid \
-            --enable-lsblk \
-            --enable-nsenter \
-            --enable-unshare \
-            --disable-makeinstall-chown \
-            --disable-makeinstall-setuid
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
+      # The 2.42.3 tarball omitted the common fallback definitions from
+      # this new caller. Upstream now includes fileutils.h here as well.
+      test "$(grep -c '^#include "all-io.h"' libmount/src/hook_idmap.c)" -eq 1
+      sed -i '/^#include "all-io.h"/a #include "fileutils.h"' libmount/src/hook_idmap.c
+    '';
 
-          mkdir -p "$out/libexec"
-          cat > "$out/libexec/aos-autologin-shell" <<EOF
-          #!${bash}/bin/bash
-          export USER=root
-          export LOGNAME=root
-          export HOME=/root
-          export SHELL=${bash}/bin/bash
-          cd /root 2>/dev/null || true
-          exec ${bash}/bin/bash -l
-          EOF
-          chmod 0555 "$out/libexec/aos-autologin-shell"
-
-          cat > "$out/libexec/aos-autologin-getty" <<EOF
-          #!${bash}/bin/bash
-          exec "$out/sbin/agetty" \
-            --autologin root \
-            --login-program="$out/libexec/aos-autologin-shell" \
-            "\$@"
-          EOF
-          chmod 0555 "$out/libexec/aos-autologin-getty"
-
-          mkdir -p "$python/lib"
-          for bindings in "$out"/lib/python*; do
-            test -d "$bindings"
-            mv "$bindings" "$python/lib/"
-          done
-        '';
-      }
+    configureFlags = [
+      "--enable-shared"
+      "--with-python=3"
+      "--without-systemd"
+      "--without-ncurses"
+      "--with-ncursesw"
+      "--with-readline"
+      "--without-slang"
+      "--with-utempter"
+      "--without-btrfs"
+      "--with-selinux"
+      "--with-audit"
+      "--without-udev"
+      "--without-cryptsetup"
+      "--without-econf"
+      "--enable-libblkid"
+      "--enable-libmount"
+      "--enable-libfdisk"
+      "--enable-libuuid"
+      "--enable-libsmartcols"
+      "--enable-fsck"
+      "--enable-mount"
+      "--enable-losetup"
+      "--enable-blkid"
+      "--enable-lsblk"
+      "--enable-nsenter"
+      "--enable-unshare"
+      "--disable-makeinstall-chown"
+      "--disable-makeinstall-setuid"
     ];
+
+    postInstall = ''
+      mkdir -p "$out/libexec"
+      cat > "$out/libexec/aos-autologin-shell" <<EOF
+      #!${bash}/bin/bash
+      export USER=root
+      export LOGNAME=root
+      export HOME=/root
+      export SHELL=${bash}/bin/bash
+      cd /root 2>/dev/null || true
+      exec ${bash}/bin/bash -l
+      EOF
+      chmod 0555 "$out/libexec/aos-autologin-shell"
+
+      cat > "$out/libexec/aos-autologin-getty" <<EOF
+      #!${bash}/bin/bash
+      exec "$out/sbin/agetty" \
+        --autologin root \
+        --login-program="$out/libexec/aos-autologin-shell" \
+        "\$@"
+      EOF
+      chmod 0555 "$out/libexec/aos-autologin-getty"
+
+      mkdir -p "$python/lib"
+      for bindings in "$out"/lib/python*; do
+        test -d "$bindings"
+        mv "$bindings" "$python/lib/"
+      done
+    '';
 
     checks = {
       testing,

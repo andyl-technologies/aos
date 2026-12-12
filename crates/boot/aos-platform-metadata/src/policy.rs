@@ -206,11 +206,17 @@ fn trusted_key_files(files: &[TrustedKeyFile]) -> Result<Vec<PathBuf>> {
                     "trusted configuration key is not immutable"
                 );
                 let selected = immutable_path(path)?;
-                ensure!(
-                    fs::metadata(&selected)?.len() <= 64 * 1024,
-                    "configuration key exceeds its bound"
-                );
-                let bytes = fs::read(&selected)?;
+                let bytes =
+                    aos_fs::read_regular(&selected, aos_fs::RegularReadOptions::follow(64 * 1024))
+                        .map_err(|error| match error {
+                            aos_fs::FsError::NotRegularFile => {
+                                anyhow::anyhow!("trusted configuration key is not a regular file")
+                            }
+                            aos_fs::FsError::ExceedsLimit { .. } => {
+                                anyhow::anyhow!("configuration key exceeds its bound")
+                            }
+                            other => anyhow::Error::new(other),
+                        })?;
                 ensure!(
                     digest(&bytes) == *content_sha256,
                     "trusted configuration key differs from its content digest"
@@ -218,10 +224,6 @@ fn trusted_key_files(files: &[TrustedKeyFile]) -> Result<Vec<PathBuf>> {
                 selected
             }
         };
-        ensure!(
-            path.is_file(),
-            "trusted configuration key is not a regular file"
-        );
         if paths.iter().any(|existing| existing == &path) {
             continue;
         }

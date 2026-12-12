@@ -21,7 +21,7 @@ use aos_release_format::tuf::{
 };
 
 use super::keys::{plan_requirement, resolve_multiparty_role_keys};
-use super::{LoadedTufContext, emit_tuf_result, persist_set, write_new};
+use super::{LoadedTufContext, emit_tuf_result, persist_set};
 use crate::options::ReleaseTufArgs;
 use crate::sign_share;
 
@@ -31,68 +31,23 @@ pub(super) fn run_multiparty(
     printer: &aos_cli_ui::output::Printer,
 ) -> Result<()> {
     let has_shares = !args.signature_shares.is_empty();
-    let destination = ctx
-        .destination_binding
-        .as_ref()
-        .map(|(name, surface)| (name.as_str(), *surface));
     let targets_payload = canonical::to_vec(&ctx.targets_unsigned)?;
-    let targets_req = SigningRequestV1::for_tuf(&TufSigningRequestParams {
-        plan: &ctx.plan,
-        plan_digest: ctx.plan_digest,
-        manifest_digest: Some(ctx.manifest_payload_digest),
-        role: TufRole::Targets,
-        metadata_version: args.targets_version,
-        metadata_payload_bytes: &targets_payload,
-        requirement: plan_requirement(&ctx.plan, TufRole::Targets)?,
-        destination,
-    })?;
+    let targets_req = build_role_signing_request(
+        &ctx,
+        TufRole::Targets,
+        args.targets_version,
+        &targets_payload,
+    )?;
     let delegated_payload = canonical::to_vec(&ctx.delegated_unsigned)?;
-    let delegated_req = SigningRequestV1::for_tuf(&TufSigningRequestParams {
-        plan: &ctx.plan,
-        plan_digest: ctx.plan_digest,
-        manifest_digest: Some(ctx.manifest_payload_digest),
-        role: ctx.delegated_role,
-        metadata_version: args.delegated_version,
-        metadata_payload_bytes: &delegated_payload,
-        requirement: plan_requirement(&ctx.plan, ctx.delegated_role)?,
-        destination,
-    })?;
+    let delegated_req = build_role_signing_request(
+        &ctx,
+        ctx.delegated_role,
+        args.delegated_version,
+        &delegated_payload,
+    )?;
 
     if args.prepare_only && !has_shares {
-        persist_signing_requests(
-            &args.output,
-            &[
-                (
-                    ThresholdArtifactKind::TufTargets.request_filename(),
-                    &targets_req,
-                ),
-                (
-                    ThresholdArtifactKind::TufDelegated.request_filename(),
-                    &delegated_req,
-                ),
-            ],
-        )?;
-        let targets_digest = targets_req.digest()?;
-        let delegated_digest = delegated_req.digest()?;
-        if printer.json_if_active(&serde_json::json!({
-            "schema_version": "aos.release.tuf-signing-request-result/v1",
-            "release_id": ctx.plan.release_id,
-            "round": "targets-and-delegated",
-            "targets_request": args.output.join(ThresholdArtifactKind::TufTargets.request_filename()),
-            "targets_request_digest": targets_digest,
-            "delegated_request": args.output.join(ThresholdArtifactKind::TufDelegated.request_filename()),
-            "delegated_request_digest": delegated_digest,
-            "output": args.output,
-        })) {
-            return Ok(());
-        }
-        printer.success(&format!(
-            "Prepared TUF targets and {} signing requests for {} at {}",
-            ctx.delegated_role.as_str(),
-            ctx.plan.release_id,
-            args.output.display()
-        ));
-        return Ok(());
+        return prepare_round_one_requests(args, &ctx, &targets_req, &delegated_req, printer);
     }
 
     let partitioned = partition_tuf_shares(&args.signature_shares)?;
@@ -112,7 +67,7 @@ pub(super) fn run_multiparty(
     )?;
 
     let targets = TufEnvelopeV1 {
-        signed: ctx.targets_unsigned,
+        signed: ctx.targets_unsigned.clone(),
         signatures: aggregate_tuf_signatures(
             &targets_req,
             &partitioned.targets,
@@ -121,7 +76,7 @@ pub(super) fn run_multiparty(
         )?,
     };
     let delegated = TufEnvelopeV1 {
-        signed: ctx.delegated_unsigned,
+        signed: ctx.delegated_unsigned.clone(),
         signatures: aggregate_tuf_signatures(
             &delegated_req,
             &partitioned.delegated,
@@ -139,80 +94,196 @@ pub(super) fn run_multiparty(
         &delegated,
     )?;
     let snapshot_payload = canonical::to_vec(&snapshot_unsigned)?;
-    let snapshot_req = SigningRequestV1::for_tuf(&TufSigningRequestParams {
-        plan: &ctx.plan,
-        plan_digest: ctx.plan_digest,
-        manifest_digest: Some(ctx.manifest_payload_digest),
-        role: TufRole::Snapshot,
-        metadata_version: args.snapshot_version,
-        metadata_payload_bytes: &snapshot_payload,
-        requirement: plan_requirement(&ctx.plan, TufRole::Snapshot)?,
-        destination,
-    })?;
+    let snapshot_req = build_role_signing_request(
+        &ctx,
+        TufRole::Snapshot,
+        args.snapshot_version,
+        &snapshot_payload,
+    )?;
 
     if args.prepare_only {
         if !partitioned.snapshot.is_empty() {
             bail!("--prepare-only does not accept snapshot signature shares");
         }
-        let snapshot_path = args
-            .output
-            .join(ThresholdArtifactKind::TufSnapshot.request_filename());
-        if args.output.exists() {
-            require_existing_request_matches(
-                &args
-                    .output
-                    .join(ThresholdArtifactKind::TufTargets.request_filename()),
-                &targets_req,
-            )?;
-            require_existing_request_matches(
-                &args
-                    .output
-                    .join(ThresholdArtifactKind::TufDelegated.request_filename()),
-                &delegated_req,
-            )?;
-            sign_share::write_new_canonical(
-                &snapshot_path,
-                &snapshot_req,
-                "TUF snapshot signing request",
-            )?;
-        } else {
-            persist_signing_requests(
-                &args.output,
-                &[
-                    (
-                        ThresholdArtifactKind::TufTargets.request_filename(),
-                        &targets_req,
-                    ),
-                    (
-                        ThresholdArtifactKind::TufDelegated.request_filename(),
-                        &delegated_req,
-                    ),
-                    (
-                        ThresholdArtifactKind::TufSnapshot.request_filename(),
-                        &snapshot_req,
-                    ),
-                ],
-            )?;
-        }
-        let snapshot_digest = snapshot_req.digest()?;
-        if printer.json_if_active(&serde_json::json!({
-            "schema_version": "aos.release.tuf-signing-request-result/v1",
-            "release_id": ctx.plan.release_id,
-            "round": "snapshot",
-            "snapshot_request": snapshot_path,
-            "snapshot_request_digest": snapshot_digest,
-            "output": args.output,
-        })) {
-            return Ok(());
-        }
-        printer.success(&format!(
-            "Prepared TUF snapshot signing request for {} at {}",
-            ctx.plan.release_id,
-            snapshot_path.display()
-        ));
-        return Ok(());
+        return prepare_snapshot_request(
+            args,
+            &ctx,
+            &targets_req,
+            &delegated_req,
+            &snapshot_req,
+            printer,
+        );
     }
 
+    finalize_multiparty_set(
+        MultipartyFinalizeInput {
+            args,
+            ctx,
+            targets,
+            delegated,
+            snapshot_unsigned,
+            snapshot_req: &snapshot_req,
+            snapshot_shares: &partitioned.snapshot,
+        },
+        printer,
+    )
+}
+
+fn build_role_signing_request(
+    ctx: &LoadedTufContext,
+    role: TufRole,
+    metadata_version: u64,
+    metadata_payload_bytes: &[u8],
+) -> Result<SigningRequestV1> {
+    let destination = ctx
+        .destination_binding
+        .as_ref()
+        .map(|(name, surface)| (name.as_str(), *surface));
+    SigningRequestV1::for_tuf(&TufSigningRequestParams {
+        plan: &ctx.plan,
+        plan_digest: ctx.plan_digest,
+        manifest_digest: Some(ctx.manifest_payload_digest),
+        role,
+        metadata_version,
+        metadata_payload_bytes,
+        requirement: plan_requirement(&ctx.plan, role)?,
+        destination,
+    })
+}
+
+fn prepare_round_one_requests(
+    args: &ReleaseTufArgs,
+    ctx: &LoadedTufContext,
+    targets_req: &SigningRequestV1,
+    delegated_req: &SigningRequestV1,
+    printer: &aos_cli_ui::output::Printer,
+) -> Result<()> {
+    persist_signing_requests(
+        &args.output,
+        &[
+            (
+                ThresholdArtifactKind::TufTargets.request_filename(),
+                targets_req,
+            ),
+            (
+                ThresholdArtifactKind::TufDelegated.request_filename(),
+                delegated_req,
+            ),
+        ],
+    )?;
+    let targets_digest = targets_req.digest()?;
+    let delegated_digest = delegated_req.digest()?;
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.tuf-signing-request-result/v1",
+        "release_id": ctx.plan.release_id,
+        "round": "targets-and-delegated",
+        "targets_request": args.output.join(ThresholdArtifactKind::TufTargets.request_filename()),
+        "targets_request_digest": targets_digest,
+        "delegated_request": args.output.join(ThresholdArtifactKind::TufDelegated.request_filename()),
+        "delegated_request_digest": delegated_digest,
+        "output": args.output,
+    })) {
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Prepared TUF targets and {} signing requests for {} at {}",
+        ctx.delegated_role.as_str(),
+        ctx.plan.release_id,
+        args.output.display()
+    ));
+    Ok(())
+}
+
+fn prepare_snapshot_request(
+    args: &ReleaseTufArgs,
+    ctx: &LoadedTufContext,
+    targets_req: &SigningRequestV1,
+    delegated_req: &SigningRequestV1,
+    snapshot_req: &SigningRequestV1,
+    printer: &aos_cli_ui::output::Printer,
+) -> Result<()> {
+    let snapshot_path = args
+        .output
+        .join(ThresholdArtifactKind::TufSnapshot.request_filename());
+    if args.output.exists() {
+        require_existing_request_matches(
+            &args
+                .output
+                .join(ThresholdArtifactKind::TufTargets.request_filename()),
+            targets_req,
+        )?;
+        require_existing_request_matches(
+            &args
+                .output
+                .join(ThresholdArtifactKind::TufDelegated.request_filename()),
+            delegated_req,
+        )?;
+        sign_share::write_new_canonical(
+            &snapshot_path,
+            snapshot_req,
+            "TUF snapshot signing request",
+        )?;
+    } else {
+        persist_signing_requests(
+            &args.output,
+            &[
+                (
+                    ThresholdArtifactKind::TufTargets.request_filename(),
+                    targets_req,
+                ),
+                (
+                    ThresholdArtifactKind::TufDelegated.request_filename(),
+                    delegated_req,
+                ),
+                (
+                    ThresholdArtifactKind::TufSnapshot.request_filename(),
+                    snapshot_req,
+                ),
+            ],
+        )?;
+    }
+    let snapshot_digest = snapshot_req.digest()?;
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.tuf-signing-request-result/v1",
+        "release_id": ctx.plan.release_id,
+        "round": "snapshot",
+        "snapshot_request": snapshot_path,
+        "snapshot_request_digest": snapshot_digest,
+        "output": args.output,
+    })) {
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Prepared TUF snapshot signing request for {} at {}",
+        ctx.plan.release_id,
+        snapshot_path.display()
+    ));
+    Ok(())
+}
+
+struct MultipartyFinalizeInput<'a> {
+    args: &'a ReleaseTufArgs,
+    ctx: LoadedTufContext,
+    targets: TufEnvelopeV1<aos_release_format::tuf::TargetsMetadataV1>,
+    delegated: TufEnvelopeV1<aos_release_format::tuf::DelegatedTargetsMetadataV1>,
+    snapshot_unsigned: aos_release_format::tuf::SnapshotMetadataV1,
+    snapshot_req: &'a SigningRequestV1,
+    snapshot_shares: &'a [SignatureShareV1],
+}
+
+fn finalize_multiparty_set(
+    input: MultipartyFinalizeInput<'_>,
+    printer: &aos_cli_ui::output::Printer,
+) -> Result<()> {
+    let MultipartyFinalizeInput {
+        args,
+        ctx,
+        targets,
+        delegated,
+        snapshot_unsigned,
+        snapshot_req,
+        snapshot_shares,
+    } = input;
     let (snapshot_trusted, snapshot_ids) = resolve_multiparty_role_keys(
         &ctx.root.signed,
         &ctx.plan,
@@ -223,8 +294,8 @@ pub(super) fn run_multiparty(
     let snapshot = TufEnvelopeV1 {
         signed: snapshot_unsigned,
         signatures: aggregate_tuf_signatures(
-            &snapshot_req,
-            &partitioned.snapshot,
+            snapshot_req,
+            snapshot_shares,
             &snapshot_trusted,
             &snapshot_ids,
         )?,
@@ -302,7 +373,7 @@ fn persist_signing_requests(output: &Path, files: &[(&str, &SigningRequestV1)]) 
     let staged = temporary.path().join("signing");
     fs::create_dir(&staged)?;
     for (name, request) in files {
-        write_new(&staged.join(name), &canonical::to_vec(request)?)?;
+        crate::write_new_file_mode(&staged.join(name), &canonical::to_vec(request)?, 0o644)?;
     }
     File::open(&staged)?.sync_all()?;
     rustix::fs::renameat_with(

@@ -3,14 +3,22 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use aos_nar::info::{basename, store_hash};
-use aos_nix::aos_nix_env;
+use aos_nix::{aos_nix_env, run_nix_bounded};
 use serde_json::Value as JsonValue;
 use toml::Value as TomlValue;
 
 use super::{CachePathInfo, CacheRootInventory};
+
+const NIX_QUERY_TIMEOUT: Duration = Duration::from_secs(300);
+const NIX_VALIDITY_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_NIX_QUERY_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_NIX_PATH_INFO_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_NIX_SMALL_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_NIX_STDERR_BYTES: usize = 256 * 1024;
 
 /// Returns whether the registry references at least one cacheable store path.
 ///
@@ -39,7 +47,9 @@ pub fn collect_static_cache_roots(registry_dir: &Path) -> Result<Vec<String>> {
 }
 
 /// Collects cache roots and semantic companions requiring plain NAR transport.
-pub(super) fn collect_static_cache_root_inventory(registry_dir: &Path) -> Result<CacheRootInventory> {
+pub(super) fn collect_static_cache_root_inventory(
+    registry_dir: &Path,
+) -> Result<CacheRootInventory> {
     let packages = registry_dir.join("packages");
     if !packages.exists() {
         return Ok(CacheRootInventory::default());
@@ -92,13 +102,20 @@ pub(super) fn store_dir_of(store_path: &str) -> Result<String> {
 /// Expand a root path to its runtime closure via `nix-store -qR`, re-rooting
 /// every member onto the root's store directory. Falls back to the root
 /// alone if the query returns nothing.
-pub(super) fn collect_store_path_closure(store_path: &str, paths: &mut BTreeSet<String>) -> Result<()> {
+pub(super) fn collect_store_path_closure(
+    store_path: &str,
+    paths: &mut BTreeSet<String>,
+) -> Result<()> {
     let store_dir = store_dir_of(store_path)?;
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["-qR", store_path])
-        .output()
-        .with_context(|| format!("running nix-store -qR {store_path}"))?;
+    let mut command = Command::new("nix-store");
+    command.envs(aos_nix_env()).args(["-qR", store_path]);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_QUERY_TIMEOUT),
+        MAX_NIX_QUERY_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix-store -qR {store_path}"),
+    )?;
     if !output.status.success() {
         bail!(
             "nix-store -qR failed for {store_path}: {}",
@@ -125,7 +142,10 @@ pub(super) fn collect_store_path_closure(store_path: &str, paths: &mut BTreeSet<
 
 /// Recursively scan a packages directory for TOML files and harvest their
 /// store paths.
-pub(super) fn collect_store_paths_from_dir(dir: &Path, inventory: &mut CacheRootInventory) -> Result<()> {
+pub(super) fn collect_store_paths_from_dir(
+    dir: &Path,
+    inventory: &mut CacheRootInventory,
+) -> Result<()> {
     for entry in std::fs::read_dir(dir).with_context(|| format!("reading {}", dir.display()))? {
         let entry = entry?;
         let path = entry.path();
@@ -136,8 +156,8 @@ pub(super) fn collect_store_paths_from_dir(dir: &Path, inventory: &mut CacheRoot
         if path.extension().and_then(|ext| ext.to_str()) != Some("toml") {
             continue;
         }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
+        const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+        let content = crate::fs_io::read_bounded_utf8(&path, MAX_PACKAGE_TOML_BYTES)?;
         let value: TomlValue =
             toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
         collect_store_paths_from_package(&value, inventory);
@@ -146,7 +166,10 @@ pub(super) fn collect_store_paths_from_dir(dir: &Path, inventory: &mut CacheRoot
 }
 
 /// Harvest every cacheable store root from one parsed package TOML document.
-pub(super) fn collect_store_paths_from_package(value: &TomlValue, inventory: &mut CacheRootInventory) {
+pub(super) fn collect_store_paths_from_package(
+    value: &TomlValue,
+    inventory: &mut CacheRootInventory,
+) {
     let Some(versions) = value.get("versions").and_then(TomlValue::as_array) else {
         return;
     };
@@ -205,7 +228,10 @@ pub(super) fn collect_store_paths_from_package(value: &TomlValue, inventory: &mu
 
 // Native companions are independently authenticated roots, including named
 // output envelopes. Keep their bounded source documents directly readable.
-pub(super) fn collect_native_companion_roots(value: &TomlValue, inventory: &mut CacheRootInventory) {
+pub(super) fn collect_native_companion_roots(
+    value: &TomlValue,
+    inventory: &mut CacheRootInventory,
+) {
     for key in ["deployment", "module_documentation", "qualification"] {
         if let Some(path) = value
             .get(key)
@@ -221,11 +247,15 @@ pub(super) fn collect_native_companion_roots(value: &TomlValue, inventory: &mut 
 
 /// Assert that a store path is valid in the local Nix store.
 pub(super) fn check_store_path_valid(path: &str) -> Result<()> {
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["--check-validity", path])
-        .output()
-        .with_context(|| format!("running nix-store --check-validity {path}"))?;
+    let mut command = Command::new("nix-store");
+    command.envs(aos_nix_env()).args(["--check-validity", path]);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_VALIDITY_TIMEOUT),
+        MAX_NIX_SMALL_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix-store --check-validity {path}"),
+    )?;
     if !output.status.success() {
         bail!("registry store path {path} is not present in the local Nix store");
     }
@@ -234,11 +264,17 @@ pub(super) fn check_store_path_valid(path: &str) -> Result<()> {
 
 /// Query NAR metadata for one path via `nix path-info --json`.
 pub(super) fn query_path_info(path: &str) -> Result<CachePathInfo> {
-    let output = Command::new("nix")
+    let mut command = Command::new("nix");
+    command
         .envs(aos_nix_env())
-        .args(["path-info", "--json", path])
-        .output()
-        .with_context(|| format!("running nix path-info on {path}"))?;
+        .args(["path-info", "--json", path]);
+    let output = run_nix_bounded(
+        command,
+        Some(NIX_QUERY_TIMEOUT),
+        MAX_NIX_PATH_INFO_STDOUT_BYTES,
+        MAX_NIX_STDERR_BYTES,
+        &format!("running nix path-info on {path}"),
+    )?;
     if !output.status.success() {
         bail!(
             "nix path-info failed for {path}: {}",
@@ -339,4 +375,3 @@ pub(super) fn select_path_info(json: &JsonValue) -> JsonValue {
     }
     json.clone()
 }
-

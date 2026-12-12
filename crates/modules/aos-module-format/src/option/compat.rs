@@ -1,228 +1,289 @@
 //! Structural limit checks and ability-schema refinement compatibility for [`OptionType`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
+use crate::identity::LocalKey;
 use crate::limits::LimitProfile;
-use crate::schema::ValueSchema;
+use crate::schema::{ValueConstraint, ValueSchema};
 
-use super::OptionType;
+use super::{OptionEnumValue, OptionType};
 
 impl OptionType {
     /// Reports whether the recursive type and its strings fit the versioned limits.
     #[must_use]
     pub fn is_within_limits(&self, limits: &LimitProfile) -> bool {
-        let mut items = 0_u64;
-        let mut stack = vec![(self, 1_u32)];
-
-        while let Some((option_type, depth)) = stack.pop() {
-            if depth > limits.max_structural_depth {
-                return false;
-            }
-            items = items.saturating_add(1);
-            if items > limits.max_collection_items {
-                return false;
-            }
-
-            let valid_string = |value: &str| {
-                !value.is_empty()
-                    && value.len() as u64 <= limits.max_string_bytes
-                    && !value.chars().any(char::is_control)
-            };
-            let child_depth = depth.saturating_add(1);
-            match option_type {
-                Self::Integer { min, max } => {
-                    if min
-                        .zip(*max)
-                        .is_some_and(|(minimum, maximum)| minimum > maximum)
-                    {
-                        return false;
-                    }
-                }
-                Self::Unsigned { min, max } => {
-                    if min
-                        .zip(*max)
-                        .is_some_and(|(minimum, maximum)| minimum > maximum)
-                    {
-                        return false;
-                    }
-                }
-                Self::String {
-                    pattern,
-                    max_length,
-                } => {
-                    if pattern.as_deref().is_some_and(|value| !valid_string(value))
-                        || max_length.is_some_and(|length| length > limits.max_string_bytes)
-                    {
-                        return false;
-                    }
-                }
-                Self::Enum { values } => {
-                    items = items.saturating_add(values.len() as u64);
-                    if items > limits.max_collection_items
-                        || values.is_empty()
-                        || values.iter().any(|entry| !valid_string(&entry.value))
-                        || values.windows(2).any(|pair| pair[0].value >= pair[1].value)
-                    {
-                        return false;
-                    }
-                }
-                Self::List {
-                    element, max_items, ..
-                } => {
-                    if max_items.is_some_and(|maximum| maximum > limits.max_collection_items) {
-                        return false;
-                    }
-                    stack.push((element, child_depth));
-                }
-                Self::Set { element }
-                | Self::Nullable { value: element }
-                | Self::Optional { value: element } => stack.push((element, child_depth)),
-                Self::Refined { value, constraints } => {
-                    items = items.saturating_add(constraints.len() as u64);
-                    if constraints.is_empty()
-                        || items > limits.max_collection_items
-                        || constraints.iter().any(|constraint| {
-                            !constraint.is_within_limits(
-                                limits.max_string_bytes,
-                                limits.max_collection_items,
-                            )
-                        })
-                    {
-                        return false;
-                    }
-                    stack.push((value, child_depth));
-                }
-                Self::AttrsOf { value, placeholder } => {
-                    if !valid_string(placeholder) {
-                        return false;
-                    }
-                    stack.push((value, child_depth));
-                }
-                Self::Map {
-                    key,
-                    value,
-                    max_entries,
-                } => {
-                    if key.max_length == 0
-                        || key.max_length > limits.max_string_bytes
-                        || *max_entries == 0
-                        || *max_entries > limits.max_collection_items
-                    {
-                        return false;
-                    }
-                    stack.push((value, child_depth));
-                }
-                Self::Submodule { fields, .. } => {
-                    items = items.saturating_add(fields.len() as u64);
-                    if items > limits.max_collection_items
-                        || fields.keys().any(|name| !valid_string(name))
-                    {
-                        return false;
-                    }
-                    stack.extend(fields.values().map(|field| (field, child_depth)));
-                }
-                Self::Record {
-                    fields,
-                    optional_fields,
-                } => {
-                    items = items
-                        .saturating_add(fields.len() as u64)
-                        .saturating_add(optional_fields.len() as u64);
-                    if items > limits.max_collection_items
-                        || optional_fields.windows(2).any(|pair| pair[0] >= pair[1])
-                        || optional_fields
-                            .iter()
-                            .any(|name| !fields.contains_key(name))
-                    {
-                        return false;
-                    }
-                    stack.extend(fields.values().map(|field| (field, child_depth)));
-                }
-                Self::DocumentRecord {
-                    key_max_length,
-                    fields,
-                    optional_fields,
-                } => {
-                    items = items
-                        .saturating_add(fields.len() as u64)
-                        .saturating_add(optional_fields.len() as u64);
-                    if *key_max_length == 0
-                        || *key_max_length > limits.max_string_bytes
-                        || items > limits.max_collection_items
-                        || fields.keys().any(|name| {
-                            name.is_empty()
-                                || name.len() as u64 > *key_max_length
-                                || name.chars().any(char::is_control)
-                        })
-                        || optional_fields.windows(2).any(|pair| pair[0] >= pair[1])
-                        || optional_fields
-                            .iter()
-                            .any(|name| !fields.contains_key(name))
-                    {
-                        return false;
-                    }
-                    stack.extend(fields.values().map(|field| (field, child_depth)));
-                }
-                Self::TaggedUnion { variants, .. } => {
-                    items = items.saturating_add(variants.len() as u64);
-                    if variants.is_empty() || items > limits.max_collection_items {
-                        return false;
-                    }
-                    stack.extend(variants.values().map(|variant| (variant, child_depth)));
-                }
-                Self::DisjointUnion { variants } => {
-                    items = items.saturating_add(variants.len() as u64);
-                    let kinds = variants
-                        .iter()
-                        .filter_map(OptionType::top_level_json_kind)
-                        .collect::<Vec<_>>();
-                    if variants.is_empty()
-                        || variants.len() as u64 > limits.max_collection_items
-                        || kinds.len() != variants.len()
-                        || kinds.windows(2).any(|pair| pair[0] >= pair[1])
-                        || items > limits.max_collection_items
-                    {
-                        return false;
-                    }
-                    stack.extend(variants.iter().map(|variant| (variant, child_depth)));
-                }
-                Self::OneOf { alternatives } => {
-                    items = items.saturating_add(alternatives.len() as u64);
-                    let unique = alternatives
-                        .iter()
-                        .filter_map(|alternative| aos_core::json::to_vec(alternative).ok())
-                        .collect::<BTreeSet<_>>();
-                    if alternatives.is_empty()
-                        || alternatives.len() as u64 > limits.max_collection_items
-                        || unique.len() != alternatives.len()
-                        || items > limits.max_collection_items
-                    {
-                        return false;
-                    }
-                    stack.extend(
-                        alternatives
-                            .iter()
-                            .map(|alternative| (alternative, child_depth)),
-                    );
-                }
-                Self::Opaque { signature } => {
-                    if !valid_string(signature) {
-                        return false;
-                    }
-                }
-                Self::Json
-                | Self::Bool
-                | Self::Port
-                | Self::Path
-                | Self::Duration
-                | Self::Cidr
-                | Self::OpaqueReference
-                | Self::ArtifactReference => {}
-            }
+        let mut walk = LimitWalk {
+            limits,
+            items: 0,
+            stack: vec![(self, 1_u32)],
+        };
+        if !walk.run() {
+            return false;
         }
-
         refinements_are_compatible(self)
     }
+}
+
+struct LimitWalk<'a> {
+    limits: &'a LimitProfile,
+    items: u64,
+    stack: Vec<(&'a OptionType, u32)>,
+}
+
+impl<'a> LimitWalk<'a> {
+    fn run(&mut self) -> bool {
+        while let Some((option_type, depth)) = self.stack.pop() {
+            if depth > self.limits.max_structural_depth || !self.account_items(1) {
+                return false;
+            }
+            let child_depth = depth.saturating_add(1);
+            if !self.check_node(option_type, child_depth) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn account_items(&mut self, count: usize) -> bool {
+        self.items = self.items.saturating_add(count as u64);
+        self.items <= self.limits.max_collection_items
+    }
+
+    fn is_valid_string(&self, value: &str) -> bool {
+        !value.is_empty()
+            && value.len() as u64 <= self.limits.max_string_bytes
+            && !value.chars().any(char::is_control)
+    }
+
+    fn check_node(&mut self, option_type: &'a OptionType, child_depth: u32) -> bool {
+        match option_type {
+            OptionType::Integer { min, max } => !min
+                .zip(*max)
+                .is_some_and(|(minimum, maximum)| minimum > maximum),
+            OptionType::Unsigned { min, max } => !min
+                .zip(*max)
+                .is_some_and(|(minimum, maximum)| minimum > maximum),
+            OptionType::String {
+                pattern,
+                max_length,
+            } => {
+                !pattern
+                    .as_deref()
+                    .is_some_and(|value| !self.is_valid_string(value))
+                    && !max_length.is_some_and(|length| length > self.limits.max_string_bytes)
+            }
+            OptionType::Enum { values } => self.check_enum(values),
+            OptionType::List {
+                element, max_items, ..
+            } => {
+                if max_items.is_some_and(|maximum| maximum > self.limits.max_collection_items) {
+                    return false;
+                }
+                self.stack.push((element, child_depth));
+                true
+            }
+            OptionType::Set { element }
+            | OptionType::Nullable { value: element }
+            | OptionType::Optional { value: element } => {
+                self.stack.push((element, child_depth));
+                true
+            }
+            OptionType::Refined { value, constraints } => {
+                self.check_refined(value, constraints, child_depth)
+            }
+            OptionType::AttrsOf { value, placeholder } => {
+                if !self.is_valid_string(placeholder) {
+                    return false;
+                }
+                self.stack.push((value, child_depth));
+                true
+            }
+            OptionType::Map {
+                key,
+                value,
+                max_entries,
+            } => {
+                if key.max_length == 0
+                    || key.max_length > self.limits.max_string_bytes
+                    || *max_entries == 0
+                    || *max_entries > self.limits.max_collection_items
+                {
+                    return false;
+                }
+                self.stack.push((value, child_depth));
+                true
+            }
+            OptionType::Submodule { fields, .. } => self.check_submodule(fields, child_depth),
+            OptionType::Record {
+                fields,
+                optional_fields,
+            } => self.check_record(fields, optional_fields, child_depth),
+            OptionType::DocumentRecord {
+                key_max_length,
+                fields,
+                optional_fields,
+            } => self.check_document_record(*key_max_length, fields, optional_fields, child_depth),
+            OptionType::TaggedUnion { variants, .. } => {
+                if variants.is_empty() || !self.account_items(variants.len()) {
+                    return false;
+                }
+                self.stack
+                    .extend(variants.values().map(|variant| (variant, child_depth)));
+                true
+            }
+            OptionType::DisjointUnion { variants } => {
+                self.check_disjoint_union(variants, child_depth)
+            }
+            OptionType::OneOf { alternatives } => self.check_one_of(alternatives, child_depth),
+            OptionType::Opaque { signature } => self.is_valid_string(signature),
+            OptionType::Json
+            | OptionType::Bool
+            | OptionType::Port
+            | OptionType::Path
+            | OptionType::Duration
+            | OptionType::Cidr
+            | OptionType::OpaqueReference
+            | OptionType::ArtifactReference => true,
+        }
+    }
+
+    fn check_enum(&mut self, values: &[OptionEnumValue]) -> bool {
+        self.account_items(values.len())
+            && !values.is_empty()
+            && !values
+                .iter()
+                .any(|entry| !self.is_valid_string(&entry.value))
+            && !values.windows(2).any(|pair| pair[0].value >= pair[1].value)
+    }
+
+    fn check_refined(
+        &mut self,
+        value: &'a OptionType,
+        constraints: &[ValueConstraint],
+        child_depth: u32,
+    ) -> bool {
+        if constraints.is_empty()
+            || !self.account_items(constraints.len())
+            || constraints.iter().any(|constraint| {
+                !constraint.is_within_limits(
+                    self.limits.max_string_bytes,
+                    self.limits.max_collection_items,
+                )
+            })
+        {
+            return false;
+        }
+        self.stack.push((value, child_depth));
+        true
+    }
+
+    fn check_submodule(
+        &mut self,
+        fields: &'a BTreeMap<String, OptionType>,
+        child_depth: u32,
+    ) -> bool {
+        if !self.account_items(fields.len())
+            || fields.keys().any(|name| !self.is_valid_string(name))
+        {
+            return false;
+        }
+        self.stack
+            .extend(fields.values().map(|field| (field, child_depth)));
+        true
+    }
+
+    fn check_record(
+        &mut self,
+        fields: &'a BTreeMap<LocalKey, OptionType>,
+        optional_fields: &[LocalKey],
+        child_depth: u32,
+    ) -> bool {
+        if !self.account_items(fields.len())
+            || !self.account_items(optional_fields.len())
+            || !optional_fields_are_valid(fields, optional_fields)
+        {
+            return false;
+        }
+        self.stack
+            .extend(fields.values().map(|field| (field, child_depth)));
+        true
+    }
+
+    fn check_document_record(
+        &mut self,
+        key_max_length: u64,
+        fields: &'a BTreeMap<String, OptionType>,
+        optional_fields: &[String],
+        child_depth: u32,
+    ) -> bool {
+        if key_max_length == 0
+            || key_max_length > self.limits.max_string_bytes
+            || !self.account_items(fields.len())
+            || !self.account_items(optional_fields.len())
+            || fields.keys().any(|name| {
+                name.is_empty()
+                    || name.len() as u64 > key_max_length
+                    || name.chars().any(char::is_control)
+            })
+            || !optional_fields_are_valid(fields, optional_fields)
+        {
+            return false;
+        }
+        self.stack
+            .extend(fields.values().map(|field| (field, child_depth)));
+        true
+    }
+
+    fn check_disjoint_union(&mut self, variants: &'a [OptionType], child_depth: u32) -> bool {
+        if variants.is_empty()
+            || variants.len() as u64 > self.limits.max_collection_items
+            || !self.account_items(variants.len())
+        {
+            return false;
+        }
+        let kinds = variants
+            .iter()
+            .filter_map(OptionType::top_level_json_kind)
+            .collect::<Vec<_>>();
+        if kinds.len() != variants.len() || kinds.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return false;
+        }
+        self.stack
+            .extend(variants.iter().map(|variant| (variant, child_depth)));
+        true
+    }
+
+    fn check_one_of(&mut self, alternatives: &'a [OptionType], child_depth: u32) -> bool {
+        if alternatives.is_empty()
+            || alternatives.len() as u64 > self.limits.max_collection_items
+            || !self.account_items(alternatives.len())
+        {
+            return false;
+        }
+        let unique = alternatives
+            .iter()
+            .filter_map(|alternative| aos_core::json::to_vec(alternative).ok())
+            .collect::<BTreeSet<_>>();
+        if unique.len() != alternatives.len() {
+            return false;
+        }
+        self.stack.extend(
+            alternatives
+                .iter()
+                .map(|alternative| (alternative, child_depth)),
+        );
+        true
+    }
+}
+
+fn optional_fields_are_valid<K: Ord>(
+    fields: &BTreeMap<K, OptionType>,
+    optional_fields: &[K],
+) -> bool {
+    !optional_fields.windows(2).any(|pair| pair[0] >= pair[1])
+        && !optional_fields
+            .iter()
+            .any(|name| !fields.contains_key(name))
 }
 
 fn refinements_are_compatible(option_type: &OptionType) -> bool {

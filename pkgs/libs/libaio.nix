@@ -6,8 +6,11 @@
   gnumake,
 }: let
   version = "0.3.113";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libaio";
     smokeTest = lib.qualification.cCompileProbe {
@@ -38,30 +41,13 @@ in
       hash = "sha256-cWxwWXAyRzROsGa1TsvDyiE08BAzBxkubCt9q1+VKKs=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libaio-libaio-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES prefix=$out libdir=$out/lib
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install prefix=$out libdir=$out/lib
-        '';
-      }
+    sourceRoot = "libaio-libaio-${version}";
+    makeFlags = [
+      ''prefix="$out"''
+      ''libdir="$out/lib"''
     ];
 
     meta = {

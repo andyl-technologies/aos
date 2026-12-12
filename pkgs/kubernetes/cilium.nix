@@ -8,6 +8,7 @@
   kubernetes-interface,
 }: let
   version = "1.17.3";
+  mkGoEnv = import ../build-support/_go-env.nix;
 in
   mkDerivation {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
@@ -60,41 +61,33 @@ in
       }
       {
         name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=0
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          mkdir -p "$GOPATH" "$GOCACHE"
+        script =
+          mkGoEnv {}
+          + ''
+            # Build BPF datapath programs
+            export PATH="${buildPackages.llvm}/bin:$PATH"
 
-          # Build BPF datapath programs
-          export PATH="${buildPackages.llvm}/bin:$PATH"
+            # Suppress clang 22 warning for uninitialized const pointer in SRv6 code
+            # Append after -Wimplicit-fallthrough (last warning flag) so it comes after -Werror
+            sed -i '/-Wimplicit-fallthrough/a CLANG_FLAGS += -Wno-uninitialized-const-pointer' bpf/Makefile.bpf
 
-          # Suppress clang 22 warning for uninitialized const pointer in SRv6 code
-          # Append after -Wimplicit-fallthrough (last warning flag) so it comes after -Werror
-          sed -i '/-Wimplicit-fallthrough/a CLANG_FLAGS += -Wno-uninitialized-const-pointer' bpf/Makefile.bpf
+            make -C bpf SHELL="$CONFIG_SHELL" \
+              CLANG="${buildPackages.llvm}/bin/clang" \
+              LLC="${buildPackages.llvm}/bin/llc" \
+              STRIP="${buildPackages.llvm}/bin/llvm-strip"
 
-          make -C bpf SHELL="$CONFIG_SHELL" \
-            CLANG="${buildPackages.llvm}/bin/clang" \
-            LLC="${buildPackages.llvm}/bin/llc" \
-            STRIP="${buildPackages.llvm}/bin/llvm-strip"
+            mkdir -p _bin
 
-          mkdir -p _bin
+            # Build cilium-agent
+            go build -trimpath -mod=vendor \
+              -ldflags "-s -w -X github.com/cilium/cilium/pkg/version.ciliumVersion=${version}" \
+              -o _bin/cilium-agent ./daemon
 
-          # Build cilium-agent
-          go build -trimpath -mod=vendor \
-            -ldflags "-s -w -X github.com/cilium/cilium/pkg/version.ciliumVersion=${version}" \
-            -o _bin/cilium-agent ./daemon
-
-          # Build cilium-dbg CLI
-          go build -trimpath -mod=vendor \
-            -ldflags "-s -w -X github.com/cilium/cilium/pkg/version.ciliumVersion=${version}" \
-            -o _bin/cilium-dbg ./cilium-dbg
-        '';
+            # Build cilium-dbg CLI
+            go build -trimpath -mod=vendor \
+              -ldflags "-s -w -X github.com/cilium/cilium/pkg/version.ciliumVersion=${version}" \
+              -o _bin/cilium-dbg ./cilium-dbg
+          '';
       }
       {
         name = "install";

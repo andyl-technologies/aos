@@ -1,17 +1,12 @@
 ##! pixman — Low-level pixel manipulation library
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  gnumake,
-  pkg-config,
-  meson,
-  ninja,
-  buildPackages,
 }: let
   version = "0.46.4";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "pixman";
     smokeTest = lib.qualification.cCompileProbe {
@@ -49,51 +44,14 @@ in
       hash = "sha256-0JxE68O9W+5wIcefki/o+y+1f3Mg9V6X/5kU0jRqWRw=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-      meson
-      ninja
-    ];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd pixman-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          meson setup build \
-            $mesonFlags \
-            --prefix=$out \
-            --buildtype=release \
-            -Dgtk=disabled \
-            -Dlibpng=disabled \
-            -Dtests=disabled \
-            -Ddemos=disabled
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          # Meson records its Python module invocation in build.ninja, not the
-          # environment-setting launcher used during setup.
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build install
-        '';
-      }
+    mesonFlags = [
+      "-Dgtk=disabled"
+      "-Dlibpng=disabled"
+      "-Dtests=disabled"
+      "-Ddemos=disabled"
     ];
 
     meta = {

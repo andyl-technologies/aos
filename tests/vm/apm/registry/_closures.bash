@@ -1,41 +1,34 @@
 # VM test script extracted from tests/vm/apm/registry/closures.nix.
 # Embedded via builtins.readFile after fixture preamble and store path exports.
 
+publish_closure_package() {
+  local store="$1"
+  local name="$2"
+  local version="$3"
+  local description="${4:-Real closure fixture $name}"
+  local log_prefix="${5:-closure}"
+  local out="/tmp/${log_prefix}-publish-${name}.out"
+  publish_vm_package "$store" \
+    --name "$name" \
+    --version "$version" \
+    --description "$description" \
+    --license MIT \
+    --maintainer closure@example.invalid \
+    --registry test-reg \
+    --no-commit > "$out" 2>&1 || {
+    cat "$out"
+    fail "apr publish $name succeeds"
+    return 1
+  }
+  cat "$out"
+}
+
 run_closure_generate() {
 echo "==> Test: real APR closure file generation and structure"
 
 LEAF_HASH=$(basename "$LEAF_STORE" | cut -d- -f1)
 ROOT_HASH=$(basename "$ROOT_STORE" | cut -d- -f1)
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/closure-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/closure-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-publish_closure_package() {
-  store="$1"
-  name="$2"
-  version="$3"
-  publish_vm_package "$store" \
-    --name "$name" \
-    --version "$version" \
-    --description "Real closure fixture $name" \
-    --license MIT \
-    --maintainer closure@example.invalid \
-    --registry test-reg \
-    --no-commit > "/tmp/closure-publish-$name.out" 2>&1 || {
-    cat "/tmp/closure-publish-$name.out"
-    fail "apr publish $name succeeds"
-    return 1
-  }
-  cat "/tmp/closure-publish-$name.out"
-}
+APM_STORE_LOG_PREFIX="closure"
 
 mount -o remount,rw / || true
 assert_store_valid "$LEAF_STORE" "closure-leaf"
@@ -176,25 +169,6 @@ echo "==> Test: apr verify rejects broken real closure metadata"
 LEAF_HASH=$(basename "$LEAF_STORE" | cut -d- -f1)
 ROOT_HASH=$(basename "$ROOT_STORE" | cut -d- -f1)
 
-publish_closure_package() {
-  store="$1"
-  name="$2"
-  version="$3"
-  publish_vm_package "$store" \
-    --name "$name" \
-    --version "$version" \
-    --description "Real closure verify fixture $name" \
-    --license MIT \
-    --maintainer closure@example.invalid \
-    --registry test-reg \
-    --no-commit > "/tmp/verify-publish-$name.out" 2>&1 || {
-    cat "/tmp/verify-publish-$name.out"
-    fail "apr publish $name succeeds"
-    return 1
-  }
-  cat "/tmp/verify-publish-$name.out"
-}
-
 commit_registry_changes() {
   message="$1"
   git -C "$REG_DIR" add -A
@@ -235,8 +209,10 @@ expect_verify_failure() {
 mount -o remount,rw / || true
 create_publish_registry test-reg
 REG_DIR="$REG_STORAGE/test-reg"
-publish_closure_package "$LEAF_STORE" closure-leaf 1.0.0
-publish_closure_package "$ROOT_STORE" closure-root 1.0.0
+publish_closure_package "$LEAF_STORE" closure-leaf 1.0.0 \
+  "Real closure verify fixture closure-leaf" verify
+publish_closure_package "$ROOT_STORE" closure-root 1.0.0 \
+  "Real closure verify fixture closure-root" verify
 commit_registry_changes "publish real closure verify packages"
 
 ROOT_FILE="$REG_DIR/store/$(printf %.2s "$ROOT_HASH")/$ROOT_HASH"

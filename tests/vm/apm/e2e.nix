@@ -281,12 +281,13 @@
       systemV2
     ];
 
-  e2eBody = builtins.readFile ./_e2e.bash;
+  e2eCommon = builtins.readFile ./_e2e/_common.bash;
 
   mkE2eTest = {
     name,
     rootfsDeps,
     exports,
+    script,
     entrypoint,
   }:
     testing.mkVMTest {
@@ -301,7 +302,9 @@
           IP="${pkgs.iproute2}/sbin/ip"
           ${exports}
         ''
-        + e2eBody
+        + e2eCommon
+        + "\n"
+        + builtins.readFile script
         + "\n${entrypoint}\n";
     };
 in {
@@ -316,6 +319,7 @@ in {
       E2E_PUBLICATION_V1="${e2ePublicationV1.project}"
       E2E_PUBLICATION_V2="${e2ePublicationV2.project}"
     '';
+    script = ./_e2e/_full-lifecycle.bash;
     entrypoint = "run_e2e_full_lifecycle";
   };
 
@@ -326,6 +330,7 @@ in {
       SYSTEM_V1="${systemV1}"
       SYSTEM_V2="${systemV2}"
     '';
+    script = ./_e2e/_system-lifecycle.bash;
     entrypoint = "run_e2e_system_lifecycle";
   };
 
@@ -340,6 +345,7 @@ in {
       FLEET_PUBLICATION_V1="${fleetPublicationV1.project}"
       FLEET_PUBLICATION_V2="${fleetPublicationV2.project}"
     '';
+    script = ./_e2e/_fleet-rolling-update.bash;
     entrypoint = "run_e2e_fleet_rolling_update";
   };
 }

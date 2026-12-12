@@ -35,13 +35,17 @@ pub(in super::super) fn checkpoint_name(
     reference: &RegistryReference,
     digest: &Sha256Digest,
 ) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(reference.authority().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(reference.repository().as_str().as_bytes());
-    hasher.update(b"\0");
-    hasher.update(digest.as_bytes());
-    format!("{}.json", hex::encode(hasher.finalize()))
+    let authority = reference.authority().as_bytes();
+    let repository = reference.repository().as_str().as_bytes();
+    let digest_bytes = digest.as_bytes();
+    let mut key =
+        Vec::with_capacity(authority.len() + 1 + repository.len() + 1 + digest_bytes.len());
+    key.extend_from_slice(authority);
+    key.push(0);
+    key.extend_from_slice(repository);
+    key.push(0);
+    key.extend_from_slice(digest_bytes);
+    format!("{}.json", aos_core::digest::sha256_hex(&key))
 }
 
 pub(in super::super) fn load_checkpoint(

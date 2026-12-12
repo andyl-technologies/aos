@@ -1,13 +1,10 @@
 //! Actual shared entry-point refusal before any legacy upload after Direct discovery.
 
-use std::io::{Read as _, Write as _};
-use std::sync::mpsc;
-use std::thread;
-use std::time::{Duration, Instant};
+use aos_http::test_server::{CapturedRequest, TestHttpServer, TestResponse};
 
 use super::*;
 use aos_registry_format::staging::{
-    inventory_digest, StageObject, StagePointer, StageRevision, STAGE_SCHEMA,
+    STAGE_SCHEMA, StageObject, StagePointer, StageRevision, inventory_digest,
 };
 
 fn source() -> tempfile::TempDir {
@@ -76,73 +73,27 @@ fn proof(principal: &str) -> Vec<u8> {
     .unwrap()
 }
 
-fn server(replies: Vec<Vec<u8>>) -> (String, mpsc::Receiver<String>, thread::JoinHandle<()>) {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let (send, requests) = mpsc::channel();
-    let worker = thread::spawn(move || {
-        for reply in replies {
-            let deadline = Instant::now() + Duration::from_secs(5);
-            let mut socket = loop {
-                match listener.accept() {
-                    Ok((socket, _)) => break socket,
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        assert!(
-                            Instant::now() < deadline,
-                            "expected bounded control request"
-                        );
-                        thread::sleep(Duration::from_millis(1));
-                    }
-                    Err(error) => panic!("control listener: {error}"),
-                }
-            };
-            socket
-                .set_read_timeout(Some(Duration::from_secs(5)))
-                .unwrap();
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0; 4096];
-                let count = socket.read(&mut chunk).unwrap();
-                assert_ne!(count, 0);
-                bytes.extend_from_slice(&chunk[..count]);
-                assert!(bytes.len() <= 256 * 1024 + 8192);
-                if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
-                    let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
-                    let length = headers
-                        .lines()
-                        .find_map(|line| line.strip_prefix("content-length: "))
-                        .unwrap()
-                        .parse::<usize>()
-                        .unwrap();
-                    if bytes.len() == end + 4 + length {
-                        break;
-                    }
-                }
-            }
-            send.send(
-                String::from_utf8_lossy(&bytes)
-                    .lines()
-                    .next()
-                    .unwrap()
-                    .to_owned(),
-            )
-            .unwrap();
-            write!(socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", reply.len()).unwrap();
-            socket.write_all(&reply).unwrap();
-        }
-    });
-    (origin, requests, worker)
+async fn server(
+    replies: Vec<Vec<u8>>,
+) -> (
+    TestHttpServer,
+    tokio::sync::oneshot::Receiver<Vec<CapturedRequest>>,
+) {
+    TestHttpServer::serve_sequence(replies.into_iter().map(|reply| {
+        TestResponse::status(200, "OK", reply).with_header("Content-Type", "application/json")
+    }))
+    .await
+    .unwrap()
 }
 
 #[tokio::test]
 async fn upload_and_prepare_use_direct_discovery_without_legacy_body_fallback() {
     for commit in [false, true] {
         let root = source();
-        let (origin, requests, worker) =
-            server(vec![proof(&"aa".repeat(32)), proof(&"bb".repeat(32))]);
+        let (server, captured) =
+            server(vec![proof(&"aa".repeat(32)), proof(&"bb".repeat(32))]).await;
         let access = PublicationAccess {
-            hub: Some(origin),
+            hub: Some(server.base_url()),
             token: Some("fixture-token".into()),
         };
         let printer = Printer::new(0, true, false);
@@ -154,12 +105,11 @@ async fn upload_and_prepare_use_direct_discovery_without_legacy_body_fallback() 
         };
 
         assert!(result.is_err());
-        worker.join().unwrap();
-        let requests = requests.into_iter().collect::<Vec<_>>();
+        let requests = captured.await.unwrap();
         assert_eq!(requests.len(), 2);
-        assert!(requests
-            .iter()
-            .all(|request| request.starts_with("POST /aos.hub.v1.IdentityService/WhoAmI ")));
+        assert!(requests.iter().all(|request| {
+            request.method == "POST" && request.target == "/aos.hub.v1.IdentityService/WhoAmI"
+        }));
     }
 }
 
@@ -192,13 +142,14 @@ async fn staged_candidate_retains_registration_then_refuses_changed_direct_actor
             .sum(),
         ..Default::default()
     };
-    let (origin, requests, worker) = server(vec![
+    let (server, captured) = server(vec![
         serde_json::to_vec(&response).unwrap(),
         proof(&"aa".repeat(32)),
         proof(&"bb".repeat(32)),
-    ]);
+    ])
+    .await;
     let access = PublicationAccess {
-        hub: Some(origin),
+        hub: Some(server.base_url()),
         token: Some("fixture-token".into()),
     };
 
@@ -212,13 +163,16 @@ async fn staged_candidate_retains_registration_then_refuses_changed_direct_actor
     .await;
 
     assert!(result.is_err());
-    worker.join().unwrap();
-    let requests = requests.into_iter().collect::<Vec<_>>();
+    let requests = captured.await.unwrap();
     assert_eq!(requests.len(), 3);
-    assert!(requests[0].starts_with("POST /aos.hub.v1.PublishService/UpsertStagedRelease "));
-    assert!(requests[1..]
-        .iter()
-        .all(|request| request.starts_with("POST /aos.hub.v1.IdentityService/WhoAmI ")));
+    assert_eq!(requests[0].method, "POST");
+    assert_eq!(
+        requests[0].target,
+        "/aos.hub.v1.PublishService/UpsertStagedRelease"
+    );
+    assert!(requests[1..].iter().all(|request| {
+        request.method == "POST" && request.target == "/aos.hub.v1.IdentityService/WhoAmI"
+    }));
 }
 
 fn stage_reply(revision: &StageRevision, publication: Option<&str>) -> hub_types::StagedRelease {
@@ -320,9 +274,9 @@ async fn staged_reuse_withholds_pointers_and_rejects_foreign_prepared_readback()
         if !changed_readback {
             replies.push(serde_json::to_vec(&ready).unwrap());
         }
-        let (origin, requests, worker) = server(replies);
+        let (server, captured) = server(replies).await;
         let access = PublicationAccess {
-            hub: Some(origin),
+            hub: Some(server.base_url()),
             token: Some("fixture-token".into()),
         };
 
@@ -340,14 +294,15 @@ async fn staged_reuse_withholds_pointers_and_rejects_foreign_prepared_readback()
         } else {
             let result = result.unwrap();
             assert_eq!(result.publication_id, publication.publication_id);
-            assert!(result
-                .objects
-                .iter()
-                .filter(|object| object.kind == "mutable_pointer")
-                .all(|object| !object.verified));
+            assert!(
+                result
+                    .objects
+                    .iter()
+                    .filter(|object| object.kind == "mutable_pointer")
+                    .all(|object| !object.verified)
+            );
         }
-        worker.join().unwrap();
-        let requests = requests.into_iter().collect::<Vec<_>>();
+        let requests = captured.await.unwrap();
         let expected = [
             "UpsertStagedRelease",
             "WhoAmI",
@@ -360,10 +315,12 @@ async fn staged_reuse_withholds_pointers_and_rejects_foreign_prepared_readback()
         ];
         assert_eq!(requests.len(), if changed_readback { 7 } else { 8 });
         for (request, method) in requests.iter().zip(expected) {
-            assert!(request.starts_with("POST /aos.hub.v1."));
+            assert_eq!(request.method, "POST");
+            assert!(request.target.starts_with("/aos.hub.v1."));
             assert!(
-                request.ends_with(&format!("/{method} HTTP/1.1")),
-                "{request}"
+                request.target.ends_with(&format!("/{method}")),
+                "{}",
+                request.target
             );
         }
     }

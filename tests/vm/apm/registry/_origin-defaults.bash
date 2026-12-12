@@ -7,6 +7,8 @@ ROOT_HASH=$(basename "$ROOT_STORE" | cut -d- -f1)
 LEAF_HASH=$(basename "$LEAF_STORE" | cut -d- -f1)
 ORIGIN_UPLOAD_URL="file:///tmp/origin-default-upload"
 HTTP_ORIGIN_URL="http://127.0.0.1:18132"
+APM_STORE_LOG_PREFIX="origin-default"
+APM_CACHE_HTTP_LOG="/tmp/origin-default-http.log"
 
 set_isolated_home() {
   export HOME="$1"
@@ -15,60 +17,6 @@ set_isolated_home() {
   export XDG_DATA_HOME="$HOME/.local/share"
   export XDG_CACHE_HOME="$HOME/.cache"
   mkdir -p "$HOME"
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/origin-default-valid-$label.out" 2>&1; then
-    pass "$label valid in store"
-  else
-    cat "/tmp/origin-default-valid-$label.out"
-    fail "$label should be valid in store"
-  fi
-}
-
-assert_store_missing() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/origin-default-missing-$label.out" 2>&1; then
-    cat "/tmp/origin-default-missing-$label.out"
-    fail "$label should be missing from store"
-  else
-    pass "$label missing from store"
-  fi
-}
-
-delete_store_path() {
-  path="$1"
-  label="$2"
-  if nix-store --delete --ignore-liveness "$path" > "/tmp/origin-default-delete-$label.out" 2>&1; then
-    pass "$label deleted from store"
-  else
-    cat "/tmp/origin-default-delete-$label.out"
-    fail "$label should be deletable from store"
-    return 1
-  fi
-  assert_store_missing "$path" "$label"
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-cache_nar_http_get_count() {
-  grep -E 'GET /nar/.*\.nar\.zst HTTP/' /tmp/origin-default-http.log 2>/dev/null | wc -l | tr -d ' '
-}
-
-wait_for_origin_default_http() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf "$HTTP_ORIGIN_URL/HEAD" >/dev/null \
-      && curl -sf "$HTTP_ORIGIN_URL/nix-cache-info" >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
 }
 
 export APM_SYSTEM_CONFIG_DIR=/tmp/origin-default-system-config
@@ -239,12 +187,13 @@ assert_file_exists "/tmp/origin-default-upload/info/refs" \
 
 "$IP" link set lo up || true
 "$IP" addr add 127.0.0.1/8 dev lo 2>/dev/null || true
-PYTHONUNBUFFERED=1 python3 -m http.server 18132 --bind 127.0.0.1 \
-  --directory /tmp/origin-default-upload > /tmp/origin-default-http.log 2>&1 &
-ORIGIN_PID=$!
-if wait_for_origin_default_http; then
+if start_static_http_server /tmp/origin-default-upload 18132 \
+  /tmp/origin-default-http.log "$HTTP_ORIGIN_URL/HEAD" \
+  && wait_for_cache_server "$HTTP_ORIGIN_URL/nix-cache-info"; then
+  ORIGIN_PID=$HTTP_SERVER_PID
   pass "uploaded origin default HTTP server started"
 else
+  ORIGIN_PID=$HTTP_SERVER_PID
   cat /tmp/origin-default-http.log || true
   fail "uploaded origin default HTTP server started"
 fi

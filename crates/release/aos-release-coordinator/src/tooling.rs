@@ -61,6 +61,9 @@ const EXECUTOR_PROGRAM: &str = "run";
 /// Executor identity file name inside a platform directory.
 const EXECUTOR_IDENTITY: &str = "identity";
 
+/// Upper bound on an executor identity file inside a tooling closure.
+const MAX_EXECUTOR_IDENTITY_BYTES: usize = 4 * 1024;
+
 /// Bundled release signer program inside the tooling closure.
 const SIGNER_PROGRAM: &str = "libexec/aos-release/signer/aos-release-signer";
 
@@ -282,8 +285,12 @@ fn read_executors(directory: &Path) -> Result<BTreeMap<Platform, Executor>> {
         let path = platform_directory.join(EXECUTOR_PROGRAM);
         super::signer::validate_signer_executable(&path)
             .with_context(|| format!("inspecting executor {}", path.display()))?;
-        let identity = std::fs::read_to_string(platform_directory.join(EXECUTOR_IDENTITY))
-            .with_context(|| format!("reading executor identity for {name}"))?;
+        let identity_path = platform_directory.join(EXECUTOR_IDENTITY);
+        let identity = aos_fs::read_regular_to_string(
+            &identity_path,
+            aos_fs::RegularReadOptions::follow(MAX_EXECUTOR_IDENTITY_BYTES),
+        )
+        .with_context(|| format!("reading executor identity for {name}"))?;
         let identity = identity.trim().to_owned();
         if identity.is_empty() || identity.lines().count() != 1 {
             bail!("executor identity for {name} must be one non-empty line");

@@ -1,14 +1,19 @@
 //! Publishes deterministic native lower images and verifies retained receipts.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write as _;
+use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _, PermissionsExt as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_core::Sha256Digest;
+use aos_fs::{RegularReadOptions, read_regular};
+use rustix::fs::{CWD, Dir, Mode, OFlags, fchmod, mkdir, openat};
 use serde::{Deserialize, Serialize};
 
 use crate::model::{FileLifetime, Input, Lower};
@@ -66,17 +71,7 @@ pub fn prepare(input: &Input, effect: &str, revision: &str, tools: &Tools) -> Re
     );
     fs::set_permissions(&input.retained_root, fs::Permissions::from_mode(0o700))?;
 
-    let stage = directory.with_extension(format!("stage-{}", std::process::id()));
-    if stage.exists() {
-        let metadata = fs::symlink_metadata(&stage)?;
-        ensure!(
-            metadata.is_dir() && !metadata.file_type().is_symlink(),
-            "lower staging path was substituted"
-        );
-        fs::remove_dir_all(&stage)?;
-    }
-    fs::create_dir(&stage)?;
-    fs::set_permissions(&stage, fs::Permissions::from_mode(0o700))?;
+    let stage = create_unique_stage_dir(&directory)?;
     let tree = stage.join("etc-tree");
     fs::create_dir(&tree)?;
     let result = (|| {
@@ -113,7 +108,7 @@ pub fn prepare(input: &Input, effect: &str, revision: &str, tools: &Tools) -> Re
                 .into(),
             receipt_effect: effect.into(),
             input_sha256,
-            image_sha256: sha256_file(&image)?,
+            image_sha256: hash_regular_file(&image)?,
             tree_sha256: hash_tree(&tree)?,
         };
         let receipt = Receipt {
@@ -312,11 +307,7 @@ pub fn validate_beneath(lower: &Lower, effect: &str, tools: &Tools, root: &Path)
             .context("lower image is not absolute")?,
     );
     ensure!(
-        fs::symlink_metadata(&image)?.is_file(),
-        "retained lower image is not a regular file"
-    );
-    ensure!(
-        sha256_file(&image)? == lower.image_sha256,
+        hash_regular_file(&image)? == lower.image_sha256,
         "retained lower image checksum differs"
     );
     run_fsck(&tools.fsck, &image)
@@ -329,12 +320,14 @@ fn read_receipt(directory: &Path, effect: &str) -> Result<Receipt> {
         "retained lower directory is not real"
     );
     let path = directory.join("receipt.json");
-    let metadata = fs::symlink_metadata(&path)?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= 1024 * 1024,
-        "lower receipt is not a bounded regular file"
-    );
-    let receipt: Receipt = serde_json::from_slice(&fs::read(path)?)?;
+    let bytes =
+        read_regular(&path, RegularReadOptions::nofollow(1024 * 1024)).with_context(|| {
+            format!(
+                "lower receipt {} is not a bounded regular file",
+                path.display()
+            )
+        })?;
+    let receipt: Receipt = serde_json::from_slice(&bytes)?;
     ensure!(
         digest(&serde_json::to_value(&receipt.input)?)? == receipt.lower.input_sha256,
         "receipt input checksum differs"
@@ -379,9 +372,11 @@ fn digest(value: &serde_json::Value) -> Result<String> {
     Ok(Sha256Digest::of_bytes(aos_core::json::canonical_json(value)?).to_string())
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let digest = Sha256Digest::of_file(path)
-        .with_context(|| format!("hashing {}", path.display()))?;
+fn hash_regular_file(path: &Path) -> Result<String> {
+    let file = aos_fs::open_regular_nofollow(path, false)
+        .with_context(|| format!("opening regular file {}", path.display()))?;
+    let (digest, _) =
+        aos_core::io::hash_reader(file).with_context(|| format!("hashing {}", path.display()))?;
     Ok(digest.to_string())
 }
 
@@ -433,7 +428,7 @@ fn collect_tree_records(
                 relative,
                 "file",
                 format!("{mode:04o}"),
-                sha256_file(&path)?
+                hash_regular_file(&path)?
             ]));
         } else if metadata.file_type().is_char_device() && metadata.rdev() == 0 {
             records.push(serde_json::json!([relative, "whiteout"]));
@@ -454,19 +449,75 @@ fn sync_tree(root: &Path) -> Result<()> {
     .with_context(|| format!("syncing configuration tree {}", root.display()))
 }
 
-fn normalize_tree_directory_modes(root: &Path) -> Result<()> {
-    let metadata = std::fs::symlink_metadata(root)?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        bail!("configuration lower tree is not a real directory");
+fn create_unique_stage_dir(directory: &Path) -> Result<PathBuf> {
+    const MAX_ATTEMPTS: usize = 1024;
+    static NEXT_STAGE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let pid = std::process::id();
+    for _ in 0..MAX_ATTEMPTS {
+        let seq = NEXT_STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = directory.with_extension(format!("stage-{pid}-{seq}"));
+        match mkdir(&candidate, Mode::RWXU) {
+            Ok(()) => return Ok(candidate),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => {
+                return Err(error).with_context(|| {
+                    format!("creating lower staging directory {}", candidate.display())
+                });
+            }
+        }
     }
-    let mut permissions = metadata.permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(root, permissions)?;
-    for entry in std::fs::read_dir(root)? {
-        let path = entry?.path();
-        let metadata = std::fs::symlink_metadata(&path)?;
-        if metadata.is_dir() && !metadata.file_type().is_symlink() {
-            normalize_tree_directory_modes(&path)?;
+    bail!("exhausted unique lower staging directory names")
+}
+
+fn normalize_tree_directory_modes(root: &Path) -> Result<()> {
+    let dir_fd = openat(
+        CWD,
+        root,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|error| match error {
+        rustix::io::Errno::LOOP | rustix::io::Errno::NOTDIR => {
+            anyhow::anyhow!("configuration lower tree is not a real directory")
+        }
+        other => anyhow::Error::from(other).context(format!(
+            "opening configuration lower tree {}",
+            root.display()
+        )),
+    })?;
+    normalize_dir_fd_modes(&dir_fd)
+}
+
+fn normalize_dir_fd_modes(dir_fd: &OwnedFd) -> Result<()> {
+    fchmod(dir_fd, Mode::from_raw_mode(0o755))
+        .context("normalizing configuration lower directory mode")?;
+    let stream_fd = openat(
+        dir_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .context("reopening configuration lower directory stream")?;
+    let mut names = Vec::new();
+    for entry in Dir::new(stream_fd).context("reading configuration lower directory")? {
+        let entry = entry.context("iterating configuration lower directory")?;
+        let raw = entry.file_name().to_bytes();
+        if matches!(raw, b"." | b"..") {
+            continue;
+        }
+        names.push(OsStr::from_bytes(raw).to_os_string());
+    }
+    for name in names {
+        match openat(
+            dir_fd,
+            &name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        ) {
+            Ok(child_fd) => normalize_dir_fd_modes(&child_fd)?,
+            Err(rustix::io::Errno::NOTDIR | rustix::io::Errno::LOOP) => {}
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(())
@@ -480,8 +531,7 @@ fn sync_file(path: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    aos_fs::sync_directory(path)
-        .with_context(|| format!("syncing directory {}", path.display()))
+    aos_fs::sync_directory(path).with_context(|| format!("syncing directory {}", path.display()))
 }
 
 fn write_durable(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -684,5 +734,57 @@ mod tests {
         assert_eq!(replacement.ownership.files["app/config"], "another-package");
         assert_eq!(replacement.file_effects["app/config"].id, "b".repeat(64));
         assert!(replacement.removed_paths.is_empty());
+    }
+
+    #[test]
+    fn unique_stage_dir_is_private_and_avoids_collisions() {
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("0123456789abcdef");
+
+        let first = create_unique_stage_dir(&target).unwrap();
+        let second = create_unique_stage_dir(&target).unwrap();
+        assert_ne!(first, second);
+        assert_eq!(
+            fs::symlink_metadata(&first).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&second).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+
+    #[test]
+    fn normalize_tree_directory_modes_updates_real_dirs_without_following_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        fs::set_permissions(outside.path(), fs::Permissions::from_mode(0o700)).unwrap();
+
+        let tree = root.path().join("etc-tree");
+        let nested = tree.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&nested, fs::Permissions::from_mode(0o700)).unwrap();
+        std::os::unix::fs::symlink(outside.path(), tree.join("escape")).unwrap();
+        fs::write(tree.join("regular"), b"data").unwrap();
+
+        normalize_tree_directory_modes(&tree).unwrap();
+
+        assert_eq!(
+            fs::symlink_metadata(&tree).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(&nested).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::symlink_metadata(outside.path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
     }
 }

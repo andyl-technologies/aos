@@ -1,0 +1,187 @@
+# shellcheck shell=bash
+# Tests for aos-dev cache storage resolution, init/doctor/verify-mount,
+# pruning, build journal recording, and source-tracking ignore rules.
+
+# XDG storage works without a writable /var/tmp and preserves the explicit
+# override for developers who intentionally keep their prior cache location.
+(
+  unset AOS_DEV_CACHE_DIR
+  export XDG_CACHE_HOME="$scratch/xdg-cache"
+  # Model the parent modes independently of this test sandbox's /build mode.
+  stat() { printf '755\n'; }
+  source "$root/tools/dev/lib/cache.bash"
+  test "$aos_dev_cache_dir" = "$scratch/xdg-cache/aos-dev"
+  unset XDG_CACHE_HOME
+  source "$root/tools/dev/lib/cache.bash"
+  test "$aos_dev_cache_dir" = "$HOME/.cache/aos-dev"
+  export XDG_CACHE_HOME="$scratch/xdg-cache"
+  stat() { printf '700\n'; }
+  source "$root/tools/dev/lib/cache.bash"
+  test "$aos_dev_cache_dir" = "/var/tmp/aos-dev-cache-$(id -u)"
+  export AOS_DEV_CACHE_DIR="$scratch/explicit-cache"
+  source "$root/tools/dev/lib/cache.bash"
+  test "$aos_dev_cache_dir" = "$scratch/explicit-cache"
+)
+
+export AOS_DEV_CACHE_DIR="$scratch/maintenance"
+
+# Init and doctor only inspect the daemon and local directories; neither
+# should realize a package or require a compiler cache executable.
+: > "$AOS_DEV_TEST_LOG"
+if bash "$root/tools/dev/aos-dev" cache doctor > "$scratch/doctor.out" 2>&1; then
+  echo 'cache doctor accepted an uninitialized cache' >&2
+  exit 1
+fi
+grep -Fq 'run cache init first' "$scratch/doctor.out"
+bash "$root/tools/dev/aos-dev" cache init > "$scratch/init.out"
+bash "$root/tools/dev/aos-dev" cache doctor > "$scratch/doctor.out"
+grep -Fq 'Go, Bazel, and Rust cache directories and ACLs are ready' "$scratch/doctor.out"
+test ! -s "$AOS_DEV_TEST_LOG"
+
+# Action-cache cleanup may evict blobs during builds, but must never unlink
+# a held action lock or discard the separate provenance history.
+mkdir -p "$AOS_DEV_CACHE_DIR/accache/cas/ab" "$AOS_DEV_CACHE_DIR/accache-state/locks"
+printf blob > "$AOS_DEV_CACHE_DIR/accache/cas/ab/old"
+printf lock > "$AOS_DEV_CACHE_DIR/accache-state/locks/held"
+touch -t 200001010000 "$AOS_DEV_CACHE_DIR/accache/cas/ab/old"
+accache_preview=$(bash "$root/tools/dev/aos-dev" cache accache prune --before 2001-01-01 --dry-run)
+printf '%s\n' "$accache_preview" | grep -Fq 'would remove'
+test -e "$AOS_DEV_CACHE_DIR/accache/cas/ab/old"
+bash "$root/tools/dev/aos-dev" cache accache prune --before 2001-01-01 >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/accache/cas/ab/old"
+bash "$root/tools/dev/aos-dev" cache clear accache >/dev/null
+test -e "$AOS_DEV_CACHE_DIR/accache-state/locks/held"
+
+# The journal identifies direct build requests and their derivers, without
+# pretending that opaque Go/Bazel file keys identify a particular package.
+printf '/nix/store/00000000000000000000000000000000-test\n' > "$scratch/outputs"
+(
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/cache.bash"
+  source "$root/tools/dev/lib/cache-bazel-remote.bash"
+  source "$root/tools/dev/lib/cache-report.bash"
+  aos_dev_cache_dir=$AOS_DEV_CACHE_DIR
+  aos_dev_go_cache=true
+  aos_dev_bazel_cache=false
+  aos_dev_rust_target_cache=false
+  aos_dev_cache_record_builds "$scratch/outputs" pkgs.alpha
+)
+bash "$root/tools/dev/aos-dev" cache go builds | grep -Fq $'go\tpkgs.alpha\t/nix/store/00000000000000000000000000000000-test.drv'
+test -z "$(bash "$root/tools/dev/aos-dev" cache bazel builds)"
+
+# The explicit sandbox probe preserves interruption status and Nix diagnostics.
+: > "$AOS_DEV_TEST_LOG"
+bash "$root/tools/dev/aos-dev" cache verify-mount > "$scratch/probe.out"
+grep -Fq 'Nix build users can write the shared cache' "$scratch/probe.out"
+test "$(grep -c 'cache-mount-smoke.nix' "$AOS_DEV_TEST_LOG")" -eq 2
+grep -Fq -- '--check --no-out-link' "$AOS_DEV_TEST_LOG"
+
+if AOS_DEV_TEST_PROBE_STATUS=1 AOS_DEV_TEST_PROBE_INTERRUPTED=1 \
+    bash "$root/tools/dev/aos-dev" cache verify-mount > "$scratch/probe.out" 2>&1; then
+  echo 'interrupted cache probe succeeded' >&2
+  exit 1
+else
+  test "$?" -eq 1
+fi
+grep -Fq 'sandbox probe interrupted (nix-build exit status 1)' "$scratch/probe.out"
+grep -Fq 'error: interrupted by the user' "$scratch/probe.out"
+
+if AOS_DEV_TEST_PROBE_STATUS=130 bash "$root/tools/dev/aos-dev" cache verify-mount > "$scratch/probe.out" 2>&1; then
+  echo 'interrupted cache probe succeeded' >&2
+  exit 1
+else
+  test "$?" -eq 130
+fi
+grep -Fq 'sandbox probe interrupted (nix-build exit status 130)' "$scratch/probe.out"
+if grep -Fq 'cannot access' "$scratch/probe.out"; then
+  echo 'interrupted cache probe reported a false permission error' >&2
+  exit 1
+fi
+
+printf old > "$AOS_DEV_CACHE_DIR/go/old-entry"
+printf new > "$AOS_DEV_CACHE_DIR/go/new-entry"
+mkdir -p "$AOS_DEV_CACHE_DIR/go/nested"
+printf nested > "$AOS_DEV_CACHE_DIR/go/nested/entry"
+printf bazel > "$AOS_DEV_CACHE_DIR/bazel/entry"
+printf rust > "$AOS_DEV_CACHE_DIR/rust/entry"
+mkdir -p "$AOS_DEV_CACHE_DIR/rust/example-contract/release"
+printf unit > "$AOS_DEV_CACHE_DIR/rust/example-contract/release/unit"
+touch -t 200001010000 "$AOS_DEV_CACHE_DIR/rust/example-contract"
+
+rust_status=$(bash "$root/tools/dev/aos-dev" cache rust status)
+printf '%s\n' "$rust_status" | grep -Fq 'rust target trees: 1'
+rust_entries=$(bash "$root/tools/dev/aos-dev" cache rust entries)
+printf '%s\n' "$rust_entries" | grep -Fq 'example-contract'
+rust_preview=$(bash "$root/tools/dev/aos-dev" cache rust prune --before 2001-01-01 --dry-run)
+printf '%s\n' "$rust_preview" | grep -Fq 'would remove'
+test -e "$AOS_DEV_CACHE_DIR/rust/example-contract/release/unit"
+bash "$root/tools/dev/aos-dev" cache rust prune --before 2001-01-01 >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/rust/example-contract"
+
+mkdir -p "$AOS_DEV_CACHE_DIR/rust/empty-contract"
+touch -t 200001010000 "$AOS_DEV_CACHE_DIR/rust/empty-contract"
+bash "$root/tools/dev/aos-dev" cache rust compact --dry-run | grep -Fq 'empty-contract'
+bash "$root/tools/dev/aos-dev" cache rust compact >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/rust/empty-contract"
+
+mkdir -p "$AOS_DEV_CACHE_DIR/rust/active-contract/release"
+printf unit > "$AOS_DEV_CACHE_DIR/rust/active-contract/release/unit"
+touch "$AOS_DEV_CACHE_DIR/rust/active-contract/.aos-source.lock"
+flock -x "$AOS_DEV_CACHE_DIR/rust/active-contract/.aos-source.lock" -c 'sleep 2' &
+locker=$!
+sleep 0.1
+bash "$root/tools/dev/aos-dev" cache rust prune --before 2999-01-01 > "$scratch/active-prune.out" 2>&1
+test -e "$AOS_DEV_CACHE_DIR/rust/active-contract/release/unit"
+grep -Fq 'skipped active Rust target tree' "$scratch/active-prune.out"
+wait "$locker"
+bash "$root/tools/dev/aos-dev" cache rust prune --before 2999-01-01 >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/rust/active-contract"
+touch -t 200001010000 "$AOS_DEV_CACHE_DIR/go/old-entry"
+
+usage=$(bash "$root/tools/dev/aos-dev" cache usage)
+printf '%s\n' "$usage" | grep -Fq "$AOS_DEV_CACHE_DIR/go"
+preview=$(bash "$root/tools/dev/aos-dev" cache prune --dry-run)
+printf '%s\n' "$preview" | grep -Fq 'would remove'
+test -f "$AOS_DEV_CACHE_DIR/go/old-entry"
+bash "$root/tools/dev/aos-dev" cache prune --days 14 --max-gib 1 >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/go/old-entry"
+test -f "$AOS_DEV_CACHE_DIR/go/new-entry"
+bash "$root/tools/dev/aos-dev" cache clear go >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/go/new-entry"
+test ! -e "$AOS_DEV_CACHE_DIR/go/nested"
+test -f "$AOS_DEV_CACHE_DIR/bazel/entry"
+bash "$root/tools/dev/aos-dev" cache clear rust >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/rust/entry"
+
+truncate -s 1073741825 "$AOS_DEV_CACHE_DIR/bazel/large-entry"
+bash "$root/tools/dev/aos-dev" cache bazel prune --days 999 --max-gib 1 --dry-run > "$scratch/size-preview.out"
+grep -Fq "would remove $AOS_DEV_CACHE_DIR/bazel/large-entry" "$scratch/size-preview.out"
+test -f "$AOS_DEV_CACHE_DIR/bazel/large-entry"
+bash "$root/tools/dev/aos-dev" cache prune --days 999 --max-gib 1 >/dev/null
+test ! -e "$AOS_DEV_CACHE_DIR/bazel/large-entry"
+
+# Ignore rules must not hide source files that path-based builds still copy.
+sources=$scratch/source-tracking
+mkdir -p "$sources/src/result"
+printf 'result\n' > "$sources/.gitignore"
+printf '// module\n' > "$sources/src/result/operations.rs"
+GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$sources" init --quiet
+
+if (
+  aos_dev_root=$sources
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/commands.bash"
+  aos_dev_check_sources
+) 2> "$scratch/sources.err"; then
+  echo 'ignored source file was accepted' >&2
+  exit 1
+fi
+grep -Fxq '  src/result/operations.rs' "$scratch/sources.err"
+
+printf 'result\n!result/\n' > "$sources/.gitignore"
+(
+  aos_dev_root=$sources
+  source "$root/tools/dev/lib/common.bash"
+  source "$root/tools/dev/lib/commands.bash"
+  aos_dev_check_sources
+)

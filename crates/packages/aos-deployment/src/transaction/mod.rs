@@ -18,8 +18,13 @@
 //! Submodules:
 //! - `replay`: journal event encoding, deterministic [`GenerationState`] replay,
 //!   receipt checking, and cross-journal verification.
+//! - `snapshot`: read-only [`Snapshot`] views and [`inspect`].
 
 mod replay;
+mod snapshot;
+
+#[cfg(test)]
+mod tests;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -27,12 +32,13 @@ use std::path::Path;
 use anyhow::{Result, ensure};
 use aos_activation::activation::{Activation, ActivationResults, ExecutionPolicy};
 use aos_activation::adapter::CancellationToken;
-use aos_activation::journal::{FileJournal, JournalLimits, JournalReader};
+use aos_activation::journal::{FileJournal, JournalLimits};
 use aos_deployment_format::model::Deployment;
 use aos_module_format::graph::GRAPH_LIMITS;
 
 use super::handler::{HandlerArtifacts, ProcessAdapter};
 use replay::{Event, GenerationState, package_identity, verify_journal_pair};
+pub use snapshot::{Snapshot, inspect};
 
 /// Bounds native generation and effect journals using the deployment document contract.
 ///
@@ -562,262 +568,5 @@ impl<S: DeploymentStore> Transactions<S> {
         let event = Event::Pruned { sequence };
         self.journal.append(&event)?;
         self.state.replay(&event)
-    }
-}
-
-/// Holds a read-only, replay-checked view of package and activation history.
-///
-/// The generation journal's shared lock remains held until this value is
-/// dropped. Writers acquire that journal before the activation journal, so
-/// profile links can be read consistently while this snapshot is retained.
-/// Retained outcomes do not establish the current state of external resources.
-pub struct Snapshot {
-    journal: JournalReader<Event>,
-    state: GenerationState,
-    activation: aos_activation::activation::ActivationInspection,
-}
-
-impl Snapshot {
-    /// Returns the last durably committed generation.
-    #[must_use]
-    pub fn current(&self) -> Option<&Generation> {
-        self.state.current()
-    }
-
-    /// Returns the retained committed generation history.
-    #[must_use]
-    pub fn generations(&self) -> &BTreeMap<u64, Generation> {
-        &self.state.generations
-    }
-
-    /// Returns the desired document awaiting generation or reconciliation completion.
-    #[must_use]
-    pub fn pending(&self) -> Option<&Deployment> {
-        self.state.pending_deployment()
-    }
-
-    /// Returns the generation sequence associated with pending recovery.
-    #[must_use]
-    pub fn pending_sequence(&self) -> Option<u64> {
-        self.state.pending_sequence()
-    }
-
-    /// Reports whether activation or pruning requires writable recovery.
-    #[must_use]
-    pub fn has_pending_work(&self) -> bool {
-        self.state.pending.is_some()
-            || self.state.reconciliation.is_some()
-            || self.state.pruning.is_some()
-            || self.activation.transaction.is_some()
-            || self.activation.restoration.is_some()
-    }
-
-    /// Reports incomplete generation bytes without repairing them.
-    #[must_use]
-    pub fn incomplete_tail_bytes(&self) -> u64 {
-        self.journal.snapshot().incomplete_tail_bytes()
-    }
-
-    /// Returns the checked effect history without claiming live verification.
-    #[must_use]
-    pub fn activation(&self) -> &aos_activation::activation::ActivationInspection {
-        &self.activation
-    }
-}
-
-/// Inspects existing native journals without creation, repair, or execution.
-///
-/// The same event decoder and generation state machine serve readers and
-/// writers. The shared generation lock is held for the returned snapshot's
-/// lifetime, including reads of profile links protected by that journal.
-///
-/// # Errors
-/// Returns an error for missing or insecure journals, lock contention, corrupt
-/// complete frames, exceeded limits, or invalid generation/activation history.
-pub fn inspect(directory: &Path, limits: JournalLimits) -> Result<Snapshot> {
-    let journal = FileJournal::<Event>::read_locked(directory.join("generations.journal"), limits)?;
-    let mut state = GenerationState::default();
-    for record in journal.snapshot().records() {
-        state.replay(record.body())?;
-    }
-    let activation =
-        aos_activation::activation::inspect(directory.join("effects.journal"), limits)?;
-    let active = activation
-        .transaction
-        .as_deref()
-        .zip(activation.desired.as_ref())
-        .zip(activation.policy)
-        .map(|((identity, graph), policy)| (identity, graph, policy));
-    verify_journal_pair(&state, active, activation.completed.as_ref())?;
-    Ok(Snapshot {
-        journal,
-        state,
-        activation,
-    })
-}
-
-#[cfg(test)]
-mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
-
-    use aos_deployment_format::model::{Artifact, ResolvedPackages};
-    use aos_module_format::graph::Effect;
-    use serde_json::json;
-
-    use super::*;
-
-    #[derive(Clone, Default)]
-    struct MockStore {
-        retained: Rc<RefCell<Vec<String>>>,
-        released: Rc<RefCell<Vec<String>>>,
-        fail_release: Rc<RefCell<bool>>,
-    }
-
-    impl HandlerArtifacts for MockStore {
-        fn retain(&mut self, _effect: &Effect) -> Result<()> {
-            Ok(())
-        }
-
-        fn release(&mut self, _effect: &Effect) -> Result<()> {
-            Ok(())
-        }
-    }
-
-    impl DeploymentStore for MockStore {
-        fn retain_generation(&mut self, generation: &str, _deployment: &Deployment) -> Result<()> {
-            self.retained.borrow_mut().push(generation.to_owned());
-            Ok(())
-        }
-
-        fn release_generation(&mut self, generation: &str, _deployment: &Deployment) -> Result<()> {
-            if *self.fail_release.borrow() {
-                anyhow::bail!("injected release failure");
-            }
-            self.released.borrow_mut().push(generation.to_owned());
-            Ok(())
-        }
-    }
-
-    fn empty_deployment(scope: &[&str], tag: &str) -> Result<Deployment> {
-        let store_path = format!("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-{tag}");
-        let artifact = Artifact {
-            name: tag.to_owned(),
-            version: "1.0.0".to_owned(),
-            path: store_path.clone(),
-            outputs: [("out".to_owned(), store_path.clone())].into(),
-            main_program: None,
-        };
-        let resolved = ResolvedPackages {
-            system: "x86_64-linux".to_owned(),
-            artifacts: vec![artifact.clone()],
-            modules: vec![],
-        };
-        let document = json!({
-            "schema": "aos.package.transaction",
-            "scope": scope,
-            "system": "x86_64-linux",
-            "artifacts": [artifact],
-            "packages": [],
-            "inputs": [store_path],
-            "retire": [],
-            "graph": { "schema": "aos.activation.graph", "nodes": {}, "order": [] }
-        });
-        Deployment::decode(&serde_json::to_vec(&document)?, &resolved)
-    }
-
-    #[test]
-    fn reconcile_prune_crash_recovery_and_restore_retention() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let limits = journal_limits();
-        let cancel = CancellationToken::default();
-        let first = empty_deployment(&["profile", "crash"], "v1")?;
-        let second = empty_deployment(&["profile", "crash"], "v2")?;
-
-        let store = MockStore::default();
-        let mut tx = Transactions::open(dir.path(), store.clone(), limits)?;
-
-        assert!(tx.reconcile_current(&cancel).is_err());
-
-        let gen1 = tx.apply(&first, &cancel)?;
-        assert_eq!(gen1.sequence, 1);
-        let reconciled = tx.reconcile_current(&cancel)?;
-        assert_eq!(reconciled.sequence, 1);
-        assert_eq!(reconciled.content, gen1.content);
-
-        let gen2 = tx.apply(&second, &cancel)?;
-        assert_eq!(gen2.sequence, 2);
-        assert!(tx.prune(2).is_err());
-        assert!(tx.prune(99).is_err());
-
-        *store.fail_release.borrow_mut() = true;
-        assert!(tx.prune(1).is_err());
-        drop(tx);
-
-        let snapshot = inspect(dir.path(), limits)?;
-        assert!(snapshot.has_pending_work());
-        assert_eq!(snapshot.generations().len(), 2);
-        drop(snapshot);
-
-        let recovered_store = MockStore::default();
-        let mut reopened = Transactions::open(dir.path(), recovered_store.clone(), limits)?;
-        reopened.restore_retention()?;
-        let expected_gen2_id = package_identity(2, &gen2.content);
-        assert_eq!(*recovered_store.retained.borrow(), vec![expected_gen2_id]);
-
-        assert!(reopened.resume(&cancel)?.is_none());
-        assert_eq!(
-            *recovered_store.released.borrow(),
-            vec![package_identity(1, &gen1.content)]
-        );
-        assert!(!reopened.generations().contains_key(&1));
-        assert!(reopened.generations().contains_key(&2));
-        drop(reopened);
-
-        let clean = inspect(dir.path(), limits)?;
-        assert!(!clean.has_pending_work());
-        assert_eq!(clean.generations().len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn apply_rejects_scope_change_and_converge_reconciles_unchanged_deployment() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let limits = journal_limits();
-        let cancel = CancellationToken::default();
-        let first = empty_deployment(&["profile", "alpha"], "v1")?;
-        let second = empty_deployment(&["profile", "alpha"], "v2")?;
-        let wrong_scope = empty_deployment(&["profile", "beta"], "v1")?;
-
-        // Inspecting an uninitialized directory fails closed without creating files.
-        assert!(inspect(dir.path(), limits).is_err());
-
-        let mut tx = Transactions::open(dir.path(), MockStore::default(), limits)?;
-        assert!(tx.current().is_none());
-        assert!(tx.pending().is_none());
-        assert_eq!(tx.pending_sequence(), None);
-        assert_eq!(tx.pending_policy(), None);
-        assert!(tx.pending_live_package()?.is_none());
-        assert!(!tx.pending_reconciliation());
-
-        let gen1 = tx.converge(&first, &cancel)?;
-        assert_eq!(gen1.sequence, 1);
-
-        // Converging the exact same content reconciles in place without publishing gen 2.
-        let converged_same = tx.converge(&first, &cancel)?;
-        assert_eq!(converged_same.sequence, 1);
-        assert_eq!(tx.generations().len(), 1);
-
-        // Switching scope inside an established journal directory fails closed.
-        let scope_err = tx
-            .apply(&wrong_scope, &cancel)
-            .expect_err("scope change must fail");
-        assert!(scope_err.to_string().contains("different installation scope"));
-
-        // Converging changed content publishes generation 2.
-        let gen2 = tx.converge(&second, &cancel)?;
-        assert_eq!(gen2.sequence, 2);
-        assert_eq!(tx.generations().len(), 2);
-        Ok(())
     }
 }

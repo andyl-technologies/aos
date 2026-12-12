@@ -48,6 +48,8 @@ pub fn write_meta(profile: &Profile, hash: &str, meta: &InstalledPackageRecord) 
     atomic_write(&dest, json.as_bytes()).with_context(|| format!("writing metadata for {hash}"))
 }
 
+const MAX_META_BYTES: usize = 4 * 1024 * 1024;
+
 /// Read metadata for a store path hash.
 ///
 /// Returns `None` if `meta/{hash}.json` does not exist.
@@ -57,13 +59,13 @@ pub fn write_meta(profile: &Profile, hash: &str, meta: &InstalledPackageRecord) 
 /// Returns an error if an existing file cannot be read or parsed.
 pub fn read_meta(profile: &Profile, hash: &str) -> Result<Option<InstalledPackageRecord>> {
     let path = metadata_directory(profile)?.join(format!("{hash}.json"));
-    if !path.exists() {
+    let Some(bytes) =
+        aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(MAX_META_BYTES))
+            .with_context(|| format!("reading metadata file {}", path.display()))?
+    else {
         return Ok(None);
-    }
-
-    let data = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading metadata file {}", path.display()))?;
-    let mut meta: InstalledPackageRecord = serde_json::from_str(&data)
+    };
+    let mut meta: InstalledPackageRecord = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing metadata file {}", path.display()))?;
     apply_current_flags(profile, &mut meta)?;
     Ok(Some(meta))
@@ -109,13 +111,13 @@ pub(crate) fn read_generation_meta(
     hash: &str,
 ) -> Result<Option<InstalledPackageRecord>> {
     let path = generation.path.join("meta").join(format!("{hash}.json"));
-    if !path.exists() {
+    let Some(bytes) =
+        aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(MAX_META_BYTES))
+            .with_context(|| format!("reading generation metadata file {}", path.display()))?
+    else {
         return Ok(None);
-    }
-
-    let data = std::fs::read_to_string(&path)
-        .with_context(|| format!("reading generation metadata file {}", path.display()))?;
-    let meta: InstalledPackageRecord = serde_json::from_str(&data)
+    };
+    let meta: InstalledPackageRecord = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing generation metadata file {}", path.display()))?;
     Ok(Some(meta))
 }
@@ -169,9 +171,10 @@ pub fn list_meta(profile: &Profile) -> Result<Vec<InstalledPackageRecord>> {
 /// Reads immutable native snapshots through the same atomic pointer as payloads.
 fn metadata_directory(profile: &Profile) -> Result<std::path::PathBuf> {
     if let Some(generation) = profile.current_generation()?
-        && generation.path.join("native-deployment.json").is_file() {
-            return Ok(generation.path.join("meta"));
-        }
+        && generation.path.join("native-deployment.json").is_file()
+    {
+        return Ok(generation.path.join("meta"));
+    }
     Ok(profile.path.join("meta"))
 }
 
@@ -188,15 +191,20 @@ fn apply_current_flags(profile: &Profile, meta: &mut InstalledPackageRecord) -> 
         .path
         .join("meta")
         .join(format!("{}.json", store_path_hash(&meta.store_path)));
-    if !path.is_file() {
+    let Some(bytes) =
+        aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(MAX_META_BYTES))
+            .with_context(|| format!("reading {}", path.display()))?
+    else {
         return Ok(());
-    }
-    let current = read_and_parse(&path)?;
+    };
+    let current: InstalledPackageRecord =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     if current.store_path == meta.store_path
-        && let (Some(current), Some(snapshot)) = (current.apm, &mut meta.apm) {
-            snapshot.held = current.held;
-            snapshot.explicit = current.explicit;
-        }
+        && let (Some(current), Some(snapshot)) = (current.apm, &mut meta.apm)
+    {
+        snapshot.held = current.held;
+        snapshot.explicit = current.explicit;
+    }
     Ok(())
 }
 
@@ -272,10 +280,11 @@ pub fn set_held(profile: &Profile, hash: &str, held: bool) -> Result<()> {
 
     if let Some(generation) = profile.current_generation()?
         && let Some(mut generation_meta) = read_generation_meta(&generation, hash)?
-            && let Some(ref mut apm) = generation_meta.apm {
-                apm.held = held;
-                write_generation_meta(&generation, hash, &generation_meta)?;
-            }
+        && let Some(ref mut apm) = generation_meta.apm
+    {
+        apm.held = held;
+        write_generation_meta(&generation, hash, &generation_meta)?;
+    }
 
     Ok(())
 }
@@ -381,10 +390,10 @@ pub fn rebuild_meta(
 
 /// Read and parse a single JSON metadata file.
 fn read_and_parse(path: &Path) -> Result<InstalledPackageRecord> {
-    let data =
-        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let bytes = aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(MAX_META_BYTES))
+        .with_context(|| format!("reading {}", path.display()))?;
     let meta: InstalledPackageRecord =
-        serde_json::from_str(&data).with_context(|| format!("parsing {}", path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     Ok(meta)
 }
 

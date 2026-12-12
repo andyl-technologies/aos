@@ -10,14 +10,29 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
 
-source = ast.parse(Path(sys.argv.pop(1)).read_text())
+def _load_module(name, path):
+    module = types.ModuleType(name)
+    sys.modules[name] = module
+    parsed = ast.parse(Path(path).read_text())
+    exec(compile(parsed, str(path), "exec"), module.__dict__)
+    return parsed, module
+
+
+flights_path = Path(sys.argv.pop(1))
+common_path = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else flights_path.parent / "_native_reference_flights_common.py"
+oracle_path = Path(sys.argv.pop(1)) if len(sys.argv) > 1 and not sys.argv[1].startswith("-") else flights_path.parent / "_native_service_oracle.py"
+_load_module("_native_reference_flights_common", common_path)
+oracle_ast, _ = _load_module("_native_service_oracle", oracle_path)
+
+source = ast.parse(flights_path.read_text())
 domain = {}
 exec(compile(source, "native-reference-service-flights", "exec"), domain)
-oracle = next(ast.literal_eval(node.value) for node in source.body
+oracle = next(ast.literal_eval(node.value) for node in oracle_ast.body
               if isinstance(node, ast.Assign)
               and any(isinstance(target, ast.Name) and target.id == "ORACLE_SOURCE" for target in node.targets))
 

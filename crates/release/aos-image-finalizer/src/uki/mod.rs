@@ -11,7 +11,6 @@ mod verify;
 #[cfg(test)]
 mod tests;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -21,6 +20,7 @@ use aos_release_format::signing::SignatureResponse;
 use crate::assembly::{AssemblyFileKind, UnsignedImageAssemblyV1};
 use crate::finalize::PreparedFilesystemsV1;
 use crate::input::{VerifiedInput, verified_tool};
+use crate::io_util::{read_regular_bounded_async, write_new_async};
 use crate::pcr::{SignedPcrPolicyV1, UkiMeasurementV1};
 use crate::recovery::{RecoveryFinalizeSpec, finalize_recovery};
 use crate::request::ImageRequestAuthorizer;
@@ -36,6 +36,7 @@ use verify::{extract_section, verify_absent_section, verify_uki_sections};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 pub(super) const MAX_TOOL_STDOUT_BYTES: u64 = 1024 * 1024;
+const MAX_SBAT_BYTES: usize = 1024 * 1024;
 
 /// Complete externally signed EFI artifact set for one Linux architecture.
 #[derive(Debug)]
@@ -113,7 +114,8 @@ pub async fn build_signed_efi_artifacts(
     let output_dir = work.join("efi-output");
     let scratch_dir = work.join("efi-scratch");
     for directory in [&inputs_dir, &output_dir, &scratch_dir] {
-        fs::create_dir(directory)
+        tokio::fs::create_dir(directory)
+            .await
             .with_context(|| format!("creating EFI stage {}", directory.display()))?;
     }
 
@@ -316,24 +318,33 @@ async fn stage_efi_inputs(
     )?;
 
     let sbat = inputs.join("aos.sbat");
-    write_new(&sbat, sbat_policy(assembly)?.as_bytes())?;
+    let sbat_bytes = sbat_policy(assembly)?.into_bytes();
+    write_new_async(&sbat, sbat_bytes.clone()).await?;
     let stub_sbat = inputs.join("stub.sbat");
     extract_section(objcopy, &stub, "sbat", &stub_sbat).await?;
+    let stub_sbat_bytes = read_regular_bounded_async(&stub_sbat, MAX_SBAT_BYTES).await?;
     let expected_sbat = inputs.join("combined.sbat");
-    write_new(
-        &expected_sbat,
-        &combine_sbat_sections(&fs::read(&stub_sbat)?, &fs::read(&sbat)?)?,
-    )?;
+    let combined_sbat = combine_sbat_sections(&stub_sbat_bytes, &sbat_bytes)?;
+    write_new_async(&expected_sbat, combined_sbat).await?;
 
     let cmdline_a = inputs.join("cmdline-a");
     let cmdline_b = inputs.join("cmdline-b");
     let recovery_cmdline = inputs.join("cmdline-recovery");
-    write_new(&cmdline_a, prepared.command_lines.slot_a.as_bytes())?;
-    write_new(&cmdline_b, prepared.command_lines.slot_b.as_bytes())?;
-    write_new(
+    write_new_async(
+        &cmdline_a,
+        prepared.command_lines.slot_a.as_bytes().to_vec(),
+    )
+    .await?;
+    write_new_async(
+        &cmdline_b,
+        prepared.command_lines.slot_b.as_bytes().to_vec(),
+    )
+    .await?;
+    write_new_async(
         &recovery_cmdline,
-        prepared.command_lines.recovery.as_bytes(),
-    )?;
+        prepared.command_lines.recovery.as_bytes().to_vec(),
+    )
+    .await?;
 
     Ok(StagedEfiInputs {
         kernel,
@@ -449,9 +460,4 @@ fn capture_copy(
 ) -> Result<PathBuf> {
     VerifiedInput::open(root, assembly, kind)?.copy_new(destination)?;
     Ok(destination.to_path_buf())
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_new(path, bytes, 0o644)
-        .with_context(|| format!("writing UKI file {}", path.display()))
 }

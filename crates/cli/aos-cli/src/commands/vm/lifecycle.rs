@@ -11,8 +11,8 @@ use crate::cli::{VmListArgs, VmRmArgs, VmStopArgs};
 
 use super::pid::{pid_record_matches_live, read_live_pid, read_live_pid_record};
 use super::{
-    GIB, MANIFEST_FILE_NAME, PID_FILE_NAME, VmStateManifest, resolve_named_state_dir,
-    resolve_vms_root, validate_vm_name,
+    GIB, MANIFEST_FILE_NAME, MAX_VM_STATE_MANIFEST_BYTES, PID_FILE_NAME, VmStateManifest,
+    resolve_named_state_dir, resolve_vms_root, validate_vm_name,
 };
 
 /// Summary of one local VM state directory.
@@ -202,9 +202,14 @@ pub(super) fn remove_vm(args: &VmRmArgs, printer: &Printer) -> Result<()> {
 }
 
 pub(super) fn inspect_vm_dir(name: &str, state_dir: &Path) -> VmSummary {
-    let manifest = fs::read(state_dir.join(MANIFEST_FILE_NAME))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<VmStateManifest>(&bytes).ok());
+    let manifest_path = state_dir.join(MANIFEST_FILE_NAME);
+    let manifest = crate::commands::input::read_bounded_file(
+        &manifest_path,
+        MAX_VM_STATE_MANIFEST_BYTES,
+        "VM state metadata",
+    )
+    .ok()
+    .and_then(|bytes| serde_json::from_slice::<VmStateManifest>(&bytes).ok());
     let pid = read_live_pid(&state_dir.join(PID_FILE_NAME));
     let status = if pid.is_some() { "running" } else { "stopped" }.to_string();
     VmSummary {

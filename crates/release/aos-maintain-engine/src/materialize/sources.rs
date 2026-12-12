@@ -1,7 +1,5 @@
 //! Bounded upstream source downloading, hashing, and signature verification.
 
-use std::fs;
-use std::io::Write as _;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -11,6 +9,7 @@ use aos_package_maintenance::run::MaterializedSource;
 use base64::Engine as _;
 use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256};
+use tokio::io::AsyncWriteExt as _;
 use url::Url;
 
 use super::super::signature;
@@ -42,7 +41,7 @@ struct HashedDownload {
     sha256_hex: String,
     bytes: u64,
     final_url: String,
-    payload_file: Option<tempfile::NamedTempFile>,
+    payload_path: Option<tempfile::TempPath>,
 }
 
 pub(super) async fn resolve_source(
@@ -70,10 +69,7 @@ pub(super) async fn resolve_source(
                     requested,
                     &download.final_url,
                     &download.sha256_hex,
-                    download
-                        .payload_file
-                        .as_ref()
-                        .map(tempfile::NamedTempFile::path),
+                    download.payload_path.as_deref(),
                 )
                 .await?;
                 return Ok(MaterializedSource {
@@ -115,16 +111,22 @@ async fn hash_url(
         bail!("source response exceeds the materialization byte limit");
     }
     let final_url = response.url().to_string();
-    let mut payload_file = match capture_dir {
+    let (mut payload_writer, payload_path) = match capture_dir {
         Some(dir) => {
-            fs::create_dir_all(dir)
+            tokio::fs::create_dir_all(dir)
+                .await
                 .with_context(|| format!("creating source staging directory {}", dir.display()))?;
-            Some(
-                tempfile::NamedTempFile::new_in(dir)
-                    .context("creating temporary file for source signature verification")?,
-            )
+            let dir_owned = dir.to_path_buf();
+            let (std_file, temp_path) = tokio::task::spawn_blocking(move || {
+                tempfile::NamedTempFile::new_in(&dir_owned)
+                    .context("creating temporary file for source signature verification")
+                    .map(tempfile::NamedTempFile::into_parts)
+            })
+            .await
+            .context("joining temporary source file creation task")??;
+            (Some(tokio::fs::File::from_std(std_file)), Some(temp_path))
         }
-        None => None,
+        None => (None, None),
     };
     let mut stream = response.bytes_stream();
     let mut hasher = Sha256::new();
@@ -138,13 +140,15 @@ async fn hash_url(
             bail!("source response exceeds the materialization byte limit");
         }
         hasher.update(&chunk);
-        if let Some(file) = payload_file.as_mut() {
+        if let Some(file) = payload_writer.as_mut() {
             file.write_all(&chunk)
+                .await
                 .context("staging downloaded source bytes for signature verification")?;
         }
     }
-    if let Some(file) = payload_file.as_mut() {
+    if let Some(mut file) = payload_writer {
         file.flush()
+            .await
             .context("flushing staged source bytes for signature verification")?;
     }
     let raw_digest = hasher.finalize();
@@ -158,6 +162,6 @@ async fn hash_url(
         sha256_hex,
         bytes,
         final_url,
-        payload_file,
+        payload_path,
     })
 }

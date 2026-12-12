@@ -9,8 +9,11 @@
   linux-headers,
 }: let
   version = "2.78";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libcap";
     smokeTest = lib.qualification.cCompileProbe {
@@ -41,8 +44,7 @@ in
       hash = "sha256-DWIeVi/ZMsz2e5Zg+wGORopoPXuCdUHfJ4EyKMmWuxE=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       perl
       # Kernel UAPI headers are compile-time only; in runtimeDeps they would
       # ride into the closure of everything that links libcap (a dead RPATH,
@@ -51,70 +53,37 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libcap-${version}
-        '';
-      }
-      {
-        name = "build";
-        script =
-          lib.optionalString stdenv.isCross ''
-            # The libpsx hooks invoke raw syscalls, so their numbers must come
-            # from target UAPI headers rather than spliced build dependencies.
-            export C_INCLUDE_PATH="${linux-headers}/include''${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
-          ''
-          + ''
-            # Fix shebangs: scripts reference /bin/bash which doesn't exist
-            # in the Nix sandbox. Replace with $CONFIG_SHELL (bootstrap bash).
-            for f in $(find . -name '*.sh' -o -name '*.pl'); do
-              if [ -f "$f" ]; then
-                sed -i "1s|#!/bin/bash|#!$CONFIG_SHELL|" "$f"
-                sed -i "1s|#!/usr/bin/env bash|#!$CONFIG_SHELL|" "$f"
-                sed -i "1s|#!/usr/bin/bash|#!$CONFIG_SHELL|" "$f"
-              fi
-            done
-
-            build_cc=''${BUILD_CC:-$CC}
-
-            make -j$NIX_BUILD_CORES \
-              CC="$CC" \
-              AR="$AR" \
-              RANLIB="$RANLIB" \
-              OBJCOPY="${stdenv.binutils}/bin/objcopy" \
-              BUILD_CC="$build_cc" \
-              prefix=$out \
-              lib=lib \
-              SHARED=yes \
-              GOLANG=no \
-              PAM_CAP=no \
-              DYNAMIC=yes
-          '';
-      }
-      {
-        name = "install";
-        script = ''
-          build_cc=''${BUILD_CC:-$CC}
-
-          make install \
-            CC="$CC" \
-            AR="$AR" \
-            RANLIB="$RANLIB" \
-            OBJCOPY="${stdenv.binutils}/bin/objcopy" \
-            BUILD_CC="$build_cc" \
-            prefix=$out \
-            lib=lib \
-            SHARED=yes \
-            GOLANG=no \
-            PAM_CAP=no \
-            RAISE_SETFCAP=no \
-            DYNAMIC=yes
-        '';
-      }
+    sourceRoot = "libcap-${version}";
+    postPatch = ''
+      # Fix shebangs: scripts reference /bin/bash which doesn't exist
+      # in the Nix sandbox. Replace with $CONFIG_SHELL (bootstrap bash).
+      for f in $(find . -name '*.sh' -o -name '*.pl'); do
+        if [ -f "$f" ]; then
+          sed -i "1s|#!/bin/bash|#!$CONFIG_SHELL|" "$f"
+          sed -i "1s|#!/usr/bin/env bash|#!$CONFIG_SHELL|" "$f"
+          sed -i "1s|#!/usr/bin/bash|#!$CONFIG_SHELL|" "$f"
+        fi
+      done
+    '';
+    preBuild = lib.optionalString stdenv.isCross ''
+      # The libpsx hooks invoke raw syscalls, so their numbers must come
+      # from target UAPI headers rather than spliced build dependencies.
+      export C_INCLUDE_PATH="${linux-headers}/include''${C_INCLUDE_PATH:+:$C_INCLUDE_PATH}"
+    '';
+    makeFlags = [
+      ''CC="$CC"''
+      ''AR="$AR"''
+      ''RANLIB="$RANLIB"''
+      ''OBJCOPY="${stdenv.binutils}/bin/objcopy"''
+      ''BUILD_CC="''${BUILD_CC:-$CC}"''
+      ''prefix="$out"''
+      "lib=lib"
+      "SHARED=yes"
+      "GOLANG=no"
+      "PAM_CAP=no"
+      "DYNAMIC=yes"
     ];
+    installFlags = ["RAISE_SETFCAP=no"];
 
     checks = {
       testing,

@@ -16,8 +16,9 @@ use crate::filesystem::{
     extract_erofs, extract_initrd, kernel_modules, rebuild_erofs, rebuild_initrd,
 };
 use crate::input::{
-    VerifiedInput, digest_native_document_beneath, digest_regular_file, verified_tool,
+    VerifiedInput, VerifiedTool, digest_native_document_beneath, digest_regular_file, verified_tool,
 };
+use crate::io_util::path_text;
 use crate::module_signature::verify_signed_module;
 use crate::request::{ImageRequestAuthorizer, ImageSigningIntent, verify_intent};
 use crate::signer::ImageSigner;
@@ -48,6 +49,40 @@ pub struct PreparedFilesystemsV1 {
     pub signing_operations: Vec<SignatureResponse>,
 }
 
+struct PrepareTools {
+    fsck_erofs: PinnedTool,
+    mkfs_erofs: PinnedTool,
+    hardlink_tree: PinnedTool,
+    zstd: PinnedTool,
+    cpio_spec: VerifiedTool,
+    openssl: PinnedTool,
+    veritysetup: PinnedTool,
+}
+
+struct PrepareStages {
+    input: PathBuf,
+    trees: PathBuf,
+    module_scratch: PathBuf,
+    initrd_scratch: PathBuf,
+    output: PathBuf,
+}
+
+struct ExtractedTrees {
+    root: PathBuf,
+    initrd: PathBuf,
+    recovery_a: PathBuf,
+    recovery_b: PathBuf,
+}
+
+struct RebuiltArtifacts {
+    root_filesystem: PathBuf,
+    initrd: PathBuf,
+    recovery_initrd_a: PathBuf,
+    recovery_initrd_b: PathBuf,
+    verity: VerityOutputV1,
+    command_lines: ImageCommandLinesV1,
+}
+
 /// Signs every module instance and deterministically rebuilds root and initrds.
 ///
 /// `resolve_owner_nar_hash` must independently query the current NAR hash for
@@ -69,161 +104,252 @@ pub async fn prepare_filesystems(
     mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
 ) -> Result<PreparedFilesystemsV1> {
     assembly.validate()?;
-    if !work.is_absolute() || !work.is_dir() {
+    if !work.is_absolute()
+        || !tokio::fs::metadata(work)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
         bail!("finalizer work path must be an existing absolute directory");
     }
-    let fsck_erofs_spec = verified_tool(assembly, "fsck_erofs", &mut resolve_owner_nar_hash)?;
-    let mkfs_erofs_spec = verified_tool(assembly, "mkfs_erofs", &mut resolve_owner_nar_hash)?;
-    let hardlink_tree_spec = verified_tool(assembly, "hardlink_tree", &mut resolve_owner_nar_hash)?;
-    let zstd_spec = verified_tool(assembly, "zstd", &mut resolve_owner_nar_hash)?;
-    let cpio_spec = verified_tool(assembly, "cpio", &mut resolve_owner_nar_hash)?;
-    let openssl_spec = verified_tool(assembly, "openssl", &mut resolve_owner_nar_hash)?;
-    let veritysetup_spec = verified_tool(assembly, "veritysetup", &mut resolve_owner_nar_hash)?;
 
-    let fsck_erofs = PinnedTool::from_verified(fsck_erofs_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
-    let mkfs_erofs = PinnedTool::from_verified(mkfs_erofs_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
-    let hardlink_tree =
-        PinnedTool::from_verified(hardlink_tree_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
-    let zstd = PinnedTool::from_verified(zstd_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
-    let openssl = PinnedTool::from_verified(openssl_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
-    let veritysetup =
-        PinnedTool::from_verified(veritysetup_spec, work.to_path_buf(), TOOL_TIMEOUT)?;
+    let tools = load_prepare_tools(assembly, work, &mut resolve_owner_nar_hash)?;
+    let stages = create_prepare_stages(work).await?;
+    let (root_input, initrd_input, recovery_a_input, recovery_b_input, module_certificate) =
+        capture_stage_inputs(assembly_root, assembly, &stages.input).await?;
 
-    let input = work.join("captured-inputs");
-    let trees = work.join("trees");
-    let module_scratch = work.join("module-signing");
-    let initrd_scratch = work.join("initrd-scratch");
-    let output = work.join("prepared");
-    for directory in [&input, &trees, &module_scratch, &initrd_scratch, &output] {
-        fs::create_dir(directory)
+    let initrd_budget = mebibytes(assembly.budgets.initrd_mib)?;
+    let trees = extract_stage_trees(
+        &tools,
+        &stages,
+        &root_input,
+        &initrd_input,
+        &recovery_a_input,
+        &recovery_b_input,
+        initrd_budget,
+    )
+    .await?;
+
+    verify_v3_attachments(assembly_root, assembly, &stages.input, &trees).await?;
+
+    let signing_operations = sign_all_tree_modules(
+        assembly,
+        &module_certificate,
+        &tools.openssl,
+        &stages.module_scratch,
+        &trees,
+        signer,
+        authorizer,
+    )
+    .await?;
+
+    let rebuilt =
+        rebuild_prepared_artifacts(&tools, assembly, &stages, &trees, initrd_budget).await?;
+    let capabilities =
+        capture_image_capabilities(assembly_root, assembly, &stages.input, &trees).await?;
+
+    Ok(PreparedFilesystemsV1 {
+        capabilities,
+        root_filesystem: rebuilt.root_filesystem,
+        initrd: rebuilt.initrd,
+        recovery_initrd_a: rebuilt.recovery_initrd_a,
+        recovery_initrd_b: rebuilt.recovery_initrd_b,
+        verity: rebuilt.verity,
+        command_lines: rebuilt.command_lines,
+        signing_operations,
+    })
+}
+
+fn load_prepare_tools(
+    assembly: &UnsignedImageAssemblyV1,
+    work: &Path,
+    resolve_owner_nar_hash: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<PrepareTools> {
+    let fsck_erofs_spec = verified_tool(assembly, "fsck_erofs", &mut *resolve_owner_nar_hash)?;
+    let mkfs_erofs_spec = verified_tool(assembly, "mkfs_erofs", &mut *resolve_owner_nar_hash)?;
+    let hardlink_tree_spec =
+        verified_tool(assembly, "hardlink_tree", &mut *resolve_owner_nar_hash)?;
+    let zstd_spec = verified_tool(assembly, "zstd", &mut *resolve_owner_nar_hash)?;
+    let cpio_spec = verified_tool(assembly, "cpio", &mut *resolve_owner_nar_hash)?;
+    let openssl_spec = verified_tool(assembly, "openssl", &mut *resolve_owner_nar_hash)?;
+    let veritysetup_spec = verified_tool(assembly, "veritysetup", &mut *resolve_owner_nar_hash)?;
+
+    Ok(PrepareTools {
+        fsck_erofs: PinnedTool::from_verified(fsck_erofs_spec, work.to_path_buf(), TOOL_TIMEOUT)?,
+        mkfs_erofs: PinnedTool::from_verified(mkfs_erofs_spec, work.to_path_buf(), TOOL_TIMEOUT)?,
+        hardlink_tree: PinnedTool::from_verified(
+            hardlink_tree_spec,
+            work.to_path_buf(),
+            TOOL_TIMEOUT,
+        )?,
+        zstd: PinnedTool::from_verified(zstd_spec, work.to_path_buf(), TOOL_TIMEOUT)?,
+        cpio_spec,
+        openssl: PinnedTool::from_verified(openssl_spec, work.to_path_buf(), TOOL_TIMEOUT)?,
+        veritysetup: PinnedTool::from_verified(veritysetup_spec, work.to_path_buf(), TOOL_TIMEOUT)?,
+    })
+}
+
+async fn create_prepare_stages(work: &Path) -> Result<PrepareStages> {
+    let stages = PrepareStages {
+        input: work.join("captured-inputs"),
+        trees: work.join("trees"),
+        module_scratch: work.join("module-signing"),
+        initrd_scratch: work.join("initrd-scratch"),
+        output: work.join("prepared"),
+    };
+    for directory in [
+        &stages.input,
+        &stages.trees,
+        &stages.module_scratch,
+        &stages.initrd_scratch,
+        &stages.output,
+    ] {
+        tokio::fs::create_dir(directory)
+            .await
             .with_context(|| format!("creating finalizer stage {}", directory.display()))?;
     }
+    Ok(stages)
+}
 
-    let root_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::RootFilesystem,
-        &input.join("root.img"),
-    )?;
-    let initrd_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::Initrd,
-        &input.join("initrd.img"),
-    )?;
-    let recovery_a_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::RecoveryInitrdA,
-        &input.join("recovery-a.img"),
-    )?;
-    let recovery_b_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::RecoveryInitrdB,
-        &input.join("recovery-b.img"),
-    )?;
-    let module_certificate = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::ModuleCertificate,
-        &input.join("module-signing.crt"),
-    )?;
-
-    let root_tree = trees.join("root");
-    let initrd_tree = trees.join("initrd");
-    let recovery_a_tree = trees.join("recovery-a");
-    let recovery_b_tree = trees.join("recovery-b");
-    extract_erofs(&fsck_erofs, &root_input, &root_tree).await?;
-    let initrd_budget = mebibytes(assembly.budgets.initrd_mib)?;
-    extract_initrd(
-        &zstd,
-        &cpio_spec,
-        &initrd_input,
-        &initrd_tree,
-        initrd_budget,
-        &initrd_scratch.join("normal"),
-    )
-    .await?;
-    extract_initrd(
-        &zstd,
-        &cpio_spec,
-        &recovery_a_input,
-        &recovery_a_tree,
-        initrd_budget,
-        &initrd_scratch.join("recovery-a"),
-    )
-    .await?;
-    extract_initrd(
-        &zstd,
-        &cpio_spec,
-        &recovery_b_input,
-        &recovery_b_tree,
-        initrd_budget,
-        &initrd_scratch.join("recovery-b"),
-    )
-    .await?;
-
-    if assembly.schema_version == crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
-        verify_native_deployment_attachments(
-            assembly_root,
-            assembly,
-            &input,
-            &initrd_tree,
-            &root_tree,
-        )?;
+async fn extract_stage_trees(
+    tools: &PrepareTools,
+    stages: &PrepareStages,
+    root_input: &Path,
+    initrd_input: &Path,
+    recovery_a_input: &Path,
+    recovery_b_input: &Path,
+    initrd_budget: u64,
+) -> Result<ExtractedTrees> {
+    let trees = ExtractedTrees {
+        root: stages.trees.join("root"),
+        initrd: stages.trees.join("initrd"),
+        recovery_a: stages.trees.join("recovery-a"),
+        recovery_b: stages.trees.join("recovery-b"),
+    };
+    extract_erofs(&tools.fsck_erofs, root_input, &trees.root).await?;
+    for (name, input, tree) in [
+        ("normal", initrd_input, &trees.initrd),
+        ("recovery-a", recovery_a_input, &trees.recovery_a),
+        ("recovery-b", recovery_b_input, &trees.recovery_b),
+    ] {
+        extract_initrd(
+            &tools.zstd,
+            &tools.cpio_spec,
+            input,
+            tree,
+            initrd_budget,
+            &stages.initrd_scratch.join(name),
+        )
+        .await?;
     }
+    Ok(trees)
+}
 
-    let certificate_digest = digest_regular_file(&module_certificate)?.1;
+async fn verify_v3_attachments(
+    assembly_root: &Path,
+    assembly: &UnsignedImageAssemblyV1,
+    input: &Path,
+    trees: &ExtractedTrees,
+) -> Result<()> {
+    if assembly.schema_version != crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
+        return Ok(());
+    }
+    let assembly_root_owned = assembly_root.to_path_buf();
+    let assembly_owned = assembly.clone();
+    let input_owned = input.to_path_buf();
+    let initrd_tree_owned = trees.initrd.clone();
+    let root_tree_owned = trees.root.clone();
+    tokio::task::spawn_blocking(move || {
+        verify_native_deployment_attachments(
+            &assembly_root_owned,
+            &assembly_owned,
+            &input_owned,
+            &initrd_tree_owned,
+            &root_tree_owned,
+        )
+    })
+    .await
+    .context("joining native deployment attachment verification worker")?
+}
+
+async fn sign_all_tree_modules(
+    assembly: &UnsignedImageAssemblyV1,
+    module_certificate: &Path,
+    openssl: &PinnedTool,
+    module_scratch: &Path,
+    trees: &ExtractedTrees,
+    signer: &dyn ImageSigner,
+    authorizer: &dyn ImageRequestAuthorizer,
+) -> Result<Vec<SignatureResponse>> {
+    let cert_for_digest = module_certificate.to_path_buf();
+    let certificate_digest =
+        tokio::task::spawn_blocking(move || digest_regular_file(&cert_for_digest))
+            .await
+            .context("joining module certificate digest worker")??
+            .1;
     let module_signing = ModuleSigningContext {
         assembly,
-        certificate: &module_certificate,
+        certificate: module_certificate,
         certificate_digest,
-        openssl: &openssl,
-        scratch: &module_scratch,
+        openssl,
+        scratch: module_scratch,
         signer,
         authorizer,
     };
     let mut signing_operations = Vec::new();
     for (scope, tree) in [
-        ("root", &root_tree),
-        ("initrd", &initrd_tree),
-        ("recovery-a", &recovery_a_tree),
-        ("recovery-b", &recovery_b_tree),
+        ("root", &trees.root),
+        ("initrd", &trees.initrd),
+        ("recovery-a", &trees.recovery_a),
+        ("recovery-b", &trees.recovery_b),
     ] {
         signing_operations.extend(sign_tree_modules(&module_signing, scope, tree).await?);
     }
+    Ok(signing_operations)
+}
 
-    let root_filesystem = output.join("root.img");
+async fn rebuild_prepared_artifacts(
+    tools: &PrepareTools,
+    assembly: &UnsignedImageAssemblyV1,
+    stages: &PrepareStages,
+    trees: &ExtractedTrees,
+    initrd_budget: u64,
+) -> Result<RebuiltArtifacts> {
+    let root_filesystem = stages.output.join("root.img");
     rebuild_erofs(
-        &mkfs_erofs,
-        &fsck_erofs,
-        &hardlink_tree,
-        &root_tree,
+        &tools.mkfs_erofs,
+        &tools.fsck_erofs,
+        &tools.hardlink_tree,
+        &trees.root,
         &root_filesystem,
         &assembly.layout,
         mebibytes(assembly.budgets.root_mib)?,
     )
     .await?;
-    let verity = build_verity(&veritysetup, &root_filesystem, &output, &assembly.layout).await?;
+    let verity = build_verity(
+        &tools.veritysetup,
+        &root_filesystem,
+        &stages.output,
+        &assembly.layout,
+    )
+    .await?;
     let command_lines = ImageCommandLinesV1 {
         slot_a: bind_root_hash(&assembly.command_lines.slot_a, &verity.root_hash)?,
         slot_b: bind_root_hash(&assembly.command_lines.slot_b, &verity.root_hash)?,
         recovery: assembly.command_lines.recovery.clone(),
     };
-    let initrd = output.join("initrd.img");
-    let recovery_initrd_a = output.join("recovery-a.img");
-    let recovery_initrd_b = output.join("recovery-b.img");
+    let initrd = stages.output.join("initrd.img");
+    let recovery_initrd_a = stages.output.join("recovery-a.img");
+    let recovery_initrd_b = stages.output.join("recovery-b.img");
     for (name, tree, destination) in [
-        ("normal", &initrd_tree, &initrd),
-        ("recovery-a", &recovery_a_tree, &recovery_initrd_a),
-        ("recovery-b", &recovery_b_tree, &recovery_initrd_b),
+        ("normal", &trees.initrd, &initrd),
+        ("recovery-a", &trees.recovery_a, &recovery_initrd_a),
+        ("recovery-b", &trees.recovery_b, &recovery_initrd_b),
     ] {
-        let scratch = initrd_scratch.join(format!("rebuild-{name}"));
-        fs::create_dir(&scratch)?;
+        let scratch = stages.initrd_scratch.join(format!("rebuild-{name}"));
+        tokio::fs::create_dir(&scratch).await?;
         rebuild_initrd(
-            &cpio_spec,
-            &zstd,
+            &tools.cpio_spec,
+            &tools.zstd,
             tree,
             destination,
             initrd_budget,
@@ -231,36 +357,102 @@ pub async fn prepare_filesystems(
         )
         .await?;
     }
-
-    let capabilities = if assembly.schema_version == crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
-        let config = input.join("kernel.config");
-        capture_copy(
-            assembly_root,
-            assembly,
-            AssemblyFileKind::KernelConfig,
-            &config,
-        )?;
-        Some(crate::capabilities::capture(
-            &assembly.kernel_release,
-            &config,
-            &root_tree,
-            &initrd_tree,
-            &recovery_a_tree,
-            &recovery_b_tree,
-        )?)
-    } else {
-        None
-    };
-    Ok(PreparedFilesystemsV1 {
-        capabilities,
+    Ok(RebuiltArtifacts {
         root_filesystem,
         initrd,
         recovery_initrd_a,
         recovery_initrd_b,
         verity,
         command_lines,
-        signing_operations,
     })
+}
+
+async fn capture_image_capabilities(
+    assembly_root: &Path,
+    assembly: &UnsignedImageAssemblyV1,
+    input: &Path,
+    trees: &ExtractedTrees,
+) -> Result<Option<aos_release_format::qualification::capabilities::ImageCapabilities>> {
+    if assembly.schema_version != crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
+        return Ok(None);
+    }
+    let assembly_root_owned = assembly_root.to_path_buf();
+    let assembly_owned = assembly.clone();
+    let config = input.join("kernel.config");
+    let root_tree = trees.root.clone();
+    let initrd_tree = trees.initrd.clone();
+    let recovery_a_tree = trees.recovery_a.clone();
+    let recovery_b_tree = trees.recovery_b.clone();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        capture_copy(
+            &assembly_root_owned,
+            &assembly_owned,
+            AssemblyFileKind::KernelConfig,
+            &config,
+        )?;
+        crate::capabilities::capture(
+            &assembly_owned.kernel_release,
+            &config,
+            &root_tree,
+            &initrd_tree,
+            &recovery_a_tree,
+            &recovery_b_tree,
+        )
+    })
+    .await
+    .context("joining image capability capture worker")?
+    .map(Some)
+}
+
+async fn capture_stage_inputs(
+    assembly_root: &Path,
+    assembly: &UnsignedImageAssemblyV1,
+    input: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let assembly_root = assembly_root.to_path_buf();
+    let assembly = assembly.clone();
+    let input = input.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let root_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::RootFilesystem,
+            &input.join("root.img"),
+        )?;
+        let initrd_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::Initrd,
+            &input.join("initrd.img"),
+        )?;
+        let recovery_a_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::RecoveryInitrdA,
+            &input.join("recovery-a.img"),
+        )?;
+        let recovery_b_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::RecoveryInitrdB,
+            &input.join("recovery-b.img"),
+        )?;
+        let module_certificate = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::ModuleCertificate,
+            &input.join("module-signing.crt"),
+        )?;
+        Ok((
+            root_input,
+            initrd_input,
+            recovery_a_input,
+            recovery_b_input,
+            module_certificate,
+        ))
+    })
+    .await
+    .context("joining assembly input capture worker")?
 }
 
 /// Shared signing tools, certificate identity, and external signer for kernel modules.
@@ -288,16 +480,23 @@ async fn sign_tree_modules(
         signer,
         authorizer,
     } = *ctx;
-    let modules = kernel_modules(tree)?;
+    let tree_for_walk = tree.to_path_buf();
+    let modules = tokio::task::spawn_blocking(move || kernel_modules(&tree_for_walk))
+        .await
+        .context("joining kernel module enumeration worker")??;
     let mut responses = Vec::with_capacity(modules.len());
     for (index, module) in modules.into_iter().enumerate() {
         let relative = module.strip_prefix(tree)?;
         let module_id = format!("{scope}/{}", path_text(relative)?);
         let operation = scratch.join(format!("{scope}-{index:08}"));
-        fs::create_dir(&operation)?;
+        tokio::fs::create_dir(&operation).await?;
         let unsigned = operation.join("unsigned.ko");
-        fs::copy(&module, &unsigned)?;
-        let (_, payload_digest) = digest_regular_file(&unsigned)?;
+        tokio::fs::copy(&module, &unsigned).await?;
+        let unsigned_for_digest = unsigned.clone();
+        let (unsigned_size, payload_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&unsigned_for_digest))
+                .await
+                .context("joining unsigned module digest worker")??;
         let intent = ImageSigningIntent {
             assembly_policy_id: &assembly.signer_roles.module,
             role: SignerRole::KernelModule,
@@ -314,15 +513,18 @@ async fn sign_tree_modules(
         let request = authorizer.authorize(&intent)?;
         verify_intent(&request, &intent)?;
         let signed = operation.join("signed.ko");
-        let maximum = fs::metadata(&unsigned)?
-            .len()
+        let maximum = unsigned_size
             .checked_add(MODULE_SIGNATURE_OVERHEAD_BYTES)
             .context("signed module budget overflow")?;
         let response = signer
             .transform(&request, &unsigned, &signed, maximum)
             .await?;
         verify_response_binding(&request, &response)?;
-        let (_, signed_digest) = digest_regular_file(&signed)?;
+        let signed_for_digest = signed.clone();
+        let (_, signed_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&signed_for_digest))
+                .await
+                .context("joining signed module digest worker")??;
         if response.output_digest != Some(signed_digest)
             || response.verification_material_digest != certificate_digest
         {
@@ -330,9 +532,13 @@ async fn sign_tree_modules(
         }
         verify_signed_module(&unsigned, &signed, certificate, openssl, &operation).await?;
 
-        let mode = fs::symlink_metadata(&module)?.permissions().mode();
-        fs::set_permissions(&signed, fs::Permissions::from_mode(mode))?;
-        replace_signed_module(&signed, &module)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mode = fs::symlink_metadata(&module)?.permissions().mode();
+            fs::set_permissions(&signed, fs::Permissions::from_mode(mode))?;
+            replace_signed_module(&signed, &module)
+        })
+        .await
+        .context("joining signed module installation worker")??;
         responses.push(response);
     }
     Ok(responses)
@@ -427,11 +633,6 @@ fn mebibytes(value: u64) -> Result<u64> {
     value
         .checked_mul(1024 * 1024)
         .context("image byte budget overflow")
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("finalizer path is not UTF-8"))
 }
 
 #[cfg(test)]

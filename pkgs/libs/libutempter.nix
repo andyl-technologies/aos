@@ -8,8 +8,11 @@
   aos-filesystem-provider,
 }: let
   version = "1.2.3";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "libutempter";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -45,50 +48,24 @@ in
       hash = "sha256-UoCcda+bDhMklSEXfe+FeH9FeIjLzuVRG/lv4G4UZxE=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
     module = ./_libutempter;
     moduleDeps = [service-management aos-filesystem-provider];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libutempter-${version}-alt1/libutempter
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          sed -i 's/-m2711/-m0711/' Makefile
-          sed -i \
-            's|LIBEXECDIR "/utempter/utempter"|"/run/wrappers/bin/utempter"|' \
-            iface.c
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES" \
-            libdir="$out/lib" \
-            libexecdir="$out/libexec" \
-            includedir="$out/include" \
-            mandir="$out/share/man"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install \
-            libdir="$out/lib" \
-            libexecdir="$out/libexec" \
-            includedir="$out/include" \
-            mandir="$out/share/man"
-        '';
-      }
+    sourceRoot = "libutempter-${version}-alt1/libutempter";
+    postPatch = ''
+      sed -i 's/-m2711/-m0711/' Makefile
+      sed -i \
+        's|LIBEXECDIR "/utempter/utempter"|"/run/wrappers/bin/utempter"|' \
+        iface.c
+    '';
+    makeFlags = [
+      ''libdir="$out/lib"''
+      ''libexecdir="$out/libexec"''
+      ''includedir="$out/include"''
+      ''mandir="$out/share/man"''
     ];
 
     checks = {

@@ -21,6 +21,6 @@ mod progress;
 #[cfg(test)]
 mod tests;
 
-pub use format::format_size;
+pub use format::{format_size, format_table};
 pub use printer::{OutputMode, Printer, ProgressMode};
 pub use progress::{ActivityProgress, ItemProgress, TransferProgress};

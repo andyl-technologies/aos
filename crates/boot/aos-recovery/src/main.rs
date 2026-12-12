@@ -3,15 +3,15 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
-use std::fs;
 use std::io::{self, BufRead, Write};
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use aos_boot_identity::{BootSlot, parse_recovery};
 use aos_recovery::maintenance::MaintenanceSession;
 use aos_recovery::restore::verify_offline_bundle;
 use aos_recovery::status::{FirmwarePosture, RecoveryCopy, RecoveryStatus, SlotPosture};
-use aos_recovery::{Operation, RecoverySession, parse_selection};
+use aos_recovery::{Operation, RecoverySession, parse_selection, read_cmdline};
 
 fn main() -> ExitCode {
     match run() {
@@ -24,7 +24,7 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let cmdline = fs::read_to_string("/proc/cmdline")?;
+    let cmdline = read_cmdline(Path::new("/proc/cmdline"))?;
     parse_recovery(&cmdline)?;
 
     let stdin = io::stdin();

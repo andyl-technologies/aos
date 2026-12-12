@@ -10,7 +10,6 @@
   curl,
   duktape,
   gsettings-desktop-schemas,
-  buildPackages,
 }: let
   version = "0.5.12";
 in
@@ -107,7 +106,6 @@ in
     doCrossCheck = true;
     checkPhase = ''
       GSETTINGS_SCHEMA_DIR=${gsettings-desktop-schemas}/share/glib-2.0/schemas \
-        PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
         meson test -C build --print-errorlogs
     '';
 

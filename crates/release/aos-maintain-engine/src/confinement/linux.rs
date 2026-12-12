@@ -8,7 +8,7 @@
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 #[cfg(target_os = "linux")]
 use std::os::unix::fs::{FileTypeExt as _, MetadataExt as _};
@@ -134,10 +134,9 @@ impl Backend {
             let unshare = configured_executable("AOS_UNSHARE")?;
             let prlimit = configured_executable("AOS_PRLIMIT")?;
             let landlock = configured_executable("AOS_LANDLOCK_WRAPPER")?;
-            let output = Command::new(&landlock)
-                .arg("--print-abi")
-                .env_clear()
-                .output()
+            let mut probe = Command::new(&landlock);
+            probe.arg("--print-abi").env_clear();
+            let output = aos_proc::run_bounded(probe, &aos_proc::CommandLimits::new())
                 .context("probing the AOS Landlock wrapper")?;
             if !output.status.success() {
                 bail!("the AOS Landlock wrapper could not probe the running kernel");
@@ -272,7 +271,7 @@ impl Backend {
 
     fn probe_namespaces(&self) -> Result<()> {
         let executable = checked_existing_path(&self.unshare, "namespace probe executable")?;
-        let (mut command, _) = self.build_command(
+        let (command, _) = self.build_command(
             &executable,
             [OsStr::new("--version")],
             &[],
@@ -280,13 +279,12 @@ impl Backend {
             false,
             ResourceLimits::agent(),
         )?;
-        let output = command
-            .output()
+        let output = aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
             .context("probing local namespace confinement")?;
         if !output.status.success() {
             bail!(
                 "the host cannot create the required private maintenance namespaces: {}",
-                bounded_stderr(&output)
+                bounded_stderr(&output.stderr)
             );
         }
         Ok(())
@@ -317,8 +315,7 @@ fn probe_nix_sandbox() -> Result<()> {
         .env_clear()
         .env("HOME", "/var/empty")
         .env("NIX_REMOTE", "daemon");
-    let output = command
-        .output()
+    let output = aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
         .context("probing Nix build sandbox policy")?;
     if !output.status.success() || output.stdout != b"true\n" {
         bail!("the configured Nix daemon does not require build sandboxing");
@@ -496,8 +493,8 @@ fn path_covered(path: &Path, grants: &[PathBuf]) -> bool {
         .any(|grant| path == grant || path.starts_with(grant))
 }
 
-fn bounded_stderr(output: &Output) -> String {
-    let retained = &output.stderr[..output.stderr.len().min(4096)];
+fn bounded_stderr(stderr: &[u8]) -> String {
+    let retained = &stderr[..stderr.len().min(4096)];
     String::from_utf8_lossy(retained).trim().to_string()
 }
 

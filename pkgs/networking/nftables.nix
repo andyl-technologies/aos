@@ -1,10 +1,9 @@
 ##! nftables — Netfilter tables userspace tools
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   aos-runtime-checks,
   fetchurl,
-  gnumake,
   pkg-config,
   libmnl,
   libnftnl,
@@ -13,7 +12,7 @@
 }: let
   version = "1.1.7";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "nftables";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -52,10 +51,7 @@ in
       hash = "sha256-pvvwYNjU//ABUXorlPNWu0Nmv78Lo2Y2b50nzDjKpY8=";
     };
 
-    buildDeps = [
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       libmnl
       libnftnl
@@ -64,39 +60,12 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd nftables-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            --prefix=$out \
-            --sbindir=$out/sbin \
-            --disable-static \
-            --disable-man-doc \
-            --with-mini-gmp \
-            --with-cli=readline \
-            --with-json
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    configureFlags = [
+      ''--sbindir="$out/sbin"''
+      "--disable-man-doc"
+      "--with-mini-gmp"
+      "--with-cli=readline"
+      "--with-json"
     ];
 
     meta = {
