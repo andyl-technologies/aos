@@ -720,40 +720,17 @@ mod tests;
 #[cfg(test)]
 mod bounded_body_tests {
     use super::*;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::TcpListener;
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
-    async fn serve_once(body: Vec<u8>, chunked: bool) -> String {
-        let listener = TcpListener::bind("127.0.0.1:0")
+    async fn serve_once(body: Vec<u8>, chunked: bool) -> TestHttpServer {
+        let response = if chunked {
+            TestResponse::chunked(200, &[&body])
+        } else {
+            TestResponse::status(200, "OK", body)
+        };
+        TestHttpServer::serve_raw_once(response.into_bytes())
             .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("local addr");
-
-        tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.expect("accept");
-            let mut req = [0_u8; 4096];
-            let _ = stream.read(&mut req).await;
-
-            if chunked {
-                let header =
-                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(header.as_bytes()).await;
-                let chunk_hdr = format!("{:x}\r\n", body.len());
-                let _ = stream.write_all(chunk_hdr.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-                let _ = stream.write_all(b"\r\n0\r\n\r\n").await;
-            } else {
-                let header = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(header.as_bytes()).await;
-                let _ = stream.write_all(&body).await;
-            }
-            let _ = stream.shutdown().await;
-        });
-
-        format!("http://{addr}/test.narinfo")
+            .expect("bind loopback")
     }
 
     #[tokio::test]
@@ -763,8 +740,12 @@ mod bounded_body_tests {
             .build()
             .expect("build client");
 
-        let exact_url = serve_once(b"hello".to_vec(), false).await;
-        let resp = client.get(&exact_url).send().await.expect("get exact");
+        let exact_server = serve_once(b"hello".to_vec(), false).await;
+        let resp = client
+            .get(exact_server.url("/test.narinfo"))
+            .send()
+            .await
+            .expect("get exact");
         assert_eq!(
             read_bounded_utf8_body(resp, 5).await.expect("within limit"),
             "hello"
@@ -772,7 +753,7 @@ mod bounded_body_tests {
 
         let sized_over = serve_once(b"hello!".to_vec(), false).await;
         let resp = client
-            .get(&sized_over)
+            .get(sized_over.url("/test.narinfo"))
             .send()
             .await
             .expect("get sized over");
@@ -780,7 +761,7 @@ mod bounded_body_tests {
 
         let chunked_over = serve_once(b"hello!".to_vec(), true).await;
         let resp = client
-            .get(&chunked_over)
+            .get(chunked_over.url("/test.narinfo"))
             .send()
             .await
             .expect("get chunked over");

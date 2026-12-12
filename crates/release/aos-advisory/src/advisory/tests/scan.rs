@@ -47,8 +47,7 @@ async fn generate_and_verify_disposition_round_trips_canonically() -> Result<()>
 
     let raw_bytes = fs::read(&output_path)?;
     canonical::require_canonical(&raw_bytes, "advisory disposition")?;
-    let parsed: AdvisoryDispositionV1 =
-        canonical::from_slice(&raw_bytes, "advisory disposition")?;
+    let parsed: AdvisoryDispositionV1 = canonical::from_slice(&raw_bytes, "advisory disposition")?;
     assert_eq!(parsed.schema_version, ADVISORY_DISPOSITION_V1);
     assert_eq!(parsed.plan_digest, plan_digest);
     assert_eq!(parsed.sbom_digest, sbom_digest);
@@ -238,7 +237,8 @@ fn refresh_snapshot_validates_sha_exceptions_and_writes_cleanly() -> Result<()> 
 async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
     let fixture = AdvisoryFixture::new()?;
     let (plan_path, sbom_path, plan_digest, sbom_digest) =
@@ -246,54 +246,33 @@ async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> 
 
     let report_vuln = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&report_vuln);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let osv_base = format!("http://{}", listener.local_addr()?);
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let flag = Arc::clone(&flag);
-            tokio::spawn(async move {
-                let mut buf = [0_u8; 4096];
-                let Ok(n) = stream.read(&mut buf).await else {
-                    return;
-                };
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first = req.lines().next().unwrap_or("");
-                let body = if first.starts_with("POST /v1/querybatch") {
-                    if flag.load(Ordering::SeqCst) {
-                        serde_json::json!({
-                            "results": [{ "vulns": [{ "id": "OSV-2026-LIVE-1" }] }]
-                        })
-                        .to_string()
-                    } else {
-                        serde_json::json!({ "results": [{}] }).to_string()
-                    }
-                } else if first.starts_with("GET /v1/vulns/OSV-2026-LIVE-1") {
-                    serde_json::json!({
-                        "id": "OSV-2026-LIVE-1",
-                        "aliases": ["CVE-2026-8888"],
-                        "summary": "Live OSV finding on example@1.0.0",
-                        "database_specific": {"severity": "HIGH"},
-                        "affected": [{
-                            "package": {"name": "example", "ecosystem": "crates.io"},
-                            "ranges": [{"events": [{"fixed": "1.0.1"}]}]
-                        }]
-                    })
-                    .to_string()
-                } else {
-                    "{}".to_string()
-                };
-                let raw = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    body.len(),
-                    body
-                );
-                let _ = stream.write_all(raw.as_bytes()).await;
-            });
-        }
-    });
+    let server = TestHttpServer::serve_handler(move |req| {
+        let value = if req.method == "POST" && req.path() == "/v1/querybatch" {
+            if flag.load(Ordering::SeqCst) {
+                serde_json::json!({
+                    "results": [{ "vulns": [{ "id": "OSV-2026-LIVE-1" }] }]
+                })
+            } else {
+                serde_json::json!({ "results": [{}] })
+            }
+        } else if req.method == "GET" && req.path() == "/v1/vulns/OSV-2026-LIVE-1" {
+            serde_json::json!({
+                "id": "OSV-2026-LIVE-1",
+                "aliases": ["CVE-2026-8888"],
+                "summary": "Live OSV finding on example@1.0.0",
+                "database_specific": {"severity": "HIGH"},
+                "affected": [{
+                    "package": {"name": "example", "ecosystem": "crates.io"},
+                    "ranges": [{"events": [{"fixed": "1.0.1"}]}]
+                }]
+            })
+        } else {
+            serde_json::json!({})
+        };
+        TestResponse::json(200, &value).unwrap()
+    })
+    .await?;
+    let osv_base = server.base_url();
 
     let live = LiveQueryConfig::new(Some(&osv_base), false, None, "AOS_GITHUB_READ_TOKEN");
     let output_path = fixture.root.join("live-disposition.json");
@@ -368,6 +347,6 @@ async fn generate_disposition_live_merges_osv_and_self_verifies() -> Result<()> 
     assert!(excepted.unresolved_advisories.is_empty());
     assert!(verify_disposition_files(&plan_path, &sbom_path, &blocked_out).valid);
 
-    server.abort();
+    drop(server);
     Ok(())
 }

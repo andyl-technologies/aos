@@ -4,17 +4,14 @@
 
 use std::ffi::OsStr;
 use std::fs;
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, bail};
 use aos_cli_ui::output::Printer;
+use aos_http::test_server::TestHttpServer;
 use aos_registry_client::registry::channel;
 use aos_registry_format::consumer::{RegistryConfig, RegistryState, SigningConfig};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
 
 use crate::registry::objectstore;
 
@@ -440,35 +437,19 @@ key = "{}"
 }
 
 pub struct StaticHttpServer {
-    addr: SocketAddr,
-    task: JoinHandle<()>,
+    server: TestHttpServer,
 }
 
 impl StaticHttpServer {
     pub async fn spawn(root: PathBuf) -> Result<Self> {
-        let listener = TcpListener::bind(("127.0.0.1", 0))
+        let server = TestHttpServer::serve_static_dir(root)
             .await
             .context("binding static fixture HTTP server")?;
-        let addr = listener.local_addr().context("reading listener address")?;
-        let task = tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let root = root.clone();
-                tokio::spawn(async move {
-                    let _ = serve_one(stream, root).await;
-                });
-            }
-        });
-        Ok(Self { addr, task })
+        Ok(Self { server })
     }
 
     pub fn base_url(&self) -> String {
-        format!("http://{}/", self.addr)
-    }
-}
-
-impl Drop for StaticHttpServer {
-    fn drop(&mut self) {
-        self.task.abort();
+        self.server.url("/")
     }
 }
 
@@ -538,118 +519,6 @@ impl SigningFixture {
         )?;
         Ok(())
     }
-}
-
-async fn serve_one(mut stream: TcpStream, root: PathBuf) -> Result<()> {
-    let mut buf = vec![0u8; 8192];
-    let mut length = 0;
-    // TCP reads can split an object ID; resolve only after full headers arrive.
-    while !buf[..length].windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-        if length == buf.len() {
-            write_response(&mut stream, 431, "Request Header Fields Too Large", b"").await?;
-            return Ok(());
-        }
-        let received = stream
-            .read(&mut buf[length..])
-            .await
-            .context("reading request")?;
-        if received == 0 {
-            if length != 0 {
-                write_response(&mut stream, 400, "Bad Request", b"").await?;
-            }
-            return Ok(());
-        }
-        length += received;
-    }
-
-    let request = String::from_utf8_lossy(&buf[..length]);
-    let Some(line) = request.lines().next() else {
-        return Ok(());
-    };
-    let mut parts = line.split_whitespace();
-    let method = parts.next().unwrap_or("");
-    let target = parts.next().unwrap_or("/");
-    if method != "GET" && method != "HEAD" {
-        write_response(&mut stream, 405, "Method Not Allowed", b"").await?;
-        return Ok(());
-    }
-
-    let path = safe_path(&root, target)?;
-    let Ok(metadata) = tokio::fs::metadata(&path).await else {
-        write_response(&mut stream, 404, "Not Found", b"").await?;
-        return Ok(());
-    };
-    if metadata.is_dir() {
-        write_response(&mut stream, 403, "Forbidden", b"").await?;
-        return Ok(());
-    }
-
-    let body = if method == "HEAD" {
-        Vec::new()
-    } else {
-        tokio::fs::read(&path)
-            .await
-            .with_context(|| format!("reading {}", path.display()))?
-    };
-    let length = if method == "HEAD" {
-        metadata.len() as usize
-    } else {
-        body.len()
-    };
-    write_response_with_length(&mut stream, 200, "OK", length, &body).await?;
-    Ok(())
-}
-
-fn safe_path(root: &Path, target: &str) -> Result<PathBuf> {
-    let path = target
-        .split_once('?')
-        .map(|(path, _)| path)
-        .unwrap_or(target);
-    let mut out = root.to_path_buf();
-    for component in path.trim_start_matches('/').split('/') {
-        if component.is_empty() {
-            continue;
-        }
-        if component == "." || component == ".." || component.contains('\\') {
-            bail!("unsafe request path {target}");
-        }
-        out.push(component);
-    }
-    Ok(out)
-}
-
-async fn write_response(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    body: &[u8],
-) -> Result<()> {
-    write_response_with_length(stream, status, reason, body.len(), body).await
-}
-
-async fn write_response_with_length(
-    stream: &mut TcpStream,
-    status: u16,
-    reason: &str,
-    length: usize,
-    body: &[u8],
-) -> Result<()> {
-    stream
-        .write_all(
-            format!(
-                "HTTP/1.1 {status} {reason}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
-            )
-            .as_bytes(),
-        )
-        .await
-        .context("writing response headers")?;
-    if !body.is_empty() {
-        stream
-            .write_all(body)
-            .await
-            .context("writing response body")?;
-    }
-    Ok(())
 }
 
 /// Build a git command insulated from the host's global and system git

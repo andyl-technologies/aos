@@ -42,34 +42,17 @@ fn test_engine_creation() {
 
 #[tokio::test]
 async fn replayable_sink_retries_from_its_committed_position() {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        let (mut first, _) = listener.accept().await.unwrap();
-        let mut request = vec![0_u8; 2048];
-        let count = first.read(&mut request).await.unwrap();
-        assert!(!String::from_utf8_lossy(&request[..count]).contains("Range:"));
-        first
-            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello")
-            .await
-            .unwrap();
-        drop(first);
-
-        let (mut second, _) = listener.accept().await.unwrap();
-        let count = second.read(&mut request).await.unwrap();
-        assert!(
-            String::from_utf8_lossy(&request[..count]).contains("range: bytes=5-")
-                || String::from_utf8_lossy(&request[..count]).contains("Range: bytes=5-")
-        );
-        second
-            .write_all(
-                b"HTTP/1.1 206 Partial Content\r\nContent-Length: 6\r\nContent-Range: bytes 5-10/11\r\nConnection: close\r\n\r\n world",
-            )
-            .await
-            .unwrap();
-    });
+    let (server, captured) = TestHttpServer::serve_sequence([
+        TestResponse::raw(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello",
+        ),
+        TestResponse::status(206, "Partial Content", b" world")
+            .with_header("Content-Range", "bytes 5-10/11"),
+    ])
+    .await
+    .unwrap();
 
     let mut config = TransferEngineConfig::default();
     config.retry.max_attempts = 2;
@@ -78,14 +61,17 @@ async fn replayable_sink_retries_from_its_committed_position() {
     let engine = TransferEngine::new(config);
     let sink = Arc::new(MemorySink::default());
     let output: Arc<dyn crate::types::TransferSink> = sink.clone();
-    let mut request = TransferRequest::get(&format!("http://{address}/image"))
+    let mut request = TransferRequest::get(&server.url("/image"))
         .with_resume()
         .with_expected_size(11)
         .with_maximum_bytes(11);
     request.output = TransferOutput::Sink(output);
 
     let result = engine.execute(request).await.unwrap();
-    server.await.unwrap();
+    let requests = captured.await.unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].header("range"), None);
+    assert_eq!(requests[1].header("range"), Some("bytes=5-"));
     assert_eq!(result.bytes_transferred, 11);
     assert_eq!(sink.bytes.lock().unwrap().as_slice(), b"hello world");
 }

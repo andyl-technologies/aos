@@ -13,6 +13,23 @@ PACKAGE = aos_rust_package(
     description = "Unified AOS HTTP/TLS client construction, SSRF DNS pinning, bounded response reading, and retry classification",
 )
 
+COMMON_DEPS = [
+    "//crates/core/aos-core:aos_core",
+    "@aos_crates//:anyhow",
+    "@aos_crates//:futures-util",
+    "@aos_crates//:reqwest",
+    "@aos_crates//:rustls",
+    "@aos_crates//:rustls-native-certs",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:tokio-util",
+    "@aos_crates//:tracing",
+    "@aos_crates//:url",
+    "@aos_crates//:webpki-roots",
+]
+
 rust_library(
     name = "aos_http",
     crate_name = "aos_http",
@@ -20,22 +37,19 @@ rust_library(
     crate_root = "src/lib.rs",
     lint_config = "//tools/bazel/rules:workspace_lints",
     package = PACKAGE,
-    deps = [
-        "//crates/core/aos-core:aos_core",
-        "@aos_crates//:anyhow",
-        "@aos_crates//:futures-util",
-        "@aos_crates//:reqwest",
-        "@aos_crates//:rustls",
-        "@aos_crates//:rustls-native-certs",
-        "@aos_crates//:serde",
-        "@aos_crates//:serde_json",
-        "@aos_crates//:thiserror",
-        "@aos_crates//:tokio",
-        "@aos_crates//:tokio-util",
-        "@aos_crates//:tracing",
-        "@aos_crates//:url",
-        "@aos_crates//:webpki-roots",
-    ],
+    deps = COMMON_DEPS,
+)
+
+rust_library(
+    name = "aos_http_test_support",
+    testonly = True,
+    crate_name = "aos_http",
+    crate_features = ["test-support"],
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = COMMON_DEPS,
 )
 
 rust_test(

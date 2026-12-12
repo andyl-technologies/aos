@@ -165,9 +165,8 @@ fn publication_manifest_chunk_digest(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use aos_http::test_server::{TestHttpServer, TestResponse};
     use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
 
     fn sample_object_input(
         path: &str,
@@ -202,70 +201,18 @@ mod tests {
         assert_ne!(c_ab, c_ba);
     }
 
-    async fn spawn_connect_mock<F>(handler: F) -> String
+    async fn spawn_connect_mock<F>(handler: F) -> TestHttpServer
     where
         F: Fn(&str, &str) -> (u16, String) + Send + Sync + 'static,
     {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
-        let addr = listener.local_addr().expect("local addr");
-        let handler = Arc::new(handler);
-
-        tokio::spawn(async move {
-            while let Ok((mut stream, _)) = listener.accept().await {
-                let handler = Arc::clone(&handler);
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let mut tmp = [0_u8; 4096];
-                    let header_end = loop {
-                        let Ok(n) = stream.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            return;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos + 4;
-                        }
-                    };
-                    let head = String::from_utf8_lossy(&buf[..header_end]);
-                    let path = head
-                        .lines()
-                        .next()
-                        .and_then(|line| line.split_whitespace().nth(1))
-                        .unwrap_or("")
-                        .to_string();
-                    let content_len: usize = head
-                        .lines()
-                        .find_map(|line| {
-                            let (k, v) = line.split_once(':')?;
-                            k.eq_ignore_ascii_case("content-length")
-                                .then(|| v.trim().parse().ok())
-                                .flatten()
-                        })
-                        .unwrap_or(0);
-                    while buf.len() - header_end < content_len {
-                        let Ok(n) = stream.read(&mut tmp).await else {
-                            return;
-                        };
-                        if n == 0 {
-                            break;
-                        }
-                        buf.extend_from_slice(&tmp[..n]);
-                    }
-                    let body = String::from_utf8_lossy(&buf[header_end..header_end + content_len]);
-                    let (status, resp_body) = handler(&path, &body);
-                    let resp = format!(
-                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
-                        resp_body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes()).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        format!("http://{addr}")
+        TestHttpServer::serve_handler(move |req| {
+            let body = req.body_text();
+            let (status, resp_body) = handler(&req.target, &body);
+            TestResponse::status(status, "OK", resp_body)
+                .with_header("Content-Type", "application/json")
+        })
+        .await
+        .expect("bind mock")
     }
 
     #[tokio::test]
@@ -275,7 +222,7 @@ mod tests {
         let admitted_state = Arc::new(Mutex::new(0_u32));
         let admitted_ref = Arc::clone(&admitted_state);
 
-        let base = spawn_connect_mock(move |path, body| {
+        let server = spawn_connect_mock(move |path, body| {
             if path.ends_with("/BeginRegistryPublicationManifest") {
                 let req: serde_json::Value = serde_json::from_str(body).expect("begin json");
                 let object_count = req["objectCount"].as_u64().expect("objectCount") as u32;
@@ -324,7 +271,7 @@ mod tests {
         })
         .await;
 
-        let client = HubClient::connect_anonymous(&base).expect("hub client");
+        let client = HubClient::connect_anonymous(&server.base_url()).expect("hub client");
 
         // Empty manifest is rejected before making any network call.
         let empty_req = hub_types::BeginRegistryPublicationRequest {
@@ -367,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn bind_publication_parent_preserves_existing_matches_generation_or_binds_latest() {
-        let base = spawn_connect_mock(|path, _body| {
+        let server = spawn_connect_mock(|path, _body| {
             if path.ends_with("/ListRegistryPublications") {
                 let resp = serde_json::json!({
                     "publications": [
@@ -400,7 +347,7 @@ mod tests {
             }
         })
         .await;
-        let client = HubClient::connect_anonymous(&base).expect("hub client");
+        let client = HubClient::connect_anonymous(&server.base_url()).expect("hub client");
 
         // Pre-populated parent_publication_id is preserved untouched.
         let mut explicit = hub_types::BeginRegistryPublicationRequest {

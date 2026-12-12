@@ -4,9 +4,7 @@
 //! responder, so they cover exactly what S3 would receive and how its
 //! answers are mapped, without provider credentials or external network access.
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
-use tokio::task::JoinHandle;
+use aos_http::test_server::{TestHttpServer, TestResponse};
 
 use super::*;
 use crate::protocol::conditional::PRECONDITION_FAILED;
@@ -36,88 +34,6 @@ fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         .iter()
         .map(|(name, value)| (name.to_string(), value.to_string()))
         .collect()
-}
-
-/// Accepts one request, answers it with `response`, and yields the
-/// lowercased request head.
-async fn respond_once(response: String) -> (String, JoinHandle<String>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-
-    let server = tokio::spawn(async move {
-        let (mut stream, _) = listener.accept().await.unwrap();
-        let mut request = Vec::new();
-        let mut buffer = [0_u8; 4096];
-
-        let head_end = loop {
-            let count = stream.read(&mut buffer).await.unwrap();
-            assert_ne!(count, 0, "client closed before sending a request head");
-            request.extend_from_slice(&buffer[..count]);
-            if let Some(index) = request.windows(4).position(|w| w == b"\r\n\r\n") {
-                break index + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&request[..head_end]).to_ascii_lowercase();
-
-        let body_length: usize = head
-            .lines()
-            .find_map(|line| line.strip_prefix("content-length:"))
-            .map(|value| value.trim().parse().unwrap())
-            .unwrap_or(0);
-        while request.len() < head_end + body_length {
-            let count = stream.read(&mut buffer).await.unwrap();
-            if count == 0 {
-                break;
-            }
-            request.extend_from_slice(&buffer[..count]);
-        }
-
-        stream.write_all(response.as_bytes()).await.unwrap();
-        stream.shutdown().await.unwrap();
-        head
-    });
-
-    (endpoint, server)
-}
-
-/// Accepts `count` requests and returns each lowercased request head.
-async fn respond_many(response: String, count: usize) -> (String, JoinHandle<Vec<String>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
-
-    let server = tokio::spawn(async move {
-        let mut heads = Vec::with_capacity(count);
-
-        for _ in 0..count {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut request = Vec::new();
-            let mut buffer = [0_u8; 4096];
-
-            loop {
-                let bytes_read = stream.read(&mut buffer).await.unwrap();
-                assert_ne!(bytes_read, 0, "client closed before sending a request head");
-                request.extend_from_slice(&buffer[..bytes_read]);
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-
-            heads.push(String::from_utf8_lossy(&request).to_ascii_lowercase());
-            stream.write_all(response.as_bytes()).await.unwrap();
-            stream.shutdown().await.unwrap();
-        }
-
-        heads
-    });
-
-    (endpoint, server)
-}
-
-fn http_response(status: &str, extra_headers: &str, body: &str) -> String {
-    format!(
-        "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n{extra_headers}\r\n{body}",
-        body.len()
-    )
 }
 
 const PRECONDITION_FAILED_BODY: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
@@ -191,14 +107,21 @@ fn conditional_multipart_requires_native_resolver_without_endpoint_overrides() {
 
 #[tokio::test]
 async fn conditional_put_sends_if_none_match_and_returns_the_etag() {
-    let (endpoint, server) =
-        respond_once(http_response("200 OK", "ETag: \"etag-2\"\r\n", "")).await;
+    let (server, captured) =
+        TestHttpServer::serve_sequence([
+            TestResponse::status(200, "OK", Vec::new()).with_header("ETag", "\"etag-2\"")
+        ])
+        .await
+        .unwrap();
     let request_headers = headers(&[("If-None-Match", "*")]);
 
-    let result = send(&endpoint, &request_headers, true).await.unwrap();
-    let head = server.await.unwrap();
+    let result = send(&server.base_url(), &request_headers, true)
+        .await
+        .unwrap();
+    let requests = captured.await.unwrap();
 
-    assert!(head.contains("\r\nif-none-match: *\r\n"), "{head}");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("if-none-match"), Some("*"));
     assert_eq!(result.status, 200);
     assert_eq!(result.header("ETag"), Some("\"etag-2\""));
 }
@@ -207,9 +130,13 @@ async fn conditional_put_sends_if_none_match_and_returns_the_etag() {
 async fn sdk_client_preserves_requests_across_endpoint_cache_churn() {
     const REQUEST_COUNT: usize = 80;
 
-    let response = http_response("200 OK", "ETag: \"stable\"\r\n", "");
-    let (endpoint, server) = respond_many(response, REQUEST_COUNT).await;
-    let client = test_client(&endpoint);
+    let (server, captured) = TestHttpServer::serve_sequence(std::iter::repeat_n(
+        TestResponse::status(200, "OK", Vec::new()).with_header("ETag", "\"stable\""),
+        REQUEST_COUNT,
+    ))
+    .await
+    .unwrap();
+    let client = test_client(&server.base_url());
 
     for index in 0..REQUEST_COUNT {
         let bucket = format!("bucket-{index}");
@@ -224,44 +151,50 @@ async fn sdk_client_preserves_requests_across_endpoint_cache_churn() {
         assert_eq!(response.e_tag(), Some("\"stable\""));
     }
 
-    let heads = server.await.unwrap();
-    for (index, head) in heads.iter().enumerate() {
-        assert!(
-            head.starts_with(&format!("head /bucket-{index}/object ")),
-            "{head}"
-        );
+    let requests = captured.await.unwrap();
+    assert_eq!(requests.len(), REQUEST_COUNT);
+    for (index, request) in requests.iter().enumerate() {
+        assert_eq!(request.method, "HEAD");
+        assert_eq!(request.path(), format!("/bucket-{index}/object"));
     }
 }
 
 #[tokio::test]
 async fn conditional_put_maps_412_to_a_precondition_failed_result() {
-    let (endpoint, server) = respond_once(http_response(
-        "412 Precondition Failed",
-        "Content-Type: application/xml\r\n",
+    let (server, captured) = TestHttpServer::serve_sequence([TestResponse::status(
+        412,
+        "Precondition Failed",
         PRECONDITION_FAILED_BODY,
-    ))
-    .await;
+    )
+    .with_header("Content-Type", "application/xml")])
+    .await
+    .unwrap();
     let request_headers = headers(&[("If-Match", "\"stale\"")]);
 
-    let result = send(&endpoint, &request_headers, true).await.unwrap();
-    let head = server.await.unwrap();
+    let result = send(&server.base_url(), &request_headers, true)
+        .await
+        .unwrap();
+    let requests = captured.await.unwrap();
 
-    assert!(head.contains("\r\nif-match: \"stale\"\r\n"), "{head}");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].header("if-match"), Some("\"stale\""));
     assert_eq!(result.status, PRECONDITION_FAILED);
     assert_eq!(result.header("ETag"), None);
 }
 
 #[tokio::test]
 async fn unconditional_put_keeps_reporting_412_as_an_error() {
-    let (endpoint, server) = respond_once(http_response(
-        "412 Precondition Failed",
-        "Content-Type: application/xml\r\n",
+    let (server, captured) = TestHttpServer::serve_sequence([TestResponse::status(
+        412,
+        "Precondition Failed",
         PRECONDITION_FAILED_BODY,
-    ))
-    .await;
+    )
+    .with_header("Content-Type", "application/xml")])
+    .await
+    .unwrap();
 
-    let error = send(&endpoint, &[], false).await.unwrap_err();
-    server.await.unwrap();
+    let error = send(&server.base_url(), &[], false).await.unwrap_err();
+    captured.await.unwrap();
 
     assert!(
         format!("{error:#}").contains("HTTP status 412"),

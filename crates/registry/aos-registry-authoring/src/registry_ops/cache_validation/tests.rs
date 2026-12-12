@@ -159,43 +159,31 @@ nar_size = 1
 
 #[tokio::test]
 async fn cache_validation_entry_follows_narinfo_url() {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-        for _ in 0..2 {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let mut buf = [0u8; 2048];
-            let n = stream.read(&mut buf).await.unwrap();
-            let req = String::from_utf8_lossy(&buf[..n]);
-            let narinfo = concat!(
-                "StorePath: /nix/store/abc123-tool-1.0.0\n",
-                "URL: nar/abc123-sha256-test.nar.zst\n",
-                "Compression: zstd\n",
-                "NarHash: sha256:test\n",
-                "NarSize: 1\n",
-            );
-            let response = if req.starts_with("GET /abc123.narinfo ") {
-                format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                    narinfo.len(),
-                    narinfo,
-                )
-            } else if req.starts_with("HEAD /nar/abc123-sha256-test.nar.zst ") {
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-            } else {
-                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    .to_string()
-            };
-            stream.write_all(response.as_bytes()).await.unwrap();
+    let narinfo = concat!(
+        "StorePath: /nix/store/abc123-tool-1.0.0\n",
+        "URL: nar/abc123-sha256-test.nar.zst\n",
+        "Compression: zstd\n",
+        "NarHash: sha256:test\n",
+        "NarSize: 1\n",
+    );
+    let server = TestHttpServer::serve_handler(move |req| {
+        if req.method == "GET" && req.target == "/abc123.narinfo" {
+            TestResponse::status(200, "OK", narinfo)
+        } else if req.method == "HEAD" && req.target == "/nar/abc123-sha256-test.nar.zst" {
+            TestResponse::status(200, "OK", Vec::new())
+        } else {
+            TestResponse::status(404, "Not Found", Vec::new())
         }
-    });
+    })
+    .await
+    .unwrap();
 
     let result = validate_cache_entry(
         &reqwest::Client::new(),
         &[CacheEntry {
-            url: format!("http://{addr}"),
+            url: server.base_url(),
             priority: 100,
         }],
         CacheValidationEntry {
@@ -209,5 +197,4 @@ async fn cache_validation_entry_follows_narinfo_url() {
     .await;
 
     assert!(result.found, "{result:?}");
-    server.await.unwrap();
 }

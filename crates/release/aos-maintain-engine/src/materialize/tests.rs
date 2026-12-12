@@ -36,10 +36,8 @@ fn hash_mismatch_parser_requires_one_strict_sri_result() -> Result<()> {
     assert!(error.to_string().contains("builder failed"));
     assert!(
         parse_hash_mismatch(
-            format!(
-                "got: {expected}\ngot: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n"
-            )
-            .as_bytes()
+            format!("got: {expected}\ngot: sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n")
+                .as_bytes()
         )
         .is_err()
     );
@@ -265,46 +263,14 @@ fn checked_adopted_patch_captures_new_package_dir_patch_and_blocks_outside_edits
 
 async fn spawn_static_http_server(
     routes: std::collections::BTreeMap<String, Vec<u8>>,
-) -> Result<(String, tokio::task::JoinHandle<()>)> {
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+) -> Result<aos_http::test_server::TestHttpServer> {
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let addr = listener.local_addr()?;
-    let base_url = format!("http://{addr}");
-    let routes = std::sync::Arc::new(routes);
-    let handle = tokio::spawn(async move {
-        loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
-                break;
-            };
-            let routes = std::sync::Arc::clone(&routes);
-            tokio::spawn(async move {
-                let mut buf = [0_u8; 4096];
-                let Ok(read) = stream.read(&mut buf).await else {
-                    return;
-                };
-                let req = String::from_utf8_lossy(&buf[..read]);
-                let path = req
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .unwrap_or("/");
-                if let Some(body) = routes.get(path) {
-                    let header = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(header.as_bytes()).await;
-                    let _ = stream.write_all(body).await;
-                } else {
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                }
-            });
-        }
-    });
-    Ok((base_url, handle))
+    TestHttpServer::serve_handler(move |req| match routes.get(&req.target) {
+        Some(body) => TestResponse::status(200, "OK", body.clone()),
+        None => TestResponse::status(404, "Not Found", Vec::new()),
+    })
+    .await
 }
 
 #[tokio::test]
@@ -313,9 +279,7 @@ async fn resolve_source_records_verified_authentic_or_origin_integrity_and_fails
     use std::collections::BTreeMap;
 
     use aos_package_maintenance::identity::{ComponentId, SourceSlotId, UnitId};
-    use aos_package_maintenance::inventory::{
-        HashMode, ManifestSignatureFormat, SourceFetcher,
-    };
+    use aos_package_maintenance::inventory::{HashMode, ManifestSignatureFormat, SourceFetcher};
     use aos_package_maintenance::plan::{SourceIntent, SourceVerificationIntent};
     use aos_package_maintenance::run::SourceAssuranceOutcome;
     use ed25519_dalek::{Signer as _, SigningKey};
@@ -351,7 +315,8 @@ async fn resolve_source_records_verified_authentic_or_origin_integrity_and_fails
             manifest_sshsig.into_bytes(),
         ),
     ]);
-    let (base, server) = spawn_static_http_server(routes).await?;
+    let server = spawn_static_http_server(routes).await?;
+    let base = server.base_url();
 
     let temp = tempfile::tempdir()?;
     let scratch = temp.path().join("scratch");
@@ -503,6 +468,6 @@ async fn resolve_source_records_verified_authentic_or_origin_integrity_and_fails
         .is_err()
     );
 
-    server.abort();
+    drop(server);
     Ok(())
 }

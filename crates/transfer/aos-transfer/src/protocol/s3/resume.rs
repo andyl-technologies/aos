@@ -44,7 +44,7 @@ impl ResumeJournal {
             std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))?;
         }
         let identity = serde_json::to_vec(&(namespace, path, size, sha256))?;
-        let key = hex::encode(Sha256::digest(identity));
+        let key = aos_core::digest::sha256_hex(&identity);
         let lock = std::fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -96,7 +96,7 @@ pub(super) fn source_identity(source: &MultipartSource) -> Result<(u64, String)>
         MultipartSource::Bytes(bytes) => {
             return Ok((
                 u64::try_from(bytes.len())?,
-                hex::encode(Sha256::digest(bytes)),
+                aos_core::digest::sha256_hex(bytes),
             ));
         }
         MultipartSource::File(path) => std::fs::File::open(path)?,
@@ -136,5 +136,5 @@ pub(super) fn source_identity(source: &MultipartSource) -> Result<(u64, String)>
                 .context("upload size overflow")?;
         }
     }
-    Ok((size, hex::encode(hasher.finalize())))
+    Ok((size, aos_core::digest::encode_hex(&hasher.finalize())))
 }

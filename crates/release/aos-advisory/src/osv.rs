@@ -287,12 +287,9 @@ impl OsvClient {
                 bail!("OSV querybatch returned HTTP {status}");
             }
 
-            let bytes = read_bounded_http_body(
-                response,
-                self.max_batch_response_bytes,
-                "OSV querybatch",
-            )
-            .await?;
+            let bytes =
+                read_bounded_http_body(response, self.max_batch_response_bytes, "OSV querybatch")
+                    .await?;
             let batch: OsvQueryBatchResponse =
                 serde_json::from_slice(&bytes).context("parsing OSV querybatch response")?;
 
@@ -460,87 +457,41 @@ pub(crate) async fn read_bounded_http_body(
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-    use tokio::net::TcpListener;
+    use aos_http::test_server::{TestHttpServer, TestResponse};
 
     use super::*;
 
-    async fn read_http_request_body(stream: &mut tokio::net::TcpStream) -> Vec<u8> {
-        let mut buffer = Vec::new();
-        let mut temp = [0_u8; 4096];
-        let header_end = loop {
-            let n = stream.read(&mut temp).await.unwrap();
-            assert!(n > 0, "unexpected EOF while reading HTTP headers");
-            buffer.extend_from_slice(&temp[..n]);
-            if let Some(pos) = buffer.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-
-        let headers = std::str::from_utf8(&buffer[..header_end]).unwrap();
-        let content_length = headers
-            .lines()
-            .find_map(|line| {
-                let (name, value) = line.split_once(':')?;
-                if name.eq_ignore_ascii_case("content-length") {
-                    value.trim().parse::<usize>().ok()
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(0);
-
-        while buffer.len() < header_end + content_length {
-            let n = stream.read(&mut temp).await.unwrap();
-            assert!(n > 0, "unexpected EOF while reading HTTP body");
-            buffer.extend_from_slice(&temp[..n]);
-        }
-
-        buffer[header_end..header_end + content_length].to_vec()
-    }
-
     #[tokio::test]
     async fn query_batch_splits_above_1000_queries_and_reassembles_in_order() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
         let observed_chunk_sizes = Arc::new(Mutex::new(Vec::<usize>::new()));
         let recorded = Arc::clone(&observed_chunk_sizes);
 
-        let server = tokio::spawn(async move {
-            for _ in 0..3 {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let body = read_http_request_body(&mut stream).await;
-                let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
-                let queries = parsed["queries"].as_array().unwrap();
-                assert!(
-                    queries.len() <= OSV_BATCH_CHUNK_SIZE,
-                    "chunk exceeded OSV 1,000-query limit: {}",
-                    queries.len()
-                );
-                recorded.lock().unwrap().push(queries.len());
+        let server = TestHttpServer::serve_handler(move |req| {
+            let parsed: serde_json::Value = req.body_json().unwrap();
+            let queries = parsed["queries"].as_array().unwrap();
+            assert!(
+                queries.len() <= OSV_BATCH_CHUNK_SIZE,
+                "chunk exceeded OSV 1,000-query limit: {}",
+                queries.len()
+            );
+            recorded.lock().unwrap().push(queries.len());
 
-                let results: Vec<serde_json::Value> = queries
-                    .iter()
-                    .map(|q| {
-                        let name = q["package"]["name"].as_str().unwrap();
-                        if matches!(name, "pkg-0" | "pkg-999" | "pkg-1000" | "pkg-2049") {
-                            serde_json::json!({ "vulns": [{ "id": format!("OSV-{name}") }] })
-                        } else {
-                            serde_json::json!({ "vulns": [] })
-                        }
-                    })
-                    .collect();
+            let results: Vec<serde_json::Value> = queries
+                .iter()
+                .map(|q| {
+                    let name = q["package"]["name"].as_str().unwrap();
+                    if matches!(name, "pkg-0" | "pkg-999" | "pkg-1000" | "pkg-2049") {
+                        serde_json::json!({ "vulns": [{ "id": format!("OSV-{name}") }] })
+                    } else {
+                        serde_json::json!({ "vulns": [] })
+                    }
+                })
+                .collect();
 
-                let response_body =
-                    serde_json::to_vec(&serde_json::json!({ "results": results })).unwrap();
-                let headers = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    response_body.len()
-                );
-                stream.write_all(headers.as_bytes()).await.unwrap();
-                stream.write_all(&response_body).await.unwrap();
-            }
-        });
+            TestResponse::json(200, &serde_json::json!({ "results": results })).unwrap()
+        })
+        .await
+        .unwrap();
 
         let queries: Vec<OsvQueryItem> = (0..2050)
             .map(|i| {
@@ -553,11 +504,10 @@ mod tests {
             .collect();
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let base_url = Url::parse(&format!("http://{address}")).unwrap();
+        let base_url = Url::parse(&server.base_url()).unwrap();
         let osv = OsvClient::new(http, base_url);
 
         let slots = osv.query_batch(&queries).await.unwrap();
-        server.await.unwrap();
 
         assert_eq!(*observed_chunk_sizes.lock().unwrap(), vec![1000, 1000, 50]);
         assert_eq!(slots.len(), 2050);
@@ -580,23 +530,16 @@ mod tests {
 
     #[tokio::test]
     async fn query_batch_rejects_mismatched_result_count() {
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = listener.accept().await.unwrap();
-            let _ = read_http_request_body(&mut stream).await;
-            let body = br#"{"results":[{"vulns":[]}]}"#;
-            let headers = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                body.len()
-            );
-            stream.write_all(headers.as_bytes()).await.unwrap();
-            stream.write_all(body).await.unwrap();
-        });
+        let (server, captured) = TestHttpServer::serve_sequence([TestResponse::json(
+            200,
+            &serde_json::json!({ "results": [{ "vulns": [] }] }),
+        )
+        .unwrap()])
+        .await
+        .unwrap();
 
         let http = reqwest::Client::builder().no_proxy().build().unwrap();
-        let base_url = Url::parse(&format!("http://{address}")).unwrap();
+        let base_url = Url::parse(&server.base_url()).unwrap();
         let osv = OsvClient::new(http, base_url);
 
         let queries = vec![
@@ -604,7 +547,7 @@ mod tests {
             OsvQueryItem::by_purl("pkg:cargo/b@1.0.0"),
         ];
         let error = osv.query_batch(&queries).await.unwrap_err();
-        server.await.unwrap();
+        captured.await.unwrap();
         assert!(
             error.to_string().contains("returned 1 results for 2"),
             "{error:#}"
