@@ -13,14 +13,12 @@ use crate::inventory::RepositoryCoordinates;
 use super::github::github_repository;
 
 pub(super) fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
-        .args(["config", "--get", key])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .with_context(|| format!("reading git config {key}"))?;
+    let output = aos_proc::run_noninteractive_git_bounded(
+        root,
+        &["config", "--get", key],
+        &aos_proc::CommandLimits::new(),
+    )
+    .with_context(|| format!("reading git config {key}"))?;
     match output.status.code() {
         Some(0) => {
             let value = String::from_utf8(output.stdout)
@@ -36,17 +34,28 @@ pub(super) fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
     }
 }
 
+pub(super) async fn run_bounded_git_async(
+    command: Command,
+    context: impl Into<String>,
+) -> Result<aos_proc::CommandOutput> {
+    let context = context.into();
+    tokio::task::spawn_blocking(move || {
+        aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
+    })
+    .await
+    .with_context(|| format!("joining bounded Git worker while {context}"))?
+    .with_context(|| context)
+}
+
 pub(super) async fn verify_candidate(
     run: &PackageUpdateRunV1,
     draft: &PullRequestDraft,
     _token_environment: &str,
 ) -> Result<()> {
     let root = Path::new(&run.worktree);
-    let output = tokio::process::Command::from(sanitized_git(root)?)
-        .args(["status", "--porcelain=v2", "-z"])
-        .output()
-        .await
-        .context("checking candidate worktree cleanliness")?;
+    let mut command = sanitized_git(root)?;
+    command.args(["status", "--porcelain=v2", "-z"]);
+    let output = run_bounded_git_async(command, "checking candidate worktree cleanliness").await?;
     if !output.status.success() || !output.stdout.is_empty() {
         bail!("candidate worktree is not clean");
     }
@@ -65,20 +74,14 @@ pub(super) async fn remote_head(
 ) -> Result<Option<String>> {
     validate_ref_component(branch, "source branch")?;
     let reference = format!("refs/heads/{branch}");
-    let output = tokio::process::Command::from(authenticated_git(
-        &coordinates.root,
-        &coordinates.canonical_remote,
-        token,
-    )?)
-    .args([
+    let mut command = authenticated_git(&coordinates.root, &coordinates.canonical_remote, token)?;
+    command.args([
         "ls-remote",
         "--heads",
         &coordinates.canonical_remote,
         &reference,
-    ])
-    .output()
-    .await
-    .context("querying exact remote branch")?;
+    ]);
+    let output = run_bounded_git_async(command, "querying exact remote branch").await?;
     if !output.status.success() {
         bail!(
             "Git could not query the exact remote branch: {}",
@@ -117,11 +120,10 @@ pub(super) fn sanitized_git_stderr(stderr: &[u8], secret: Option<&str>) -> Strin
 }
 
 async fn git_text_without(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = tokio::process::Command::from(sanitized_git(root)?)
-        .args(arguments)
-        .output()
-        .await
-        .with_context(|| format!("running git {}", arguments.join(" ")))?;
+    let mut command = sanitized_git(root)?;
+    command.args(arguments);
+    let context = format!("running git {}", arguments.join(" "));
+    let output = run_bounded_git_async(command, context).await?;
     if !output.status.success() {
         bail!("Git command failed: git {}", arguments.join(" "));
     }

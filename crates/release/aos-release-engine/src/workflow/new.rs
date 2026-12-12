@@ -405,30 +405,37 @@ pub(super) async fn prepare(
             .clone()
             .unwrap_or_else(|| config.work_root.join(&release_id)),
     )?;
-    if work.plan().exists() {
+    if tokio::fs::try_exists(work.plan()).await? {
         bail!(
             "{} already holds a frozen plan; to change anything, start a new release",
             work.root().display()
         );
     }
-    if work.index_path().exists() && work.read_index()?.release_id != release_id {
+    if tokio::fs::try_exists(work.index_path()).await?
+        && work.read_index()?.release_id != release_id
+    {
         bail!("{} belongs to another release", work.root().display());
     }
-    std::fs::create_dir_all(work.root())?;
+    tokio::fs::create_dir_all(work.root()).await?;
 
-    let authorization = capture::control_file(
-        &config.contributor_authorization,
-        "contributor-authorization summary",
-    )?;
-    write_or_match(&work.contributor_authorization(), &authorization)?;
+    let authorization_path = config.contributor_authorization.clone();
+    let authorization = tokio::task::spawn_blocking(move || {
+        capture::control_file(&authorization_path, "contributor-authorization summary")
+    })
+    .await
+    .context("joining contributor-authorization reader worker")??;
+    write_or_match(&work.contributor_authorization(), &authorization).await?;
 
     let contract = live.contract(&config.registry, &work.contract()).await?;
     live.verify_surfaces(config).await?;
     let base = registry_base(args, config, live).await?;
-    let images: Vec<ImagePlan> = canonical::from_slice(
-        &capture::control_file(&args.images, "image decisions")?,
-        "image decisions",
-    )?;
+    let images_path = args.images.clone();
+    let images: Vec<ImagePlan> = tokio::task::spawn_blocking(move || -> Result<Vec<ImagePlan>> {
+        let bytes = capture::control_file(&images_path, "image decisions")?;
+        canonical::from_slice(&bytes, "image decisions")
+    })
+    .await
+    .context("joining image decisions reader worker")??;
     let inputs = RequestInputs {
         version: args.version.clone(),
         release_id: release_id.clone(),
@@ -439,9 +446,14 @@ pub(super) async fn prepare(
         images,
     };
     let request = assemble_request(config, &contract, &inputs, &authorization)?;
-    write_or_match(&work.request(), &canonical::to_vec(&request)?)?;
+    write_or_match(&work.request(), &canonical::to_vec(&request)?).await?;
 
-    let config_bytes = capture::control_file(config_path, "maintainer configuration")?;
+    let config_path_owned = config_path.to_path_buf();
+    let config_bytes = tokio::task::spawn_blocking(move || {
+        capture::control_file(&config_path_owned, "maintainer configuration")
+    })
+    .await
+    .context("joining maintainer configuration reader worker")??;
     let summary = summary(&request, &contract, args.override_dir.as_deref())?;
     Ok(Prepared {
         work,
@@ -786,17 +798,23 @@ pub(super) fn predecessor(
 ///
 /// A resumed `new` may find its own earlier outputs; anything different
 /// means live state moved and the operator must start over.
-fn write_or_match(path: &Path, bytes: &[u8]) -> Result<()> {
-    if path.exists() {
-        if capture::control_file(path, "work file")? != bytes {
-            bail!(
-                "{} already exists with different content; remove the unfinished work directory",
-                path.display()
-            );
+async fn write_or_match(path: &Path, bytes: &[u8]) -> Result<()> {
+    let path = path.to_path_buf();
+    let bytes = bytes.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if path.exists() {
+            if capture::control_file(&path, "work file")? != bytes {
+                bail!(
+                    "{} already exists with different content; remove the unfinished work directory",
+                    path.display()
+                );
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
-    workdir::write_new_file(path, bytes)
+        workdir::write_new_file(&path, &bytes)
+    })
+    .await
+    .context("joining work file writer worker")?
 }
 
 #[cfg(test)]

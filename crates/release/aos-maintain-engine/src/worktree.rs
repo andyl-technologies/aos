@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
@@ -133,15 +133,12 @@ fn create(root: &Path, destination: &Path, branch: &str, commit: &str) -> Result
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).context("creating managed worktree parent")?;
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let mut command = aos_proc::noninteractive_git(root);
+    command
         .args(["worktree", "add", "-b", branch])
         .arg(destination)
-        .arg(commit)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .arg(commit);
+    let output = aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
         .context("creating isolated maintenance worktree")?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
@@ -351,6 +348,7 @@ fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::process::Command;
 
     use super::*;
 

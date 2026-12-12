@@ -1,0 +1,374 @@
+//! Release-wide leaf invocations (build, image/registry/cache finalization, assembly, verification).
+
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, bail};
+use aos_release_format::digest::Sha256Digest;
+use aos_release_format::platform::{MatrixCell, Platform};
+use aos_release_format::signing::SignerRole;
+use serde::Serialize;
+
+use crate::options::{
+    ReleaseAssembleArgs, ReleaseBuildArgs, ReleaseFinalizeArgs, ReleaseFinalizeCacheArgs,
+    ReleaseFinalizeImageArgs, ReleaseFinalizeRegistryArgs, ReleasePrepareRegistryArgs,
+    ReleaseVerifyArgs,
+};
+use crate::workflow::{keys, sign, workdir};
+use crate::{
+    assemble, build, capture, finalize, finalize_cache, finalize_image, finalize_registry, verify,
+};
+
+use super::{Driver, now, unix_seconds};
+
+/// Cache priority written into `nix-cache-info`.
+const CACHE_PRIORITY: u32 = 40;
+
+/// Bound on one image finalization signer operation.
+const IMAGE_SIGNER_TIMEOUT_SECONDS: u64 = 300;
+
+/// Schema of the operator's recorded transaction acceptance.
+const TRANSACTION_ACCEPTANCE: &str = "aos.release.transaction-acceptance/v1";
+
+/// Schema of the driver's offline verification record.
+const WORK_VERIFICATION: &str = "aos.release.work-verification/v1";
+
+impl Driver<'_> {
+    pub(super) fn build(&self) -> Result<()> {
+        let work = &self.session.work;
+        build::run(
+            &ReleaseBuildArgs {
+                plan: work.plan(),
+                output: work.build(),
+                started_at: now(),
+            },
+            self.nix()?,
+            self.printer,
+        )
+    }
+
+    pub(super) async fn finalize_image(
+        &self,
+        system_variant: &str,
+        platform: Platform,
+    ) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let output = work.image_work(platform, system_variant);
+        if let Some(parent) = output.parent() {
+            tokio::fs::create_dir_all(parent).await?;
+        }
+        let signer_keys = [
+            ("secure-boot-db", SignerRole::SecureBootDb),
+            ("kernel-module", SignerRole::KernelModule),
+            ("pcr-policy", SignerRole::PcrPolicy),
+        ]
+        .into_iter()
+        .map(|(name, role)| Ok(format!("{name}={}", keys::single(config, role)?.key_id)))
+        .collect::<Result<Vec<_>>>()?;
+        finalize_image::run(
+            &ReleaseFinalizeImageArgs {
+                plan: work.plan(),
+                assembly: self.planned_assembly(system_variant, platform)?,
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_keys,
+                signer_timeout_seconds: IMAGE_SIGNER_TIMEOUT_SECONDS,
+                work: output,
+            },
+            self.nix()?,
+            self.printer,
+        )
+        .await
+    }
+
+    /// Returns the unsigned assembly store path the plan's logical disk names.
+    fn planned_assembly(&self, system_variant: &str, platform: Platform) -> Result<PathBuf> {
+        let image = self
+            .session
+            .plan
+            .images
+            .iter()
+            .find(|image| image.system_variant == system_variant)
+            .with_context(|| format!("the plan has no {system_variant} image"))?;
+        let cell = image
+            .platforms
+            .iter()
+            .find(|cell| cell.platform == platform)
+            .with_context(|| format!("the plan has no {system_variant} {platform} cell"))?;
+        let MatrixCell::Artifact { artifact } = &cell.decision else {
+            bail!("the plan does not authorize a {system_variant} {platform} image");
+        };
+        artifact
+            .artifacts
+            .iter()
+            .find(|planned| planned.id.rsplit('/').next() == Some("logical-disk"))
+            .and_then(|planned| planned.store_path.as_deref())
+            .map(PathBuf::from)
+            .context("the planned image cell lacks its logical-disk assembly store path")
+    }
+
+    pub(super) async fn prepare_registry(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let provenance = keys::single(config, SignerRole::Provenance)?;
+        let registry = keys::single(config, SignerRole::Registry)?;
+        let (container_release, container_signature_input) = self.container_inputs();
+        finalize_registry::prepare(
+            &ReleasePrepareRegistryArgs {
+                plan: work.plan(),
+                build_report: work.build_report(),
+                container_layout: container_release
+                    .as_ref()
+                    .map(|_| work.container().join("layout")),
+                container_repository: None,
+                container_release,
+                container_signature_input,
+                source_registry: work.source_registry(),
+                output: work.registry(),
+                transaction: work.transaction(),
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                provenance_key: keys::spec(&provenance),
+                provenance_verification_identity: provenance.verification_identity,
+                registry_key: keys::spec(&registry),
+                registry_verification_identity: registry.verification_identity,
+                signer_timeout_seconds: config.signer.timeout_seconds,
+            },
+            self.printer,
+        )
+        .await
+    }
+
+    /// Records that the operator accepted the exact generated transaction.
+    pub(super) fn accept_transaction(&self) -> Result<()> {
+        let work = &self.session.work;
+        let transaction = capture::control_file(&work.transaction(), "registry transaction")?;
+        #[derive(Serialize)]
+        struct Acceptance {
+            schema_version: &'static str,
+            transaction_digest: Sha256Digest,
+            accepted_at: String,
+        }
+        workdir::write_new_json(
+            &work.transaction_acceptance(),
+            &Acceptance {
+                schema_version: TRANSACTION_ACCEPTANCE,
+                transaction_digest: Sha256Digest::of_bytes(&transaction),
+                accepted_at: now(),
+            },
+        )?;
+        self.printer
+            .success("Recorded operator acceptance of registry/transaction.json");
+        Ok(())
+    }
+
+    pub(super) async fn finalize_registry(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let registry = keys::single(config, SignerRole::Registry)?;
+        let (container_release, container_signature_input) = self.container_inputs();
+        finalize_registry::finalize(
+            &ReleaseFinalizeRegistryArgs {
+                plan: work.plan(),
+                build_report: work.build_report(),
+                transaction: work.transaction(),
+                prepared_registry: work.registry(),
+                container_release,
+                container_signature_input,
+                result: work.registry_result(),
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                registry_key: keys::spec(&registry),
+                registry_verification_identity: registry.verification_identity,
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                git_name: config.git.name.clone(),
+                git_email: config.git.email.clone(),
+                git_unix_seconds: unix_seconds()?,
+                git_offset_minutes: 0,
+            },
+            self.printer,
+        )
+        .await
+    }
+
+    /// Returns the container sidecar inputs when the operator supplied a bundle.
+    fn container_inputs(&self) -> (Option<PathBuf>, Option<PathBuf>) {
+        let container = self.session.work.container();
+        if container.is_dir() {
+            (
+                Some(container.join("container-release.json")),
+                Some(container.join("signature-input.json")),
+            )
+        } else {
+            (None, None)
+        }
+    }
+
+    pub(super) async fn finalize_cache(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let cache = keys::single(config, SignerRole::Cache)?;
+        finalize_cache::run(
+            &ReleaseFinalizeCacheArgs {
+                plan: work.plan(),
+                build_report: work.build_report(),
+                registry: work.registry(),
+                cache_key: keys::spec(&cache),
+                verification_identity: cache.verification_identity,
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                priority: CACHE_PRIORITY,
+                jobs: None,
+                output: work.cache(),
+            },
+            self.printer,
+        )
+        .await
+    }
+
+    pub(super) fn assemble(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let image_sets = self
+            .session
+            .plan
+            .images
+            .iter()
+            .flat_map(|image| {
+                image
+                    .platforms
+                    .iter()
+                    .filter(|cell| matches!(cell.decision, MatrixCell::Artifact { .. }))
+                    .map(|cell| {
+                        work.image_work(cell.platform, &image.system_variant)
+                            .join("finalized")
+                    })
+            })
+            .collect();
+        let container = work.container();
+        assemble::run(
+            &ReleaseAssembleArgs {
+                plan: work.plan(),
+                build_report: work.build_report(),
+                sbom: work.sbom(),
+                contributor_authorization: work.contributor_authorization(),
+                advisory_disposition: work.advisory_disposition(),
+                cache: work.cache(),
+                cache_key: keys::spec(&keys::single(config, SignerRole::Cache)?),
+                registry: work.registry(),
+                registry_result: work.registry_result(),
+                image_sets,
+                container: container.is_dir().then_some(container),
+                completed_at: now(),
+                output: work.assembled(),
+            },
+            self.nix()?,
+            self.printer,
+        )
+    }
+
+    /// Prepares a canonical manifest threshold signing request under `finalized/signing/`.
+    pub(in super::super) async fn prepare_finalize_signing(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        finalize::run(
+            &ReleaseFinalizeArgs {
+                plan: work.plan(),
+                payload: work.assembled().join("payload"),
+                manifest_payload: work.assembled().join("release-manifest-payload.json"),
+                journal: work.build_journal(),
+                signing_keys: Vec::new(),
+                verification_identities: Vec::new(),
+                prepare_only: true,
+                signature_shares: Vec::new(),
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                recorded_at: now(),
+                output: work.finalized_signing_request(),
+            },
+            self.printer,
+        )
+        .await
+    }
+
+    pub(super) async fn finalize(&self) -> Result<()> {
+        let config = &self.session.config;
+        let work = &self.session.work;
+        let has_signing_request = tokio::fs::metadata(work.finalized_signing_request())
+            .await
+            .is_ok_and(|metadata| metadata.is_file());
+        let (signers, signature_shares) = if has_signing_request {
+            let tally = sign::observe_request_dir(
+                config,
+                &work.finalized_signing(),
+                aos_release_format::multiparty::ThresholdArtifactKind::ReleaseManifest,
+            )?
+            .context("missing prepared manifest signing request")?;
+            let signers = config.role_keys(SignerRole::ReleaseEvidence)?.keys;
+            let shares = tally
+                .verified_shares
+                .into_iter()
+                .map(|(_, path)| path)
+                .collect();
+            (signers, shares)
+        } else {
+            (
+                keys::threshold(config, SignerRole::ReleaseEvidence)?,
+                Vec::new(),
+            )
+        };
+
+        finalize::run(
+            &ReleaseFinalizeArgs {
+                plan: work.plan(),
+                payload: work.assembled().join("payload"),
+                manifest_payload: work.assembled().join("release-manifest-payload.json"),
+                journal: work.build_journal(),
+                signing_keys: signers.iter().map(keys::spec).collect(),
+                verification_identities: signers
+                    .iter()
+                    .map(|key| format!("{}={}", key.key_id, key.verification_identity))
+                    .collect(),
+                prepare_only: false,
+                signature_shares,
+                signer_executable: config.signer.executable.clone(),
+                signer_config: config.signer.config.clone(),
+                signer_timeout_seconds: config.signer.timeout_seconds,
+                recorded_at: now(),
+                output: work.finalized(),
+            },
+            self.printer,
+        )
+        .await
+    }
+
+    /// Verifies the finalized bundle offline and records the verification.
+    pub(super) fn verify(&self) -> Result<()> {
+        let work = &self.session.work;
+        let finalized_journal_digest = verify::run_with_journal_digest(
+            &ReleaseVerifyArgs {
+                bundle: work.bundle(),
+                trusted_keys: keys::trusted(&self.session.config)?,
+                journal: Some(work.finalized_journal()),
+            },
+            self.printer,
+        )?
+        .context("bundle verification did not return a finalized journal digest")?;
+        #[derive(Serialize)]
+        struct Verification {
+            schema_version: &'static str,
+            finalized_journal_digest: Sha256Digest,
+            verified_at: String,
+        }
+        workdir::write_new_json(
+            &work.verification(),
+            &Verification {
+                schema_version: WORK_VERIFICATION,
+                finalized_journal_digest,
+                verified_at: now(),
+            },
+        )
+    }
+}

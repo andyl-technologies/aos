@@ -10,13 +10,17 @@ use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_core::Sha256Digest;
 use aos_package_maintenance::MAINTENANCE_CLI_V2;
+use aos_package_maintenance::envelope::InventoryEnvelopeV1;
+use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::presentation::{
     CommandCompletion, CommandData, CommandDisposition, DiagnosticSeverity, EffectClass,
     MaintainCommandResult, NextAction, PrimaryValue,
 };
-use aos_package_maintenance::workflow::{ActorClass, TaskStatus};
+use aos_package_maintenance::run::PackageUpdateRunV1;
+use aos_package_maintenance::workflow::{ActorClass, GateOutcome, TaskStatus};
 
-use crate::options::{Cli, MaintainArgs};
+use crate::inventory::RepositoryCoordinates;
+use crate::options::{Cli, MaintainArgs, MaintainRunArgs, MaintainRunUntil};
 
 use super::super::plan_cmd::{missing_plan_input, plan_command};
 use super::super::render::{run_state_name, run_until_name};
@@ -25,6 +29,27 @@ use super::super::{
     run_view_completion, state, worktree,
 };
 use super::{confirm_or_preview, execute_gates_with_journal, stopped_run_completion};
+
+enum StepOutcome<T> {
+    Continue(T),
+    Stop(Box<CommandCompletion>),
+}
+
+impl<T> StepOutcome<T> {
+    fn stop(completion: CommandCompletion) -> Self {
+        Self::Stop(Box::new(completion))
+    }
+}
+
+struct RunContext<'a> {
+    cli: &'a Cli,
+    args: &'a MaintainArgs,
+    command: &'a MaintainRunArgs,
+    store: &'a state::StateStore,
+    confinement: &'a dyn crate::confinement::ConfinementProvider,
+    printer: &'a Printer,
+    stream: &'a JsonlStream,
+}
 
 pub(crate) async fn resume_command(
     cli: &Cli,
@@ -81,7 +106,7 @@ pub(crate) async fn resume_command(
 pub(crate) async fn run_command(
     cli: &Cli,
     args: &MaintainArgs,
-    command: &crate::options::MaintainRunArgs,
+    command: &MaintainRunArgs,
     confinement: &dyn crate::confinement::ConfinementProvider,
     printer: &Printer,
     stream: &JsonlStream,
@@ -89,42 +114,10 @@ pub(crate) async fn run_command(
     let directory = std::env::current_dir().context("resolving current directory")?;
     let coordinates = inventory::repository_coordinates(&directory)?;
     let store = state::StateStore::open(args.state_dir.as_deref(), &coordinates)?;
-    let plan = if let Some(plan_id) = &command.plan {
-        match store.read_plan(plan_id)? {
-            Some(plan) => plan,
-            None => {
-                return completion(
-                    "run",
-                    CommandDisposition::InvalidInvocation,
-                    CommandData::default(),
-                    vec![diagnostic(
-                        "maintain.plan-not-found",
-                        DiagnosticSeverity::Error,
-                        "The requested immutable plan does not exist in this clone's state",
-                    )],
-                    Vec::new(),
-                    Vec::new(),
-                );
-            }
-        }
-    } else {
-        let planned = plan_command(
-            args,
-            &crate::options::MaintainPlanArgs {
-                unit: command.unit.clone(),
-                campaign: command.campaign.clone(),
-                target: None,
-                component: Vec::new(),
-                expedite: false,
-                reason: None,
-            },
-        )?;
-        let Some(plan) = planned.result.data.plan.clone() else {
-            let mut result = planned.result;
-            result.command = "run".to_string();
-            return CommandCompletion::new(result);
-        };
-        plan
+
+    let plan = match resolve_run_plan(args, command, &store)? {
+        StepOutcome::Continue(plan) => plan,
+        StepOutcome::Stop(stopped) => return Ok(*stopped),
     };
     let _operation_lease = store.acquire_operation_lease(plan.plan_id.as_str())?;
 
@@ -133,10 +126,116 @@ pub(crate) async fn run_command(
         .list_runs()?
         .into_iter()
         .find(|run| run.plan_id == plan.plan_id);
-    let plan_has_run = existing_run.is_some();
+    if let Some(stopped) = confirm_and_check_plan_freshness(
+        cli,
+        args,
+        command,
+        printer,
+        &plan,
+        existing_run.is_some(),
+        now,
+    )? {
+        return Ok(stopped);
+    }
+
+    let envelope = match load_verified_plan_inventory(&store, existing_run.as_ref(), &plan)? {
+        StepOutcome::Continue(envelope) => envelope,
+        StepOutcome::Stop(stopped) => return Ok(*stopped),
+    };
+
+    let ctx = RunContext {
+        cli,
+        args,
+        command,
+        store: &store,
+        confinement,
+        printer,
+        stream,
+    };
+
+    let mut run =
+        match prepare_run_worktree(&ctx, &coordinates, &plan, &envelope, existing_run.as_ref())? {
+            StepOutcome::Continue(run) => run,
+            StepOutcome::Stop(stopped) => return Ok(*stopped),
+        };
+
+    let mut values = BTreeMap::from([
+        ("branch".to_string(), run.branch.clone()),
+        ("worktree".to_string(), run.worktree.clone()),
+        ("repositoryState".to_string(), "clean".to_string()),
+    ]);
+
+    if command.until != MaintainRunUntil::WorktreeReady
+        && let Some(stopped) =
+            materialize_run_candidate(&ctx, &plan, &envelope, &mut run, &mut values).await?
+    {
+        return Ok(stopped);
+    }
+
+    if command.until == MaintainRunUntil::QuickGated
+        && let Some(stopped) = run_quick_gates(&ctx, &plan, &envelope, &mut run, &mut values)?
+    {
+        return Ok(stopped);
+    }
+
+    build_run_success_completion(plan, run, values, command.until)
+}
+
+fn resolve_run_plan(
+    args: &MaintainArgs,
+    command: &MaintainRunArgs,
+    store: &state::StateStore,
+) -> Result<StepOutcome<PackageUpdatePlanV1>> {
+    if let Some(plan_id) = &command.plan {
+        return match store.read_plan(plan_id)? {
+            Some(plan) => Ok(StepOutcome::Continue(plan)),
+            None => Ok(StepOutcome::stop(completion(
+                "run",
+                CommandDisposition::InvalidInvocation,
+                CommandData::default(),
+                vec![diagnostic(
+                    "maintain.plan-not-found",
+                    DiagnosticSeverity::Error,
+                    "The requested immutable plan does not exist in this clone's state",
+                )],
+                Vec::new(),
+                Vec::new(),
+            )?)),
+        };
+    }
+
+    let planned = plan_command(
+        args,
+        &crate::options::MaintainPlanArgs {
+            unit: command.unit.clone(),
+            campaign: command.campaign.clone(),
+            target: None,
+            component: Vec::new(),
+            expedite: false,
+            reason: None,
+        },
+    )?;
+    let Some(plan) = planned.result.data.plan.clone() else {
+        let mut result = planned.result;
+        result.command = "run".to_string();
+        return Ok(StepOutcome::stop(CommandCompletion::new(result)?));
+    };
+    Ok(StepOutcome::Continue(plan))
+}
+
+fn confirm_and_check_plan_freshness(
+    cli: &Cli,
+    args: &MaintainArgs,
+    command: &MaintainRunArgs,
+    printer: &Printer,
+    plan: &PackageUpdatePlanV1,
+    plan_has_run: bool,
+    now: u64,
+) -> Result<Option<CommandCompletion>> {
     let plan_digest =
-        Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, &plan)?;
+        Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, plan)?;
     let plan_digest_text = plan_digest.to_string();
+
     if !plan_has_run && command.confirm_plan.as_deref() != Some(plan_digest_text.as_str()) {
         let preview = completion(
             "run",
@@ -180,9 +279,10 @@ pub(crate) async fn run_command(
             "executing immutable update plan",
             preview,
         )? {
-            return Ok(stopped);
+            return Ok(Some(stopped));
         }
     }
+
     if now >= plan.expires_at_unix && !plan_has_run {
         let mut argv = vec![
             "aos".to_string(),
@@ -194,7 +294,7 @@ pub(crate) async fn run_command(
         } else if let Ok(unit) = plan.single_unit() {
             argv.push(unit.unit_id.to_string());
         }
-        return completion(
+        return Ok(Some(completion(
             "run",
             CommandDisposition::Stale,
             CommandData::default(),
@@ -212,14 +312,26 @@ pub(crate) async fn run_command(
                 effect_class: EffectClass::ReadOnly,
                 bound_context: Some(plan.plan_id.to_string()),
             }],
-        );
+        )?));
     }
 
+    Ok(None)
+}
+
+fn load_verified_plan_inventory(
+    store: &state::StateStore,
+    existing_run: Option<&PackageUpdateRunV1>,
+    plan: &PackageUpdatePlanV1,
+) -> Result<StepOutcome<InventoryEnvelopeV1>> {
     let Some(envelope) =
-        store.read_plan_inventory(existing_run.as_ref().map(|run| run.run_id.as_str()), &plan)?
+        store.read_plan_inventory(existing_run.map(|run| run.run_id.as_str()), plan)?
     else {
-        return missing_plan_input("inventory", CommandDisposition::Stale);
+        return Ok(StepOutcome::stop(missing_plan_input(
+            "inventory",
+            CommandDisposition::Stale,
+        )?));
     };
+
     let envelope_digest = Sha256Digest::of_canonical(
         aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
         &envelope,
@@ -229,7 +341,7 @@ pub(crate) async fn run_command(
         || !envelope.controller.is_compatible_with(&plan.controller)
         || !current_controller.is_compatible_with(&plan.controller)
     {
-        return completion(
+        return Ok(StepOutcome::stop(completion(
             "run",
             CommandDisposition::Stale,
             CommandData::default(),
@@ -240,27 +352,38 @@ pub(crate) async fn run_command(
             )],
             Vec::new(),
             Vec::new(),
-        );
+        )?));
     }
 
-    stream.emit(
+    Ok(StepOutcome::Continue(envelope))
+}
+
+fn prepare_run_worktree(
+    ctx: &RunContext<'_>,
+    coordinates: &RepositoryCoordinates,
+    plan: &PackageUpdatePlanV1,
+    envelope: &InventoryEnvelopeV1,
+    existing_run: Option<&PackageUpdateRunV1>,
+) -> Result<StepOutcome<PackageUpdateRunV1>> {
+    ctx.stream.emit(
         "worktree",
-        existing_run.as_ref().map(|run| &run.run_id),
+        existing_run.map(|run| &run.run_id),
         TaskStatus::Running,
         "Preparing isolated maintenance worktree",
         None,
         None,
     )?;
-    let mut run = match worktree::ensure(
-        &store,
+
+    match worktree::ensure(
+        ctx.store,
         &coordinates.root,
-        &plan,
-        &envelope,
-        command.worktree.as_deref(),
-        args.branch_prefix.as_deref(),
+        plan,
+        envelope,
+        ctx.command.worktree.as_deref(),
+        ctx.args.branch_prefix.as_deref(),
     ) {
         Ok(run) => {
-            stream.emit(
+            ctx.stream.emit(
                 "worktree",
                 Some(&run.run_id),
                 TaskStatus::Completed,
@@ -268,146 +391,162 @@ pub(crate) async fn run_command(
                 None,
                 None,
             )?;
-            run
+            Ok(StepOutcome::Continue(run))
         }
+        Err(error) => Ok(StepOutcome::stop(completion(
+            "run",
+            CommandDisposition::ActionRequired,
+            CommandData::default(),
+            vec![diagnostic(
+                "maintain.worktree-reconciliation-required",
+                DiagnosticSeverity::Error,
+                &format!("{error:#}"),
+            )],
+            Vec::new(),
+            Vec::new(),
+        )?)),
+    }
+}
+
+async fn materialize_run_candidate(
+    ctx: &RunContext<'_>,
+    plan: &PackageUpdatePlanV1,
+    envelope: &InventoryEnvelopeV1,
+    run: &mut PackageUpdateRunV1,
+    values: &mut BTreeMap<String, String>,
+) -> Result<Option<CommandCompletion>> {
+    let request =
+        Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, plan)?;
+    let intent = ctx.store.effect_intent(
+        run,
+        "materialize-candidate",
+        ActorClass::Controller,
+        request,
+    )?;
+
+    let materialized = materialize::execute(
+        &materialize::MaterializeContext {
+            store: ctx.store,
+            plan,
+            confinement: ctx.confinement,
+            verbose: ctx.cli.verbose,
+            quiet: ctx.cli.quiet,
+            printer: ctx.printer,
+            stream: ctx.stream,
+        },
+        run,
+    )
+    .await;
+
+    let (outcome, output) = match &materialized {
+        Ok(record) => (
+            GateOutcome::Success,
+            Some(Sha256Digest::of_canonical(
+                aos_package_maintenance::PACKAGE_UPDATE_MATERIALIZATION_V1,
+                record,
+            )?),
+        ),
+        Err(_) => (GateOutcome::Failure, None),
+    };
+    ctx.store.effect_result(
+        run,
+        "materialize-candidate",
+        ActorClass::Controller,
+        intent,
+        outcome,
+        output,
+    )?;
+
+    let materialization = match materialized {
+        Ok(record) => record,
         Err(error) => {
-            return completion(
+            return Ok(Some(stopped_run_completion(
                 "run",
                 CommandDisposition::ActionRequired,
-                CommandData::default(),
-                vec![diagnostic(
-                    "maintain.worktree-reconciliation-required",
-                    DiagnosticSeverity::Error,
-                    &format!("{error:#}"),
-                )],
-                Vec::new(),
-                Vec::new(),
-            );
+                envelope.clone(),
+                plan.clone(),
+                run.clone(),
+                "maintain.materialization-blocked",
+                &format!("{error:#}"),
+            )?));
         }
     };
 
-    let mut values = BTreeMap::from([
-        ("branch".to_string(), run.branch.clone()),
-        ("worktree".to_string(), run.worktree.clone()),
-        ("repositoryState".to_string(), "clean".to_string()),
-    ]);
-    if command.until != crate::options::MaintainRunUntil::WorktreeReady {
-        let request =
-            Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, &plan)?;
-        let intent = store.effect_intent(
-            &run,
-            "materialize-candidate",
-            ActorClass::Controller,
-            request,
-        )?;
-        let materialized = materialize::execute(
-            &materialize::MaterializeContext {
-                store: &store,
-                plan: &plan,
-                confinement,
-                verbose: cli.verbose,
-                quiet: cli.quiet,
-                printer,
-                stream,
-            },
-            &mut run,
-        )
-        .await;
-        let (outcome, output) = match &materialized {
-            Ok(record) => (
-                aos_package_maintenance::workflow::GateOutcome::Success,
-                Some(Sha256Digest::of_canonical(
-                    aos_package_maintenance::PACKAGE_UPDATE_MATERIALIZATION_V1,
-                    record,
-                )?),
-            ),
-            Err(_) => (
-                aos_package_maintenance::workflow::GateOutcome::Failure,
-                None,
-            ),
-        };
-        store.effect_result(
-            &run,
-            "materialize-candidate",
-            ActorClass::Controller,
-            intent,
-            outcome,
-            output,
-        )?;
-        let materialization = match materialized {
-            Ok(record) => record,
-            Err(error) => {
-                return stopped_run_completion(
-                    "run",
-                    CommandDisposition::ActionRequired,
-                    envelope,
-                    plan,
-                    run,
-                    "maintain.materialization-blocked",
-                    &format!("{error:#}"),
-                );
-            }
-        };
-        values.insert(
-            "patchDigest".to_string(),
-            materialization.patch_digest.to_string(),
-        );
-        values.insert(
-            "downloadBytes".to_string(),
-            materialization
-                .sources
-                .iter()
-                .map(|source| source.bytes)
-                .sum::<u64>()
-                .to_string(),
-        );
-    }
-
-    if command.until == crate::options::MaintainRunUntil::QuickGated {
-        let gates = match execute_gates_with_journal(
-            &store,
-            &plan,
-            &mut run,
-            confinement,
-            printer,
-            stream,
-            false,
-        ) {
-            Ok(gates) => gates,
-            Err(error) => {
-                return stopped_run_completion(
-                    "run",
-                    CommandDisposition::ActionRequired,
-                    envelope,
-                    plan,
-                    run,
-                    "maintain.quick-gates-blocked",
-                    &format!("{error:#}"),
-                );
-            }
-        };
-        let passed = gates
-            .results
+    values.insert(
+        "patchDigest".to_string(),
+        materialization.patch_digest.to_string(),
+    );
+    values.insert(
+        "downloadBytes".to_string(),
+        materialization
+            .sources
             .iter()
-            .filter(|result| {
-                result.outcome == aos_package_maintenance::workflow::GateOutcome::Success
-            })
-            .count();
-        values.insert("gatesPassed".to_string(), passed.to_string());
-        values.insert("gatesTotal".to_string(), gates.results.len().to_string());
-        if !gates.all_succeeded() {
-            return stopped_run_completion(
+            .map(|source| source.bytes)
+            .sum::<u64>()
+            .to_string(),
+    );
+    Ok(None)
+}
+
+fn run_quick_gates(
+    ctx: &RunContext<'_>,
+    plan: &PackageUpdatePlanV1,
+    envelope: &InventoryEnvelopeV1,
+    run: &mut PackageUpdateRunV1,
+    values: &mut BTreeMap<String, String>,
+) -> Result<Option<CommandCompletion>> {
+    let gates = match execute_gates_with_journal(
+        ctx.store,
+        plan,
+        run,
+        ctx.confinement,
+        ctx.printer,
+        ctx.stream,
+        false,
+    ) {
+        Ok(gates) => gates,
+        Err(error) => {
+            return Ok(Some(stopped_run_completion(
                 "run",
-                CommandDisposition::OperationFailed,
-                envelope,
-                plan,
-                run,
-                "maintain.quick-gate-failed",
-                "One or more planned quick gates failed; retained logs are available for inspection",
-            );
+                CommandDisposition::ActionRequired,
+                envelope.clone(),
+                plan.clone(),
+                run.clone(),
+                "maintain.quick-gates-blocked",
+                &format!("{error:#}"),
+            )?));
         }
+    };
+
+    let passed = gates
+        .results
+        .iter()
+        .filter(|result| result.outcome == GateOutcome::Success)
+        .count();
+    values.insert("gatesPassed".to_string(), passed.to_string());
+    values.insert("gatesTotal".to_string(), gates.results.len().to_string());
+
+    if !gates.all_succeeded() {
+        return Ok(Some(stopped_run_completion(
+            "run",
+            CommandDisposition::OperationFailed,
+            envelope.clone(),
+            plan.clone(),
+            run.clone(),
+            "maintain.quick-gate-failed",
+            "One or more planned quick gates failed; retained logs are available for inspection",
+        )?));
     }
 
+    Ok(None)
+}
+
+fn build_run_success_completion(
+    plan: PackageUpdatePlanV1,
+    run: PackageUpdateRunV1,
+    values: BTreeMap<String, String>,
+    until: MaintainRunUntil,
+) -> Result<CommandCompletion> {
     let plan_digest =
         Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, &plan)?;
     let result = MaintainCommandResult {
@@ -438,7 +577,7 @@ pub(crate) async fn run_command(
             reason: format!(
                 "the run reached {} at the requested {:?} boundary",
                 run_state_name(run.state),
-                command.until
+                until
             ),
             prerequisites: Vec::new(),
             effect_class: EffectClass::ReadOnly,

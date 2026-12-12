@@ -6,7 +6,6 @@
 //! assembly-pinned OpenSSL to verify the PKCS#7 object against only the
 //! captured module certificate.
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context as _, Result, bail};
@@ -32,10 +31,12 @@ pub async fn verify_signed_module(
     openssl: &PinnedTool,
     scratch: &Path,
 ) -> Result<()> {
-    let unsigned_bytes = fs::read(unsigned)
+    let unsigned_bytes = tokio::fs::read(unsigned)
+        .await
         .with_context(|| format!("reading unsigned module {}", unsigned.display()))?;
-    let signed_bytes =
-        fs::read(signed).with_context(|| format!("reading signed module {}", signed.display()))?;
+    let signed_bytes = tokio::fs::read(signed)
+        .await
+        .with_context(|| format!("reading signed module {}", signed.display()))?;
     if !signed_bytes.starts_with(&unsigned_bytes) {
         bail!("module signer changed bytes preceding the appended signature");
     }
@@ -43,7 +44,7 @@ pub async fn verify_signed_module(
 
     let signature_path = scratch.join("module-signature.der");
     let verified_path = scratch.join("verified-module-content");
-    fs::write(&signature_path, pkcs7)?;
+    tokio::fs::write(&signature_path, pkcs7).await?;
     let _ = openssl
         .run(
             [
@@ -66,11 +67,11 @@ pub async fn verify_signed_module(
             0,
         )
         .await?;
-    if fs::read(&verified_path)? != unsigned_bytes {
+    if tokio::fs::read(&verified_path).await? != unsigned_bytes {
         bail!("OpenSSL recovered content differs from the unsigned module");
     }
-    fs::remove_file(signature_path)?;
-    fs::remove_file(verified_path)?;
+    tokio::fs::remove_file(signature_path).await?;
+    tokio::fs::remove_file(verified_path).await?;
     Ok(())
 }
 

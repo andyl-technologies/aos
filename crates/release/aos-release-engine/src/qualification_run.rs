@@ -56,7 +56,7 @@ const MAX_EXECUTOR_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 /// Runs one qualification phase, cleaning up its scratch directory on success
 /// and retaining it with diagnostics on failure.
 pub(super) async fn run(args: &ReleaseQualifyRunArgs, printer: &Printer) -> Result<()> {
-    if args.output.exists() {
+    if tokio::fs::try_exists(&args.output).await? {
         bail!(
             "qualification output already exists: {}",
             args.output.display()
@@ -66,14 +66,22 @@ pub(super) async fn run(args: &ReleaseQualifyRunArgs, printer: &Printer) -> Resu
         .output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
-    let attempt = tempfile::Builder::new()
-        .prefix(".aos-qualification-attempt-")
-        .tempdir_in(parent)?;
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    tokio::fs::create_dir_all(&parent).await?;
+    let attempt = tokio::task::spawn_blocking(move || {
+        tempfile::Builder::new()
+            .prefix(".aos-qualification-attempt-")
+            .tempdir_in(&parent)
+    })
+    .await
+    .context("joining qualification attempt tempdir worker")??;
     match run_attempt(args, printer, attempt.path()).await {
         Ok(()) => {
-            if let Err(error) = attempt.close() {
+            let close_result = tokio::task::spawn_blocking(move || attempt.close())
+                .await
+                .context("joining qualification cleanup worker")?;
+            if let Err(error) = close_result {
                 printer.warning(&format!(
                     "qualification succeeded, but removing temporary attempt directory failed: {error}"
                 ));
@@ -82,7 +90,14 @@ pub(super) async fn run(args: &ReleaseQualifyRunArgs, printer: &Printer) -> Resu
         }
         Err(error) => {
             let retained = attempt.keep();
-            let _ = fs::write(retained.join("failure.txt"), format!("{error:#}\n"));
+            let failure_path = retained.join("failure.txt");
+            if let Err(write_error) = tokio::fs::write(&failure_path, format!("{error:#}\n")).await
+            {
+                eprintln!(
+                    "warning: failed to write qualification failure diagnostics to {}: {write_error}",
+                    failure_path.display()
+                );
+            }
             Err(error.context(format!(
                 "qualification attempt retained at {}",
                 retained.display()
@@ -206,16 +221,17 @@ async fn run_attempt(
     }
 
     if args.prepare_only {
-        persist(&QualificationPersistRequest {
-            output: &args.output,
-            staging: &publication.bytes,
-            report: &report_bytes,
-            executor_reports: &reports,
-            receipt: b"",
-            signed_receipt: b"",
-            signing_response: b"",
-            review_paths: &[],
-        })?;
+        persist_async(OwnedQualificationPersistRequest {
+            output: args.output.clone(),
+            staging: publication.bytes.clone(),
+            report: report_bytes.clone(),
+            executor_reports: reports.clone(),
+            receipt: Vec::new(),
+            signed_receipt: Vec::new(),
+            signing_response: Vec::new(),
+            review_paths: Vec::new(),
+        })
+        .await?;
         printer.success("Collected qualification observations for independent review; no authority signature was requested");
         return Ok(());
     }
@@ -258,16 +274,17 @@ async fn run_attempt(
     let (receipt, signed_receipt, signing_response) =
         sign_receipt(args, plan, destination, receipt).await?;
     let receipt_bytes = canonical::to_vec(&receipt)?;
-    persist(&QualificationPersistRequest {
-        output: &args.output,
-        staging: &publication.bytes,
-        report: &report_bytes,
-        executor_reports: &reports,
-        receipt: &receipt_bytes,
-        signed_receipt: &signed_receipt,
-        signing_response: &signing_response,
-        review_paths: &args.review_receipts,
-    })?;
+    persist_async(OwnedQualificationPersistRequest {
+        output: args.output.clone(),
+        staging: publication.bytes.clone(),
+        report: report_bytes.clone(),
+        executor_reports: reports,
+        receipt: receipt_bytes,
+        signed_receipt,
+        signing_response,
+        review_paths: args.review_receipts.clone(),
+    })
+    .await?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.qualify-run-result/v1",
@@ -378,16 +395,20 @@ async fn collect_observations(
         let identity = identities
             .get(&request.platform)
             .context("missing applicable executor identity")?;
-        let case_name = Sha256Digest::of_bytes(canonical::to_vec(&request)?).hex();
-        fs::write(
+        let request_bytes = canonical::to_vec(&request)?;
+        let case_name = Sha256Digest::of_bytes(&request_bytes).hex();
+        tokio::fs::write(
             attempt.join(format!("{case_name}-request.json")),
-            canonical::to_vec(&request)?,
-        )?;
+            &request_bytes,
+        )
+        .await?;
         let response = invoke_executor(executable, timeout, &request).await?;
-        fs::write(
+        let response_bytes = canonical::to_vec(&response)?;
+        tokio::fs::write(
             attempt.join(format!("{case_name}-response.json")),
-            canonical::to_vec(&response)?,
-        )?;
+            &response_bytes,
+        )
+        .await?;
         verify_executor_response(&request, identity, &response)?;
         let report_bytes = canonical::canonical_json(&response.report)?;
         if reports
@@ -505,8 +526,8 @@ pub(super) async fn invoke_scenario(
     };
 
     if directory != Path::new("/") {
-        fs::write(directory.join("scenario-stdout"), &output.stdout)?;
-        fs::write(directory.join("scenario-stderr"), &output.stderr)?;
+        tokio::fs::write(directory.join("scenario-stdout"), &output.stdout).await?;
+        tokio::fs::write(directory.join("scenario-stderr"), &output.stderr).await?;
     }
     if !output.status.success() {
         bail!(
@@ -672,6 +693,34 @@ fn bounded_timeout(seconds: u64, label: &str) -> Result<Duration> {
         bail!("{label} timeout must be within 1s..=6h");
     }
     Ok(Duration::from_secs(seconds))
+}
+
+struct OwnedQualificationPersistRequest {
+    output: PathBuf,
+    staging: Vec<u8>,
+    report: Vec<u8>,
+    executor_reports: BTreeMap<String, Vec<u8>>,
+    receipt: Vec<u8>,
+    signed_receipt: Vec<u8>,
+    signing_response: Vec<u8>,
+    review_paths: Vec<PathBuf>,
+}
+
+async fn persist_async(request: OwnedQualificationPersistRequest) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        persist(&QualificationPersistRequest {
+            output: &request.output,
+            staging: &request.staging,
+            report: &request.report,
+            executor_reports: &request.executor_reports,
+            receipt: &request.receipt,
+            signed_receipt: &request.signed_receipt,
+            signing_response: &request.signing_response,
+            review_paths: &request.review_paths,
+        })
+    })
+    .await
+    .context("joining qualification persistence worker")?
 }
 
 /// Artifacts persisted atomically for a qualification run or transition.

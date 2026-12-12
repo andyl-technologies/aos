@@ -35,16 +35,21 @@ pub(super) async fn run(
 ) -> Result<()> {
     require_utc(&args.recorded_at)?;
     let has_shares = !args.signature_shares.is_empty();
+    let output_exists = tokio::fs::try_exists(&args.output).await?;
     let install_into_signing_dir = if args.prepare_only {
-        if args.output.exists() {
+        if output_exists {
             bail!(
                 "manifest signing request output already exists: {}",
                 args.output.display()
             );
         }
         false
-    } else if args.output.exists() {
-        if has_shares && is_signing_only_dir(&args.output)? {
+    } else if output_exists {
+        let output_dir = args.output.clone();
+        let signing_only = tokio::task::spawn_blocking(move || is_signing_only_dir(&output_dir))
+            .await
+            .context("joining signing-directory check worker")??;
+        if has_shares && signing_only {
             true
         } else {
             bail!(
@@ -78,23 +83,37 @@ pub(super) async fn run(
     let requirement = release_evidence_policy(&plan)?;
 
     if args.prepare_only {
-        let staging = tempfile::Builder::new()
-            .prefix(".aos-release-finalize-prepare-")
-            .tempdir()?;
-        let staged_bundle = staging.path().join("bundle");
-        let mut captured = capture::stage_payload_tree(&args.payload, &staged_bundle)?;
-        write_new(&staged_bundle.join("release-plan.json"), &plan_bytes)?;
-        captured.push(CapturedFile {
-            path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
-            size_bytes: u64::try_from(plan_bytes.len())?,
-            sha256: plan_digest,
-        });
-        require_manifest_closure(&manifest, &captured)?;
+        let payload_dir = args.payload.clone();
+        let output_path = args.output.clone();
+        let plan_for_prepare = plan.clone();
+        let manifest_for_prepare = manifest.clone();
+        let requirement_for_prepare = requirement.clone();
+        let request = tokio::task::spawn_blocking(move || -> Result<SigningRequestV1> {
+            let staging = tempfile::Builder::new()
+                .prefix(".aos-release-finalize-prepare-")
+                .tempdir()?;
+            let staged_bundle = staging.path().join("bundle");
+            let mut captured = capture::stage_payload_tree(&payload_dir, &staged_bundle)?;
+            write_new(&staged_bundle.join("release-plan.json"), &plan_bytes)?;
+            captured.push(CapturedFile {
+                path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
+                size_bytes: u64::try_from(plan_bytes.len())?,
+                sha256: plan_digest,
+            });
+            require_manifest_closure(&manifest_for_prepare, &captured)?;
 
-        let request =
-            SigningRequestV1::for_manifest(&plan, plan_digest, &manifest_bytes, requirement)?;
+            let request = SigningRequestV1::for_manifest(
+                &plan_for_prepare,
+                plan_digest,
+                &manifest_bytes,
+                &requirement_for_prepare,
+            )?;
+            sign_share::write_new_canonical(&output_path, &request, "manifest signing request")?;
+            Ok(request)
+        })
+        .await
+        .context("joining manifest signing request preparation worker")??;
         let request_digest = request.digest()?;
-        sign_share::write_new_canonical(&args.output, &request, "manifest signing request")?;
 
         if printer.json_if_active(&serde_json::json!({
             "schema_version": "aos.release.signing-request-result/v1",
@@ -126,22 +145,33 @@ pub(super) async fn run(
         .output
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".aos-release-finalize-")
-        .tempdir_in(parent)?;
-    let sealed = temporary.path().join("sealed");
-    fs::create_dir(&sealed)?;
-    let bundle = sealed.join("bundle");
-    let mut captured = capture::stage_payload_tree(&args.payload, &bundle)?;
-    write_new(&bundle.join("release-plan.json"), &plan_bytes)?;
-    captured.push(CapturedFile {
-        path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
-        size_bytes: u64::try_from(plan_bytes.len())?,
-        sha256: plan_digest,
-    });
-    require_manifest_closure(&manifest, &captured)?;
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    tokio::fs::create_dir_all(&parent).await?;
+    let parent_for_stage = parent.clone();
+    let payload_for_stage = args.payload.clone();
+    let manifest_for_stage = manifest.clone();
+    let (temporary, sealed, bundle) = tokio::task::spawn_blocking(
+        move || -> Result<(tempfile::TempDir, std::path::PathBuf, std::path::PathBuf)> {
+            let temporary = tempfile::Builder::new()
+                .prefix(".aos-release-finalize-")
+                .tempdir_in(&parent_for_stage)?;
+            let sealed = temporary.path().join("sealed");
+            fs::create_dir(&sealed)?;
+            let bundle = sealed.join("bundle");
+            let mut captured = capture::stage_payload_tree(&payload_for_stage, &bundle)?;
+            write_new(&bundle.join("release-plan.json"), &plan_bytes)?;
+            captured.push(CapturedFile {
+                path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
+                size_bytes: u64::try_from(plan_bytes.len())?,
+                sha256: plan_digest,
+            });
+            require_manifest_closure(&manifest_for_stage, &captured)?;
+            Ok((temporary, sealed, bundle))
+        },
+    )
+    .await
+    .context("joining bundle staging worker")??;
 
     let payload_digest = Sha256Digest::of_canonical(MANIFEST_DOMAIN, &manifest)?;
     let signatures = if has_shares {
@@ -205,15 +235,6 @@ pub(super) async fn run(
         signatures,
     };
     let envelope_bytes = canonical::to_vec(&envelope)?;
-    write_new(&bundle.join("release-manifest.json"), &envelope_bytes)?;
-
-    let captured_bundle = capture::bundle(&bundle)?;
-    aos_release_format::verify::verify_release(
-        &captured_bundle.plan_bytes,
-        &captured_bundle.manifest_bytes,
-        &captured_bundle.files,
-        &trusted_keys,
-    )?;
     append_finalized_journal(
         &mut journal,
         plan_digest,
@@ -222,36 +243,52 @@ pub(super) async fn run(
         &envelope,
     )?;
     let finalized_journal = encode_journal(&journal)?;
-    write_new(&sealed.join("release-journal.jsonl"), &finalized_journal)?;
+    let output_path = args.output.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let _temporary = temporary;
+        write_new(&bundle.join("release-manifest.json"), &envelope_bytes)?;
 
-    File::open(&bundle)?.sync_all()?;
-    File::open(&sealed)?.sync_all()?;
-    if install_into_signing_dir {
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &bundle,
-            rustix::fs::CWD,
-            args.output.join("bundle"),
-            rustix::fs::RenameFlags::NOREPLACE,
+        let captured_bundle = capture::bundle(&bundle)?;
+        aos_release_format::verify::verify_release(
+            &captured_bundle.plan_bytes,
+            &captured_bundle.manifest_bytes,
+            &captured_bundle.files,
+            &trusted_keys,
         )?;
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            sealed.join("release-journal.jsonl"),
-            rustix::fs::CWD,
-            args.output.join("release-journal.jsonl"),
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        File::open(&args.output)?.sync_all()?;
-    } else {
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &sealed,
-            rustix::fs::CWD,
-            &args.output,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-    }
-    File::open(parent)?.sync_all()?;
+        write_new(&sealed.join("release-journal.jsonl"), &finalized_journal)?;
+
+        File::open(&bundle)?.sync_all()?;
+        File::open(&sealed)?.sync_all()?;
+        if install_into_signing_dir {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &bundle,
+                rustix::fs::CWD,
+                output_path.join("bundle"),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                sealed.join("release-journal.jsonl"),
+                rustix::fs::CWD,
+                output_path.join("release-journal.jsonl"),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            File::open(&output_path)?.sync_all()?;
+        } else {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &sealed,
+                rustix::fs::CWD,
+                &output_path,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+        }
+        File::open(&parent)?.sync_all()?;
+        Ok(())
+    })
+    .await
+    .context("joining bundle sealing and publish worker")??;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.finalization-result/v1",

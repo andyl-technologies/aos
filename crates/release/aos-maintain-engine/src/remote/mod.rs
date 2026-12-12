@@ -22,8 +22,9 @@ use super::inventory::RepositoryCoordinates;
 use super::state;
 
 use self::git::{
-    authenticated_git, git_config_get, remote_head, sanitized_git, sanitized_git_stderr,
-    secret_from_environment, validate_environment_name, validate_ref_component, verify_candidate,
+    authenticated_git, git_config_get, remote_head, run_bounded_git_async, sanitized_git,
+    sanitized_git_stderr, secret_from_environment, validate_environment_name,
+    validate_ref_component, verify_candidate,
 };
 #[cfg(test)]
 use self::github::ReviewUser;
@@ -104,9 +105,9 @@ fn resolve_authorization_check_with(
 }
 
 pub(super) fn default_branch(coordinates: &RepositoryCoordinates) -> Result<String> {
-    let output = sanitized_git(&coordinates.root)?
-        .args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
-        .output()
+    let mut command = sanitized_git(&coordinates.root)?;
+    command.args(["symbolic-ref", "--short", "refs/remotes/origin/HEAD"]);
+    let output = aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
         .context("resolving origin's default branch")?;
     if !output.status.success() {
         bail!(
@@ -141,11 +142,10 @@ pub(super) async fn publish(
         );
     }
     if !already_published && let Some(previous) = &actual_remote_head {
-        let output = tokio::process::Command::from(sanitized_git(Path::new(&run.worktree))?)
-            .args(["merge-base", "--is-ancestor", previous, &draft.head])
-            .output()
-            .await
-            .context("verifying publication is fast-forward")?;
+        let mut command = sanitized_git(Path::new(&run.worktree))?;
+        command.args(["merge-base", "--is-ancestor", previous, &draft.head]);
+        let output =
+            run_bounded_git_async(command, "verifying publication is fast-forward").await?;
         if !output.status.success() {
             bail!("candidate is not a fast-forward of the expected remote branch");
         }
@@ -157,22 +157,20 @@ pub(super) async fn publish(
             None => format!("--force-with-lease=refs/heads/{}:", run.branch),
         };
         let refspec = format!("{}:refs/heads/{}", draft.head, run.branch);
-        let output = tokio::process::Command::from(authenticated_git(
+        let mut command = authenticated_git(
             Path::new(&run.worktree),
             &coordinates.canonical_remote,
             &token,
-        )?)
-        .args([
+        )?;
+        command.args([
             "-c",
             "core.hooksPath=/dev/null",
             "push",
             &lease,
             &coordinates.canonical_remote,
             &refspec,
-        ])
-        .output()
-        .await
-        .context("publishing exact candidate branch")?;
+        ]);
+        let output = run_bounded_git_async(command, "publishing exact candidate branch").await?;
         if !output.status.success() {
             bail!(
                 "Git could not atomically publish the exact candidate branch: {}",

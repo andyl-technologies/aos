@@ -95,20 +95,40 @@ pub async fn build_logical_disk(
 ) -> Result<LogicalDiskV1> {
     let output = work.join("disk-output");
     let esp_tree = work.join("esp-tree");
-    fs::create_dir(&output)?;
-    fs::create_dir(&esp_tree)?;
-    populate_esp_tree(assembly, efi, &esp_tree)?;
-    normalize_tree_times(&esp_tree, FAT_EPOCH_SECONDS)?;
+    tokio::fs::create_dir(&output).await?;
+    tokio::fs::create_dir(&esp_tree).await?;
+
+    let esp_tree_for_stage = esp_tree.clone();
+    let esp_stage_inputs = EspStageInputs {
+        version: assembly.version.clone(),
+        fallback_filename: assembly.layout.efi_filenames.fallback.clone(),
+        systemd_boot_filename: assembly.layout.efi_filenames.systemd_boot.clone(),
+        normal_uki_filename: assembly.layout.efi_filenames.normal_uki.clone(),
+        bootloader: efi.bootloader.clone(),
+        uki_a: efi.uki_a.clone(),
+        measurement_a: efi.measurement_a.measurement.clone(),
+        measurement_a_sig: efi.measurement_a.signature.clone(),
+        recovery_uki_a: efi.recovery_uki_a.clone(),
+        recovery_uki_b: efi.recovery_uki_b.clone(),
+    };
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        populate_esp_tree(&esp_stage_inputs, &esp_tree_for_stage)?;
+        normalize_tree_times(&esp_tree_for_stage, FAT_EPOCH_SECONDS)
+    })
+    .await
+    .context("joining ESP staging worker")??;
 
     let layout = FinalDiskLayoutV1::derive(assembly)?;
     let esp = output.join("esp.fat");
     let esp_bytes = sectors_to_bytes(layout.esp_sectors, assembly.layout.sector_size)?;
-    let esp_file = fs::OpenOptions::new()
+    let esp_file = tokio::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&esp)?;
-    esp_file.set_len(esp_bytes)?;
-    esp_file.sync_all()?;
+        .open(&esp)
+        .await?;
+    esp_file.set_len(esp_bytes).await?;
+    esp_file.sync_all().await?;
+    drop(esp_file);
     let _ = mkfs_vfat
         .run(
             [
@@ -150,19 +170,27 @@ pub async fn build_logical_disk(
             MAX_SFDISK_OUTPUT_BYTES,
         )
         .await?;
-    require_exact_size(&esp, esp_bytes, "ESP")?;
+    require_exact_size(&esp, esp_bytes, "ESP").await?;
 
     let disk = output.join("image.logical.raw");
     let disk_bytes = sectors_to_bytes(layout.disk_sectors, assembly.layout.sector_size)?;
-    let mut disk_file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&disk)?;
-    disk_file.set_len(disk_bytes)?;
-    disk_file.sync_all()?;
     let table = output.join("partition-table.sfdisk");
-    write_partition_table(&table, assembly, &layout)?;
+    let disk_for_init = disk.clone();
+    let table_for_init = table.clone();
+    let assembly_for_table = assembly.clone();
+    let layout_for_table = layout.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let disk_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&disk_for_init)?;
+        disk_file.set_len(disk_bytes)?;
+        disk_file.sync_all()?;
+        write_partition_table(&table_for_init, &assembly_for_table, &layout_for_table)
+    })
+    .await
+    .context("joining logical disk initialization worker")??;
     let _ = sfdisk
         .run_with_input(
             ["--no-reread", "--no-tell-kernel", path_text(&disk)?],
@@ -171,28 +199,50 @@ pub async fn build_logical_disk(
         )
         .await?;
 
-    write_partition(&mut disk_file, &esp, layout.esp_start, layout.esp_sectors)?;
-    write_partition(
-        &mut disk_file,
-        &prepared.root_filesystem,
-        layout.root_a_start,
-        layout.root_sectors,
-    )?;
-    write_partition(
-        &mut disk_file,
-        &prepared.verity.hash_tree,
-        layout.root_a_hash_start,
-        layout.hash_sectors,
-    )?;
-    disk_file.sync_all()?;
-    verify_zero_partition(&mut disk_file, layout.root_b_start, layout.root_sectors)?;
-    verify_zero_partition(
-        &mut disk_file,
-        layout.root_b_hash_start,
-        layout.hash_sectors,
-    )?;
+    let disk_for_write = disk.clone();
+    let esp_for_write = esp.clone();
+    let root_for_write = prepared.root_filesystem.clone();
+    let verity_for_write = prepared.verity.hash_tree.clone();
+    let layout_for_write = layout.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let mut disk_file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&disk_for_write)?;
+        write_partition(
+            &mut disk_file,
+            &esp_for_write,
+            layout_for_write.esp_start,
+            layout_for_write.esp_sectors,
+        )?;
+        write_partition(
+            &mut disk_file,
+            &root_for_write,
+            layout_for_write.root_a_start,
+            layout_for_write.root_sectors,
+        )?;
+        write_partition(
+            &mut disk_file,
+            &verity_for_write,
+            layout_for_write.root_a_hash_start,
+            layout_for_write.hash_sectors,
+        )?;
+        disk_file.sync_all()?;
+        verify_zero_partition(
+            &mut disk_file,
+            layout_for_write.root_b_start,
+            layout_for_write.root_sectors,
+        )?;
+        verify_zero_partition(
+            &mut disk_file,
+            layout_for_write.root_b_hash_start,
+            layout_for_write.hash_sectors,
+        )
+    })
+    .await
+    .context("joining logical disk partition population worker")??;
     verify_partition_table(sfdisk, &disk, assembly, &layout).await?;
-    require_exact_size(&disk, disk_bytes, "logical disk")?;
+    require_exact_size(&disk, disk_bytes, "logical disk").await?;
     Ok(LogicalDiskV1 {
         path: disk,
         layout,
@@ -272,11 +322,20 @@ impl FinalDiskLayoutV1 {
     }
 }
 
-fn populate_esp_tree(
-    assembly: &UnsignedImageAssemblyV1,
-    efi: &SignedEfiArtifactsV1,
-    root: &Path,
-) -> Result<()> {
+struct EspStageInputs {
+    version: String,
+    fallback_filename: String,
+    systemd_boot_filename: String,
+    normal_uki_filename: String,
+    bootloader: PathBuf,
+    uki_a: PathBuf,
+    measurement_a: PathBuf,
+    measurement_a_sig: PathBuf,
+    recovery_uki_a: PathBuf,
+    recovery_uki_b: PathBuf,
+}
+
+fn populate_esp_tree(inputs: &EspStageInputs, root: &Path) -> Result<()> {
     for directory in [
         root.join("EFI/BOOT"),
         root.join("EFI/systemd"),
@@ -287,31 +346,25 @@ fn populate_esp_tree(
         fs::create_dir_all(directory)?;
     }
     copy_new(
-        &efi.bootloader,
-        &root
-            .join("EFI/BOOT")
-            .join(&assembly.layout.efi_filenames.fallback),
+        &inputs.bootloader,
+        &root.join("EFI/BOOT").join(&inputs.fallback_filename),
     )?;
     copy_new(
-        &efi.bootloader,
-        &root
-            .join("EFI/systemd")
-            .join(&assembly.layout.efi_filenames.systemd_boot),
+        &inputs.bootloader,
+        &root.join("EFI/systemd").join(&inputs.systemd_boot_filename),
     )?;
-    let normal = root
-        .join("EFI/Linux")
-        .join(&assembly.layout.efi_filenames.normal_uki);
-    copy_new(&efi.uki_a, &normal)?;
+    let normal = root.join("EFI/Linux").join(&inputs.normal_uki_filename);
+    copy_new(&inputs.uki_a, &normal)?;
     copy_new(
-        &efi.measurement_a.measurement,
+        &inputs.measurement_a,
         &normal.with_extension("efi.measurement"),
     )?;
     copy_new(
-        &efi.measurement_a.signature,
+        &inputs.measurement_a_sig,
         &normal.with_extension("efi.measurement.sig"),
     )?;
-    copy_new(&efi.recovery_uki_a, &root.join("EFI/AOS/recovery-a.efi"))?;
-    copy_new(&efi.recovery_uki_b, &root.join("EFI/AOS/recovery-b.efi"))?;
+    copy_new(&inputs.recovery_uki_a, &root.join("EFI/AOS/recovery-a.efi"))?;
+    copy_new(&inputs.recovery_uki_b, &root.join("EFI/AOS/recovery-b.efi"))?;
     write_new(
         &root.join("loader/loader.conf"),
         b"default aos-*.efi\ntimeout 3\nconsole-mode max\neditor no\n",
@@ -320,7 +373,7 @@ fn populate_esp_tree(
         &root.join("loader/entries/recovery-a.conf"),
         format!(
             "title AOS Recovery A ({})\nefi /EFI/AOS/recovery-a.efi\n",
-            assembly.version
+            inputs.version
         )
         .as_bytes(),
     )?;
@@ -328,7 +381,7 @@ fn populate_esp_tree(
         &root.join("loader/entries/recovery-b.conf"),
         format!(
             "title AOS Recovery B ({})\nefi /EFI/AOS/recovery-b.efi\n",
-            assembly.version
+            inputs.version
         )
         .as_bytes(),
     )?;
@@ -506,8 +559,8 @@ fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
         .with_context(|| format!("writing disk artifact {}", path.display()))
 }
 
-fn require_exact_size(path: &Path, expected: u64, label: &str) -> Result<()> {
-    let metadata = path.symlink_metadata()?;
+async fn require_exact_size(path: &Path, expected: u64, label: &str) -> Result<()> {
+    let metadata = tokio::fs::symlink_metadata(path).await?;
     if !metadata.is_file() || metadata.len() != expected {
         bail!("{label} does not have its exact declared size");
     }

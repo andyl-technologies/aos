@@ -108,14 +108,12 @@ pub(crate) fn clean_command(
             return Ok(stopped);
         }
     }
-    let status = std::process::Command::new("git")
-        .arg("-C")
-        .arg(&run.worktree)
-        .args(["status", "--porcelain=v2", "-z"])
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("checking cleanup worktree")?;
+    let status = aos_proc::run_noninteractive_git_bounded(
+        std::path::Path::new(&run.worktree),
+        &["status", "--porcelain=v2", "-z"],
+        &aos_proc::CommandLimits::new(),
+    )
+    .context("checking cleanup worktree")?;
     if !status.status.success() || !status.stdout.is_empty() {
         return run_view_completion(
             "clean",
@@ -127,15 +125,12 @@ pub(crate) fn clean_command(
             )),
         );
     }
-    let removed = std::process::Command::new("git")
-        .arg("-C")
-        .arg(coordinates.root)
-        .args(["worktree", "remove"])
-        .arg(&run.worktree)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("removing managed maintenance worktree")?;
+    let removed = aos_proc::run_noninteractive_git_bounded(
+        &coordinates.root,
+        &["worktree", "remove", &run.worktree],
+        &aos_proc::CommandLimits::new(),
+    )
+    .context("removing managed maintenance worktree")?;
     if !removed.status.success() {
         let stderr = String::from_utf8_lossy(&removed.stderr);
         anyhow::bail!(

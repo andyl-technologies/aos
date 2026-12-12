@@ -2,7 +2,6 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
@@ -92,15 +91,9 @@ pub(super) fn checked_adopted_patch(
         }
     }
     if !untracked_paths.is_empty() {
-        let mut add = Command::new("git");
-        add.arg("-C")
-            .arg(root)
-            .args(["add", "-N", "--"])
-            .args(&untracked_paths)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0");
-        let output = add
-            .output()
+        let mut add = aos_proc::noninteractive_git(root);
+        add.args(["add", "-N", "--"]).args(&untracked_paths);
+        let output = aos_proc::run_bounded(add, &aos_proc::CommandLimits::new())
             .context("recording intent-to-add for new package patch files")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);

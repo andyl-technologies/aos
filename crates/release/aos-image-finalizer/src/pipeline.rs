@@ -11,10 +11,10 @@ use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 
 use crate::assembly::{AssemblyFileKind, UnsignedImageAssemblyV1};
-use crate::bundle::{SealImageRequest, seal_image_artifacts};
-use crate::disk::build_logical_disk;
-use crate::finalize::prepare_filesystems;
-use crate::formats::build_disk_formats;
+use crate::bundle::{SealImageRequest, SealedImageArtifactsV1, seal_image_artifacts};
+use crate::disk::{LogicalDiskV1, build_logical_disk};
+use crate::finalize::{PreparedFilesystemsV1, prepare_filesystems};
+use crate::formats::{DiskFormatsV1, build_disk_formats};
 use crate::input::{VerifiedInput, digest_regular_file, verified_tool};
 use crate::request::ImageRequestAuthorizer;
 use crate::result::{
@@ -22,7 +22,7 @@ use crate::result::{
 };
 use crate::signer::ImageSigner;
 use crate::tools::PinnedTool;
-use crate::uki::build_signed_efi_artifacts;
+use crate::uki::{SignedEfiArtifactsV1, build_signed_efi_artifacts};
 
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 
@@ -61,13 +61,7 @@ pub async fn finalize_image_set(
     mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
 ) -> Result<FinalizedImageOutputV1> {
     assembly.validate()?;
-    if !work.is_absolute() || tokio::fs::symlink_metadata(work).await.is_ok() {
-        bail!("finalizer work path must be a new absolute path");
-    }
-    tokio::fs::create_dir(work)
-        .await
-        .with_context(|| format!("creating private finalizer work path {}", work.display()))?;
-    tokio::fs::set_permissions(work, fs::Permissions::from_mode(0o700)).await?;
+    create_private_work_dir(work).await?;
 
     let prepared_work = create_stage(work, "filesystem-stage").await?;
     let prepared = prepare_filesystems(
@@ -92,29 +86,82 @@ pub async fn finalize_image_set(
     )
     .await?;
 
-    let disk_work = create_stage(work, "disk-stage").await?;
-    let mkfs_vfat = pin_tool(
+    let disk = run_disk_stage(assembly, &prepared, &efi, work, &mut resolve_owner_nar_hash).await?;
+    let formats = run_format_stage(assembly, &disk, work, &mut resolve_owner_nar_hash).await?;
+
+    let ctx = BundleStageContext {
+        assembly_root,
         assembly,
-        "mkfs_vfat",
-        &disk_work,
+        work,
+        signer,
+        authorizer,
+    };
+    let sealed = run_bundle_stage(
+        &ctx,
+        &prepared,
+        &efi,
+        &disk,
+        &formats,
         &mut resolve_owner_nar_hash,
-    )?;
-    let mcopy = pin_tool(assembly, "mcopy", &disk_work, &mut resolve_owner_nar_hash)?;
-    let sfdisk = pin_tool(assembly, "sfdisk", &disk_work, &mut resolve_owner_nar_hash)?;
-    let disk = build_logical_disk(
-        assembly, &prepared, &efi, &disk_work, &mkfs_vfat, &mcopy, &sfdisk,
     )
     .await?;
 
+    let final_root = work.join("finalized");
+    let artifacts =
+        install_finalized_artifacts(&final_root, &efi, &disk, &formats, &sealed).await?;
+
+    let mut signing_operations = prepared.signing_operations;
+    signing_operations.extend(efi.signing_operations);
+    signing_operations.push(sealed.signing_operation);
+    write_finalized_manifest(final_root, assembly, artifacts, signing_operations).await
+}
+
+struct BundleStageContext<'a> {
+    assembly_root: &'a Path,
+    assembly: &'a UnsignedImageAssemblyV1,
+    work: &'a Path,
+    signer: &'a dyn ImageSigner,
+    authorizer: &'a dyn ImageRequestAuthorizer,
+}
+
+async fn create_private_work_dir(work: &Path) -> Result<()> {
+    if !work.is_absolute() || tokio::fs::symlink_metadata(work).await.is_ok() {
+        bail!("finalizer work path must be a new absolute path");
+    }
+    tokio::fs::create_dir(work)
+        .await
+        .with_context(|| format!("creating private finalizer work path {}", work.display()))?;
+    tokio::fs::set_permissions(work, fs::Permissions::from_mode(0o700)).await?;
+    Ok(())
+}
+
+async fn run_disk_stage(
+    assembly: &UnsignedImageAssemblyV1,
+    prepared: &PreparedFilesystemsV1,
+    efi: &SignedEfiArtifactsV1,
+    work: &Path,
+    resolver: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<LogicalDiskV1> {
+    let disk_work = create_stage(work, "disk-stage").await?;
+    let mkfs_vfat = pin_tool(assembly, "mkfs_vfat", &disk_work, resolver)?;
+    let mcopy = pin_tool(assembly, "mcopy", &disk_work, resolver)?;
+    let sfdisk = pin_tool(assembly, "sfdisk", &disk_work, resolver)?;
+    build_logical_disk(
+        assembly, prepared, efi, &disk_work, &mkfs_vfat, &mcopy, &sfdisk,
+    )
+    .await
+}
+
+async fn run_format_stage(
+    assembly: &UnsignedImageAssemblyV1,
+    disk: &LogicalDiskV1,
+    work: &Path,
+    resolver: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<DiskFormatsV1> {
     let format_work = create_stage(work, "format-stage").await?;
-    let zstd = pin_tool(assembly, "zstd", &format_work, &mut resolve_owner_nar_hash)?;
-    let qemu_img = pin_tool(
-        assembly,
-        "qemu_img",
-        &format_work,
-        &mut resolve_owner_nar_hash,
-    )?;
-    let formats = build_disk_formats(
+    let zstd = pin_tool(assembly, "zstd", &format_work, resolver)?;
+    let qemu_img = pin_tool(assembly, "qemu_img", &format_work, resolver)?;
+    build_disk_formats(
         &disk.path,
         &format_work.join("output"),
         &format_work.join("scratch"),
@@ -123,22 +170,27 @@ pub async fn finalize_image_set(
         &zstd,
         &qemu_img,
     )
-    .await?;
+    .await
+}
 
-    let bundle_work = create_stage(work, "bundle-stage").await?;
-    let tar = pin_tool(assembly, "tar", &bundle_work, &mut resolve_owner_nar_hash)?;
-    let bundle_zstd = pin_tool(assembly, "zstd", &bundle_work, &mut resolve_owner_nar_hash)?;
-    let openssl = pin_tool(
-        assembly,
-        "openssl",
-        &bundle_work,
-        &mut resolve_owner_nar_hash,
-    )?;
+async fn run_bundle_stage(
+    ctx: &BundleStageContext<'_>,
+    prepared: &PreparedFilesystemsV1,
+    efi: &SignedEfiArtifactsV1,
+    disk: &LogicalDiskV1,
+    formats: &DiskFormatsV1,
+    resolver: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<SealedImageArtifactsV1> {
+    let bundle_work = create_stage(ctx.work, "bundle-stage").await?;
+    let tar = pin_tool(ctx.assembly, "tar", &bundle_work, resolver)?;
+    let bundle_zstd = pin_tool(ctx.assembly, "zstd", &bundle_work, resolver)?;
+    let openssl = pin_tool(ctx.assembly, "openssl", &bundle_work, resolver)?;
+
     let bundle_inputs = bundle_work.join("inputs");
     tokio::fs::create_dir(&bundle_inputs).await?;
     let secure_boot_certificate = bundle_inputs.join("secure-boot-db.crt");
-    let cert_assembly_root = assembly_root.to_path_buf();
-    let cert_assembly = assembly.clone();
+    let cert_assembly_root = ctx.assembly_root.to_path_buf();
+    let cert_assembly = ctx.assembly.clone();
     let cert_dest = secure_boot_certificate.clone();
     tokio::task::spawn_blocking(move || -> Result<()> {
         VerifiedInput::open(
@@ -150,26 +202,34 @@ pub async fn finalize_image_set(
     })
     .await
     .context("joining secure-boot certificate copy task")??;
-    let sealed = seal_image_artifacts(&SealImageRequest {
-        assembly_root,
-        assembly,
-        prepared: &prepared,
-        efi: &efi,
-        disk: &disk,
-        formats: &formats,
+
+    seal_image_artifacts(&SealImageRequest {
+        assembly_root: ctx.assembly_root,
+        assembly: ctx.assembly,
+        prepared,
+        efi,
+        disk,
+        formats,
         work: &bundle_work,
         secure_boot_certificate: &secure_boot_certificate,
         tar: &tar,
         zstd: &bundle_zstd,
         openssl: &openssl,
-        signer,
-        authorizer,
+        signer: ctx.signer,
+        authorizer: ctx.authorizer,
     })
-    .await?;
+    .await
+}
 
-    let final_root = work.join("finalized");
+async fn install_finalized_artifacts(
+    final_root: &Path,
+    efi: &SignedEfiArtifactsV1,
+    disk: &LogicalDiskV1,
+    formats: &DiskFormatsV1,
+    sealed: &SealedImageArtifactsV1,
+) -> Result<Vec<FinalizedImageArtifactV1>> {
     let artifacts_root = final_root.join("artifacts");
-    tokio::fs::create_dir(&final_root).await?;
+    tokio::fs::create_dir(final_root).await?;
     tokio::fs::create_dir(&artifacts_root).await?;
     // Both slot identities need their authenticated PCR evidence during OTA
     // staging, even though the initial disk boots only slot A.
@@ -181,6 +241,7 @@ pub async fn finalize_image_set(
     ] {
         tokio::fs::copy(source, artifacts_root.join(name)).await?;
     }
+
     let logical_digest = formats.logical_disk_sha256;
     let mut artifacts = Vec::new();
     for (id, kind, source, name, reconstruction) in [
@@ -283,10 +344,15 @@ pub async fn finalize_image_set(
         });
     }
     artifacts.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(artifacts)
+}
 
-    let mut signing_operations = prepared.signing_operations;
-    signing_operations.extend(efi.signing_operations);
-    signing_operations.push(sealed.signing_operation);
+async fn write_finalized_manifest(
+    final_root: PathBuf,
+    assembly: &UnsignedImageAssemblyV1,
+    artifacts: Vec<FinalizedImageArtifactV1>,
+    signing_operations: Vec<aos_release_format::signing::SignatureResponse>,
+) -> Result<FinalizedImageOutputV1> {
     let image_set = FinalizedImageSetV1 {
         schema_version: FINALIZED_IMAGE_SET_V1.to_owned(),
         assembly_digest: Sha256Digest::of_canonical(&assembly.schema_version, assembly)?,

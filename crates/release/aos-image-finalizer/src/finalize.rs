@@ -69,7 +69,11 @@ pub async fn prepare_filesystems(
     mut resolve_owner_nar_hash: impl FnMut(&str) -> Result<String>,
 ) -> Result<PreparedFilesystemsV1> {
     assembly.validate()?;
-    if !work.is_absolute() || !work.is_dir() {
+    if !work.is_absolute()
+        || !tokio::fs::metadata(work)
+            .await
+            .is_ok_and(|metadata| metadata.is_dir())
+    {
         bail!("finalizer work path must be an existing absolute directory");
     }
     let fsck_erofs_spec = verified_tool(assembly, "fsck_erofs", &mut resolve_owner_nar_hash)?;
@@ -95,40 +99,13 @@ pub async fn prepare_filesystems(
     let initrd_scratch = work.join("initrd-scratch");
     let output = work.join("prepared");
     for directory in [&input, &trees, &module_scratch, &initrd_scratch, &output] {
-        fs::create_dir(directory)
+        tokio::fs::create_dir(directory)
+            .await
             .with_context(|| format!("creating finalizer stage {}", directory.display()))?;
     }
 
-    let root_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::RootFilesystem,
-        &input.join("root.img"),
-    )?;
-    let initrd_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::Initrd,
-        &input.join("initrd.img"),
-    )?;
-    let recovery_a_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::RecoveryInitrdA,
-        &input.join("recovery-a.img"),
-    )?;
-    let recovery_b_input = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::RecoveryInitrdB,
-        &input.join("recovery-b.img"),
-    )?;
-    let module_certificate = capture_copy(
-        assembly_root,
-        assembly,
-        AssemblyFileKind::ModuleCertificate,
-        &input.join("module-signing.crt"),
-    )?;
+    let (root_input, initrd_input, recovery_a_input, recovery_b_input, module_certificate) =
+        capture_stage_inputs(assembly_root, assembly, &input).await?;
 
     let root_tree = trees.join("root");
     let initrd_tree = trees.join("initrd");
@@ -165,16 +142,30 @@ pub async fn prepare_filesystems(
     .await?;
 
     if assembly.schema_version == crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
-        verify_native_deployment_attachments(
-            assembly_root,
-            assembly,
-            &input,
-            &initrd_tree,
-            &root_tree,
-        )?;
+        let assembly_root_owned = assembly_root.to_path_buf();
+        let assembly_owned = assembly.clone();
+        let input_owned = input.clone();
+        let initrd_tree_owned = initrd_tree.clone();
+        let root_tree_owned = root_tree.clone();
+        tokio::task::spawn_blocking(move || {
+            verify_native_deployment_attachments(
+                &assembly_root_owned,
+                &assembly_owned,
+                &input_owned,
+                &initrd_tree_owned,
+                &root_tree_owned,
+            )
+        })
+        .await
+        .context("joining native deployment attachment verification worker")??;
     }
 
-    let certificate_digest = digest_regular_file(&module_certificate)?.1;
+    let cert_for_digest = module_certificate.clone();
+    let certificate_digest =
+        tokio::task::spawn_blocking(move || digest_regular_file(&cert_for_digest))
+            .await
+            .context("joining module certificate digest worker")??
+            .1;
     let module_signing = ModuleSigningContext {
         assembly,
         certificate: &module_certificate,
@@ -220,7 +211,7 @@ pub async fn prepare_filesystems(
         ("recovery-b", &recovery_b_tree, &recovery_initrd_b),
     ] {
         let scratch = initrd_scratch.join(format!("rebuild-{name}"));
-        fs::create_dir(&scratch)?;
+        tokio::fs::create_dir(&scratch).await?;
         rebuild_initrd(
             &cpio_spec,
             &zstd,
@@ -233,21 +224,28 @@ pub async fn prepare_filesystems(
     }
 
     let capabilities = if assembly.schema_version == crate::assembly::UNSIGNED_IMAGE_ASSEMBLY_V3 {
+        let assembly_root_owned = assembly_root.to_path_buf();
+        let assembly_owned = assembly.clone();
         let config = input.join("kernel.config");
-        capture_copy(
-            assembly_root,
-            assembly,
-            AssemblyFileKind::KernelConfig,
-            &config,
-        )?;
-        Some(crate::capabilities::capture(
-            &assembly.kernel_release,
-            &config,
-            &root_tree,
-            &initrd_tree,
-            &recovery_a_tree,
-            &recovery_b_tree,
-        )?)
+        tokio::task::spawn_blocking(move || -> Result<_> {
+            capture_copy(
+                &assembly_root_owned,
+                &assembly_owned,
+                AssemblyFileKind::KernelConfig,
+                &config,
+            )?;
+            crate::capabilities::capture(
+                &assembly_owned.kernel_release,
+                &config,
+                &root_tree,
+                &initrd_tree,
+                &recovery_a_tree,
+                &recovery_b_tree,
+            )
+        })
+        .await
+        .context("joining image capability capture worker")??
+        .into()
     } else {
         None
     };
@@ -261,6 +259,57 @@ pub async fn prepare_filesystems(
         command_lines,
         signing_operations,
     })
+}
+
+async fn capture_stage_inputs(
+    assembly_root: &Path,
+    assembly: &UnsignedImageAssemblyV1,
+    input: &Path,
+) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let assembly_root = assembly_root.to_path_buf();
+    let assembly = assembly.clone();
+    let input = input.to_path_buf();
+    tokio::task::spawn_blocking(move || -> Result<_> {
+        let root_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::RootFilesystem,
+            &input.join("root.img"),
+        )?;
+        let initrd_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::Initrd,
+            &input.join("initrd.img"),
+        )?;
+        let recovery_a_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::RecoveryInitrdA,
+            &input.join("recovery-a.img"),
+        )?;
+        let recovery_b_input = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::RecoveryInitrdB,
+            &input.join("recovery-b.img"),
+        )?;
+        let module_certificate = capture_copy(
+            &assembly_root,
+            &assembly,
+            AssemblyFileKind::ModuleCertificate,
+            &input.join("module-signing.crt"),
+        )?;
+        Ok((
+            root_input,
+            initrd_input,
+            recovery_a_input,
+            recovery_b_input,
+            module_certificate,
+        ))
+    })
+    .await
+    .context("joining assembly input capture worker")?
 }
 
 /// Shared signing tools, certificate identity, and external signer for kernel modules.
@@ -288,16 +337,23 @@ async fn sign_tree_modules(
         signer,
         authorizer,
     } = *ctx;
-    let modules = kernel_modules(tree)?;
+    let tree_for_walk = tree.to_path_buf();
+    let modules = tokio::task::spawn_blocking(move || kernel_modules(&tree_for_walk))
+        .await
+        .context("joining kernel module enumeration worker")??;
     let mut responses = Vec::with_capacity(modules.len());
     for (index, module) in modules.into_iter().enumerate() {
         let relative = module.strip_prefix(tree)?;
         let module_id = format!("{scope}/{}", path_text(relative)?);
         let operation = scratch.join(format!("{scope}-{index:08}"));
-        fs::create_dir(&operation)?;
+        tokio::fs::create_dir(&operation).await?;
         let unsigned = operation.join("unsigned.ko");
-        fs::copy(&module, &unsigned)?;
-        let (_, payload_digest) = digest_regular_file(&unsigned)?;
+        tokio::fs::copy(&module, &unsigned).await?;
+        let unsigned_for_digest = unsigned.clone();
+        let (unsigned_size, payload_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&unsigned_for_digest))
+                .await
+                .context("joining unsigned module digest worker")??;
         let intent = ImageSigningIntent {
             assembly_policy_id: &assembly.signer_roles.module,
             role: SignerRole::KernelModule,
@@ -314,15 +370,18 @@ async fn sign_tree_modules(
         let request = authorizer.authorize(&intent)?;
         verify_intent(&request, &intent)?;
         let signed = operation.join("signed.ko");
-        let maximum = fs::metadata(&unsigned)?
-            .len()
+        let maximum = unsigned_size
             .checked_add(MODULE_SIGNATURE_OVERHEAD_BYTES)
             .context("signed module budget overflow")?;
         let response = signer
             .transform(&request, &unsigned, &signed, maximum)
             .await?;
         verify_response_binding(&request, &response)?;
-        let (_, signed_digest) = digest_regular_file(&signed)?;
+        let signed_for_digest = signed.clone();
+        let (_, signed_digest) =
+            tokio::task::spawn_blocking(move || digest_regular_file(&signed_for_digest))
+                .await
+                .context("joining signed module digest worker")??;
         if response.output_digest != Some(signed_digest)
             || response.verification_material_digest != certificate_digest
         {
@@ -330,9 +389,13 @@ async fn sign_tree_modules(
         }
         verify_signed_module(&unsigned, &signed, certificate, openssl, &operation).await?;
 
-        let mode = fs::symlink_metadata(&module)?.permissions().mode();
-        fs::set_permissions(&signed, fs::Permissions::from_mode(mode))?;
-        replace_signed_module(&signed, &module)?;
+        tokio::task::spawn_blocking(move || -> Result<()> {
+            let mode = fs::symlink_metadata(&module)?.permissions().mode();
+            fs::set_permissions(&signed, fs::Permissions::from_mode(mode))?;
+            replace_signed_module(&signed, &module)
+        })
+        .await
+        .context("joining signed module installation worker")??;
         responses.push(response);
     }
     Ok(responses)
