@@ -8,7 +8,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,6 +23,19 @@ use crate::proto::{ActionResult, Digest, Directory, ProtoError, Tree};
 
 /// Minimum interval between background cache pruning sweeps.
 const PRUNE_MIN_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Maximum size in bytes for a CAS blob read fully into memory via
+/// [`LocalStore::get_blob`]. Larger blobs must stream through
+/// [`LocalStore::open_blob`] (`ByteStream/Read`).
+const MAX_IN_MEMORY_BLOB_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum size in bytes for an on-disk `ActionResult` protobuf payload read
+/// via [`LocalStore::get_action_result`].
+const MAX_ACTION_RESULT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Chunk size used when streaming files into CAS via
+/// [`LocalStore::put_blob_from_file`].
+const STREAM_COPY_CHUNK_BYTES: usize = 64 * 1024;
 
 /// SHA-256 hex digest of the 0-byte empty blob.
 ///
@@ -299,6 +312,13 @@ impl LocalStore {
         self.root.join("ac").join(&hash[..2]).join(hash)
     }
 
+    fn map_fs_error(err: aos_fs::FsError) -> StoreError {
+        match err {
+            aos_fs::FsError::Io { source, .. } => StoreError::Io(source),
+            other => StoreError::Io(std::io::Error::other(other.to_string())),
+        }
+    }
+
     fn atomic_write(&self, destination: &Path, bytes: &[u8]) -> Result<(), StoreError> {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
@@ -308,10 +328,7 @@ impl LocalStore {
             bytes,
             aos_fs::AtomicWriteOptions::new().mode(0o644),
         )
-        .map_err(|err| match err {
-            aos_fs::FsError::Io { source, .. } => StoreError::Io(source),
-            other => StoreError::Io(std::io::Error::other(other.to_string())),
-        })
+        .map_err(Self::map_fs_error)
     }
 
     /// Returns `true` if a blob with the exact `digest` exists on disk with matching length.
@@ -371,23 +388,118 @@ impl LocalStore {
         Ok(())
     }
 
+    /// Streams a regular file on disk into CAS without buffering its full
+    /// contents in memory, returning its verified [`Digest`].
+    ///
+    /// Opens `path` without following symlinks, computes its SHA-256 digest in
+    /// bounded chunks, and skips copying when the blob is empty or already
+    /// present in CAS. Otherwise streams the file into an
+    /// [`aos_fs::StagedFile`] under `<root>/tmp/`, re-verifying the digest to
+    /// guard against concurrent mutation before atomically publishing into CAS.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::DigestMismatch`] if the file changes while being
+    /// staged, or [`StoreError::Io`] on filesystem failure (including non-regular
+    /// files or symlink rejection).
+    pub fn put_blob_from_file(&self, path: &Path) -> Result<Digest, StoreError> {
+        let mut source = aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow())
+            .map_err(Self::map_fs_error)?;
+        let mut buf = vec![0u8; STREAM_COPY_CHUNK_BYTES];
+
+        let mut hasher = Sha256::new();
+        let mut total_bytes: u64 = 0;
+        loop {
+            let read_len = source.read(&mut buf)?;
+            if read_len == 0 {
+                break;
+            }
+            hasher.update(&buf[..read_len]);
+            total_bytes = total_bytes.checked_add(read_len as u64).ok_or_else(|| {
+                StoreError::Io(std::io::Error::other("blob length overflowed u64"))
+            })?;
+        }
+
+        let size_bytes = i64::try_from(total_bytes)
+            .map_err(|_| StoreError::Io(std::io::Error::other("blob length exceeds i64::MAX")))?;
+        let digest = Digest {
+            hash: hex::encode(hasher.finalize()),
+            size_bytes,
+        };
+
+        let _pin = self.pin_digest(&digest.hash);
+        if is_empty_blob(&digest) || self.has_blob(&digest)? {
+            return Ok(digest);
+        }
+
+        source.seek(SeekFrom::Start(0))?;
+        let dest = self.cas_path(&digest.hash);
+        let mut staged = aos_fs::StagedFile::new_in(
+            &self.root.join("tmp"),
+            &dest,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o644)
+                .create_parents(true),
+        )
+        .map_err(Self::map_fs_error)?;
+
+        let mut verify_hasher = Sha256::new();
+        let mut copied_bytes: u64 = 0;
+        loop {
+            let read_len = source.read(&mut buf)?;
+            if read_len == 0 {
+                break;
+            }
+            staged
+                .write_all(&buf[..read_len])
+                .map_err(Self::map_fs_error)?;
+            verify_hasher.update(&buf[..read_len]);
+            copied_bytes = copied_bytes.checked_add(read_len as u64).ok_or_else(|| {
+                StoreError::Io(std::io::Error::other("copied blob length overflowed u64"))
+            })?;
+        }
+
+        let actual_hash = hex::encode(verify_hasher.finalize());
+        if copied_bytes != total_bytes || actual_hash != digest.hash {
+            return Err(StoreError::DigestMismatch {
+                expected_hash: digest.hash,
+                expected_size: digest.size_bytes,
+                actual_hash,
+                actual_size: i64::try_from(copied_bytes).unwrap_or(i64::MAX),
+            });
+        }
+
+        staged
+            .persist(aos_fs::OverwritePolicy::Replace, aos_fs::Durability::Full)
+            .map_err(Self::map_fs_error)?;
+        Ok(digest)
+    }
+
     /// Reads and verifies a blob from CAS. Returns `Ok(None)` when absent.
+    ///
+    /// Bounded to [`MAX_IN_MEMORY_BLOB_BYTES`] to prevent unbounded memory
+    /// growth on in-memory RPC paths; large blobs should stream through
+    /// [`Self::open_blob`].
     ///
     /// # Errors
     ///
     /// Returns [`StoreError::Proto`] if `expected` is malformed,
     /// [`StoreError::DigestMismatch`] if the on-disk blob fails verification
-    /// (in which case the corrupted entry is removed), or [`StoreError::Io`].
+    /// (in which case the corrupted entry is removed), or [`StoreError::Io`]
+    /// if reading fails or the blob exceeds [`MAX_IN_MEMORY_BLOB_BYTES`].
     pub fn get_blob(&self, expected: &Digest) -> Result<Option<Vec<u8>>, StoreError> {
         expected.validate()?;
         if is_empty_blob(expected) {
             return Ok(Some(Vec::new()));
         }
         let path = self.cas_path(&expected.hash);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(StoreError::Io(err)),
+        let Some(bytes) = aos_fs::read_regular_optional(
+            &path,
+            aos_fs::RegularReadOptions::nofollow(MAX_IN_MEMORY_BLOB_BYTES),
+        )
+        .map_err(Self::map_fs_error)?
+        else {
+            return Ok(None);
         };
         let actual = Digest::of_bytes(&bytes);
         if actual != *expected {
@@ -531,10 +643,13 @@ impl LocalStore {
     ) -> Result<Option<ActionResult>, StoreError> {
         action_digest.validate()?;
         let path = self.ac_path(&action_digest.hash);
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(err) => return Err(StoreError::Io(err)),
+        let Some(bytes) = aos_fs::read_regular_optional(
+            &path,
+            aos_fs::RegularReadOptions::nofollow(MAX_ACTION_RESULT_BYTES),
+        )
+        .map_err(Self::map_fs_error)?
+        else {
+            return Ok(None);
         };
         let Ok(result) = ActionResult::decode(bytes.as_slice()) else {
             let _ = fs::remove_file(&path);
@@ -695,5 +810,29 @@ mod tests {
             !store.has_blob(&d2).unwrap(),
             "unpinned digest should be pruned"
         );
+    }
+
+    #[test]
+    fn put_blob_from_file_streams_and_verifies_contents() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalStore::open(dir.path().join("store"), None).unwrap();
+
+        let payload = vec![0x5au8; STREAM_COPY_CHUNK_BYTES * 2 + 17];
+        let src = dir.path().join("artifact.bin");
+        fs::write(&src, &payload).unwrap();
+
+        let digest = store.put_blob_from_file(&src).unwrap();
+        assert_eq!(digest, Digest::of_bytes(&payload));
+        assert_eq!(store.get_blob(&digest).unwrap().unwrap(), payload);
+
+        // Second call hits existing blob without error.
+        let again = store.put_blob_from_file(&src).unwrap();
+        assert_eq!(again, digest);
+
+        // Empty file returns canonical empty digest.
+        let empty = dir.path().join("empty.bin");
+        fs::write(&empty, b"").unwrap();
+        let empty_digest = store.put_blob_from_file(&empty).unwrap();
+        assert_eq!(empty_digest, Digest::of_bytes(b""));
     }
 }

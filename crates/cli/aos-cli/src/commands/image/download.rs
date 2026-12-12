@@ -195,7 +195,8 @@ async fn download_store_backed_image(
     prepare_partial_identity(output, image, args.no_resume, printer)?;
     let nar_cache = nar_cache_path(output)?;
     if args.no_resume && nar_cache.exists() {
-        fs::remove_dir_all(&nar_cache)
+        tokio::fs::remove_dir_all(&nar_cache)
+            .await
             .with_context(|| format!("removing {}", nar_cache.display()))?;
     }
     let requests = [NarDownloadRequest {
@@ -251,7 +252,8 @@ async fn download_store_backed_image(
     }
     destination.commit()?;
     transfer.finish();
-    fs::remove_dir_all(&nar_cache)
+    tokio::fs::remove_dir_all(&nar_cache)
+        .await
         .with_context(|| format!("removing completed NAR cache {}", nar_cache.display()))?;
     print_download_result(output, image, 0, started.elapsed(), false, printer)
 }

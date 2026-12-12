@@ -245,8 +245,7 @@ fn capture_action_outputs(
                 root_directory_digest: Some(root_digest),
             });
         } else if file_type.is_file() {
-            let bytes = fs::read(&full)?;
-            let digest = store.put_blob_unverified(&bytes)?;
+            let digest = store.put_blob_from_file(&full)?;
             let is_executable = (meta.mode() & 0o111) != 0;
             output_files.push(OutputFile {
                 path: rel_str,
@@ -441,8 +440,7 @@ fn capture_directory_tree(
             children.push(child_dir);
             children.append(&mut grandchildren);
         } else if file_type.is_file() {
-            let bytes = fs::read(&path)?;
-            let digest = store.put_blob_unverified(&bytes)?;
+            let digest = store.put_blob_from_file(&path)?;
             let is_executable = (meta.mode() & 0o111) != 0;
             files.push(FileNode {
                 name,
