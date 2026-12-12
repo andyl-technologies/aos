@@ -9,9 +9,24 @@ dependency fetches. The introductory packaging walkthrough is
 The language-specific builders themselves live in focused modules under
 `pkgs/build-support/_builders/` (`cargo.nix`, `go.nix`, `bazel.nix`,
 `autotools.nix`, `cmake.nix`, `meson.nix`, and `python.nix`, plus shared
-`_common.nix`, `_cc-for-build.nix`, `_cargo-build-linker.nix`, and
-`_cross-introspection.nix` helpers) and are re-exported into the package set by
-the `pkgs/build-support/_language-builders.nix` facade.
+`_common.nix`, `pkgs/build-support/_builders/_cc-for-build.nix`,
+`_cargo-build-linker.nix`, and `_cross-introspection.nix` helpers) and are
+re-exported into the package set by the
+`pkgs/build-support/_language-builders.nix` facade. When cross-compiling
+packages with build-time C/C++ code generators, use
+`pkgs/build-support/_builders/_cc-for-build.nix` to generate
+`.aos-build-tools/cc-for-build` (and optionally `cxx-for-build`) wrappers that
+strip target SDK, include, library, and architecture flags before invoking the
+build compiler.
+
+Family-specific recipe helpers outside `_language-builders.nix` handle repeated
+packaging patterns without duplicating phase boilerplate:
+
+- `pkgs/build-support/_perl-xs-module.nix` builds compiled Perl XS
+  (`ExtUtils::MakeMaker`) CPAN modules with deterministic `perllocal.pod`/`.packlist`
+  cleanup, runtime-closure registration, and cross-compilation configuration.
+- `pkgs/libs/_docbook-xml.nix` packages DocBook XML 4.x document type
+  definitions under `share/xml/docbook/schema/dtd/<version>`.
 
 ## Dependencies, hardening, and parallelism
 
