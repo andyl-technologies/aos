@@ -122,13 +122,12 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 - [AOS Hub](hub/README.md) indexes the multi-tenant registry and binary-cache
   host: surface topology, domain model, delivery, tenancy and auth, retention
   and GC, OCI GC, configuration changes, control plane, and runtimes.
-- [Formal model](hub/formal-model.md) covers the Lean specification of the Hub
+- [Formal model](hub/formal-model.md) covers the Lean 4 specification of the Hub
   as a distributed system, its [platform assumptions](hub/formal-model-assumptions.md),
-  [proved theorems](hub/formal-model-theorems/README.md), and
-  [conformance work list](hub/formal-model-conformance/README.md).
-- [Hybrid runtime topology](hub/hybrid/README.md) indexes the Native +
-  Cloudflare Workers hybrid mode, routing and authority, storage work protocol,
-  workflows, state portability, and acceptance gates.
+  headline theorem summary, Rust-replayed conformance vectors, and known limits.
+- [Hybrid runtime topology](hub/hybrid/README.md) covers the Native +
+  Cloudflare Workers hybrid mode, the [storage work protocol](hub/hybrid/storage-work-protocol.md),
+  and [state, deployment, and operations](hub/hybrid/deployment-and-state.md).
 
 ## Release publishing
 

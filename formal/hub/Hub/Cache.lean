@@ -1,7 +1,3 @@
-import Hub.Cache.Collect
-import Hub.Cache.Residual
-import Hub.Cache.Counterexample
-import Hub.Cache.Everywhere
 
 /-!
 # The binary cache

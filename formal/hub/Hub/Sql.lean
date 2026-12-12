@@ -4,10 +4,6 @@ import Hub.Sql.Isolation
 import Hub.Sql.Locks
 import Hub.Sql.WriteSkew
 import Hub.Sql.LockOrder
-import Hub.Sql.Rows
-import Hub.Sql.RowSet
-import Hub.Sql.LockRows
-import Hub.Sql.Repeatable
 
 /-!
 # Checked batches, guard backings, and SQL isolation
