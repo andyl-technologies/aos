@@ -49,14 +49,55 @@ mod capture_tests;
 
 const CLASSIFICATION_VERSION: &str = "aos-hub.snapshot-classification/v1";
 const LEGACY_CONTRACT: &str = include_str!("schema-v3.tsv");
-const GENERATION4_CONTRACT: &str = include_str!("schema-v4.tsv");
-const GENERATION5_CONTRACT: &str = include_str!("schema-v5.tsv");
-const GENERATION6_CONTRACT: &str = include_str!("schema-v6.tsv");
-const GENERATION7_CONTRACT: &str = include_str!("schema-v7.tsv");
-const GENERATION8_CONTRACT: &str = include_str!("schema-v8.tsv");
-const GENERATION12_CONTRACT: &str = include_str!("schema-v12.tsv");
-static GENERATION13_CONTRACT: LazyLock<String> =
-    LazyLock::new(|| [GENERATION12_CONTRACT, include_str!("schema-v13-delta.tsv")].concat());
+static GENERATION4_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    merge_sorted_table_contract(
+        "# Explicit generation-4 contract; generation-3 contract remains immutable.",
+        LEGACY_CONTRACT,
+        include_str!("schema-v4-delta.tsv"),
+    )
+});
+static GENERATION5_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    merge_sorted_table_contract(
+        "# Explicit generation-5 contract; generation-3 and generation-4 contracts remain immutable.",
+        GENERATION4_CONTRACT.as_str(),
+        include_str!("schema-v5-delta.tsv"),
+    )
+});
+static GENERATION6_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    merge_sorted_table_contract(
+        "# Explicit generation-6 contract; generation-3, generation-4 and generation-5 contracts remain immutable.",
+        GENERATION5_CONTRACT.as_str(),
+        include_str!("schema-v6-delta.tsv"),
+    )
+});
+static GENERATION7_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    merge_sorted_table_contract(
+        "# Explicit generation-7 contract; generation-3 through generation-6 contracts remain immutable.",
+        GENERATION6_CONTRACT.as_str(),
+        include_str!("schema-v7-delta.tsv"),
+    )
+});
+static GENERATION8_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    merge_sorted_table_contract(
+        "# Explicit generation-8 contract; generation-3 through generation-7 contracts remain immutable.",
+        GENERATION7_CONTRACT.as_str(),
+        include_str!("schema-v8-delta.tsv"),
+    )
+});
+static GENERATION12_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    merge_sorted_table_contract(
+        "# Explicit generation-12 contract; generation-3 through generation-8 contracts remain immutable.",
+        GENERATION8_CONTRACT.as_str(),
+        include_str!("schema-v12-delta.tsv"),
+    )
+});
+static GENERATION13_CONTRACT: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION12_CONTRACT.as_str(),
+        include_str!("schema-v13-delta.tsv"),
+    ]
+    .concat()
+});
 static GENERATION16_CONTRACT: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION13_CONTRACT.as_str(),
@@ -123,6 +164,36 @@ pub(crate) const GENERATION27_RETIRED_COLUMNS: &[(&str, &str)] = &[
     ("oci_gc_deletion_evidence", "evidence_digest"),
     ("oci_untracked_repair_evidence", "evidence_digest"),
 ];
+
+/// Merges a base TSV contract and an additive delta TSV into canonical
+/// sorted-table order with the exact historical header line.
+///
+/// Historical snapshot archives (`v4..v12`) commit to the SHA-256 of the
+/// sorted-table TSV document, so merging delta rows into their table group
+/// preserves byte-for-byte digest compatibility without duplicating full tables.
+pub(crate) fn merge_sorted_table_contract(header: &str, base: &str, delta: &str) -> String {
+    let mut by_table: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for source in [base, delta] {
+        for line in source.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let table = line.split('\t').next().unwrap_or("");
+            by_table.entry(table).or_default().push(line);
+        }
+    }
+
+    let mut out = String::with_capacity(base.len() + delta.len() + header.len() + 2);
+    out.push_str(header);
+    out.push('\n');
+    for lines in by_table.values() {
+        for line in lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
 
 /// Removes retired `(table, column)` rows from a tab-separated contract.
 ///
@@ -633,15 +704,37 @@ impl SnapshotClassifier {
     }
 }
 
+pub(crate) fn generation_contract_document(version: usize) -> Result<&'static str> {
+    Ok(generation_contract(version)?.0)
+}
+
 fn generation_contract(version: usize) -> Result<(&'static str, &'static [&'static str])> {
     match version {
         3 => Ok((LEGACY_CONTRACT, LEGACY_CONTRACT_MIGRATION_DIGESTS)),
-        4 => Ok((GENERATION4_CONTRACT, GENERATION4_MIGRATION_DIGESTS)),
-        5 => Ok((GENERATION5_CONTRACT, GENERATION5_MIGRATION_DIGESTS)),
-        6 => Ok((GENERATION6_CONTRACT, GENERATION6_MIGRATION_DIGESTS)),
-        7 => Ok((GENERATION7_CONTRACT, GENERATION7_MIGRATION_DIGESTS)),
-        8 => Ok((GENERATION8_CONTRACT, GENERATION8_MIGRATION_DIGESTS)),
-        12 => Ok((GENERATION12_CONTRACT, GENERATION12_MIGRATION_DIGESTS)),
+        4 => Ok((
+            GENERATION4_CONTRACT.as_str(),
+            GENERATION4_MIGRATION_DIGESTS,
+        )),
+        5 => Ok((
+            GENERATION5_CONTRACT.as_str(),
+            GENERATION5_MIGRATION_DIGESTS,
+        )),
+        6 => Ok((
+            GENERATION6_CONTRACT.as_str(),
+            GENERATION6_MIGRATION_DIGESTS,
+        )),
+        7 => Ok((
+            GENERATION7_CONTRACT.as_str(),
+            GENERATION7_MIGRATION_DIGESTS,
+        )),
+        8 => Ok((
+            GENERATION8_CONTRACT.as_str(),
+            GENERATION8_MIGRATION_DIGESTS,
+        )),
+        12 => Ok((
+            GENERATION12_CONTRACT.as_str(),
+            GENERATION12_MIGRATION_DIGESTS,
+        )),
         13 => Ok((
             GENERATION13_CONTRACT.as_str(),
             GENERATION13_MIGRATION_DIGESTS.as_slice(),

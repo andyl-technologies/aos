@@ -1,0 +1,10 @@
+# Generation-5 additions to the immutable generation-4 classification.
+mirror_import_objects	retain	job_id	text	no	1	fingerprint
+mirror_import_objects	retain	registry_id	integer	no	0	retain
+mirror_import_objects	retain	original_digest	text	no	0	fingerprint
+mirror_import_objects	retain	original_json	text	no	0	private_json
+mirror_import_objects	retain	progress_json	text	yes	0	private_json
+mirror_import_objects	retain	state	text	no	0	retain
+mirror_import_objects	retain	commit_digest	text	yes	0	fingerprint
+mirror_import_objects	retain	created_at	integer	no	0	retain
+mirror_import_objects	retain	updated_at	integer	no	0	retain

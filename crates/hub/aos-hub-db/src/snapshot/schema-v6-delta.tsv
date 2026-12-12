@@ -1,0 +1,4 @@
+# Generation-6 additions to the immutable generation-5 classification.
+mirror_import_objects	retain	source_path	text	yes	0	private_cell
+mirror_import_objects	retain	source_path_digest	text	yes	0	fingerprint
+mirror_import_objects	retain	copy_operation_id	text	yes	0	retain

@@ -134,7 +134,6 @@ pub fn direct_worker_qualification_fixture() -> (DirectWorkerQualificationArtifa
         cleanup_state: "retained_known_objects".into(),
     };
     let evidence = DirectWorkerQualificationEvidence {
-        installation: None,
         clock_policy,
         qualification_limits: None,
         clock,

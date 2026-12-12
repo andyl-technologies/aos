@@ -16,9 +16,6 @@ use aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH;
 use aos_hub_db::direct_upload::DIRECT_FINAL_GUARD_PATH;
 use aos_hub_db::direct_upload::MAX_DIRECT_CAPABILITY_BYTES;
 use aos_hub_db::direct_upload::MAX_DIRECT_CONTROL_BYTES;
-use aos_hub_db::mirror_guard::batch::MIRROR_GUARD_BATCH_LOOKUP_PATH;
-use aos_hub_db::mirror_guard::MIRROR_GUARD_LOOKUP_PATH;
-use aos_hub_db::mirror_guard::MIRROR_GUARD_MAX_BYTES;
 use aos_hub_db::storage_work::binding_custody::MAX_BINDING_CUSTODY_BYTES;
 use aos_hub_db::storage_work::binding_custody::STORAGE_BINDING_ADOPTION_PATH;
 use aos_hub_db::storage_work::MAX_BINDING_CONTROL_BYTES;
@@ -45,7 +42,6 @@ fn maximum_bytes(route: &str) -> Option<usize> {
         STORAGE_BINDING_CONTROL_PATH => Some(MAX_BINDING_CONTROL_BYTES),
         STORAGE_BINDING_ADOPTION_PATH => Some(MAX_BINDING_CUSTODY_BYTES),
         DIRECT_AUTHORITY_LOOKUP_PATH | DIRECT_FINAL_GUARD_PATH => Some(MAX_DIRECT_CONTROL_BYTES),
-        MIRROR_GUARD_LOOKUP_PATH | MIRROR_GUARD_BATCH_LOOKUP_PATH => Some(MIRROR_GUARD_MAX_BYTES),
         _ => None,
     }
 }
@@ -265,8 +261,6 @@ mod tests {
             STORAGE_BINDING_ADOPTION_PATH,
             DIRECT_AUTHORITY_LOOKUP_PATH,
             DIRECT_FINAL_GUARD_PATH,
-            MIRROR_GUARD_LOOKUP_PATH,
-            MIRROR_GUARD_BATCH_LOOKUP_PATH,
         ] {
             let maximum = maximum_bytes(route).unwrap();
             assert!(completion(route, &digest, &digest, &digest, maximum, maximum, 1).is_some());

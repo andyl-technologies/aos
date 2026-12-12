@@ -865,19 +865,6 @@ pub(crate) async fn execute_r2_storage_work(
                 .await?;
             (StorageWorkOutcome::MultipartAborted { outcome }, 0)
         }
-        StorageWorkOperation::MirrorTransfer { .. }
-        | StorageWorkOperation::InspectMirrorLiveMetadata { .. }
-        | StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
-        | StorageWorkOperation::MirrorTransferBatch { .. }
-        | StorageWorkOperation::InspectMirrorPack { .. }
-        | StorageWorkOperation::InspectMirrorTreeInventory { .. }
-        | StorageWorkOperation::InspectMirrorMembership { .. }
-        | StorageWorkOperation::InspectStoredGitPack { .. } => {
-            anyhow::bail!("mirror requires its exact signed control transport")
-        }
-        StorageWorkOperation::FilterStoredGitPackTree { .. } => {
-            anyhow::bail!("mirror requires its exact signed control transport")
-        }
     };
     Ok(storage_work_result(plan, outcome, source_bytes))
 }

@@ -16,9 +16,18 @@ use sha2::{Digest as _, Sha256};
 
 use super::{OciDocumentProjection, MAX_OCI_PROJECTION_BYTES};
 use crate::hybrid_ingress::HybridOciManifestAdmission;
-use crate::mirror_guard::MirrorGuardIssuer;
 use crate::storage_work::StorageObjectIdentity;
 use crate::storage_work::StorageWorkKey;
+
+/// Identifies the compiled Worker and script version issuing a guard reply.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MirrorGuardIssuer {
+    /// SHA-256 of the actual compiled Worker source.
+    pub source_digest: String,
+    /// Exact deployed script version, or source-derived emulator identity.
+    pub script_version: String,
+}
 
 /// Identifies the independent OCI metadata readback route.
 pub const OCI_PROJECTION_PATH: &str = "/_internal/storage/oci-document-projection";

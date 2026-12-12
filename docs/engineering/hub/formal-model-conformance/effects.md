@@ -18,13 +18,11 @@ the code and the model, not reproduced on a running system.
   on the guard's clock plus the loop's own period.
 - **Code today.** `settle_unknown_mutation`,
   `settle_unknown_pending_mutation`, and `settle_unknown_pending_delete`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs:407-530`),
-  `settle_unknown_by_readback_at`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:592-626`),
-  and DO alarm-driven recovery (`crates/hub/aos-hub-worker/src/hybrid_object.rs:460`)
-  are wired into `HybridObjectGuard` and `external.rs` with bounded
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs`)
+  and DO alarm-driven recovery (`crates/hub/aos-hub-worker/src/hybrid_object.rs`)
+  are wired into `HybridObjectGuard` with bounded
   `dispatch_lag` waits, `NotPerformed` receipts for undispatched intents, and
-  monotonic attempt-stamp metadata across R2, external S3, and standalone
+  monotonic attempt-stamp metadata across R2 and standalone
   native writes (`EFF-3`, now under [Conforms](#conforms)). The remaining gap
   is a provider-qualified arrival bound
   ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival)).
@@ -65,16 +63,16 @@ the code and the model, not reproduced on a running system.
 - **Kind.** design change. The constants in `Hub.Effect.Timing.standard` are
   proposals.
 
-### EFF-4 Dispatch marks are wired in HybridObjectGuard and external.rs, with deterministic operation IDs
+### EFF-4 Dispatch marks are wired in HybridObjectGuard, with deterministic operation IDs
 
 - **Requires.** The intent records when the request was dispatched, in the
   same turn as the provider call; an intent with no mark proves no request
   exists and settles at once.
-- **Code today.** `PendingIntent` with `dispatched_at`, `mutate_with_dispatch_mark`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:532`), and
-  `NotPerformed` settlement are now wired into `HybridObjectGuard` and
-  `external.rs`, and `put_with_operation` (`hybrid_object.rs:1004`) /
-  `delete_staging_with_operation` (`:1264`) accept deterministic caller
+- **Code today.** `PendingIntent` with `dispatched_at` and
+  `NotPerformed` settlement are wired into `HybridObjectGuard`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs`), and
+  `put_with_operation` / `delete_staging_with_operation`
+  (`crates/hub/aos-hub-worker/src/hybrid_object.rs`) accept deterministic caller
   `operation_id`s. The remaining gap is that standalone non-guard paths and
   provider arrival-bound qualification ([EFF-2](#eff-2-settlement-needs-an-established-bound-on-late-arrival))
   do not yet share one unified guard dispatch ledger.
@@ -91,12 +89,12 @@ the code and the model, not reproduced on a running system.
   dispatch the intent can only settle, the operation ends not-performed, and
   the work needs a new operation identifier. One intent is dispatched at most
   once without exception.
-- **Code today.** `HybridObjectGuard` and `external.rs` now record
+- **Code today.** `HybridObjectGuard` records
   `NotPerformed` receipts when settling an undispatched `PendingIntent`
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:532-626`),
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs`),
   and standalone native `settle_unknown_with_lag` settles undispatched
   intents (`UP-27`). Non-guard paths remain unverified.
-- **Status.** confirmed for `HybridObjectGuard`, `external.rs`, and
+- **Status.** confirmed for `HybridObjectGuard` and
   standalone native direct upload; reported elsewhere.
 - **Consequence.** Guarded hybrid mutations now satisfy single-dispatch
   undispatched settlement; uniform coverage across all adapters awaits
@@ -332,10 +330,10 @@ the code and the model, not reproduced on a running system.
   before it lands. A provider condition or a HEAD comparison inside the guard
   is a cross-check that can only refuse more, and an implementation should
   keep it.
-- **Code today.** External conditional DELETE dispatch is disabled
-  (`crates/hub/aos-hub-worker/src/hybrid_object_state/external.rs:476-480`).
-  The R2 guard compares the reviewed version inside the guard:
-  `matches_delete_observation` was read, its call site was not.
+- **Code today.** External conditional DELETE dispatch is retired along with
+  the unenabled Worker external-object guard; the R2 guard compares the reviewed
+  version inside `HybridObjectGuard`
+  (`crates/hub/aos-hub-worker/src/hybrid_object_state.rs`).
 - **Status.** confirmed for the disabled dispatch; reported for the R2
   comparison's call site.
 - **Support.** `delete_removes_reviewed`, `one_at_a_time`; vector

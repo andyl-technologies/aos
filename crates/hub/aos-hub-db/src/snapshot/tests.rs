@@ -28,7 +28,7 @@ fn historical_contract_keeps_exact_digests_and_refuses_mixed_generations() {
     assert_eq!(generation6.manifest().migration_digests, digests()[..6]);
     assert_eq!(
         generation6.manifest().classification_digest,
-        hex::encode(Sha256::digest(GENERATION6_CONTRACT))
+        hex::encode(Sha256::digest(GENERATION6_CONTRACT.as_bytes()))
     );
     assert!(!generation6.tables.contains_key("surface_object_usage"));
     assert!(
@@ -46,7 +46,7 @@ fn historical_contract_keeps_exact_digests_and_refuses_mixed_generations() {
     assert_eq!(generation5.manifest().migration_digests, digests()[..5]);
     assert_eq!(
         generation5.manifest().classification_digest,
-        hex::encode(Sha256::digest(GENERATION5_CONTRACT))
+        hex::encode(Sha256::digest(GENERATION5_CONTRACT.as_bytes()))
     );
     assert_eq!(generation5.tables["mirror_import_objects"].columns.len(), 9);
     assert_eq!(
@@ -65,7 +65,7 @@ fn historical_contract_keeps_exact_digests_and_refuses_mixed_generations() {
     );
     assert_eq!(
         generation4.manifest().classification_digest,
-        hex::encode(Sha256::digest(GENERATION4_CONTRACT))
+        hex::encode(Sha256::digest(GENERATION4_CONTRACT.as_bytes()))
     );
 
     assert!(SnapshotClassifier::new(SCHEMA_IDENTITY, 3, &digests(), &shapes()).is_err());
@@ -1012,7 +1012,7 @@ fn generation8_adds_channel_classification_without_changing_generation7() {
     assert_eq!(previous.manifest.migration_digests, digests()[..7]);
     assert_eq!(
         previous.manifest.classification_digest,
-        hex::encode(Sha256::digest(GENERATION7_CONTRACT))
+        hex::encode(Sha256::digest(GENERATION7_CONTRACT.as_bytes()))
     );
     assert!(!previous.tables.contains_key("release_channel_advances"));
     assert_eq!(current.tables.len(), previous.tables.len() + 1);
