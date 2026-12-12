@@ -1,13 +1,12 @@
 ##! distlib — Low-level Python packaging library
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
-  python3,
 }: let
   version = "0.3.9";
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "distlib";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -36,33 +35,12 @@ in
       hash = "sha256-pg8g3qZGuKM/Pndy903AstB3LSg37hNCoAZFyB7flAM=";
     };
 
-    buildDeps = [python3];
-    runtimeDeps = [python3];
-    propagatedDeps = [];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd distlib-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          SITE=$out/lib/python3.14/site-packages
-          mkdir -p $SITE
-          cp -r distlib $SITE/
-          mkdir -p $SITE/distlib-${version}.dist-info
-          printf 'Metadata-Version: 2.1\nName: distlib\nVersion: ${version}\n' \
-            > $SITE/distlib-${version}.dist-info/METADATA
-          printf 'distlib\n' \
-            > $SITE/distlib-${version}.dist-info/top_level.txt
-          touch $SITE/distlib-${version}.dist-info/INSTALLER
-        '';
-      }
-    ];
+    installModules = ["distlib"];
+    distInfo = {
+      name = "distlib";
+      installer = true;
+      topLevel = "distlib";
+    };
 
     meta = {
       description = "distlib — low-level Python packaging library";

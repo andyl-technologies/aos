@@ -5,11 +5,18 @@
   fetchurl,
   buildPackages,
 }: let
-  version = "1.17.0";
+  mkXorgPackage = import ./_xorg-package.nix {
+    inherit lib mkAutotoolsPackage fetchurl buildPackages;
+  };
 in
-  mkAutotoolsPackage {
-    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
+  mkXorgPackage {
+    category = "proto";
     pname = "xcb-proto";
+    # Keep module compatibility at this release until a broader policy is reviewed.
+    version = "1.17.0";
+    versionPin = true;
+    hash = "130lc8jx43s83496nc8jn47zixjcp4abgsz69pvrjiqg279aq6rc";
+
     smokeTest = lib.qualification.pythonScriptProbe {
       primary = {
         input = "The installed core XCB protocol description.";
@@ -59,29 +66,14 @@ in
         stderr = "";
       };
     };
-    # Keep module compatibility at this release until a broader policy is reviewed.
-    version = "=${version}";
-    src = fetchurl {
-      urls = ["https://www.x.org/releases/individual/proto/xcb-proto-${version}.tar.xz"];
-      hash = "130lc8jx43s83496nc8jn47zixjcp4abgsz69pvrjiqg279aq6rc";
-    };
-    buildDeps = [buildPackages.python3 buildPackages.libxml2];
-    runtimeDeps = [];
 
-    dontDisableStatic = true;
+    extraBuildDeps = [buildPackages.python3 buildPackages.libxml2];
     env.PYTHON = "${buildPackages.python3}/bin/python3";
-    doCheck = true;
     doCrossCheck = true;
-    postInstall = ''
-      mkdir -p "$out/share/licenses/xcb-proto"
-      mkdir -p "$out/lib/pkgconfig"
-      ln -s "$out/share/pkgconfig/xcb-proto.pc" "$out/lib/pkgconfig/xcb-proto.pc"
+    pkgconfigLink = "xcb-proto.pc";
+    extraPostInstall = ''
       cp -r doc "$out/share/doc"
-      cp COPYING "$out/share/licenses/xcb-proto/"
     '';
-    meta = {
-      description = "XCB protocol descriptions and Python generator";
-      homepage = "https://www.x.org/";
-      license = "MIT";
-    };
+
+    description = "XCB protocol descriptions and Python generator";
   }

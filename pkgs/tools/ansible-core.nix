@@ -1,11 +1,10 @@
 ##! ansible-core — Agentless IT automation engine and command-line tools
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
   buildPackages,
-  stdenv,
   glibc-locales,
   openssh,
   packaging,
@@ -18,7 +17,6 @@
   python3-resolvelib,
 }: let
   version = "2.21.5";
-  sitePackages = "lib/python3.14/site-packages";
 
   # Runtime import closure from requirements.txt, including the modules the
   # direct requirements import in turn. Every command searches these
@@ -33,9 +31,9 @@
     packaging
     python3-resolvelib
   ];
-  pythonPath = map (dep: "${dep}/${sitePackages}") pythonDeps;
+  pythonDepRoots = map (dep: "${dep}") pythonDeps;
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
 
     pname = "ansible-core";
@@ -48,113 +46,88 @@ in
       urls = ["https://files.pythonhosted.org/packages/source/a/ansible-core/ansible_core-${version}.tar.gz"];
       hash = "sha256-ZbsxSMWOu4Q81QdABMgF9ATxUhFNmEdt2CMyRhbJxss=";
     };
+    sourceRoot = "ansible_core-${version}";
 
-    buildDeps = [buildPackages.python3 buildPackages.setuptools];
-    runtimeDeps = [python3 glibc-locales openssh] ++ pythonDeps;
-    propagatedDeps = [python3] ++ pythonDeps;
+    buildMode = "wheel";
+    inherit pythonDeps;
+    runtimeDeps = [glibc-locales openssh];
+    licenseFiles = [
+      "COPYING"
+      "licenses/*.txt"
+    ];
 
-    phases =
-      [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd ansible_core-${version}
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            # Build through the declared backend so package data and console
-            # entry points match the upstream wheel.
-            PYTHONPATH=${buildPackages.setuptools}/${sitePackages} \
-              ${buildPackages.python3}/bin/python3 -c \
-                'from setuptools.build_meta import build_wheel; build_wheel("dist")'
-          '';
-        }
-        {
-          name = "install";
-          script = ''
-            mkdir -p "$out/${sitePackages}" "$out/bin" "$out/share/licenses/ansible-core"
+    postInstall = ''
+      mkdir -p "$out/bin"
 
-            # Unpack the wheel and write one launcher per console entry point.
-            # Launchers pin the source-built interpreter and dependency paths
-            # and fall back to the packaged OpenSSH client for SSH connections
-            # when the caller's PATH has none. Ansible refuses to start
-            # without a UTF-8 locale, so launchers also default LOCPATH to the
-            # packaged locale data; an explicit LOCPATH remains in effect.
-            ${buildPackages.python3}/bin/python3 - <<'PY'
-            import configparser
-            import os
-            from pathlib import Path
-            from zipfile import ZipFile
+      # Write one launcher per console entry point. Launchers pin the
+      # source-built interpreter and dependency paths and fall back to the
+      # packaged OpenSSH client for SSH connections when the caller's PATH
+      # has none. Ansible refuses to start without a UTF-8 locale, so
+      # launchers also default LOCPATH to the packaged locale data; an
+      # explicit LOCPATH remains in effect.
+      ${buildPackages.python3}/bin/python3 - <<'PY'
+      import configparser
+      import os
+      from pathlib import Path
 
-            out = Path(os.environ["out"])
-            site = out / "${sitePackages}"
-            wheel, = Path("dist").glob("*.whl")
-            with ZipFile(wheel) as archive:
-                archive.extractall(site)
+      out = Path(os.environ["out"])
+      site_packages = os.environ["PYTHON_SITE_PACKAGES"]
+      site = out / site_packages
 
-            entry_points, = site.glob("ansible_core-*.dist-info/entry_points.txt")
-            parser = configparser.ConfigParser()
-            parser.optionxform = str
-            parser.read(entry_points)
+      entry_points, = site.glob("ansible_core-*.dist-info/entry_points.txt")
+      parser = configparser.ConfigParser()
+      parser.optionxform = str
+      parser.read(entry_points)
 
-            search_path = [str(site)] + ${builtins.toJSON pythonPath}
-            for name, target in parser["console_scripts"].items():
-                module, function = target.split(":")
-                launcher = out / "bin" / name
-                launcher.write_text(
-                    "#!${python3}/bin/python3\n"
-                    "import os\n"
-                    "import sys\n"
-                    f"sys.path[0:0] = {search_path!r}\n"
-                    "os.environ.setdefault('LOCPATH', '${glibc-locales}/lib/locale')\n"
-                    "os.environ['PATH'] = os.pathsep.join(\n"
-                    "    filter(None, [os.environ.get('PATH'), '${openssh}/bin'])\n"
-                    ")\n"
-                    f"from {module} import {function}\n"
-                    f"sys.exit({function}())\n"
-                )
-                launcher.chmod(0o755)
-            PY
-
-            cp COPYING "$out/share/licenses/ansible-core/"
-            cp licenses/*.txt "$out/share/licenses/ansible-core/"
-          '';
-        }
+      search_path = [str(site)] + [
+          str(Path(dep) / site_packages)
+          for dep in ${builtins.toJSON pythonDepRoots}
       ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            export HOME="$TMPDIR/home" LC_ALL=C.UTF-8
-            mkdir -p "$HOME"
-            "$out/bin/ansible" --version | grep -q '^ansible \[core ${version}\]'
+      for name, target in parser["console_scripts"].items():
+          module, function = target.split(":")
+          launcher = out / "bin" / name
+          launcher.write_text(
+              "#!${python3}/bin/python3\n"
+              "import os\n"
+              "import sys\n"
+              f"sys.path[0:0] = {search_path!r}\n"
+              "os.environ.setdefault('LOCPATH', '${glibc-locales}/lib/locale')\n"
+              "os.environ['PATH'] = os.pathsep.join(\n"
+              "    filter(None, [os.environ.get('PATH'), '${openssh}/bin'])\n"
+              ")\n"
+              f"from {module} import {function}\n"
+              f"sys.exit({function}())\n"
+          )
+          launcher.chmod(0o755)
+      PY
+    '';
 
-            # The local connection runs task commands through /bin/sh by
-            # default, which a build sandbox need not provide.
-            export ANSIBLE_EXECUTABLE=${buildPackages.bash}/bin/sh
+    installCheck = ''
+      export HOME="$TMPDIR/home" LC_ALL=C.UTF-8
+      mkdir -p "$HOME"
+      "$out/bin/ansible" --version | grep -q '^ansible \[core ${version}\]'
 
-            # Run a local play to exercise templating, the YAML loader,
-            # module packaging, and a module executed by the source-built
-            # interpreter.
-            cat > "$TMPDIR/play.yml" <<'EOF'
-            - hosts: localhost
-              connection: local
-              gather_facts: false
-              tasks:
-                - ansible.builtin.copy:
-                    dest: "{{ lookup('env', 'TMPDIR') }}/rendered.txt"
-                    content: "{{ 'aos' | upper }}-{{ [1, 2, 3] | sum }}\n"
-            EOF
-            "$out/bin/ansible-playbook" -i localhost, \
-              -e ansible_python_interpreter=${python3}/bin/python3 \
-              "$TMPDIR/play.yml"
-            grep -qx 'AOS-6' "$TMPDIR/rendered.txt"
-          '';
-        }
-      ];
+      # The local connection runs task commands through /bin/sh by
+      # default, which a build sandbox need not provide.
+      export ANSIBLE_EXECUTABLE=${buildPackages.bash}/bin/sh
+
+      # Run a local play to exercise templating, the YAML loader,
+      # module packaging, and a module executed by the source-built
+      # interpreter.
+      cat > "$TMPDIR/play.yml" <<'EOF'
+      - hosts: localhost
+        connection: local
+        gather_facts: false
+        tasks:
+          - ansible.builtin.copy:
+              dest: "{{ lookup('env', 'TMPDIR') }}/rendered.txt"
+              content: "{{ 'aos' | upper }}-{{ [1, 2, 3] | sum }}\n"
+      EOF
+      "$out/bin/ansible-playbook" -i localhost, \
+        -e ansible_python_interpreter=${python3}/bin/python3 \
+        "$TMPDIR/play.yml"
+      grep -qx 'AOS-6' "$TMPDIR/rendered.txt"
+    '';
 
     smokeTest = lib.qualification.singleCommandProbe {
       primary = {

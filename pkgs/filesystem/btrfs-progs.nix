@@ -1,9 +1,8 @@
 ##! btrfs-progs — Btrfs filesystem utilities and library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   acl,
   attr,
@@ -17,7 +16,7 @@
 }: let
   version = "7.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "btrfs-progs";
     smokeTest = lib.qualification.commandProbe {
@@ -102,7 +101,7 @@ in
       hash = "sha256-0fVcwpcTmMkULqp50gPmPVhqO0uGf5VmZKHWgyLNTjQ=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       acl
       attr
@@ -116,7 +115,8 @@ in
     ];
     propagatedDeps = [acl attr lzo openssl util-linux zlib zstd];
 
-    configureFlags = builtins.concatStringsSep " " [
+    dontDisableStatic = true;
+    configureFlags = [
       # The release ships its complete reStructuredText manual sources, but
       # AOS does not yet package the Sphinx documentation toolchain.
       "--disable-documentation"
@@ -124,7 +124,7 @@ in
       "--with-crypto=openssl"
       "--with-convert=ext2"
     ];
-    makeFlags = "udevruledir=$out/lib/udev/rules.d";
+    makeFlags = [''udevruledir="$out/lib/udev/rules.d"''];
 
     postInstall = ''
       mkdir -p "$out/share/bash-completion/completions"

@@ -9,14 +9,17 @@
 }: {
   pname,
   version,
+  versionPin ? false,
   hash,
   description,
   category ? "lib",
   upstreamName ? pname,
   platformSupport ? lib.packagePlatform.presets.linuxAndDarwinPublic,
+  smokeTest ? null,
   extraBuildDeps ? [],
   runtimeDeps ? [],
   propagatedDeps ? [],
+  env ? {},
   malloc0ReturnsNull ? false,
   preConfigure ? "",
   configureFlags ? [],
@@ -41,13 +44,17 @@ in
       inherit
         platformSupport
         pname
-        version
         runtimeDeps
         propagatedDeps
         dontDisableStatic
         doCheck
         doCrossCheck
         ;
+
+      version =
+        if versionPin
+        then "=${version}"
+        else version;
 
       src = fetchurl {
         urls = [
@@ -75,5 +82,7 @@ in
         homepage = "https://www.x.org/";
       };
     }
+    // lib.optionalAttrs (smokeTest != null) {inherit smokeTest;}
+    // lib.optionalAttrs (env != {}) {inherit env;}
     // lib.optionalAttrs (preConfigure != "") {inherit preConfigure;}
   )

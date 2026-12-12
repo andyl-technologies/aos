@@ -1,14 +1,14 @@
 ##! Cython — C extensions for Python
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
   setuptools,
 }: let
   version = "3.0.12";
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "cython";
     smokeTest = lib.qualification.commandProbe {
@@ -89,60 +89,38 @@ in
       hash = "sha256-uYi7KXznbGceKMl9AXuVQRAQ98d/pmI90LtH7tGu4bw=";
     };
 
-    buildDeps = [
-      python3
-      setuptools
+    pythonDeps = [setuptools];
+
+    # Direct copy install — Cython is installed as pure Python (without
+    # compiling its own .pyx extensions) to avoid bootstrapping problems.
+    # The pure-Python fallback works fine for compiling other packages.
+    installModules = [
+      "Cython"
+      "pyximport"
+      "cython.py"
     ];
-    runtimeDeps = [
-      python3
-      setuptools
-    ];
-    propagatedDeps = [];
+    distInfo = {
+      name = "Cython";
+      installer = true;
+      topLevel = "Cython\npyximport\ncython";
+    };
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd cython-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          # Direct copy install — Cython is installed as pure Python (without
-          # compiling its own .pyx extensions) to avoid bootstrapping problems.
-          # The pure-Python fallback works fine for compiling other packages.
-          SITE=$out/lib/python3.14/site-packages
-          mkdir -p $SITE $out/bin
+    postInstall = ''
+      mkdir -p "$out/bin"
 
-          cp -r Cython $SITE/
-          cp -r pyximport $SITE/
-          cp cython.py $SITE/
-
-          # Each console script resolves its own modules without requiring
-          # an activated Python profile or caller-provided PYTHONPATH.
-          for script in cython cythonize cygdb; do
-            if [ -f bin/$script ]; then
-              {
-                printf '#!%s/bin/python3\n' ${python3}
-                printf 'import sys\nsys.path.insert(0, "%s")\n' "$SITE"
-                tail -n +2 "bin/$script"
-              } > "$out/bin/$script"
-              chmod +x "$out/bin/$script"
-            fi
-          done
-
-          # Write metadata
-          mkdir -p $SITE/Cython-${version}.dist-info
-          printf 'Metadata-Version: 2.1\nName: Cython\nVersion: ${version}\n' \
-            > $SITE/Cython-${version}.dist-info/METADATA
-          printf 'Cython\npyximport\ncython\n' \
-            > $SITE/Cython-${version}.dist-info/top_level.txt
-          touch $SITE/Cython-${version}.dist-info/INSTALLER
-        '';
-      }
-    ];
+      # Each console script resolves its own modules without requiring
+      # an activated Python profile or caller-provided PYTHONPATH.
+      for script in cython cythonize cygdb; do
+        if [ -f "bin/$script" ]; then
+          {
+            printf '#!%s/bin/python3\n' ${python3}
+            printf 'import sys\nsys.path.insert(0, "%s")\n' "$site"
+            tail -n +2 "bin/$script"
+          } > "$out/bin/$script"
+          chmod +x "$out/bin/$script"
+        fi
+      done
+    '';
 
     meta = {
       description = "Cython — C extensions compiler for Python";
