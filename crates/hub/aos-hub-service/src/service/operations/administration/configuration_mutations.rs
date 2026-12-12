@@ -25,14 +25,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, InstanceSettingsPlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -46,48 +38,63 @@ impl RpcService {
                 "instance settings changed after planning".to_string(),
             ));
         }
-        for (key, value) in &input.writes {
-            self.db
-                .replace_instance_setting_value(key, value.as_deref())
-                .await
-                .map_err(RpcError::internal)?;
-        }
-        self.invalidate_instance_settings_cache().await;
-
-        let actor_id = claims_principal(&claims).map(|principal| principal.id);
-        let touched: Vec<&str> = input.writes.iter().map(|(key, _)| key.as_str()).collect();
-        let detail = touched.join(", ");
-        if let Err(err) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                actor_id,
-                &claims.sub,
-                "instance.settings",
-                "",
-                Some(&plan.plan_id),
-                None,
-                None,
-                Some(&detail),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{err:#}"), "recording instance.settings audit");
-        }
-
         let settings = self
             .db
-            .instance_settings()
+            .preview_instance_settings(&input.writes)
             .await
             .map_err(RpcError::internal)?;
-        self.invalidate_instance_settings_cache().await;
-        crate::web::console_render::apply_instance_settings(&settings);
         let response = pb::GetInstanceSettingsResponse {
             resource_version: instance_settings_digest(&settings)?,
             settings: Some(instance_settings_to_pb(&settings)),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let now = clock::now_unix_secs();
+        let actor_id = claims_principal(&claims).map(|principal| principal.id);
+        let touched: Vec<&str> = input.writes.iter().map(|(key, _)| key.as_str()).collect();
+        let detail = touched.join(", ");
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "instance.settings",
+            scope: "instance",
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            "instance",
+            Permission::IamAdmin,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_instance_settings_plan(&input.writes, &audit, &commit)
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
+        self.invalidate_instance_settings_cache().await;
+        crate::web::console_render::apply_instance_settings(&settings);
         Ok(response)
     }
 

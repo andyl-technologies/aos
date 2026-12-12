@@ -18,6 +18,47 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanStageEndpointGenerationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<EndpointMutationPlanInput>(
+                &claims,
+                "stage_endpoint_generation",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let masked_match = existing.request.stable_id == req.endpoint_id
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && existing.request.carry_forward_consumer_scopes
+                    == req.carry_forward_consumer_scopes
+                && existing.request.update_mask == req.update_mask
+                && match (&existing.request.revision, &req.revision) {
+                    (Some(a), Some(b)) => {
+                        req.update_mask.iter().all(|field| match field.as_str() {
+                            "revision.boundary_revision" => {
+                                a.boundary_revision == b.boundary_revision
+                            }
+                            "revision.ingress_kind" => a.ingress_kind == b.ingress_kind,
+                            "revision.listener_configuration_ref" => {
+                                a.listener_configuration_ref == b.listener_configuration_ref
+                            }
+                            "revision.tls" => a.tls == b.tls,
+                            "revision.probe_configuration_ref" => {
+                                a.probe_configuration_ref == b.probe_configuration_ref
+                            }
+                            _ => false,
+                        })
+                    }
+                    (None, None) => true,
+                    _ => false,
+                };
+            if masked_match {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let endpoint = self
             .managed_endpoint(auth, &req.endpoint_id, Permission::EndpointManage)
             .await?;
@@ -48,6 +89,26 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanActivateEndpointGenerationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<EndpointActivationPlanInput>(
+                &claims,
+                "activate_endpoint_generation",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.endpoint_id == req.endpoint_id
+                && existing.target_generation == req.generation
+                && parse_resource_version(&req.expected_resource_version, 0).ok()
+                    == Some(existing.expected_resource_version)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         if req.generation <= 0 {
             return Err(RpcError::invalid("generation must be positive"));
         }
@@ -117,7 +178,7 @@ impl RpcService {
             serde_json::to_vec(&input).map_err(RpcError::internal)?,
         ));
         self.create_control_plan(
-            &self.require_claims(auth)?,
+            &claims,
             "activate_endpoint_generation",
             &endpoint.owner_scope_key,
             &input,
@@ -157,6 +218,23 @@ impl RpcService {
         mut req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<EndpointDeletePlanInput>(
+                &claims,
+                "delete_endpoint",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let endpoint = self
             .managed_endpoint(auth, &req.stable_id, Permission::EndpointManage)
             .await?;

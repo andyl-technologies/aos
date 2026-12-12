@@ -604,6 +604,11 @@ impl RpcService {
         let result = plan.apply_result_json.ok_or_else(|| {
             RpcError::internal(anyhow::anyhow!("applied plan has no replay result"))
         })?;
+        if result == aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON {
+            return Err(RpcError::FailedPrecondition(
+                "plan was already applied; reload the resource state".to_string(),
+            ));
+        }
         serde_json::from_str(&result)
             .map(Some)
             .map_err(RpcError::internal)

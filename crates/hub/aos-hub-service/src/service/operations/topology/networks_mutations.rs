@@ -158,14 +158,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_network_policy",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, NetworkPolicyCreatePlanInput) = self
             .load_control_plan(
                 auth,
@@ -185,9 +177,20 @@ impl RpcService {
             Self::network_policy_identity_spec(&input.request.kind, input.request.identity)?;
         let revision = Self::network_policy_revision_spec(input.request.initial_revision)?;
         let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+            &input.request.owner_scope_key,
+            Permission::NetworkPolicyManage,
+        )?;
         let record = self
             .db
-            .create_network_policy(
+            .create_network_policy_with_plan(
                 &input.request.stable_id,
                 &input.request.owner_scope_key,
                 input.org_id,
@@ -196,13 +199,14 @@ impl RpcService {
                 &revision,
                 &claims.sub,
                 &req.idempotency_key,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         let response = pb::NetworkPolicyResponse {
             network_policy: Some(self.network_policy_message(record).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -225,14 +229,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "revise_network_policy",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, NetworkPolicyRevisionPlanInput) = self
             .load_control_plan(
                 auth,
@@ -241,17 +237,30 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
-        self.managed_network_policy(auth, &input.request.boundary_id)
+        let boundary = self
+            .managed_network_policy(auth, &input.request.boundary_id)
             .await?;
         let spec = Self::network_policy_revision_spec(input.request.spec)?;
         let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+            &boundary.owner_scope_key,
+            Permission::NetworkPolicyManage,
+        )?;
         let record = self
             .db
-            .revise_network_policy(
+            .revise_network_policy_with_plan(
                 &input.request.boundary_id,
                 &spec,
                 &claims.sub,
                 input.expected_boundary_version,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -259,7 +268,7 @@ impl RpcService {
             revision: Some(Self::network_policy_revision_message(record)?),
             coordination_operation: None,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -318,14 +327,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_network_policy",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, NetworkPolicyDeletePlanInput) = self
             .load_control_plan(
                 auth,
@@ -342,13 +343,23 @@ impl RpcService {
                 "network policy owner changed after planning".to_string(),
             ));
         }
+        let claims = self.require_claims(auth)?;
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+            &boundary.owner_scope_key,
+            Permission::NetworkPolicyManage,
+        )?;
         self.db
-            .delete_network_policy(&boundary.id, input.expected_resource_version)
+            .delete_network_policy_with_plan(&boundary.id, input.expected_resource_version, &commit)
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 }

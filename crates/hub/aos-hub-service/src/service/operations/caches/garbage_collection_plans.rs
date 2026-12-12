@@ -9,6 +9,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanSetCacheGcPolicyRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanSetCacheGcPolicyRequest>(
+                &claims,
+                "set_cache_gc_policy",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         self.require_cache_permission(auth, &cache, Permission::CacheRetentionManage)
             .await?;
@@ -24,7 +41,6 @@ impl RpcService {
                 "cache GC policy version is stale or desired policy is missing".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims,
             "set_cache_gc_policy",
@@ -114,6 +130,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanAcknowledgeCacheGcFirstSweepRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanAcknowledgeCacheGcFirstSweepRequest>(
+                &claims,
+                "acknowledge_cache_gc_first_sweep",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         self.require_cache_permission(auth, &cache, Permission::CacheGcExecute)
             .await?;
@@ -134,7 +167,6 @@ impl RpcService {
                 "cache GC state resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims,
             "acknowledge_cache_gc_first_sweep",
@@ -154,6 +186,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanAbandonCacheGcDeletionJobRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<pb::PlanAbandonCacheGcDeletionJobRequest>(
+                &claims,
+                "abandon_cache_gc_deletion_job",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let cache = self.binary_cache_or_not_found(&req.cache_id).await?;
         self.require_cache_permission(auth, &cache, Permission::CacheGcExecute)
             .await?;
@@ -168,7 +217,6 @@ impl RpcService {
                 "cache GC deletion job resource version is stale".to_string(),
             ));
         }
-        let claims = self.require_claims(auth)?;
         self.create_control_plan(
             &claims,
             "abandon_cache_gc_deletion_job",

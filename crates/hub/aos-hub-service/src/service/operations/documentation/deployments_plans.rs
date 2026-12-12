@@ -15,6 +15,27 @@ impl RpcService {
         req: pb::PlanConfigureAbilityDeploymentReporterRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<AbilityDeploymentReporterPlanInput>(
+                &claims,
+                "configure_ability_deployment_reporter",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.registry_slug != req.registry
+                || stored.deployment != req.deployment
+                || stored.principal_kind != req.principal_kind
+                || stored.principal_ref != req.principal_ref
+                || stored.enabled != req.enabled
+                || stored.baseline_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.registry).await?;
         let scope_key = self
             .db

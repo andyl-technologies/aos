@@ -309,7 +309,7 @@ impl Database {
                 AND plan_kind = ?5
                 AND applied_at IS NULL
                 AND expired_at IS NULL
-                AND (apply_idempotency_key IS NULL OR apply_idempotency_key = ?3)
+                AND apply_idempotency_key IS NULL
                 AND expires_at > ?2
                 AND actor_kind = ?6",
         );
@@ -372,7 +372,79 @@ impl Database {
             sql.push_str(" AND confirmation_hash IS NULL");
         }
 
+        if let Some((target_scope, permission)) = commit.required_permission {
+            validate_key_bytes(target_scope, "required authorization scope", 128)?;
+            let Some(actor_id) = commit.actor_id else {
+                bail!("SQL RBAC plan commit predicate requires an actor id");
+            };
+            let roles = [
+                aos_hub_model::domain::Role::Owner,
+                aos_hub_model::domain::Role::Admin,
+                aos_hub_model::domain::Role::Maintainer,
+                aos_hub_model::domain::Role::Developer,
+                aos_hub_model::domain::Role::Viewer,
+            ]
+            .into_iter()
+            .filter(|role| aos_hub_model::domain::role_grants(*role).contains(&permission))
+            .map(|role| format!("'{}'", role.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+            if roles.is_empty() {
+                bail!("no role grants permission '{}'", permission.as_str());
+            }
+            params.push(crate::value::Value::Text(target_scope.to_string()));
+            let scope_idx = params.len();
+            params.push(crate::value::Value::Text(commit.actor_kind.to_string()));
+            let kind_idx = params.len();
+            params.push(crate::value::Value::Int(actor_id));
+            let id_idx = params.len();
+            sql.push_str(&format!(
+                " AND EXISTS (
+                    SELECT 1 FROM memberships m
+                    JOIN authorization_scope_ancestors a
+                      ON a.ancestor_scope_key = m.scope_key
+                    JOIN authorization_scopes granted
+                      ON granted.scope_key = m.scope_key
+                    LEFT JOIN orgs granted_org
+                      ON granted_org.id = granted.org_id
+                    JOIN authorization_scopes target_scope
+                      ON target_scope.scope_key = a.descendant_scope_key
+                    LEFT JOIN orgs target_org
+                      ON target_org.id = target_scope.org_id
+                    WHERE a.descendant_scope_key = ?{scope_idx}
+                      AND m.principal_kind = ?{kind_idx}
+                      AND m.principal_id = ?{id_idx}
+                      AND m.role IN ({roles})
+                      AND granted.retired_at IS NULL
+                      AND (granted.org_id IS NULL OR granted_org.deleted_at IS NULL)
+                      AND target_scope.retired_at IS NULL
+                      AND (target_scope.org_id IS NULL OR target_org.deleted_at IS NULL)
+                  )"
+            ));
+        }
+
         Ok(Statement::new(sql, params).expecting(1))
+    }
+
+    /// Atomically commits a `topology_plans` row (and optional `audit_log` row)
+    /// when the planned target state is already satisfied (idempotent no-op
+    /// apply branches) without falling back to split reserve/complete calls
+    /// (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plan commit predicates fail or on database error.
+    pub async fn commit_topology_plan_only(
+        &self,
+        commit: &AtomicPlanCommit<'_>,
+        audit: Option<&NewAuditLogEntry<'_>>,
+    ) -> Result<()> {
+        let mut statements = Vec::with_capacity(2);
+        statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
+        self.backend.checked_batch(&statements).await
     }
 
     /// Durably reserves one unexpired plan for an idempotent apply attempt.
@@ -434,6 +506,43 @@ impl Database {
         bail!("topology plan is consumed or reserved by another idempotency key")
     }
 
+    /// Replaces the pending-projection sentinel on an already-committed
+    /// topology plan with its projected replayable JSON response.
+    ///
+    /// This never modifies `applied_at` or `apply_idempotency_key`; those
+    /// fields were already committed atomically inside the domain mutation's
+    /// `checked_batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed JSON, empty keys, or database failure.
+    pub async fn store_topology_plan_replay_result(
+        &self,
+        plan_id: &str,
+        idempotency_key: &str,
+        result_json: &str,
+    ) -> Result<()> {
+        validate_key_bytes(idempotency_key, "apply idempotency key", 128)?;
+        validate_json_value(result_json, "apply result")?;
+        self.backend
+            .execute(
+                "UPDATE topology_plans
+                 SET apply_result_json = ?3
+                 WHERE plan_id = ?1
+                   AND apply_idempotency_key = ?2
+                   AND applied_at IS NOT NULL
+                   AND apply_result_json = ?4",
+                &vals![
+                    plan_id,
+                    idempotency_key,
+                    result_json,
+                    ATOMIC_PLAN_PENDING_RESULT_JSON
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Creates a durable topology operation after validating its target tuple.
     ///
     /// # Errors
@@ -444,6 +553,68 @@ impl Database {
         &self,
         input: &NewTopologyOperation,
     ) -> Result<TopologyOperationRecord> {
+        self.create_topology_operation_inner(input, unix_now(), None, None)
+            .await
+    }
+
+    /// Creates a topology operation and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// When `expected_registry_version` is provided, any primary or secondary
+    /// `Registry(id)` target matching that registry id additionally guards on
+    /// `resource_version` inside the committing batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed detail, an incompatible surface and
+    /// placement, a missing target, stale version, control-plan commit
+    /// mismatch, duplicate id, or database failure.
+    pub async fn create_topology_operation_with_plan(
+        &self,
+        input: &NewTopologyOperation,
+        created_at: i64,
+        expected_registry_version: Option<(i64, i64)>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<TopologyOperationRecord> {
+        self.create_topology_operation_inner(
+            input,
+            created_at,
+            expected_registry_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn create_topology_operation_inner(
+        &self,
+        input: &NewTopologyOperation,
+        now: i64,
+        expected_registry_version: Option<(i64, i64)>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<TopologyOperationRecord> {
+        let mut statements = Vec::new();
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend(
+            self.build_create_topology_operation_statements(input, now, expected_registry_version)
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        self.topology_operation(&input.operation_id)
+            .await?
+            .context("created topology operation disappeared")
+    }
+
+    /// Builds the checked SQL statements that insert a new topology operation
+    /// and its target rows so callers can embed them inside a larger atomic
+    /// checked batch.
+    pub(crate) async fn build_create_topology_operation_statements(
+        &self,
+        input: &NewTopologyOperation,
+        now: i64,
+        expected_registry_version: Option<(i64, i64)>,
+    ) -> Result<Vec<CheckedStatement>> {
         validate_key_bytes(&input.operation_id, "topology operation id", 64)?;
         validate_key_bytes(&input.operation_kind, "topology operation kind", 64)?;
         validate_json_value(&input.detail_json, "operation detail")?;
@@ -482,14 +653,22 @@ impl Database {
         if identities.len() != resolved.len() {
             bail!("an operation cannot repeat the same target identity");
         }
-        let now = unix_now();
-        let mut statements = Vec::with_capacity(resolved.len() + 1);
+        let mut statements = Vec::with_capacity(resolved.len() * 2 + 1);
         for ((target, _, _, _), requested) in resolved.iter().zip(&input.targets) {
             let guard = match target {
-                NewTopologyOperationTargetRef::Registry(id) => Some(Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                    vals![id],
-                )),
+                NewTopologyOperationTargetRef::Registry(id) => match expected_registry_version {
+                    Some((expected_id, expected_version)) if expected_id == *id => {
+                        Some(Statement::new(
+                            "UPDATE registries SET updated_at = updated_at
+                             WHERE id = ?1 AND resource_version = ?2",
+                            vals![id, expected_version],
+                        ))
+                    }
+                    _ => Some(Statement::new(
+                        "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                        vals![id],
+                    )),
+                },
                 NewTopologyOperationTargetRef::Placement(id) => Some(Statement::new(
                     "UPDATE surface_placements SET updated_at = updated_at
                      WHERE id = ?1 AND resource_version = ?2",
@@ -627,10 +806,7 @@ impl Database {
                 .expecting(1),
             );
         }
-        self.backend.checked_batch(&statements).await?;
-        self.topology_operation(&input.operation_id)
-            .await?
-            .context("created topology operation disappeared")
+        Ok(statements)
     }
 
     /// Returns a topology operation by opaque id.
@@ -1071,6 +1247,75 @@ impl Database {
         gateway_generation: Option<i64>,
         expected_resource_version: Option<i64>,
     ) -> Result<StableTopologyDefaultsRecord> {
+        self.set_stable_topology_defaults_inner(
+            scope_kind,
+            org_id,
+            scope_key,
+            binding_stable_id,
+            domain_stable_id,
+            endpoint_id,
+            endpoint_generation,
+            gateway_id,
+            gateway_generation,
+            expected_resource_version,
+            None,
+        )
+        .await
+    }
+
+    /// Replaces stable topology defaults and atomically commits the reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_stable_topology_defaults`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_stable_topology_defaults_with_plan(
+        &self,
+        scope_kind: &str,
+        org_id: Option<i64>,
+        scope_key: &str,
+        binding_stable_id: Option<&str>,
+        domain_stable_id: Option<&str>,
+        endpoint_id: Option<&str>,
+        endpoint_generation: Option<i64>,
+        gateway_id: Option<&str>,
+        gateway_generation: Option<i64>,
+        expected_resource_version: Option<i64>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<StableTopologyDefaultsRecord> {
+        self.set_stable_topology_defaults_inner(
+            scope_kind,
+            org_id,
+            scope_key,
+            binding_stable_id,
+            domain_stable_id,
+            endpoint_id,
+            endpoint_generation,
+            gateway_id,
+            gateway_generation,
+            expected_resource_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_stable_topology_defaults_inner(
+        &self,
+        scope_kind: &str,
+        org_id: Option<i64>,
+        scope_key: &str,
+        binding_stable_id: Option<&str>,
+        domain_stable_id: Option<&str>,
+        endpoint_id: Option<&str>,
+        endpoint_generation: Option<i64>,
+        gateway_id: Option<&str>,
+        gateway_generation: Option<i64>,
+        expected_resource_version: Option<i64>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<StableTopologyDefaultsRecord> {
         let valid_scope_shape = match (scope_kind, org_id) {
             ("instance", None) => scope_key == "instance",
             ("organization", Some(_)) => {
@@ -1158,44 +1403,47 @@ impl Database {
             now,
             expected_resource_version
         ];
-        let affected = if expected_resource_version.is_some() {
-            self.backend
-                .execute(
-                    &format!(
-                        "UPDATE topology_defaults
-                         SET binding_id = ?4, domain_id = ?5,
-                             endpoint_id = ?6,
-                             endpoint_generation = ?7,
-                             gateway_id = ?8,
-                             gateway_generation = ?9,
-                             resource_version = resource_version + 1, updated_at = ?10
-                         WHERE scope_kind = ?1 AND {defaults_identity_guard} AND scope_key = ?3
-                           AND resource_version = ?11 AND {guard}"
-                    ),
-                    &values,
-                )
-                .await?
+        let write = if expected_resource_version.is_some() {
+            Statement::new(
+                format!(
+                    "UPDATE topology_defaults
+                     SET binding_id = ?4, domain_id = ?5,
+                         endpoint_id = ?6,
+                         endpoint_generation = ?7,
+                         gateway_id = ?8,
+                         gateway_generation = ?9,
+                         resource_version = resource_version + 1, updated_at = ?10
+                     WHERE scope_kind = ?1 AND {defaults_identity_guard} AND scope_key = ?3
+                       AND resource_version = ?11 AND {guard}"
+                ),
+                values,
+            )
+            .expecting(1)
         } else {
-            self.backend
-                .execute(
-                    &format!(
-                        "INSERT INTO topology_defaults
-                         (scope_kind, org_id, scope_key, binding_id, domain_id,
-                          endpoint_id, endpoint_generation,
-                          gateway_id, gateway_generation,
-                          resource_version, created_at, updated_at)
-                         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10
-                         WHERE {guard}"
-                    ),
-                    &values,
-                )
-                .await?
+            Statement::new(
+                format!(
+                    "INSERT INTO topology_defaults
+                     (scope_kind, org_id, scope_key, binding_id, domain_id,
+                      endpoint_id, endpoint_generation,
+                      gateway_id, gateway_generation,
+                      resource_version, created_at, updated_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10
+                     WHERE {guard}"
+                ),
+                values,
+            )
+            .expecting(1)
         };
-        if affected != 1 {
-            bail!(
-                "topology defaults are missing, stale, duplicated, or reference inaccessible resources"
-            );
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
         }
+        statements.push(write);
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!(
+                "topology defaults are missing, stale, duplicated, or reference inaccessible resources"
+            )
+        })?;
         self.stable_topology_defaults(scope_key)
             .await?
             .context("topology defaults disappeared after write")

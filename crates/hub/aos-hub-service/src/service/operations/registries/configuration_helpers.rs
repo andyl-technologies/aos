@@ -3,7 +3,7 @@
 use super::*;
 
 impl RpcService {
-    pub(in crate::service) async fn registry_scope(
+    pub(crate) async fn registry_scope(
         &self,
         registry: &RegistryRecord,
     ) -> Result<Scope, RpcError> {

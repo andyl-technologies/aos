@@ -3,11 +3,11 @@
 //! A reservation survives deletion of its binding. Numeric row identifiers,
 //! resource versions, and timestamps cannot establish a new binding lifetime.
 
-use anyhow::{ensure, Context as _, Result};
+use anyhow::{Context as _, Result, ensure};
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
 
-use super::{validate_key_bytes, Database};
+use super::{Database, validate_key_bytes};
 
 const HISTORY_PAGE_ROWS: usize = 128;
 const HISTORY_DOCUMENT_BYTES: usize = 4096;
@@ -192,8 +192,32 @@ impl Database {
         expected_resource_version: i64,
     ) -> Result<bool> {
         validate_reservation_id(reservation_id)?;
-        self.delete_topology_binding_inner(binding, reservation_id, expected_resource_version)
+        self.delete_topology_binding_inner(binding, reservation_id, expected_resource_version, None)
             .await
+    }
+
+    /// Deletes an unreferenced binding under its permanent reservation and
+    /// atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Rejects changed identity/version, live blockers, control-plan commit
+    /// failures, or database failure.
+    pub async fn delete_topology_binding_checked_with_plan(
+        &self,
+        binding: &super::BindingRecord,
+        reservation_id: &str,
+        expected_resource_version: i64,
+        plan_commit: &super::AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        validate_reservation_id(reservation_id)?;
+        self.delete_topology_binding_inner(
+            binding,
+            reservation_id,
+            expected_resource_version,
+            Some(plan_commit),
+        )
+        .await
     }
 
     /// Loads a permanent binding identity without resolving provider material.

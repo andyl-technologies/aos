@@ -50,7 +50,7 @@
 //! clock run on every target — natively, and on the Worker through
 //! getrandom's JS backend.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use aos_hub_db::db::Database;
@@ -400,19 +400,20 @@ where
         let revision = Revision::from_row(&row);
         apply_fn(&revision).await?;
     }
-    db.mark_changeset_applied(change_id.as_str()).await?;
-    db.record_audit(
-        &summary.actor_kind,
-        summary.actor_id,
-        &summary.actor_label,
+    let audit = aos_hub_db::db::NewAuditLogEntry {
+        actor_kind: &summary.actor_kind,
+        actor_id: summary.actor_id,
+        actor_label: &summary.actor_label,
         action,
-        &summary.scope,
-        Some(change_id.as_str()),
-        None,
-        None,
-        summary.summary.as_deref(),
-    )
-    .await?;
+        scope: &summary.scope,
+        change_id: Some(change_id.as_str()),
+        result_commit: None,
+        result_tag: None,
+        detail: summary.summary.as_deref(),
+        created_at: aos_hub_model::clock::now_unix_secs(),
+    };
+    db.mark_changeset_applied_with_audit(change_id.as_str(), &audit)
+        .await?;
     Ok(())
 }
 
@@ -625,7 +626,7 @@ async fn require_membership_ceiling(
     target_role: Role,
     change: MembershipChange,
 ) -> Result<()> {
-    use aos_hub_model::domain::{iam, Permission};
+    use aos_hub_model::domain::{Permission, iam};
 
     let context = db
         .authorization_context(scope.as_str())
@@ -832,7 +833,7 @@ pub async fn prepare_channel_advance(
         .with_context(|| format!("registry '{registry_slug}' does not exist"))?;
     let scope = Scope::parse(&db.registry_authorization_scope(registry.id).await?);
     let summary = format!("advance {channel} to {release} ({partitions} partitions)");
-    let change_id = open_draft(db, actor, actor_label, &scope, &summary).await?;
+    let change_id = ChangeId::new();
     let object_id = format!("{registry_slug}:{channel}");
     let intent = serde_json::json!({
         "registry": registry_slug,
@@ -840,29 +841,35 @@ pub async fn prepare_channel_advance(
         "release": release,
         "partitions": partitions,
     });
-    stage(
-        db,
-        &change_id,
-        "channel_advance",
-        &object_id,
-        ConfigOp::Create,
-        None,
-        Some(intent),
-    )
-    .await?;
-    // Audit the preparation directly: there is no live mutation to apply
-    // (signing is client-side), so this does not flow through `apply`.
+    let new_json = serde_json::to_string(&intent)?;
     let (kind, id) = principal_actor(actor);
-    db.record_audit(
+    let audit = aos_hub_db::db::NewAuditLogEntry {
+        actor_kind: kind,
+        actor_id: id,
+        actor_label,
+        action: "channel.advance.prepared",
+        scope: scope.as_str(),
+        change_id: Some(change_id.as_str()),
+        result_commit: None,
+        result_tag: None,
+        detail: Some(&summary),
+        created_at: aos_hub_model::clock::now_unix_secs(),
+    };
+    // Create the draft, stage the intent, and record the preparation audit row
+    // atomically in one checked SQL batch (`CTL-13`).
+    db.open_and_stage_changeset_with_audit(
+        change_id.as_str(),
         kind,
         id,
         actor_label,
-        "channel.advance.prepared",
         scope.as_str(),
-        Some(change_id.as_str()),
-        None,
-        None,
         Some(&summary),
+        "channel_advance",
+        &object_id,
+        ConfigOp::Create.as_str(),
+        None,
+        Some(&new_json),
+        &audit,
     )
     .await?;
     Ok(change_id)
@@ -954,42 +961,48 @@ mod tests {
         let dev = Principal::user(dev_id);
 
         // Admin cannot grant Maintainer to another user or themselves.
-        assert!(change_membership(
-            &db,
-            &admin,
-            "admin@cfg.test",
-            MembershipChange::Grant,
-            &dev,
-            &scope,
-            Role::Maintainer,
-        )
-        .await
-        .is_err());
-        assert!(change_membership(
-            &db,
-            &admin,
-            "admin@cfg.test",
-            MembershipChange::Grant,
-            &admin,
-            &scope,
-            Role::Maintainer,
-        )
-        .await
-        .is_err());
+        assert!(
+            change_membership(
+                &db,
+                &admin,
+                "admin@cfg.test",
+                MembershipChange::Grant,
+                &dev,
+                &scope,
+                Role::Maintainer,
+            )
+            .await
+            .is_err()
+        );
+        assert!(
+            change_membership(
+                &db,
+                &admin,
+                "admin@cfg.test",
+                MembershipChange::Grant,
+                &admin,
+                &scope,
+                Role::Maintainer,
+            )
+            .await
+            .is_err()
+        );
 
         // Admin cannot revoke an Owner, but CAN demote or revoke a Maintainer
         // (rank ceiling on current/revoked roles, permission subset on grants).
-        assert!(change_membership(
-            &db,
-            &admin,
-            "admin@cfg.test",
-            MembershipChange::Revoke,
-            &owner,
-            &scope,
-            Role::Owner,
-        )
-        .await
-        .is_err());
+        assert!(
+            change_membership(
+                &db,
+                &admin,
+                "admin@cfg.test",
+                MembershipChange::Revoke,
+                &owner,
+                &scope,
+                Role::Owner,
+            )
+            .await
+            .is_err()
+        );
         change_membership(
             &db,
             &admin,

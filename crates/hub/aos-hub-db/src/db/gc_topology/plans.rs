@@ -6,7 +6,7 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::{CheckedStatement, Statement};
-use crate::db::Database;
+use crate::db::{AtomicPlanCommit, Database};
 
 use super::types::{
     ApplyCacheGcPlan, BeginCacheGcGeneration, CacheGcActionDependencyInput, CacheGcCoverageError,
@@ -307,6 +307,231 @@ impl Database {
         acknowledged_by: &str,
         acknowledged_at: i64,
     ) -> Result<String> {
+        self.apply_cache_gc_first_sweep_acknowledgement_inner(
+            acknowledgement_id,
+            claim_id,
+            actor_scope_digest,
+            confirmation_hash,
+            acknowledged_by,
+            acknowledged_at,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically creates (when not already present) and applies a first-sweep
+    /// acknowledgement together with its reviewing control-plan commit in one
+    /// checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale, expired, or mismatched acknowledgement or
+    /// plan, invalid identities, control-plan commit failure, or database
+    /// failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn acknowledge_cache_gc_first_sweep_with_plan(
+        &self,
+        acknowledgement_id: &str,
+        cache_id: i64,
+        gc_plan_id: &str,
+        expected_cache_epoch: i64,
+        expected_gc_policy_version: i64,
+        gc_manifest_digest: &str,
+        confirmation_hash: &str,
+        claim_id: &str,
+        actor_scope_digest: &str,
+        actor: &str,
+        now: i64,
+        expires_at: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<String> {
+        validate_stable_key(acknowledgement_id, "first-sweep acknowledgement id")?;
+        validate_stable_key(gc_plan_id, "cache GC plan id")?;
+        validate_stable_key(claim_id, "first-sweep epoch claim id")?;
+        if actor_scope_digest.is_empty()
+            || gc_manifest_digest.is_empty()
+            || confirmation_hash.is_empty()
+            || actor.trim().is_empty()
+            || expires_at <= now
+        {
+            bail!("first-sweep acknowledgement input is invalid");
+        }
+        // Check delete-capability precondition before opening the batch.
+        if self
+            .backend
+            .query_opt(
+                "SELECT placement.name
+                 FROM surface_placement_effective placement
+                 LEFT JOIN bindings binding ON binding.id = placement.binding_id
+                 LEFT JOIN binding_write_revisions revision
+                   ON revision.binding_id = placement.binding_id
+                  AND revision.revision = placement.authority_observed_binding_write_revision
+                 LEFT JOIN binding_write_state write_state
+                   ON write_state.binding_id = placement.binding_id
+                 LEFT JOIN oci_conditional_delete_capabilities capability
+                   ON capability.binding_id = placement.binding_id
+                  AND capability.binding_write_revision =
+                    write_state.current_write_revision
+                 WHERE placement.cache_id = ?1
+                   AND (COALESCE(binding.kind, '') = 'r2'
+                     OR (COALESCE(binding.kind, '') <> 'deployment_r2'
+                       AND (placement.requires_conditional_writes <> 1
+                         OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
+                     OR (binding.kind = 'deployment_r2'
+                       AND (COALESCE(capability.state, '') <> 'valid'
+                         OR capability.binding_resource_version <>
+                           binding.resource_version
+                         OR capability.observed_at < ?2)))
+                 LIMIT 1",
+                &vals![cache_id, now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS)],
+            )
+            .await?
+            .is_some()
+        {
+            bail!("cache has a placement without a validated identity-checked deletion capability");
+        }
+        let statements = [
+            Self::atomic_commit_topology_plan_statement(plan_commit)?,
+            Statement::new(
+                "INSERT INTO cache_gc_first_sweep_acknowledgements
+                 (acknowledgement_id, cache_id, gc_plan_id, state,
+                  expected_cache_epoch, expected_gc_policy_version,
+                  gc_manifest_digest, confirmation_hash, created_by,
+                  created_at, expires_at, acknowledged_by, acknowledged_at)
+                 SELECT ?1, plan.cache_id, plan.plan_id, 'applied', ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10, ?8, ?9
+                 FROM cache_gc_plans plan
+                 JOIN cache_gc_state state ON state.cache_id = plan.cache_id
+                 JOIN cache_gc_heads head ON head.cache_id = state.cache_id
+                 JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
+                 WHERE plan.cache_id = ?2 AND plan.plan_id = ?3
+                   AND plan.expected_epoch = ?4 AND plan.manifest_digest = ?6
+                   AND plan.confirmation_hash = ?7
+                   AND plan.actor_scope_digest = ?11
+                   AND plan.created_at <= ?9 AND plan.expires_at > ?9
+                   AND plan.applied_at IS NULL
+                   AND EXISTS (SELECT 1 FROM cache_gc_plan_build_assertions assertion
+                     WHERE assertion.cache_id = plan.cache_id
+                       AND assertion.plan_id = plan.plan_id AND assertion.ok = 1)
+                   AND state.epoch = ?4 AND state.destructive_enabled = 0
+                   AND head.first_sweep_acknowledgement_id IS NULL
+                   AND head.current_mark_generation_id = plan.generation_id
+                   AND policy.resource_version = ?5",
+                vals![
+                    acknowledgement_id,
+                    cache_id,
+                    gc_plan_id,
+                    expected_cache_epoch,
+                    expected_gc_policy_version,
+                    gc_manifest_digest,
+                    confirmation_hash,
+                    actor,
+                    now,
+                    expires_at,
+                    actor_scope_digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1, epoch_owner_token = ?3,
+                     topology_generation = topology_generation + 1,
+                     destructive_enabled = 1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = ?1 AND epoch = ?2
+                   AND destructive_enabled = 0
+                   AND NOT EXISTS (
+                     SELECT 1 FROM surface_placement_effective placement
+                     LEFT JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     LEFT JOIN binding_write_revisions revision
+                       ON revision.binding_id = placement.binding_id
+                      AND revision.revision = placement.authority_observed_binding_write_revision
+                     LEFT JOIN binding_write_state write_state
+                       ON write_state.binding_id = placement.binding_id
+                     LEFT JOIN oci_conditional_delete_capabilities capability
+                       ON capability.binding_id = placement.binding_id
+                      AND capability.binding_write_revision =
+                        write_state.current_write_revision
+                     WHERE placement.cache_id = ?1
+                       AND (COALESCE(binding.kind, '') = 'r2'
+                         OR (COALESCE(binding.kind, '') <> 'deployment_r2'
+                           AND (placement.requires_conditional_writes <> 1
+                             OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
+                         OR (binding.kind = 'deployment_r2'
+                           AND (COALESCE(capability.state, '') <> 'valid'
+                             OR capability.binding_resource_version <>
+                               binding.resource_version
+                             OR capability.observed_at < ?5))))
+                   AND EXISTS (SELECT 1
+                     FROM cache_gc_first_sweep_acknowledgements acknowledgement
+                     WHERE acknowledgement.acknowledgement_id = ?4
+                       AND acknowledgement.cache_id = ?1
+                       AND acknowledgement.state = 'applied')",
+                vals![
+                    cache_id,
+                    expected_cache_epoch,
+                    claim_id,
+                    acknowledgement_id,
+                    now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS)
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_heads
+                 SET first_sweep_acknowledgement_id = ?2,
+                     first_sweep_acknowledgement_state = 'applied',
+                     first_sweep_acknowledged_at = ?3,
+                     resource_version = resource_version + 1,
+                     updated_at = ?3
+                 WHERE cache_id = ?1
+                   AND first_sweep_acknowledgement_id IS NULL
+                   AND EXISTS (SELECT 1
+                     FROM cache_gc_first_sweep_acknowledgements acknowledgement
+                     WHERE acknowledgement.acknowledgement_id = ?2
+                       AND acknowledgement.cache_id = ?1
+                       AND acknowledgement.state = 'applied')",
+                vals![cache_id, acknowledgement_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_epoch_assertions
+                 (mutation_id, cache_id, expected_epoch, resulting_epoch,
+                  epoch_owner_token, mutation_kind, ok, asserted_at)
+                 VALUES (?1, ?2, ?3, ?3 + 1, ?1, 'topology',
+                   CASE WHEN EXISTS (SELECT 1 FROM cache_gc_state
+                     WHERE cache_id = ?2 AND epoch = ?3 + 1
+                       AND epoch_owner_token = ?1 AND destructive_enabled = 1)
+                     AND EXISTS (SELECT 1 FROM cache_gc_heads
+                       WHERE cache_id = ?2
+                         AND first_sweep_acknowledgement_id = ?4
+                         AND first_sweep_acknowledgement_state = 'applied')
+                   THEN 1 ELSE 0 END, ?5)",
+                vals![
+                    claim_id,
+                    cache_id,
+                    expected_cache_epoch,
+                    acknowledgement_id,
+                    now
+                ],
+            )
+            .expecting(1),
+        ];
+        self.backend.checked_batch(&statements).await?;
+        Ok(acknowledgement_id.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_cache_gc_first_sweep_acknowledgement_inner(
+        &self,
+        acknowledgement_id: &str,
+        claim_id: &str,
+        actor_scope_digest: &str,
+        confirmation_hash: &str,
+        acknowledged_by: &str,
+        acknowledged_at: i64,
+        _unused: Option<()>,
+    ) -> Result<String> {
         validate_stable_key(acknowledgement_id, "first-sweep acknowledgement id")?;
         validate_stable_key(claim_id, "first-sweep epoch claim id")?;
         if actor_scope_digest.is_empty()
@@ -591,12 +816,59 @@ impl Database {
         mutation_id: &str,
         updated_at: i64,
     ) -> Result<()> {
+        self.set_cache_gc_policy_topology_inner(
+            policy,
+            expected_epoch,
+            mutation_id,
+            updated_at,
+            None,
+        )
+        .await
+    }
+
+    /// Replaces cache-global sweep mechanics under policy-version and epoch CAS
+    /// and atomically commits the reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid policy, stale versions, control-plan commit
+    /// failure, or database failure.
+    pub async fn set_cache_gc_policy_topology_with_plan(
+        &self,
+        policy: &CacheGcPolicyRecord,
+        expected_epoch: i64,
+        mutation_id: &str,
+        updated_at: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.set_cache_gc_policy_topology_inner(
+            policy,
+            expected_epoch,
+            mutation_id,
+            updated_at,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn set_cache_gc_policy_topology_inner(
+        &self,
+        policy: &CacheGcPolicyRecord,
+        expected_epoch: i64,
+        mutation_id: &str,
+        updated_at: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         validate_gc_policy(policy)?;
         validate_stable_key(mutation_id, "cache GC policy mutation id")?;
         if expected_epoch < 0 || policy.resource_version <= 0 {
             bail!("expected cache epoch and policy version are invalid");
         }
-        let statements = vec![
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             Statement::new(
                 "UPDATE cache_gc_policies SET unreferenced_grace_secs = ?2,
                    soft_max_bytes = ?3, soft_max_objects = ?4,
@@ -638,7 +910,7 @@ impl Database {
                     policy.resource_version + 1
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await
     }
 
@@ -660,8 +932,23 @@ impl Database {
         mutation_id: &str,
         changed_at: i64,
     ) -> Result<()> {
+        let statements = Self::advance_cache_gc_topology_generation_statements(
+            cache_id,
+            expected_epoch,
+            mutation_id,
+            changed_at,
+        )?;
+        self.backend.checked_batch(&statements).await
+    }
+
+    pub(crate) fn advance_cache_gc_topology_generation_statements(
+        cache_id: i64,
+        expected_epoch: i64,
+        mutation_id: &str,
+        changed_at: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         validate_stable_key(mutation_id, "cache topology mutation id")?;
-        let statements = vec![
+        Ok(vec![
             epoch_update_statement(
                 cache_id,
                 expected_epoch,
@@ -676,8 +963,7 @@ impl Database {
                 changed_at,
                 "1 = 1",
             ),
-        ];
-        self.backend.checked_batch(&statements).await
+        ])
     }
 
     /// Persists a complete immutable relational GC plan.

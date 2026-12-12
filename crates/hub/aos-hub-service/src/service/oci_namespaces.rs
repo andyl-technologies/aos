@@ -17,6 +17,7 @@ use super::{
 use aos_hub_db::db::InstanceOciRouteRecord;
 use aos_hub_db::db::InstanceOciRouteReservation;
 use aos_hub_db::db::InstanceOciRouteSpec;
+use aos_hub_db::db::NewAuditLogEntry;
 use aos_hub_db::db::RegistryRecord;
 use aos_hub_db::db::SurfaceTarget;
 use aos_hub_model::auth::jwt::Claims;
@@ -46,6 +47,8 @@ struct InstanceOciRoutePlanInput {
     reservation: Option<RouteReservationPlanSeal>,
     bind_existing_reservation: bool,
     expected_resource_version: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    request_digest: Option<String>,
 }
 
 /// Immutable deletion inputs sealed into an instance-route plan.
@@ -70,6 +73,8 @@ struct ConvertRoutePlanInput {
 struct ContainerNamespacePlanInput {
     registry_id: i64,
     registry_stable_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    registry_slug: Option<String>,
     enabled: bool,
     expected_resource_version: i64,
 }
@@ -249,7 +254,31 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanInstanceOciRouteMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let claims = self.require_instance_admin(auth).await?;
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<InstanceOciRoutePlanInput>(
+                &claims,
+                CREATE_PLAN,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.stable_id == req.stable_id
+                && existing.bind_existing_reservation == req.bind_existing_reservation
+                && existing.expected_resource_version.is_none()
+                && req.spec.as_ref() == Some(&existing.spec)
+                && super::is_absent_resource_version(&req.expected_resource_version)
+                && req.update_mask.is_empty()
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
+        self.require_permission(&claims, Permission::IamAdmin, &Scope::root())
+            .await?;
         if !super::is_absent_resource_version(&req.expected_resource_version)
             || !req.update_mask.is_empty()
         {
@@ -323,6 +352,7 @@ impl RpcService {
             reservation: Some(reservation),
             bind_existing_reservation: req.bind_existing_reservation,
             expected_resource_version: None,
+            request_digest: None,
         };
         let confirmation = confirmation_hash(&input)?;
         self.create_control_plan(
@@ -364,14 +394,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            CREATE_PLAN,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, InstanceOciRoutePlanInput) = self
             .load_control_plan(
                 auth,
@@ -407,9 +429,57 @@ impl RpcService {
             .ok_or_else(|| {
                 RpcError::internal(anyhow::anyhow!("active reservation digest is missing"))
             })?;
-        let record = self
+        let now = super::clock::now_unix_secs();
+        let ready = self
             .db
-            .create_instance_oci_route(
+            .endpoint_ready_for_instance_oci_route(&spec.endpoint_id, spec.endpoint_generation)
+            .await
+            .map_err(RpcError::internal)?;
+        let access_policy =
+            serde_json::from_str(&spec.access_policy_json).map_err(RpcError::internal)?;
+        let response = pb::InstanceOciRouteResponse {
+            route: Some(pb::InstanceOciRoute {
+                stable_id: input.stable_id.clone(),
+                spec: Some(pb::InstanceOciRouteSpec {
+                    endpoint_id: spec.endpoint_id.clone(),
+                    endpoint_generation: spec.endpoint_generation,
+                    access_policy: Some(access_policy),
+                    default_registry: input.spec.default_registry.clone(),
+                    enabled: spec.enabled,
+                }),
+                canonical_rendered_url: canonical_url.clone(),
+                ready,
+                resource_version: resource_version_string(1),
+                created_at: now,
+                updated_at: now,
+            }),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            "instance",
+            Permission::IamAdmin,
+        )?;
+        let actor_id = claims_principal(&claims).map(|principal| principal.id);
+        let audit = NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "instance.oci_route.created",
+            scope: "",
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&input.stable_id),
+            created_at: now,
+        };
+        self.db
+            .create_instance_oci_route_with_plan(
                 &input.stable_id,
                 &spec,
                 &canonical_url,
@@ -419,21 +489,12 @@ impl RpcService {
                     candidates: &candidates,
                     bind_existing: input.bind_existing_reservation,
                 },
+                now,
+                &audit,
+                &commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-        self.record_instance_route_audit(
-            &claims,
-            "instance.oci_route.created",
-            &plan.plan_id,
-            &record.id,
-        )
-        .await;
-        let response = pb::InstanceOciRouteResponse {
-            route: Some(Self::instance_oci_route_message(record)?),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -448,7 +509,34 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanInstanceOciRouteMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let claims = self.require_instance_admin(auth).await?;
+        let claims = self.require_claims(auth)?;
+        let request_digest = confirmation_hash(&(&req.spec, &req.update_mask))?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<InstanceOciRoutePlanInput>(
+                &claims,
+                UPDATE_PLAN,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let expected = parse_resource_version(&req.expected_resource_version, 0)?;
+            if !req.bind_existing_reservation
+                && existing.stable_id == req.stable_id
+                && existing.expected_resource_version == Some(expected)
+                && existing
+                    .request_digest
+                    .as_deref()
+                    .is_none_or(|digest| digest == request_digest)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
+        self.require_permission(&claims, Permission::IamAdmin, &Scope::root())
+            .await?;
         if req.bind_existing_reservation {
             return Err(RpcError::invalid(
                 "bindExistingReservation applies to instance OCI route creation only",
@@ -535,6 +623,7 @@ impl RpcService {
             reservation: None,
             bind_existing_reservation: false,
             expected_resource_version: Some(expected),
+            request_digest: Some(request_digest),
         };
         let confirmation = confirmation_hash(&input)?;
         self.create_control_plan(
@@ -576,14 +665,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            UPDATE_PLAN,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, InstanceOciRoutePlanInput) = self
             .load_control_plan(
                 auth,
@@ -603,9 +684,76 @@ impl RpcService {
                 "instance OCI route update plan has no version"
             ))
         })?;
+        let current = self
+            .db
+            .instance_oci_route(&input.stable_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::not_found("instance OCI route"))?;
+        if current.resource_version != expected {
+            return Err(RpcError::FailedPrecondition(
+                "instance OCI route changed after planning".to_string(),
+            ));
+        }
+        let now = super::clock::now_unix_secs();
+        let ready = self
+            .db
+            .endpoint_ready_for_instance_oci_route(&spec.endpoint_id, spec.endpoint_generation)
+            .await
+            .map_err(RpcError::internal)?;
+        let access_policy =
+            serde_json::from_str(&spec.access_policy_json).map_err(RpcError::internal)?;
+        let response = pb::InstanceOciRouteResponse {
+            route: Some(pb::InstanceOciRoute {
+                stable_id: input.stable_id.clone(),
+                spec: Some(pb::InstanceOciRouteSpec {
+                    endpoint_id: spec.endpoint_id.clone(),
+                    endpoint_generation: spec.endpoint_generation,
+                    access_policy: Some(access_policy),
+                    default_registry: input.spec.default_registry.clone(),
+                    enabled: spec.enabled,
+                }),
+                canonical_rendered_url: canonical_url,
+                ready,
+                resource_version: resource_version_string(expected + 1),
+                created_at: current.created_at,
+                updated_at: now,
+            }),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            "instance",
+            Permission::IamAdmin,
+        )?;
+        let actor_id = claims_principal(&claims).map(|principal| principal.id);
+        let audit = NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "instance.oci_route.updated",
+            scope: "",
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&input.stable_id),
+            created_at: now,
+        };
         let updated = self
             .db
-            .update_instance_oci_route(&input.stable_id, &spec, expected)
+            .update_instance_oci_route_with_plan(
+                &input.stable_id,
+                &spec,
+                expected,
+                now,
+                &audit,
+                &commit,
+            )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         if !updated {
@@ -613,24 +761,6 @@ impl RpcService {
                 "instance OCI route changed after planning".to_string(),
             ));
         }
-        let record = self
-            .db
-            .instance_oci_route(&input.stable_id)
-            .await
-            .map_err(RpcError::internal)?
-            .ok_or_else(|| RpcError::not_found("instance OCI route"))?;
-        self.record_instance_route_audit(
-            &claims,
-            "instance.oci_route.updated",
-            &plan.plan_id,
-            &record.id,
-        )
-        .await;
-        let response = pb::InstanceOciRouteResponse {
-            route: Some(Self::instance_oci_route_message(record)?),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -648,18 +778,37 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let claims = self.require_instance_admin(auth).await?;
+        let claims = self.require_claims(auth)?;
+        let expected = req
+            .expected_resource_version
+            .as_deref()
+            .ok_or_else(|| RpcError::invalid("expectedResourceVersion is required"))
+            .and_then(|value| parse_resource_version(value, 0))?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<InstanceOciRouteDeletePlanInput>(
+                &claims,
+                DELETE_PLAN,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.stable_id == req.stable_id && existing.expected_resource_version == expected
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
+        self.require_permission(&claims, Permission::IamAdmin, &Scope::root())
+            .await?;
         let current = self
             .db
             .instance_oci_route(&req.stable_id)
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("instance OCI route"))?;
-        let expected = req
-            .expected_resource_version
-            .as_deref()
-            .ok_or_else(|| RpcError::invalid("expectedResourceVersion is required"))
-            .and_then(|value| parse_resource_version(value, 0))?;
         if expected != current.resource_version {
             return Err(RpcError::FailedPrecondition(
                 "instance OCI route resource version is stale".to_string(),
@@ -717,14 +866,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            DELETE_PLAN,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, InstanceOciRouteDeletePlanInput) = self
             .load_control_plan(
                 auth,
@@ -733,26 +874,41 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
-        let deleted = self
-            .db
-            .delete_instance_oci_route(&input.stable_id, input.expected_resource_version)
-            .await
-            .map_err(RpcError::internal)?;
-        if !deleted {
-            return Err(RpcError::FailedPrecondition(
-                "instance OCI route changed or was enabled after planning".to_string(),
-            ));
-        }
-        self.record_instance_route_audit(
-            &claims,
-            "instance.oci_route.deleted",
-            &plan.plan_id,
-            &input.stable_id,
-        )
-        .await;
         let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let now = super::clock::now_unix_secs();
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            "instance",
+            Permission::IamAdmin,
+        )?;
+        let actor_id = claims_principal(&claims).map(|principal| principal.id);
+        let audit = NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "instance.oci_route.deleted",
+            scope: "",
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&input.stable_id),
+            created_at: now,
+        };
+        self.db
+            .delete_instance_oci_route_with_plan(
+                &input.stable_id,
+                input.expected_resource_version,
+                &audit,
+                &commit,
+            )
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         Ok(response)
     }
 
@@ -772,14 +928,35 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanConvertRouteToInstanceOciRouteRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let claims = self.require_instance_admin(auth).await?;
+        let claims = self.require_claims(auth)?;
+        let expected = parse_resource_version(&req.expected_resource_version, 0)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<ConvertRoutePlanInput>(
+                &claims,
+                CONVERT_PLAN,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.route_id == req.route_id
+                && existing.expected_route_version == expected
+                && (req.stable_id.is_empty() || existing.instance_route_id == req.stable_id)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
+        self.require_permission(&claims, Permission::IamAdmin, &Scope::root())
+            .await?;
         let route = self
             .db
             .route(&req.route_id)
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::not_found("route"))?;
-        let expected = parse_resource_version(&req.expected_resource_version, 0)?;
         if expected <= 0 || expected != route.resource_version {
             return Err(RpcError::FailedPrecondition(
                 "route resource version is required and must be current".to_string(),
@@ -903,14 +1080,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            CONVERT_PLAN,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ConvertRoutePlanInput) = self
             .load_control_plan(
                 auth,
@@ -919,16 +1088,94 @@ impl RpcService {
                 Some(&req.confirmation_hash),
             )
             .await?;
+        let route = self
+            .db
+            .route(&input.route_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::FailedPrecondition("route does not exist".to_string()))?;
+        let snapshot = self
+            .db
+            .route_snapshot(&input.route_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| {
+                RpcError::FailedPrecondition("route has no current configuration".to_string())
+            })?;
+        if snapshot.canonical_url != input.canonical_url
+            || route.surface != SurfaceTarget::Registry(input.registry_id)
+        {
+            return Err(RpcError::FailedPrecondition(
+                "route changed after planning".to_string(),
+            ));
+        }
+        let registry = self
+            .db
+            .registry_by_id(input.registry_id)
+            .await
+            .map_err(RpcError::internal)?
+            .ok_or_else(|| RpcError::FailedPrecondition("registry does not exist".to_string()))?;
+        let now = super::clock::now_unix_secs();
+        let ready = self
+            .db
+            .endpoint_ready_for_instance_oci_route(&route.endpoint_id, route.endpoint_generation)
+            .await
+            .map_err(RpcError::internal)?;
+        let access_policy =
+            serde_json::from_str(&snapshot.spec.access_policy_json).map_err(RpcError::internal)?;
+        let response = pb::InstanceOciRouteResponse {
+            route: Some(pb::InstanceOciRoute {
+                stable_id: input.instance_route_id.clone(),
+                spec: Some(pb::InstanceOciRouteSpec {
+                    endpoint_id: route.endpoint_id.clone(),
+                    endpoint_generation: route.endpoint_generation,
+                    access_policy: Some(access_policy),
+                    default_registry: registry.slug,
+                    enabled: route.enabled,
+                }),
+                canonical_rendered_url: snapshot.canonical_url,
+                ready,
+                resource_version: resource_version_string(1),
+                created_at: now,
+                updated_at: now,
+            }),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            "instance",
+            Permission::IamAdmin,
+        )?;
         let actor_id = claims_principal(&claims).map(|principal| principal.id);
+        let audit = NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "instance.oci_route.converted",
+            scope: "",
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&input.instance_route_id),
+            created_at: now,
+        };
         let record = self
             .db
-            .convert_route_to_instance_oci_route(
+            .convert_route_to_instance_oci_route_with_plan(
                 &input.route_id,
                 input.expected_route_version,
                 &input.instance_route_id,
                 &claims.owner_kind,
                 actor_id,
                 &claims.sub,
+                now,
+                &audit,
+                &commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -939,18 +1186,6 @@ impl RpcService {
                 "converted instance OCI route does not match its plan"
             )));
         }
-        self.record_instance_route_audit(
-            &claims,
-            "instance.oci_route.converted",
-            &plan.plan_id,
-            &record.id,
-        )
-        .await;
-        let response = pb::InstanceOciRouteResponse {
-            route: Some(Self::instance_oci_route_message(record)?),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -993,6 +1228,27 @@ impl RpcService {
         req: pb::PlanSetContainerNamespaceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let expected = parse_resource_version(&req.expected_resource_version, 0)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<ContainerNamespacePlanInput>(
+                &claims,
+                NAMESPACE_PLAN,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if (existing.registry_slug.as_deref() == Some(req.registry.as_str())
+                || existing.registry_stable_id == req.registry)
+                && existing.enabled == req.enabled
+                && existing.expected_resource_version == expected
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let registry = self.registry_or_not_found(&req.registry).await?;
         self.require_permission(
             &claims,
@@ -1000,7 +1256,6 @@ impl RpcService {
             &self.registry_scope(&registry).await?,
         )
         .await?;
-        let expected = parse_resource_version(&req.expected_resource_version, 0)?;
         let current = self
             .db
             .registry_oci_namespace(registry.id)
@@ -1048,6 +1303,7 @@ impl RpcService {
         let input = ContainerNamespacePlanInput {
             registry_id: registry.id,
             registry_stable_id: registry.stable_id.clone(),
+            registry_slug: Some(registry.slug.clone()),
             enabled: req.enabled,
             expected_resource_version: expected,
         };
@@ -1091,14 +1347,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            NAMESPACE_PLAN,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, ContainerNamespacePlanInput) = self
             .load_control_plan(
                 auth,
@@ -1116,9 +1364,50 @@ impl RpcService {
             .ok_or_else(|| {
                 RpcError::FailedPrecondition("registry identity changed after planning".to_string())
             })?;
+        let now = super::clock::now_unix_secs();
+        let next_version = input.expected_resource_version + 1;
+        let response = pb::ContainerNamespaceResponse {
+            namespace: Some(pb::ContainerNamespace {
+                registry: registry.slug,
+                enabled: input.enabled,
+                resource_version: resource_version_string(next_version),
+                updated_at: now,
+            }),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &registry.scope_key,
+            Permission::RegistryConfigure,
+        )?;
+        let actor_id = claims_principal(&claims).map(|principal| principal.id);
+        let audit = NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "container.namespace",
+            scope: &registry.scope_key,
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(if input.enabled { "enabled" } else { "disabled" }),
+            created_at: now,
+        };
         let applied = self
             .db
-            .set_registry_oci_namespace(registry.id, input.enabled, input.expected_resource_version)
+            .set_registry_oci_namespace_with_plan(
+                registry.id,
+                input.enabled,
+                input.expected_resource_version,
+                now,
+                &audit,
+                &commit,
+            )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         if !applied {
@@ -1126,39 +1415,6 @@ impl RpcService {
                 "container namespace changed after planning".to_string(),
             ));
         }
-        let actor_id = claims_principal(&claims).map(|principal| principal.id);
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                actor_id,
-                &claims.sub,
-                "container.namespace",
-                &registry.scope_key,
-                Some(&plan.plan_id),
-                None,
-                None,
-                Some(if input.enabled { "enabled" } else { "disabled" }),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), "recording container.namespace audit");
-        }
-        let namespace = self
-            .db
-            .registry_oci_namespace(registry.id)
-            .await
-            .map_err(RpcError::internal)?;
-        let response = pb::ContainerNamespaceResponse {
-            namespace: Some(pb::ContainerNamespace {
-                registry: registry.slug,
-                enabled: namespace.enabled,
-                resource_version: resource_version_string(namespace.resource_version),
-                updated_at: namespace.updated_at,
-            }),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
@@ -1201,33 +1457,6 @@ impl RpcService {
                 origin: route.canonical_url.clone(),
                 namespace: None,
             }))
-    }
-
-    async fn record_instance_route_audit(
-        &self,
-        claims: &Claims,
-        action: &str,
-        plan_id: &str,
-        route_id: &str,
-    ) {
-        let actor_id = claims_principal(claims).map(|principal| principal.id);
-        if let Err(error) = self
-            .db
-            .record_audit(
-                &claims.owner_kind,
-                actor_id,
-                &claims.sub,
-                action,
-                "",
-                Some(plan_id),
-                None,
-                None,
-                Some(route_id),
-            )
-            .await
-        {
-            tracing::warn!(error = %format!("{error:#}"), action, "recording instance OCI route audit");
-        }
     }
 }
 

@@ -1212,6 +1212,49 @@ impl Database {
         expected_version: i64,
         abandoned_at: i64,
     ) -> Result<ObjectDeletionJobRecord> {
+        self.abandon_cache_gc_deletion_job_inner(
+            cache_id,
+            job_id,
+            expected_version,
+            abandoned_at,
+            None,
+        )
+        .await
+    }
+
+    /// Abandons a live cache-GC deletion job and atomically commits its
+    /// reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale/terminal job, control-plan commit failure,
+    /// or database failure.
+    pub async fn abandon_cache_gc_deletion_job_with_plan(
+        &self,
+        cache_id: i64,
+        job_id: &str,
+        expected_version: i64,
+        abandoned_at: i64,
+        plan_commit: &crate::db::AtomicPlanCommit<'_>,
+    ) -> Result<ObjectDeletionJobRecord> {
+        self.abandon_cache_gc_deletion_job_inner(
+            cache_id,
+            job_id,
+            expected_version,
+            abandoned_at,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn abandon_cache_gc_deletion_job_inner(
+        &self,
+        cache_id: i64,
+        job_id: &str,
+        expected_version: i64,
+        abandoned_at: i64,
+        plan_commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<ObjectDeletionJobRecord> {
         validate_stable_key(job_id, "cache GC deletion job id")?;
         let current = self
             .object_deletion_job(cache_id, job_id)
@@ -1220,7 +1263,11 @@ impl Database {
         let was_running = current.state == "running";
         let settlement_expires_at =
             abandoned_at.saturating_add(CACHE_GC_DELETE_SETTLEMENT_WAIT_SECS);
-        let mut statements = vec![
+        let mut statements = Vec::with_capacity(7);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(
             Statement::new(
                 "UPDATE object_deletion_jobs SET state = 'abandoned',
                active_slot = NULL,
@@ -1243,7 +1290,7 @@ impl Database {
                 ],
             )
             .expecting(1),
-        ];
+        );
         if was_running {
             statements.push(
                 Statement::new(

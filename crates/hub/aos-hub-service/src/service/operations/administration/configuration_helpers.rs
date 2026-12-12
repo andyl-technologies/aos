@@ -93,7 +93,8 @@ impl RpcService {
     /// Looks up a previously created plan for `(claims, plan_kind, idempotency_key)`
     /// before reading mutable domain state or checking permissions (`CTL-3`).
     ///
-    /// Returns `Ok(None)` immediately when `idempotency_key` is empty so
+    /// Returns `Ok(None)` immediately when `idempotency_key` is empty or
+    /// syntactically invalid (so it could never match a stored plan), letting
     /// downstream validation/authorization error paths remain unchanged.
     pub(in crate::service) async fn try_replayed_control_plan_input<
         T: serde::de::DeserializeOwned,
@@ -103,7 +104,11 @@ impl RpcService {
         plan_kind: &str,
         idempotency_key: &str,
     ) -> Result<Option<(aos_hub_db::db::TopologyPlanRecord, T)>, RpcError> {
-        if idempotency_key.is_empty() {
+        if idempotency_key.trim().is_empty()
+            || idempotency_key != idempotency_key.trim()
+            || idempotency_key.len() > 128
+            || idempotency_key.chars().any(char::is_control)
+        {
             return Ok(None);
         }
         self.replayed_control_plan_input(claims, plan_kind, idempotency_key)
@@ -134,7 +139,33 @@ impl RpcService {
             actor_id: Some(claims.owner_id),
             actor_incarnation: claims.owner_incarnation.as_deref(),
             confirmation_hash: plan.confirmation_hash.as_deref().or(confirmation_hash),
+            required_permission: None,
         })
+    }
+
+    /// Builds an [`aos_hub_db::db::AtomicPlanCommit`] that additionally enforces
+    /// a live SQL-side RBAC `(scope, permission)` predicate inside the
+    /// committing SQL batch (`CTL-2`, `CTL-5`).
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::service) fn atomic_plan_commit_with_permission<'a>(
+        plan: &'a aos_hub_db::db::TopologyPlanRecord,
+        claims: &'a Claims,
+        apply_idempotency_key: &'a str,
+        confirmation_hash: Option<&'a str>,
+        result_json: &'a str,
+        applied_at: i64,
+        scope: &'a str,
+        permission: Permission,
+    ) -> Result<aos_hub_db::db::AtomicPlanCommit<'a>, RpcError> {
+        Ok(Self::atomic_plan_commit(
+            plan,
+            claims,
+            apply_idempotency_key,
+            confirmation_hash,
+            result_json,
+            applied_at,
+        )?
+        .with_required_permission(scope, permission))
     }
 
     pub(in crate::service) fn control_plan_response(
@@ -199,6 +230,7 @@ impl RpcService {
         Ok((plan, input))
     }
 
+    #[cfg(test)]
     pub(in crate::service) async fn begin_control_plan_apply(
         &self,
         auth: Option<&str>,
@@ -247,6 +279,7 @@ impl RpcService {
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))
     }
 
+    #[cfg(test)]
     pub(in crate::service) async fn complete_control_plan<T: serde::Serialize>(
         &self,
         plan_id: &str,
@@ -263,5 +296,20 @@ impl RpcService {
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))
+    }
+
+    /// Stores the projected response JSON on an atomically committed control
+    /// plan that committed with [`aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON`].
+    pub(in crate::service) async fn store_atomic_plan_replay_result<T: serde::Serialize>(
+        &self,
+        plan_id: &str,
+        idempotency_key: &str,
+        response: &T,
+    ) -> Result<(), RpcError> {
+        let result_json = serde_json::to_string(response).map_err(RpcError::internal)?;
+        self.db
+            .store_topology_plan_replay_result(plan_id, idempotency_key, &result_json)
+            .await
+            .map_err(RpcError::internal)
     }
 }

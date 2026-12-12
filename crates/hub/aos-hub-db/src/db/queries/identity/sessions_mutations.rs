@@ -169,7 +169,8 @@ impl Database {
         Ok(Some(row.get(0)?))
     }
 
-    /// Revoke a single session by its cookie secret.
+    /// Revoke a single session by its cookie secret, atomically clearing any
+    /// WebAuthn reauthentication challenges bound to that session (`IAM-33`).
     ///
     /// A no-op when the secret is unknown.
     ///
@@ -179,19 +180,38 @@ impl Database {
     pub async fn revoke_session(&self, secret: &str) -> Result<()> {
         let hash = aos_hub_model::auth::token::sha256_hex(secret);
         self.backend
-            .execute("DELETE FROM sessions WHERE id_hash = ?1", &vals![hash])
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges WHERE session_id_hash = ?1",
+                    vals![hash],
+                )
+                .unchecked(),
+                Statement::new("DELETE FROM sessions WHERE id_hash = ?1", vals![hash]).unchecked(),
+            ])
             .await?;
         Ok(())
     }
 
-    /// Revoke every session belonging to a user ("sign out everywhere").
+    /// Revoke every session belonging to a user ("sign out everywhere"),
+    /// atomically clearing any session-bound WebAuthn challenges (`IAM-33`).
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn revoke_all_user_sessions(&self, user_id: i64) -> Result<()> {
         self.backend
-            .execute("DELETE FROM sessions WHERE user_id = ?1", &vals![user_id])
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE session_id_hash IN (
+                        SELECT id_hash FROM sessions WHERE user_id = ?1
+                      )",
+                    vals![user_id],
+                )
+                .unchecked(),
+                Statement::new("DELETE FROM sessions WHERE user_id = ?1", vals![user_id])
+                    .unchecked(),
+            ])
             .await?;
         Ok(())
     }

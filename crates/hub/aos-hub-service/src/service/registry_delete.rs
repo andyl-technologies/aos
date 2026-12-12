@@ -10,16 +10,16 @@
 
 use sha2::Digest;
 
-use super::{clock, parse_resource_version, pb, Permission, RpcError, RpcService, Scope, Sha256};
+use super::{Permission, RpcError, RpcService, Scope, Sha256, clock, parse_resource_version, pb};
+use crate::registry_delete_controller::RegistryDeletionDetail;
 use crate::registry_delete_controller::readiness_message;
 use crate::registry_delete_controller::registry_deletion_operation_id;
-use crate::registry_delete_controller::RegistryDeletionDetail;
 use aos_hub_db::db::NewTopologyOperation;
 use aos_hub_db::db::NewTopologyOperationTarget;
 use aos_hub_db::db::NewTopologyOperationTargetRef;
+use aos_hub_db::db::REGISTRY_DELETION_OPERATION_KIND;
 use aos_hub_db::db::RegistryDeletionReadiness;
 use aos_hub_db::db::RegistryDeletionVerdict;
-use aos_hub_db::db::REGISTRY_DELETION_OPERATION_KIND;
 
 #[cfg(test)]
 #[path = "registry_delete_tests.rs"]
@@ -50,6 +50,38 @@ impl RpcService {
         mut req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::RegistryDeletePlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let expected = req
+            .expected_resource_version
+            .as_deref()
+            .ok_or_else(|| RpcError::invalid("expectedResourceVersion is required"))
+            .and_then(|value| parse_resource_version(value, 0))?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RegistryDeletePlanInput>(
+                &claims,
+                PLAN_KIND,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if (existing.stable_id == req.stable_id || existing.slug == req.stable_id)
+                && existing.expected_resource_version == expected
+            {
+                let planned = Self::control_plan_response(plan)?;
+                let readiness = self
+                    .db
+                    .registry_deletion_readiness(existing.registry_id, clock::now_unix_secs())
+                    .await
+                    .map_err(RpcError::internal)?;
+                return Ok(pb::RegistryDeletePlanResponse {
+                    plan: planned.plan,
+                    readiness: readiness.as_ref().map(readiness_message),
+                });
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let registry = self.registry_or_not_found(&req.stable_id).await?;
         self.require_permission(
             &claims,
@@ -57,11 +89,6 @@ impl RpcService {
             &self.registry_scope(&registry).await?,
         )
         .await?;
-        let expected = req
-            .expected_resource_version
-            .as_deref()
-            .ok_or_else(|| RpcError::invalid("expectedResourceVersion is required"))
-            .and_then(|value| parse_resource_version(value, 0))?;
         if expected != registry.resource_version {
             return Err(RpcError::FailedPrecondition(
                 "registry resource version is stale".to_string(),
@@ -139,10 +166,35 @@ impl RpcService {
             .topology_operation(&operation_id)
             .await
             .map_err(RpcError::internal)?;
-        let operation = match existing {
-            Some(operation) => operation,
+        let (operation, response) = match existing {
+            Some(operation) => {
+                let response = pb::OperationResponse {
+                    operation: Some(pb::OperationRef {
+                        operation_id: operation.operation_id.clone(),
+                        kind: operation.operation_kind.clone(),
+                        state: operation.state.clone(),
+                        created_at: operation.created_at,
+                    }),
+                };
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit_with_permission(
+                    &plan,
+                    &claims,
+                    &req.idempotency_key,
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    clock::now_unix_secs(),
+                    &plan.scope,
+                    Permission::RegistryConfigure,
+                )?;
+                self.db
+                    .commit_topology_plan_only(&commit, None)
+                    .await
+                    .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+                (operation, response)
+            }
             None => {
-                self.start_registry_deletion(auth, &req, &plan.plan_id, &input, operation_id)
+                self.start_registry_deletion(&claims, &plan, &req, &input, operation_id)
                     .await?
             }
         };
@@ -153,28 +205,25 @@ impl RpcService {
                 .map_err(RpcError::internal)?;
         }
 
-        let response = pb::OperationResponse {
-            operation: Some(pb::OperationRef {
-                operation_id: operation.operation_id,
-                kind: operation.operation_kind,
-                state: operation.state,
-                created_at: operation.created_at,
-            }),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
         Ok(response)
     }
 
-    /// Validates the reviewed registry and creates its deletion operation.
+    /// Validates the reviewed registry and atomically creates its deletion
+    /// operation together with the control-plan commit.
     async fn start_registry_deletion(
         &self,
-        auth: Option<&str>,
+        claims: &super::Claims,
+        plan: &aos_hub_db::db::TopologyPlanRecord,
         req: &pb::ApplyDeleteTopologyResourceRequest,
-        plan_id: &str,
         input: &RegistryDeletePlanInput,
         operation_id: String,
-    ) -> Result<aos_hub_db::db::TopologyOperationRecord, RpcError> {
+    ) -> Result<
+        (
+            aos_hub_db::db::TopologyOperationRecord,
+            pb::OperationResponse,
+        ),
+        RpcError,
+    > {
         let registry = self
             .db
             .registry_by_id(input.registry_id)
@@ -194,43 +243,62 @@ impl RpcService {
             ));
         }
 
-        // Refuse before reserving the plan, so an operator can resolve the
+        // Refuse before consuming the plan, so an operator can resolve the
         // reported blockers and apply the same review again.
         let readiness = self.registry_deletion_readiness(registry.id).await?;
         if readiness.verdict() == RegistryDeletionVerdict::Blocked {
             return Err(RpcError::FailedPrecondition(readiness.failure_message()));
         }
 
-        self.begin_control_plan_apply(
-            auth,
-            plan_id,
-            PLAN_KIND,
+        let created_at = clock::now_unix_secs();
+        let response = pb::OperationResponse {
+            operation: Some(pb::OperationRef {
+                operation_id: operation_id.clone(),
+                kind: REGISTRY_DELETION_OPERATION_KIND.to_string(),
+                state: "pending".to_string(),
+                created_at,
+            }),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            plan,
+            claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
+            &result_json,
+            created_at,
+            &registry.scope_key,
+            Permission::RegistryConfigure,
+        )?;
         let detail = RegistryDeletionDetail::new(
             &registry.slug,
-            plan_id,
+            &plan.plan_id,
             input.expected_resource_version,
             &readiness,
         );
-        self.db
-            .create_topology_operation(&NewTopologyOperation {
-                operation_id,
-                operation_kind: REGISTRY_DELETION_OPERATION_KIND.to_string(),
-                control_permission: Permission::RegistryConfigure,
-                targets: vec![NewTopologyOperationTarget {
-                    role: "primary".to_string(),
-                    target: NewTopologyOperationTargetRef::Registry(registry.id),
-                    generation_key: 0,
-                    configuration_digest: String::new(),
-                }],
-                detail_json: serde_json::to_string(&detail).map_err(RpcError::internal)?,
-                progress_total: Some(OPERATION_PROGRESS_TOTAL),
-            })
+        let operation = self
+            .db
+            .create_topology_operation_with_plan(
+                &NewTopologyOperation {
+                    operation_id,
+                    operation_kind: REGISTRY_DELETION_OPERATION_KIND.to_string(),
+                    control_permission: Permission::RegistryConfigure,
+                    targets: vec![NewTopologyOperationTarget {
+                        role: "primary".to_string(),
+                        target: NewTopologyOperationTargetRef::Registry(registry.id),
+                        generation_key: 0,
+                        configuration_digest: String::new(),
+                    }],
+                    detail_json: serde_json::to_string(&detail).map_err(RpcError::internal)?,
+                    progress_total: Some(OPERATION_PROGRESS_TOTAL),
+                },
+                created_at,
+                Some((registry.id, input.expected_resource_version)),
+                &commit,
+            )
             .await
-            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+        Ok((operation, response))
     }
 
     async fn registry_deletion_readiness(

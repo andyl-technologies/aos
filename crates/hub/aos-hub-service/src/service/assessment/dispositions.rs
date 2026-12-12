@@ -4,7 +4,7 @@ use aos_assessment::model::DispositionDecision;
 use aos_hub_db::db::AssessmentDispositionRecord;
 use serde::{Deserialize, Serialize};
 
-use super::super::{clock, pb, Permission, RpcError, RpcService};
+use super::super::{Permission, RpcError, RpcService, clock, pb};
 use super::plan_hash;
 
 const PLAN_CREATE_DISPOSITION: &str = "create_assessment_disposition";
@@ -69,16 +69,38 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanCreateAssessmentDispositionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let registry = self.registry_or_not_found(&req.registry_slug).await?;
-        let claims = self
-            .authorize_assessment(auth, &registry, Permission::AssessmentDispositionReview)
-            .await?;
+        let claims = self.require_claims(auth)?;
         let decision = DispositionDecision::parse(&req.decision).ok_or_else(|| {
             RpcError::invalid(format!(
                 "unsupported disposition decision '{}'; expected not-affected, mitigated, or accepted-risk",
                 req.decision
             ))
         })?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<CreateDispositionPlan>(
+                &claims,
+                PLAN_CREATE_DISPOSITION,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.slug != req.registry_slug
+                || stored.subject_ref != req.subject_ref
+                || stored.advisory_id != req.advisory_id
+                || stored.decision != decision
+                || stored.justification != req.justification
+                || stored.expires_at != req.expires_at
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let registry = self.registry_or_not_found(&req.registry_slug).await?;
+        let claims = self
+            .authorize_assessment(auth, &registry, Permission::AssessmentDispositionReview)
+            .await?;
         let input = CreateDispositionPlan {
             registry_id: registry.id,
             slug: registry.slug.clone(),
@@ -156,17 +178,59 @@ impl RpcService {
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentDispositionReview)
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_CREATE_DISPOSITION,
+        let now = clock::now_unix_secs();
+        let disposition_id = format!("disp-{}", uuid::Uuid::new_v4().simple());
+        let disposition = AssessmentDispositionRecord {
+            disposition_id: disposition_id.clone(),
+            registry_id: registry.id,
+            subject_ref: input.subject_ref.clone(),
+            advisory_id: input.advisory_id.clone(),
+            decision: input.decision,
+            justification: input.justification.clone(),
+            expires_at: input.expires_at,
+            reviewed_by: claims.sub.clone(),
+            reviewed_at: now,
+            revoked_at: None,
+        };
+        let detail = format!(
+            "disposition_id={} subject_ref={} advisory_id={} decision={}",
+            disposition.disposition_id,
+            disposition.subject_ref,
+            disposition.advisory_id,
+            disposition.decision.as_str()
+        );
+        let response = pb::AssessmentDispositionResponse {
+            disposition: Some(disposition_to_pb(&registry.slug, disposition)),
+        };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.disposition.create",
+            scope: &scope,
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
-        let disposition = self
+            &result_json,
+            now,
+            &scope,
+            Permission::AssessmentDispositionReview,
+        )?;
+        if let Err(err) = self
             .db
-            .create_assessment_disposition(
+            .create_assessment_disposition_with_plan(
+                &disposition_id,
                 registry.id,
                 &input.subject_ref,
                 &input.advisory_id,
@@ -174,30 +238,26 @@ impl RpcService {
                 &input.justification,
                 input.expires_at,
                 &claims.sub,
-                clock::now_unix_secs(),
+                now,
+                &audit,
+                &commit,
             )
             .await
-            .map_err(|err| RpcError::invalid(format!("{err:#}")))?;
-
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            Some(&plan.plan_id),
-            "assessment.disposition.create",
-            &format!(
-                "disposition_id={} subject_ref={} advisory_id={} decision={}",
-                disposition.disposition_id,
-                disposition.subject_ref,
-                disposition.advisory_id,
-                disposition.decision.as_str()
-            ),
-        )
-        .await;
-        let response = pb::AssessmentDispositionResponse {
-            disposition: Some(disposition_to_pb(&registry.slug, disposition)),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_CREATE_DISPOSITION,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::invalid(format!("{err:#}")));
+        }
         Ok(response)
     }
 
@@ -213,13 +273,29 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanRevokeAssessmentDispositionRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if req.disposition_id.trim().is_empty() {
+            return Err(RpcError::invalid("disposition_id is required"));
+        }
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<RevokeDispositionPlan>(
+                &claims,
+                PLAN_REVOKE_DISPOSITION,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.slug != req.registry_slug || stored.disposition_id != req.disposition_id {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.registry_slug).await?;
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentDispositionReview)
             .await?;
-        if req.disposition_id.trim().is_empty() {
-            return Err(RpcError::invalid("disposition_id is required"));
-        }
         let input = RevokeDispositionPlan {
             registry_id: registry.id,
             slug: registry.slug.clone(),
@@ -290,45 +366,74 @@ impl RpcService {
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentDispositionReview)
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_REVOKE_DISPOSITION,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
-        let now = clock::now_unix_secs();
-        let revoked = self
-            .db
-            .revoke_assessment_disposition(registry.id, &input.disposition_id, now)
-            .await
-            .map_err(RpcError::internal)?;
-        if !revoked {
-            return Err(RpcError::not_found("active assessment disposition"));
-        }
         let all = self
             .db
             .list_assessment_dispositions(registry.id, None)
             .await
             .map_err(RpcError::internal)?;
-        let record = all
+        let current = all
             .into_iter()
-            .find(|d| d.disposition_id == input.disposition_id)
-            .ok_or_else(|| RpcError::not_found("assessment disposition"))?;
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            Some(&plan.plan_id),
-            "assessment.disposition.revoke",
-            &format!("disposition_id={}", record.disposition_id),
-        )
-        .await;
+            .find(|d| d.disposition_id == input.disposition_id && d.revoked_at.is_none())
+            .ok_or_else(|| RpcError::not_found("active assessment disposition"))?;
+        let now = clock::now_unix_secs();
+        let record = AssessmentDispositionRecord {
+            revoked_at: Some(now),
+            ..current
+        };
+        let detail = format!("disposition_id={}", record.disposition_id);
         let response = pb::AssessmentDispositionResponse {
             disposition: Some(disposition_to_pb(&registry.slug, record)),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.disposition.revoke",
+            scope: &scope,
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &scope,
+            Permission::AssessmentDispositionReview,
+        )?;
+        if let Err(error) = self
+            .db
+            .revoke_assessment_disposition_with_plan(
+                registry.id,
+                &input.disposition_id,
+                now,
+                &audit,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_REVOKE_DISPOSITION,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 }

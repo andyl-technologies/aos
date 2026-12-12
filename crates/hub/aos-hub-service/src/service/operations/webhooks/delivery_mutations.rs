@@ -9,11 +9,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyWebhookMutationRequest,
     ) -> Result<pb::CreateWebhookResponse, RpcError> {
+        const PLAN_KIND: &str = "create_webhook";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "create_webhook",
+                PLAN_KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -21,21 +22,8 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "create_webhook",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, WebhookCreatePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "create_webhook",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
         let claims = self.require_claims(auth)?;
         let org = self.org_or_not_found(&input.request.org_slug).await?;
@@ -50,71 +38,113 @@ impl RpcService {
                 "webhook owner identity changed after planning".to_string(),
             ));
         }
-        let record = if let Some(record) = self
+        let now = clock::now_unix_secs();
+        if let Some(record) = self
             .db
             .webhook_by_creation_plan(&plan.plan_id)
             .await
             .map_err(RpcError::internal)?
         {
-            record
-        } else {
-            let created = self
-                .db
-                .create_webhook_from_plan(
-                    org.id,
-                    &input.request.url,
-                    &input.request.secret_version_ref,
-                    &input.request.credential_fingerprint,
-                    &input.request.events,
-                    &plan.plan_id,
-                    &claims.owner_kind,
-                    Some(claims.owner_id),
-                    &claims.sub,
-                )
-                .await;
-            match created {
-                Ok(id) => self
-                    .db
-                    .webhook(id)
-                    .await
-                    .map_err(RpcError::internal)?
-                    .ok_or_else(|| {
-                        RpcError::internal(anyhow::anyhow!("created webhook disappeared"))
-                    })?,
-                Err(insert_error) => self
-                    .db
-                    .webhook_by_creation_plan(&plan.plan_id)
-                    .await
-                    .map_err(RpcError::internal)?
-                    .ok_or_else(|| RpcError::internal(insert_error))?,
+            if record.org_id != org.id
+                || record.url != input.request.url
+                || record.events != input.request.events
+                || record.secret_version_ref != input.request.secret_version_ref
+                || record.credential_fingerprint != input.request.credential_fingerprint
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "webhook plan result does not match the sealed request".to_string(),
+                ));
             }
-        };
-        if record.org_id != org.id
-            || record.url != input.request.url
-            || record.events != input.request.events
-            || record.secret_version_ref != input.request.secret_version_ref
-            || record.credential_fingerprint != input.request.credential_fingerprint
-        {
-            return Err(RpcError::FailedPrecondition(
-                "webhook plan result does not match the sealed request".to_string(),
-            ));
+            let response = pb::CreateWebhookResponse {
+                webhook: Some(webhook_message(
+                    record.id,
+                    org.slug,
+                    record.url,
+                    record.events,
+                    record.active,
+                    record.created_at,
+                    record.resource_version,
+                    record.updated_at,
+                    record.secret_version_ref,
+                    record.credential_fingerprint,
+                )),
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+                &input.owner_scope_key,
+                Permission::MembersManage,
+            )?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            return Ok(response);
         }
+        let id = aos_hub_db::db::portable_relational_id(uuid::Uuid::new_v4());
         let response = pb::CreateWebhookResponse {
             webhook: Some(webhook_message(
-                record.id,
+                id,
                 org.slug,
-                record.url,
-                record.events,
-                record.active,
-                record.created_at,
-                record.resource_version,
-                record.updated_at,
-                record.secret_version_ref,
-                record.credential_fingerprint,
+                input.request.url.clone(),
+                input.request.events.clone(),
+                true,
+                now,
+                1,
+                now,
+                input.request.secret_version_ref.clone(),
+                input.request.credential_fingerprint.clone(),
             )),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &input.owner_scope_key,
+            Permission::MembersManage,
+        )?;
+        if let Err(error) = self
+            .db
+            .apply_create_webhook_plan(
+                id,
+                org.id,
+                &input.owner_scope_key,
+                &input.request.url,
+                &input.request.secret_version_ref,
+                &input.request.credential_fingerprint,
+                &input.request.events,
+                now,
+                &plan.plan_id,
+                &claims.owner_kind,
+                Some(claims.owner_id),
+                &claims.sub,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+        }
         Ok(response)
     }
 
@@ -124,11 +154,12 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyWebhookMutationRequest,
     ) -> Result<pb::DeleteTopologyResourceResponse, RpcError> {
+        const PLAN_KIND: &str = "delete_webhook";
         if let Some(response) = self
             .replayed_control_result(
                 auth,
                 &req.plan_id,
-                "delete_webhook",
+                PLAN_KIND,
                 Some(&req.confirmation_hash),
                 &req.idempotency_key,
             )
@@ -136,21 +167,8 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            "delete_webhook",
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, WebhookDeletePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "delete_webhook",
-                Some(&req.confirmation_hash),
-            )
+            .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
         let claims = self.require_claims(auth)?;
         let org = self
@@ -170,6 +188,19 @@ impl RpcService {
                 "webhook owner identity changed after planning".to_string(),
             ));
         }
+        let response = pb::DeleteTopologyResourceResponse { deleted: true };
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let now = clock::now_unix_secs();
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &input.owner_scope_key,
+            Permission::MembersManage,
+        )?;
         if let Some(webhook) = self
             .db
             .webhook(input.webhook_id)
@@ -181,9 +212,9 @@ impl RpcService {
                     "webhook owner changed after planning".to_string(),
                 ));
             }
-            let deleted = self
+            match self
                 .db
-                .delete_webhook_at_version(
+                .delete_webhook_at_version_with_plan(
                     webhook.id,
                     input.expected_resource_version,
                     &plan.plan_id,
@@ -191,36 +222,37 @@ impl RpcService {
                     &claims.owner_kind,
                     Some(claims.owner_id),
                     &claims.sub,
+                    &commit,
                 )
                 .await
-                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
-            if !deleted
-                && (self
-                    .db
-                    .webhook(input.webhook_id)
-                    .await
-                    .map_err(RpcError::internal)?
-                    .is_some()
-                    || !self
-                        .db
-                        .list_revisions(&plan.plan_id)
-                        .await
-                        .map_err(RpcError::internal)?
-                        .iter()
-                        .any(|revision| {
-                            revision.object_type == "webhook"
-                                && revision.object_id == format!("webhook:{}", input.webhook_id)
-                                && revision.op == "delete"
-                        }))
             {
-                return Err(RpcError::FailedPrecondition(
-                    "webhook changed after planning".to_string(),
-                ));
+                Ok(true) => return Ok(response),
+                Ok(false) => {
+                    return Err(RpcError::FailedPrecondition(
+                        "webhook changed after planning".to_string(),
+                    ));
+                }
+                Err(error) => {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            PLAN_KIND,
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+                }
             }
         }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        self.db
+            .commit_topology_plan_only(&commit, None)
+            .await
+            .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         Ok(response)
     }
 }

@@ -541,6 +541,7 @@ impl RpcService {
             .any(|grant| grant.actions.iter().any(|action| action.as_str() == "push"));
         let read_requires_auth = route_requires_hub_auth
             || !(registry.visibility == "public" || registry.org_id.is_none());
+        let registry_scope = self.registry_scope(registry).await?;
         let (subject, hub_bearer, owner_kind, owner_incarnation) = match authorization {
             Some(value) if value.starts_with("Bearer ") => {
                 let claims = self.require_claims(Some(value))?;
@@ -549,14 +550,23 @@ impl RpcService {
                     // direct branch separately refuses its pseudo-token subject.
                     (None, None)
                 } else {
-                    let current = self
-                        .db
-                        .current_token_authority(&claims.sub)
-                        .await
-                        .map_err(RpcError::internal)?
-                        .ok_or_else(|| {
-                            RpcError::Unauthenticated("current API token required".into())
-                        })?;
+                    let current = if wants_push || read_requires_auth {
+                        self.db
+                            .current_token_authority_for_target(
+                                &claims.sub,
+                                registry_scope.as_str(),
+                            )
+                            .await
+                            .map_err(RpcError::internal)?
+                    } else {
+                        self.db
+                            .token_provenance(&claims.sub)
+                            .await
+                            .map_err(RpcError::internal)?
+                    }
+                    .ok_or_else(|| {
+                        RpcError::Unauthenticated("current API token required".into())
+                    })?;
                     (
                         Some(current.owner.kind.as_str().to_owned()),
                         current.owner_incarnation,
@@ -579,11 +589,16 @@ impl RpcService {
                 let (_, secret) = decoded
                     .split_once(':')
                     .ok_or_else(|| RpcError::Unauthenticated("invalid Basic credentials".into()))?;
-                let auth = self
-                    .validate_token_cached(secret)
-                    .await
-                    .map_err(RpcError::internal)?
-                    .ok_or_else(|| RpcError::Unauthenticated("invalid credentials".into()))?;
+                let auth = if wants_push || read_requires_auth {
+                    self.validate_token_cached_for_target(secret, registry_scope.as_str())
+                        .await
+                        .map_err(RpcError::internal)?
+                } else {
+                    self.validate_token_cached(secret)
+                        .await
+                        .map_err(RpcError::internal)?
+                }
+                .ok_or_else(|| RpcError::Unauthenticated("invalid credentials".into()))?;
                 let bearer = self.jwt_keys.mint(&auth, 60).map_err(RpcError::internal)?;
                 (
                     format!("token:{}", auth.token_id),

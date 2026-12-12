@@ -95,10 +95,10 @@ use crate::jobs::Job;
 use crate::lease::PublishLease;
 use crate::placement_read;
 use crate::placement_read::PlacementReadOutcome;
+use crate::ratelimit::MAX_ORGS_PER_OWNER;
 use crate::ratelimit::RateClass;
 use crate::ratelimit::RateDecision;
 use crate::ratelimit::RateLimiter;
-use crate::ratelimit::MAX_ORGS_PER_OWNER;
 use crate::reindex::Reindexer;
 use crate::storage_credential::DatabaseStorageCredentialResolver;
 use crate::storage_credential::StorageCredentialResolver;
@@ -110,14 +110,14 @@ use aos_hub_db::db::{
 };
 use aos_hub_model::auth::jwt::{BearerProvenance, Claims, JwtKeys};
 use aos_hub_model::clock;
-use aos_hub_model::domain::iam;
-use aos_hub_model::domain::iam::claims_principal;
-use aos_hub_model::domain::iam::token_allows;
 use aos_hub_model::domain::Permission;
 use aos_hub_model::domain::Principal;
 use aos_hub_model::domain::PrincipalKind;
 use aos_hub_model::domain::Role;
 use aos_hub_model::domain::Scope;
+use aos_hub_model::domain::iam;
+use aos_hub_model::domain::iam::claims_principal;
+use aos_hub_model::domain::iam::token_allows;
 use aos_hub_model::keymap;
 use aos_hub_model::storage::PartTag;
 
@@ -221,63 +221,64 @@ fn collect_plan_pin_impacts(
     match value {
         serde_json::Value::Object(fields) => {
             if fields.contains_key("action_kind")
-                && let Some(source) = fields.get("source").and_then(serde_json::Value::as_object) {
-                    let text = |name: &str| {
-                        source
-                            .get(name)
-                            .and_then(serde_json::Value::as_str)
-                            .unwrap_or_default()
-                            .to_string()
-                    };
-                    let number = |name: &str| {
-                        source
-                            .get(name)
-                            .and_then(serde_json::Value::as_i64)
-                            .unwrap_or_default()
-                    };
-                    let pin_id = text("pin_id");
-                    let target_kind = text("target_kind");
-                    if !pin_id.is_empty() && !target_kind.is_empty() {
-                        let source_version = fields
-                            .get("source_resource_version")
-                            .and_then(serde_json::Value::as_i64)
-                            .or_else(|| {
-                                source
-                                    .get("target_resource_version")
-                                    .and_then(serde_json::Value::as_i64)
-                            })
-                            .unwrap_or_default();
-                        let allowed_actions = match target_kind.as_str() {
-                            "endpoint" | "listener" => vec![
-                                pb::PinResolutionAction::MoveEndpoint as i32,
-                                pb::PinResolutionAction::Release as i32,
-                            ],
-                            "route" => vec![
-                                pb::PinResolutionAction::ReplaceRoute as i32,
-                                pb::PinResolutionAction::Release as i32,
-                            ],
-                            "placement" => vec![pb::PinResolutionAction::Release as i32],
-                            _ => {
-                                for child in fields.values() {
-                                    collect_plan_pin_impacts(child, impacts);
-                                }
-                                return;
+                && let Some(source) = fields.get("source").and_then(serde_json::Value::as_object)
+            {
+                let text = |name: &str| {
+                    source
+                        .get(name)
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or_default()
+                        .to_string()
+                };
+                let number = |name: &str| {
+                    source
+                        .get(name)
+                        .and_then(serde_json::Value::as_i64)
+                        .unwrap_or_default()
+                };
+                let pin_id = text("pin_id");
+                let target_kind = text("target_kind");
+                if !pin_id.is_empty() && !target_kind.is_empty() {
+                    let source_version = fields
+                        .get("source_resource_version")
+                        .and_then(serde_json::Value::as_i64)
+                        .or_else(|| {
+                            source
+                                .get("target_resource_version")
+                                .and_then(serde_json::Value::as_i64)
+                        })
+                        .unwrap_or_default();
+                    let allowed_actions = match target_kind.as_str() {
+                        "endpoint" | "listener" => vec![
+                            pb::PinResolutionAction::MoveEndpoint as i32,
+                            pb::PinResolutionAction::Release as i32,
+                        ],
+                        "route" => vec![
+                            pb::PinResolutionAction::ReplaceRoute as i32,
+                            pb::PinResolutionAction::Release as i32,
+                        ],
+                        "placement" => vec![pb::PinResolutionAction::Release as i32],
+                        _ => {
+                            for child in fields.values() {
+                                collect_plan_pin_impacts(child, impacts);
                             }
-                        };
-                        impacts.insert(
-                            pin_id.clone(),
-                            pb::TopologyPinImpact {
-                                pin_id,
-                                target_kind,
-                                target_stable_id: text("target_stable_id"),
-                                target_generation: number("target_generation_key"),
-                                configuration_digest: text("target_configuration_digest"),
-                                expected_source_resource_version: source_version.to_string(),
-                                allowed_actions,
-                            },
-                        );
-                    }
+                            return;
+                        }
+                    };
+                    impacts.insert(
+                        pin_id.clone(),
+                        pb::TopologyPinImpact {
+                            pin_id,
+                            target_kind,
+                            target_stable_id: text("target_stable_id"),
+                            target_generation: number("target_generation_key"),
+                            configuration_digest: text("target_configuration_digest"),
+                            expected_source_resource_version: source_version.to_string(),
+                            allowed_actions,
+                        },
+                    );
                 }
+            }
             for child in fields.values() {
                 collect_plan_pin_impacts(child, impacts);
             }
@@ -1328,7 +1329,7 @@ pub fn advance_multipart_sha256(
 
 #[cfg(test)]
 mod multipart_digest_tests {
-    use super::{advance_multipart_sha256, multipart_next_part, REGISTRY_PUBLICATION_PART_BYTES};
+    use super::{REGISTRY_PUBLICATION_PART_BYTES, advance_multipart_sha256, multipart_next_part};
     use aos_hub_db::db::RegistryPublicationMultipartUploadRecord;
     use sha2::{Digest as _, Sha256};
 
@@ -1667,20 +1668,27 @@ macro_rules! reviewed_external_operation {
             {
                 return Ok(response);
             }
-            self.begin_control_plan_apply(
-                auth,
-                &req.plan_id,
-                $kind,
-                &req.idempotency_key,
-                Some(&req.confirmation_hash),
-            )
-            .await?;
+            if req.idempotency_key.is_empty() {
+                return Err(RpcError::invalid("idempotency_key is required"));
+            }
             let (plan, input): (_, $request) = self
                 .load_control_plan(auth, &req.plan_id, $kind, Some(&req.confirmation_hash))
                 .await?;
+            let claims = self.require_claims(auth)?;
             let response = self.$execute(auth, input).await?;
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                clock::now_unix_secs(),
+            )?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             Ok(response)
         }
     };
@@ -1881,10 +1889,12 @@ fn normalize_signing_key_mutation(
             "custody must be 'external'; secret-provider custody requires immutable provider-resolution proof",
         ));
     }
-    let verifying_key =
-        aos_crypto::ed25519::parse_verifying_key_base64_unpadded(&request.public_key).map_err(
-            |_| RpcError::invalid("public_key must be a valid canonical unpadded base64 Ed25519 key"),
-        )?;
+    let verifying_key = aos_crypto::ed25519::parse_verifying_key_base64_unpadded(
+        &request.public_key,
+    )
+    .map_err(|_| {
+        RpcError::invalid("public_key must be a valid canonical unpadded base64 Ed25519 key")
+    })?;
     let expected_fingerprint = hex::encode(Sha256::digest(verifying_key.as_bytes()));
     if request.public_key_fingerprint != expected_fingerprint {
         return Err(RpcError::invalid(
@@ -2211,7 +2221,7 @@ fn resolve_endpoint_grant_generation(
 
 #[cfg(test)]
 mod endpoint_grant_generation_tests {
-    use super::{resolve_endpoint_grant_generation, RpcError};
+    use super::{RpcError, resolve_endpoint_grant_generation};
 
     #[test]
     fn resolves_cli_sentinel_and_preserves_stale_generation_fence() {
@@ -2298,7 +2308,7 @@ mod route_reservation_keyring_tests {
 #[cfg(test)]
 mod image_body_tests {
     use super::exact_image_body;
-    use axum::body::{to_bytes, Body, Bytes};
+    use axum::body::{Body, Bytes, to_bytes};
 
     #[tokio::test]
     async fn exact_signed_full_and_range_bodies_complete() {
@@ -2417,7 +2427,7 @@ mod publication_upload_limit_tests {
 
     #[test]
     fn replaceable_loose_object_bytes_must_match_their_git_identity() {
-        use aos_registry_format::object::{encode_loose, hash_object, ObjectKind};
+        use aos_registry_format::object::{ObjectKind, encode_loose, hash_object};
 
         let content = b"canonical registry object";
         let oid = hash_object(ObjectKind::Blob, content);

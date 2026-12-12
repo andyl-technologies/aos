@@ -1087,6 +1087,30 @@ impl Database {
         &self,
         input: &NewSurfacePlacementSpec,
     ) -> Result<SurfacePlacementRecord> {
+        self.create_surface_placement_inner(input, None).await
+    }
+
+    /// Creates a surface placement and atomically commits its reviewed
+    /// topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SurfacePlacementCreateFailure`] or database error if
+    /// placement validation, uniqueness, or plan commit checks fail.
+    pub async fn create_surface_placement_with_plan(
+        &self,
+        input: &NewSurfacePlacementSpec,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfacePlacementRecord> {
+        self.create_surface_placement_inner(input, Some(plan_commit))
+            .await
+    }
+
+    async fn create_surface_placement_inner(
+        &self,
+        input: &NewSurfacePlacementSpec,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfacePlacementRecord> {
         let invalid = |error: anyhow::Error| {
             SurfacePlacementCreateFailure::new(
                 SurfacePlacementCreateFailureKind::InvalidArgument,
@@ -1107,7 +1131,10 @@ impl Database {
             .map_or((None, None), |range| (Some(range.start), Some(range.end)));
         let (registry_id, cache_id) = input.surface.ids();
         let now = unix_now();
-        let mut create_statements = Vec::with_capacity(6);
+        let mut create_statements = Vec::with_capacity(7);
+        if let Some(commit) = plan_commit {
+            create_statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if let Some(reg_id) = registry_id {
             // Lock any existing `oci_registry_state` row before checking
             // `oci_gc_registry_locks` so placement creation serializes against
@@ -1468,6 +1495,131 @@ impl Database {
         id: i64,
         input: &UpdateSurfacePlacementSpec,
     ) -> Result<SurfacePlacementRecord> {
+        self.update_surface_placement_inner(id, input, None).await
+    }
+
+    /// Updates mutable placement selection fields and atomically commits its
+    /// reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid fields, a stale version, an authority or
+    /// route pin, a missing placement, plan commit failure, or database
+    /// failure.
+    pub async fn update_surface_placement_with_plan(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfacePlacementRecord> {
+        self.update_surface_placement_inner(id, input, Some(plan_commit))
+            .await
+    }
+
+    /// Transitions a placement to draining, schedules its durable drain
+    /// operation, and atomically commits its reviewed topology plan in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid fields, a stale version, a pin or
+    /// authority blocker, plan commit failure, or database failure.
+    pub async fn drain_surface_placement_with_plan(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        operation: &NewTopologyOperation,
+        now: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<TopologyOperationRecord> {
+        let mut statements = vec![Self::atomic_commit_topology_plan_statement(plan_commit)?];
+        statements.extend(
+            self.build_update_surface_placement_statements(id, input, now)
+                .await?,
+        );
+        statements.extend(
+            self.build_create_topology_operation_statements(operation, now, None)
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        self.topology_operation(&operation.operation_id)
+            .await?
+            .context("created drain topology operation disappeared")
+    }
+
+    /// Transitions a binary-cache placement to draining, optionally advances
+    /// cache GC topology generation, schedules its eviction operation, and
+    /// atomically commits its reviewed topology plan in one checked SQL batch
+    /// (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid fields, stale placement or cache epoch,
+    /// plan commit failure, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evict_cache_placement_with_plan(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        cache_gc_advance: Option<(i64, i64, &str)>,
+        operation: &NewTopologyOperation,
+        now: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<TopologyOperationRecord> {
+        let mut statements = vec![Self::atomic_commit_topology_plan_statement(plan_commit)?];
+        statements.extend(
+            self.build_update_surface_placement_statements(id, input, now)
+                .await?,
+        );
+        if let Some((cache_id, expected_epoch, mutation_id)) = cache_gc_advance {
+            statements.extend(Self::advance_cache_gc_topology_generation_statements(
+                cache_id,
+                expected_epoch,
+                mutation_id,
+                now,
+            )?);
+        }
+        statements.extend(
+            self.build_create_topology_operation_statements(operation, now, None)
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        self.topology_operation(&operation.operation_id)
+            .await?
+            .context("created placement eviction topology operation disappeared")
+    }
+
+    async fn update_surface_placement_inner(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfacePlacementRecord> {
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend(
+            self.build_update_surface_placement_statements(id, input, unix_now())
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        let updated = self.surface_placement(id).await?;
+        if !updated
+            .as_ref()
+            .is_some_and(|placement| placement.resource_version == input.expected_version + 1)
+        {
+            bail!("placement is missing or its resource version is stale");
+        }
+        updated.context("updated placement disappeared")
+    }
+
+    async fn build_update_surface_placement_statements(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         let existing = self
             .surface_placement(id)
             .await?
@@ -1519,43 +1671,33 @@ impl Database {
             input.desired_state,
             input.desired_read_enabled,
             input.read_order,
-            unix_now()
+            now
         ]
         .to_vec();
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    format!(
-                        "DELETE FROM surface_placement_write_capabilities
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements
-                           WHERE {guard} AND desired_state <> ?3)"
-                    ),
-                    vals![id, input.expected_version, input.desired_state].to_vec(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "UPDATE surface_placements SET desired_state = ?3,
+        Ok(vec![
+            Statement::new(
+                format!(
+                    "DELETE FROM surface_placement_write_capabilities
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements
+                       WHERE {guard} AND desired_state <> ?3)"
+                ),
+                vals![id, input.expected_version, input.desired_state].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "UPDATE surface_placements SET desired_state = ?3,
                 desired_read_enabled = ?4, read_order = ?5,
                 write_spec_version = CASE WHEN desired_state = ?3
                   THEN write_spec_version ELSE write_spec_version + 1 END,
                 resource_version = resource_version + 1, updated_at = ?6
              WHERE {guard}"
-                    ),
-                    values,
-                )
-                .expecting(1),
-            ])
-            .await?;
-        let updated = self.surface_placement(id).await?;
-        if !updated
-            .as_ref()
-            .is_some_and(|placement| placement.resource_version == input.expected_version + 1)
-        {
-            bail!("placement is missing or its resource version is stale");
-        }
-        updated.context("updated placement disappeared")
+                ),
+                values,
+            )
+            .expecting(1),
+        ])
     }
 
     /// Deletes a placement at an expected version, retiring terminal direct
@@ -1567,6 +1709,33 @@ impl Database {
     ///
     /// Returns an error on database failure or when routes/policies still reference it.
     pub async fn delete_surface_placement(&self, id: i64, expected_version: i64) -> Result<bool> {
+        self.delete_surface_placement_inner(id, expected_version, None)
+            .await
+    }
+
+    /// Deletes a surface placement at an expected version and atomically
+    /// commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure, when routes/policies/active work
+    /// still reference it, or when plan commit preconditions fail.
+    pub async fn delete_surface_placement_with_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_surface_placement_inner(id, expected_version, Some(plan_commit))
+            .await
+    }
+
+    async fn delete_surface_placement_inner(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         use crate::db::direct_upload::cleanup;
 
         let placement_target_id = self.surface_placement_operation_target_id(id).await?;
@@ -1658,14 +1827,18 @@ impl Database {
         // Lock the owning surface row first so concurrent deletes of the last
         // two placements on the same cache or registry serialize before
         // evaluating `SOLE_LIVE_COPY_DRAIN_GUARD` under READ COMMITTED.
-        let mut statements = vec![
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             surface_lock,
             Statement::new(
                 format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
                 values.clone(),
             )
             .expecting(1),
-        ];
+        ]);
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
@@ -1736,6 +1909,33 @@ impl Database {
         &self,
         id: i64,
         expected_version: i64,
+    ) -> Result<bool> {
+        self.delete_registry_surface_placement_inner(id, expected_version, None)
+            .await
+    }
+
+    /// Deletes a registry placement and its terminal placement-scoped history
+    /// while atomically committing its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure, when active work still refers to
+    /// the placement, or when plan commit preconditions fail.
+    pub async fn delete_registry_surface_placement_with_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_registry_surface_placement_inner(id, expected_version, Some(plan_commit))
+            .await
+    }
+
+    async fn delete_registry_surface_placement_inner(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
     ) -> Result<bool> {
         use crate::db::direct_upload::cleanup;
 
@@ -1823,14 +2023,18 @@ impl Database {
         // Lock the owning surface row first so concurrent deletes of the last
         // two placements on the same cache or registry serialize before
         // evaluating `SOLE_LIVE_COPY_DRAIN_GUARD` under READ COMMITTED.
-        let mut statements = vec![
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             surface_lock,
             Statement::new(
                 format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
                 values.clone(),
             )
             .expecting(1),
-        ];
+        ]);
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,

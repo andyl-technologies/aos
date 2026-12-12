@@ -310,6 +310,113 @@ impl Database {
         ))
     }
 
+    /// Atomically inserts a caller-allocated queued scan, appends its
+    /// `audit_log` row, and optionally commits its `topology_plans` row in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `profiles` is empty, the inventory does not belong
+    /// to `registry_id`, the idempotency key already exists, plan commit
+    /// predicates fail, or SQL execution fails.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_assessment_scan_with_audit_and_plan(
+        &self,
+        scan_id: &str,
+        registry_id: i64,
+        inventory_id: i64,
+        profiles: &[AssessmentProfile],
+        requested_by: &str,
+        idempotency_key: Option<&str>,
+        now: i64,
+        audit: &crate::db::NewAuditLogEntry<'_>,
+        commit: Option<&crate::db::AtomicPlanCommit<'_>>,
+    ) -> Result<AssessmentScanRecord> {
+        if profiles.is_empty() {
+            bail!("assessment scan requires at least one profile");
+        }
+        let sorted_profiles: Vec<AssessmentProfile> = profiles
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let profiles_json =
+            serde_json::to_string(&sorted_profiles).context("serializing scan profiles")?;
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(
+            Statement::new(
+                "INSERT INTO assessment_scans
+                    (scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
+                     idempotency_key, created_at)
+                 SELECT ?1, i.registry_id, i.id, ?4, 'queued', ?5, ?6, ?7
+                   FROM assessment_inventories i
+                  WHERE i.id = ?3 AND i.registry_id = ?2",
+                vals![
+                    scan_id,
+                    registry_id,
+                    inventory_id,
+                    profiles_json,
+                    requested_by,
+                    idempotency_key.map(str::to_owned),
+                    now
+                ],
+            )
+            .expecting(1),
+        );
+        statements.push(Self::audit_log_statement(audit));
+        self.backend.checked_batch(&statements).await?;
+        Ok(AssessmentScanRecord {
+            scan_id: scan_id.to_owned(),
+            registry_id,
+            inventory_id,
+            profiles: sorted_profiles,
+            state: AssessmentScanState::Queued,
+            requested_by: requested_by.to_owned(),
+            idempotency_key: idempotency_key.map(str::to_owned),
+            assessment_digest: None,
+            result_json: None,
+            summary_updates: 0,
+            summary_vulns: 0,
+            summary_coverage_gaps: 0,
+            error_summary: None,
+            created_at: now,
+            started_at: None,
+            completed_at: None,
+        })
+    }
+
+    /// Loads one scan record by `(registry_id, idempotency_key)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on SQL or decoding failure.
+    pub async fn get_assessment_scan_by_idempotency_key(
+        &self,
+        registry_id: i64,
+        idempotency_key: &str,
+    ) -> Result<Option<AssessmentScanRecord>> {
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT scan_id, registry_id, inventory_id, profiles_json, state, requested_by,
+                        idempotency_key, assessment_digest, result_json, summary_updates,
+                        summary_vulns, summary_coverage_gaps, error_summary, created_at,
+                        started_at, completed_at
+                 FROM assessment_scans
+                 WHERE registry_id = ?1 AND idempotency_key = ?2",
+                &vals![registry_id, idempotency_key],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(decode_scan_row(&row)?))
+    }
+
     /// Loads one scan record scoped to `registry_id`.
     ///
     /// # Errors
@@ -484,6 +591,51 @@ impl Database {
             )
             .await?;
         Ok(affected == 1)
+    }
+
+    /// Atomically cancels a queued or running scan and appends its `audit_log`
+    /// row in one checked SQL batch (`CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on SQL failure. Returns `Ok(false)` if the scan does
+    /// not exist or is already terminal.
+    pub async fn cancel_assessment_scan_with_audit(
+        &self,
+        registry_id: i64,
+        scan_id: &str,
+        now: i64,
+        audit: &crate::db::NewAuditLogEntry<'_>,
+    ) -> Result<bool> {
+        match self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE assessment_scans
+                     SET state = 'cancelled', completed_at = ?1
+                     WHERE registry_id = ?2 AND scan_id = ?3 AND state IN ('queued', 'running')",
+                    vals![now, registry_id, scan_id],
+                )
+                .expecting(1),
+                Self::audit_log_statement(audit),
+            ])
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let cancellable = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM assessment_scans
+                          WHERE registry_id = ?1 AND scan_id = ?2
+                            AND state IN ('queued', 'running')",
+                        &vals![registry_id, scan_id],
+                    )
+                    .await?
+                    .is_some();
+                if cancellable { Err(error) } else { Ok(false) }
+            }
+        }
     }
 
     /// Marks a `running` scan as `failed` with a bounded sanitized diagnostic.
