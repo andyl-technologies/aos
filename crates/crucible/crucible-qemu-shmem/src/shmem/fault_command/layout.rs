@@ -142,6 +142,9 @@ pub const FAULT_COMMAND_SLOT_RESERVATION_END_OFFSET: usize =
 /// Command-slot encoded-header field offset.
 pub const FAULT_COMMAND_SLOT_HEADER_OFFSET: usize =
     core::mem::offset_of!(FaultCommandSlotV1, header);
+/// Command-slot reserved-tail field offset.
+pub const FAULT_COMMAND_SLOT_RESERVED_OFFSET: usize =
+    core::mem::offset_of!(FaultCommandSlotV1, _reserved);
 /// Result-slot reservation-start field offset.
 pub const FAULT_RESULT_SLOT_RESERVATION_START_OFFSET: usize =
     core::mem::offset_of!(FaultResultSlotV2, reservation_start);
@@ -153,6 +156,9 @@ pub const FAULT_RESULT_SLOT_RESERVATION_END_OFFSET: usize =
     core::mem::offset_of!(FaultResultSlotV2, reservation_end);
 /// Result-slot encoded-header field offset.
 pub const FAULT_RESULT_SLOT_HEADER_OFFSET: usize = core::mem::offset_of!(FaultResultSlotV2, header);
+/// Result-slot reserved-tail field offset.
+pub const FAULT_RESULT_SLOT_RESERVED_OFFSET: usize =
+    core::mem::offset_of!(FaultResultSlotV2, _reserved);
 /// Payload-arena consumer-cursor field offset.
 pub const FAULT_PAYLOAD_ARENA_READ_CURSOR_OFFSET: usize =
     core::mem::offset_of!(FaultPayloadArenaHeader, read_cursor);
@@ -186,6 +192,14 @@ impl FaultCommandSlotV1 {
             header: [0; FAULT_COMMAND_HEADER_V1_BYTES],
             _reserved: [0; 16],
         }
+    }
+
+    /// Encodes this slot into its exact 256-byte shared-memory wire image.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; FAULT_COMMAND_SLOT_V1_BYTES] {
+        let mut bytes = [0_u8; FAULT_COMMAND_SLOT_V1_BYTES];
+        self.write_bytes(&mut bytes);
+        bytes
     }
 
     pub(crate) fn write_bytes(&self, bytes: &mut [u8]) {
@@ -225,6 +239,14 @@ impl FaultResultSlotV2 {
             header: [0; FAULT_RESULT_HEADER_V2_BYTES],
             _reserved: [0; 36],
         }
+    }
+
+    /// Encodes this slot into its exact 256-byte shared-memory wire image.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; FAULT_RESULT_SLOT_V2_BYTES] {
+        let mut bytes = [0_u8; FAULT_RESULT_SLOT_V2_BYTES];
+        self.write_bytes(&mut bytes);
+        bytes
     }
 
     pub(crate) fn write_bytes(&self, bytes: &mut [u8]) {
@@ -303,6 +325,14 @@ impl FaultPayloadArenaHeader {
             && self._pad_write.iter().all(|byte| *byte == 0)
     }
 
+    /// Encodes this arena cursor header into its exact 128-byte shared-memory wire image.
+    #[must_use]
+    pub fn to_bytes(&self) -> [u8; FAULT_PAYLOAD_ARENA_HEADER_BYTES] {
+        let mut bytes = [0_u8; FAULT_PAYLOAD_ARENA_HEADER_BYTES];
+        self.write_bytes(&mut bytes);
+        bytes
+    }
+
     pub(crate) fn write_bytes(&self, bytes: &mut [u8]) {
         bytes.fill(0);
         bytes[0..8].copy_from_slice(&self.read_cursor().to_le_bytes());
@@ -327,9 +357,11 @@ const _: () = assert!(FAULT_COMMAND_SLOT_RESERVATION_START_OFFSET == 0);
 const _: () = assert!(FAULT_COMMAND_SLOT_PAYLOAD_START_OFFSET == 8);
 const _: () = assert!(FAULT_COMMAND_SLOT_RESERVATION_END_OFFSET == 16);
 const _: () = assert!(FAULT_COMMAND_SLOT_HEADER_OFFSET == 24);
+const _: () = assert!(FAULT_COMMAND_SLOT_RESERVED_OFFSET == 240);
 const _: () = assert!(FAULT_RESULT_SLOT_RESERVATION_START_OFFSET == 0);
 const _: () = assert!(FAULT_RESULT_SLOT_PAYLOAD_START_OFFSET == 8);
 const _: () = assert!(FAULT_RESULT_SLOT_RESERVATION_END_OFFSET == 16);
 const _: () = assert!(FAULT_RESULT_SLOT_HEADER_OFFSET == 24);
+const _: () = assert!(FAULT_RESULT_SLOT_RESERVED_OFFSET == 220);
 const _: () = assert!(FAULT_PAYLOAD_ARENA_READ_CURSOR_OFFSET == 0);
 const _: () = assert!(FAULT_PAYLOAD_ARENA_WRITE_CURSOR_OFFSET == 64);
