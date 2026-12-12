@@ -14,11 +14,11 @@
 
 use super::body_frames::{FrameReceipt, ObservedFrames};
 use aos_hub_db::application_body_observation::sql_projection::SqlProjection;
+use axum::Router;
 use axum::body::{Body, Bytes, HttpBody};
 use axum::extract::{Request, State};
 use axum::middleware::Next;
 use axum::response::Response;
-use axum::Router;
 use http_body::{Frame, SizeHint};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -549,14 +549,15 @@ async fn observe(State(window): State<Arc<Window>>, request: Request, next: Next
 
 fn tap(body: Body, member: &Arc<Mutex<Member>>, reply: bool) -> Body {
     if body.is_end_stream()
-        && let Ok(mut state) = member.lock() {
-            let frames = if reply {
-                &mut state.reply
-            } else {
-                &mut state.request
-            };
-            frames.eof = true;
-        }
+        && let Ok(mut state) = member.lock()
+    {
+        let frames = if reply {
+            &mut state.reply
+        } else {
+            &mut state.request
+        };
+        frames.eof = true;
+    }
     Body::new(TappedBody {
         inner: body,
         member: Arc::clone(member),
@@ -602,14 +603,15 @@ impl HttpBody for TappedBody {
 impl Drop for TappedBody {
     fn drop(&mut self) {
         if self.inner.is_end_stream()
-            && let Ok(mut state) = self.member.lock() {
-                let frames = if self.reply {
-                    &mut state.reply
-                } else {
-                    &mut state.request
-                };
-                frames.eof = true;
-            }
+            && let Ok(mut state) = self.member.lock()
+        {
+            let frames = if self.reply {
+                &mut state.reply
+            } else {
+                &mut state.request
+            };
+            frames.eof = true;
+        }
     }
 }
 
@@ -722,16 +724,17 @@ mod sql_checkpoint_tests {
         })
         .await
         .unwrap();
-        db.begin_registry_publication_manifest_session(
-            publication,
-            registry,
-            &"a".repeat(64),
-            1,
-            "synthetic-private-lease",
-            100,
-        )
-        .await
-        .unwrap();
+        let started = db
+            .begin_registry_publication_manifest_session(
+                publication,
+                registry,
+                &"a".repeat(64),
+                1,
+                "synthetic-private-lease",
+                100,
+            )
+            .await
+            .unwrap();
         let objects = [RegistryPublicationManifestObject {
             object_key: "objects/aa/bridge".into(),
             expected_hash: "c".repeat(64),
@@ -744,7 +747,7 @@ mod sql_checkpoint_tests {
                 session = Some(
                     db.append_registry_publication_manifest_chunk(
                         publication,
-                        "synthetic-private-lease",
+                        &started.lease_token,
                         0,
                         &"d".repeat(64),
                         &objects,
@@ -856,9 +859,11 @@ mod sql_checkpoint_tests {
         );
         assert!(child.get("transactionId").is_none());
         assert!(child.get("sqlReaderAuthority").is_none());
-        assert!(!serde_json::to_string(&child["projection"])
-            .unwrap()
-            .contains("synthetic-private-lease"));
+        assert!(
+            !serde_json::to_string(&child["projection"])
+                .unwrap()
+                .contains("synthetic-private-lease")
+        );
     }
 
     #[tokio::test]
@@ -936,9 +941,11 @@ mod sql_checkpoint_tests {
             let window = Arc::clone(&member.window);
             drop(member);
             let records = window.records.lock().unwrap();
-            assert!(records
-                .iter()
-                .all(|record| record["event"] != "sql_projection"));
+            assert!(
+                records
+                    .iter()
+                    .all(|record| record["event"] != "sql_projection")
+            );
             let record = records
                 .iter()
                 .find(|record| record["event"] == "member")

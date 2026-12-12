@@ -1902,3 +1902,171 @@ async fn cache_write_authority_and_tickets_serialize_on_cache_gc_state() {
         "confirming cache write authority must advance cache_gc_state.topology_generation"
     );
 }
+
+#[tokio::test]
+async fn write_authority_persists_fenced_generation_floor_and_rejects_superseded_writers() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db.register_registry("floor-reg", &[], false).await.unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/floor-reg"), None)
+        .await
+        .unwrap();
+    let gen1 = create_valid_write_credential(&db, binding.id, "secret://floor/write/v1").await;
+    let rev = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "floor-v1".into(),
+            capability_fingerprint: "writes+cond".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let first = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "first".into(),
+            binding_id: binding.id,
+            prefix: "first".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let first = db
+        .observe_surface_placement(first.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(first.id, rev.revision)
+        .await
+        .unwrap();
+    let second = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "second".into(),
+            binding_id: binding.id,
+            prefix: "second".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 1,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let second = db
+        .observe_surface_placement(second.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(second.id, rev.revision)
+        .await
+        .unwrap();
+
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "inc-floor-1",
+            first.id,
+            first.resource_version,
+            first.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(authority.desired_generation, 1);
+
+    // Generation 1 writer passes floor verification while authority is ready at 1.
+    db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 1)
+        .await
+        .unwrap();
+
+    // Promote from `first` -> `second` (desired_generation = 2).
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            first.id,
+            second.id,
+            second.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.desired_generation, 2);
+
+    // While pending, generation-floor verification refuses writes.
+    assert!(
+        db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 2)
+            .await
+            .is_err()
+    );
+
+    // Fencing below desired_generation is refused; fencing at 2 persists floor = 2.
+    assert!(
+        db.record_surface_write_authority_fence(pending.id, 1, None)
+            .await
+            .is_err()
+    );
+    let fenced = db
+        .record_surface_write_authority_fence(pending.id, pending.desired_generation, None)
+        .await
+        .unwrap();
+    assert_eq!(fenced, 2);
+    assert_eq!(
+        db.surface_write_authority_fenced_generation(pending.id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    // Floor cannot regress below 2.
+    assert!(
+        db.record_surface_write_authority_fence(pending.id, 1, None)
+            .await
+            .is_err()
+    );
+
+    // Confirm after fence succeeds and keeps persisted floor at 2.
+    let confirmed = db
+        .confirm_surface_write_authority_after_fence(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+            fenced,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.reconciliation_state, "ready");
+    assert_eq!(confirmed.observed_generation, Some(2));
+    assert_eq!(
+        db.surface_write_authority_fenced_generation(confirmed.id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // Superseded generation 1 writer is rejected, while generation 2 writer passes.
+    assert!(
+        db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 1)
+            .await
+            .is_err()
+    );
+    db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 2)
+        .await
+        .unwrap();
+}

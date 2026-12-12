@@ -46,6 +46,9 @@ impl Database {
         }
         self.require_not_restore_quarantined().await?;
         validate_key_bytes(token_id, "publication lease token", 128)?;
+        let token_incarnation = super::claim_token_incarnation(token_id)?.to_string();
+        let base_holder =
+            super::parse_incarnation_claim_token(token_id).map_or(token_id, |(_, holder)| holder);
         let deadline = now
             .checked_add(LEASE_TTL_SECS)
             .context("publication lease deadline overflowed")?;
@@ -60,8 +63,13 @@ impl Database {
                           SELECT 1 FROM instance_config
                            WHERE config_key = 'restore_reconciliation_pending'
                              AND value IN ('1', 'true', 'on')
-                        )",
-                    vals![registry_id],
+                        )
+                        AND COALESCE(
+                          (SELECT value FROM instance_config
+                            WHERE config_key = 'deployment_incarnation'),
+                          '0'
+                        ) = ?2",
+                    vals![registry_id, token_incarnation],
                 )
                 .expecting(1),
                 // PUB-P1: Failing any stale `writing_pointers` publication
@@ -72,6 +80,7 @@ impl Database {
                         SET state = 'failed', completed_at = ?3
                       WHERE registry_id = ?1
                         AND publication_id <> ?2
+                        AND publication_id <> ?4
                         AND state = 'writing_pointers'
                         AND EXISTS (
                           SELECT 1 FROM publish_leases pl
@@ -84,7 +93,7 @@ impl Database {
                            WHERE stage.publication_id = registry_publications.publication_id
                              AND stage.state = 'releasing'
                         )",
-                    vals![registry_id, token_id, now],
+                    vals![registry_id, token_id, now, base_holder],
                 )
                 .unchecked(),
                 Statement::new(
@@ -212,6 +221,7 @@ impl Database {
             bail!("invalid publication lease registry or time");
         }
         validate_key_bytes(token_id, "publication lease token", 128)?;
+        let token_incarnation = super::claim_token_incarnation(token_id)?.to_string();
         let deadline = now
             .checked_add(LEASE_TTL_SECS)
             .context("publication lease deadline overflowed")?;
@@ -222,15 +232,26 @@ impl Database {
                     SET deadline = CASE WHEN deadline > ?3 THEN deadline ELSE ?3 END
                   WHERE registry_id = ?1
                     AND holder_token_id = ?2
-                    AND deadline > ?4",
-                &vals![registry_id, token_id, deadline, now],
+                    AND deadline > ?4
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?5",
+                &vals![registry_id, token_id, deadline, now, token_incarnation],
             )
             .await?;
         Ok(affected == 1)
     }
 
     /// Reports whether `token_id` currently holds an unexpired publication
-    /// lease for `registry_id` at `now`.
+    /// lease for `registry_id` at `now` in the active deployment incarnation
+    /// (`PUB-D1`).
     ///
     /// # Errors
     ///
@@ -245,14 +266,25 @@ impl Database {
             bail!("invalid publication lease registry or time");
         }
         validate_key_bytes(token_id, "publication lease token", 128)?;
+        let token_incarnation = super::claim_token_incarnation(token_id)?.to_string();
         Ok(self
             .backend
             .query_opt(
                 "SELECT 1 FROM publish_leases
                   WHERE registry_id = ?1
                     AND holder_token_id = ?2
-                    AND deadline > ?3",
-                &vals![registry_id, token_id, now],
+                    AND deadline > ?3
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?4",
+                &vals![registry_id, token_id, now, token_incarnation],
             )
             .await?
             .is_some())

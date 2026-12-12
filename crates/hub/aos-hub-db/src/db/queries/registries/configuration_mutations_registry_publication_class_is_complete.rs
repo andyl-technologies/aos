@@ -291,9 +291,15 @@ impl Database {
         if !valid {
             bail!("invalid publication state transition {expected_state}->{next_state}");
         }
-        if let Some(token) = lease_token {
-            validate_key_bytes(token, "publication lease token", 128)?;
-        }
+        let token_incarnation = match lease_token {
+            Some(token) => {
+                validate_key_bytes(token, "publication lease token", 128)?;
+                Some(crate::db::claim_token_incarnation(token)?.to_string())
+            }
+            None => None,
+        };
+        let pub_inc_key =
+            crate::db::publication_restore::publication_incarnation_config_key(publication_id);
 
         if expected_state == "preparing" && next_state == "writing_pointers" {
             let Some(pub_row) = self
@@ -309,10 +315,51 @@ impl Database {
             let registry_id: i64 = pub_row.get(0)?;
             // Lock the owning registry row so concurrent pointer-phase
             // transitions and lease takeovers on the same registry serialize
-            // under READ COMMITTED, preventing two simultaneous
-            // `writing_pointers` publications, sibling `releasing` staged
-            // releases, lapsed lease holders, or unsealed manifest sessions
-            // from entering pointer mutation.
+            // under READ COMMITTED, and enforce post-restore incarnation
+            // fencing (`PUB-D1`) alongside lease/stage/authority guards.
+            let registry_guard = if let Some(inc) = token_incarnation.as_deref() {
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )
+                        AND COALESCE(
+                          (SELECT value FROM instance_config WHERE config_key = ?2),
+                          '0'
+                        ) = COALESCE(
+                          (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                          '0'
+                        )
+                        AND COALESCE(
+                          (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                          '0'
+                        ) = ?3",
+                    vals![registry_id, pub_inc_key.as_str(), inc],
+                )
+                .expecting(1)
+            } else {
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )
+                        AND COALESCE(
+                          (SELECT value FROM instance_config WHERE config_key = ?2),
+                          '0'
+                        ) = COALESCE(
+                          (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                          '0'
+                        )",
+                    vals![registry_id, pub_inc_key.as_str()],
+                )
+                .expecting(1)
+            };
             let update_stmt = if let Some(token) = lease_token {
                 Statement::new(
                     "UPDATE registry_publications
@@ -424,16 +471,7 @@ impl Database {
 
             let batch_result = self
                 .backend
-                .checked_batch(&[
-                    CheckedStatement::row_lock(
-                        "registries",
-                        "resource_version",
-                        "id = ?1",
-                        vals![registry_id],
-                        1,
-                    ),
-                    update_stmt,
-                ])
+                .checked_batch(&[registry_guard, update_stmt])
                 .await;
             return match batch_result {
                 Ok(()) => Ok(true),
@@ -451,11 +489,25 @@ impl Database {
         }
 
         let update_stmt = if let Some(token) = lease_token {
+            let inc = token_incarnation.as_deref().unwrap_or("0");
             Statement::new(
                 "UPDATE registry_publications SET state = ?3,
                    completed_at = CASE WHEN ?3 IN ('ready','failed') THEN ?4 ELSE completed_at END,
                    retired_at = CASE WHEN ?3 = 'retired' THEN ?4 ELSE retired_at END
                  WHERE publication_id = ?1 AND state = ?2
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
+                   AND COALESCE(
+                     (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?6
+                   AND (?3 <> 'ready' OR COALESCE(
+                     (SELECT value FROM instance_config WHERE config_key = ?7),
+                     '0'
+                   ) = ?6)
                    AND EXISTS (
                      SELECT 1 FROM publish_leases pl
                       WHERE pl.registry_id = registry_publications.registry_id
@@ -474,7 +526,15 @@ impl Database {
                    AND (?3 <> 'retired' OR NOT EXISTS (
                      SELECT 1 FROM registry_publication_state ps
                      WHERE ps.current_publication_id = ?1))",
-                vals![publication_id, expected_state, next_state, at, token],
+                vals![
+                    publication_id,
+                    expected_state,
+                    next_state,
+                    at,
+                    token,
+                    inc,
+                    pub_inc_key.as_str()
+                ],
             )
             .expecting(1)
         } else {
@@ -483,9 +543,22 @@ impl Database {
                    completed_at = CASE WHEN ?3 IN ('ready','failed') THEN ?4 ELSE completed_at END,
                    retired_at = CASE WHEN ?3 = 'retired' THEN ?4 ELSE retired_at END
                  WHERE publication_id = ?1 AND state = ?2
-                   AND (?3 <> 'ready' OR (EXISTS (
-                     SELECT 1 FROM registry_publication_placements pp
-                     WHERE pp.publication_id = ?1 AND pp.required = 1)
+                   AND (?3 <> 'ready' OR (
+                     NOT EXISTS (
+                       SELECT 1 FROM instance_config
+                        WHERE config_key = 'restore_reconciliation_pending'
+                          AND value IN ('1', 'true', 'on')
+                     )
+                     AND COALESCE(
+                       (SELECT value FROM instance_config WHERE config_key = ?5),
+                       '0'
+                     ) = COALESCE(
+                       (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                       '0'
+                     )
+                     AND EXISTS (
+                       SELECT 1 FROM registry_publication_placements pp
+                       WHERE pp.publication_id = ?1 AND pp.required = 1)
                      AND NOT EXISTS (
                        SELECT 1 FROM registry_publication_placements pp
                        JOIN surface_placement_effective p ON p.id = pp.placement_id
@@ -496,7 +569,13 @@ impl Database {
                    AND (?3 <> 'retired' OR NOT EXISTS (
                      SELECT 1 FROM registry_publication_state ps
                      WHERE ps.current_publication_id = ?1))",
-                vals![publication_id, expected_state, next_state, at],
+                vals![
+                    publication_id,
+                    expected_state,
+                    next_state,
+                    at,
+                    pub_inc_key.as_str()
+                ],
             )
             .expecting(1)
         };
@@ -507,9 +586,14 @@ impl Database {
             vals![publication_id],
         )
         .unchecked();
+        let cleanup_incarnation = Statement::new(
+            "DELETE FROM instance_config WHERE config_key = ?1",
+            vals![pub_inc_key],
+        )
+        .unchecked();
         let batch_result = self
             .backend
-            .checked_batch(&[update_stmt, cleanup_session])
+            .checked_batch(&[update_stmt, cleanup_session, cleanup_incarnation])
             .await;
         match batch_result {
             Ok(()) => Ok(true),
@@ -540,6 +624,8 @@ impl Database {
     /// database failure.
     pub async fn fail_registry_publication(&self, publication_id: &str, at: i64) -> Result<()> {
         validate_key_bytes(publication_id, "publication id", 64)?;
+        let pub_inc_key =
+            crate::db::publication_restore::publication_incarnation_config_key(publication_id);
         self.backend
             .checked_batch(&[
                 Statement::new(
@@ -578,6 +664,11 @@ impl Database {
                     "DELETE FROM registry_publication_manifest_sessions
                      WHERE publication_id = ?1",
                     vals![publication_id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "DELETE FROM instance_config WHERE config_key = ?1",
+                    vals![pub_inc_key],
                 )
                 .unchecked(),
             ])
@@ -653,10 +744,18 @@ impl Database {
             return Ok(0);
         }
 
+        let current_incarnation = self.deployment_incarnation().await?;
         let mut failed = 0_u64;
         for row in &rows {
             let publication_id: String = row.get(0)?;
             let registry_id: i64 = row.get(1)?;
+            let pub_inc_key =
+                crate::db::publication_restore::publication_incarnation_config_key(&publication_id);
+            let inc_lease_token = crate::db::format_incarnation_publish_lease_token(
+                current_incarnation,
+                &publication_id,
+            )
+            .unwrap_or_else(|_| publication_id.clone());
             let batch_result = self
                 .backend
                 .checked_batch(&[
@@ -682,9 +781,16 @@ impl Database {
                                WHERE pl.registry_id = ?2
                                  AND pl.deadline > ?3
                                  AND (registry_publications.state = 'writing_pointers'
-                                   OR pl.holder_token_id = ?1)
+                                   OR pl.holder_token_id = ?1
+                                   OR pl.holder_token_id = ?5)
                             )",
-                        vals![publication_id, registry_id, now, cutoff],
+                        vals![
+                            publication_id,
+                            registry_id,
+                            now,
+                            cutoff,
+                            inc_lease_token.as_str()
+                        ],
                     )
                     .expecting(1),
                     Statement::new(
@@ -712,9 +818,14 @@ impl Database {
                     Statement::new(
                         "DELETE FROM publish_leases
                           WHERE registry_id = ?1
-                            AND holder_token_id = ?2
+                            AND (holder_token_id = ?2 OR holder_token_id = ?4)
                             AND deadline <= ?3",
-                        vals![registry_id, publication_id, now],
+                        vals![registry_id, publication_id, now, inc_lease_token.as_str()],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM instance_config WHERE config_key = ?1",
+                        vals![pub_inc_key],
                     )
                     .unchecked(),
                 ])
@@ -785,9 +896,59 @@ impl Database {
         lease_token: Option<&str>,
     ) -> Result<RegistryPublicationStateRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
-        if let Some(token) = lease_token {
-            validate_key_bytes(token, "publication lease token", 128)?;
-        }
+        let token_incarnation = match lease_token {
+            Some(token) => {
+                validate_key_bytes(token, "publication lease token", 128)?;
+                Some(crate::db::claim_token_incarnation(token)?.to_string())
+            }
+            None => None,
+        };
+        let pub_inc_key =
+            crate::db::publication_restore::publication_incarnation_config_key(publication_id);
+
+        let registry_guard = if let Some(inc) = token_incarnation.as_deref() {
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at
+                  WHERE id = ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = ?2),
+                      '0'
+                    ) = COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?3",
+                vals![registry_id, pub_inc_key.as_str(), inc],
+            )
+            .expecting(1)
+        } else {
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at
+                  WHERE id = ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = ?2),
+                      '0'
+                    ) = COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    )",
+                vals![registry_id, pub_inc_key.as_str()],
+            )
+            .expecting(1)
+        };
 
         let mark_ready = if let Some(token) = lease_token {
             Statement::new(
@@ -850,12 +1011,9 @@ impl Database {
 
         let mut statements = vec![
             // Serialize commit against concurrent lease takeover and pointer
-            // phase transitions under READ COMMITTED.
-            Statement::new(
-                "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                vals![registry_id],
-            )
-            .expecting(1),
+            // phase transitions under READ COMMITTED and enforce `PUB-D1`
+            // incarnation fencing.
+            registry_guard,
             mark_ready,
             Statement::new(
                 "UPDATE registry_publication_state
@@ -917,6 +1075,11 @@ impl Database {
                 "DELETE FROM registry_publication_manifest_sessions
                  WHERE publication_id = ?1",
                 vals![publication_id],
+            )
+            .unchecked(),
+            Statement::new(
+                "DELETE FROM instance_config WHERE config_key = ?1",
+                vals![pub_inc_key],
             )
             .unchecked(),
         ];
@@ -1151,17 +1314,60 @@ impl Database {
         now: i64,
     ) -> Result<()> {
         validate_key_bytes(publication_id, "publication id", 64)?;
-        if let Some(token) = lease_token {
-            validate_key_bytes(token, "publication lease token", 128)?;
-        }
+        let token_incarnation = match lease_token {
+            Some(token) => {
+                validate_key_bytes(token, "publication lease token", 128)?;
+                Some(crate::db::claim_token_incarnation(token)?.to_string())
+            }
+            None => None,
+        };
+        let pub_inc_key =
+            crate::db::publication_restore::publication_incarnation_config_key(publication_id);
         let mut statements = Vec::with_capacity(3);
-        statements.push(
+        let registry_guard = if let Some(inc) = token_incarnation.as_deref() {
             Statement::new(
-                "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                vals![registry_id],
+                "UPDATE registries SET updated_at = updated_at
+                  WHERE id = ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = ?2),
+                      '0'
+                    ) = COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?3",
+                vals![registry_id, pub_inc_key.as_str(), inc],
             )
-            .expecting(1),
-        );
+            .expecting(1)
+        } else {
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at
+                  WHERE id = ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = ?2),
+                      '0'
+                    ) = COALESCE(
+                      (SELECT value FROM instance_config WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    )",
+                vals![registry_id, pub_inc_key.as_str()],
+            )
+            .expecting(1)
+        };
+        statements.push(registry_guard);
         if let Some(token) = lease_token {
             let renewed_deadline = now
                 .checked_add(aos_hub_model::storage::LEASE_TTL_SECS)

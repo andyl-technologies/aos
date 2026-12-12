@@ -215,8 +215,9 @@ pub struct RestoreRevocationState {
 }
 
 /// External-authority evidence supplied to [`Database::reconcile_post_restore`]
-/// to re-derive restored rows and exit quarantine (`LIFE-13`, `LIFE-17`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// to re-derive restored rows and exit quarantine (`LIFE-13`, `LIFE-17`,
+/// `PUB-D1`, `PUB-D2`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PostRestoreReconciliationEvidence {
     /// Expected deployment incarnation of the restored database. Mismatches
     /// fail closed so reconciliation cannot target the wrong incarnation.
@@ -239,6 +240,9 @@ pub struct PostRestoreReconciliationEvidence {
     /// Publication IDs confirmed withdrawn by external storage/authority guards
     /// after the backup was captured.
     pub withdrawn_publication_ids: Vec<String>,
+    /// Optional per-registry external head, placement-watermark, and
+    /// generation-floor evidence for whole-registry reconciliation (`PUB-D2`).
+    pub registry_reconciliation: Vec<super::RegistryPostRestoreEvidence>,
 }
 
 /// Summary returned after post-restore reconciliation clears quarantine.
@@ -258,6 +262,8 @@ pub struct PostRestoreReconciliationReport {
     pub cancelled_orphan_oci_uploads: u64,
     /// Number of withdrawn publications retired/cleared from head pointers.
     pub withdrawn_publications_retired: u64,
+    /// Whole-registry reconciliation counters (`PUB-D1`, `PUB-D2`).
+    pub registry_report: super::RegistryPostRestoreReport,
 }
 
 impl Database {
@@ -1039,6 +1045,19 @@ impl Database {
             }
         }
 
+        // Reconcile every registry as a whole: fail stranded in-flight
+        // publications, drop manifest sessions, clear pending watermarks,
+        // verify heads, and apply per-registry external evidence (`PUB-D1`,
+        // `PUB-D2`).
+        let registry_report = self
+            .append_whole_registry_restore_reconciliation_statements(
+                &mut statements,
+                &evidence.registry_reconciliation,
+                &evidence.withdrawn_publication_ids,
+                evidence.reconciled_at,
+            )
+            .await?;
+
         // Lift post-restore quarantine atomically once all reconciliation writes succeed.
         statements.push(upsert_instance_config_stmt(
             RESTORE_RECONCILIATION_PENDING_CONFIG_KEY,
@@ -1056,6 +1075,7 @@ impl Database {
             aborted_orphan_direct_uploads,
             cancelled_orphan_oci_uploads,
             withdrawn_publications_retired,
+            registry_report,
         })
     }
 
@@ -1312,10 +1332,7 @@ mod tests {
                 expected_incarnation: 5,
                 reconciled_at: 2_010,
                 revocation_log: Some(RestoreRevocationLog::default()),
-                revoke_all_prerestore_tokens: false,
-                confirmed_open_direct_upload_sessions: vec![],
-                confirmed_open_oci_upload_sessions: vec![],
-                withdrawn_publication_ids: vec![],
+                ..Default::default()
             })
             .await
             .is_err()
@@ -1324,11 +1341,7 @@ mod tests {
             db.reconcile_post_restore(&PostRestoreReconciliationEvidence {
                 expected_incarnation: 6,
                 reconciled_at: 2_010,
-                revocation_log: None,
-                revoke_all_prerestore_tokens: false,
-                confirmed_open_direct_upload_sessions: vec![],
-                confirmed_open_oci_upload_sessions: vec![],
-                withdrawn_publication_ids: vec![],
+                ..Default::default()
             })
             .await
             .is_err()
@@ -1343,10 +1356,7 @@ mod tests {
                     revoked_token_ids: vec![token_id.clone()],
                     revocation_horizon_at: Some(1_900),
                 }),
-                revoke_all_prerestore_tokens: false,
-                confirmed_open_direct_upload_sessions: vec![],
-                confirmed_open_oci_upload_sessions: vec![],
-                withdrawn_publication_ids: vec![],
+                ..Default::default()
             })
             .await
             .unwrap();
@@ -1354,10 +1364,22 @@ mod tests {
         assert!(!rec.revocation_sync_pending);
         assert_eq!(rec.revoked_tokens, 1);
 
-        // Revoked token remains dead after reconciliation, while normal leases resume.
+        // Revoked token remains dead after reconciliation, pre-restore /
+        // unprefixed lease tokens remain rejected (PUB-D1), while incarnation-
+        // bound post-restore leases resume cleanly.
         assert!(db.token_provenance(&token_id).await.unwrap().is_none());
         assert!(
             db.acquire_publish_lease(reg_id, "post-reconcile-holder", 2_020)
+                .await
+                .is_err()
+        );
+        let post_token = db
+            .incarnation_publish_lease_token("post-reconcile-holder")
+            .await
+            .unwrap();
+        assert_eq!(post_token, "inc:6:post-reconcile-holder");
+        assert!(
+            db.acquire_publish_lease(reg_id, &post_token, 2_020)
                 .await
                 .unwrap()
                 .is_none()

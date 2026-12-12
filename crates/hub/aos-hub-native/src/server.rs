@@ -2129,10 +2129,7 @@ mod hybrid_ingress_tests {
             expected_incarnation: 1,
             reconciled_at: now + 1,
             revocation_log: Some(aos_hub_db::db::RestoreRevocationLog::default()),
-            revoke_all_prerestore_tokens: false,
-            confirmed_open_direct_upload_sessions: vec![],
-            confirmed_open_oci_upload_sessions: vec![],
-            withdrawn_publication_ids: vec![],
+            ..Default::default()
         })
         .await
         .unwrap();

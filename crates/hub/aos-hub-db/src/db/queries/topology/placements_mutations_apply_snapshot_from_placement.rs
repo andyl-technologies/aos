@@ -199,12 +199,40 @@ impl Database {
         indexed_placement_id: Option<i64>,
         expected_generation: Option<i64>,
     ) -> Result<()> {
+        let fence = RegistryIndexInstallFence {
+            expected_generation: Some(expected_generation),
+            ..Default::default()
+        };
+        self.apply_snapshot_from_placement_fenced(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            &fence,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot guarded by generation CAS,
+    /// publication-head pinning, and build-owner lease fencing (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, superseded publication
+    /// head, lost or missing build-owner lease, non-authoritative source,
+    /// malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_from_placement_fenced(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.apply_snapshot_transaction_with_options(
             registry_id,
             snapshot,
             indexed_placement_id,
             None,
-            Some(expected_generation),
+            fence,
             snapshot.roster_version,
         )
         .await
@@ -226,12 +254,45 @@ impl Database {
         observed_at: i64,
         expected_generation: Option<i64>,
     ) -> Result<()> {
+        let fence = RegistryIndexInstallFence {
+            expected_generation: Some(expected_generation),
+            ..Default::default()
+        };
+        self.apply_snapshot_with_image_presence_fenced(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            image_presence,
+            observed_at,
+            &fence,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot with verified image presence,
+    /// guarded by generation CAS, publication-head pinning, and build-owner
+    /// lease fencing (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, superseded publication
+    /// head, lost or missing build-owner lease, non-authoritative source,
+    /// malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_with_image_presence_fenced(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: i64,
+        image_presence: &[VerifiedRegistryImageObject],
+        observed_at: i64,
+        fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.apply_snapshot_transaction_with_options(
             registry_id,
             snapshot,
             Some(indexed_placement_id),
             Some((image_presence, observed_at)),
-            Some(expected_generation),
+            fence,
             snapshot.roster_version,
         )
         .await
@@ -258,7 +319,7 @@ impl Database {
             snapshot,
             indexed_placement_id,
             None,
-            None,
+            &RegistryIndexInstallFence::default(),
             Some(roster_version),
         )
         .await
@@ -303,6 +364,29 @@ impl Database {
         placement_id: i64,
         expected_generation: Option<i64>,
     ) -> Result<()> {
+        let fence = RegistryIndexInstallFence {
+            expected_generation: expected_generation.map(Some),
+            ..Default::default()
+        };
+        self.mark_index_empty_from_placement_fenced(registry_id, placement_id, &fence)
+            .await
+    }
+
+    /// Mark a registry's index `empty`, guarded by generation CAS,
+    /// publication-head pinning, and build-owner lease fencing (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `placement_id` is not the authoritative reconciled
+    /// reader for the registry, when the generation CAS, build-owner lease, or
+    /// publication-head pin fails, when a key-roster floor or revoked key is
+    /// recorded, or on database failure.
+    pub async fn mark_index_empty_from_placement_fenced(
+        &self,
+        registry_id: i64,
+        placement_id: i64,
+        fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.assert_registry_index_mutation_source(registry_id, Some(placement_id))
             .await?;
         if let Some(floor) = self.key_roster_version_floor(registry_id).await? {
@@ -322,21 +406,29 @@ impl Database {
             !has_revoked_key,
             "cannot clear registry key roster to empty while revoked keys are recorded"
         );
-        let generation = match expected_generation {
-            Some(expected) => {
+        let generation = match fence.expected_generation {
+            Some(Some(expected)) => {
                 anyhow::ensure!(
                     expected >= 0,
                     "expected registry index generation cannot be negative"
                 );
                 expected
             }
-            None => {
+            Some(None) | None => {
                 self.index_status(registry_id)
                     .await?
                     .context("empty registry has no index state")?
                     .generation
             }
         };
+        let (install_pre_guards, _) = Self::registry_index_install_fence_statements(
+            registry_id,
+            Some(generation),
+            fence,
+            None,
+            None,
+            false,
+        )?;
         let next_generation = generation
             .checked_add(1)
             .context("registry index generation overflowed")?;
@@ -417,6 +509,11 @@ impl Database {
                 Vec::new(),
             ),
             Statement::new(
+                "DELETE FROM registry_index_publication_state
+                     WHERE registry_id = ?1",
+                vals![registry_id].to_vec(),
+            ),
+            Statement::new(
                 "DELETE FROM registry_index
                      WHERE registry_id = ?1 AND generation = ?2",
                 vals![registry_id, generation].to_vec(),
@@ -432,16 +529,18 @@ impl Database {
             ),
         ];
         let statement_count = statements.len();
-        let mut checked = vec![
-            Self::registry_index_mutation_guard(registry_id, Some(placement_id)),
-            CheckedStatement::row_lock(
-                "registry_index",
-                "generation",
-                "registry_id = ?1 AND generation = ?2",
-                vals![registry_id, generation],
-                1,
-            ),
-        ];
+        let mut checked = vec![Self::registry_index_mutation_guard(
+            registry_id,
+            Some(placement_id),
+        )];
+        checked.extend(install_pre_guards);
+        checked.push(CheckedStatement::row_lock(
+            "registry_index",
+            "generation",
+            "registry_id = ?1 AND generation = ?2",
+            vals![registry_id, generation],
+            1,
+        ));
         checked.extend(
             statements
                 .into_iter()

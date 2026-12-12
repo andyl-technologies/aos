@@ -7,7 +7,7 @@
 
 use std::collections::BTreeSet;
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::application_body_observation::sql_projection::Pending;
@@ -17,6 +17,55 @@ use super::{Database, validate_key_bytes};
 
 /// Maximum manifest objects admitted by one database transaction.
 pub const MAX_REGISTRY_MANIFEST_ADMISSION_BATCH: usize = 256;
+
+/// Prefix carried by every server-issued monotonic manifest session lease
+/// token (`PUB-M1`).
+const MANIFEST_EPOCH_TOKEN_PREFIX: &str = "ep:";
+
+/// Parses a server-issued monotonic manifest session lease token
+/// (`"ep:<epoch>:<32-hex-owner-tag>"`).
+///
+/// Returns `Some((epoch, owner_tag))` when `token` carries a canonical
+/// positive decimal epoch (`>= 1`) and a 32-character lowercase hexadecimal
+/// owner tag, or `None` for caller-forged or malformed tokens.
+#[must_use]
+pub fn parse_manifest_session_lease_token(token: &str) -> Option<(i64, &str)> {
+    let rest = token.strip_prefix(MANIFEST_EPOCH_TOKEN_PREFIX)?;
+    let (epoch_str, owner_tag) = rest.split_once(':')?;
+    if epoch_str.is_empty()
+        || (epoch_str.len() > 1 && epoch_str.starts_with('0'))
+        || !epoch_str.bytes().all(|byte| byte.is_ascii_digit())
+        || owner_tag.len() != 32
+        || !owner_tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    let epoch = epoch_str.parse::<i64>().ok()?;
+    (epoch >= 1).then_some((epoch, owner_tag))
+}
+
+fn manifest_session_owner_tag(publication_id: &str, caller_scope: &str) -> String {
+    let digest = Sha256::digest(
+        format!("aos-hub/manifest-session-owner/v1\0{publication_id}\0{caller_scope}").as_bytes(),
+    );
+    hex::encode(&digest[..16])
+}
+
+fn format_manifest_session_lease_token(epoch: i64, owner_tag: &str) -> Result<String> {
+    if epoch < 1
+        || owner_tag.len() != 32
+        || !owner_tag
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        bail!("publication manifest epoch token parameters are invalid");
+    }
+    let token = format!("{MANIFEST_EPOCH_TOKEN_PREFIX}{epoch}:{owner_tag}");
+    validate_key_bytes(&token, "publication manifest lease token", 64)?;
+    Ok(token)
+}
 
 /// One validated object identity in a registry publication manifest.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,25 +105,38 @@ pub struct RegistryPublicationManifestSessionRecord {
     pub resource_version: i64,
 }
 
+impl RegistryPublicationManifestSessionRecord {
+    /// Returns the server-issued monotonic epoch carried by this session's
+    /// `lease_token`, or `None` once masked on a sealed session.
+    #[must_use]
+    pub fn epoch(&self) -> Option<i64> {
+        parse_manifest_session_lease_token(&self.lease_token).map(|(epoch, _)| epoch)
+    }
+}
+
 const MANIFEST_SESSION_LEASE_SECONDS: i64 = 15 * 60;
 
 impl Database {
-    /// Creates or resumes a bounded manifest-admission session atomically.
+    /// Creates or resumes a bounded manifest-admission session atomically with
+    /// a server-issued monotonic epoch (`PUB-M1`).
     ///
-    /// The `registry_publications` row is locked inside a single checked batch
-    /// so session creation, expired-lease rotation, and ownership verification
-    /// execute atomically. An unexpired exact session succeeds only when
-    /// `lease_token` matches the active owner. An expired accepting session
-    /// atomically rotates ownership to `lease_token`. A sealed session returns
-    /// its continuation cursor with `lease_token` cleared so persisted tokens
-    /// are never disclosed after sealing. A publication that already contains
+    /// The `registry_publications` row is locked and its durable
+    /// `mutation_version` counter is incremented inside a single checked batch
+    /// whenever a session is created or taken over after expiry. Because the
+    /// counter lives on the publication row, it survives session deletion and
+    /// guarantees every new or reclaimed session fences every earlier token.
+    /// An unexpired exact session may be resumed only by the same caller scope
+    /// (preserving idempotent retries after a lost `begin` reply without
+    /// disclosing tokens to competing callers). A sealed session returns its
+    /// continuation cursor with `lease_token` cleared so persisted tokens are
+    /// never disclosed after sealing. A publication that already contains
     /// untracked declarations cannot be converted into the chunked protocol.
     ///
     /// # Errors
     ///
     /// Returns an error for malformed identity or counts, incompatible session
     /// metadata, an active lease owned by another caller, a publication outside
-    /// `preparing`, or persistence failure.
+    /// `preparing`, post-restore quarantine, or persistence failure.
     pub async fn begin_registry_publication_manifest_session(
         &self,
         publication_id: &str,
@@ -86,96 +148,253 @@ impl Database {
     ) -> Result<RegistryPublicationManifestSessionRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
         validate_key_bytes(manifest_digest, "publication manifest digest", 128)?;
-        validate_key_bytes(lease_token, "publication manifest lease token", 64)?;
+        validate_key_bytes(lease_token, "publication manifest caller scope", 64)?;
         if registry_id <= 0 || expected_object_count <= 0 {
             bail!("publication manifest session metadata is invalid");
         }
+        self.require_not_restore_quarantined().await?;
         let lease_expires_at = now
             .checked_add(MANIFEST_SESSION_LEASE_SECONDS)
             .ok_or_else(|| anyhow::anyhow!("publication manifest lease overflowed"))?;
-        self.backend
-            .checked_batch(&[
-                CheckedStatement::row_lock(
-                    "registry_publications",
-                    "state",
-                    "publication_id = ?1 AND registry_id = ?2 AND manifest_digest = ?3 AND state = 'preparing'",
-                    vals![publication_id, registry_id, manifest_digest],
-                    1,
-                ),
-                CheckedStatement::unchecked(
-                    "INSERT INTO registry_publication_manifest_sessions
-                       (publication_id, registry_id, lease_token, manifest_digest,
-                        expected_object_count, admitted_object_count,
-                        next_chunk_index, state, lease_expires_at, created_at,
-                        updated_at)
-                     SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
-                            0, 0, 'accepting', ?6, ?7, ?7
-                       FROM registry_publications publication
-                      WHERE publication_id = ?1 AND registry_id = ?2
-                        AND manifest_digest = ?3 AND state = 'preparing'
-                        AND NOT EXISTS (SELECT 1
-                          FROM registry_publication_objects object
-                         WHERE object.publication_id = publication.publication_id)
-                     ON CONFLICT(publication_id) DO NOTHING",
-                    vals![
-                        publication_id,
-                        registry_id,
-                        manifest_digest,
-                        lease_token,
-                        expected_object_count,
-                        lease_expires_at,
-                        now
-                    ],
-                ),
-                CheckedStatement::unchecked(
-                    "UPDATE registry_publication_manifest_sessions
-                        SET lease_token = ?4, lease_expires_at = ?5,
-                            updated_at = ?6, resource_version = resource_version + 1
-                      WHERE publication_id = ?1 AND registry_id = ?2
-                        AND manifest_digest = ?3 AND expected_object_count = ?7
-                        AND state = 'accepting'
-                        AND lease_expires_at <= ?6",
-                    vals![
-                        publication_id,
-                        registry_id,
-                        manifest_digest,
-                        lease_token,
-                        lease_expires_at,
-                        now,
-                        expected_object_count
-                    ],
-                ),
-                CheckedStatement::exact(
-                    "UPDATE registry_publication_manifest_sessions
-                        SET updated_at = updated_at
-                      WHERE publication_id = ?1 AND registry_id = ?2
-                        AND manifest_digest = ?3 AND expected_object_count = ?4
-                        AND (state = 'sealed'
-                          OR (state = 'accepting'
-                            AND lease_token = ?5
-                            AND lease_expires_at > ?6))",
-                    vals![
-                        publication_id,
-                        registry_id,
-                        manifest_digest,
-                        expected_object_count,
-                        lease_token,
-                        now
-                    ],
-                    1,
-                ),
-            ])
-            .await?;
+        let owner_tag = manifest_session_owner_tag(publication_id, lease_token);
 
-        let mut session = self
-            .registry_publication_manifest_session(publication_id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("publication manifest session disappeared"))?;
-        if session.state == "sealed" {
-            // Never return a persisted lease token once a session is sealed.
-            session.lease_token.clear();
+        for attempt in 0..4 {
+            let pub_row = self
+                .backend
+                .query_opt(
+                    "SELECT state, mutation_version
+                       FROM registry_publications
+                      WHERE publication_id = ?1
+                        AND registry_id = ?2
+                        AND manifest_digest = ?3",
+                    &vals![publication_id, registry_id, manifest_digest],
+                )
+                .await?
+                .ok_or_else(|| {
+                    anyhow::anyhow!("publication does not exist for manifest session")
+                })?;
+            let pub_state: String = pub_row.get(0)?;
+            let mutation_version: i64 = pub_row.get(1)?;
+            if pub_state != "preparing" {
+                bail!("publication is no longer preparing");
+            }
+            let next_epoch = mutation_version
+                .checked_add(1)
+                .context("publication manifest session epoch overflowed")?;
+            let issued_token = format_manifest_session_lease_token(next_epoch, &owner_tag)?;
+
+            let existing = self
+                .registry_publication_manifest_session(publication_id)
+                .await?;
+            let batch_result = match existing {
+                Some(session) if session.state == "sealed" => {
+                    if session.registry_id != registry_id
+                        || session.manifest_digest != manifest_digest
+                        || session.expected_object_count != expected_object_count
+                    {
+                        bail!("sealed publication manifest session metadata does not match");
+                    }
+                    self.backend
+                        .checked_batch(&[
+                            CheckedStatement::row_lock(
+                                "registry_publications",
+                                "state",
+                                "publication_id = ?1 AND registry_id = ?2 AND manifest_digest = ?3 AND state = 'preparing'",
+                                vals![publication_id, registry_id, manifest_digest],
+                                1,
+                            ),
+                            CheckedStatement::exact(
+                                "UPDATE registry_publication_manifest_sessions
+                                    SET updated_at = updated_at
+                                  WHERE publication_id = ?1 AND registry_id = ?2
+                                    AND manifest_digest = ?3 AND expected_object_count = ?4
+                                    AND state = 'sealed'",
+                                vals![
+                                    publication_id,
+                                    registry_id,
+                                    manifest_digest,
+                                    expected_object_count
+                                ],
+                                1,
+                            ),
+                        ])
+                        .await
+                }
+                Some(session)
+                    if session.state == "accepting"
+                        && session.lease_expires_at.is_some_and(|at| at > now) =>
+                {
+                    if session.registry_id != registry_id
+                        || session.manifest_digest != manifest_digest
+                        || session.expected_object_count != expected_object_count
+                    {
+                        bail!("active publication manifest session metadata does not match");
+                    }
+                    let same_owner = parse_manifest_session_lease_token(&session.lease_token)
+                        .is_some_and(|(_, existing_tag)| existing_tag == owner_tag);
+                    if !same_owner {
+                        bail!("publication manifest session is held by another active caller");
+                    }
+                    self.backend
+                        .checked_batch(&[
+                            CheckedStatement::row_lock(
+                                "registry_publications",
+                                "state",
+                                "publication_id = ?1 AND registry_id = ?2 AND manifest_digest = ?3 AND state = 'preparing'",
+                                vals![publication_id, registry_id, manifest_digest],
+                                1,
+                            ),
+                            CheckedStatement::exact(
+                                "UPDATE registry_publication_manifest_sessions
+                                    SET updated_at = updated_at
+                                  WHERE publication_id = ?1 AND registry_id = ?2
+                                    AND manifest_digest = ?3 AND expected_object_count = ?4
+                                    AND state = 'accepting'
+                                    AND lease_token = ?5
+                                    AND lease_expires_at > ?6",
+                                vals![
+                                    publication_id,
+                                    registry_id,
+                                    manifest_digest,
+                                    expected_object_count,
+                                    session.lease_token.as_str(),
+                                    now
+                                ],
+                                1,
+                            ),
+                        ])
+                        .await
+                }
+                Some(session) if session.state == "accepting" => {
+                    if session.registry_id != registry_id
+                        || session.manifest_digest != manifest_digest
+                        || session.expected_object_count != expected_object_count
+                    {
+                        bail!("expired publication manifest session metadata does not match");
+                    }
+                    // Takeover of an expired session atomically advances the
+                    // publication-level epoch counter and issues a strictly
+                    // higher epoch token so every earlier token is fenced.
+                    self.backend
+                        .checked_batch(&[
+                            CheckedStatement::exact(
+                                "UPDATE registry_publications
+                                    SET mutation_version = ?4
+                                  WHERE publication_id = ?1 AND registry_id = ?2
+                                    AND manifest_digest = ?3 AND state = 'preparing'
+                                    AND mutation_version = ?5",
+                                vals![
+                                    publication_id,
+                                    registry_id,
+                                    manifest_digest,
+                                    next_epoch,
+                                    mutation_version
+                                ],
+                                1,
+                            ),
+                            CheckedStatement::exact(
+                                "UPDATE registry_publication_manifest_sessions
+                                    SET lease_token = ?4, lease_expires_at = ?5,
+                                        updated_at = ?6, resource_version = resource_version + 1
+                                  WHERE publication_id = ?1 AND registry_id = ?2
+                                    AND manifest_digest = ?3 AND expected_object_count = ?7
+                                    AND state = 'accepting'
+                                    AND lease_expires_at <= ?6
+                                    AND resource_version = ?8",
+                                vals![
+                                    publication_id,
+                                    registry_id,
+                                    manifest_digest,
+                                    issued_token.as_str(),
+                                    lease_expires_at,
+                                    now,
+                                    expected_object_count,
+                                    session.resource_version
+                                ],
+                                1,
+                            ),
+                        ])
+                        .await
+                }
+                Some(_) => bail!("publication manifest session is in an unexpected state"),
+                None => {
+                    // Fresh session creation (including after a dropped session)
+                    // atomically advances the durable publication epoch counter
+                    // so earlier dropped tokens can never replay.
+                    self.backend
+                        .checked_batch(&[
+                            CheckedStatement::exact(
+                                "UPDATE registry_publications
+                                    SET mutation_version = ?4
+                                  WHERE publication_id = ?1 AND registry_id = ?2
+                                    AND manifest_digest = ?3 AND state = 'preparing'
+                                    AND mutation_version = ?5",
+                                vals![
+                                    publication_id,
+                                    registry_id,
+                                    manifest_digest,
+                                    next_epoch,
+                                    mutation_version
+                                ],
+                                1,
+                            ),
+                            CheckedStatement::exact(
+                                "INSERT INTO registry_publication_manifest_sessions
+                                   (publication_id, registry_id, lease_token, manifest_digest,
+                                    expected_object_count, admitted_object_count,
+                                    next_chunk_index, state, lease_expires_at, created_at,
+                                    updated_at)
+                                 SELECT publication_id, registry_id, ?4, manifest_digest, ?5,
+                                        0, 0, 'accepting', ?6, ?7, ?7
+                                   FROM registry_publications publication
+                                  WHERE publication_id = ?1 AND registry_id = ?2
+                                    AND manifest_digest = ?3 AND state = 'preparing'
+                                    AND NOT EXISTS (SELECT 1
+                                      FROM registry_publication_objects object
+                                     WHERE object.publication_id = publication.publication_id)
+                                 ON CONFLICT(publication_id) DO NOTHING",
+                                vals![
+                                    publication_id,
+                                    registry_id,
+                                    manifest_digest,
+                                    issued_token.as_str(),
+                                    expected_object_count,
+                                    lease_expires_at,
+                                    now
+                                ],
+                                1,
+                            ),
+                        ])
+                        .await
+                }
+            };
+
+            match batch_result {
+                Ok(()) => {
+                    let mut session = self
+                        .registry_publication_manifest_session(publication_id)
+                        .await?
+                        .ok_or_else(|| {
+                            anyhow::anyhow!("publication manifest session disappeared")
+                        })?;
+                    if session.state == "sealed" {
+                        // Never return a persisted lease token once a session is sealed.
+                        session.lease_token.clear();
+                    }
+                    return Ok(session);
+                }
+                Err(error) if attempt < 3 => {
+                    let message = format!("{error:#}");
+                    if !message.contains("checked batch expected")
+                        && !message.contains("checked lock group expected")
+                    {
+                        return Err(error);
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
-        Ok(session)
+        bail!("publication manifest session could not be established under contention")
     }
 
     /// Returns one durable publication-manifest session.
@@ -239,6 +458,12 @@ impl Database {
     ) -> Result<RegistryPublicationManifestSessionRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
         validate_key_bytes(lease_token, "publication manifest lease token", 64)?;
+        let (token_epoch, _) =
+            parse_manifest_session_lease_token(lease_token).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "publication manifest lease token is malformed or missing server epoch"
+                )
+            })?;
         validate_key_bytes(chunk_digest, "publication manifest chunk digest", 128)?;
         validate_manifest_objects(objects)?;
         if chunk_index < 0 {
@@ -304,8 +529,9 @@ impl Database {
             "UPDATE registry_publications
                 SET mutation_version = mutation_version + 1
               WHERE publication_id = ?1 AND registry_id = ?2
-                AND state = 'preparing'",
-            vals![publication_id, session.registry_id],
+                AND state = 'preparing'
+                AND mutation_version >= ?3",
+            vals![publication_id, session.registry_id, token_epoch],
             1,
         ));
         push_manifest_object_statements(
@@ -378,6 +604,12 @@ impl Database {
     ) -> Result<RegistryPublicationManifestSessionRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
         validate_key_bytes(lease_token, "publication manifest lease token", 64)?;
+        let (token_epoch, _) =
+            parse_manifest_session_lease_token(lease_token).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "publication manifest lease token is malformed or missing server epoch"
+                )
+            })?;
         let session = self
             .registry_publication_manifest_session(publication_id)
             .await?
@@ -429,9 +661,10 @@ impl Database {
                       WHERE publication.publication_id = ?1
                         AND publication.registry_id = registry_publication_manifest_sessions.registry_id
                         AND publication.state = 'preparing'
+                        AND publication.mutation_version >= ?5
                         AND publication.manifest_digest = registry_publication_manifest_sessions.manifest_digest)
                     AND resource_version = ?4",
-                vals![publication_id, lease_token, now, session.resource_version],
+                vals![publication_id, lease_token, now, session.resource_version, token_epoch],
                 1,
             ));
         self.backend.checked_batch(&statements).await?;
@@ -742,6 +975,12 @@ mod tests {
             .unwrap();
         assert_eq!(session.next_chunk_index, 0);
         assert_eq!(session.admitted_object_count, 0);
+        let first_epoch = session.epoch().expect("server must issue positive epoch");
+        assert!(first_epoch >= 1);
+        assert_ne!(
+            session.lease_token, "lease-one",
+            "PUB-M1: server must issue an epoch-fenced token rather than echoing caller input"
+        );
 
         // PUB-M1: another caller hitting an unexpired accepting session must
         // get a conflict error rather than receiving the live lease token.
@@ -757,7 +996,8 @@ mod tests {
             .await
             .is_err()
         );
-        // Exact same caller resuming with its own lease token still succeeds.
+        // Exact same caller resuming with its own scope still succeeds and
+        // receives the same active server-issued epoch token.
         let resumed = db
             .begin_registry_publication_manifest_session(
                 publication_id,
@@ -769,7 +1009,8 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resumed.lease_token, "lease-one");
+        assert_eq!(resumed.lease_token, session.lease_token);
+        let first_token = resumed.lease_token.clone();
 
         let immutable = [RegistryPublicationManifestObject {
             object_key: "objects/aa/one".into(),
@@ -777,10 +1018,23 @@ mod tests {
             expected_size: 10,
             object_kind: "immutable".into(),
         }];
+        // Raw caller string (not server-issued epoch token) is rejected.
+        assert!(
+            db.append_registry_publication_manifest_chunk(
+                publication_id,
+                "lease-one",
+                0,
+                &"d".repeat(64),
+                &immutable,
+                101,
+            )
+            .await
+            .is_err()
+        );
         let session = db
             .append_registry_publication_manifest_chunk(
                 publication_id,
-                "lease-one",
+                &first_token,
                 0,
                 &"d".repeat(64),
                 &immutable,
@@ -794,7 +1048,7 @@ mod tests {
         let replay = db
             .append_registry_publication_manifest_chunk(
                 publication_id,
-                "lease-one",
+                &first_token,
                 0,
                 &"d".repeat(64),
                 &immutable,
@@ -806,7 +1060,7 @@ mod tests {
         assert!(
             db.append_registry_publication_manifest_chunk(
                 publication_id,
-                "lease-one",
+                &first_token,
                 0,
                 &"e".repeat(64),
                 &immutable,
@@ -818,7 +1072,7 @@ mod tests {
         assert!(
             db.append_registry_publication_manifest_chunk(
                 publication_id,
-                "lease-one",
+                &first_token,
                 1,
                 &"f".repeat(64),
                 &immutable,
@@ -847,11 +1101,13 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(reclaimed.lease_token, "lease-two");
+        assert!(reclaimed.epoch().unwrap() > first_epoch);
+        assert_ne!(reclaimed.lease_token, first_token);
+        let second_token = reclaimed.lease_token.clone();
         assert!(
             db.append_registry_publication_manifest_chunk(
                 publication_id,
-                "lease-one",
+                &first_token,
                 1,
                 &"f".repeat(64),
                 &[RegistryPublicationManifestObject {
@@ -868,7 +1124,7 @@ mod tests {
         let complete = db
             .append_registry_publication_manifest_chunk(
                 publication_id,
-                "lease-two",
+                &second_token,
                 1,
                 &"f".repeat(64),
                 &[RegistryPublicationManifestObject {
@@ -947,19 +1203,20 @@ mod tests {
         })
         .await
         .unwrap();
-        db.begin_registry_publication_manifest_session(
-            pub2,
-            reg2,
-            &manifest_digest,
-            1,
-            "seal-lease-secret",
-            100,
-        )
-        .await
-        .unwrap();
+        let seal_session = db
+            .begin_registry_publication_manifest_session(
+                pub2,
+                reg2,
+                &manifest_digest,
+                1,
+                "seal-lease-secret",
+                100,
+            )
+            .await
+            .unwrap();
         db.append_registry_publication_manifest_chunk(
             pub2,
-            "seal-lease-secret",
+            &seal_session.lease_token,
             0,
             &"d".repeat(64),
             &immutable,
@@ -969,7 +1226,7 @@ mod tests {
         .unwrap();
         db.seal_registry_publication_manifest_session(
             pub2,
-            "seal-lease-secret",
+            &seal_session.lease_token,
             &[placement.id],
             102,
         )
@@ -991,6 +1248,124 @@ mod tests {
             sealed_resume.lease_token.is_empty(),
             "sealed manifest resume must never disclose persisted lease_token"
         );
+    }
+
+    #[tokio::test]
+    async fn manifest_session_epoch_survives_session_drop_and_fences_same_caller_replay() {
+        let db = Database::open_in_memory().await.unwrap();
+        let registry_id = db
+            .register_registry("manifest-epoch-drop", &[], false)
+            .await
+            .unwrap();
+        let publication_id = "publication-manifest-epoch-drop";
+        let manifest_digest = "a".repeat(64);
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: publication_id.into(),
+            registry_id,
+            generation: "gen-manifest-epoch-drop".into(),
+            manifest_digest: manifest_digest.clone(),
+            refs_digest: "b".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+
+        let first = db
+            .begin_registry_publication_manifest_session(
+                publication_id,
+                registry_id,
+                &manifest_digest,
+                1,
+                "same-caller-scope",
+                100,
+            )
+            .await
+            .unwrap();
+        let first_epoch = first.epoch().unwrap();
+
+        // Simulate a session drop (e.g., after publication fail/abort or cleanup).
+        db.backend
+            .execute(
+                "DELETE FROM registry_publication_manifest_sessions WHERE publication_id = ?1",
+                &vals![publication_id],
+            )
+            .await
+            .unwrap();
+
+        // Recreating a session with the EXACT same caller scope must receive a
+        // strictly higher server-issued epoch and refuse the dropped token.
+        let recreated = db
+            .begin_registry_publication_manifest_session(
+                publication_id,
+                registry_id,
+                &manifest_digest,
+                1,
+                "same-caller-scope",
+                105,
+            )
+            .await
+            .unwrap();
+        let second_epoch = recreated.epoch().unwrap();
+        assert!(second_epoch > first_epoch);
+        assert_ne!(recreated.lease_token, first.lease_token);
+
+        let chunk = [RegistryPublicationManifestObject {
+            object_key: "objects/aa/one".into(),
+            expected_hash: "c".repeat(64),
+            expected_size: 10,
+            object_kind: "immutable".into(),
+        }];
+        assert!(
+            db.append_registry_publication_manifest_chunk(
+                publication_id,
+                &first.lease_token,
+                0,
+                &"d".repeat(64),
+                &chunk,
+                106,
+            )
+            .await
+            .is_err(),
+            "dropped-session epoch token must be permanently rejected"
+        );
+
+        // Same caller reclaiming its own expired session also gets a strictly
+        // higher epoch and fences the prior token.
+        let reclaimed_same = db
+            .begin_registry_publication_manifest_session(
+                publication_id,
+                registry_id,
+                &manifest_digest,
+                1,
+                "same-caller-scope",
+                2_000,
+            )
+            .await
+            .unwrap();
+        assert!(reclaimed_same.epoch().unwrap() > second_epoch);
+        assert!(
+            db.append_registry_publication_manifest_chunk(
+                publication_id,
+                &recreated.lease_token,
+                0,
+                &"d".repeat(64),
+                &chunk,
+                2_001,
+            )
+            .await
+            .is_err()
+        );
+        db.append_registry_publication_manifest_chunk(
+            publication_id,
+            &reclaimed_same.lease_token,
+            0,
+            &"d".repeat(64),
+            &chunk,
+            2_001,
+        )
+        .await
+        .unwrap();
     }
 
     #[cfg(feature = "query-timing")]
@@ -1019,16 +1394,17 @@ mod tests {
         .await
         .unwrap();
         let object_count = 64_i64;
-        db.begin_registry_publication_manifest_session(
-            publication_id,
-            registry_id,
-            &manifest_digest,
-            object_count,
-            "lease-batch",
-            100,
-        )
-        .await
-        .unwrap();
+        let session = db
+            .begin_registry_publication_manifest_session(
+                publication_id,
+                registry_id,
+                &manifest_digest,
+                object_count,
+                "lease-batch",
+                100,
+            )
+            .await
+            .unwrap();
         let objects = (0..object_count)
             .map(|index| RegistryPublicationManifestObject {
                 object_key: format!("objects/aa/{index:04}"),
@@ -1041,7 +1417,7 @@ mod tests {
         let before = timings.spans().len();
         db.append_registry_publication_manifest_chunk(
             publication_id,
-            "lease-batch",
+            &session.lease_token,
             0,
             &"c".repeat(64),
             &objects,

@@ -232,10 +232,11 @@ pub(super) async fn record(
         .await?;
     }
 
-    // PUB-P1: Acquire the durable publish lease before entering
-    // `writing_pointers`, fence both pointer-phase transitions against it, and
-    // always release the lease on exit.
-    let lease_token = publication_id.as_str();
+    // PUB-P1 / PUB-D1: Acquire the incarnation-bound durable publish lease
+    // before entering `writing_pointers`, fence both pointer-phase transitions
+    // against it, and always release the lease on exit.
+    let lease_token = db.incarnation_publish_lease_token(publication_id).await?;
+    let lease_token = lease_token.as_str();
     if let Some(holder) = db
         .acquire_publish_lease(registry_id, lease_token, now)
         .await?

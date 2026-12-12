@@ -432,10 +432,11 @@ impl RpcService {
                 .finish_staged_release_projection(auth, &registry, stage)
                 .await;
         }
+        let lease_token = self.publication_lease_token(publication_id).await?;
         self.lease
             .acquire(
                 registry.id,
-                publication_id,
+                &lease_token,
                 aos_hub_model::clock::now_unix_secs(),
             )
             .await
@@ -449,7 +450,7 @@ impl RpcService {
             .await
         {
             if stage.state != "releasing" {
-                self.lease.release(registry.id, publication_id).await;
+                self.lease.release(registry.id, &lease_token).await;
             }
             return Err(error);
         }
@@ -460,7 +461,7 @@ impl RpcService {
             let timestamp = match validation {
                 Ok(timestamp) => timestamp,
                 Err(error) => {
-                    self.lease.release(registry.id, publication_id).await;
+                    self.lease.release(registry.id, &lease_token).await;
                     return Err(error);
                 }
             };
@@ -475,7 +476,7 @@ impl RpcService {
                 )
                 .await
             {
-                self.lease.release(registry.id, publication_id).await;
+                self.lease.release(registry.id, &lease_token).await;
                 return Err(precondition(error));
             }
             timestamp

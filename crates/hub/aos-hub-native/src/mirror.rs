@@ -135,11 +135,13 @@ pub async fn sync_full_mirror(
     registry: &RegistryRecord,
 ) -> Result<MirrorSyncResult> {
     let now = unix_now();
-    let lease_token = format!(
-        "mirror-sync:{}:{}",
-        registry.id,
-        uuid::Uuid::new_v4().simple()
-    );
+    let lease_token = db
+        .incarnation_publish_lease_token(&format!(
+            "mirror-sync:{}:{}",
+            registry.id,
+            uuid::Uuid::new_v4().simple()
+        ))
+        .await?;
     if let Some(holder) = db
         .acquire_publish_lease(registry.id, &lease_token, now)
         .await?

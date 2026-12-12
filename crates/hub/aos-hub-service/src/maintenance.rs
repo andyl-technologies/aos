@@ -108,10 +108,22 @@ where
         if !is_mirror_due(&source, now) {
             continue;
         }
-        let lease_token = format!(
+        let raw_holder = format!(
             "mirror-sync:{registry_id}:{}",
             uuid::Uuid::new_v4().simple()
         );
+        let lease_token = match db.incarnation_publish_lease_token(&raw_holder).await {
+            Ok(token) => token,
+            Err(error) => {
+                tracing::warn!(
+                    registry_id,
+                    error = %format!("{error:#}"),
+                    "maintenance: failed to format incarnation publish lease token; skipping mirror sync"
+                );
+                report.failed.push(registry_id);
+                continue;
+            }
+        };
         match db
             .acquire_publish_lease(registry_id, &lease_token, now)
             .await
