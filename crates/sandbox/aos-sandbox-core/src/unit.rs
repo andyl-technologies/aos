@@ -91,7 +91,7 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
             "--bind-ro={}:/etc/resolv.conf",
             Runtime::ResolvConf.path(host.id)
         ),
-        if spec.nesting.build_broker {
+        if spec.nesting.build_broker || spec.init_mode == InitMode::Ephemeral {
             format!("--bind-ro={}:/nix/store", Runtime::Store.path(host.id))
         } else {
             format!("--bind={}:/nix/store", Runtime::Store.path(host.id))

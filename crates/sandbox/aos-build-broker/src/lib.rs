@@ -69,6 +69,7 @@ pub mod fod;
 pub mod nix_wire;
 pub mod promote;
 pub mod reapi_exec;
+pub mod sandbox_exec;
 pub mod scope;
 
 /// Default store path used as the base root tree when planning ephemeral build
@@ -139,6 +140,15 @@ pub struct BrokerConfig {
     pub closure_manifest: Option<PathBuf>,
     /// Optional Unix domain socket path for the local Terrane REAPI v2 sidecar.
     pub reapi_socket: Option<PathBuf>,
+    /// Optional Unix domain socket path for `aos-sandboxd` enabling live
+    /// ephemeral child build execution on derivation cache misses.
+    pub daemon_socket: Option<PathBuf>,
+    /// Host directory storing read-only broker-promoted outputs
+    /// (defaults to `/var/lib/aos-sandbox/.broker-store`).
+    pub broker_store_dir: Option<PathBuf>,
+    /// Optional parent sandbox `MS_SHARED` `/nix/store` staging directory for
+    /// atomic read-only propagation of newly built paths.
+    pub parent_store_stage: Option<PathBuf>,
 }
 
 impl Default for BrokerConfig {
@@ -156,6 +166,9 @@ impl Default for BrokerConfig {
             max_add_to_store_bytes: DEFAULT_MAX_ADD_TO_STORE_BYTES,
             closure_manifest: None,
             reapi_socket: None,
+            daemon_socket: None,
+            broker_store_dir: None,
+            parent_store_stage: None,
         }
     }
 }

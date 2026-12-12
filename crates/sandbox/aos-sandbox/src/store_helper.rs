@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use aos_sandbox_core::alloc::host_uid;
-use aos_sandbox_core::layout::{Item, Runtime, run_dir, sandbox_dir};
+use aos_sandbox_core::layout::{Item, Runtime, STATE_ROOT, run_dir, sandbox_dir};
 use aos_sandbox_core::spec::{valid_store_path, valid_terrane_base};
 use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
@@ -57,6 +57,10 @@ pub struct StoreSyncJob {
     /// Store mount mode (`Broker` for read-only `/nix/store` + build broker,
     /// `Local` for legacy writable staging).
     pub store_mode: StoreMode,
+    /// When `true` (`InitMode::Ephemeral`), skips mounting guest systemd base
+    /// roots (`/etc/aos-sandbox-roots`) so ephemeral build workers mount only
+    /// their derivation's minimal input closure.
+    pub ephemeral: bool,
 }
 
 /// Runs the `aos-sbx-store` CLI helper.
@@ -112,6 +116,11 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         }
     };
 
+    let ephemeral = job
+        .get("ephemeral")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
     Ok(StoreSyncJob {
         desired,
         init,
@@ -119,6 +128,7 @@ pub fn parse_store_sync_job(job: &Value) -> Result<StoreSyncJob, (i32, String)> 
         slot,
         uid_base,
         store_mode,
+        ephemeral,
     })
 }
 
@@ -272,16 +282,18 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
 
     // Merge user-requested roots with any runtime closures declared by the
     // read-only lower base root tree (`/etc/aos-sandbox-roots`, e.g. guest
-    // `systemd` and `nix`). Never read from merged `Runtime::Root`, which
-    // includes the guest-writable overlay upper layer.
+    // `systemd` and `nix`). Ephemeral direct-PID-1 workers skip base systemd
+    // roots and mount only their minimal derivation closure.
     let lower_dir = PathBuf::from(run_dir(id)).join("lower");
     let mut effective_desired = job.desired.clone();
-    for base_root in read_base_roots(&lower_dir) {
-        if !effective_desired
-            .iter()
-            .any(|existing| existing == &base_root)
-        {
-            effective_desired.push(base_root);
+    if !job.ephemeral {
+        for base_root in read_base_roots(&lower_dir) {
+            if !effective_desired
+                .iter()
+                .any(|existing| existing == &base_root)
+            {
+                effective_desired.push(base_root);
+            }
         }
     }
 
@@ -361,7 +373,7 @@ fn cmd_sync(id: u64, job: &StoreSyncJob) -> Result<(), (i32, String)> {
         }
     }
 
-    if job.store_mode == StoreMode::Local {
+    if !job.ephemeral {
         seed_local_nix_db(id, &target);
     }
 
@@ -503,7 +515,52 @@ fn discover_roots(roots_dir: &Path) -> Result<Vec<String>, (i32, String)> {
     Ok(out)
 }
 
+fn broker_store_entry(store_path: &str) -> Option<PathBuf> {
+    let name = Path::new(store_path).file_name()?;
+    let candidate = PathBuf::from(STATE_ROOT).join(".broker-store").join(name);
+    if fs::symlink_metadata(&candidate).is_ok() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
+fn resolve_store_source(store_path: &str) -> PathBuf {
+    let host_path = PathBuf::from(store_path);
+    if fs::symlink_metadata(&host_path).is_ok() {
+        return host_path;
+    }
+    broker_store_entry(store_path).unwrap_or(host_path)
+}
+
+fn read_broker_refs(store_path: &str) -> Vec<String> {
+    let Some(name) = Path::new(store_path).file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let refs_path = PathBuf::from(STATE_ROOT)
+        .join(".broker-store")
+        .join(format!(".{name}.refs"));
+    let Ok(raw) = fs::read_to_string(refs_path) else {
+        return Vec::new();
+    };
+    raw.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && valid_store_path(l))
+        .map(str::to_string)
+        .collect()
+}
+
 fn register_gc_root(link: &Path, store_path: &str, required: bool) -> Result<(), (i32, String)> {
+    // Broker-promoted store outputs live under `/var/lib/aos-sandbox/.broker-store`
+    // and never touch the host Nix DB or host `nix-daemon`.
+    if fs::symlink_metadata(store_path).is_err()
+        && let Some(broker_src) = broker_store_entry(store_path)
+    {
+        let _ = fs::remove_file(link);
+        let _ = std::os::unix::fs::symlink(broker_src, link);
+        return Ok(());
+    }
+
     let output = Command::new("nix-store")
         .args([
             "--add-root",
@@ -520,6 +577,13 @@ fn register_gc_root(link: &Path, store_path: &str, required: bool) -> Result<(),
     match output {
         Ok(out) if out.status.success() => Ok(()),
         Ok(out) => {
+            if fs::symlink_metadata(store_path).is_ok() {
+                // On zero-nix-daemon hosts with read-only Nix DB, preserve a
+                // direct symlink when the store path is already present on disk.
+                let _ = fs::remove_file(link);
+                let _ = std::os::unix::fs::symlink(store_path, link);
+                return Ok(());
+            }
             let stderr = String::from_utf8_lossy(&out.stderr);
             Err((
                 1,
@@ -527,7 +591,7 @@ fn register_gc_root(link: &Path, store_path: &str, required: bool) -> Result<(),
             ))
         }
         Err(err)
-            if !required
+            if (!required || fs::symlink_metadata(store_path).is_ok())
                 && err.kind() == std::io::ErrorKind::NotFound
                 && Path::new(store_path).exists() =>
         {
@@ -548,12 +612,17 @@ fn build_store_graph(desired: &[String], mounted: &[String]) -> Result<StoreGrap
         return Ok(StoreGraph::default());
     }
 
-    // Collect every reachable store path first via `--query --requisites`.
+    // Collect every reachable store path via `--query --requisites` (or `.broker-store` refs).
     let mut all_paths = BTreeSet::new();
-    for seed in &seeds {
-        all_paths.insert(seed.clone());
-        for req in query_nix_paths("--requisites", seed)? {
-            all_paths.insert(req);
+    let mut worklist: Vec<String> = seeds.iter().cloned().collect();
+    while let Some(seed) = worklist.pop() {
+        if !all_paths.insert(seed.clone()) {
+            continue;
+        }
+        for req in query_nix_paths("--requisites", &seed)? {
+            if !all_paths.contains(&req) {
+                worklist.push(req);
+            }
         }
     }
 
@@ -568,6 +637,10 @@ fn build_store_graph(desired: &[String], mounted: &[String]) -> Result<StoreGrap
 }
 
 fn query_nix_paths(query_flag: &str, store_path: &str) -> Result<Vec<String>, (i32, String)> {
+    if fs::symlink_metadata(store_path).is_err() && broker_store_entry(store_path).is_some() {
+        return Ok(read_broker_refs(store_path));
+    }
+
     let output = Command::new("nix-store")
         .args(["--query", query_flag, store_path])
         .stdin(Stdio::null())
@@ -576,6 +649,9 @@ fn query_nix_paths(query_flag: &str, store_path: &str) -> Result<Vec<String>, (i
         .map_err(|e| (1, format!("spawn nix-store --query {query_flag}: {e}")))?;
 
     if !output.status.success() {
+        if broker_store_entry(store_path).is_some() {
+            return Ok(read_broker_refs(store_path));
+        }
         let stderr = String::from_utf8_lossy(&output.stderr);
         return Err((
             1,
@@ -598,10 +674,10 @@ fn query_nix_paths(query_flag: &str, store_path: &str) -> Result<Vec<String>, (i
 }
 
 fn mount_store_entry(store_dir: &Path, store_path: &str) -> Result<(), (i32, String)> {
-    let src = Path::new(store_path);
-    let meta = fs::symlink_metadata(src)
+    let src = resolve_store_source(store_path);
+    let meta = fs::symlink_metadata(&src)
         .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
-    let name = src
+    let name = Path::new(store_path)
         .file_name()
         .ok_or_else(|| (2, format!("invalid store path `{store_path}`")))?;
     let dst = store_dir.join(name);
@@ -615,7 +691,7 @@ fn mount_store_entry(store_dir: &Path, store_path: &str) -> Result<(), (i32, Str
             .map_err(|e| (1, format!("create store mountpoint {}: {e}", dst.display())))?;
     }
 
-    mount_idmapped_bind(src, &dst, None, true, true, false, false)
+    mount_idmapped_bind(&src, &dst, None, true, true, false, false)
         .map_err(|e| (1, format!("bind-mount store path `{store_path}`: {e}")))?;
     Ok(())
 }
@@ -692,25 +768,71 @@ fn prepare_broker_readonly_store_mount(
         }
     }
 
+    // Pre-create `.links` inside the read-only `/nix/store` stage so offline
+    // `LocalStore` verification (`nix-store --serve --write` in
+    // `aos-package-runtime container-startup`) sees `.links` already present
+    // instead of failing with `EROFS` on `mkdir("/nix/store/.links")`.
+    let links_dir = store_stage.join(".links");
+    let _ = fs::create_dir_all(&links_dir);
+    let _ = fs::set_permissions(&links_dir, fs::Permissions::from_mode(0o755));
+
     if root_dir.is_dir() {
         let uid_first = job
             .slot
             .zip(job.uid_base)
             .map(|(slot, base)| host_uid(base, slot, 0));
-        let write_conf = || -> std::io::Result<()> {
+        let local_var_dst = root_dir.join("nix/var");
+        let prepare_dirs = || -> std::io::Result<()> {
             fs::create_dir_all(root_dir.join("nix/store"))?;
-            let etc_nix = root_dir.join("etc/nix");
-            fs::create_dir_all(&etc_nix)?;
-            fs::write(
-                etc_nix.join("nix.conf"),
-                b"experimental-features = nix-command flakes\nstore = unix:///run/host/build.sock\n",
-            )?;
+            if !job.ephemeral {
+                fs::create_dir_all(&local_var_dst)?;
+            } else {
+                let etc_nix = root_dir.join("etc/nix");
+                fs::create_dir_all(&etc_nix)?;
+                fs::write(
+                    etc_nix.join("nix.conf"),
+                    b"experimental-features = nix-command flakes\nstore = unix:///run/host/build.sock\n",
+                )?;
+            }
             Ok(())
         };
         if let Some(uf) = uid_first {
-            let _ = with_idmap_fsuid(uf, write_conf);
+            let _ = with_idmap_fsuid(uf, prepare_dirs);
         } else {
-            let _ = write_conf();
+            let _ = prepare_dirs();
+        }
+
+        // Systemd-mode broker sandboxes still run offline `aos-package-runtime`
+        // store verification against a seeded local `/nix/var/nix/db/db.sqlite`
+        // while `/nix/store` remains strictly read-only (`--bind-ro`). Mount the
+        // host `nix-var` tree through the slot's ID-mapped `rw` view so guest
+        // UID 0 owns `/nix/var/nix` cleanly without double-idmapping.
+        if !job.ephemeral {
+            let nix_var = PathBuf::from(sandbox_dir(id)).join("nix-var");
+            for sub in [
+                nix_var.join("nix/db"),
+                nix_var.join("nix/gcroots/per-user"),
+                nix_var.join("nix/profiles/per-user"),
+                nix_var.join("nix/temproots"),
+                nix_var.join("nix/userpool"),
+            ] {
+                fs::create_dir_all(&sub).map_err(|e| {
+                    (
+                        1,
+                        format!("mkdir broker nix-var dir {}: {e}", sub.display()),
+                    )
+                })?;
+            }
+            let rw_mapped = PathBuf::from(run_dir(id)).join("rw");
+            let var_src = if rw_mapped.join("nix-var").is_dir() {
+                rw_mapped.join("nix-var")
+            } else {
+                nix_var
+            };
+            if !is_mountpoint(&local_var_dst) {
+                mount_idmapped_bind(&var_src, &local_var_dst, None, false, false, false, false)
+                    .map_err(|e| (1, format!("bind-mount broker /nix/var: {e}")))?;
+            }
         }
     }
 
@@ -820,15 +942,6 @@ fn prepare_local_store_mounts(
             let _ = with_idmap_fsuid(uf, || {
                 fs::create_dir_all(root_dir.join("nix/store"))?;
                 fs::create_dir_all(&local_var_dst)?;
-                let etc_nix = root_dir.join("etc/nix");
-                fs::create_dir_all(&etc_nix)?;
-                let conf = etc_nix.join("nix.conf");
-                if !conf.exists() {
-                    fs::write(
-                        &conf,
-                        b"build-users-group =\nsandbox = false\nexperimental-features = nix-command flakes\n",
-                    )?;
-                }
                 Ok(())
             });
         }
@@ -852,10 +965,10 @@ fn mount_local_store_entry(
     store_path: &str,
     uid_first: u64,
 ) -> Result<(), (i32, String)> {
-    let src = Path::new(store_path);
-    let meta = fs::symlink_metadata(src)
+    let src = resolve_store_source(store_path);
+    let meta = fs::symlink_metadata(&src)
         .map_err(|e| (1, format!("stat store path `{store_path}`: {e}")))?;
-    let name = src
+    let name = Path::new(store_path)
         .file_name()
         .ok_or_else(|| (2, format!("invalid store path `{store_path}`")))?;
     let dst = store_dir.join(name);
@@ -878,7 +991,7 @@ fn mount_local_store_entry(
 
     // Host `/nix/store` paths are already world-readable/executable (`0444`/`0555`)
     // and often reside on EROFS/overlayfs which does not support `MOUNT_ATTR_IDMAP`.
-    mount_idmapped_bind(src, &dst, None, true, true, false, false).map_err(|e| {
+    mount_idmapped_bind(&src, &dst, None, true, true, false, false).map_err(|e| {
         (
             1,
             format!("bind-mount local store path `{store_path}`: {e}"),
@@ -888,17 +1001,23 @@ fn mount_local_store_entry(
 }
 
 /// Seeds the sandbox's local `/nix/var/nix/db/db.sqlite` from the mounted lower
-/// closure paths so standard in-sandbox `nix-build` / `nix-store` recognizes
-/// every pre-mounted and live-added dependency without talking to the host
+/// closure paths so guest startup verification (`aos-package-runtime`) and
+/// local queries recognize every mounted store path without talking to a host
 /// `nix-daemon`.
 fn seed_local_nix_db(id: u64, closure_paths: &[String]) {
-    if closure_paths.is_empty() {
+    let host_paths: Vec<&String> = closure_paths
+        .iter()
+        .filter(|p| Path::new(p.as_str()).exists())
+        .collect();
+    if host_paths.is_empty() {
         return;
     }
     let state_dir = PathBuf::from(sandbox_dir(id)).join("nix-var/nix");
+    let _ = fs::create_dir_all(&state_dir);
     let Ok(dump) = Command::new("nix-store")
         .arg("--dump-db")
-        .args(closure_paths)
+        .args(&host_paths)
+        .env("NIX_REMOTE", "local")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -910,6 +1029,7 @@ fn seed_local_nix_db(id: u64, closure_paths: &[String]) {
     }
     if let Ok(mut child) = Command::new("nix-store")
         .arg("--load-db")
+        .env("NIX_REMOTE", "local")
         .env("NIX_STATE_DIR", &state_dir)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())

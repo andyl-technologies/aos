@@ -75,10 +75,98 @@
     };
   in
     fileMods ++ inlineMod;
+
+  discard = value: builtins.unsafeDiscardStringContext (builtins.toString value);
+
+  retainedSandboxSpec = name: sbx: {
+    inherit
+      (sbx)
+      enable
+      autoStart
+      requireStatePool
+      memory
+      cpu
+      tasks
+      disk
+      dns
+      fuse
+      allow
+      publish
+      workdir
+      env
+      secretFiles
+      ;
+    base =
+      if sbx.base != ""
+      then discard sbx.base
+      else "";
+    roots = map discard sbx.roots;
+    configModules =
+      if sbx.configModules != []
+      then sbx.configModules
+      else resolvedConfigModulesFor name sbx;
+  };
+
+  retainedHostPolicyData = {
+    enable = true;
+    inherit
+      (cfg)
+      usersGroup
+      usersGid
+      adminsGroup
+      adminsGid
+      uidBase
+      projectBase
+      subnet
+      capacity
+      pool
+      maxPerUser
+      maxDisk
+      maxMemory
+      maxCpu
+      maxTasks
+      hostRegistry
+      attachRoots
+      secretRoots
+      socketRoots
+      destinations
+      internet
+      publishLow
+      publishHigh
+      sliceMemoryMax
+      sliceCpuQuota
+      dnsUseHostResolv
+      dnsmasqExtraArgs
+      ;
+    bases = map discard cfg.bases;
+    terrane = {
+      inherit (cfg.terrane) enable storeLocation ipcDir domains issuers;
+    };
+    buildBroker = {
+      inherit (cfg.buildBroker) enable socketPath reapiSocketPath domain retireHostNixDaemon;
+    };
+    sandboxes = lib.mapAttrs retainedSandboxSpec enabledSandboxes;
+    _resolvedSandboxBases = tailoredBases;
+    _resolvedSandboxConfigModules = lib.mapAttrs resolvedConfigModulesFor enabledSandboxes;
+  };
+
+  retainedHostPolicyJsonLiteral =
+    builtins.replaceStrings ["\${"] ["\\\${"] (builtins.toJSON (builtins.toJSON retainedHostPolicyData));
+
+  sandboxHostPolicy = pkgs.buildPackages.writeTextFile {
+    name = "aos-sandbox-host-policy.nix";
+    text = ''
+      {...}: {
+        aos.sandbox = builtins.fromJSON ${retainedHostPolicyJsonLiteral};
+      }
+    '';
+  };
 in {
   imports = lib.optionals (!sandboxModuleLoaded) [../../pkgs/tools/_aos-sandbox/options.nix];
 
   config = lib.mkIf cfg.enable {
+    aos.activation.stages.host.configuration = [(builtins.toString sandboxHostPolicy)];
+
     environment.systemPackages =
       [
         pkgs.aos-sandbox

@@ -146,6 +146,28 @@ in
       util-linux
       xfsprogs
     ];
+    # `initBinary` is a single-file ELF output in `runtimeDeps` so the package
+    # module can reference `dependencies.aos-sbx-init`. Strip non-directory
+    # entries from compiler search paths so `cc1` does not fail with ENOTDIR
+    # on `${initBinary}/include` while compiling C crates (`zstd-sys`).
+    preBuild = ''
+      strip_non_dirs() {
+        _clean=""
+        _old_ifs="$IFS"
+        IFS=":"
+        for _entry in $1; do
+          [ -d "$_entry" ] || continue
+          _clean="''${_clean:+$_clean:}$_entry"
+        done
+        IFS="$_old_ifs"
+        printf '%s' "$_clean"
+      }
+      C_INCLUDE_PATH="$(strip_non_dirs "''${C_INCLUDE_PATH:-}")"
+      CPLUS_INCLUDE_PATH="$(strip_non_dirs "''${CPLUS_INCLUDE_PATH:-}")"
+      LIBRARY_PATH="$(strip_non_dirs "''${LIBRARY_PATH:-}")"
+      PKG_CONFIG_PATH="$(strip_non_dirs "''${PKG_CONFIG_PATH:-}")"
+      export C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH PKG_CONFIG_PATH
+    '';
     postInstall = ''
       mkdir -p "$out/libexec/aos-sandbox"
       ln -s ${initBinary} "$out/libexec/aos-sandbox/aos-sbx-init"

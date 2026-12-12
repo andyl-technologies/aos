@@ -22,6 +22,7 @@
 //! - [`configure_net`]: `configure`, `allow`, `deny`, and `aos-sbx-net` firewall helpers.
 
 mod activation;
+mod build_brokers;
 mod child_listeners;
 mod config_modules;
 mod configure_net;

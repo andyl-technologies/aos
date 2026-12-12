@@ -76,24 +76,52 @@ const MAX_FRAME_CHUNK_BYTES: usize = 16 * 1024 * 1024;
 pub enum WorkerOp {
     /// Query whether a single store path is valid in scope.
     IsValidPath = 1,
-    /// Upload a framed NAR source into the session store.
+    /// Upload a framed NAR source or text file into the session store.
     AddToStore = 7,
     /// Upload a text file (or `.drv`) into the session store.
     AddTextToStore = 8,
     /// Realize one or more derived paths.
     BuildPaths = 9,
+    /// Verify a store path exists in scope.
+    EnsurePath = 10,
+    /// Acknowledge a temporary GC root (no-op in scoped broker).
+    AddTempRoot = 11,
+    /// Acknowledge an indirect GC root (no-op in scoped broker).
+    AddIndirectRoot = 12,
+    /// Acknowledge GC synchronization (no-op in scoped broker).
+    SyncWithGc = 13,
+    /// Acknowledge a permanent GC root request (returns store path).
+    AddPermRoot = 14,
     /// Receive client options (drained and ignored for policy isolation).
     SetOptions = 19,
+    /// Query output store paths of a derivation in scope.
+    QueryDerivationOutputs = 22,
+    /// List all valid store paths currently in scope.
+    QueryAllValidPaths = 23,
+    /// Query valid derivers for a store path in scope.
+    QueryValidDerivers = 24,
     /// Query metadata for one store path in scope.
     QueryPathInfo = 26,
+    /// Query output names of a derivation in scope.
+    QueryDerivationOutputNames = 28,
+    /// Resolve a 32-character nixbase32 hash part to a store path in scope.
+    QueryPathFromHashPart = 29,
+    /// Query substitutable path info (returns empty map; no existence oracle).
+    QuerySubstitutablePathInfos = 30,
     /// Filter a set of candidate store paths to those valid in scope.
     QueryValidPaths = 31,
+    /// Query substitutable paths (returns empty set; no existence oracle).
+    QuerySubstitutablePaths = 32,
     /// Build a single basic derivation sent inline over the wire.
     BuildDerivation = 36,
     /// Stream a NAR and register its store path in `SessionBuilt(S)`.
     AddToStoreNar = 39,
     /// Partition requested targets into `will_build`, `will_substitute`, and `unknown`.
     QueryMissing = 40,
+    /// Query `(output_name -> store_path)` map for a derivation in scope.
+    QueryDerivationOutputMap = 41,
+    /// Query CA realisation metadata (returns empty set).
+    QueryRealisation = 43,
     /// Realize derived paths and return per-path build result structs.
     BuildPathsWithResults = 46,
 }
@@ -107,12 +135,26 @@ impl WorkerOp {
             7 => Some(Self::AddToStore),
             8 => Some(Self::AddTextToStore),
             9 => Some(Self::BuildPaths),
+            10 => Some(Self::EnsurePath),
+            11 => Some(Self::AddTempRoot),
+            12 => Some(Self::AddIndirectRoot),
+            13 => Some(Self::SyncWithGc),
+            14 => Some(Self::AddPermRoot),
             19 => Some(Self::SetOptions),
+            22 => Some(Self::QueryDerivationOutputs),
+            23 => Some(Self::QueryAllValidPaths),
+            24 => Some(Self::QueryValidDerivers),
             26 => Some(Self::QueryPathInfo),
+            28 => Some(Self::QueryDerivationOutputNames),
+            29 => Some(Self::QueryPathFromHashPart),
+            30 => Some(Self::QuerySubstitutablePathInfos),
             31 => Some(Self::QueryValidPaths),
+            32 => Some(Self::QuerySubstitutablePaths),
             36 => Some(Self::BuildDerivation),
             39 => Some(Self::AddToStoreNar),
             40 => Some(Self::QueryMissing),
+            41 => Some(Self::QueryDerivationOutputMap),
+            43 => Some(Self::QueryRealisation),
             46 => Some(Self::BuildPathsWithResults),
             _ => None,
         }
@@ -630,6 +672,17 @@ pub struct WireBuildResult {
     pub built_outputs: BTreeMap<String, String>,
 }
 
+/// Pluggable host-side publisher that materializes uploaded store files
+/// (`.drv` files and source uploads) into the broker's read-only store and
+/// propagates them into the parent sandbox's `/nix/store` stage.
+pub trait StorePublisher: Send + Sync {
+    /// Publishes a single regular file at `store_path` with `bytes` and `refs`.
+    ///
+    /// # Errors
+    /// Returns a human-readable error message if publication fails.
+    fn publish_file(&self, store_path: &str, bytes: &[u8], refs: &[String]) -> Result<(), String>;
+}
+
 /// Shared state bound immutably to one listening Nix worker Unix socket.
 pub struct NixWorkerState {
     /// Mutable session view wrapped around the immutable scope envelope.
@@ -645,6 +698,8 @@ pub struct NixWorkerState {
     pub build_semaphore: Semaphore,
     /// Pluggable host-side build executor.
     pub executor: Arc<dyn BuildExecutor>,
+    /// Optional host-side publisher for uploaded `.drv` / source files.
+    pub publisher: Option<Arc<dyn StorePublisher>>,
 }
 
 impl NixWorkerState {
@@ -660,7 +715,16 @@ impl NixWorkerState {
             catalog_cache: RwLock::new(BTreeMap::new()),
             build_semaphore: Semaphore::new(permits),
             executor,
+            publisher: None,
         }
+    }
+
+    /// Attaches a [`StorePublisher`] that materializes uploaded `.drv` and
+    /// source files into the parent sandbox's read-only `/nix/store`.
+    #[must_use]
+    pub fn with_publisher(mut self, publisher: Arc<dyn StorePublisher>) -> Self {
+        self.publisher = Some(publisher);
+        self
     }
 
     /// Inserts a pre-existing scoped catalog entry under `(entry.domain,
@@ -779,12 +843,42 @@ pub async fn handle_nix_worker_connection<S: AsyncRead + AsyncWrite + Unpin>(
             WorkerOp::AddToStore => handle_add_to_store(&mut stream, &state).await?,
             WorkerOp::AddTextToStore => handle_add_text_to_store(&mut stream, &state).await?,
             WorkerOp::BuildPaths => handle_build_paths(&mut stream, &state).await?,
+            WorkerOp::EnsurePath => handle_ensure_path(&mut stream, &state).await?,
+            WorkerOp::AddTempRoot => handle_add_temp_root(&mut stream).await?,
+            WorkerOp::AddIndirectRoot => handle_add_indirect_root(&mut stream).await?,
+            WorkerOp::SyncWithGc => handle_sync_with_gc(&mut stream).await?,
+            WorkerOp::AddPermRoot => handle_add_perm_root(&mut stream, &state).await?,
             WorkerOp::SetOptions => handle_set_options(&mut stream).await?,
+            WorkerOp::QueryDerivationOutputs => {
+                handle_query_derivation_outputs(&mut stream, &state).await?;
+            }
+            WorkerOp::QueryAllValidPaths => {
+                handle_query_all_valid_paths(&mut stream, &state).await?;
+            }
+            WorkerOp::QueryValidDerivers => {
+                handle_query_valid_derivers(&mut stream, &state).await?;
+            }
             WorkerOp::QueryPathInfo => handle_query_path_info(&mut stream, &state).await?,
+            WorkerOp::QueryDerivationOutputNames => {
+                handle_query_derivation_output_names(&mut stream, &state).await?;
+            }
+            WorkerOp::QueryPathFromHashPart => {
+                handle_query_path_from_hash_part(&mut stream, &state).await?;
+            }
+            WorkerOp::QuerySubstitutablePathInfos => {
+                handle_query_substitutable_path_infos(&mut stream).await?;
+            }
             WorkerOp::QueryValidPaths => handle_query_valid_paths(&mut stream, &state).await?,
+            WorkerOp::QuerySubstitutablePaths => {
+                handle_query_substitutable_paths(&mut stream).await?;
+            }
             WorkerOp::BuildDerivation => handle_build_derivation(&mut stream, &state).await?,
             WorkerOp::AddToStoreNar => handle_add_to_store_nar(&mut stream, &state).await?,
             WorkerOp::QueryMissing => handle_query_missing(&mut stream, &state).await?,
+            WorkerOp::QueryDerivationOutputMap => {
+                handle_query_derivation_output_map(&mut stream, &state).await?;
+            }
+            WorkerOp::QueryRealisation => handle_query_realisation(&mut stream).await?,
             WorkerOp::BuildPathsWithResults => {
                 handle_build_paths_with_results(&mut stream, &state).await?;
             }
@@ -804,6 +898,210 @@ async fn handle_is_valid_path<S: AsyncRead + AsyncWrite + Unpin>(
     };
     write_stderr_last(stream).await?;
     write_bool(stream, valid).await
+}
+
+async fn handle_ensure_path<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let valid = state.scope.read().await.contains_path(&path);
+    if !valid {
+        write_stderr_error(stream, &format!("path `{path}` is not valid in scope")).await?;
+        return Ok(());
+    }
+    write_stderr_last(stream).await?;
+    write_u64(stream, 1).await
+}
+
+async fn handle_add_temp_root<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    let _path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    write_stderr_last(stream).await?;
+    write_u64(stream, 1).await
+}
+
+async fn handle_add_indirect_root<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    let _path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    write_stderr_last(stream).await?;
+    write_u64(stream, 1).await
+}
+
+async fn handle_sync_with_gc<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    write_stderr_last(stream).await?;
+    write_u64(stream, 1).await
+}
+
+async fn handle_add_perm_root<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let store_path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let gc_root = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    if !state.scope.read().await.contains_path(&store_path) {
+        write_stderr_error(
+            stream,
+            &format!("path `{store_path}` is not valid in scope"),
+        )
+        .await?;
+        return Ok(());
+    }
+    write_stderr_last(stream).await?;
+    write_string(stream, &gc_root).await
+}
+
+async fn handle_query_all_valid_paths<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let paths: Vec<String> = {
+        let scope = state.scope.read().await;
+        scope
+            .closure_paths
+            .iter()
+            .chain(scope.session_built.keys())
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect()
+    };
+    write_stderr_last(stream).await?;
+    write_string_list(stream, &paths).await
+}
+
+async fn handle_query_valid_derivers<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let derivers = state
+        .scope
+        .read()
+        .await
+        .query_path_info(&path)
+        .and_then(|i| i.deriver)
+        .into_iter()
+        .collect::<Vec<_>>();
+    write_stderr_last(stream).await?;
+    write_string_list(stream, &derivers).await
+}
+
+async fn handle_query_derivation_outputs<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let drv_path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let outputs = match resolve_derived_path(state, &drv_path).await {
+        Ok((_, drv)) => drv
+            .outputs
+            .into_values()
+            .map(|o| o.path)
+            .filter(|p| !p.is_empty())
+            .collect::<Vec<_>>(),
+        Err(err) => {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+    write_stderr_last(stream).await?;
+    write_string_list(stream, &outputs).await
+}
+
+async fn handle_query_derivation_output_names<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let drv_path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let names = match resolve_derived_path(state, &drv_path).await {
+        Ok((_, drv)) => drv.outputs.into_keys().collect::<Vec<_>>(),
+        Err(err) => {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+    write_stderr_last(stream).await?;
+    write_string_list(stream, &names).await
+}
+
+async fn handle_query_derivation_output_map<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let drv_path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let outputs = match resolve_derived_path(state, &drv_path).await {
+        Ok((_, drv)) => drv.outputs,
+        Err(err) => {
+            write_stderr_error(stream, &err.to_string()).await?;
+            return Ok(());
+        }
+    };
+    write_stderr_last(stream).await?;
+    write_u64(stream, u64::try_from(outputs.len()).unwrap_or(u64::MAX)).await?;
+    for (name, out) in outputs {
+        write_string(stream, &name).await?;
+        write_string(stream, &out.path).await?;
+    }
+    Ok(())
+}
+
+async fn handle_query_path_from_hash_part<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    state: &NixWorkerState,
+) -> Result<(), NixWireError> {
+    let hash_part = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let prefix = format!("/nix/store/{hash_part}-");
+    let found = {
+        let scope = state.scope.read().await;
+        scope
+            .closure_paths
+            .iter()
+            .chain(scope.session_built.keys())
+            .find(|p| p.starts_with(&prefix))
+            .cloned()
+            .unwrap_or_default()
+    };
+    write_stderr_last(stream).await?;
+    write_string(stream, &found).await
+}
+
+async fn handle_query_substitutable_paths<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    let _paths = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
+    write_stderr_last(stream).await?;
+    write_u64(stream, 0).await
+}
+
+async fn handle_query_substitutable_path_infos<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    // Protocol >= 1.22 sends a map<StorePath, optional<ContentAddress>>.
+    let count = usize::try_from(read_u64(stream).await?)
+        .map_err(|_| NixWireError::Protocol("substitutable path count overflow".to_string()))?;
+    if count > MAX_LIST_ITEMS {
+        return Err(NixWireError::Protocol(
+            "too many substitutable path queries".to_string(),
+        ));
+    }
+    for _ in 0..count {
+        let _path = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+        let _opt_ca = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    }
+    write_stderr_last(stream).await?;
+    write_u64(stream, 0).await
+}
+
+async fn handle_query_realisation<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+) -> Result<(), NixWireError> {
+    let _drv_output_id = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    write_stderr_last(stream).await?;
+    write_u64(stream, 0).await
 }
 
 async fn handle_set_options<S: AsyncRead + AsyncWrite + Unpin>(
@@ -884,13 +1182,20 @@ async fn handle_add_text_to_store<S: AsyncRead + AsyncWrite + Unpin>(
     ));
 
     if suffix.ends_with(".drv")
-        && let Ok(aterm) = String::from_utf8(text)
+        && let Ok(aterm) = String::from_utf8(text.clone())
     {
         state
             .drv_store
             .write()
             .await
             .insert(store_path.clone(), aterm);
+    }
+
+    if let Some(publisher) = &state.publisher
+        && let Err(err) = publisher.publish_file(&store_path, &text, &refs)
+    {
+        write_stderr_error(stream, &err).await?;
+        return Ok(());
     }
 
     let entry = SessionStoreEntry {
@@ -920,22 +1225,17 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
     let max_bytes = state.scope.read().await.max_add_to_store_bytes;
 
     let name = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
-    let _cam_str = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
+    let cam_str = read_string(stream, MAX_CONTROL_STRING_BYTES).await?;
     let refs = read_string_list(stream, MAX_LIST_ITEMS, MAX_CONTROL_STRING_BYTES).await?;
     let _repair = read_bool(stream).await?;
 
-    let nar_bytes = match read_framed_stream(stream, max_bytes).await {
+    let payload_bytes = match read_framed_stream(stream, max_bytes).await {
         Ok(b) => b,
         Err(err) => {
             write_stderr_error(stream, &err.to_string()).await?;
             return Ok(());
         }
     };
-
-    if terrane_nar::parse(&nar_bytes).is_none() {
-        write_stderr_error(stream, "AddToStore payload is not a valid canonical NAR").await?;
-        return Ok(());
-    }
 
     let scope_domain = {
         let scope = state.scope.read().await;
@@ -946,19 +1246,72 @@ async fn handle_add_to_store<S: AsyncRead + AsyncWrite + Unpin>(
         scope.domain.clone()
     };
 
-    let store_path = make_source_store_path(&name, &nar_bytes);
+    // Nix >= 1.25 `AddToStore`:
+    // - `camStr = "text:sha256"`: framed stream contains raw flat file bytes
+    //   (used by `nix-instantiate` / `nix-build` to upload `.drv` files).
+    // - `camStr = "fixed:sha256"`: framed stream contains raw flat file bytes.
+    // - `camStr = "fixed:r:sha256"` (recursive): framed stream contains a canonical NAR.
+    let (store_path, nar_bytes, ca, raw_file_bytes) = if cam_str == "text:sha256" {
+        let path = make_text_store_path(&name, &payload_bytes, &refs);
+        let nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: payload_bytes.clone(),
+        });
+        let ca_val = format!(
+            "text:sha256:{}",
+            base32::encode_string(&Sha256::digest(&payload_bytes))
+        );
+        (path, nar, Some(ca_val), Some(payload_bytes))
+    } else if cam_str == "fixed:sha256" {
+        let nar = terrane_nar::encode(&Lit::File {
+            executable: false,
+            contents: payload_bytes.clone(),
+        });
+        let flat_sha = Sha256::digest(&payload_bytes);
+        let path = make_nix_store_path("fixed:out:sha256", &hex::encode(flat_sha), &name);
+        let ca_val = format!("fixed:sha256:{}", base32::encode_string(&flat_sha));
+        (path, nar, Some(ca_val), Some(payload_bytes))
+    } else {
+        let Some(parsed_nar) = terrane_nar::parse(&payload_bytes) else {
+            write_stderr_error(stream, "AddToStore payload is not a valid canonical NAR").await?;
+            return Ok(());
+        };
+        let path = make_source_store_path(&name, &payload_bytes);
+        let nar_hash_sha256: [u8; 32] = Sha256::digest(&payload_bytes).into();
+        let ca_val = format!("fixed:r:sha256:{}", base32::encode_string(&nar_hash_sha256));
+        let file_bytes = match parsed_nar {
+            Lit::File { contents, .. } => Some(contents),
+            _ => None,
+        };
+        (path, payload_bytes, Some(ca_val), file_bytes)
+    };
+
     if !valid_store_path(&store_path) {
         write_stderr_error(stream, "invalid store path name").await?;
         return Ok(());
     }
 
+    if let Some(ref contents) = raw_file_bytes {
+        if name.ends_with(".drv")
+            && let Ok(aterm) = String::from_utf8(contents.clone())
+        {
+            state
+                .drv_store
+                .write()
+                .await
+                .insert(store_path.clone(), aterm);
+        }
+        if let Some(publisher) = &state.publisher
+            && let Err(err) = publisher.publish_file(&store_path, contents, &refs)
+        {
+            write_stderr_error(stream, &err).await?;
+            return Ok(());
+        }
+    }
+
     let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
     let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
     let nar_size = u64::try_from(nar_bytes.len()).unwrap_or(u64::MAX);
-    let ca = Some(format!(
-        "fixed:r:sha256:{}",
-        base32::encode_string(&nar_hash_sha256)
-    ));
 
     let entry = SessionStoreEntry {
         store_path: store_path.clone(),
@@ -1170,9 +1523,9 @@ async fn handle_query_missing<S: AsyncRead + AsyncWrite + Unpin>(
         }
         if base_path.ends_with(".drv") {
             if drvs.contains_key(base_path) && scope.contains_path(base_path) {
-                will_build.push(target);
+                will_build.push(base_path.to_string());
             } else {
-                unknown.push(target);
+                unknown.push(base_path.to_string());
             }
             continue;
         }
@@ -1181,11 +1534,11 @@ async fn handle_query_missing<S: AsyncRead + AsyncWrite + Unpin>(
                 .get(&(scope.domain.clone(), base_path.to_string()))
                 .or_else(|| catalog.get(&("public".to_string(), base_path.to_string())))
         {
-            will_substitute.push(target);
+            will_substitute.push(base_path.to_string());
             download_size = download_size.saturating_add(entry.nar_size);
             nar_size = nar_size.saturating_add(entry.nar_size);
         } else {
-            unknown.push(target);
+            unknown.push(base_path.to_string());
         }
     }
     drop(drvs);
@@ -1200,148 +1553,181 @@ async fn handle_query_missing<S: AsyncRead + AsyncWrite + Unpin>(
     write_u64(stream, nar_size).await
 }
 
-async fn execute_scoped_derivation(
-    state: &NixWorkerState,
-    drv_path: &str,
+fn execute_scoped_derivation<'a>(
+    state: &'a NixWorkerState,
+    drv_path: &'a str,
     drv: Derivation,
-) -> Result<WireBuildResult, NixWireError> {
-    let mut inputs = drv.direct_input_paths();
-    if state.scope.read().await.contains_path(drv_path) {
-        inputs.push(drv_path.to_string());
-    }
-
-    let (output_domain, parent_id, allow_fod_net, closure_roots) = {
-        let scope = state.scope.read().await;
-        scope.validate_input_closure(&inputs)?;
-        let taint = scope.compute_output_taint(&inputs)?;
-        let mut roots: BTreeSet<String> = inputs.iter().cloned().collect();
-        for out in drv.outputs.values() {
-            if !out.path.is_empty() && scope.contains_path(&out.path) {
-                roots.insert(out.path.clone());
+) -> Pin<Box<dyn Future<Output = Result<WireBuildResult, NixWireError>> + Send + 'a>> {
+    Box::pin(async move {
+        // Realize transitive `input_drvs` in dependency order first so every
+        // upstream output path is built, promoted, and present in `Scope(S)`
+        // before planning this derivation's ephemeral worker sandbox.
+        let mut realized_dep_outputs: Vec<String> = Vec::new();
+        let dep_drvs: Vec<String> = drv.input_drvs.keys().cloned().collect();
+        for dep_drv_path in &dep_drvs {
+            let (_, dep_drv) = resolve_derived_path(state, dep_drv_path).await?;
+            let dep_res = execute_scoped_derivation(state, dep_drv_path, dep_drv).await?;
+            if !matches!(
+                dep_res.status,
+                BuildStatus::Built | BuildStatus::Substituted | BuildStatus::AlreadyValid
+            ) {
+                return Ok(WireBuildResult {
+                    status: BuildStatus::PermanentFailure,
+                    error_msg: format!(
+                        "dependency derivation `{dep_drv_path}` failed: {}",
+                        dep_res.error_msg
+                    ),
+                    times_built: 0,
+                    is_non_deterministic: false,
+                    start_time: 0,
+                    stop_time: 0,
+                    built_outputs: BTreeMap::new(),
+                });
+            }
+            for out_path in dep_res.built_outputs.values() {
+                realized_dep_outputs.push(out_path.clone());
             }
         }
-        (
-            taint,
-            scope.parent_sandbox_id,
-            scope.allow_fod_network,
-            roots.into_iter().collect::<Vec<String>>(),
-        )
-    };
 
-    // 1. Check if every declared output is already valid in `Scope(S)`.
-    if !drv.outputs.is_empty() {
-        let scope = state.scope.read().await;
-        let all_valid = drv
-            .outputs
-            .values()
-            .all(|o| !o.path.is_empty() && scope.contains_path(&o.path));
-        if all_valid {
-            let built_outputs = drv
-                .outputs
-                .iter()
-                .map(|(k, o)| (k.clone(), o.path.clone()))
-                .collect();
-            return Ok(WireBuildResult {
-                status: BuildStatus::AlreadyValid,
-                error_msg: String::new(),
-                times_built: 0,
-                is_non_deterministic: false,
-                start_time: 0,
-                stop_time: 0,
-                built_outputs,
-            });
+        let mut inputs = drv.direct_input_paths();
+        inputs.extend(realized_dep_outputs.iter().cloned());
+        if state.scope.read().await.contains_path(drv_path) {
+            inputs.push(drv_path.to_string());
         }
-    }
 
-    // 2. Check scoped Terrane catalog cache under `output_domain` first.
-    if !drv.outputs.is_empty() {
-        let cached_entries: Option<Vec<(String, SessionStoreEntry)>> = {
-            let catalog = state.catalog_cache.read().await;
-            let mut found = Vec::with_capacity(drv.outputs.len());
-            let mut all_hit = true;
-            for (name, out) in &drv.outputs {
-                if let Some(entry) = catalog.get(&(output_domain.clone(), out.path.clone())) {
-                    found.push((name.clone(), entry.clone()));
-                } else {
-                    all_hit = false;
-                    break;
+        let (output_domain, parent_id, allow_fod_net, closure_roots) = {
+            let scope = state.scope.read().await;
+            scope.validate_input_closure(&inputs)?;
+            let taint = scope.compute_output_taint(&inputs)?;
+            let mut roots: BTreeSet<String> = inputs.iter().cloned().collect();
+            for out in drv.outputs.values() {
+                if !out.path.is_empty() && scope.contains_path(&out.path) {
+                    roots.insert(out.path.clone());
                 }
             }
-            if all_hit { Some(found) } else { None }
+            (
+                taint,
+                scope.parent_sandbox_id,
+                scope.allow_fod_network,
+                roots.into_iter().collect::<Vec<String>>(),
+            )
         };
 
-        if let Some(entries) = cached_entries {
-            let mut built_outputs = BTreeMap::new();
+        // 1. Check if every declared output is already valid in `Scope(S)`.
+        if !drv.outputs.is_empty() {
+            let scope = state.scope.read().await;
+            let all_valid = drv
+                .outputs
+                .values()
+                .all(|o| !o.path.is_empty() && scope.contains_path(&o.path));
+            if all_valid {
+                let built_outputs = drv
+                    .outputs
+                    .iter()
+                    .map(|(k, o)| (k.clone(), o.path.clone()))
+                    .collect();
+                return Ok(WireBuildResult {
+                    status: BuildStatus::AlreadyValid,
+                    error_msg: String::new(),
+                    times_built: 0,
+                    is_non_deterministic: false,
+                    start_time: 0,
+                    stop_time: 0,
+                    built_outputs,
+                });
+            }
+        }
+
+        // 2. Check scoped Terrane catalog cache under `output_domain` first.
+        if !drv.outputs.is_empty() {
+            let cached_entries: Option<Vec<(String, SessionStoreEntry)>> = {
+                let catalog = state.catalog_cache.read().await;
+                let mut found = Vec::with_capacity(drv.outputs.len());
+                let mut all_hit = true;
+                for (name, out) in &drv.outputs {
+                    if let Some(entry) = catalog.get(&(output_domain.clone(), out.path.clone())) {
+                        found.push((name.clone(), entry.clone()));
+                    } else {
+                        all_hit = false;
+                        break;
+                    }
+                }
+                if all_hit { Some(found) } else { None }
+            };
+
+            if let Some(entries) = cached_entries {
+                let mut built_outputs = BTreeMap::new();
+                let mut scope = state.scope.write().await;
+                for (name, entry) in entries {
+                    built_outputs.insert(name, entry.store_path.clone());
+                    scope.record_session_entry(entry)?;
+                }
+                return Ok(WireBuildResult {
+                    status: BuildStatus::Substituted,
+                    error_msg: String::new(),
+                    times_built: 0,
+                    is_non_deterministic: false,
+                    start_time: 0,
+                    stop_time: 0,
+                    built_outputs,
+                });
+            }
+        }
+
+        // 3. Cache miss: plan flat ephemeral direct-PID-1 child Spec and invoke executor.
+        let planned_spec = plan_ephemeral_build_spec(
+            parent_id,
+            &drv,
+            closure_roots,
+            &state.base_image,
+            &output_domain,
+            allow_fod_net,
+        );
+
+        let _permit = state
+            .build_semaphore
+            .acquire()
+            .await
+            .map_err(|_| NixWireError::Build("build semaphore closed".to_string()))?;
+
+        let outcome = state
+            .executor
+            .execute(BuildExecutionRequest {
+                drv_path: drv_path.to_string(),
+                drv,
+                planned_spec,
+                output_domain: output_domain.clone(),
+            })
+            .await?;
+
+        let mut built_outputs = BTreeMap::new();
+        if matches!(
+            outcome.status,
+            BuildStatus::Built | BuildStatus::Substituted | BuildStatus::AlreadyValid
+        ) {
             let mut scope = state.scope.write().await;
-            for (name, entry) in entries {
-                built_outputs.insert(name, entry.store_path.clone());
+            let mut catalog = state.catalog_cache.write().await;
+            for (out_name, mut entry) in outcome.built_outputs {
+                // Enforce computed taint domain regardless of what the executor claimed.
+                entry.domain = output_domain.clone();
+                built_outputs.insert(out_name, entry.store_path.clone());
+                catalog.insert(
+                    (output_domain.clone(), entry.store_path.clone()),
+                    entry.clone(),
+                );
                 scope.record_session_entry(entry)?;
             }
-            return Ok(WireBuildResult {
-                status: BuildStatus::Substituted,
-                error_msg: String::new(),
-                times_built: 0,
-                is_non_deterministic: false,
-                start_time: 0,
-                stop_time: 0,
-                built_outputs,
-            });
         }
-    }
 
-    // 3. Cache miss: plan flat ephemeral direct-PID-1 child Spec and invoke executor.
-    let planned_spec = plan_ephemeral_build_spec(
-        parent_id,
-        &drv,
-        closure_roots,
-        &state.base_image,
-        &output_domain,
-        allow_fod_net,
-    );
-
-    let _permit = state
-        .build_semaphore
-        .acquire()
-        .await
-        .map_err(|_| NixWireError::Build("build semaphore closed".to_string()))?;
-
-    let outcome = state
-        .executor
-        .execute(BuildExecutionRequest {
-            drv_path: drv_path.to_string(),
-            drv,
-            planned_spec,
-            output_domain: output_domain.clone(),
+        Ok(WireBuildResult {
+            status: outcome.status,
+            error_msg: outcome.error_msg,
+            times_built: u64::from(outcome.status == BuildStatus::Built),
+            is_non_deterministic: false,
+            start_time: 0,
+            stop_time: 0,
+            built_outputs,
         })
-        .await?;
-
-    let mut built_outputs = BTreeMap::new();
-    if matches!(
-        outcome.status,
-        BuildStatus::Built | BuildStatus::Substituted | BuildStatus::AlreadyValid
-    ) {
-        let mut scope = state.scope.write().await;
-        let mut catalog = state.catalog_cache.write().await;
-        for (out_name, mut entry) in outcome.built_outputs {
-            // Enforce computed taint domain regardless of what the executor claimed.
-            entry.domain = output_domain.clone();
-            built_outputs.insert(out_name, entry.store_path.clone());
-            catalog.insert(
-                (output_domain.clone(), entry.store_path.clone()),
-                entry.clone(),
-            );
-            scope.record_session_entry(entry)?;
-        }
-    }
-
-    Ok(WireBuildResult {
-        status: outcome.status,
-        error_msg: outcome.error_msg,
-        times_built: u64::from(outcome.status == BuildStatus::Built),
-        is_non_deterministic: false,
-        start_time: 0,
-        stop_time: 0,
-        built_outputs,
     })
 }
 
@@ -1553,14 +1939,28 @@ async fn handle_build_paths_with_results<S: AsyncRead + AsyncWrite + Unpin>(
         write_bool(stream, res.is_non_deterministic).await?;
         write_u64(stream, res.start_time).await?;
         write_u64(stream, res.stop_time).await?;
+        // In Nix v1.35 (`0x0123`), `builtOutputs` maps `DrvOutput` (`sha256:<hex>!<out>`)
+        // to JSON `Realisation` objects (used for CA derivations). Emit canonical
+        // Realisation JSON entries when outputs are present so both Nix 2.24+
+        // clients and our test client decode cleanly.
         write_u64(
             stream,
             u64::try_from(res.built_outputs.len()).unwrap_or(u64::MAX),
         )
         .await?;
+        let drv_path = derived.split('!').next().unwrap_or(&derived);
+        let drv_hash_hex = hex::encode(Sha256::digest(drv_path.as_bytes()));
         for (out_name, out_path) in res.built_outputs {
-            write_string(stream, &out_name).await?;
-            write_string(stream, &out_path).await?;
+            let drv_out_id = format!("sha256:{drv_hash_hex}!{out_name}");
+            let out_base = out_path.strip_prefix("/nix/store/").unwrap_or(&out_path);
+            let realisation = serde_json::json!({
+                "id": drv_out_id,
+                "outPath": out_base,
+                "signatures": [],
+                "dependentRealisations": {},
+            });
+            write_string(stream, &drv_out_id).await?;
+            write_string(stream, &realisation.to_string()).await?;
         }
     }
     Ok(())
@@ -1925,9 +2325,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin> NixWireClient<S> {
                 .map_err(|_| NixWireError::Protocol("built_outputs count overflow".to_string()))?;
             let mut built_outputs = BTreeMap::new();
             for _ in 0..out_count {
-                let name = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
-                let path = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
-                built_outputs.insert(name, path);
+                let key = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+                let raw_val = read_string(&mut self.stream, MAX_CONTROL_STRING_BYTES).await?;
+                if let Ok(json_val) = serde_json::from_str::<serde_json::Value>(&raw_val)
+                    && let Some(out_base) = json_val.get("outPath").and_then(|v| v.as_str())
+                {
+                    let out_name = key.split_once('!').map_or(key.as_str(), |(_, n)| n);
+                    let full_path = if out_base.starts_with("/nix/store/") {
+                        out_base.to_string()
+                    } else {
+                        format!("/nix/store/{out_base}")
+                    };
+                    built_outputs.insert(out_name.to_string(), full_path);
+                } else {
+                    built_outputs.insert(key, raw_val);
+                }
             }
             results.push((
                 derived,
@@ -2085,12 +2497,13 @@ mod tests {
         let drv_info = client.query_path_info(&drv_path).await.unwrap().unwrap();
         assert_eq!(drv_info.references, vec![dep_path.to_string()]);
 
-        // QueryMissing classifies our .drv as will_build and outside path as unknown.
+        // QueryMissing classifies our .drv as will_build (plain store path without `!out`)
+        // and outside path as unknown.
         let missing = client
             .query_missing(&[format!("{drv_path}!out"), secret_outside.to_string()])
             .await
             .unwrap();
-        assert_eq!(missing.will_build, vec![format!("{drv_path}!out")]);
+        assert_eq!(missing.will_build, vec![drv_path.clone()]);
         assert_eq!(missing.unknown, vec![secret_outside.to_string()]);
 
         // BuildPathsWithResults plans an ephemeral offline child Spec and records output.

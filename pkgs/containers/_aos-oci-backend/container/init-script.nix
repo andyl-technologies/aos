@@ -200,13 +200,17 @@ in ''
   # immutable store bytes remain read-only.
   state_writable=0
   store_writable=0
+  broker_backed=0
   if probe_directory "$state_dir"; then
     state_writable=1
   fi
   if probe_directory "$store_dir"; then
     store_writable=1
   fi
-  if [ "$store_writable" -ne 1 ] || [ "$state_writable" -ne 1 ]; then
+  if [ -S /run/host/build.sock ]; then
+    broker_backed=1
+  fi
+  if { [ "$store_writable" -ne 1 ] && [ "$broker_backed" -ne 1 ]; } || [ "$state_writable" -ne 1 ]; then
     AOS_CONTAINER_READ_ONLY=1
     export AOS_CONTAINER_READ_ONLY
   fi
@@ -271,7 +275,7 @@ in ''
     ${lib.escapeShellArg (rootPath "/var/lib/apm")} \
     ${lib.escapeShellArg (rootPath "/var/lib/apm/container-runtime")}
 
-  if [ "$store_writable" -ne 1 ]; then
+  if [ "$store_writable" -ne 1 ] && [ "$broker_backed" -ne 1 ]; then
     read_only_fresh=$(mktemp "$state_dir/.aos-container-read-only.fresh.XXXXXXXXXX") \
       || fail "could not allocate the container read-only marker"
     printf 'schema=aos.container.read-only/v1\n' > "$read_only_fresh"
@@ -282,8 +286,11 @@ in ''
 
   ${lib.optionalString (deploymentPath != null) ''
     # Reconstructing the local database is safe with immutable store bytes, but
-    # native replay mutates package state. Read-only workloads use baked commands.
-    if [ "$store_writable" -eq 1 ]; then
+    # native replay mutates package state. Read-only workloads use baked commands,
+    # except broker-backed sandboxes where `/nix/store` is intentionally read-only
+    # while `/etc`, `/var`, and `/nix/var/nix` are writable and `/run/host/build.sock`
+    # serves builds.
+    if [ "$store_writable" -eq 1 ] || [ "$broker_backed" -eq 1 ]; then
       deployment_input=${lib.escapeShellArg deploymentPath}
       init_selection=$(mktemp "$state_dir/.aos-container-init-selection.XXXXXXXXXX")
       ${pkgs.aos-package-runtime}/bin/aos-package-runtime container-startup \

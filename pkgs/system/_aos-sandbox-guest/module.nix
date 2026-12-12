@@ -147,9 +147,16 @@ in {
           unset _sbx_host
         '';
 
+        # Keep `/etc/nix/nix.conf` free of an unconditional daemon URL so
+        # `aos-package-runtime container-startup` (which clears `NIX_REMOTE`
+        # during offline store verification) reads the seeded local Nix DB even
+        # in sandboxes without `buildBroker`. Interactive sessions and guest
+        # services route builds to `/run/host/build.sock` via `NIX_REMOTE`
+        # whenever the host broker socket is present.
         sandbox-nix-conf = cfgFile "/etc/nix/nix.conf" "0644" ''
           experimental-features = nix-command flakes
-          store = unix://${cfg.buildBrokerSocket}
+          build-users-group =
+          sandbox = false
         '';
 
         sandbox-systemd-conf = cfgFile "/etc/systemd/system.conf" "0644" ''

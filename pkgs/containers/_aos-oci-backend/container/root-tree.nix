@@ -95,7 +95,7 @@ in
     rootArguments = lib.concatMapStringsSep " " lib.escapeShellArg (map builtins.toString packageRoots);
 
     explicitScripts = facadeCommon.explicitFacadeScripts {
-      binDir = "$root/usr/bin";
+      binDir = "root/usr/bin";
       entriesFile = "entries.jsonl";
       collisionsFile = "collisions.jsonl";
       explicitEntries = explicitFacade;
@@ -111,7 +111,7 @@ in
     extraSymlinkScript =
       lib.concatMapStringsSep "\n" (link: ''
         mkdir -p "$(dirname "$root${link.path}")"
-        ln -s ${lib.escapeShellArg link.target} "$root${link.path}"
+        ln -sfn ${lib.escapeShellArg link.target} "$root${link.path}"
       '')
       extraSymlinks;
   in
@@ -150,8 +150,8 @@ in
           name = "install";
           script = ''
             set -eu
-            rm -rf "$out"
-            root="$out"
+            rm -rf "$out" root
+            root="root"
 
             mkdir -p \
               "$root/usr/bin" \
@@ -257,6 +257,7 @@ in
 
             ${extraSymlinkScript}
             ${extraInstallScript}
+            mv "$root" "$out"
           '';
         }
       ];

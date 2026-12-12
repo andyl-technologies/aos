@@ -12,8 +12,13 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use aos_build_broker::bench::run_benchmarks_async;
-use aos_build_broker::nix_wire::{NixWorkerState, RejectingBuildExecutor, serve_nix_worker_socket};
+use aos_build_broker::nix_wire::{
+    BuildExecutor, NixWorkerState, RejectingBuildExecutor, serve_nix_worker_socket,
+};
 use aos_build_broker::reapi_exec::ClosureManifest;
+use aos_build_broker::sandbox_exec::{
+    HostBrokerStorePublisher, SandboxDaemonBuildExecutor, default_broker_store_dir,
+};
 use aos_build_broker::scope::{BuildScope, SessionStoreEntry};
 use aos_build_broker::{BrokerConfig, BrokerError, BrokerMode, DEFAULT_EPHEMERAL_BASE};
 use clap::{Parser, ValueEnum};
@@ -63,6 +68,25 @@ struct Cli {
     /// Optional Unix domain socket path for the local Terrane REAPI v2 sidecar.
     #[arg(long)]
     reapi_socket: Option<PathBuf>,
+
+    /// Optional `aos-sandboxd` Unix socket path enabling real ephemeral child
+    /// sandbox execution on derivation misses.
+    #[arg(long)]
+    daemon_socket: Option<PathBuf>,
+
+    /// Approved base root tree store path or Terrane ref for ephemeral worker
+    /// sandboxes.
+    #[arg(long, default_value = DEFAULT_EPHEMERAL_BASE)]
+    base_image: String,
+
+    /// Host directory holding read-only broker-promoted outputs.
+    #[arg(long)]
+    broker_store: Option<PathBuf>,
+
+    /// Optional parent sandbox `MS_SHARED` `/nix/store` staging directory for
+    /// atomic read-only propagation of newly built store paths.
+    #[arg(long)]
+    parent_store_stage: Option<PathBuf>,
 
     /// Run the built-in latency benchmark suite and exit.
     #[arg(long, default_value_t = false)]
@@ -125,9 +149,12 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         mode: cli.mode.into(),
         domain: cli.domain,
         parent_sandbox_id: cli.sandbox_id,
-        base_image: DEFAULT_EPHEMERAL_BASE.to_string(),
+        base_image: cli.base_image,
         closure_manifest: cli.closure_manifest,
         reapi_socket: cli.reapi_socket,
+        daemon_socket: cli.daemon_socket,
+        broker_store_dir: cli.broker_store,
+        parent_store_stage: cli.parent_store_stage,
         ..BrokerConfig::default()
     };
 
@@ -143,11 +170,24 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
     }
 
     let listener = UnixListener::bind(&cfg.socket_path)?;
-    let state = Arc::new(NixWorkerState::new(
-        scope,
-        cfg.base_image.clone(),
-        Arc::new(RejectingBuildExecutor),
+    let publisher = Arc::new(HostBrokerStorePublisher::new(
+        cfg.broker_store_dir
+            .clone()
+            .unwrap_or_else(default_broker_store_dir),
+        cfg.parent_store_stage.clone(),
     ));
+    let executor: Arc<dyn BuildExecutor> = match &cfg.daemon_socket {
+        Some(sock) => Arc::new(SandboxDaemonBuildExecutor::new(
+            sock.clone(),
+            Arc::clone(&publisher),
+        )),
+        None => Arc::new(RejectingBuildExecutor),
+    };
+    let mut worker_state = NixWorkerState::new(scope, cfg.base_image.clone(), executor);
+    if cfg.daemon_socket.is_some() || cfg.parent_store_stage.is_some() {
+        worker_state = worker_state.with_publisher(publisher);
+    }
+    let state = Arc::new(worker_state);
 
     tracing::info!(
         socket = %cfg.socket_path.display(),

@@ -134,6 +134,10 @@
     inherit lib pkgs testing;
     mkSystem = mkFixtureSystem;
   };
+  sandboxNestedBuildTest = import ./vm/sandbox-nested-build.nix {
+    inherit lib pkgs testing;
+    mkSystem = mkFixtureSystem;
+  };
 
   # Stdenv cross-cutting integration check.
   stdenvChecks = {
@@ -871,6 +875,7 @@ in rec {
       sandbox-store = sandboxStoreTest;
       sandbox-features = sandboxFeaturesTest;
       sandbox-terrane = sandboxTerraneTest;
+      sandbox-nested-build = sandboxNestedBuildTest;
       terrane-kernel-primitives = import ./vm/terrane-kernel-primitives.nix {inherit pkgs testing;};
       terrane-end-to-end-services = import ./vm/terrane-end-to-end-services.nix {inherit pkgs testing;};
       terrane-systemd-stack = terraneSystemdStackCheck;
