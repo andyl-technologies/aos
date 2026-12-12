@@ -427,6 +427,7 @@ in rec {
       sandbox-store = mkFixtureVmCheck ./vm/sandbox-store.nix;
       sandbox-features = mkFixtureVmCheck ./vm/sandbox-features.nix;
       sandbox-terrane = mkFixtureVmCheck ./vm/sandbox-terrane.nix;
+      sandbox-nested-build = mkFixtureVmCheck ./vm/sandbox-nested-build.nix;
       terrane-kernel-primitives = import ./vm/terrane-kernel-primitives.nix {inherit pkgs testing;};
       terrane-end-to-end-services = import ./vm/terrane-end-to-end-services.nix {inherit pkgs testing;};
       terrane-systemd-stack = mkFixtureVmCheck ./vm/terrane-systemd-stack.nix;

@@ -55,6 +55,7 @@
 
   helperPath = lib.concatStringsSep ":" (
     [
+      "${package}/bin"
       "${package}/libexec/aos-sandbox"
       "${dependencies.util-linux}/bin"
       "${dependencies.util-linux}/sbin"
@@ -354,7 +355,7 @@ in {
               };
             };
           };
-          membership.effects = lib.optionalAttrs (enabledSandboxes != {}) {
+          membership.effects = {
             aos-sandbox-admins-root = {
               lifetime = "persistent";
               input = {
@@ -603,6 +604,12 @@ in {
                     "both"
                     "--domain"
                     cfg.buildBroker.domain
+                    "--daemon-socket"
+                    "/run/aos-sandbox/daemon.sock"
+                  ]
+                  ++ lib.optionals (cfg.bases != []) [
+                    "--base-image"
+                    (builtins.head cfg.bases)
                   ]
                   ++ lib.optionals (cfg.buildBroker.reapiSocketPath != null) [
                     "--reapi-socket"

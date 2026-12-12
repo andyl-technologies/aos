@@ -258,6 +258,13 @@ pub(crate) async fn start_sandbox_locked(
             .map_err(|e| ("child-socket", e))?;
     }
 
+    // Bind per-sandbox `aos-build-broker` socket BEFORE starting the container
+    // unit so `--bind=<build.sock>:/run/host/build.sock` succeeds.
+    if sbx.spec.nesting.build_broker {
+        super::build_brokers::start_build_broker(config, policy, sbx)
+            .map_err(|e| ("build-broker", e))?;
+    }
+
     // 6. unit: stage secrets -> start sockets -> start sandbox -> unstage secrets
     stage_secrets(
         policy,
@@ -415,7 +422,8 @@ pub(crate) async fn stop_sandbox_locked(
         let _ = run_helper(config, &HelperCall::StoreDown(id), &json!({}), None);
     }
 
-    // Stop any per-sandbox attenuated child daemon socket before tearing down runtime dirs.
+    // Stop any per-sandbox build broker and attenuated child daemon socket before tearing down runtime dirs.
+    super::build_brokers::stop_build_broker(id);
     super::child_listeners::stop_child_listener(id);
 
     // 5. net
