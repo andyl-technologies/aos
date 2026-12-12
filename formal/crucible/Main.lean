@@ -5,6 +5,7 @@ import Reference.Core
 import Reference.CryptoCodecs
 import Reference.DeviceExec
 import Reference.Devices
+import Reference.DiffRun
 import Reference.FaultAdaptersAbi
 import Reference.FaultSignal
 import Reference.NodeContract
@@ -58,6 +59,7 @@ Lean theorems are proved about.
 | `Reference.Programs` | Nine-program boundary table | `Crucible.Programs` |
 | `Reference.Workload` | Workload User SDK, `DurableLog`, and `"spatial-pacing"` oracle | `Crucible.Workload.*` |
 | `Reference.WorldReducer` | Closed 56-kind `EventKind` / 17-`Condition` catalog, `CRUCIBLE-ELOGSEG` v6, `RunJournal`, and authoritative `WorldReducer` | `Crucible.Engine.Trigger.ConditionsExec`, `Crucible.Engine.Scheduler.{EventCodec,WorldReducer}` |
+| `Reference.DiffRun` | Exact 10-part BLAKE3 `StateRootV0`, closed-world `crucible.guest-tape.v1`, and `diff-run` CLI driver | `Crucible.Engine.StateRootV0` |
 | `Reference.Protocol` | `crucible.formal-oracle.v1` `serve` / `check-trace` | `Crucible.Core.Machine` |
 -/
 
@@ -70,7 +72,7 @@ def commands : List Command :=
     DeviceExec.commands ++ ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
     FaultAdaptersAbi.commands ++ FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++ TemporalGraph.commands ++
     Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++
-    Workload.commands ++ WorldReducer.commands ++ Programs.commands
+    Workload.commands ++ WorldReducer.commands ++ DiffRun.commands ++ Programs.commands
 
 /-- Every stateful oracle model exposed by `serve` and `check-trace`. -/
 def oracles : List Protocol.OracleModel :=
@@ -81,4 +83,6 @@ def oracles : List Protocol.OracleModel :=
    Campaign.oracleModel, Control.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
-  runMain "crucible-model" commands oracles args
+  match args with
+  | "diff-run" :: rest => Reference.DiffRun.runDiffRunCli rest
+  | _ => runMain "crucible-model" commands oracles args

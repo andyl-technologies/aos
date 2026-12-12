@@ -40,6 +40,7 @@ import Crucible.Engine.Scheduler.HeldStop
 import Crucible.Engine.Scheduler.Horizon
 import Crucible.Engine.Scheduler.RunJournal
 import Crucible.Engine.Scheduler.WorldReducer
+import Crucible.Engine.StateRootV0
 import Crucible.Engine.TemporalGraph.Bisection
 import Crucible.Engine.TemporalGraph.Dag
 import Crucible.Engine.TemporalGraph.Minimization
@@ -274,6 +275,10 @@ privilege and license boundaries.
 * `Crucible.Engine.Scheduler.WorldReducer` — closed-world authoritative
   `PICK → RUN → RESOLVE → EMIT → STEP` reducer composing M7–M11 with fail-closed
   ceiling/event/effect checks and concurrent commit permutation invariance.
+* `Crucible.Engine.StateRootV0` — exact 10-part BLAKE3 `StateRootV0` matching
+  `run_state.rs::compute_state_root_v0` byte-for-byte, closed-world
+  `crucible.guest-tape.v1` `GuestTape` and `diffRun` differential replay
+  evaluator with M5 binary-search divergence bisection.
 * `Crucible.Programs` — nine-program architectural table and boundary theorems.
 * `Crucible.Store` — CoW `BTreeIndex` compaction crash-prefix safety,
   `WriteBackJournal` children-before-journal invariant, non-aliasing fenced

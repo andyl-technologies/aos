@@ -365,6 +365,287 @@
     assert prio_verdict["failures"][0]["actual_reason"] == "priority_inversion", prio_verdict
     PY
 
+    # verify-formal-diff-run: replay a crucible.guest-tape.v1 tape derived from
+    # the live two-node spatial-network workload through `crucible-model diff-run
+    # --verify-every-quantum --bisect` (0-byte positive check + fail-closed
+    # negative controls for 1-byte digest corruption and unknown EventKind).
+    ${pkgs.python3}/bin/python3 - \
+      "/tmp/$workload_case.log" \
+      ${crucibleModel}/bin/crucible-model <<'PY'
+    import copy
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    workload_log = Path(sys.argv[1]).read_text()
+    model_bin = sys.argv[2]
+    assert "spatial_network_hot_fork_identical=true" in workload_log
+
+    def flip_last_hex_nibble(digest_hex):
+        replacement = "0" if digest_hex[-1] != "0" else "1"
+        return digest_hex[:-1] + replacement
+
+    def run_diff(flags, tape_obj, tape_path):
+        tape_path.write_text(json.dumps(tape_obj, indent=2) + "\n")
+        return subprocess.run(
+            [model_bin, "diff-run", *flags, str(tape_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    base_tape = {
+        "schema": "crucible.guest-tape.v1",
+        "header": {
+            "scenario_name": "spatial-network-workload-vm",
+            "root_seed": 42,
+            "nodes": [
+                {"node_id": "sat-tx", "initial_icount": 0, "ticks_per_instruction": 50},
+                {"node_id": "ground-rx", "initial_icount": 0, "ticks_per_instruction": 50},
+            ],
+            "edges": [
+                {
+                    "from_node": "sat-tx",
+                    "to_node": "ground-rx",
+                    "min_latency_ticks": 1000,
+                },
+            ],
+            "links": [
+                {
+                    "link_id": "sat-ground-segment",
+                    "src_node": "sat-tx",
+                    "dst_node": "ground-rx",
+                    "base_latency_ticks": 1000,
+                },
+            ],
+        },
+        "world": {
+            "seed": 42,
+            "nodes": [
+                {"node_id": "sat-tx", "counter": 0, "ticks_per_counter": 50},
+                {"node_id": "ground-rx", "counter": 0, "ticks_per_counter": 50},
+            ],
+            "edges": [
+                {"from": "sat-tx", "to": "ground-rx", "latency_ticks": 1000},
+            ],
+            "links": [
+                {
+                    "link_id": "sat-ground-segment",
+                    "src_node": 0,
+                    "latency_ticks": 1000,
+                    "floor_ticks": 1000,
+                },
+            ],
+        },
+        "steps": [
+            {
+                "quantum_index": 0,
+                "node_id": "sat-tx",
+                "run_seq": 0,
+                "before_icount": 0,
+                "published_ceiling_icount": 20,
+                "reached_icount": 20,
+                "physical_stop": "horizon",
+                "tx_frames": [],
+                "events": [
+                    {
+                        "kind": "node_started",
+                        "class": "causal",
+                        "node": "sat-tx",
+                        "virtual_time": 1000,
+                        "body_kind": "diagnostic",
+                        "detail": "boot",
+                        "body": {"kind": "diagnostic", "name": "boot"},
+                    },
+                    {
+                        "kind": "network_profile",
+                        "class": "causal",
+                        "node": "sat-tx",
+                        "virtual_time": 1000,
+                        "body_kind": "diagnostic",
+                        "detail": "clear-sky",
+                        "body": {"kind": "diagnostic", "name": "clear-sky"},
+                    },
+                ],
+            },
+            {
+                "quantum_index": 1,
+                "node_id": "sat-tx",
+                "run_seq": 1,
+                "before_icount": 20,
+                "published_ceiling_icount": 40,
+                "reached_icount": 40,
+                "physical_stop": "network_output",
+                "tx_frames": [
+                    {
+                        "frame_id": 1,
+                        "link_id": "sat-ground-segment",
+                        "payload_hex": "deadbeef",
+                        "hex": "deadbeef",
+                    },
+                ],
+                "events": [
+                    {
+                        "kind": "effect_applied",
+                        "class": "causal",
+                        "node": "sat-tx",
+                        "virtual_time": 2000,
+                        "body_kind": "diagnostic",
+                        "detail": "spatial-fade-token-bucket",
+                        "body": {
+                            "kind": "diagnostic",
+                            "name": "spatial-fade-token-bucket",
+                        },
+                    },
+                    {
+                        "kind": "guest_marker",
+                        "class": "observational",
+                        "node": "sat-tx",
+                        "virtual_time": 2000,
+                        "body_kind": "diagnostic",
+                        "detail": "enqueue_high",
+                        "body": {"kind": "diagnostic", "name": "enqueue_high"},
+                    },
+                ],
+            },
+            {
+                "quantum_index": 2,
+                "node_id": "ground-rx",
+                "run_seq": 2,
+                "before_icount": 0,
+                "published_ceiling_icount": 60,
+                "reached_icount": 60,
+                "physical_stop": "horizon",
+                "tx_frames": [],
+                "events": [
+                    {
+                        "kind": "message_delivered",
+                        "class": "causal",
+                        "node": "ground-rx",
+                        "virtual_time": 3000,
+                        "body_kind": "diagnostic",
+                        "detail": "class0-delivered",
+                        "body": {"kind": "diagnostic", "name": "class0-delivered"},
+                    },
+                ],
+            },
+            {
+                "quantum_index": 3,
+                "node_id": "sat-tx",
+                "run_seq": 3,
+                "before_icount": 40,
+                "published_ceiling_icount": 80,
+                "reached_icount": 80,
+                "physical_stop": "horizon",
+                "tx_frames": [],
+                "events": [
+                    {
+                        "kind": "message_dropped",
+                        "class": "causal",
+                        "node": "sat-tx",
+                        "virtual_time": 4000,
+                        "body_kind": "diagnostic",
+                        "detail": "class1-dropped",
+                        "body": {"kind": "diagnostic", "name": "class1-dropped"},
+                    },
+                ],
+            },
+        ],
+    }
+
+    # Capture per-quantum reference snapshots from the Lean WorldReducer + StateRootV0.
+    rec_proc = run_diff(
+        ["--verify-every-quantum"],
+        base_tape,
+        Path("/tmp/spatial-network-base.guest-tape.v1.json"),
+    )
+    assert rec_proc.returncode == 0, (rec_proc.returncode, rec_proc.stdout, rec_proc.stderr)
+    rec_verdict = json.loads(rec_proc.stdout)
+    assert rec_verdict["ok"] is True, rec_verdict
+    snaps = rec_verdict["quantum_snapshots"]
+    assert len(snaps) == len(base_tape["steps"]), rec_verdict
+
+    verified_tape = copy.deepcopy(base_tape)
+    for step, snap in zip(verified_tape["steps"], snaps):
+        step["expected_checkpoint"] = {
+            "offset_prefix_hex": snap["offset_prefix_hex"],
+            "entry_prefix_digest_hex": snap["entry_prefix_digest_hex"],
+            "causal_prefix_digest_hex": snap["causal_prefix_digest_hex"],
+            "elogseg_hex": snap["elogseg_hex"],
+            "state_root_v0_hex": snap["state_root_v0_hex"],
+        }
+    final_snap = rec_verdict["final"]
+    verified_tape["expected_final"] = {
+        "offset_prefix_hex": final_snap["offset_prefix_hex"],
+        "entry_prefix_digest_hex": final_snap["entry_prefix_digest_hex"],
+        "causal_prefix_digest_hex": final_snap["causal_prefix_digest_hex"],
+        "segment_chain_digest_hex": final_snap["segment_chain_digest_hex"],
+        "state_root_v0_hex": final_snap["state_root_v0_hex"],
+    }
+
+    # 1. Positive 0-byte divergence verification across every quantum + final state root.
+    pos_proc = run_diff(
+        ["--verify-every-quantum", "--bisect"],
+        verified_tape,
+        Path("/tmp/spatial-network.guest-tape.v1.json"),
+    )
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+    assert pos_verdict["checkpoints_verified"] == len(verified_tape["steps"]) + 1, pos_verdict
+
+    # 2. Fail-closed negative control: 1-byte corrupted digest must exit 1 and bisect.
+    corrupted_digest_tape = copy.deepcopy(verified_tape)
+    corrupted_digest_tape["steps"][1]["expected_checkpoint"]["state_root_v0_hex"] = (
+        flip_last_hex_nibble(
+            corrupted_digest_tape["steps"][1]["expected_checkpoint"]["state_root_v0_hex"]
+        )
+    )
+    bad_digest_proc = run_diff(
+        ["--verify-every-quantum", "--bisect"],
+        corrupted_digest_tape,
+        Path("/tmp/spatial-network-bad-digest.guest-tape.v1.json"),
+    )
+    assert bad_digest_proc.returncode == 1, (
+        bad_digest_proc.returncode,
+        bad_digest_proc.stdout,
+        bad_digest_proc.stderr,
+    )
+    bad_digest_verdict = json.loads(bad_digest_proc.stdout)
+    assert bad_digest_verdict["ok"] is False, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["bisected"] is True, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["quantum_index"] == 1, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["field"] == "state_root_v0_hex", bad_digest_verdict
+
+    # 3. Fail-closed negative control: unknown EventKind must exit 1.
+    unknown_event_tape = copy.deepcopy(verified_tape)
+    unknown_event_tape["steps"][2]["events"].append(
+        {
+            "kind": "spatial_unknown_event_kind",
+            "class": "causal",
+            "node": "ground-rx",
+            "virtual_time": 3000,
+            "body_kind": "diagnostic",
+            "detail": "negative-control",
+        }
+    )
+    bad_event_proc = run_diff(
+        ["--verify-every-quantum", "--bisect"],
+        unknown_event_tape,
+        Path("/tmp/spatial-network-bad-event.guest-tape.v1.json"),
+    )
+    assert bad_event_proc.returncode == 1, (
+        bad_event_proc.returncode,
+        bad_event_proc.stdout,
+        bad_event_proc.stderr,
+    )
+    bad_event_verdict = json.loads(bad_event_proc.stdout)
+    assert bad_event_verdict["ok"] is False, bad_event_verdict
+    assert bad_event_verdict["divergence"]["subsystem"] == "event_catalog", bad_event_verdict
+    assert bad_event_verdict["divergence"]["field"] == "event_kind", bad_event_verdict
+    PY
+
     printf '%s\n' \
       'PASS' \
       'gate=gate:spatial-network-workload' \
@@ -377,6 +658,8 @@
       'spatial_network_cold_reference_identical=true' \
       'spatial_pacing_oracle_verified=true' \
       'spatial_pacing_oracle_negative_controls_failed_closed=true' \
+      'formal_diff_run_verified=true' \
+      'formal_diff_run_negative_controls_failed_closed=true' \
       'check=${attrPath}' \
       > ${resultPath}
     cat ${resultPath}

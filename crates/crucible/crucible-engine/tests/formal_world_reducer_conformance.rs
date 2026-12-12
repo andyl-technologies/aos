@@ -34,8 +34,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -43,6 +44,9 @@ use crucible_device::{DeviceRng, Frame, LinkFaults, NetLink, PastDeliveryPolicy}
 use crucible_engine::event_catalog::{
     EVENT_KIND_CATALOG_VERSION, event_kind_catalog, event_kind_catalog_canonical_bytes,
     event_kind_catalog_class, event_kind_catalog_entry,
+};
+use crucible_engine::guest_tape::{
+    GUEST_TAPE_SCHEMA_VERSION, GuestTapeEventRecord, GuestTapeSink, VecGuestTapeSink,
 };
 use crucible_engine::model::{
     AssertionDef, AssertionId, AssertionPhase, CodePoint, ContentHash, EffectKind, EventId,
@@ -2800,6 +2804,224 @@ fn world_reducer_vectors_and_live_scheduler_differential_match_crucible_model() 
             "SingleScheduler internal RunJournal CausalPrefixDigest must match Lean"
         );
     }
+
+    Ok(())
+}
+
+fn run_crucible_model_diff_run(
+    model_bin: &Path,
+    tape_json: &str,
+) -> Result<(Option<i32>, Value), Box<dyn Error>> {
+    let mut child = Command::new(model_bin)
+        .args(["diff-run", "--verify-every-quantum", "--bisect", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(tape_json.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+        format!(
+            "crucible-model diff-run invalid JSON ({err}): status={} stdout={} stderr={}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        )
+    })?;
+    Ok((output.status.code(), verdict))
+}
+
+#[test]
+fn live_single_scheduler_guest_tape_passes_crucible_model_diff_run_with_zero_divergence()
+-> TestResult {
+    let node_a = scheduler_node("node-a");
+    let node_b = scheduler_node("node-b");
+    let scenario = SchedulerLivenessScenario::from_canonical_material(
+        "m12-live-guest-tape-diff-run",
+        16,
+        SimInstant { ticks: 500 },
+        vec![
+            SchedulerScenarioNode {
+                id: node_a.clone(),
+                counter: NodeCounter { ticks: 0 },
+                activity: SchedulerNodeActivity::Runnable,
+                network_lookahead: NetworkLookahead::Infinite,
+                exact_local_event: ExactLocalEvent::NoArmedTimer,
+            },
+            SchedulerScenarioNode {
+                id: node_b.clone(),
+                counter: NodeCounter { ticks: 0 },
+                activity: SchedulerNodeActivity::Runnable,
+                network_lookahead: NetworkLookahead::Infinite,
+                exact_local_event: ExactLocalEvent::NoArmedTimer,
+            },
+        ],
+        Vec::new(),
+    )
+    .with_effective_topology_edges(vec![
+        SchedulerLookaheadEdge::new(node_a.clone(), node_b.clone(), SimDuration { ticks: 100 }),
+        SchedulerLookaheadEdge::new(node_b, node_a, SimDuration { ticks: 150 }),
+    ]);
+
+    let mut scheduler = SingleScheduler::new(scenario)?;
+    let header = scheduler.guest_tape_header("m12-live-guest-tape-diff-run");
+    let sink = Arc::new(VecGuestTapeSink::new(header));
+    scheduler = scheduler.with_guest_tape_sink(Arc::clone(&sink) as Arc<dyn GuestTapeSink>);
+
+    while !scheduler.quiescence()?.is_quiescent()
+        && !scheduler.reached_time_limit()?
+        && scheduler.quanta() < 16
+    {
+        let _ = scheduler.drive_quantum(QuantumRequest {
+            configuration: scheduler.configuration().clone(),
+            control: Vec::new(),
+        })?;
+    }
+
+    let quanta = scheduler.quanta();
+    assert!(quanta >= 4, "expected multi-quantum run, got {quanta}");
+
+    let tape = sink.build_tape_with_final(Some(scheduler.guest_tape_expected_final()));
+    assert_eq!(tape.schema, GUEST_TAPE_SCHEMA_VERSION);
+    assert_eq!(tape.steps.len(), usize::try_from(quanta)?);
+
+    let raw_tape_json = tape.to_json_string()?;
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // 1. Positive control: raw unmodified Rust GuestTape passes with 0-byte divergence.
+    let (ok_code, ok_verdict) = run_crucible_model_diff_run(&model_bin, &raw_tape_json)?;
+    assert_eq!(
+        ok_code,
+        Some(0),
+        "raw SingleScheduler GuestTape failed diff-run: {ok_verdict}"
+    );
+    assert_eq!(ok_verdict["ok"], json!(true));
+    assert_eq!(ok_verdict["schema"], json!(GUEST_TAPE_SCHEMA_VERSION));
+    assert_eq!(ok_verdict["quanta"], json!(quanta));
+    assert_eq!(
+        ok_verdict["checkpoints_verified"],
+        json!(tape.steps.len() + 1)
+    );
+    assert_eq!(
+        ok_verdict["final"]["offset_prefix_hex"],
+        json!(scheduler.event_log().offset_prefix().to_hex())
+    );
+    assert_eq!(
+        ok_verdict["final"]["entry_prefix_digest_hex"],
+        json!(
+            scheduler
+                .event_log()
+                .entry_prefix_digest()
+                .digest()
+                .to_hex()
+        )
+    );
+    assert_eq!(
+        ok_verdict["final"]["causal_prefix_digest_hex"],
+        json!(
+            scheduler
+                .event_log()
+                .causal_prefix_digest()
+                .digest()
+                .to_hex()
+        )
+    );
+    assert_eq!(
+        ok_verdict["final"]["segment_chain_digest_hex"],
+        json!(
+            scheduler
+                .event_log()
+                .segment_chain_digest()
+                .digest()
+                .to_hex()
+        )
+    );
+
+    // 2. Negative control (a): corrupt 1 byte of offset_prefix_hex in a middle quantum ->
+    //    fails closed with exit 1 and bisects to the exact quantum_index.
+    let mid_idx = tape.steps.len() / 2;
+    assert!(mid_idx > 0 && mid_idx < tape.steps.len());
+    let mut corrupted_tape = tape.clone();
+    {
+        let ckpt = corrupted_tape.steps[mid_idx]
+            .expected_checkpoint
+            .as_mut()
+            .ok_or("missing expected_checkpoint on middle step")?;
+        let mut bytes = decode_hex(&ckpt.offset_prefix_hex)?;
+        assert_eq!(bytes.len(), 32);
+        bytes[0] ^= 0x01;
+        ckpt.offset_prefix_hex = encode_hex(&bytes);
+    }
+    let corrupted_json = corrupted_tape.to_json_string()?;
+    let (corrupt_code, corrupt_verdict) = run_crucible_model_diff_run(&model_bin, &corrupted_json)?;
+    assert_eq!(
+        corrupt_code,
+        Some(1),
+        "1-byte offset_prefix_hex corruption must fail closed: {corrupt_verdict}"
+    );
+    assert_eq!(corrupt_verdict["ok"], json!(false));
+    assert_eq!(corrupt_verdict["divergence"]["bisected"], json!(true));
+    assert_eq!(
+        corrupt_verdict["divergence"]["quantum_index"],
+        json!(u64::try_from(mid_idx)?)
+    );
+    assert_eq!(
+        corrupt_verdict["divergence"]["last_matching_quantum"],
+        json!(u64::try_from(mid_idx - 1)?)
+    );
+    assert_eq!(
+        corrupt_verdict["divergence"]["subsystem"],
+        json!("event_log")
+    );
+    assert_eq!(
+        corrupt_verdict["divergence"]["field"],
+        json!("offset_prefix_hex")
+    );
+
+    // 3. Negative control (b): inject an unknown EventKind ("unmodeled_future_event") ->
+    //    fails closed with exit 1 and subsystem = "event_catalog".
+    let mut unknown_event_tape = tape;
+    let target_idx = mid_idx;
+    let target_node = unknown_event_tape.steps[target_idx].node_id.clone();
+    let target_vt = unknown_event_tape.steps[target_idx].reached_icount;
+    unknown_event_tape.steps[target_idx]
+        .events
+        .push(GuestTapeEventRecord {
+            kind: String::from("unmodeled_future_event"),
+            class: String::from("causal"),
+            node: Some(target_node),
+            virtual_time: target_vt,
+            body_kind: String::from("diagnostic"),
+            detail: String::from("future-extension"),
+        });
+    let unknown_event_json = unknown_event_tape.to_json_string()?;
+    let (unknown_code, unknown_verdict) =
+        run_crucible_model_diff_run(&model_bin, &unknown_event_json)?;
+    assert_eq!(
+        unknown_code,
+        Some(1),
+        "unknown EventKind must fail closed: {unknown_verdict}"
+    );
+    assert_eq!(unknown_verdict["ok"], json!(false));
+    assert_eq!(unknown_verdict["divergence"]["bisected"], json!(true));
+    assert_eq!(
+        unknown_verdict["divergence"]["quantum_index"],
+        json!(u64::try_from(target_idx)?)
+    );
+    assert_eq!(
+        unknown_verdict["divergence"]["subsystem"],
+        json!("event_catalog")
+    );
+    assert_eq!(unknown_verdict["divergence"]["field"], json!("event_kind"));
+    assert_eq!(
+        unknown_verdict["divergence"]["actual"],
+        json!("unmodeled_future_event")
+    );
 
     Ok(())
 }

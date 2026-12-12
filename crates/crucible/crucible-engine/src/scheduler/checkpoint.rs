@@ -667,6 +667,7 @@ impl SingleSchedulerCheckpoint {
             return Err(SingleSchedulerCheckpointError::State);
         }
         staged.set_formal_sink(scheduler.formal_sink.cloned_sink());
+        staged.set_guest_tape_sink(scheduler.guest_tape_slot.cloned_sink());
         *scheduler = staged;
         Ok(())
     }

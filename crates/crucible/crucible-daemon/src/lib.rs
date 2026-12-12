@@ -666,9 +666,12 @@ pub use vm_lifecycle::{
 pub use vm_lifecycle::{
     ProductionVmExactHotForkSourceBoundary, ProductionVmHotForkNodeAdoption,
     ProductionVmHotForkNodeServiceState, ProductionVmHotForkSourceWorld,
-    ProductionVmHotForkWorldContinuation,
-    authenticate_production_vm_exact_hot_fork_source_boundary,
+    ProductionVmHotForkWorldContinuation, STATE_ROOT_V0_DOMAIN, StateRootV0,
+    StateRootV0EncodedInputs, StateRootV0FailedHostIo, StateRootV0JournalPosition,
+    StateRootV0NodeServiceState, StateRootV0OpenTailEntry, StateRootV0RecordedControl,
+    StateRootV0SealedSegment, authenticate_production_vm_exact_hot_fork_source_boundary,
     build_production_vm_lifecycle_loop_from_hot_fork_with_launcher,
+    compute_state_root_v0_from_encoded, state_root_v0_preimage_from_encoded,
 };
 
 /// Interactive replay construction, evidence, and terminal actor cleanup.

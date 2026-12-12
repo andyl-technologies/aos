@@ -150,8 +150,33 @@ impl SingleScheduler {
     /// Commits one physically completed host RUN before later RUNs can emit.
     pub(in crate::scheduler) fn commit_prepared_host_run(
         &mut self,
+        run: PreparedHostRun,
+        reached: u64,
+        applied_preemptions: &[PreemptionDecision],
+        boundary_events: Vec<ScheduledEvent>,
+        control_applications: Vec<SchedulerControlApplication>,
+    ) -> Result<QuantumOutcome, SchedulerError> {
+        let physical_stop = if reached == run.plan.ceiling.max_advance_icount {
+            crate::guest_tape::GuestTapePhysicalStop::Horizon
+        } else {
+            crate::guest_tape::GuestTapePhysicalStop::UnclassifiedPause
+        };
+        self.commit_prepared_host_run_with_stop(
+            run,
+            reached,
+            physical_stop,
+            applied_preemptions,
+            boundary_events,
+            control_applications,
+        )
+    }
+
+    /// Commits one physically completed host RUN with its authenticated physical stop.
+    pub(in crate::scheduler) fn commit_prepared_host_run_with_stop(
+        &mut self,
         mut run: PreparedHostRun,
         reached: u64,
+        physical_stop: crate::guest_tape::GuestTapePhysicalStop,
         applied_preemptions: &[PreemptionDecision],
         mut boundary_events: Vec<ScheduledEvent>,
         control_applications: Vec<SchedulerControlApplication>,
@@ -250,6 +275,8 @@ impl SingleScheduler {
         });
         self.yield_to_control_inbox();
         self.commit_control_applications(control_applications);
+        let run_seq = run.plan.ceiling.sequence;
+        let published_ceiling_icount = run.plan.ceiling.max_advance_icount;
         if let Some(subdivision) = run.plan.subdivision {
             self.record_run_subdivision(subdivision, run.plan.ceiling.clone());
         }
@@ -263,6 +290,30 @@ impl SingleScheduler {
                 worker_count: 1,
                 event_count,
             }
+        });
+        self.record_guest_tape_step(|| crate::guest_tape::GuestTapeStepRecord {
+            quantum_index: committed_quantum_index,
+            node_id: selected_node.node.name.clone(),
+            run_seq,
+            before_icount: before.ticks,
+            published_ceiling_icount,
+            reached_icount: after.ticks,
+            physical_stop,
+            tx_frames: Vec::new(),
+            events: event_log
+                .entries
+                .iter()
+                .map(crate::guest_tape::GuestTapeEventRecord::from_scheduler_entry)
+                .collect(),
+            expected_checkpoint: Some(crate::guest_tape::GuestTapeExpectedCheckpoint {
+                offset_prefix_hex: self.event_log.offset_prefix().to_hex(),
+                entry_prefix_digest_hex: self.event_log.entry_prefix_digest().digest().to_hex(),
+                causal_prefix_digest_hex: self.event_log.causal_prefix_digest().digest().to_hex(),
+                elogseg_hex: (!event_log.segment_bytes.is_empty())
+                    .then(|| crate::guest_tape::encode_lower_hex(&event_log.segment_bytes)),
+                segment_chain_digest_hex: None,
+                state_root_v0_hex: None,
+            }),
         });
 
         Ok(QuantumOutcome {
@@ -442,6 +493,8 @@ impl SingleScheduler {
         // STEP yield phase: expose the control inbox before the next PICK.
         self.yield_to_control_inbox();
         self.commit_control_applications(std::mem::take(&mut control_applications));
+        let run_seq = plan.ceiling.sequence;
+        let published_ceiling_icount = plan.ceiling.max_advance_icount;
         if let Some(subdivision) = plan.subdivision {
             self.record_run_subdivision(subdivision, plan.ceiling.clone());
         }
@@ -455,6 +508,35 @@ impl SingleScheduler {
                 worker_count: 1,
                 event_count,
             }
+        });
+        let physical_stop = if after.ticks == published_ceiling_icount {
+            crate::guest_tape::GuestTapePhysicalStop::Horizon
+        } else {
+            crate::guest_tape::GuestTapePhysicalStop::UnclassifiedPause
+        };
+        self.record_guest_tape_step(|| crate::guest_tape::GuestTapeStepRecord {
+            quantum_index,
+            node_id: selected_node.node.name.clone(),
+            run_seq,
+            before_icount: before.ticks,
+            published_ceiling_icount,
+            reached_icount: after.ticks,
+            physical_stop,
+            tx_frames: Vec::new(),
+            events: event_log
+                .entries
+                .iter()
+                .map(crate::guest_tape::GuestTapeEventRecord::from_scheduler_entry)
+                .collect(),
+            expected_checkpoint: Some(crate::guest_tape::GuestTapeExpectedCheckpoint {
+                offset_prefix_hex: self.event_log.offset_prefix().to_hex(),
+                entry_prefix_digest_hex: self.event_log.entry_prefix_digest().digest().to_hex(),
+                causal_prefix_digest_hex: self.event_log.causal_prefix_digest().digest().to_hex(),
+                elogseg_hex: (!event_log.segment_bytes.is_empty())
+                    .then(|| crate::guest_tape::encode_lower_hex(&event_log.segment_bytes)),
+                segment_chain_digest_hex: None,
+                state_root_v0_hex: None,
+            }),
         });
 
         Ok(QuantumOutcome {

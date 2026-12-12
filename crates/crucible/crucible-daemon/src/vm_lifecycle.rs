@@ -409,7 +409,12 @@ use run_state::{
     ExactTierAttachment, FrozenRun, FrozenRunArena, FrozenRunTierAttachment, RunArena,
     RunAuthority, RunCaches, RunInputs, RunTransients, StateRootV0Inputs, compute_state_root_v0,
 };
-pub use run_state::{SettlePurpose, StateRootV0, UnsettledBoundary};
+pub use run_state::{
+    STATE_ROOT_V0_DOMAIN, SettlePurpose, StateRootV0, StateRootV0EncodedInputs,
+    StateRootV0FailedHostIo, StateRootV0JournalPosition, StateRootV0NodeServiceState,
+    StateRootV0OpenTailEntry, StateRootV0RecordedControl, StateRootV0SealedSegment,
+    UnsettledBoundary, compute_state_root_v0_from_encoded, state_root_v0_preimage_from_encoded,
+};
 mod runtime;
 pub use runtime::ProductionExactCheckpointNotReady;
 mod search;

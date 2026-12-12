@@ -82,7 +82,8 @@ def modelCommands : List String :=
    "crypto-blake3", "debug-gateway", "device-exec", "devices", "fault-adapters-abi",
    "fault-arena", "fault-signal", "guidance", "node-contract", "order-key",
    "ram-merkle-exec", "ram-paging", "ram-tracker", "rng-domain", "rng-exec",
-   "rr-boundary", "scheduler", "shmem", "signal-eval", "spsc-ring", "store",
+   "rr-boundary", "scheduler", "shmem", "signal-eval", "spsc-ring",
+   "state-root-diff-run", "store",
    "temporal-graph", "time-grid", "topology", "trace-profile", "triggers",
    "vm-lifecycle", "workload", "world-reducer"]
 
@@ -187,6 +188,7 @@ def crucibleEngine : Program where
      "Crucible.Engine.Scheduler.EventCodec", "Crucible.Engine.Scheduler.HeldStop",
      "Crucible.Engine.Scheduler.Horizon", "Crucible.Engine.Scheduler.RunJournal",
      "Crucible.Engine.Scheduler.WorldReducer",
+     "Crucible.Engine.StateRootV0",
      "Crucible.Engine.TemporalGraph.Bisection", "Crucible.Engine.TemporalGraph.Dag",
      "Crucible.Engine.TemporalGraph.Minimization", "Crucible.Engine.TemporalGraph.Por",
      "Crucible.Engine.TemporalGraph.ReplayOracle", "Crucible.Engine.TemporalGraph.Symmetry",
@@ -200,6 +202,7 @@ def crucibleEngine : Program where
     ["campaign", "codecs-exec", "crypto-blake3", "device-exec", "devices",
      "fault-adapters-abi", "fault-signal", "guidance", "node-contract", "order-key",
      "ram-merkle-exec", "rng-domain", "rng-exec", "scheduler", "signal-eval",
+     "state-root-diff-run",
      "temporal-graph", "time-grid", "topology", "trace-profile", "triggers",
      "workload", "world-reducer"]
   denied :=
@@ -232,13 +235,14 @@ def crucibleDaemon : Program where
      "Crucible.Codec.ContentEnvelope", "Crucible.Codec.Jcs", "Crucible.Control",
      "Crucible.Core.Trace", "Crucible.Crypto.Blake3", "Crucible.DebugGateway",
      "Crucible.Engine.FaultSignal.Catalog", "Crucible.Engine.FaultSignal.NetworkAdapter",
-     "Crucible.Engine.FaultSignal.StorageAdapter", "Crucible.NodeContract",
+     "Crucible.Engine.FaultSignal.StorageAdapter", "Crucible.Engine.StateRootV0",
+     "Crucible.NodeContract",
      "Crucible.Protocol.Cnp", "Crucible.Ram", "Crucible.Ram.MerkleExec",
      "Crucible.Vm.Checkpoint", "Crucible.Vm.HotFork", "Crucible.Vm.RamPaging"]
   vectors :=
     ["authority", "campaign", "cnp", "codecs-exec", "control", "crypto-blake3",
      "debug-gateway", "fault-adapters-abi", "node-contract", "ram-merkle-exec",
-     "ram-paging", "ram-tracker", "trace-profile", "vm-lifecycle"]
+     "ram-paging", "ram-tracker", "state-root-diff-run", "trace-profile", "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .mutateCanonicalState, .writeCommittedObject, .exceedPublishedCeiling]
 

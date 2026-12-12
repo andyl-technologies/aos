@@ -226,6 +226,7 @@ def runMain (program : String) (commands : List Command)
     IO.eprintln
       s!"usage: {program} COMMAND INPUT\n       {program} replay DIRECTORY\n       \
         {program} record DIRECTORY\n       \
+        {program} diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] <TAPE_FILE | ->\n       \
         {program} check-trace [--framing ndjson|length-prefixed] MODEL\n       \
         {program} serve [--framing ndjson|length-prefixed] MODEL\n\
         commands: {cmdNames}\noracle models: {oracleNames}"
@@ -237,6 +238,7 @@ def runMain (program : String) (commands : List Command)
     IO.println
       s!"usage: {program} COMMAND INPUT\n       {program} replay DIRECTORY\n       \
         {program} record DIRECTORY\n       \
+        {program} diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] <TAPE_FILE | ->\n       \
         {program} check-trace [--framing ndjson|length-prefixed] MODEL\n       \
         {program} serve [--framing ndjson|length-prefixed] MODEL\n\
         commands: {cmdNames}\noracle models: {oracleNames}"

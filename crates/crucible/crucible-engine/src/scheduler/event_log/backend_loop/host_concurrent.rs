@@ -848,9 +848,10 @@ where
                     .map_err(|error| self.poison_continuation(error))?;
             }
             let outcome = staged_scheduler
-                .commit_prepared_host_run(
+                .commit_prepared_host_run_with_stop(
                     run,
                     reached,
+                    crate::guest_tape::GuestTapePhysicalStop::from(completed.step.physical_stop),
                     &completed.step.applied_preemptions,
                     if published.is_empty() {
                         std::mem::take(&mut boundary_events)

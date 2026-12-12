@@ -29,7 +29,10 @@ use crucible_daemon::{
     DirectoryCampaignTransferJournal, MemoryAssignmentLedger, PausedCheckpointPhase,
     apply_single_host_campaign_gc, plan_single_host_campaign_gc,
 };
-use crucible_engine::{FormalTraceEvent, TraceChannel, VecFormalEventSink};
+use crucible_engine::{
+    CheckpointTerminalCause, ContentHash, FormalTraceEvent, NodeId, QuantumTerminalVerdict,
+    TraceChannel, VecFormalEventSink, VirtualTime,
+};
 use crucible_store::content_store::{
     DirectoryRefBackend, ObjectKind, StoreGraph, StoreGraphConfig, StoreNodeId, StoreNodeSpec,
 };
@@ -992,4 +995,410 @@ fn live_authority_ndjson_validates_against_crucible_model() -> TestResult {
     );
 
     Ok(())
+}
+
+#[cfg(target_os = "linux")]
+mod state_root_v0_conformance {
+    use super::*;
+    use crucible_daemon::{
+        STATE_ROOT_V0_DOMAIN, StateRootV0EncodedInputs, StateRootV0FailedHostIo,
+        StateRootV0JournalPosition, StateRootV0NodeServiceState, StateRootV0OpenTailEntry,
+        StateRootV0RecordedControl, StateRootV0SealedSegment, compute_state_root_v0_from_encoded,
+        state_root_v0_preimage_from_encoded,
+    };
+
+    fn hex_nibble(byte: u8) -> Result<u8, Box<dyn Error>> {
+        match byte {
+            b'0'..=b'9' => Ok(byte - b'0'),
+            b'a'..=b'f' => Ok(byte - b'a' + 10),
+            b'A'..=b'F' => Ok(byte - b'A' + 10),
+            _ => Err(format!("invalid hex byte 0x{byte:02x}").into()),
+        }
+    }
+
+    fn decode_hex(hex: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        if !hex.len().is_multiple_of(2) {
+            return Err(format!("odd-length hex string ({})", hex.len()).into());
+        }
+        let raw = hex.as_bytes();
+        let mut out = Vec::with_capacity(raw.len() / 2);
+        for pair in raw.chunks_exact(2) {
+            let hi = hex_nibble(pair[0])?;
+            let lo = hex_nibble(pair[1])?;
+            out.push((hi << 4) | lo);
+        }
+        Ok(out)
+    }
+
+    fn encode_hex(bytes: &[u8]) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for &byte in bytes {
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        out
+    }
+
+    fn parse_hash_or_zero(val: &Value, key: &str) -> Result<ContentHash, Box<dyn Error>> {
+        match val.get(key).and_then(Value::as_str) {
+            None => Ok(ContentHash { bytes: [0_u8; 32] }),
+            Some(hex) => {
+                let bytes = decode_hex(hex)?;
+                let array: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| format!("field '{key}' must be 32 bytes"))?;
+                Ok(ContentHash { bytes: array })
+            }
+        }
+    }
+
+    fn parse_opt_hash(val: &Value, key: &str) -> Result<Option<ContentHash>, Box<dyn Error>> {
+        match val.get(key).and_then(Value::as_str) {
+            None => Ok(None),
+            Some(hex) => {
+                let bytes = decode_hex(hex)?;
+                let array: [u8; 32] = bytes
+                    .try_into()
+                    .map_err(|_| format!("field '{key}' must be 32 bytes"))?;
+                Ok(Some(ContentHash { bytes: array }))
+            }
+        }
+    }
+
+    fn parse_hex_or_empty(val: &Value, key: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        match val.get(key).and_then(Value::as_str) {
+            None => Ok(Vec::new()),
+            Some(hex) => decode_hex(hex),
+        }
+    }
+
+    fn parse_bytes_or_utf8(
+        val: &Value,
+        hex_key: &str,
+        utf8_key: &str,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
+        if let Some(hex) = val.get(hex_key).and_then(Value::as_str) {
+            return decode_hex(hex);
+        }
+        if let Some(utf8) = val.get(utf8_key).and_then(Value::as_str) {
+            return Ok(utf8.as_bytes().to_vec());
+        }
+        Ok(Vec::new())
+    }
+
+    fn parse_string_list(val: &Value, key: &str) -> Result<Vec<String>, Box<dyn Error>> {
+        let Some(arr) = val.get(key).and_then(Value::as_array) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| format!("non-string entry in '{key}'"))?;
+            out.push(s.to_owned());
+        }
+        Ok(out)
+    }
+
+    fn parse_terminal_verdict(val: &Value) -> Result<QuantumTerminalVerdict, Box<dyn Error>> {
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or("missing terminal_verdict.kind")?;
+        match kind {
+            "passed" | "Passed" => Ok(QuantumTerminalVerdict::Passed),
+            "failed" | "Failed" => Ok(QuantumTerminalVerdict::Failed(parse_string_list(
+                val, "reasons",
+            )?)),
+            other => Err(format!("unknown terminal_verdict kind '{other}'").into()),
+        }
+    }
+
+    fn parse_terminal_cause(val: &Value) -> Result<CheckpointTerminalCause, Box<dyn Error>> {
+        let kind = val
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or("missing terminal_cause.kind")?;
+        match kind {
+            "passed" | "Passed" => Ok(CheckpointTerminalCause::Passed),
+            "failed" | "Failed" => Ok(CheckpointTerminalCause::Failed(parse_string_list(
+                val, "reasons",
+            )?)),
+            "budget_exhausted" | "BudgetExhausted" => Ok(CheckpointTerminalCause::BudgetExhausted),
+            "backend_crash" | "BackendCrash" => {
+                let detail = val
+                    .get("detail")
+                    .and_then(Value::as_str)
+                    .ok_or("missing terminal_cause.detail")?;
+                Ok(CheckpointTerminalCause::BackendCrash(detail.to_owned()))
+            }
+            "operator_stop" | "OperatorStop" => Ok(CheckpointTerminalCause::OperatorStop),
+            other => Err(format!("unknown terminal_cause kind '{other}'").into()),
+        }
+    }
+
+    fn parse_node_service_state(raw: &str) -> Result<StateRootV0NodeServiceState, Box<dyn Error>> {
+        match raw {
+            "running" | "Running" => Ok(StateRootV0NodeServiceState::Running),
+            "powered_off" | "PoweredOff" => Ok(StateRootV0NodeServiceState::PoweredOff),
+            "permanently_failed" | "PermanentlyFailed" => {
+                Ok(StateRootV0NodeServiceState::PermanentlyFailed)
+            }
+            other => Err(format!("unknown node service state '{other}'").into()),
+        }
+    }
+
+    fn parse_journal_position(val: &Value) -> Result<StateRootV0JournalPosition, Box<dyn Error>> {
+        let mut sealed_segments = Vec::new();
+        if let Some(arr) = val.get("sealed_segments").and_then(Value::as_array) {
+            for seg in arr {
+                let id_digest = parse_hash_or_zero(seg, "id_digest_hex")?.bytes;
+                sealed_segments.push(StateRootV0SealedSegment {
+                    id_digest,
+                    first_sequence: seg
+                        .get("first_sequence")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    entry_count: seg.get("entry_count").and_then(Value::as_u64).unwrap_or(0),
+                    encoded_bytes: seg
+                        .get("encoded_bytes")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                });
+            }
+        }
+        let mut open_tail = Vec::new();
+        if let Some(arr) = val.get("open_tail").and_then(Value::as_array) {
+            for entry in arr {
+                open_tail.push(StateRootV0OpenTailEntry {
+                    sequence: entry.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+                    content_hash: parse_hash_or_zero(entry, "content_hash_hex")?,
+                });
+            }
+        }
+
+        Ok(StateRootV0JournalPosition {
+            base_sequence: val
+                .get("base_sequence")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            entry_count: val.get("entry_count").and_then(Value::as_u64).unwrap_or(0),
+            entry_prefix_digest: parse_hash_or_zero(val, "entry_prefix_digest_hex")?,
+            causal_count: val.get("causal_count").and_then(Value::as_u64).unwrap_or(0),
+            causal_prefix_digest: parse_hash_or_zero(val, "causal_prefix_digest_hex")?,
+            segment_chain_digest: parse_hash_or_zero(val, "segment_chain_digest_hex")?,
+            offset_events: val
+                .get("offset_events")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            offset_bytes: val.get("offset_bytes").and_then(Value::as_u64).unwrap_or(0),
+            offset_prefix: parse_hash_or_zero(val, "offset_prefix_hex")?,
+            sealed_segments,
+            open_tail,
+        })
+    }
+
+    #[test]
+    fn state_root_v0_vectors_match_rust_compute_state_root_v0_byte_for_byte() -> TestResult {
+        let vectors = load_vectors("state-root-diff-run.json")?;
+        let mut replayed = 0usize;
+
+        for case in &vectors {
+            let name = case["name"].as_str().ok_or("missing vector name")?;
+            let input = &case["input"];
+            let expected = &case["expected"];
+
+            if input.get("mode").and_then(Value::as_str) != Some("state_root_v0") {
+                continue;
+            }
+
+            let configuration_id = parse_hash_or_zero(input, "configuration_id_hex")?;
+            let scheduler_bytes = parse_hex_or_empty(input, "scheduler_bytes_hex")?;
+            let journal_position = match input.get("journal_position") {
+                Some(jp) if !jp.is_null() => parse_journal_position(jp)?,
+                _ => StateRootV0JournalPosition::default(),
+            };
+            let trigger_state_bytes = parse_hex_or_empty(input, "trigger_state_bytes_hex")?;
+            let assertion_bytes = parse_hex_or_empty(input, "assertion_bytes_hex")?;
+            let terminal_verdict = match input.get("terminal_verdict") {
+                Some(v) if !v.is_null() => Some(parse_terminal_verdict(v)?),
+                _ => None,
+            };
+            let terminal_cause = match input.get("terminal_cause") {
+                Some(c) if !c.is_null() => Some(parse_terminal_cause(c)?),
+                _ => None,
+            };
+            let initial_lifecycle_observations_pending = input
+                .get("initial_lifecycle_observations_pending")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let mut node_service_states = BTreeMap::new();
+            if let Some(arr) = input.get("node_service_states").and_then(Value::as_array) {
+                for item in arr {
+                    let node = item
+                        .get("node")
+                        .and_then(Value::as_str)
+                        .ok_or("missing node_service_states.node")?;
+                    let state = item
+                        .get("state")
+                        .and_then(Value::as_str)
+                        .ok_or("missing node_service_states.state")?;
+                    node_service_states.insert(
+                        NodeId {
+                            name: node.to_owned(),
+                        },
+                        parse_node_service_state(state)?,
+                    );
+                }
+            }
+
+            let mut failed_host_io = BTreeMap::new();
+            if let Some(arr) = input.get("failed_host_io").and_then(Value::as_array) {
+                for item in arr {
+                    let node = item
+                        .get("node")
+                        .and_then(Value::as_str)
+                        .ok_or("missing failed_host_io.node")?;
+                    failed_host_io.insert(
+                        NodeId {
+                            name: node.to_owned(),
+                        },
+                        StateRootV0FailedHostIo {
+                            host_io_canonical_id: parse_hash_or_zero(
+                                item,
+                                "host_io_canonical_id_hex",
+                            )?,
+                            fingerprint_at_ticks: item
+                                .get("fingerprint_at_ticks")
+                                .and_then(Value::as_u64)
+                                .unwrap_or(0),
+                            fingerprint_hash: parse_hash_or_zero(item, "fingerprint_hash_hex")?,
+                        },
+                    );
+                }
+            }
+
+            let mut selectable_catalog_plans = BTreeMap::new();
+            if let Some(arr) = input
+                .get("selectable_catalog_plans")
+                .and_then(Value::as_array)
+            {
+                for item in arr {
+                    let node = item
+                        .get("node")
+                        .and_then(Value::as_str)
+                        .ok_or("missing selectable_catalog_plans.node")?;
+                    selectable_catalog_plans.insert(
+                        NodeId {
+                            name: node.to_owned(),
+                        },
+                        parse_hex_or_empty(item, "encoded_bytes_hex")?,
+                    );
+                }
+            }
+
+            let fault_checkpoint_id = parse_opt_hash(input, "fault_checkpoint_id_hex")?;
+
+            let mut recorded_controls = Vec::new();
+            if let Some(arr) = input.get("recorded_controls").and_then(Value::as_array) {
+                for item in arr {
+                    let mut node_times = BTreeMap::new();
+                    if let Some(times) = item.get("node_times").and_then(Value::as_array) {
+                        for entry in times {
+                            let node = entry
+                                .get("node")
+                                .and_then(Value::as_str)
+                                .ok_or("missing recorded_controls.node_times.node")?;
+                            let ticks = entry.get("ticks").and_then(Value::as_u64).unwrap_or(0);
+                            node_times.insert(
+                                NodeId {
+                                    name: node.to_owned(),
+                                },
+                                VirtualTime { ticks },
+                            );
+                        }
+                    }
+                    recorded_controls.push(StateRootV0RecordedControl {
+                        configuration_id: parse_hash_or_zero(item, "configuration_id_hex")?,
+                        node_times,
+                        control_json_bytes: parse_bytes_or_utf8(
+                            item,
+                            "control_json_hex",
+                            "control_json_utf8",
+                        )?,
+                    });
+                }
+            }
+
+            let encoded_inputs = StateRootV0EncodedInputs {
+                configuration_id,
+                scheduler_bytes: &scheduler_bytes,
+                journal_position: &journal_position,
+                trigger_state_bytes: &trigger_state_bytes,
+                assertion_bytes: &assertion_bytes,
+                terminal_verdict: terminal_verdict.as_ref(),
+                terminal_cause: terminal_cause.as_ref(),
+                initial_lifecycle_observations_pending,
+                node_service_states: &node_service_states,
+                failed_host_io: &failed_host_io,
+                selectable_catalog_plans: &selectable_catalog_plans,
+                fault_checkpoint_id,
+                recorded_controls: &recorded_controls,
+            };
+
+            let preimage = state_root_v0_preimage_from_encoded(&encoded_inputs);
+            let root = compute_state_root_v0_from_encoded(&encoded_inputs);
+
+            let exp_domain_len = expected["domain_len"]
+                .as_u64()
+                .ok_or("missing expected.domain_len")?;
+            let exp_preimage_len = expected["preimage_len"]
+                .as_u64()
+                .ok_or("missing expected.preimage_len")?;
+            let exp_root_hex = expected["state_root_v0_hex"]
+                .as_str()
+                .ok_or("missing expected.state_root_v0_hex")?;
+            let exp_root_bytes: [u8; 32] = decode_hex(exp_root_hex)?
+                .try_into()
+                .map_err(|_| "expected state_root_v0_hex must be 32 bytes")?;
+
+            assert_eq!(
+                u64::try_from(STATE_ROOT_V0_DOMAIN.len())?,
+                exp_domain_len,
+                "vector {name} domain_len mismatch"
+            );
+            assert_eq!(
+                u64::try_from(preimage.len())?,
+                exp_preimage_len,
+                "vector {name} preimage_len mismatch"
+            );
+            if let Some(exp_preimage_hex) = expected.get("preimage_hex").and_then(Value::as_str) {
+                assert_eq!(
+                    encode_hex(&preimage),
+                    exp_preimage_hex,
+                    "vector {name} preimage_hex mismatch"
+                );
+            }
+            assert_eq!(
+                root.as_bytes(),
+                &exp_root_bytes,
+                "vector {name} 32-byte BLAKE3 StateRootV0 mismatch"
+            );
+            assert_eq!(
+                root.to_hex(),
+                exp_root_hex,
+                "vector {name} state_root_v0_hex mismatch"
+            );
+
+            replayed += 1;
+        }
+
+        assert_eq!(
+            replayed, 5,
+            "expected all 5 state_root_v0 vectors in state-root-diff-run.json"
+        );
+        Ok(())
+    }
 }

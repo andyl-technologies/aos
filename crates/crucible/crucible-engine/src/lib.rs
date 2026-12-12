@@ -15,6 +15,8 @@
 //! [`example_corpus`] owns the built-in worked-example scenario corpus,
 //! [`formal_trace`] owns pure formal-trace channels, capability negotiation,
 //! and zero-perturbation observer sinks,
+//! [`guest_tape`] owns pure, panic-isolated `crucible.guest-tape.v1`
+//! recording for differential formal verification,
 //! [`node_time`] owns backend-counter to scheduler-time rebasing,
 //! [`backend`] owns the VM backend boundary, [`event_catalog`] owns the versioned
 //! event-kind catalog, [`scheduler`] owns the quantum-loop boundary, [`trigger`]
@@ -36,6 +38,7 @@ pub mod event_catalog;
 pub mod exact_checkpoint;
 pub mod example_corpus;
 pub mod formal_trace;
+pub mod guest_tape;
 mod local_backend;
 pub mod model;
 pub mod node_contract;
@@ -106,6 +109,12 @@ pub use formal_trace::{
     FormalSinkSlot, FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink,
     OracleEncoding, OracleGuidance, OracleHelloCapabilities, ParseTraceNameError, TraceChannel,
     TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
+};
+pub use guest_tape::{
+    GUEST_TAPE_SCHEMA_VERSION, GuestTape, GuestTapeEdgeInit, GuestTapeError, GuestTapeEventRecord,
+    GuestTapeExpectedCheckpoint, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNodeInit,
+    GuestTapePhysicalStop, GuestTapeRecorder, GuestTapeSink, GuestTapeSlot, GuestTapeStepRecord,
+    GuestTapeTxFrame, NoopGuestTapeSink, VecGuestTapeSink,
 };
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;

@@ -218,6 +218,7 @@ impl SingleScheduler {
             last_advance: None,
             last_topology_recompute: false,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
+            guest_tape_slot: crate::guest_tape::GuestTapeSlot::none(),
         };
         Ok(scheduler)
     }
@@ -236,6 +237,91 @@ impl SingleScheduler {
         self.event_log
             .set_formal_sink(sink.as_ref().map(Arc::clone));
         self.formal_sink.set(sink);
+    }
+
+    /// Attaches a zero-perturbation [`GuestTapeSink`](crate::guest_tape::GuestTapeSink)
+    /// observer to this scheduler.
+    #[must_use]
+    pub fn with_guest_tape_sink(mut self, sink: Arc<dyn crate::guest_tape::GuestTapeSink>) -> Self {
+        self.set_guest_tape_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the zero-perturbation
+    /// [`GuestTapeSink`](crate::guest_tape::GuestTapeSink) attached to this scheduler.
+    pub fn set_guest_tape_sink(&mut self, sink: Option<Arc<dyn crate::guest_tape::GuestTapeSink>>) {
+        self.guest_tape_slot.set(sink);
+    }
+
+    /// Builds a [`GuestTapeHeader`](crate::guest_tape::GuestTapeHeader) capturing
+    /// this scheduler's current seed, nodes, lookahead edges, and modeled links.
+    #[must_use]
+    pub fn guest_tape_header(
+        &self,
+        scenario_name: impl Into<String>,
+    ) -> crate::guest_tape::GuestTapeHeader {
+        let ticks_per_instruction = NodeCounter { ticks: 1 }.to_virtual().ticks;
+        let nodes = self
+            .nodes
+            .iter()
+            .map(|runtime| crate::guest_tape::GuestTapeNodeInit {
+                node_id: runtime.id.node.name.clone(),
+                initial_icount: runtime.counter.ticks,
+                ticks_per_instruction,
+            })
+            .collect();
+        let edges = self
+            .effective_topology
+            .edges
+            .iter()
+            .map(|edge| crate::guest_tape::GuestTapeEdgeInit {
+                from_node: edge.from.node.name.clone(),
+                to_node: edge.to.node.name.clone(),
+                min_latency_ticks: edge.minimum_latency.ticks,
+            })
+            .collect();
+        let links = self
+            .world_network_links
+            .values()
+            .map(|runtime| crate::guest_tape::GuestTapeLinkInit {
+                link_id: runtime.canonical_id.name.clone(),
+                src_node: runtime.source().name.clone(),
+                dst_node: runtime.target().name.clone(),
+                base_latency_ticks: runtime.link.base_latency_ticks(),
+            })
+            .collect();
+
+        crate::guest_tape::GuestTapeHeader {
+            scenario_name: scenario_name.into(),
+            root_seed: self.decision_seed.decision_rng_root_seed(),
+            nodes,
+            edges,
+            links,
+        }
+    }
+
+    /// Snapshots the scheduler's current canonical `EventLog` and `RunJournal`
+    /// digests as a final [`GuestTapeExpectedCheckpoint`](crate::guest_tape::GuestTapeExpectedCheckpoint).
+    #[must_use]
+    pub fn guest_tape_expected_final(&self) -> crate::guest_tape::GuestTapeExpectedCheckpoint {
+        crate::guest_tape::GuestTapeExpectedCheckpoint {
+            offset_prefix_hex: self.event_log.offset_prefix().to_hex(),
+            entry_prefix_digest_hex: self.event_log.entry_prefix_digest().digest().to_hex(),
+            causal_prefix_digest_hex: self.event_log.causal_prefix_digest().digest().to_hex(),
+            elogseg_hex: None,
+            segment_chain_digest_hex: Some(self.event_log.segment_chain_digest().digest().to_hex()),
+            state_root_v0_hex: None,
+        }
+    }
+
+    /// Records one committed guest-boundary step to the attached guest-tape
+    /// observer without perturbing simulation state or propagating panics.
+    #[inline]
+    pub(super) fn record_guest_tape_step(
+        &self,
+        make: impl FnOnce() -> crate::guest_tape::GuestTapeStepRecord,
+    ) {
+        self.guest_tape_slot.record_step(make);
     }
 
     /// Emits a channel-gated scheduler formal trace event without perturbing
