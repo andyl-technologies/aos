@@ -76,13 +76,13 @@ pub(super) fn commit_stage(
         disk.hash_size,
         &disk.verity_sha256,
     )?;
-    successful(
-        Command::new(&tools.veritysetup)
-            .arg("verify")
-            .arg(destination)
-            .arg(hash_destination)
-            .arg(&disk.root_hash),
-    )?;
+    let mut verify = Command::new(&tools.veritysetup);
+    verify
+        .arg("verify")
+        .arg(destination)
+        .arg(hash_destination)
+        .arg(&disk.root_hash);
+    successful(verify)?;
     let source = candidate_path(request.generation)?;
     publish_candidate(
         Path::new(IMAGE_PROFILE),

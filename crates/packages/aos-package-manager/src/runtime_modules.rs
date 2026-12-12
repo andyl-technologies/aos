@@ -220,7 +220,7 @@ pub fn snapshot(
         &mut command,
         None,
         64 * 1024,
-        &SnapshotImportControl,
+        &aos_activation::adapter::FixedRuntimeControl::new(60_000),
         &environment,
     )
     .context("adding runtime module snapshot to the store")?;
@@ -263,26 +263,6 @@ pub fn snapshot(
         entrypoints,
         _temporary_roots: std::sync::Arc::new(temporary_roots),
     })
-}
-
-struct SnapshotImportControl;
-
-impl aos_activation::adapter::RuntimeControl for SnapshotImportControl {
-    fn is_cancelled(&self) -> bool {
-        false
-    }
-
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-
-    fn attempt_remaining_millis(&self) -> u64 {
-        60_000
-    }
-
-    fn recovery_remaining_millis(&self) -> u64 {
-        60_000
-    }
 }
 
 fn copy_directory(

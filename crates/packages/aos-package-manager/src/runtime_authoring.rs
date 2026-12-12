@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, ensure};
 
 use crate::profile::Profile;
-use aos_deployment::input::ImportControl;
+use aos_activation::adapter::FixedRuntimeControl;
 use aos_deployment::retention::ArtifactAdmission as _;
 use aos_deployment::source_views::SourceViews;
 
@@ -162,7 +162,7 @@ fn stage_generation(
                 &nix_store,
                 [root.as_path()],
                 directory.path(),
-                &ImportControl(&cancellation),
+                &FixedRuntimeControl::new(60_000).with_cancellation(&cancellation),
             )?;
             ensure!(
                 views.nar_hash(&root)? == evidence.nar_hash.to_string(),

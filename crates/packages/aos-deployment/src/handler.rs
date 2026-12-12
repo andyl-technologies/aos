@@ -20,7 +20,7 @@ use anyhow::{Context, Result, bail};
 use aos_activation::activation::{
     Action, ActivationAdapter, BoundaryEvent, BoundaryObserver, Invocation, Observation,
 };
-use aos_activation::adapter::{CancellationToken, RuntimeControl};
+use aos_activation::adapter::{CancellationToken, FixedRuntimeControl};
 use aos_core::limits::{BoundedWriter, JsonLimits};
 use aos_module_format::graph::{Effect, Handler};
 use serde::Deserialize;
@@ -133,10 +133,8 @@ impl<A: HandlerArtifacts> ProcessAdapter<A> {
         let input = serde_json::to_vec(invocation)?;
         let mut command = Command::new(executable);
         command.arg(operation);
-        let budget = InvocationBudget {
-            cancellation,
-            timeout_ms: invocation.effect.timeout_ms,
-        };
+        let budget =
+            FixedRuntimeControl::new(invocation.effect.timeout_ms).with_cancellation(cancellation);
         let handler_context = || {
             format!(
                 "{operation} handler {executable} for effect {:?}",
@@ -226,29 +224,6 @@ enum Observed {
     Absent,
     RetrySafe,
     Indeterminate,
-}
-
-struct InvocationBudget<'a> {
-    cancellation: &'a CancellationToken,
-    timeout_ms: u64,
-}
-
-impl RuntimeControl for InvocationBudget<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.cancellation.is_cancelled()
-    }
-
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-
-    fn attempt_remaining_millis(&self) -> u64 {
-        self.timeout_ms
-    }
-
-    fn recovery_remaining_millis(&self) -> u64 {
-        self.timeout_ms
-    }
 }
 
 #[cfg(test)]

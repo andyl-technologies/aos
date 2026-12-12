@@ -12,7 +12,7 @@ use std::process::Command;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, ensure};
-use aos_activation::adapter::{CancellationToken, RuntimeControl};
+use aos_activation::adapter::{CancellationToken, FixedRuntimeControl};
 use aos_cli_ui::output::Printer;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,10 +22,15 @@ use aos_package_manager::download::{
     resolve_mirror_chain, split_mirror_chain,
 };
 use aos_package_manager::resolve::ResolvedClosure;
-use aos_package_manager::types::{BootProviderState, ImageGeneration, ModuleLibraryIdentity};
+use aos_package_manager::types::{
+    BootProviderState, ImageGeneration, ImageGenerationState, ModuleLibraryIdentity,
+};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::{RegistrySet, store_path_hash};
-use aos_registry_format::consumer::ImageDelivery;
+use aos_registry_format::consumer::{
+    ImageArtifactContractDocumentReference, ImageDelivery, ImageStoreReference, PackageMeta,
+    SysrootImageEntry,
+};
 
 use super::{
     IMAGE_PROFILE_DIR, IMAGE_STATE_FILE, load_image_generation_state_pub, read_toplevel_meta,
@@ -33,6 +38,8 @@ use super::{
 };
 
 const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
+const MAX_CONTRACT_BYTES: usize = 1024 * 1024;
+const STAGE_TIMEOUT_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Serialize)]
 struct StageRequest<'a> {
@@ -80,6 +87,47 @@ struct StageReceipt {
     boot_provider_state: BootProviderState,
 }
 
+struct ValidatedStageInputs<'a> {
+    raw: &'a SysrootImageEntry,
+    document: &'a ImageArtifactContractDocumentReference,
+    artifacts: &'a ImageStoreReference,
+    mirror: Vec<String>,
+}
+
+struct BlockingStageRequest {
+    config: ApmConfig,
+    package: PackageMeta,
+    registry_name: String,
+    raw: SysrootImageEntry,
+    document: ImageArtifactContractDocumentReference,
+    artifacts_store_path: String,
+    created_at: String,
+    qualified: bool,
+    cancellation: CancellationToken,
+    printer: Printer,
+}
+
+struct RunningStageConfig {
+    executable: String,
+    initrd_state_directory: PathBuf,
+    initrd_storage_root: PathBuf,
+}
+
+struct StageArtifacts<'a> {
+    source: &'a Path,
+    metadata: &'a Path,
+    artifacts: &'a Path,
+    delivery: &'a ImageDelivery,
+}
+
+struct StageContext<'a> {
+    profile: &'a Path,
+    running: &'a ImageGeneration,
+    running_config: &'a RunningStageConfig,
+    artifacts: &'a StageArtifacts<'a>,
+    cancellation: &'a CancellationToken,
+}
+
 /// Authenticates, physically stages, and durably indexes a candidate image.
 ///
 /// Boot selection and rollout admission remain separate operations. An
@@ -103,6 +151,39 @@ pub(crate) async fn stage_candidate(
     printer: &Printer,
 ) -> Result<ImageGeneration> {
     ensure!(!cancellation.is_cancelled(), "image preparation cancelled");
+    let inputs = validate_staging_inputs(config, registries, closure)?;
+    import_candidate_artifacts(config, registries, closure, &inputs, printer).await?;
+
+    // Imports finish before cancellation is honored: their shared downloader
+    // owns spawned transfers and store children. Dropping that outer future
+    // would detach them. No physical write occurs past this checkpoint.
+    ensure!(
+        !cancellation.is_cancelled(),
+        "image preparation cancelled after immutable imports"
+    );
+
+    let request = BlockingStageRequest {
+        config: config.clone(),
+        package: closure.root.clone(),
+        registry_name: closure.registry_name.clone(),
+        raw: inputs.raw.clone(),
+        document: inputs.document.clone(),
+        artifacts_store_path: inputs.artifacts.store_path.clone(),
+        created_at: created_at.to_owned(),
+        qualified,
+        cancellation: cancellation.clone(),
+        printer: printer.clone(),
+    };
+    tokio::task::spawn_blocking(move || stage_candidate_blocking(request))
+        .await
+        .context("candidate staging worker panicked")?
+}
+
+fn validate_staging_inputs<'a>(
+    config: &ApmConfig,
+    registries: &RegistrySet,
+    closure: &'a ResolvedClosure,
+) -> Result<ValidatedStageInputs<'a>> {
     let package = &closure.root;
     ensure!(package.sysroot, "candidate package is not a sysroot");
     let raw = package
@@ -130,67 +211,132 @@ pub(crate) async fn stage_candidate(
         .map(|(entry, _)| entry)
         .context("candidate registry has no configured mirror")?;
     let mirror = resolve_mirror_chain(&config.scope.registries_path(), registry_config);
-
-    import_toplevel(config, registries, closure, &mirror, printer).await?;
-    import_exact(
-        config,
-        registries,
-        &closure.registry_name,
-        &mirror,
-        ExactImportArtifact {
-            store_path: &raw.store_path,
-            nar_hash: &raw.nar_hash,
-            nar_size: raw.nar_size,
-        },
-        printer,
-    )
-    .await?;
     let document = &raw.delivery.artifact_contract.document;
-    import_exact(
-        config,
-        registries,
-        &closure.registry_name,
-        &mirror,
-        ExactImportArtifact {
-            store_path: &document.store_path,
-            nar_hash: &document.nar_hash,
-            nar_size: document.nar_size,
-        },
-        printer,
-    )
-    .await?;
     let artifacts = raw
         .delivery
         .artifact_contract
         .artifacts
         .as_ref()
         .context("candidate delivery has no retained artifact set")?;
-    import_exact(
-        config,
-        registries,
-        &closure.registry_name,
-        &mirror,
+
+    Ok(ValidatedStageInputs {
+        raw,
+        document,
+        artifacts,
+        mirror,
+    })
+}
+
+async fn import_candidate_artifacts(
+    config: &ApmConfig,
+    registries: &RegistrySet,
+    closure: &ResolvedClosure,
+    inputs: &ValidatedStageInputs<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    import_toplevel(config, registries, closure, &inputs.mirror, printer).await?;
+    let exact_artifacts = [
         ExactImportArtifact {
-            store_path: &artifacts.store_path,
-            nar_hash: &artifacts.nar_hash,
-            nar_size: artifacts.nar_size,
+            store_path: &inputs.raw.store_path,
+            nar_hash: &inputs.raw.nar_hash,
+            nar_size: inputs.raw.nar_size,
         },
-        printer,
-    )
-    .await?;
-    // Imports finish before cancellation is honored: their shared downloader
-    // owns spawned transfers and store children. Dropping that outer future
-    // would detach them. No physical write occurs past this checkpoint.
-    ensure!(
-        !cancellation.is_cancelled(),
-        "image preparation cancelled after immutable imports"
-    );
-    let source = exact_file(&raw.store_path, &raw.delivery.filename)?;
-    verify_file(&source, raw.delivery.byte_size, &raw.delivery.sha256)?;
-    let metadata = exact_file(&document.store_path, &document.filename)?;
-    verify_file(&metadata, document.byte_size, &document.sha256)?;
+        ExactImportArtifact {
+            store_path: &inputs.document.store_path,
+            nar_hash: &inputs.document.nar_hash,
+            nar_size: inputs.document.nar_size,
+        },
+        ExactImportArtifact {
+            store_path: &inputs.artifacts.store_path,
+            nar_hash: &inputs.artifacts.nar_hash,
+            nar_size: inputs.artifacts.nar_size,
+        },
+    ];
+    for artifact in exact_artifacts {
+        import_exact(
+            config,
+            registries,
+            &closure.registry_name,
+            &inputs.mirror,
+            artifact,
+            printer,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+fn stage_candidate_blocking(request: BlockingStageRequest) -> Result<ImageGeneration> {
+    let source = exact_file(&request.raw.store_path, &request.raw.delivery.filename)?;
+    verify_file(
+        &source,
+        request.raw.delivery.byte_size,
+        &request.raw.delivery.sha256,
+    )?;
+    let metadata = exact_file(&request.document.store_path, &request.document.filename)?;
+    verify_file(
+        &metadata,
+        request.document.byte_size,
+        &request.document.sha256,
+    )?;
 
     let profile = Path::new(IMAGE_PROFILE_DIR);
+    let lock = acquire_staging_lock(profile)?;
+    let running = running_image_generation()?;
+    let mut state = load_image_generation_state_pub(profile)?;
+    ensure_staging_available(&state)?;
+
+    let candidate = prepare_candidate_generation(
+        &request.package,
+        &request.registry_name,
+        &request.created_at,
+        request.qualified,
+        &running,
+        &state,
+    )?;
+    let running_config = read_running_stage_config(&running)?;
+
+    let intent_path = profile.join("candidate-stage.json");
+    let intent = StageIntent {
+        schema: "aos.image-candidate-stage-intent".into(),
+        generation: candidate.number,
+        toplevel: candidate.toplevel.clone(),
+        source_sha256: request.raw.delivery.sha256.clone(),
+        stage_executable: running_config.executable.clone(),
+    };
+    if let Some(existing) =
+        check_existing_intent_or_reusable(&state, &candidate, &intent_path, &intent)?
+    {
+        return Ok(existing);
+    }
+
+    let stage_artifacts = StageArtifacts {
+        source: &source,
+        metadata: &metadata,
+        artifacts: Path::new(&request.artifacts_store_path),
+        delivery: &request.raw.delivery,
+    };
+    let context = StageContext {
+        profile,
+        running: &running,
+        running_config: &running_config,
+        artifacts: &stage_artifacts,
+        cancellation: &request.cancellation,
+    };
+    let _lock = run_preflight_and_retirement(
+        &request.config,
+        lock,
+        &mut state,
+        &candidate,
+        &context,
+        &request.printer,
+    )?;
+    publish_or_verify_intent(&intent_path, &intent)?;
+
+    execute_physical_stage_and_admit(&mut state, candidate, &context, &intent_path)
+}
+
+fn acquire_staging_lock(profile: &Path) -> Result<aos_fs::FileLock> {
     let lock_file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -199,11 +345,18 @@ pub(crate) async fn stage_candidate(
         .mode(0o600)
         .custom_flags(libc::O_NOFOLLOW)
         .open(profile.join("candidate-stage.lock"))?;
-    let lock = aos_fs::FileLock::try_lock_exclusive(lock_file)
-        .context("another candidate staging operation is active")?;
-    let running = running_image_generation()?;
-    let mut state = load_image_generation_state_pub(profile)?;
-    ensure_staging_available(&state)?;
+    aos_fs::FileLock::try_lock_exclusive(lock_file)
+        .context("another candidate staging operation is active")
+}
+
+fn prepare_candidate_generation(
+    package: &PackageMeta,
+    registry_name: &str,
+    created_at: &str,
+    qualified: bool,
+    running: &ImageGeneration,
+    state: &ImageGenerationState,
+) -> Result<ImageGeneration> {
     let number = state
         .generations
         .iter()
@@ -212,7 +365,7 @@ pub(crate) async fn stage_candidate(
         .unwrap_or(0)
         .checked_add(1)
         .context("image generation number overflow")?;
-    let mut candidate = candidate_identity(package, &closure.registry_name, number, created_at)?;
+    let candidate = candidate_identity(package, registry_name, number, created_at)?;
     ensure!(
         candidate.state_version == running.state_version && !candidate.state_version.is_empty(),
         "candidate and running image have incompatible state formats"
@@ -224,6 +377,7 @@ pub(crate) async fn stage_candidate(
     let mut validation = state.clone();
     validation.generations.push(candidate.clone());
     validation.validate()?;
+
     let (library_hash, library_size) =
         aos_deployment::store::verification::dump_store_path_identity(
             &candidate.module_library.store_path,
@@ -235,9 +389,12 @@ pub(crate) async fn stage_candidate(
         "candidate realized native module library differs from its immutable NAR identity"
     );
     if qualified {
-        let contract: serde_json::Value = serde_json::from_slice(&std::fs::read(
-            Path::new(&candidate.boot_artifact_contract).join("contract.json"),
-        )?)?;
+        let contract_bytes = aos_fs::read_regular(
+            &Path::new(&candidate.boot_artifact_contract).join("contract.json"),
+            aos_fs::RegularReadOptions::follow(MAX_CONTRACT_BYTES),
+        )
+        .context("reading candidate boot artifact contract")?;
+        let contract: serde_json::Value = serde_json::from_slice(&contract_bytes)?;
         ensure!(
             contract
                 .get("health-executable")
@@ -246,138 +403,174 @@ pub(crate) async fn stage_candidate(
             "qualified reboot requires explicit candidate site health before staging"
         );
     }
-    let executable = read_toplevel_meta(Path::new(&running.toplevel), "image-stage-executable")?;
+    Ok(candidate)
+}
+
+fn read_running_stage_config(running: &ImageGeneration) -> Result<RunningStageConfig> {
+    let running_root = Path::new(&running.toplevel);
+    let executable = read_toplevel_meta(running_root, "image-stage-executable")?;
     validate_executable(&executable)?;
-    let initrd_state_directory = PathBuf::from(read_toplevel_meta(
-        Path::new(&running.toplevel),
-        "initrd-state-directory",
-    )?);
+
+    let initrd_state_directory =
+        PathBuf::from(read_toplevel_meta(running_root, "initrd-state-directory")?);
     ensure!(
         initrd_state_directory.is_absolute(),
         "running image initrd state directory must be absolute"
     );
-    let initrd_storage_root = PathBuf::from(read_toplevel_meta(
-        Path::new(&running.toplevel),
-        "initrd-storage-root",
-    )?);
+    let initrd_storage_root =
+        PathBuf::from(read_toplevel_meta(running_root, "initrd-storage-root")?);
     ensure!(
         initrd_storage_root.is_absolute(),
         "running image initrd storage root must be absolute"
     );
-    let intent_path = profile.join("candidate-stage.json");
-    let intent = StageIntent {
-        schema: "aos.image-candidate-stage-intent".into(),
-        generation: number,
-        toplevel: candidate.toplevel.clone(),
-        source_sha256: raw.delivery.sha256.clone(),
-        stage_executable: executable.clone(),
-    };
-    match std::fs::read(&intent_path) {
-        Ok(bytes) => {
+
+    Ok(RunningStageConfig {
+        executable,
+        initrd_state_directory,
+        initrd_storage_root,
+    })
+}
+
+fn check_existing_intent_or_reusable(
+    state: &ImageGenerationState,
+    candidate: &ImageGeneration,
+    intent_path: &Path,
+    intent: &StageIntent,
+) -> Result<Option<ImageGeneration>> {
+    match aos_fs::read_regular_optional(
+        intent_path,
+        aos_fs::RegularReadOptions::nofollow(MAX_RECEIPT_BYTES as usize),
+    )? {
+        Some(bytes) => {
             let pending: StageIntent = serde_json::from_slice(&bytes)?;
-            if let Some(committed) = recover_committed(&state, &candidate, &pending, &intent)? {
-                super::remove_file_durable(&intent_path)?;
-                return Ok(committed);
+            if let Some(committed) = recover_committed(state, candidate, &pending, intent)? {
+                super::remove_file_durable(intent_path)?;
+                return Ok(Some(committed));
             }
             ensure!(
-                pending == intent,
+                pending == *intent,
                 "an interrupted staging intent names another image; reconcile it before staging"
             );
+            Ok(None)
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            if let Some(indexed) = reusable_candidate(&state, &candidate)? {
-                return Ok(indexed);
-            }
-        }
-        Err(error) => return Err(error.into()),
+        None => reusable_candidate(state, candidate),
     }
+}
+
+fn run_preflight_and_retirement(
+    config: &ApmConfig,
+    lock: aos_fs::FileLock,
+    state: &mut ImageGenerationState,
+    candidate: &ImageGeneration,
+    context: &StageContext<'_>,
+    printer: &Printer,
+) -> Result<aos_fs::FileLock> {
     let preflight: StagePreflight = run_stage(
-        &executable,
+        &context.running_config.executable,
         &StageRequest {
             schema: "aos.image-candidate-stage",
             action: "preflight",
-            generation: number,
-            source: &source,
-            metadata: &metadata,
-            artifacts: Path::new(&artifacts.store_path),
-            delivery: &raw.delivery,
-            candidate: &candidate,
-            running: &running,
+            generation: candidate.number,
+            source: context.artifacts.source,
+            metadata: context.artifacts.metadata,
+            artifacts: context.artifacts.artifacts,
+            delivery: context.artifacts.delivery,
+            candidate,
+            running: context.running,
             retained_generations: &state.generations,
             retained_store_roots: &[],
-            initrd_state_directory: &initrd_state_directory,
-            initrd_storage_root: &initrd_storage_root,
+            initrd_state_directory: &context.running_config.initrd_state_directory,
+            initrd_storage_root: &context.running_config.initrd_storage_root,
             retained_initrd_store_roots: &[],
         },
-        cancellation,
+        context.cancellation,
     )?;
     ensure!(
-        preflight.schema == "aos.image-candidate-stage-preflight" && preflight.generation == number,
+        preflight.schema == "aos.image-candidate-stage-preflight"
+            && preflight.generation == candidate.number,
         "staging preflight names another candidate"
     );
-    let _lock = if preflight.retirement_required {
-        // The admitted retirement handler takes the same lock. Revalidate all
-        // staging authority after it returns, before publishing a write intent.
-        let lock_file = lock.unlock()?;
-        ensure!(
-            super::image_rollout::retire_expired_image_lease(config, printer)?,
-            "occupied inactive slot has no authenticated lease eligible for retirement"
-        );
-        let relocked = aos_fs::FileLock::try_lock_exclusive(lock_file)
-            .context("another image operation started during admitted retirement")?;
-        let refreshed = load_image_generation_state_pub(profile)?;
-        validate_refreshed_authority(&running, &state, &refreshed, number)?;
-        let actual_running = running_image_generation()?;
-        ensure!(
-            native_image_identity(&actual_running)? == native_image_identity(&running)?
-                && actual_running.number == running.number,
-            "running immutable image changed during retirement"
-        );
-        state = refreshed;
-        relocked
-    } else {
-        lock
-    };
-    match std::fs::read(&intent_path) {
-        Ok(bytes) => ensure!(
-            serde_json::from_slice::<StageIntent>(&bytes)? == intent,
+
+    if !preflight.retirement_required {
+        return Ok(lock);
+    }
+
+    // The admitted retirement handler takes the same lock. Revalidate all
+    // staging authority after it returns, before publishing a write intent.
+    let lock_file = lock.unlock()?;
+    ensure!(
+        super::image_rollout::retire_expired_image_lease(config, printer)?,
+        "occupied inactive slot has no authenticated lease eligible for retirement"
+    );
+    let relocked = aos_fs::FileLock::try_lock_exclusive(lock_file)
+        .context("another image operation started during admitted retirement")?;
+    let refreshed = load_image_generation_state_pub(context.profile)?;
+    validate_refreshed_authority(context.running, state, &refreshed, candidate.number)?;
+    let actual_running = running_image_generation()?;
+    ensure!(
+        native_image_identity(&actual_running)? == native_image_identity(context.running)?
+            && actual_running.number == context.running.number,
+        "running immutable image changed during retirement"
+    );
+    *state = refreshed;
+    Ok(relocked)
+}
+
+fn publish_or_verify_intent(intent_path: &Path, intent: &StageIntent) -> Result<()> {
+    match aos_fs::read_regular_optional(
+        intent_path,
+        aos_fs::RegularReadOptions::nofollow(MAX_RECEIPT_BYTES as usize),
+    )? {
+        Some(bytes) => ensure!(
+            serde_json::from_slice::<StageIntent>(&bytes)? == *intent,
             "another candidate acquired staging authority during retirement"
         ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_atomic_durable(&intent_path, &serde_json::to_vec(&intent)?)?
-        }
-        Err(error) => return Err(error.into()),
+        None => write_atomic_durable(intent_path, &serde_json::to_vec(intent)?)?,
     }
+    Ok(())
+}
+
+fn execute_physical_stage_and_admit(
+    state: &mut ImageGenerationState,
+    mut candidate: ImageGeneration,
+    context: &StageContext<'_>,
+    intent_path: &Path,
+) -> Result<ImageGeneration> {
     // Keep native generation authority locked until the physical backend has
     // preserved every retained input and orphan handler before slot replacement.
+    let nix_store = aos_package_manager::install::native::packaged_path("AOS_NIX_STORE")?;
     let retained = aos_package_manager::deployment::retained::RetainedStoreRoots::open(
         &aos_registry_client::types::ProfileScope::System.profile_path(),
-        &aos_package_manager::install::native::packaged_path("AOS_NIX_STORE")?,
+        &nix_store,
     )?;
     let retained_initrd =
         aos_package_manager::deployment::retained::RetainedStoreRoots::open_deployment(
-            &initrd_state_directory,
-            &aos_package_manager::install::native::packaged_path("AOS_NIX_STORE")?,
+            &context.running_config.initrd_state_directory,
+            &nix_store,
         )?;
     let request = StageRequest {
         schema: "aos.image-candidate-stage",
         action: "stage",
-        generation: number,
-        source: &source,
-        metadata: &metadata,
-        artifacts: Path::new(&artifacts.store_path),
-        delivery: &raw.delivery,
+        generation: candidate.number,
+        source: context.artifacts.source,
+        metadata: context.artifacts.metadata,
+        artifacts: context.artifacts.artifacts,
+        delivery: context.artifacts.delivery,
         candidate: &candidate,
-        running: &running,
+        running: context.running,
         retained_generations: &state.generations,
         retained_store_roots: retained.roots(),
-        initrd_state_directory: &initrd_state_directory,
-        initrd_storage_root: &initrd_storage_root,
+        initrd_state_directory: &context.running_config.initrd_state_directory,
+        initrd_storage_root: &context.running_config.initrd_storage_root,
         retained_initrd_store_roots: retained_initrd.roots(),
     };
-    let receipt = run_stage(&executable, &request, cancellation)?;
-    candidate = admit_receipt(profile, &mut state, candidate, receipt)?;
-    super::remove_file_durable(&intent_path)?;
+    let receipt = run_stage(
+        &context.running_config.executable,
+        &request,
+        context.cancellation,
+    )?;
+    candidate = admit_receipt(context.profile, state, candidate, receipt)?;
+    super::remove_file_durable(intent_path)?;
     Ok(candidate)
 }
 
@@ -752,23 +945,6 @@ pub(super) fn ensure_staging_available(
     Ok(())
 }
 
-struct StageControl<'a>(&'a CancellationToken);
-
-impl RuntimeControl for StageControl<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-    fn attempt_remaining_millis(&self) -> u64 {
-        60 * 60 * 1000
-    }
-    fn recovery_remaining_millis(&self) -> u64 {
-        60 * 60 * 1000
-    }
-}
-
 fn run_stage<T: serde::de::DeserializeOwned>(
     executable: &str,
     request: &StageRequest<'_>,
@@ -779,7 +955,7 @@ fn run_stage<T: serde::de::DeserializeOwned>(
         Some(&serde_json::to_vec(request)?),
         1024 * 1024,
         MAX_RECEIPT_BYTES as usize,
-        &StageControl(cancellation),
+        &FixedRuntimeControl::new(STAGE_TIMEOUT_MS).with_cancellation(cancellation),
         &[],
     )
     .context("running cancellable physical image preparation")?;

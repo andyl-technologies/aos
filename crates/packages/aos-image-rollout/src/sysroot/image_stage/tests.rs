@@ -159,7 +159,7 @@ fn cancellation_prevents_starting_a_physical_preparation_child() {
         &mut Command::new("/nonexistent-cancelled-stage-program"),
         None,
         1024,
-        &StageControl(&token),
+        &FixedRuntimeControl::new(STAGE_TIMEOUT_MS).with_cancellation(&token),
         &[],
     )
     .err()

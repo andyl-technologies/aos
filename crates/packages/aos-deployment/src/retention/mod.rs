@@ -10,11 +10,12 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context, Result, ensure};
+use aos_activation::adapter::FixedRuntimeControl;
 use aos_core::Sha256Digest;
 use aos_module_format::graph::{Effect, Handler};
 
 use super::handler::HandlerArtifacts;
-use super::process::{FixedBudgetControl, ProcessOutput, run_bounded};
+use super::process::{ProcessOutput, run_bounded};
 use super::transaction::DeploymentStore;
 use aos_deployment_format::model::Deployment;
 
@@ -340,7 +341,7 @@ fn run_store_command(command: &mut Command) -> Result<ProcessOutput> {
         command,
         None,
         64 * 1024,
-        &FixedBudgetControl::new(60_000),
+        &FixedRuntimeControl::new(60_000),
         &environment,
     )
     .context("accessing the selected Nix store for deployment retention")

@@ -110,14 +110,16 @@ pub(super) fn validate_candidate_root(
     let mounted = scratch.join("root");
     fs::create_dir(&mounted)?;
     let options = format!("loop,ro,nodev,nosuid,noexec,offset={offset},sizelimit={size}");
-    successful(
-        Command::new(&tools.mount)
-            .args(["-t", "erofs", "-o", &options])
-            .arg(raw_image)
-            .arg(&mounted),
-    )?;
+    let mut mount = Command::new(&tools.mount);
+    mount
+        .args(["-t", "erofs", "-o", &options])
+        .arg(raw_image)
+        .arg(&mounted);
+    successful(mount)?;
     let validation = validate_candidate_metadata(&mounted, &request.candidate);
-    let unmount = successful(Command::new(&tools.umount).arg(&mounted));
+    let mut umount = Command::new(&tools.umount);
+    umount.arg(&mounted);
+    let unmount = successful(umount);
     validation?;
     unmount
 }

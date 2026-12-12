@@ -71,7 +71,7 @@ impl Deadline {
     clippy::disallowed_methods,
     reason = "monotonic deadlines bound live operations without entering deterministic state"
 )]
-fn monotonic_now() -> Instant {
+pub(crate) fn monotonic_now() -> Instant {
     Instant::now()
 }
 

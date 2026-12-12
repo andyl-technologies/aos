@@ -8,34 +8,11 @@ use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use anyhow::{Context as _, Result, ensure};
-use aos_activation::adapter::{CancellationToken, RuntimeControl};
+use aos_activation::adapter::{CancellationToken, FixedRuntimeControl};
 use aos_core::Sha256Digest;
 use aos_module_format::ABILITY_LIMITS_V1;
 
 use aos_deployment::store::temp_roots::{TemporaryRoots, fixed_path};
-
-struct ImportControl<'a> {
-    cancellation: &'a CancellationToken,
-    timeout_ms: u64,
-}
-
-impl RuntimeControl for ImportControl<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.cancellation.is_cancelled()
-    }
-
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-
-    fn attempt_remaining_millis(&self) -> u64 {
-        self.timeout_ms
-    }
-
-    fn recovery_remaining_millis(&self) -> u64 {
-        self.timeout_ms
-    }
-}
 
 /// Imports a regular bounded source file using the retained store executable.
 ///
@@ -129,10 +106,7 @@ fn import(
             usize::try_from(ABILITY_LIMITS_V1.max_document_bytes)?
                 .checked_add(4096)
                 .context("source NAR limit overflow")?,
-            &ImportControl {
-                cancellation,
-                timeout_ms,
-            },
+            &FixedRuntimeControl::new(timeout_ms).with_cancellation(cancellation),
             &environment,
         )?;
         ensure!(
@@ -164,10 +138,7 @@ fn import(
         &mut command,
         None,
         64 * 1024,
-        &ImportControl {
-            cancellation,
-            timeout_ms,
-        },
+        &FixedRuntimeControl::new(timeout_ms).with_cancellation(cancellation),
         &environment,
     )
     .context("importing retained native evaluator source")?;

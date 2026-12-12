@@ -69,36 +69,6 @@ impl Write for OperatorDiagnostics {
     }
 }
 
-/// Supplies a fixed budget for effect-free catalog and drift probes.
-pub struct FixedBudgetControl {
-    remaining_millis: u64,
-}
-
-impl FixedBudgetControl {
-    /// Creates a fixed runtime budget measured in milliseconds.
-    pub const fn new(remaining_millis: u64) -> Self {
-        Self { remaining_millis }
-    }
-}
-
-impl RuntimeControl for FixedBudgetControl {
-    fn is_cancelled(&self) -> bool {
-        false
-    }
-
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-
-    fn attempt_remaining_millis(&self) -> u64 {
-        self.remaining_millis
-    }
-
-    fn recovery_remaining_millis(&self) -> u64 {
-        self.remaining_millis
-    }
-}
-
 /// Carries the bounded output of one fully reaped helper process.
 pub struct ProcessOutput {
     /// Records the exit status after the child is fully reaped.
@@ -441,6 +411,8 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use aos_activation::adapter::FixedRuntimeControl;
+
     use super::*;
 
     const HELPER_TEST: &str = "process::tests::bounded_process_helper";
@@ -448,7 +420,7 @@ mod tests {
     #[test]
     fn bounded_handler_runs_with_usable_control() {
         let mut command = helper_command();
-        let control = FixedBudgetControl::new(2_000);
+        let control = FixedRuntimeControl::new(2_000);
 
         let output = run_bounded(&mut command, None, 16 * 1024, &control, &[])
             .expect("bounded native handler completes");
@@ -485,7 +457,7 @@ mod tests {
             sender: Some(sender),
         };
         let mut command = helper_command();
-        let control = FixedBudgetControl::new(2_000);
+        let control = FixedRuntimeControl::new(2_000);
 
         let output = run_handler(&mut command, b"", 16 * 1024, &control, &mut diagnostics)
             .expect("a full diagnostic queue cannot block the handler");
@@ -530,7 +502,7 @@ mod tests {
             "process::tests::diagnostic_process_helper",
             "--nocapture",
         ]);
-        let control = FixedBudgetControl::new(5_000);
+        let control = FixedRuntimeControl::new(5_000);
 
         let output = run_handler(
             &mut command,
