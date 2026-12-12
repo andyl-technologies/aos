@@ -44,50 +44,6 @@ behavior and not the specification's.
   `registry-oci/fence-under-lock-refused`.
 - **Kind.** correctness.
 
-### OCI-3 The planner still runs a post-traversal unreferenced_since reconciliation step
-
-- **Requires.** `unreferenced_since` is written only by the step that removes
-  a row's last root or inserts an unrooted row, and cleared by the step that
-  adds a root.
-- **Code today.** `reconcile_oci_unreferenced_since`
-  (`db/oci_gc/plan.rs:1606`) now runs *after* `traverse_oci_gc_live_graph`
-  (only when traversal completes cleanly), checks the full unified root
-  predicate, uses `COALESCE(unreferenced_since, ?)`, and skips updates if
-  `mutation_epoch` advanced. The remaining gap is that standalone planner
-  stamping still exists rather than stamping exclusively on root removal or
-  unrooted insert.
-- **Status.** confirmed.
-- **Consequence.** Live manifest children are no longer stamped early and
-  existing grace timestamps are never extended, though removing standalone
-  planner reconciliation altogether remains a design cleanup.
-- **Support.** counterexample `standalone_stamp_skips_grace`;
-  `drop_restarts_grace`, `apply_waits_for_grace`, `rooted_grace_fresh`;
-  vectors `oci-gc/standalone-stamp-skips-grace`,
-  `oci-gc/stamp-only-with-root-change-keeps-grace`.
-- **Kind.** correctness.
-
-### OCI-8 Repair plan execution is wired in native only, not in Worker
-
-- **Requires.** An untracked-object repair plan is applied under epoch
-  equality with no lock or fence held, its deletes run as jobs, and it always
-  reaches an executed or aborted state.
-- **Code today.** `OciUntrackedRepairController` (`svc/oci_gc_controller.rs`)
-  is now wired in `aos-hub-native` (`serve_cmd.rs`), with explicit
-  `abort_oci_untracked_repair_plan` (`db/oci_gc/remediation.rs:1173`) and
-  automatic stalled-plan expiration, active `oci_blob_claims` protection,
-  and GC-lock / purge-fence checks in repair worker claim and success. The
-  remaining gap is that `OciUntrackedRepairController` is wired only in
-  `aos-hub-native`, not in `aos-hub-worker`.
-- **Status.** confirmed.
-- **Consequence.** Native and hybrid deployments execute and expire repair
-  plans without deadlocking registry deletion, while Worker-only deployments
-  still lack a repair controller loop.
-- **Support.** `applying_can_execute`, `mutation_voids_plan`,
-  `untracked_is_repairable`, `repair_can_execute`, `leak_can_repair`;
-  vectors `oci-repair/plan-applied-and-executed`,
-  `registry-oci/collect-leak-after-give-up-repaired`.
-- **Kind.** lifetime.
-
 ### OCI-13 Staging objects are written before their record
 
 - **Requires.** Staging records the intent before the write, and cleans up
@@ -260,3 +216,21 @@ row of `oci_registry_purge_fences`.
   (`Reached.charged`, `Reached.charge_is_uploaded`,
   `Reached.commit_names_uploaded`,
   `registry-oci/charge-finish-commits-uploaded-bytes`).
+- **Inline epoch-guarded `unreferenced_since` stamping without standalone
+  planner reconciliation (formerly `OCI-3`, confirmed).**
+  `reconcile_oci_unreferenced_since` is removed; `collect_newly_unreferenced_oci_digests`
+  (`db/oci_gc/plan.rs:1682`) computes unreferenced digests read-only,
+  `persist_oci_gc_plan` (`:816`) stamps them atomically inside the single
+  `mutation_epoch`-guarded plan batch using `COALESCE(unreferenced_since, ?)`,
+  and `apply_oci_gc` (`:562`) stamps orphaned children inline on parent
+  manifest tombstone (`drop_restarts_grace`, `apply_waits_for_grace`,
+  `oci-gc/stamp-only-with-root-change-keeps-grace`).
+- **OCI untracked-object repair execution wired in both Native and Worker
+  (formerly `OCI-8`, confirmed).** `OciUntrackedRepairController`
+  (`svc/oci_gc_controller.rs`) runs in `aos-hub-native` (`serve_cmd.rs`) and
+  in `aos-hub-worker` via `run_oci_gc_and_repair`
+  (`crates/hub/aos-hub-worker/src/maintenance.rs:73-116`, invoked by
+  `RunOciGc` at `crates/hub/aos-hub-worker/src/entry/jobs.rs:612`) with
+  isolated error handling alongside `OciGcDeletionController`
+  (`applying_can_execute`, `repair_can_execute`,
+  `oci-repair/plan-applied-and-executed`).

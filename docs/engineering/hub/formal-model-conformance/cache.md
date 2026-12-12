@@ -19,26 +19,6 @@ placements, and [multipart uploads](#multipart-uploads).
 
 ## Pipeline
 
-### CACHE-25 Orphan archives are never recorded or reclaimed
-
-- **Requires.** A publication records every observed archive that no
-  catalogued narinfo names, with a first-seen time kept across publications.
-  A plan may list orphans older than the orphan grace (7 days in
-  `Hub.Cache.Timing.standard`, a choice of the specification). An apply
-  creates their jobs through the same path as any archive's, so there is no
-  job under a ticket and none while an active sharer exists.
-- **Code today.** Reported to have no orphan sweep.
-- **Status.** reported.
-- **Consequence.** An archive whose narinfo never follows, or whose last
-  sharer was reaped while the archive's own deletion was given up, stays
-  stored and charged, and marking can never find it.
-- **Support.** `mem_publishOrphans`, `publishOrphans_kept`,
-  `publishOrphans_found`, `ticketed_orphan_kept`, `apply_jobs_condemned`,
-  `apply_jobs_observed`, `orphans_can_be_reclaimed`; vectors
-  `cache-inventory/orphan-archive-recorded-until-adopted` and
-  `cache-deletion/orphan-archives-collected-after-grace`.
-- **Kind.** lifetime.
-
 ### CACHE-27 Apply scopes ticket guards to plan keys, but remains all-or-nothing on overlapping tickets
 
 - **Requires.** An apply drops each candidate that a holding ticket guards,
@@ -66,10 +46,7 @@ Smaller items:
 
 | Item | Requires | Code today | Status | Kind |
 | --- | --- | --- | --- | --- |
-| CACHE-3 | A ticket is covered by an inventory attempt that began after it completed, compared by attempt counter (`Stamped.reach`). | Compared by wall clock, `finished_at <= created_at` (`GT/inventory.rs`): two clocks. | confirmed | correctness |
-| CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`, `exact_identity_spares_fresh_upload`). | External and R2 deletes are reported to require a provider version and a strong ETag (`crates/hub/aos-hub-native/src/storage_work/external_delete.rs`); other backends fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-guarded-r2-and-s3-deletes-now-enforce-version-checks-while-incarnation-based-guards-and-other-backends-remain-open). | reported | correctness |
-| CACHE-6 | Mark completion compares the epoch its roots were read at; a mark with coverage errors may complete but stamps nothing and supports no plan or apply (`live_root_query_collects_rooted`, `tombstoned_root_blocks_apply`). | `complete_cache_gc_generation` (`GT/plans.rs`) queries live `staged_store_closure` instead of frozen begin-time roots and refuses completion outright on coverage errors. | confirmed | correctness |
-| CACHE-15 | Publication computes the catalog from staged observations plus covered tickets; the scanner supplies no object list (`discovered_catalogued`). | `publish_cache_inventory_topology` (`GT/inventory.rs:1139`) allows concurrent active tickets to carry over (`CACHE-19`, now conforming), while still publishing from scanner-staged candidates rather than pure observations + covered tickets. | confirmed | correctness |
+| CACHE-5 | A delete is conditional on the upload version (`etag_only_deletes_fresh_upload`, `exact_identity_spares_fresh_upload`). | External S3, R2, and LocalFs deletes now enforce provider-version and incarnation preconditions when supplied (`crates/hub/aos-hub-native/src/storage_work/external_delete.rs`, `local_fs_delete.rs`); unversioned backends still fall back to ETag, hash, and size (`crates/hub/aos-hub-service/src/surface_write.rs:50-59`). See [EFF-5](effects.md#eff-5-guarded-r2-s3-and-localfs-deletes-enforce-version-and-incarnation-checks-while-cross-restart-localfs-incarnations-and-unversioned-backends-remain-open). | confirmed | correctness |
 | CACHE-16 | A root on a tombstoned object is accepted, revives nothing, and makes every later mark unclean until the path is republished or the root removed (`tombstoned_root_blocks_apply`). This stalls collection for the whole cache. | Missing or tombstoned roots fail `complete_cache_gc_generation` outright instead of completing an unclean mark (`GT/plans.rs`). | confirmed | design change |
 | CACHE-28 | A plan lists its candidates referrers first and is refused otherwise; closure from above is checked at plan time only, and the apply computes its own closed set (`referrersFirst_iff`, `applicable_closed`, `byRank_referrersFirst`). | `create_cache_gc_plan_topology` (`GT/plans.rs:679`) requires ascending `cache_object_id` order rather than referrers-first order. | confirmed | design change |
 
@@ -82,70 +59,12 @@ of 14 and 30 days.
 
 ## Replication
 
-For this group the definition of the `CopyObject` storage-work operation
-(`crates/hub/aos-hub-db/src/storage_work.rs:282-300`: source placement and
-resource version, path, expected size, expected ETag) and the header of
-`crates/hub/aos-hub-db/src/storage_authority/external_object/copy.rs:1-22`
-(the retained original of a placement copy: source object version, tag,
-bytes, optional guard stamp) were opened and read. Nothing else in the copy
-code was read, so every entry below is **reported**: what the specification
-requires is known, and whether the code differs is not.
-
 One decision of the specification already matches what was read: a transfer
 compares the source with the identity the inventory reviewed, and the
 operation carries an expected tag and size the worker must observe. The
 model proves the comparison cannot fail while the Hub is the only writer
 (`source_unchanged`, `transfer_enabled`); it is kept as a guard against a
 foreign writer.
-
-### CACHE-31 Placement copies now take write tickets fail-closed, but lack copy rows and read-back on abort
-
-- **Requires.** A copy is an upload under a write ticket on the destination:
-  beginning a copy is a ticket begin on the destination key plus a copy
-  row, the transfer is the upload under that ticket, and completion,
-  recovery, and abort are the ticket's own. Repair of a placement that lost
-  an object is the same copy; there is no separate repair path.
-- **Code today.** `begin_cache_replication_write_ticket`
-  (`GT/write_tickets.rs:1705`) now fails closed on write-pin failures rather
-  than falling back to unticketed copies (`crates/hub/aos-hub-service/src/placement_scan.rs`).
-  The remaining gap is that there is no dedicated copy row coupled to the
-  ticket ([CACHE-36](#cache-36-the-lifetime-of-a-copys-record-is-not-tied-to-its-ticket)),
-  and failed copy aborts do not perform provider read-back before releasing
-  the ticket.
-- **Status.** confirmed.
-- **Consequence.** Replicated copies are now fenced by destination write
-  tickets against concurrent collection, while copy-row coupling and
-  abort-time read-back remain open.
-- **Support.** `cache_reachable`, `copy_never_breaks_closure`,
-  `copy_within_quota`, `copy_ticket_fences`, `object_can_be_repaired`;
-  vectors `cache-replication/copy-crash-after-transfer-recovered`,
-  `cache-replication/copy-aborted-then-retried`, and
-  `cache-replication/repair-after-landed-deletion-and-revival`.
-- **Kind.** correctness.
-
-### CACHE-32 Placement copies order archives and references first, but ticket begin does not verify destination presence
-
-- **Requires.** A copied narinfo is admitted only after its archive and the
-  narinfo of every store path it refers to are stored on the destination and
-  not being deleted. A store path is therefore copied archive first and
-  references first.
-- **Code today.** `placement_scan.rs` now copies `nar/` objects before
-  `*.narinfo` and orders `.narinfo` metadata references-first. Client uploads
-  enforce destination NAR and reference presence (`CACHE-9` / `CACHE-20`, now
-  conforming), while `begin_cache_replication_write_ticket`
-  (`GT/write_tickets.rs:1929`) still does not verify in SQL that the
-  referenced NAR and dependency narinfos are already `present` and not
-  deleting on the destination placement.
-- **Status.** confirmed.
-- **Consequence.** Scanner copy order now preserves closure topologically,
-  while SQL-level admission enforcement on destination presence remains open.
-- **Support.** counterexample `bare_copy_serves_narinfo_without_nar` and
-  `bare_copy_refused`; `copy_never_breaks_closure`,
-  `closure_can_be_repaired`; vectors
-  `cache-replication/narinfo-before-archive-refused`,
-  `cache-replication/narinfo-before-archive-weak`, and
-  `cache-replication/closure-of-two-paths-repaired-onto-third-placement`.
-- **Kind.** correctness.
 
 ### CACHE-34 A copy's source is enumerated from live listing rather than verified inventory verdict
 
@@ -164,50 +83,7 @@ foreign writer.
   `cache-replication/three-placements-fan-out`.
 - **Kind.** design change.
 
-### CACHE-36 The lifetime of a copy's record is not tied to its ticket
-
-- **Requires.** The copy row lives exactly as long as its ticket is active:
-  the transaction that takes the ticket out of `active` deletes the row.
-- **Code today.** There is no per-object copy row atomically tied to the
-  active write ticket in `GT/write_tickets.rs` or `placement_scan.rs`.
-- **Status.** confirmed.
-- **Consequence.** A copy record that outlives its ticket could attach to a
-  later ticket that reuses the identity after pruning.
-- **Support.** `copies_can_end`, `Inv.reach` in
-  `Hub.Cache.ReplicateInvariant`; vector
-  `cache-replication/copy-aborted-then-retried`.
-- **Kind.** lifetime.
-
 ## Multipart uploads
-
-### CACHE-40 PossiblyCompleted multipart aborts now settle immutable objects, while mutable pointers still refuse
-
-- **Requires.** The race between an abort and a completion is decided by the
-  ticket. If the completion landed, the object is written under the
-  still-active ticket and is charged when the ticket is completed or
-  recovered. If it did not, the completion finds no session. A completion
-  consumes its session and its request, so it writes at most once, and a
-  lost completion reply is resolved by observing the written ticket, with no
-  second write.
-- **Code today.** Both registry multipart abort (`UH`) and binary cache
-  `abort_upload` (`uploads_mutations_complete_upload.rs:249`) now handle
-  `PossiblyCompleted` by reading back immutable bytes and recording presence
-  and `org_usage` quota when the completed object materialized, and binary
-  cache multipart uploads now have dedicated `cache_multipart_uploads` rows
-  (`CACHE-38`, now conforming). The remaining gap is that `mutable_pointer`
-  `PossiblyCompleted` aborts still refuse.
-- **Status.** confirmed.
-- **Consequence.** Immutable multipart aborts racing completion now settle
-  cleanly with presence and quota recorded, while mutable-pointer races
-  remain open.
-- **Support.** `completeLand_consumes`, `completeLand_once`,
-  `written_refuses_completeLand`, `completed_after_land`,
-  `upload_can_settle`; counterexample `unconsumed_completion_writes_twice`
-  and `unconsumed_completion_refused`; vectors
-  `cache-multipart/abort-races-completion-completion-first`,
-  `cache-multipart/abort-races-completion-abort-first`, and
-  `cache-multipart/lost-complete-reply-retried`.
-- **Kind.** lifetime.
 
 ### CACHE-41 An abort that cannot be confirmed is not held against the quota
 
@@ -432,3 +308,49 @@ These parts of the code now match the specification. All are confirmed.
   while unsettled and enforce `create_expires_at + CACHE_GC_CLOCK_SKEW_SECS`
   wait before confirming uninitialized aborts
   (`unsettled_refuses_release`, `early_confirm_refused`, `upload_can_settle`).
+- **Monotone inventory attempt-counter ticket coverage (formerly `CACHE-3`).**
+  `begin_cache_inventory_topology` (`GT/inventory.rs:528`, `:541`) and
+  `GT/write_tickets.rs:20-35` order ticket completion against inventory
+  attempt start using a persisted monotone attempt counter rather than wall
+  clocks (`Stamped.reach`).
+- **Frozen begin-time mark roots and unclean mark completion on coverage
+  errors (formerly `CACHE-6`).** `begin_cache_gc_generation`
+  (`GT/plans.rs:1577-1595`) freezes staged-release store roots under the
+  epoch guard, and `complete_cache_gc_generation` (`:1820-1895`, `:2096`)
+  evaluates frozen begin-time roots and completes uncleanly on coverage
+  errors without stamping `cache_objects` or advancing `cache_gc_heads`
+  (`live_root_query_collects_rooted`).
+- **Observed-present and covered-ticket inventory publication filter
+  (formerly `CACHE-15`).** `publish_cache_inventory_topology`
+  (`GT/inventory.rs:1236`, `:1584-1596`) restricts `surface_objects` inserts
+  strictly to keys observed `'present'` or covered by a completed write
+  ticket, excluding unobserved, unticketed scanner-staged candidates
+  (`discovered_catalogued`).
+- **Durable orphan-archive ledger and grace-expired sweep (formerly
+  `CACHE-25`).** `publish_cache_inventory_topology` (`GT/inventory.rs:1946`,
+  `cache_orphan_archives` at `:1974`, `list_eligible_cache_orphan_archives`
+  at `:1994`, `GT/types.rs:157-170`) persists observed unreferenced NAR
+  archives with preserved first-seen timestamps across publications, and
+  `enqueue_cache_orphan_archive_deletion_jobs` /
+  `enqueue_due_cache_orphan_archive_sweeps` (`GT/deletion_jobs.rs:2728`,
+  `:2927`, driven by `gc_controller.rs`) sweeps grace-expired orphans
+  through guarded `phase = 'nar'` deletion jobs (`orphans_can_be_reclaimed`,
+  `cache-deletion/orphan-archives-collected-after-grace`).
+- **Destination SQL presence checks, coupled copy records, and abort
+  read-back on placement replication (formerly `CACHE-31`, `CACHE-32`, and
+  `CACHE-36`).** `begin_cache_replication_write_ticket`
+  (`GT/write_tickets.rs:2322`, `:2574`) enforces destination SQL presence
+  and active-deletion-fence checks for the NAR archive and referenced
+  `.narinfo` dependencies alongside a coupled active copy record
+  (`cache_replication_copy_record` at `:2288`, `GT/types.rs:120-136`) that
+  is atomically deleted whenever the ticket leaves `'active'`, and
+  `settle_failed_replication_cache_ticket`
+  (`crates/hub/aos-hub-service/src/placement_scan.rs:743-810`) settles
+  aborted or failed copies via destination read-back (`copy_never_breaks_closure`,
+  `copies_can_end`, `cache-replication/narinfo-before-archive-refused`).
+- **Mutable-pointer `PossiblyCompleted` multipart abort settlement (formerly
+  `CACHE-40`).** `UH:406-515` settles `mutable_pointer` `PossiblyCompleted`
+  multipart aborts via destination read-back and
+  `verify_registry_publication_pointer_fence` alongside immutable settlement
+  in `uploads_mutations_complete_upload.rs` (`completeLand_consumes`,
+  `upload_can_settle`).

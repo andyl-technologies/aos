@@ -13,34 +13,35 @@ is cited by its last component.
 
 ## Write authority
 
-### PUB-A1 DB-side write-authority fencing is wired, while store-side per-placement generation floors remain open
+### PUB-A1 Persisted write-authority generation floors are enforced in SQL and pre-write checks, while physical store-side generation floors remain open
 
 - **Requires.** Confirming a new writer requires a recorded fence of every
   placement at the new generation: each store refuses writes stamped with an
   older generation. This needs a `fenced_generation` column and a store-side
   floor per placement.
 - **Code today.** `confirm_surface_write_authority_inner`
-  (`DB/queries/runtime/coordination_mutations.rs:1378-1507`) now fences
-  active DB-side writers before confirming promotion: it blocks on active
-  `publish_leases`, `registry_publications`, `cache_write_tickets`, and
-  `oci_publication_sessions`, enforces `desired_generation >
-  observed_generation`, purges expired `publish_leases`, advances
-  `oci_registry_state.mutation_epoch` and `cache_gc_state.epoch` /
-  `topology_generation`, and bumps `surface_placements.resource_version` on
-  the old placement (`:1495-1507`); `confirm_surface_write_authority_after_fence`
-  (`:1355`) adds an explicit `fenced_generation >= desired_generation` check,
-  and publication pointer transitions/commits check write-authority
-  readiness. The remaining gap is that `surface_write_authorities` still has
-  no persisted `fenced_generation` column, physical object stores enforce no
-  store-side generation floor per placement, and controller callers
-  (`SVC/topology_probe.rs:2860`,
-  `SVC/service/operations/runtime/coordination_mutations.rs:546`) do not yet
-  drive `confirm_surface_write_authority_after_fence`.
+  (`DB/queries/runtime/coordination_mutations.rs:1378-1507`) fences active
+  DB-side writers before confirming promotion, monotonic per-authority
+  `write_authority_fenced_generation:<authority_id>` floors are now persisted
+  in `instance_config` (`DB/publication_restore.rs:45`, `snapshot/json.rs:119`),
+  `record_surface_write_authority_fence` (`coordination_mutations.rs:1541`)
+  and `confirm_surface_write_authority_after_fence` / `_with_audit` (`:1758`,
+  `:1793`) are wired into both colocated topology reconciliation
+  (`SVC/topology_probe.rs:2864-2870`) and `report_write_authority` RPCs
+  (`SVC/service/operations/runtime/coordination_mutations.rs:605-614`), and
+  `verify_surface_write_authority_generation_floor`
+  (`coordination_mutations.rs:1635`) is checked before physical publication
+  object and pointer storage writes
+  (`SVC/service/operations/caches/uploads_mutations_upload_cache_object.rs:1079`,
+  `:1257`). The remaining gap is that physical external object stores
+  (S3/R2/LocalFs) themselves still enforce no native store-side generation
+  floor per placement.
 - **Status.** confirmed.
-- **Consequence.** No DB-fenced writer can acquire a lease, ticket, or
-  publication on a superseded generation, but an already-dispatched raw store
-  write admitted under the old generation has no store-side floor to reject
-  it.
+- **Consequence.** SQL write-authority confirmation now requires a persisted
+  generation fence and Hub writers verify the generation floor before
+  dispatching physical publication writes, while an already-dispatched raw
+  store write admitted under an older generation still has no store-side
+  floor in the physical bucket to reject it.
 - **Support.** `land_only_at_observed`, `superseded_write_refused`,
   `one_writer_per_generation`; counterexample `unfenced_confirm_two_writers`;
   vectors `write-authority/confirm-without-fence-refused`,
@@ -48,29 +49,6 @@ is cited by its last component.
 - **Kind.** correctness.
 
 ## Manifest session
-
-### PUB-M1 Manifest session fence is caller-derived rather than a server-issued monotonic epoch
-
-- **Requires.** The manifest session's fence is a server-issued epoch:
-  `begin` returns the next value of a counter that lives on the publication
-  row and survives a drop, and append and seal compare it in the row update.
-  A begin that creates or takes over a session fences every earlier token.
-- **Code today.** `begin_registry_publication_manifest_session`
-  (`DB/publication_manifest_batch.rs:78`) is now atomic, masks sealed lease
-  tokens, rejects mismatched live tokens, and derives deterministic
-  caller-scoped lease tokens (`SVC/service/publication_manifest.rs`) so
-  retries after a lost `begin` reply resume cleanly without locking out the
-  caller for 15 minutes. The remaining gap is that the fence is still a
-  caller-derived token rather than a server-issued monotonic epoch counter on
-  the publication row that survives a session drop.
-- **Status.** confirmed.
-- **Consequence.** Unauthorized takeover of a live session token and retry
-  lockout are closed, but the fence still relies on token derivation rather
-  than a monotonic epoch counter surviving drops.
-- **Support.** `begin_fences_earlier_tokens`, `stale_token_refused`,
-  `session_simulates`, `superseded_holder_refused`; vector
-  `publication-manifest/takeover-fences-old-holder`.
-- **Kind.** correctness.
 
 ### PUB-M2 Append and seal consult the clock
 
@@ -123,30 +101,6 @@ is cited by its last component.
 - **Kind.** design change.
 
 ## Index and snapshots
-
-### PUB-I1 Index install checks starting generation, but not build owner or current publication head
-
-- **Requires.** Installing an index is a compare-and-swap on the generation
-  the builder read and requires the candidate to derive from the current
-  head.
-- **Code today.** Snapshot install and empty-index marking now enforce
-  compare-and-swap on the pre-fetch `starting_generation`
-  (`DB/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:248-399`,
-  `mark_index_empty_from_placement_at_generation` at `:299`, across indexer
-  and worker callers). The remaining gap is that `registry_index_build_heads`
-  is still not checked on install, the candidate is not pinned to
-  `current_publication_id`, and `NATIVE/image_snapshot.rs` still passes
-  `expected_generation = None`.
-- **Status.** confirmed.
-- **Consequence.** Slow indexer and empty-index builders can no longer
-  silently overwrite a newer generation, but `image_snapshot.rs` and
-  publication-head / build-owner checks remain open.
-- **Support.** `two_builders_one_winner`, `source_monotone`,
-  `only_install_changes_index`; counterexample
-  `unfenced_install_goes_backward`; vectors
-  `index/slow-builder-cannot-overwrite-newer-index`,
-  `index/two-builders-one-winner`.
-- **Kind.** correctness.
 
 ### PUB-I3 Snapshot build and completion share one batch
 
@@ -472,7 +426,7 @@ is cited by its last component.
 
 ## Restore and rollout
 
-### PUB-D1 Publication steps are not fenced by incarnation after a restore
+### PUB-D1 Publication steps are incarnation-fenced and post-restore reconciliation retires stranded rows, while automated external-store discovery remains open
 
 - **Requires.** Every publication transaction names the caller's
   incarnation and every publication row carries the incarnation that created
@@ -482,20 +436,32 @@ is cited by its last component.
   pointers and to nothing elsewhere, and raises the generation counter above
   every generation a store names. Flooring the epoch is not enough: the
   restored epoch reissues numbers issued after the capture.
-- **Code today.** Deployment-level `deployment_incarnation`, post-restore
-  quarantine, and clearing of restored `publish_leases` now run atomically
-  in `Database::apply_post_restore_fencing` (`DB/restore_fencing.rs:452`,
-  `LIFE-13` / `LIFE-16` conforming), and `reconcile_post_restore` (`:787`)
-  retires operator-supplied `withdrawn_publication_ids`; however,
-  `registry_publications` rows still carry no per-row creation incarnation
-  column and per-placement watermark/generation floors are not yet derived
-  directly from external store receipts.
-- **Status.** confirmed for `restore_fencing.rs`; reported for per-row
-  publication incarnation and store-receipt flooring.
-- **Consequence.** A restored publication that was writing pointers commits
-  over a head published after the backup; a token from before the restore is
-  accepted on a different publication; a new publication is verified against
-  the pointers of a lost one.
+- **Code today.** In-flight publications now record their creation
+  incarnation in `instance_config` (`publication_incarnation:<publication_id>`,
+  `DB/publication_restore.rs:25`, `:38`, `:160`), enforced in SQL across
+  object presence (`configuration_mutations_record_registry_publication_object_presence.rs:1570`,
+  `:1685`), pointer advances (`configuration_mutations_registry_publication_class_is_complete.rs:302`),
+  fail/abort (`:628`, `:753`), commit (`:907`), and pointer fence
+  verification (`:1325`). `format_incarnation_publish_lease_token` /
+  `incarnation_publish_lease_token` (`publication_restore.rs:62`, `:148`)
+  thread `inc:<incarnation>:<holder>` tokens through `publish_lease.rs`,
+  pointer transitions, commits, mirror sync, and seed publication.
+  `reconcile_post_restore` (`DB/restore_fencing.rs:1052`) drives
+  `append_whole_registry_restore_reconciliation_statements`
+  (`publication_restore.rs:188`), which fails every stranded `preparing` /
+  `writing_pointers` publication, bumps `mutation_version`, clears
+  `publication_incarnation:*`, drops manifest sessions, clears pending
+  watermarks, validates `current_publication_id`, sets placement watermarks
+  from `RegistryPostRestoreEvidence::placements_holding_head`, and raises
+  `next_ordinal` above `external_publication_ordinal_floor`. The remaining
+  gap is automated discovery of external store heads, watermarks, and
+  ordinal floors directly from physical stores rather than caller-supplied
+  `RegistryPostRestoreEvidence` ([LIFE-17](lifecycle.md#life-17-post-restore-reconciliation-applies-external-evidence-atomically-while-automated-external-store-discovery-remains-open)).
+- **Status.** confirmed.
+- **Consequence.** Pre-restore lease tokens and in-flight publications can
+  no longer advance or commit after a restore, while assembling placement
+  watermarks and ordinal floors still depends on caller-supplied evidence
+  rather than automated store scanning.
 - **Support.** `restored_rows_are_stale`, `stale_lineage_refused`,
   `stale_incarnation_refused`, `head_moves_only_by_fenced_commit`,
   `reconciled_serves_held_head`, `can_leave_reconciliation`; counterexamples
@@ -507,7 +473,7 @@ is cited by its last component.
   `publication-restore/generation-floor-after-restore`.
 - **Kind.** correctness.
 
-### PUB-D2 A registry is not reconciled as a whole after a restore
+### PUB-D2 Whole-registry post-restore reconciliation covers publications, index builds, stages, and watermarks, while channel-floor/offset receipts and mirror rebuilds remain open
 
 - **Requires.** Every registry and import transaction names the caller's
   incarnation; a restore enters reconciling mode, in which nothing commits.
@@ -520,20 +486,28 @@ is cited by its last component.
   the store. This needs the receipts, `ledger_generation_offset`,
   `timestamp_version_offset`, and a mode and incarnation guard row locked by
   every registry and mirror transaction.
-- **Code today.** `Database::apply_post_restore_fencing`
-  (`DB/restore_fencing.rs:452`) now sets deployment-level quarantine, clears
-  `publish_leases`, and advances `oci_registry_state.mutation_epoch`, and
-  `reconcile_post_restore` (`:787`) retires operator-supplied
-  `withdrawn_publication_ids`; however, whole-registry external-receipt
-  reconciliation (rebuilding authority, index generation, channel floors,
-  `ledger_generation_offset`, `timestamp_version_offset`, frozen stages, and
-  mirror imports from out-of-SQL receipts) is not yet implemented.
-- **Status.** confirmed for `restore_fencing.rs`; reported for whole-registry
-  external-receipt reconciliation.
-- **Consequence.** With the restored rows trusted, a channel lists a release
-  older than the floor consumers were given, a published index generation is
-  issued again with other content, and writes land at two placements under
-  one generation.
+- **Code today.** `Database::reconcile_post_restore`
+  (`DB/restore_fencing.rs:1052`) now invokes
+  `append_whole_registry_restore_reconciliation_statements`
+  (`DB/publication_restore.rs:188`), which atomically fails stranded
+  `preparing` / `writing_pointers` publications, drops manifest sessions,
+  clears pending watermarks, fails active `registry_index_build_heads`,
+  returns stranded `releasing` staged releases to `draft`, verifies or
+  clears `current_publication_id`, sets placement watermarks from
+  `RegistryPostRestoreEvidence::placements_holding_head`, raises
+  `registry_index.generation` above `external_index_generation_floor`
+  (marking the index `'stale'`), raises `next_ordinal` above
+  `external_publication_ordinal_floor`, and resets `surface_write_authorities`
+  to `'pending'` above `external_write_authority_generation_floor`. The
+  remaining gaps are external channel-floor receipts,
+  `ledger_generation_offset` / `timestamp_version_offset` recovery,
+  mirror-import row rebuilds from external stores, and automated
+  external-receipt discovery.
+- **Status.** confirmed.
+- **Consequence.** Publications, manifest sessions, index builds, releasing
+  stages, watermarks, index/ordinal floors, and write authority now reconcile
+  atomically on restore, while channel floors, ledger/timestamp offsets, and
+  mirror-import rows still require out-of-SQL receipt recovery.
 - **Support.** `serving_invariant`, `published_survives_restore`,
   `seen_never_backward_run`, `frontier_not_below_seen_floor`,
   `one_writer_per_generation`, `reconcile_leaves_nothing_inflight`,
@@ -707,7 +681,7 @@ is cited by its last component.
   when reverting to a distinct observed placement, while confirmation applies
   the active-writer and epoch fences of `confirm_surface_write_authority_inner`
   (store-side per-placement generation floors remain tracked under
-  [PUB-A1](#pub-a1-db-side-write-authority-fencing-is-wired-while-store-side-per-placement-generation-floors-remain-open)).
+  [PUB-A1](#pub-a1-persisted-write-authority-generation-floors-are-enforced-in-sql-and-pre-write-checks-while-physical-store-side-generation-floors-remain-open)).
 - Durable lease fencing for scheduled mirror synchronization (formerly
   `PUB-X1`, confirmed): `renew_publish_lease` (`DB/publish_lease.rs:205`) and
   `verify_publish_lease` (`:238`) are non-reacquiring; `sync_due_mirrors`
@@ -742,3 +716,27 @@ is cited by its last component.
   `uploads_mutations_upload_cache_object.rs:1137`, `:1233`, `:1246`, `:1283`);
   provider arrival bounds for unknown-outcome settlement remain tracked under
   [EFF-2](effects.md#eff-2-settlement-needs-an-established-bound-on-late-arrival).
+- Server-issued monotonic manifest session epochs (formerly `PUB-M1`,
+  confirmed): `begin_registry_publication_manifest_session`
+  (`DB/publication_manifest_batch.rs:140-400`) issues monotonic server-backed
+  epoch tokens (`ep:<epoch>:<owner_tag>`, parsed via
+  `parse_manifest_session_lease_token` at `:32`) backed by
+  `registry_publications.mutation_version` so epochs survive session drops
+  and reclaim/takeover permanently fences earlier tokens on append (`:450`)
+  and seal (`:598`) while preserving idempotent same-caller resume after lost
+  begin replies (`begin_fences_earlier_tokens`, `stale_token_refused`,
+  `publication-manifest/takeover-fences-old-holder`).
+- Head-pinned, build-owner-fenced registry index installs (formerly `PUB-I1`,
+  confirmed): `RegistryIndexBuildOwnerFence` and `RegistryIndexInstallFence`
+  (`DB/registry_index_build.rs:17-50`), wired through
+  `apply_snapshot_from_placement_fenced` and
+  `mark_index_empty_from_placement_fenced`
+  (`DB/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:223`,
+  `:384`, `DB/queries/registries/index_helpers.rs:30`, `:1094`), enforce
+  pre-fetch `starting_generation` CAS, active `registry_index_build_heads`
+  ownership, and `registry_publication_state.current_publication_id` head
+  pinning (with `refs_digest` / `default_commit` verification and
+  `registry_index_publication_state` updates) across `SVC/indexer/mod.rs:453`,
+  `:478`, `:606`, `:1110`, `WORKER/consoleports.rs:1543`, and
+  `NATIVE/image_snapshot.rs:713`, `:732` (`two_builders_one_winner`,
+  `source_monotone`, `only_install_changes_index`).
