@@ -20,6 +20,7 @@ use sha2::{Digest as _, Sha256};
 use url::Url;
 
 const MAX_DIRTY_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DERIVATION_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Evaluates and binds one target-specific maintenance inventory.
 ///
@@ -237,13 +238,17 @@ fn derivation_documents<'a>(
     if paths.is_empty() {
         return Ok(serde_json::json!({"derivations": {}}));
     }
-    let output = Command::new("nix")
+    let mut command = Command::new("nix");
+    command
         .args(["derivation", "show"])
         .args(paths)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("inspecting package derivation inputs")?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(MAX_DERIVATION_JSON_BYTES)
+        .stdout_policy(aos_proc::CapturePolicy::Reject);
+    let output =
+        aos_proc::run_bounded(command, &limits).context("inspecting package derivation inputs")?;
     if !output.status.success() {
         bail!(
             "Nix could not inspect package derivations: {}",

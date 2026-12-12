@@ -143,16 +143,30 @@ pub fn control_file(path: &Path, label: &str) -> Result<Vec<u8>> {
     if !metadata.is_file() || metadata.nlink() != 1 {
         bail!("{label} must be a single-link regular file");
     }
-    if metadata.len() > MAX_CONTROL_FILE_BYTES {
-        bail!("{label} exceeds {MAX_CONTROL_FILE_BYTES} bytes");
-    }
     let snapshot = FileSnapshot::of(&file)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(metadata.len())?);
-    std::io::Read::by_ref(&mut file)
-        .take(MAX_CONTROL_FILE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes =
+        read_bounded_control_bytes(&mut file, metadata.len(), MAX_CONTROL_FILE_BYTES, label)?;
     if u64::try_from(bytes.len())? != metadata.len() || FileSnapshot::of(&file)? != snapshot {
         bail!("{label} changed during capture");
+    }
+    Ok(bytes)
+}
+
+fn read_bounded_control_bytes<R: std::io::Read>(
+    reader: R,
+    expected_size: u64,
+    max_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>> {
+    if expected_size > max_bytes {
+        bail!("{label} exceeds {max_bytes} bytes");
+    }
+    let mut bytes = Vec::with_capacity(usize::try_from(expected_size)?);
+    reader
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if u64::try_from(bytes.len())? > max_bytes {
+        bail!("{label} exceeds {max_bytes} bytes");
     }
     Ok(bytes)
 }
@@ -704,6 +718,9 @@ fn capture_regular(handle: OwnedFd, relative: &str, state: &mut CaptureState) ->
     if !state.identities.insert(snapshot.identity) {
         bail!("bundle aliases one file through multiple paths: {relative}");
     }
+    if is_control && snapshot.size > MAX_CONTROL_FILE_BYTES {
+        bail!("release control file exceeds {MAX_CONTROL_FILE_BYTES} bytes");
+    }
 
     let mut hasher = aos_core::io::Sha256Writer::sink();
     let copied = std::io::copy(&mut file, &mut hasher)?;
@@ -711,15 +728,16 @@ fn capture_regular(handle: OwnedFd, relative: &str, state: &mut CaptureState) ->
         bail!("bundle file changed during capture: {relative}");
     }
     let sha256 = hasher.finalize_digest();
-    if matches!(relative, "release-plan.json" | "release-manifest.json") {
-        if snapshot.size > MAX_CONTROL_FILE_BYTES {
-            bail!("release control file exceeds {MAX_CONTROL_FILE_BYTES} bytes");
-        }
+    if is_control {
         let mut control = file.try_clone()?;
         use std::io::Seek as _;
         control.rewind()?;
-        let mut bytes = Vec::with_capacity(usize::try_from(snapshot.size)?);
-        control.read_to_end(&mut bytes)?;
+        let bytes = read_bounded_control_bytes(
+            &mut control,
+            snapshot.size,
+            MAX_CONTROL_FILE_BYTES,
+            "release control file",
+        )?;
         if u64::try_from(bytes.len())? != snapshot.size || FileSnapshot::of(&control)? != snapshot {
             bail!("release control file changed during capture: {relative}");
         }
@@ -931,6 +949,48 @@ mod tests {
             bundle_dir.join("packages/dup.nar.zst"),
         )?;
         assert!(bundle(&bundle_dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn capture_rejects_oversized_control_file() -> Result<()> {
+        let temporary = tempdir()?;
+        control_files(temporary.path())?;
+        let oversized_plan = fs::OpenOptions::new()
+            .write(true)
+            .open(temporary.path().join("release-plan.json"))?;
+        oversized_plan.set_len(super::MAX_CONTROL_FILE_BYTES + 1)?;
+
+        let err = bundle(temporary.path())
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected oversized control file error"))?;
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error for oversized control file: {err:#}"
+        );
+
+        let err = super::control_file(&temporary.path().join("release-plan.json"), "plan")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected control_file to reject oversized file"))?;
+        assert!(
+            err.to_string().contains("exceeds"),
+            "unexpected error from control_file: {err:#}"
+        );
+
+        // Even when metadata reports a size within limit, a reader that yields
+        // more than max_bytes is capped and rejected cleanly.
+        let mut growing = std::io::Cursor::new(vec![b'x'; 17]);
+        let err = super::read_bounded_control_bytes(&mut growing, 8, 16, "control")
+            .err()
+            .ok_or_else(|| anyhow::anyhow!("expected bounded reader overflow error"))?;
+        assert!(
+            err.to_string().contains("exceeds 16 bytes"),
+            "unexpected error from bounded reader: {err:#}"
+        );
+
+        let mut exact = std::io::Cursor::new(vec![b'y'; 16]);
+        let bytes = super::read_bounded_control_bytes(&mut exact, 16, 16, "control")?;
+        assert_eq!(bytes.len(), 16);
         Ok(())
     }
 }
