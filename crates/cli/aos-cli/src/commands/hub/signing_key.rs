@@ -1,17 +1,13 @@
 //! Handles hub signing key commands and their domain-specific request validation.
 
 use crate::cli::{
-    HubAccessArgs, HubPaginationArgs, HubReviewedApplyArgs, HubSigningKeyCmd,
-    HubSigningKeyEnrollCmd, HubSigningKeyRetireCmd, HubSigningKeyRotateCmd, HubSigningKeyUsageCmd,
+    HubAccessArgs, HubPaginationArgs, HubSigningKeyCmd, HubSigningKeyEnrollCmd,
+    HubSigningKeyRetireCmd, HubSigningKeyRotateCmd, HubSigningKeyUsageCmd,
 };
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
-use crate::commands::hub::mutation::{
-    retained_apply_mutation, retained_plan_mutation, topology_mutation, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
-use aos_hub_client::{HubRpc, hub_rpc as HubTopologyMethod, hub_types};
+use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
 /// Handles the hub signing key command family through the public API.
 ///
@@ -43,10 +39,9 @@ async fn signing_key_list(
     scope: &str,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListSigningKeysResponse>(
+    run_read::<_, hub_types::ListSigningKeysResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListSigningKeys,
         &hub_types::ListSigningKeysRequest {
             scope_key: scope.to_owned(),
@@ -63,10 +58,9 @@ async fn signing_key_show(
     scope: &str,
     name: &str,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::SigningKeyResponse>(
+    run_read::<_, hub_types::SigningKeyResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetSigningKey,
         &hub_types::GetSigningKeyRequest {
             scope_key: scope.to_owned(),
@@ -86,19 +80,11 @@ async fn signing_key_enroll(printer: &Printer, command: &HubSigningKeyEnrollCmd)
             public_key_fingerprint,
             custody,
         } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation = retained_plan_mutation(&request.idempotency_key, None);
             let public_key = read_signing_public_key(public_key_file)?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::SigningKeyResponse,
-                _,
-            >(
+            run_plan(
                 printer,
-                &client,
+                request,
                 HubTopologyMethod::PlanEnrollSigningKey,
-                HubTopologyMethod::EnrollSigningKey,
                 &hub_types::PlanSigningKeyMutationRequest {
                     scope_key: scope.clone(),
                     name: name.clone(),
@@ -108,16 +94,13 @@ async fn signing_key_enroll(printer: &Printer, command: &HubSigningKeyEnrollCmd)
                     expected_resource_version: String::new(),
                     idempotency_key: request.idempotency_key.clone(),
                 },
-                &mutation,
-                apply_topology_plan,
             )
             .await
         }
         HubSigningKeyEnrollCmd::Apply(apply) => {
-            apply_signing_key_mutation(
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::SigningKeyResponse>(
                 printer,
                 apply,
-                HubTopologyMethod::PlanEnrollSigningKey,
                 HubTopologyMethod::EnrollSigningKey,
             )
             .await
@@ -136,20 +119,15 @@ async fn signing_key_rotate(printer: &Printer, command: &HubSigningKeyRotateCmd)
             custody,
             if_version,
         } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation =
-                retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "signing key rotate requires a non-empty --if-version"
+            );
             let public_key = read_signing_public_key(public_key_file)?;
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::SigningKeyResponse,
-                _,
-            >(
+            run_plan(
                 printer,
-                &client,
+                request,
                 HubTopologyMethod::PlanRotateSigningKey,
-                HubTopologyMethod::RotateSigningKey,
                 &hub_types::PlanSigningKeyMutationRequest {
                     scope_key: scope.clone(),
                     name: name.clone(),
@@ -159,16 +137,13 @@ async fn signing_key_rotate(printer: &Printer, command: &HubSigningKeyRotateCmd)
                     expected_resource_version: if_version.clone(),
                     idempotency_key: request.idempotency_key.clone(),
                 },
-                &mutation,
-                apply_topology_plan,
             )
             .await
         }
         HubSigningKeyRotateCmd::Apply(apply) => {
-            apply_signing_key_mutation(
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::SigningKeyResponse>(
                 printer,
                 apply,
-                HubTopologyMethod::PlanRotateSigningKey,
                 HubTopologyMethod::RotateSigningKey,
             )
             .await
@@ -184,31 +159,31 @@ async fn signing_key_retire(printer: &Printer, command: &HubSigningKeyRetireCmd)
             name,
             if_version,
         } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation =
-                retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::SigningKeyResponse,
-                _,
-            >(
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "signing key retire requires a non-empty --if-version"
+            );
+            run_plan(
                 printer,
-                &client,
+                request,
                 HubTopologyMethod::PlanRetireSigningKey,
-                HubTopologyMethod::RetireSigningKey,
                 &hub_types::PlanRetireSigningKeyRequest {
                     scope_key: scope.clone(),
                     name: name.clone(),
                     expected_resource_version: if_version.clone(),
                     idempotency_key: request.idempotency_key.clone(),
                 },
-                &mutation,
-                apply_topology_plan,
             )
             .await
         }
-        HubSigningKeyRetireCmd::Apply(apply) => apply_retire_signing_key(printer, apply).await,
+        HubSigningKeyRetireCmd::Apply(apply) => {
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::SigningKeyResponse>(
+                printer,
+                apply,
+                HubTopologyMethod::RetireSigningKey,
+            )
+            .await
+        }
     }
 }
 
@@ -219,10 +194,9 @@ async fn signing_key_usage(printer: &Printer, command: &HubSigningKeyUsageCmd) -
             consumer,
             purpose,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::SigningKeyUsageResponse>(
+            run_read::<_, hub_types::SigningKeyUsageResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetSigningKeyUsage,
                 &hub_types::GetSigningKeyUsageRequest {
                     consumer_stable_id: consumer.clone(),
@@ -240,19 +214,14 @@ async fn signing_key_usage(printer: &Printer, command: &HubSigningKeyUsageCmd) -
             state,
             if_version,
         } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation =
-                retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::SigningKeyUsageResponse,
-                _,
-            >(
+            anyhow::ensure!(
+                !if_version.is_empty(),
+                "signing key usage update requires a non-empty --if-version"
+            );
+            run_plan(
                 printer,
-                &client,
+                request,
                 HubTopologyMethod::PlanSetSigningKeyUsage,
-                HubTopologyMethod::SetSigningKeyUsage,
                 &hub_types::PlanSigningKeyUsageRequest {
                     consumer_stable_id: consumer.clone(),
                     purpose: signing_purpose(purpose)?.to_string(),
@@ -262,12 +231,17 @@ async fn signing_key_usage(printer: &Printer, command: &HubSigningKeyUsageCmd) -
                     expected_resource_version: if_version.clone(),
                     idempotency_key: request.idempotency_key.clone(),
                 },
-                &mutation,
-                apply_topology_plan,
             )
             .await
         }
-        HubSigningKeyUsageCmd::Apply(apply) => apply_signing_key_usage(printer, apply).await,
+        HubSigningKeyUsageCmd::Apply(apply) => {
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::SigningKeyUsageResponse>(
+                printer,
+                apply,
+                HubTopologyMethod::SetSigningKeyUsage,
+            )
+            .await
+        }
     }
 }
 
@@ -293,60 +267,4 @@ fn read_signing_public_key(path: &std::path::Path) -> Result<String> {
         .with_context(|| format!("signing public key {} is not valid UTF-8", path.display()))?;
     anyhow::ensure!(!public_key.is_empty(), "signing public-key file is empty");
     Ok(public_key)
-}
-
-async fn apply_signing_key_mutation(
-    printer: &Printer,
-    apply: &HubReviewedApplyArgs,
-    plan_method: impl HubRpc<
-        Request = hub_types::PlanSigningKeyMutationRequest,
-        Response = hub_types::TopologyPlanResponse,
-    >,
-    apply_method: impl HubRpc<
-        Request = hub_types::ApplyTopologyPlanRequest,
-        Response = hub_types::SigningKeyResponse,
-    > + Copy,
-) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    let mutation = retained_apply_mutation(apply);
-    topology_mutation(
-        printer,
-        &client,
-        plan_method,
-        apply_method,
-        &hub_types::PlanSigningKeyMutationRequest::default(),
-        &mutation,
-        apply_topology_plan,
-    )
-    .await
-}
-
-async fn apply_retire_signing_key(printer: &Printer, apply: &HubReviewedApplyArgs) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    let mutation = retained_apply_mutation(apply);
-    topology_mutation::<_, hub_types::ApplyTopologyPlanRequest, hub_types::SigningKeyResponse, _>(
-        printer,
-        &client,
-        HubTopologyMethod::PlanRetireSigningKey,
-        HubTopologyMethod::RetireSigningKey,
-        &hub_types::PlanRetireSigningKeyRequest::default(),
-        &mutation,
-        apply_topology_plan,
-    )
-    .await
-}
-
-async fn apply_signing_key_usage(printer: &Printer, apply: &HubReviewedApplyArgs) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    let mutation = retained_apply_mutation(apply);
-    topology_mutation::<_, hub_types::ApplyTopologyPlanRequest, hub_types::SigningKeyUsageResponse, _>(
-        printer,
-        &client,
-        HubTopologyMethod::PlanSetSigningKeyUsage,
-        HubTopologyMethod::SetSigningKeyUsage,
-        &hub_types::PlanSigningKeyUsageRequest::default(),
-        &mutation,
-        apply_topology_plan,
-    )
-    .await
 }

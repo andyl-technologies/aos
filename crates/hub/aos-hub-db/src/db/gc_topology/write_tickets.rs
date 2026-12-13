@@ -6,7 +6,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
 use crate::db::{Database, validate_key_bytes};
-use crate::value::Row;
 
 use super::deletion_jobs::CACHE_GC_CLOCK_SKEW_SECS;
 use super::types::{
@@ -3125,71 +3124,31 @@ impl Database {
     }
 }
 
-fn row_to_cache_multipart_upload(row: &Row) -> Result<CacheMultipartUploadRecord> {
-    Ok(CacheMultipartUploadRecord {
-        ticket_id: row.get(0)?,
-        cache_id: row.get(1)?,
-        placement_id: row.get(2)?,
-        object_key: row.get(3)?,
-        state: row.get(4)?,
-        backend_upload_id: row.get(5)?,
-        create_token: row.get(6)?,
-        create_dispatched_at: row.get(7)?,
-        create_expires_at: row.get(8)?,
-        create_closed_at: row.get(9)?,
-        complete_token: row.get(10)?,
-        complete_dispatched_at: row.get(11)?,
-        complete_expires_at: row.get(12)?,
-        complete_closed_at: row.get(13)?,
-        declared_size: row.get(14)?,
-        declared_parts_count: row.get(15)?,
-        declared_parts_bytes: row.get(16)?,
-        leaked_bytes: row.get(17)?,
-        resource_version: row.get(18)?,
-        created_at: row.get(19)?,
-        settled_at: row.get(20)?,
-    })
-}
+row_decoder!(fn row_to_cache_multipart_upload -> CacheMultipartUploadRecord {
+    ticket_id, cache_id, placement_id, object_key, state, backend_upload_id, create_token,
+    create_dispatched_at, create_expires_at, create_closed_at, complete_token,
+    complete_dispatched_at, complete_expires_at, complete_closed_at, declared_size,
+    declared_parts_count, declared_parts_bytes, leaked_bytes, resource_version,
+    created_at, settled_at,
+});
 
-pub(in crate::db) fn row_to_cache_write_ticket(row: &Row) -> Result<CacheWriteTicketRecord> {
-    Ok(CacheWriteTicketRecord {
-        ticket_id: row.get(0)?,
-        cache_id: row.get(1)?,
-        object_key: row.get(2)?,
-        declared_size: row.get(3)?,
-        observed_final_size: row.get(4)?,
-        uploaded_size: row.get(5)?,
-        upload_kind: row.get(6)?,
-        placement_id: row.get(7)?,
-        placement_resource_version: row.get(8)?,
-        placement_write_spec_version: row.get(9)?,
-        binding_id: row.get(10)?,
-        binding_resource_version: row.get(11)?,
-        binding_write_revision: row.get(12)?,
-        write_credential_purpose: row.get(13)?,
-        write_credential_generation: row.get(14)?,
-        presign_credential_purpose: row.get(15)?,
-        presign_credential_generation: row.get(16)?,
-        starting_inventory_generation: row.get(17)?,
-        covered_inventory_generation: row.get(18)?,
-        backend_upload_id: row.get(19)?,
-        state: row.get(20)?,
-        expires_at: row.get(21)?,
-        resource_version: row.get(22)?,
-        prior_object: row_to_write_object_identity(row, 23, 24, 25)?,
-        intended_object_hash: row.get(26)?,
-    })
-}
+row_decoder!(pub(in crate::db) fn row_to_cache_write_ticket(r) -> CacheWriteTicketRecord {
+    ticket_id, cache_id, object_key, declared_size, observed_final_size, uploaded_size,
+    upload_kind, placement_id, placement_resource_version, placement_write_spec_version,
+    binding_id, binding_resource_version, binding_write_revision,
+    write_credential_purpose, write_credential_generation, presign_credential_purpose,
+    presign_credential_generation, starting_inventory_generation,
+    covered_inventory_generation, backend_upload_id, state, expires_at, resource_version,
+    prior_object = decode_write_object_identity(&mut r)?,
+    intended_object_hash,
+});
 
-fn row_to_write_object_identity(
-    row: &Row,
-    size_index: usize,
-    hash_index: usize,
-    etag_index: usize,
+fn decode_write_object_identity(
+    r: &mut crate::db::row_decode::RowReader<'_>,
 ) -> Result<Option<WriteObjectIdentity>> {
-    let size = row.get::<Option<i64>>(size_index)?;
-    let sha256 = row.get::<Option<String>>(hash_index)?;
-    let strong_etag = row.get::<Option<String>>(etag_index)?;
+    let size: Option<i64> = r.next()?;
+    let sha256: Option<String> = r.next()?;
+    let strong_etag: Option<String> = r.next()?;
     match (size, sha256) {
         (None, None) if strong_etag.is_none() => Ok(None),
         (Some(size), Some(sha256)) => Ok(Some(WriteObjectIdentity {
@@ -3201,17 +3160,11 @@ fn row_to_write_object_identity(
     }
 }
 
-fn row_to_write_ticket_part(row: &Row) -> Result<WriteTicketPartRecord> {
-    let part_number = u32::try_from(row.get::<i64>(0)?)
-        .context("multipart part number is outside the u32 range")?;
-    Ok(WriteTicketPartRecord {
-        part_number,
-        admitted_size: row.get(1)?,
-        body_digest: row.get(2)?,
-        state: row.get(3)?,
-        etag: row.get(4)?,
-    })
-}
+row_decoder!(fn row_to_write_ticket_part(r) -> WriteTicketPartRecord {
+    part_number = u32::try_from(r.next::<i64>()?)
+        .context("multipart part number is outside the u32 range")?,
+    admitted_size, body_digest, state, etag,
+});
 
 fn validate_part_body_identity(part_number: u32, part_size: i64, body_digest: &str) -> Result<()> {
     if !(1..=10_000).contains(&part_number)

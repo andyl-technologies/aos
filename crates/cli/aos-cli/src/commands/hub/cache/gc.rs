@@ -9,7 +9,7 @@ use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mut
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_duration_seconds;
 use crate::commands::hub::mutation::{
-    confirm_destructive, topology_operation_apply, topology_plan, topology_read,
+    confirm_destructive, run_plan, run_read, topology_operation_apply, topology_read,
 };
 use crate::commands::hub::operation::{print_or_wait_operation, watch_hub_operation};
 use anyhow::{Context as _, Result};
@@ -19,10 +19,9 @@ use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 async fn cache_gc_policy(printer: &Printer, command: &HubCacheGcPolicyCmd) -> Result<()> {
     match command {
         HubCacheGcPolicyCmd::Show { access, cache } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetCacheGcPolicyResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetCacheGcPolicy,
                 &hub_types::GetCacheGcPolicyRequest {
                     cache_id: cache.clone(),
@@ -169,10 +168,9 @@ async fn cache_gc_runs(printer: &Printer, command: &HubCacheGcRunsCmd) -> Result
             cache,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListCacheGcRunsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListCacheGcRuns,
                 &hub_types::ListCacheGcRunsRequest {
                     cache_id: cache.clone(),
@@ -187,10 +185,9 @@ async fn cache_gc_runs(printer: &Printer, command: &HubCacheGcRunsCmd) -> Result
             cache,
             operation_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::CacheGcRunResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetCacheGcRun,
                 &hub_types::GetCacheOperationRequest {
                     cache_id: cache.clone(),
@@ -219,10 +216,9 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
             operation_id,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListCacheGcDeletionJobsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListCacheGcDeletionJobs,
                 &hub_types::ListCacheGcDeletionJobsRequest {
                     cache_id: cache.clone(),
@@ -238,10 +234,9 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
             cache,
             job_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::CacheGcDeletionJobResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetCacheGcDeletionJob,
                 &hub_types::GetCacheGcDeletionJobRequest {
                     cache_id: cache.clone(),
@@ -261,11 +256,9 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
                     !if_version.is_empty(),
                     "cache GC deletion retry requires a non-empty --if-version"
                 );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanRetryCacheGcDeletionJob,
                     &hub_types::PlanRetryCacheGcDeletionJobRequest {
                         cache_id: cache.clone(),
@@ -273,7 +266,6 @@ async fn cache_gc_jobs(printer: &Printer, command: &HubCacheGcJobsCmd) -> Result
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
@@ -341,10 +333,9 @@ pub(super) async fn cache_gc(printer: &Printer, command: &HubCacheGcCmd) -> Resu
                 cache,
                 plan_id,
             }) => {
-                let client = hub_client(&access.hub, access.token.as_deref()).await?;
-                topology_read::<_, hub_types::CacheGcPlanResponse>(
+                run_read(
                     printer,
-                    &client,
+                    access,
                     HubTopologyMethod::GetCacheGcPlan,
                     &hub_types::GetCacheGcPlanRequest {
                         cache_id: cache.clone(),

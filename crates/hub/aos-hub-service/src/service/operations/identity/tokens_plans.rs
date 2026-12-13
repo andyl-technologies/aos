@@ -98,10 +98,7 @@ impl RpcService {
             ttl_secs: effective_ttl,
             comment,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "issue_access_token",
             &input.scope,
@@ -112,7 +109,6 @@ impl RpcService {
                 input.owner_kind, input.owner_ref
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -160,10 +156,7 @@ impl RpcService {
         let input = AccessTokenRetirementPlanInput {
             token_id: req.token_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "retire_access_token",
             &token_scope,
@@ -171,7 +164,6 @@ impl RpcService {
             &req.idempotency_key,
             vec![format!("retire access token {}", input.token_id)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

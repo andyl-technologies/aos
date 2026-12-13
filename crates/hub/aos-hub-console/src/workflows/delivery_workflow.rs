@@ -9,9 +9,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    CopyButton, HelpTooltip, InlineError, ProviderProbeEditor, ReviewedPlanCard, StatusBadge,
+    CopyButton, HelpTooltip, InlineError, PlanReview, ProviderProbeEditor, StatusBadge,
 };
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{
     DeliverySetupAccess, DeliveryWorkflowAction, delivery_draft_prerequisites,
@@ -517,8 +517,7 @@ fn DeliveryDestinationForm(
                     </button>
                 </div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </div>
     }
 }
@@ -841,24 +840,13 @@ fn DeliveryWorkflowCard(
             expected_resource_version: activate_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        pending.set(None);
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_ACTIVATE_DELIVERY_DESTINATION_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_ACTIVATE_DELIVERY_DESTINATION_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
     let apply_client = client;
     let on_apply = Callback::new(move |()| {
@@ -922,8 +910,7 @@ fn DeliveryWorkflowCard(
                 None => ().into_any(),
             })}
             <button class="table-action" type="button" disabled=move || busy.get() on:click=on_refresh>"Refresh status"</button>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
             <details class="advanced-controls"><summary>"Inspect workflow resources"</summary><div class="resource-identity"><div><span>"Domain"</span><code>{workflow.domain_id}</code></div><div><span>"Endpoint"</span><code>{format!("{}@{}", workflow.endpoint_id, workflow.endpoint_generation)}</code></div><div><span>"Gateway"</span><code>{workflow.gateway_id}</code></div><div><span>"Route"</span><code>{workflow.route_id}</code></div><div><span>"Version"</span><code>{workflow.resource_version}</code></div></div></details>
         </article>
     }

@@ -3,7 +3,7 @@
 //! and the autoindex fallback — all over the real router against a
 //! signed fixture surface.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::Arc;

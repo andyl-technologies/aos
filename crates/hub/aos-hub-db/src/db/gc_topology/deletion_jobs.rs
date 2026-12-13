@@ -4,7 +4,6 @@ use anyhow::{Context, Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
 use crate::db::Database;
-use crate::value::Row;
 
 use super::types::{
     CacheGcLeakRecord, CacheLocationQuotaChargeRecord, DeletionAttempt, ObjectDeletionJobRecord,
@@ -2960,86 +2959,25 @@ impl Database {
     }
 }
 
-fn row_to_object_deletion_job(row: &Row) -> Result<ObjectDeletionJobRecord> {
-    Ok(ObjectDeletionJobRecord {
-        job_id: row.get(0)?,
-        cache_id: row.get(1)?,
-        operation_id: row.get(2)?,
-        surface_object_id: row.get(3)?,
-        placement_id: row.get(4)?,
-        phase: row.get(5)?,
-        state: row.get(6)?,
-        attempt_count: row.get(7)?,
-        max_attempts: row.get(8)?,
-        next_attempt_at: row.get(9)?,
-        error_class: row.get(10)?,
-        error: row.get(11)?,
-        confirmed_reclaimed_bytes: row.get(12)?,
-        leaked_bytes: row.get(13)?,
-        resource_version: row.get(14)?,
-        expected_provider_version: row.get(15)?,
-        lease_owner: row.get(16)?,
-        lease_expires_at: row.get(17)?,
-        claim_epoch: row.get(18)?,
-        max_claims: row.get(19)?,
-    })
-}
+row_decoder!(fn row_to_object_deletion_job -> ObjectDeletionJobRecord {
+    job_id, cache_id, operation_id, surface_object_id, placement_id, phase, state,
+    attempt_count, max_attempts, next_attempt_at, error_class, error,
+    confirmed_reclaimed_bytes, leaked_bytes, resource_version, expected_provider_version,
+    lease_owner, lease_expires_at, claim_epoch, max_claims,
+});
 
-fn row_to_deletion_attempt(row: &Row) -> Result<DeletionAttempt> {
-    Ok(DeletionAttempt {
-        request_id: row.get(0)?,
-        cache_id: row.get(1)?,
-        job_id: row.get(2)?,
-        attempt_number: row.get(3)?,
-        placement_id: row.get(4)?,
-        surface_object_id: row.get(5)?,
-        object_key: row.get(6)?,
-        expected_etag: row.get(7)?,
-        expected_hash: row.get(8)?,
-        expected_size: row.get(9)?,
-        expected_inventory_generation: row.get(10)?,
-        binding_id: row.get(11)?,
-        binding_resource_version: row.get(12)?,
-        delete_credential_generation: row.get(13)?,
-        state: row.get(14)?,
-        outcome: row.get(15)?,
-        response_etag: row.get(16)?,
-        response_hash: row.get(17)?,
-        response_size: row.get(18)?,
-        error_class: row.get(19)?,
-        response_detail: row.get(20)?,
-        requested_at: row.get(21)?,
-        responded_at: row.get(22)?,
-        finalized_at: row.get(23)?,
-        expected_provider_version: row.get(24)?,
-        settlement_expires_at: row.get(25)?,
-        settled_at: row.get(26)?,
-    })
-}
+row_decoder!(fn row_to_deletion_attempt -> DeletionAttempt {
+    request_id, cache_id, job_id, attempt_number, placement_id, surface_object_id,
+    object_key, expected_etag, expected_hash, expected_size,
+    expected_inventory_generation, binding_id, binding_resource_version,
+    delete_credential_generation, state, outcome, response_etag, response_hash,
+    response_size, error_class, response_detail, requested_at, responded_at,
+    finalized_at, expected_provider_version, settlement_expires_at, settled_at,
+});
 
-fn row_to_cache_gc_leak(row: &Row) -> Result<CacheGcLeakRecord> {
-    Ok(CacheGcLeakRecord {
-        cache_id: row.get(0)?,
-        placement_id: row.get(1)?,
-        object_key: row.get(2)?,
-        org_id: row.get(3)?,
-        job_id: row.get(4)?,
-        leaked_bytes: row.get(5)?,
-        reason: row.get(6)?,
-        recorded_at: row.get(7)?,
-    })
-}
-
-fn row_to_cache_location_quota_charge(row: &Row) -> Result<CacheLocationQuotaChargeRecord> {
-    Ok(CacheLocationQuotaChargeRecord {
-        cache_id: row.get(0)?,
-        placement_id: row.get(1)?,
-        object_key: row.get(2)?,
-        org_id: row.get(3)?,
-        charged_bytes: row.get(4)?,
-        updated_at: row.get(5)?,
-    })
-}
+row_decoder!(fn row_to_cache_gc_leak -> CacheGcLeakRecord {
+    cache_id, placement_id, object_key, org_id, job_id, leaked_bytes, reason, recorded_at,
+});
 
 /// Key prefix in `instance_config` storing observed per-object guard
 /// incarnations from `/head` or inventory scans (`EFF-6`).
@@ -3205,3 +3143,7 @@ impl Database {
         Ok((incarnation > 0).then_some(incarnation))
     }
 }
+
+row_decoder!(fn row_to_cache_location_quota_charge -> CacheLocationQuotaChargeRecord {
+    cache_id, placement_id, object_key, org_id, charged_bytes, updated_at,
+});

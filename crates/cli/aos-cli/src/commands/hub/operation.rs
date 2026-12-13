@@ -3,7 +3,7 @@
 use crate::cli::{HubOperationArgs, HubOperationCmd};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_duration_seconds;
-use crate::commands::hub::mutation::{new_idempotency_key, topology_read};
+use crate::commands::hub::mutation::{new_idempotency_key, run_read};
 use crate::commands::hub::output::print_topology_message;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
@@ -137,10 +137,9 @@ pub(super) async fn operation(printer: &Printer, command: &HubOperationCmd) -> R
             access,
             operation_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::OperationDetailResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetOperation,
                 &hub_types::GetOperationRequest {
                     operation_id: operation_id.clone(),
@@ -155,10 +154,9 @@ pub(super) async fn operation(printer: &Printer, command: &HubOperationCmd) -> R
             state,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListOperationsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListOperations,
                 &hub_types::ListOperationsRequest {
                     target: target.as_deref().map(operation_list_target).transpose()?,
@@ -183,10 +181,9 @@ pub(super) async fn operation(printer: &Printer, command: &HubOperationCmd) -> R
             operation_id,
             if_version,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::OperationDetailResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::CancelOperation,
                 &hub_types::MutateOperationRequest {
                     operation_id: operation_id.clone(),

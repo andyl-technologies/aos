@@ -303,6 +303,43 @@ impl PlanState {
         }
     }
 
+    /// Non-generic core planner: keeps a single async state machine in WASM.
+    fn begin_raw(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+        request_body: String,
+        idempotency_key: String,
+        draft_epoch: Option<RwSignal<u64>>,
+    ) {
+        let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
+        self.error.set(None);
+        self.pending.set(None);
+        self.busy.set(true);
+
+        spawn_workflow_task(async move {
+            let result = client
+                .call_raw(path, request_body)
+                .await
+                .map_err(|failure| failure.to_string())
+                .and_then(|body| {
+                    serde_json::from_str::<aos_hub_api::TopologyPlanResponse>(&body)
+                        .map_err(|err| format!("invalid Hub response: {err}"))
+                })
+                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
+            let is_current = draft_epoch
+                .zip(planned_epoch)
+                .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
+            if is_current {
+                match result {
+                    Ok(reviewed) => self.pending.set(Some(reviewed)),
+                    Err(detail) => self.error.set(Some(detail)),
+                }
+            }
+            self.busy.set(false);
+        });
+    }
+
     /// Submits one typed planning RPC and stores the reviewed plan if the draft
     /// epoch has not advanced while the request was in flight.
     pub(crate) fn begin<RequestMessage>(
@@ -313,27 +350,27 @@ impl PlanState {
         idempotency_key: String,
         draft_epoch: Option<RwSignal<u64>>,
     ) where
-        RequestMessage: serde::Serialize + 'static,
+        RequestMessage: serde::Serialize,
     {
-        let planned_epoch = draft_epoch.map(|epoch| epoch.get_untracked());
-        self.error.set(None);
-        self.pending.set(None);
-        self.busy.set(true);
+        match serde_json::to_string(&request) {
+            Ok(body) => self.begin_raw(client, path, body, idempotency_key, draft_epoch),
+            Err(err) => self.error.set(Some(format!("invalid request: {err}"))),
+        }
+    }
 
+    /// Non-generic core applier: keeps a single async state machine in WASM.
+    fn apply_raw(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+        request_body: String,
+        on_success: Box<dyn FnOnce(String)>,
+    ) {
+        self.busy.set(true);
         spawn_workflow_task(async move {
-            let result = client
-                .call(path, &request)
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            let is_current = draft_epoch
-                .zip(planned_epoch)
-                .is_none_or(|(epoch, planned)| epoch.get_untracked() == planned);
-            if is_current {
-                match result {
-                    Ok(reviewed) => self.pending.set(Some(reviewed)),
-                    Err(detail) => self.error.set(Some(detail)),
-                }
+            match client.call_raw(path, request_body).await {
+                Ok(body) => on_success(body),
+                Err(failure) => self.error.set(Some(failure.to_string())),
             }
             self.busy.set(false);
         });
@@ -357,18 +394,25 @@ impl PlanState {
             let Some(reviewed) = self.pending.get_untracked() else {
                 return;
             };
-            let client = client.clone();
-            let request = build_request(&reviewed);
-            let on_success = std::sync::Arc::clone(&on_success);
-            self.busy.set(true);
-
-            spawn_workflow_task(async move {
-                match client.call::<_, ResponseMessage>(path, &request).await {
-                    Ok(response) => on_success(response),
-                    Err(failure) => self.error.set(Some(failure.to_string())),
+            let body = match serde_json::to_string(&build_request(&reviewed)) {
+                Ok(body) => body,
+                Err(err) => {
+                    self.error.set(Some(format!("invalid request: {err}")));
+                    return;
                 }
-                self.busy.set(false);
-            });
+            };
+            let on_success = std::sync::Arc::clone(&on_success);
+            self.apply_raw(
+                client.clone(),
+                path,
+                body,
+                Box::new(
+                    move |raw| match serde_json::from_str::<ResponseMessage>(&raw) {
+                        Ok(response) => on_success(response),
+                        Err(err) => self.error.set(Some(format!("invalid Hub response: {err}"))),
+                    },
+                ),
+            );
         })
     }
 
@@ -389,6 +433,27 @@ impl PlanState {
             path,
             build_request,
             |_| crate::app::refresh(),
+        )
+    }
+
+    /// Returns an apply callback that builds a typed request from the active
+    /// reviewed plan and navigates to `destination` on success.
+    pub(crate) fn apply_navigate<ApplyRequest, ResponseMessage>(
+        self,
+        client: crate::transport::ApiClient,
+        path: &'static str,
+        build_request: impl Fn(&PendingPlan) -> ApplyRequest + Send + Sync + 'static,
+        destination: String,
+    ) -> Callback<()>
+    where
+        ApplyRequest: serde::Serialize + 'static,
+        ResponseMessage: serde::de::DeserializeOwned + 'static,
+    {
+        self.apply_with_outcome::<ApplyRequest, ResponseMessage>(
+            client,
+            path,
+            build_request,
+            move |_| crate::app::navigate(&destination),
         )
     }
 

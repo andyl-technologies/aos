@@ -176,10 +176,7 @@ impl RpcService {
             surface: Self::route_surface_plan_seal(surface),
             baseline_resource_version,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "set_route_advertisement",
             &owner_scope_key,
@@ -190,7 +187,6 @@ impl RpcService {
                 input.request.route_id, input.request.audience
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

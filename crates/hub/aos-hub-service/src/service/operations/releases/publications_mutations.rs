@@ -104,85 +104,84 @@ impl RpcService {
         let claims = self
             .require_control_plan_permission(auth, &req.plan_id, Permission::IamAdmin)
             .await?;
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                KIND,
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (plan, input): (_, OrganizationDomainPlanInput) = self
-            .load_control_plan(auth, &req.plan_id, KIND, Some(&req.confirmation_hash))
-            .await?;
-        let org = self
-            .db
-            .org_by_slug(&input.org_slug)
-            .await
-            .map_err(RpcError::internal)?
-            .filter(|org| org.id == input.org_id)
-            .ok_or_else(|| {
-                RpcError::FailedPrecondition("organization changed after planning".into())
-            })?;
-        let scope = Scope::parse(&org.stable_id);
-        self.require_permission(&claims, Permission::IamAdmin, &scope)
-            .await?;
-        let current = self
-            .db
-            .org_domain(&input.domain)
-            .await
-            .map_err(RpcError::internal)?
-            .filter(|record| record.org_id == org.id)
-            .ok_or_else(|| RpcError::FailedPrecondition("domain claim disappeared".into()))?;
-        if current.resource_version != input.baseline_resource_version.unwrap_or(-1)
-            || current.incarnation_id != input.baseline_incarnation_id
-        {
-            return Err(RpcError::FailedPrecondition(
-                "domain claim changed after planning".into(),
-            ));
-        }
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
-        let event_id = control_audit_event_id("domain:release", &plan.plan_id);
-        let commit = Self::atomic_plan_commit(
-            &plan,
-            &claims,
-            &req.idempotency_key,
+
+        let req = &req;
+        self.apply_atomic_control_plan(
+            auth,
+            &req.plan_id,
+            KIND,
             Some(&req.confirmation_hash),
-            &result_json,
-            clock::now_unix_secs(),
-        )?;
-        if let Err(error) = self
-            .db
-            .apply_org_domain_release_plan(
-                &current,
-                scope.as_str(),
-                &commit,
-                &claims.sub,
-                &event_id,
-            )
-            .await
-        {
-            if let Some(replayed) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    KIND,
-                    Some(&req.confirmation_hash),
+            &req.idempotency_key,
+            |plan, input: OrganizationDomainPlanInput| async move {
+                let org = self
+                    .db
+                    .org_by_slug(&input.org_slug)
+                    .await
+                    .map_err(RpcError::internal)?
+                    .filter(|org| org.id == input.org_id)
+                    .ok_or_else(|| {
+                        RpcError::FailedPrecondition("organization changed after planning".into())
+                    })?;
+                let scope = Scope::parse(&org.stable_id);
+                self.require_permission(&claims, Permission::IamAdmin, &scope)
+                    .await?;
+                let current = self
+                    .db
+                    .org_domain(&input.domain)
+                    .await
+                    .map_err(RpcError::internal)?
+                    .filter(|record| record.org_id == org.id)
+                    .ok_or_else(|| {
+                        RpcError::FailedPrecondition("domain claim disappeared".into())
+                    })?;
+                if current.resource_version != input.baseline_resource_version.unwrap_or(-1)
+                    || current.incarnation_id != input.baseline_incarnation_id
+                {
+                    return Err(RpcError::FailedPrecondition(
+                        "domain claim changed after planning".into(),
+                    ));
+                }
+                let response = pb::DeleteTopologyResourceResponse { deleted: true };
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let event_id = control_audit_event_id("domain:release", &plan.plan_id);
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
                     &req.idempotency_key,
-                )
-                .await?
-            {
-                return Ok(replayed);
-            }
-            return Err(RpcError::FailedPrecondition(format!(
-                "domain claim changed after planning: {error:#}"
-            )));
-        }
-        Ok(response)
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    clock::now_unix_secs(),
+                )?;
+                if let Err(error) = self
+                    .db
+                    .apply_org_domain_release_plan(
+                        &current,
+                        scope.as_str(),
+                        &commit,
+                        &claims.sub,
+                        &event_id,
+                    )
+                    .await
+                {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            KIND,
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(RpcError::FailedPrecondition(format!(
+                        "domain claim changed after planning: {error:#}"
+                    )));
+                }
+                Ok(response)
+            },
+        )
+        .await
     }
 }

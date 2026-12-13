@@ -62,10 +62,7 @@ impl RpcService {
             name: req.name,
             baseline_principal_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_service_account",
             &org.stable_id,
@@ -76,7 +73,6 @@ impl RpcService {
                 input.org_slug, input.name
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -303,10 +299,7 @@ impl RpcService {
             org_id: org.id,
             owner_scope_key: org.stable_id.clone(),
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_project",
             &org.stable_id,
@@ -314,7 +307,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("create project path '{}'", input.request.path)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -375,10 +367,7 @@ impl RpcService {
             path: project.path.clone(),
             expected_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_project",
             &project_scope_key,
@@ -386,7 +375,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("delete empty project path '{}'", input.path)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

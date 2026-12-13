@@ -4,11 +4,7 @@ use crate::cli::{
     HubServiceAccountCmd, HubServiceAccountCreateCmd, HubServiceAccountDeleteCmd,
     HubServiceAccountUpdateCmd,
 };
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
-use crate::commands::hub::mutation::{
-    retained_apply_mutation, retained_plan_mutation, topology_mutation, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -28,10 +24,9 @@ pub(super) async fn service_account(
             org,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListServiceAccounts,
                 &hub_types::ListServiceAccountsRequest {
                     org_slug: org.clone(),
@@ -42,10 +37,9 @@ pub(super) async fn service_account(
             .await
         }
         HubServiceAccountCmd::Show { access, org, name } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetServiceAccount,
                 &hub_types::GetServiceAccountRequest {
                     org_slug: org.clone(),
@@ -61,39 +55,21 @@ pub(super) async fn service_account(
                 name,
                 if_version,
             } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, if_version.as_deref());
-                topology_mutation(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanCreateServiceAccount,
-                    HubTopologyMethod::CreateServiceAccount,
                     &hub_types::PlanCreateServiceAccountRequest {
                         org_slug: org.clone(),
                         name: name.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubServiceAccountCreateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                let mutation = retained_apply_mutation(apply);
-                topology_mutation(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanCreateServiceAccount,
-                    HubTopologyMethod::CreateServiceAccount,
-                    &hub_types::PlanCreateServiceAccountRequest::default(),
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::CreateServiceAccount).await
             }
         },
         HubServiceAccountCmd::Update { command } => match command {
@@ -104,14 +80,10 @@ pub(super) async fn service_account(
                 new_name,
                 if_version,
             } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-                topology_mutation(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanUpdateServiceAccount,
-                    HubTopologyMethod::UpdateServiceAccount,
                     &hub_types::PlanUpdateServiceAccountRequest {
                         org_slug: org.clone(),
                         name: name.clone(),
@@ -119,24 +91,11 @@ pub(super) async fn service_account(
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubServiceAccountUpdateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                let mutation = retained_apply_mutation(apply);
-                topology_mutation(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanUpdateServiceAccount,
-                    HubTopologyMethod::UpdateServiceAccount,
-                    &hub_types::PlanUpdateServiceAccountRequest::default(),
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::UpdateServiceAccount).await
             }
         },
         HubServiceAccountCmd::Delete { command } => match command {
@@ -146,38 +105,21 @@ pub(super) async fn service_account(
                 name,
                 if_version,
             } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-                topology_mutation(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanDeleteServiceAccount,
-                    HubTopologyMethod::DeleteServiceAccount,
                     &hub_types::PlanDeleteServiceAccountRequest {
                         org_slug: org.clone(),
                         name: name.clone(),
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubServiceAccountDeleteCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                let mutation = retained_apply_mutation(apply);
-                topology_mutation(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanDeleteServiceAccount,
-                    HubTopologyMethod::DeleteServiceAccount,
-                    &hub_types::PlanDeleteServiceAccountRequest::default(),
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::DeleteServiceAccount).await
             }
         },
     }

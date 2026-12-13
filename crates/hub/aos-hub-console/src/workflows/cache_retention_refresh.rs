@@ -7,8 +7,8 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::prelude::*;
 
 use crate::cache_models::operation_failure_message;
-use crate::components::{InlineError, ReviewedPlanCard};
-use crate::mutation::{PendingPlan, idempotency_key};
+use crate::components::{InlineError, PlanReview};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key};
 use crate::transport::ApiClient;
 
 /// Renders a reviewed refresh of every registry retention subscription.
@@ -72,23 +72,13 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
         };
         let client = plan_client.clone();
         error.set(None);
-        pending.set(None);
-        busy.set(true);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINARY_CACHE_SERVICE_PLAN_REFRESH_ALL_RETENTION_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINARY_CACHE_SERVICE_PLAN_REFRESH_ALL_RETENTION_PATH,
+            request,
+            key,
+            None,
+        );
     };
     let on_apply = Callback::new(move |()| {
         let Some(reviewed) = pending.get_untracked() else {
@@ -129,10 +119,7 @@ fn RefreshAllEditor(client: ApiClient, cache_id: String, version: String) -> imp
             </div>
             <p>"Creates one operation that resolves every subscription and atomically advances the cache root generation."</p>
             <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_plan>"Review refresh all"</button>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }

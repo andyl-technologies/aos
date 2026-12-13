@@ -4,7 +4,7 @@
 //! catalog, route a root-mounted registry through the native Axum shell, and
 //! then exercise both raw Distribution requests and the production OCI client.
 
-mod common;
+use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -53,7 +53,7 @@ use tokio_util::sync::CancellationToken;
 
 const TEST_JWT_SECRET: &[u8] = b"native-oci-distribution-test-secret";
 const OCI_JWS_HEADER: &[u8] = br#"{"alg":"HS256","typ":"application/vnd.aos.oci-token+jwt"}"#;
-const OCI_PROTOCOL_TRANSCRIPT: &str = include_str!("fixtures/oci-protocol-parity-v1.json");
+const OCI_PROTOCOL_TRANSCRIPT: &str = include_str!("../fixtures/oci-protocol-parity-v1.json");
 
 #[derive(serde::Deserialize)]
 struct ProtocolTranscript {

@@ -7,54 +7,23 @@
 //! revert with conflict detection and the security-object exemptions — plus
 //! the RPC authz mirror (audit.read / registry.configure on the scope).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::config::{self, ConfigOp, MembershipChange};
 use aos_hub_native::db::Database;
 use aos_hub_native::domain::{Permission, Principal, Role, Scope};
-use aos_hub_native::server::{router, AppState};
-use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use aos_hub_native::server::{AppState, router};
+use axum::http::StatusCode;
 use tower::ServiceExt;
 
 /// Deterministic HS256 key so tests can mint matching JWTs.
 const TEST_JWT_SECRET: &[u8] = b"config-test-secret-32-byte-key!!";
 
 async fn app_state(db: Arc<Database>) -> Arc<AppState> {
-    let auth = Arc::new(AuthState {
-        db: Arc::clone(&db),
-        jwt_keys: JwtKeys::from_secret(TEST_JWT_SECRET),
-        access_token_ttl: 900,
-        ratelimit: aos_hub_native::ratelimit::RateLimiter::new().into(),
-        trusted_proxy: false,
-    });
-    Arc::new(AppState {
-        db,
-        external_url: "http://127.0.0.1:8420".into(),
-        deployment_id: None,
-        ratelimit: auth.ratelimit.clone(),
-        trusted_proxy: false,
-        auth,
-        leases: std::sync::Arc::new(aos_hub_service::lease::InMemoryLease::new()),
-        sealer: aos_hub_native::auth::oidc::dev_sealer(),
-        secret_versions: aos_hub_model::secret_version::EmptySecretVersionResolver::shared(),
-        http: aos_hub_native::fetch::hardened_client().await,
-        image_snapshots: None,
-        mailer: std::sync::Arc::new(aos_hub_native::auth::magic::LogMailer),
-        dev: false,
-        delivery_attestation_verifier: None,
-        domain_probe_terminator: None,
-        identity_domain_verifier: None,
-        route_reservation_keyring: None,
-        container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
-        release_evidence: None,
-        supervisor: None,
-        maintenance_jobs: None,
-    })
+    crate::support::app_state_with(db, TEST_JWT_SECRET, false).await
 }
 
 async fn bearer(db: &Database, principal: Principal, scope: &str, perms: &[Permission]) -> String {
@@ -74,27 +43,7 @@ async fn rpc(
     json: serde_json::Value,
     auth: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut req = Request::builder()
-        .method("POST")
-        .uri(format!("/aos.hub.v1.{method}"))
-        .header(header::HOST, "127.0.0.1:8420")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("connect-protocol-version", "1");
-    if let Some(auth) = auth {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {auth}"));
-    }
-    let resp = app
-        .clone()
-        .oneshot(req.body(Body::from(json.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
+    crate::support::post_connect(app, method, json, auth).await
 }
 
 /// Create org "acme" with a managed (unindexed) registry at
@@ -117,8 +66,8 @@ async fn update_registry_visibility(
 ) -> config::ChangeId {
     let registry = db.registry_by_id(registry_id).await.unwrap().unwrap();
     let change_id = config::ChangeId(uuid::Uuid::new_v4().to_string());
-    assert!(db
-        .seed_registry_configuration_for_test(
+    assert!(
+        db.seed_registry_configuration_for_test(
             registry_id,
             registry.resource_version,
             visibility,
@@ -131,7 +80,8 @@ async fn update_registry_visibility(
             "alice@acme.com",
         )
         .await
-        .unwrap());
+        .unwrap()
+    );
     change_id
 }
 
@@ -424,11 +374,12 @@ async fn membership_revoke_revert_produces_invitation_not_silent_regrant() {
     .await
     .unwrap();
     // The grant is gone after the revoke.
-    assert!(db
-        .list_memberships_for("user", member_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_memberships_for("user", member_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Revert the revoke: it must NOT silently re-grant; it produces an
     // invitation revision instead.
@@ -458,11 +409,12 @@ async fn membership_revoke_revert_produces_invitation_not_silent_regrant() {
     )
     .await
     .unwrap();
-    assert!(db
-        .list_memberships_for("user", member_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_memberships_for("user", member_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 // -- RPC: ListAudit / GetChangeset ------------------------------------------

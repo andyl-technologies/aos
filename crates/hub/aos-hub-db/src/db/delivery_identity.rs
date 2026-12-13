@@ -820,140 +820,63 @@ fn normalize_page_size(page_size: u32) -> i64 {
     i64::from(page_size.clamp(1, 200))
 }
 
-fn row_to_domain(row: &Row) -> Result<DeliveryDomainRecord> {
-    Ok(DeliveryDomainRecord {
-        id: row.get(0)?,
-        stable_id: row.get(1)?,
-        org_id: row.get(2)?,
-        owner_scope_key: row.get(3)?,
-        hostname: row.get(4)?,
-        dns_configuration_json: row.get(5)?,
-        dns_state: row.get(6)?,
-        certificate_configuration_json: row.get(7)?,
-        certificate_state: row.get(8)?,
-        verified_at: row.get(9)?,
-        observed_at: row.get(10)?,
-        observation_error: row.get(11)?,
-        observation_digest: row.get(12)?,
-        probe_location: row.get(13)?,
-        resource_version: row.get(14)?,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-    })
-}
+row_decoder!(fn row_to_domain -> DeliveryDomainRecord {
+    id, stable_id, org_id, owner_scope_key, hostname, dns_configuration_json, dns_state,
+    certificate_configuration_json, certificate_state, verified_at, observed_at,
+    observation_error, observation_digest, probe_location, resource_version, created_at,
+    updated_at,
+});
 
-fn row_to_boundary(row: &Row) -> Result<NetworkPolicyRecord> {
-    Ok(NetworkPolicyRecord {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        owner_scope_key: row.get(2)?,
-        name: row.get(3)?,
-        kind: row.get(4)?,
-        identity_spec_json: row.get(5)?,
-        identity_fingerprint: row.get(6)?,
-        default_revision: row.get(7)?,
-        default_revision_state: row.get(8)?,
-        resource_version: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
-    })
-}
+row_decoder!(fn row_to_boundary -> NetworkPolicyRecord {
+    id, org_id, owner_scope_key, name, kind, identity_spec_json, identity_fingerprint,
+    default_revision, default_revision_state, resource_version, created_at, updated_at,
+});
 
-fn row_to_boundary_revision(row: &Row) -> Result<NetworkPolicyRevisionRecord> {
-    Ok(NetworkPolicyRevisionRecord {
-        boundary_id: row.get(0)?,
-        revision: row.get(1)?,
-        spec: NetworkPolicyRevisionSpec {
-            protected_transport_required: row.get(2)?,
-            trusted_ingress_kind: row.get(3)?,
-            trusted_ingress_configuration: row.get(4)?,
-            source_allowlist_cidrs: row.get(5)?,
-            probe_location_configuration: row.get(6)?,
-        },
-        content_digest: row.get(7)?,
-        created_by: row.get(8)?,
-        created_at: row.get(9)?,
-        observation_state: row.get(10)?,
-        protected_transport_observed: row.get(11)?,
-        trusted_ingress_observed: row.get(12)?,
-        observed_at: row.get(13)?,
-        observation_error: row.get(14)?,
-        lifecycle_state: row.get(15)?,
-        activation_mode: row.get(16)?,
-        consumer_version: row.get(17)?,
-        activated_at: row.get(18)?,
-        retired_at: row.get(19)?,
-        resource_version: row.get(20)?,
-    })
-}
+row_decoder!(fn row_to_boundary_revision -> NetworkPolicyRevisionRecord {
+    boundary_id, revision,
+    spec: { NetworkPolicyRevisionSpec {
+        protected_transport_required, trusted_ingress_kind, trusted_ingress_configuration,
+        source_allowlist_cidrs, probe_location_configuration,
+    }},
+    content_digest, created_by, created_at, observation_state, protected_transport_observed,
+    trusted_ingress_observed, observed_at, observation_error, lifecycle_state,
+    activation_mode, consumer_version, activated_at, retired_at, resource_version,
+});
 
-fn row_to_endpoint(row: &Row) -> Result<EndpointRecord> {
-    Ok(EndpointRecord {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        owner_scope_key: row.get(2)?,
-        scheme: row.get(3)?,
-        domain_id: row.get(4)?,
-        domain_stable_id: row.get(5)?,
-        ipv4_bytes: row.get(6)?,
-        ipv6_bytes: row.get(7)?,
-        effective_port: row.get(8)?,
-        network_policy_id: row.get(9)?,
-        cleartext_acknowledged_at: row.get(10)?,
-        desired_generation: row.get(11)?,
-        endpoint_identity_digest: row.get(12)?,
-        resource_version: row.get(13)?,
-        created_at: row.get(14)?,
-        updated_at: row.get(15)?,
-    })
-}
+row_decoder!(fn row_to_endpoint -> EndpointRecord {
+    id, org_id, owner_scope_key, scheme, domain_id, domain_stable_id, ipv4_bytes,
+    ipv6_bytes, effective_port, network_policy_id, cleartext_acknowledged_at,
+    desired_generation, endpoint_identity_digest, resource_version, created_at, updated_at,
+});
 
 fn row_to_endpoint_revision(row: &Row) -> Result<EndpointRevisionRecord> {
-    let ingress_kind = row.get(4)?;
-    Ok(EndpointRevisionRecord {
-        endpoint_id: row.get(0)?,
-        generation: row.get(1)?,
-        network_policy_id: row.get(2)?,
-        boundary_revision: row.get(3)?,
-        spec: EndpointRevisionSpec {
-            boundary_revision: row.get(3)?,
-            ingress_kind,
-            listener_configuration: row.get(5)?,
-            tls_configuration: row.get(6)?,
-            probe_configuration: row.get(7)?,
-        },
-        content_digest: row.get(8)?,
-        created_by: row.get(9)?,
-        created_at: row.get(10)?,
-    })
+    let mut r = super::row_decode::RowReader::new(row);
+    let endpoint_id = r.next()?;
+    let generation = r.next()?;
+    let network_policy_id = r.next()?;
+    let boundary_revision: i64 = r.next()?;
+    Ok(from_row_fields!(r => EndpointRevisionRecord {
+        endpoint_id = endpoint_id,
+        generation = generation,
+        network_policy_id = network_policy_id,
+        boundary_revision = boundary_revision,
+        spec: { EndpointRevisionSpec {
+            boundary_revision = boundary_revision,
+            ingress_kind, listener_configuration, tls_configuration, probe_configuration,
+        }},
+        content_digest, created_by, created_at,
+    }))
 }
 
-fn row_to_pin_resolution_job(row: &Row) -> Result<TopologyPinResolutionJobRecord> {
-    Ok(TopologyPinResolutionJobRecord {
-        operation_id: row.get(0)?,
-        pin_id: row.get(1)?,
-        action_kind: row.get(2)?,
-        source_boundary_id: row.get(3)?,
-        source_boundary_revision: row.get(4)?,
-        source_consumer_scope_key: row.get(5)?,
-        source_grant_generation: row.get(6)?,
-        source_usage_kind: row.get(7)?,
-        source_target_kind: row.get(8)?,
-        source_target_stable_id: row.get(9)?,
-        source_target_generation_key: row.get(10)?,
-        source_target_configuration_digest: row.get(11)?,
-        source_target_resource_version: row.get(12)?,
-        replacement_target_kind: row.get(13)?,
-        replacement_target_stable_id: row.get(14)?,
-        replacement_target_generation_key: row.get(15)?,
-        replacement_target_configuration_digest: row.get(16)?,
-        replacement_target_resource_version: row.get(17)?,
-        state: row.get(18)?,
-        attempt: row.get(19)?,
-        error: row.get(20)?,
-        resource_version: row.get(21)?,
-    })
-}
+row_decoder!(fn row_to_pin_resolution_job -> TopologyPinResolutionJobRecord {
+    operation_id, pin_id, action_kind, source_boundary_id, source_boundary_revision,
+    source_consumer_scope_key, source_grant_generation, source_usage_kind,
+    source_target_kind, source_target_stable_id, source_target_generation_key,
+    source_target_configuration_digest, source_target_resource_version,
+    replacement_target_kind, replacement_target_stable_id,
+    replacement_target_generation_key, replacement_target_configuration_digest,
+    replacement_target_resource_version, state, attempt, error, resource_version,
+});
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1722,28 +1645,19 @@ impl Database {
     ) -> Result<DeliveryIdentityPage<DeliveryDomainRecord>> {
         validate_scope(owner_scope_key)?;
         let limit = normalize_page_size(page_size);
-        let rows = self
-            .backend
-            .query(
-                &format!(
-                    "SELECT {DOMAIN_COLUMNS} FROM domains d
-                     WHERE d.owner_scope_key = ?1 AND d.stable_id > ?2
-                     ORDER BY d.stable_id LIMIT ?3"
-                ),
-                &vals![owner_scope_key, after_stable_id.unwrap_or(""), limit + 1],
-            )
-            .await?;
-        let mut records: Vec<_> = rows.iter().map(row_to_domain).collect::<Result<_>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.stable_id.clone())
-        } else {
-            None
-        };
-        Ok(DeliveryIdentityPage {
-            records,
-            next_cursor,
-        })
+        let sql = format!(
+            "SELECT {DOMAIN_COLUMNS} FROM domains d
+             WHERE d.owner_scope_key = ?1 AND d.stable_id > ?2
+             ORDER BY d.stable_id LIMIT ?3"
+        );
+        self.query_cursor_page(
+            &sql,
+            &vals![owner_scope_key, after_stable_id.unwrap_or(""), limit + 1],
+            limit,
+            row_to_domain,
+            |record| record.stable_id.clone(),
+        )
+        .await
     }
 
     /// Lists all domains in one exact owner scope.
@@ -2626,39 +2540,30 @@ impl Database {
     ) -> Result<DeliveryIdentityPage<NetworkPolicyRecord>> {
         validate_scope(owner_scope_key)?;
         let limit = normalize_page_size(page_size);
-        let rows = self
-            .backend
-            .query(
-                &format!(
-                    "SELECT {BOUNDARY_COLUMNS} FROM network_policies b
-                     LEFT JOIN network_policy_defaults nd ON nd.boundary_id = b.id
-                     WHERE (b.owner_scope_key = ?1 OR (?4 = 1 AND EXISTS (
-                         SELECT 1 FROM network_policy_consumer_scopes grant_record
-                         WHERE grant_record.boundary_id = b.id
-                           AND grant_record.consumer_scope_key = ?1
-                           AND grant_record.state = 'active'
-                     ))) AND b.id > ?2
-                     ORDER BY b.id LIMIT ?3"
-                ),
-                &vals![
-                    owner_scope_key,
-                    after_id.unwrap_or(""),
-                    limit + 1,
-                    include_granted
-                ],
-            )
-            .await?;
-        let mut records: Vec<_> = rows.iter().map(row_to_boundary).collect::<Result<_>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.id.clone())
-        } else {
-            None
-        };
-        Ok(DeliveryIdentityPage {
-            records,
-            next_cursor,
-        })
+        let sql = format!(
+            "SELECT {BOUNDARY_COLUMNS} FROM network_policies b
+             LEFT JOIN network_policy_defaults nd ON nd.boundary_id = b.id
+             WHERE (b.owner_scope_key = ?1 OR (?4 = 1 AND EXISTS (
+                 SELECT 1 FROM network_policy_consumer_scopes grant_record
+                 WHERE grant_record.boundary_id = b.id
+                   AND grant_record.consumer_scope_key = ?1
+                   AND grant_record.state = 'active'
+             ))) AND b.id > ?2
+             ORDER BY b.id LIMIT ?3"
+        );
+        self.query_cursor_page(
+            &sql,
+            &vals![
+                owner_scope_key,
+                after_id.unwrap_or(""),
+                limit + 1,
+                include_granted
+            ],
+            limit,
+            row_to_boundary,
+            |record| record.id.clone(),
+        )
+        .await
     }
 
     /// Appends a staged immutable boundary revision under a boundary CAS.
@@ -2858,36 +2763,24 @@ impl Database {
         after_revision: i64,
     ) -> Result<DeliveryIdentityPage<NetworkPolicyRevisionRecord>> {
         let limit = normalize_page_size(page_size);
-        let rows = self
-            .backend
-            .query(
-                &format!(
-                    "SELECT {BOUNDARY_REVISION_COLUMNS}
-                     FROM network_policy_revisions r
-                     JOIN network_policy_observations o
-                       ON o.boundary_id = r.boundary_id AND o.revision = r.revision
-                     JOIN network_policy_revision_lifecycle l
-                       ON l.boundary_id = r.boundary_id AND l.revision = r.revision
-                     WHERE r.boundary_id = ?1 AND r.revision > ?2
-                     ORDER BY r.revision LIMIT ?3"
-                ),
-                &vals![boundary_id, after_revision, limit + 1],
-            )
-            .await?;
-        let mut records: Vec<_> = rows
-            .iter()
-            .map(row_to_boundary_revision)
-            .collect::<Result<_>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.revision.to_string())
-        } else {
-            None
-        };
-        Ok(DeliveryIdentityPage {
-            records,
-            next_cursor,
-        })
+        let sql = format!(
+            "SELECT {BOUNDARY_REVISION_COLUMNS}
+             FROM network_policy_revisions r
+             JOIN network_policy_observations o
+               ON o.boundary_id = r.boundary_id AND o.revision = r.revision
+             JOIN network_policy_revision_lifecycle l
+               ON l.boundary_id = r.boundary_id AND l.revision = r.revision
+             WHERE r.boundary_id = ?1 AND r.revision > ?2
+             ORDER BY r.revision LIMIT ?3"
+        );
+        self.query_cursor_page(
+            &sql,
+            &vals![boundary_id, after_revision, limit + 1],
+            limit,
+            row_to_boundary_revision,
+            |record| record.revision.to_string(),
+        )
+        .await
     }
 
     /// Records one exact boundary-revision observation.
@@ -5167,39 +5060,30 @@ impl Database {
     ) -> Result<DeliveryIdentityPage<EndpointRecord>> {
         validate_scope(owner_scope_key)?;
         let limit = normalize_page_size(page_size);
-        let rows = self
-            .backend
-            .query(
-                &format!(
-                    "SELECT {ENDPOINT_COLUMNS} FROM endpoints e
-                     LEFT JOIN domains d ON d.id = e.domain_id
-                     WHERE (e.owner_scope_key = ?1 OR (?4 = 1 AND EXISTS (
-                         SELECT 1 FROM endpoint_route_scopes grant_record
-                         WHERE grant_record.endpoint_id = e.id
-                           AND grant_record.endpoint_generation = e.desired_generation
-                           AND grant_record.consumer_scope_key = ?1
-                           AND grant_record.state = 'active'
-                     ))) AND e.id > ?2 ORDER BY e.id LIMIT ?3"
-                ),
-                &vals![
-                    owner_scope_key,
-                    after_id.unwrap_or(""),
-                    limit + 1,
-                    include_granted
-                ],
-            )
-            .await?;
-        let mut records: Vec<_> = rows.iter().map(row_to_endpoint).collect::<Result<_>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.id.clone())
-        } else {
-            None
-        };
-        Ok(DeliveryIdentityPage {
-            records,
-            next_cursor,
-        })
+        let sql = format!(
+            "SELECT {ENDPOINT_COLUMNS} FROM endpoints e
+             LEFT JOIN domains d ON d.id = e.domain_id
+             WHERE (e.owner_scope_key = ?1 OR (?4 = 1 AND EXISTS (
+                 SELECT 1 FROM endpoint_route_scopes grant_record
+                 WHERE grant_record.endpoint_id = e.id
+                   AND grant_record.endpoint_generation = e.desired_generation
+                   AND grant_record.consumer_scope_key = ?1
+                   AND grant_record.state = 'active'
+             ))) AND e.id > ?2 ORDER BY e.id LIMIT ?3"
+        );
+        self.query_cursor_page(
+            &sql,
+            &vals![
+                owner_scope_key,
+                after_id.unwrap_or(""),
+                limit + 1,
+                include_granted
+            ],
+            limit,
+            row_to_endpoint,
+            |record| record.id.clone(),
+        )
+        .await
     }
 
     /// Returns one immutable endpoint generation.

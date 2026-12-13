@@ -312,4 +312,97 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)
     }
+
+    /// Replays a previously applied control plan or runs `execute` once.
+    pub(in crate::service) async fn execute_or_replay<T, F, Fut>(
+        &self,
+        auth: Option<&str>,
+        plan_id: &str,
+        plan_kind: &str,
+        confirmation_hash: Option<&str>,
+        idempotency_key: &str,
+        execute: F,
+    ) -> Result<T, RpcError>
+    where
+        T: serde::de::DeserializeOwned,
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        if let Some(response) = self
+            .replayed_control_result(auth, plan_id, plan_kind, confirmation_hash, idempotency_key)
+            .await?
+        {
+            return Ok(response);
+        }
+        execute().await
+    }
+
+    /// Replays a completed control plan, or loads it for an atomic DB batch commit.
+    pub(in crate::service) async fn apply_atomic_control_plan<I, T, F, Fut>(
+        &self,
+        auth: Option<&str>,
+        plan_id: &str,
+        plan_kind: &str,
+        confirmation_hash: Option<&str>,
+        idempotency_key: &str,
+        execute: F,
+    ) -> Result<T, RpcError>
+    where
+        I: serde::de::DeserializeOwned,
+        T: serde::de::DeserializeOwned,
+        F: FnOnce(aos_hub_db::db::TopologyPlanRecord, I) -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        if let Some(response) = self
+            .replayed_control_result(auth, plan_id, plan_kind, confirmation_hash, idempotency_key)
+            .await?
+        {
+            return Ok(response);
+        }
+        let (plan, input) = self
+            .load_control_plan(auth, plan_id, plan_kind, confirmation_hash)
+            .await?;
+        execute(plan, input).await
+    }
+
+    /// Persists a control plan whose confirmation hash is the SHA-256 of `input`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::service) async fn create_confirmed_control_plan<T: serde::Serialize>(
+        &self,
+        claims: &Claims,
+        plan_kind: &str,
+        scope: &str,
+        input: &T,
+        idempotency_key: &str,
+        effects: Vec<String>,
+        warnings: Vec<String>,
+    ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let confirmation_hash = hex::encode(Sha256::digest(
+            serde_json::to_vec(input).map_err(RpcError::internal)?,
+        ));
+        self.create_control_plan(
+            claims,
+            plan_kind,
+            scope,
+            input,
+            idempotency_key,
+            effects,
+            warnings,
+            Some(confirmation_hash),
+        )
+        .await
+    }
+
+    /// Verifies an explicit positive CAS version matches `current_version`.
+    pub(in crate::service) fn require_current_resource_version(
+        expected_version: &str,
+        current_version: i64,
+        stale_message: &str,
+    ) -> Result<i64, RpcError> {
+        let expected = parse_resource_version(expected_version, 0)?;
+        if expected <= 0 || expected != current_version {
+            return Err(RpcError::FailedPrecondition(stale_message.to_string()));
+        }
+        Ok(expected)
+    }
 }

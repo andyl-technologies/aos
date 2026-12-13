@@ -5,7 +5,7 @@
 //! byte-faithful with the right cache headers, human pages rendered from the
 //! verified index.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
@@ -14,9 +14,9 @@ use aos_hub_native::fetch::LocalFsFetch;
 use aos_hub_native::indexer::{
     index_and_record, index_and_record_from_placement, reconcile_registry_replica,
 };
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Method, Request, StatusCode};
+use axum::http::{Method, Request, StatusCode, header};
 use tower::ServiceExt;
 
 async fn get(app: &axum::Router, uri: &str) -> (StatusCode, axum::http::HeaderMap, Vec<u8>) {
@@ -467,10 +467,12 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
         "attachment; filename=\"aos-1.0.0-x86_64.img.zst\""
     );
     assert_eq!(headers["x-aos-sha256"].to_str().unwrap(), raw_sha256);
-    assert!(headers[header::CACHE_CONTROL]
-        .to_str()
-        .unwrap()
-        .contains("immutable"));
+    assert!(
+        headers[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("immutable")
+    );
 
     let (status, headers, body) = request(
         &app,
@@ -554,10 +556,12 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
         "attachment; filename=\"aos-1.0.0-x86_64.qcow2\""
     );
     assert_eq!(headers["x-aos-sha256"], qcow2_sha256);
-    assert!(headers[header::CACHE_CONTROL]
-        .to_str()
-        .unwrap()
-        .contains("no-store"));
+    assert!(
+        headers[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .contains("no-store")
+    );
     assert_eq!(headers[header::VARY], "Authorization, Cookie");
 
     let (status, _, _) = request(
@@ -594,9 +598,11 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
         "http://127.0.0.1:8420"
     );
     assert!(private_download.path().starts_with("/-/images/"));
-    assert!(private_download
-        .path()
-        .ends_with(&private_fixture.qcow2_key));
+    assert!(
+        private_download
+            .path()
+            .ends_with(&private_fixture.qcow2_key)
+    );
 
     let (status, _, _) = request(&app, Method::GET, private_download.path(), &[], Vec::new()).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
@@ -637,16 +643,18 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     let raw_narinfo = std::fs::read(&raw_narinfo_path).unwrap();
     std::fs::remove_file(&raw_narinfo_path).unwrap();
     let private_registry = db.registry_by_id(private_id).await.unwrap().unwrap();
-    assert!(index_and_record_from_placement(
-        &db,
-        &LocalFsFetch::new(&private_fixture.registry.root)
-            .with_image_snapshots(Arc::clone(&image_snapshots))
-            .with_image_snapshot_indexing(),
-        &private_registry,
-        private_placement_id,
-    )
-    .await
-    .is_err());
+    assert!(
+        index_and_record_from_placement(
+            &db,
+            &LocalFsFetch::new(&private_fixture.registry.root)
+                .with_image_snapshots(Arc::clone(&image_snapshots))
+                .with_image_snapshot_indexing(),
+            &private_registry,
+            private_placement_id,
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(
         db.index_status(private_id).await.unwrap().unwrap().state,
         "failed"
@@ -735,16 +743,18 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     assert_eq!(bytes, public_fixture.raw);
     let (status, _, _) = request(&app, Method::HEAD, &image_uri, &[], Vec::new()).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(index_and_record_from_placement(
-        &db,
-        &LocalFsFetch::new(&public_fixture.registry.root)
-            .with_image_snapshots(Arc::clone(&image_snapshots))
-            .with_image_snapshot_indexing(),
-        &public_registry,
-        public_placement_id,
-    )
-    .await
-    .is_err());
+    assert!(
+        index_and_record_from_placement(
+            &db,
+            &LocalFsFetch::new(&public_fixture.registry.root)
+                .with_image_snapshots(Arc::clone(&image_snapshots))
+                .with_image_snapshot_indexing(),
+            &public_registry,
+            public_placement_id,
+        )
+        .await
+        .is_err()
+    );
     assert_eq!(
         db.index_status(public_id).await.unwrap().unwrap().state,
         "failed"
@@ -795,11 +805,12 @@ async fn signed_system_images_work_end_to_end_for_public_and_private_registries(
     .await
     .unwrap();
     assert!(db.list_system_images(public_id).await.unwrap().is_empty());
-    assert!(db
-        .list_system_image_root_keys(public_id)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_system_image_root_keys(public_id)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     assert!(!db.has_system_image_catalog(public_id).await.unwrap());
     for (path, original_bytes) in preserved_image_objects {
         assert!(

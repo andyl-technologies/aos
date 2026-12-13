@@ -76,14 +76,14 @@ impl RpcService {
             request: req,
             org_id: org.id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
-            &claims, "create_binary_cache", &org.stable_id, &input,
+        self.create_confirmed_control_plan(
+            &claims,
+            "create_binary_cache",
+            &org.stable_id,
+            &input,
             &plan_idempotency_key,
             vec!["create the binary-cache identity without implicit placement, route, publication, retention, or population".to_string()],
-            Vec::new(), Some(confirmation_hash),
+            Vec::new(),
         ).await
     }
 
@@ -220,10 +220,7 @@ impl RpcService {
             request: req,
             org_id: cache.org_id.unwrap_or_default(),
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "update_binary_cache",
             &owner_scope,
@@ -234,7 +231,6 @@ impl RpcService {
                 "placements, routes, publication, retention, and population remain unchanged"
                     .to_string(),
             ],
-            Some(confirmation_hash),
         )
         .await
     }

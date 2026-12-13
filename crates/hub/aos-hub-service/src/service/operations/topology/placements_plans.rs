@@ -170,10 +170,7 @@ impl RpcService {
             evidence_digest,
             stable_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "confirm_placement_equivalence",
             &Self::topology_scope(registry_id, cache_id),
@@ -184,7 +181,6 @@ impl RpcService {
                 input.request.placement_a, input.request.placement_b
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -244,10 +240,7 @@ impl RpcService {
             cache_id,
             baseline_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_placement_equivalence",
             &Self::topology_scope(registry_id, cache_id),
@@ -255,7 +248,6 @@ impl RpcService {
             &idempotency_key,
             vec!["remove the explicit physical-equivalence assertion".to_string()],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -325,10 +317,7 @@ impl RpcService {
             org_id,
             binding_db_id: binding_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_placement",
             &Self::topology_scope(registry_id, cache_id),
@@ -339,7 +328,6 @@ impl RpcService {
                 input.request.name
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -447,10 +435,7 @@ impl RpcService {
             placement_id: current.id,
             baseline_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "update_placement",
             &Self::topology_scope(registry_id, cache_id),
@@ -461,7 +446,6 @@ impl RpcService {
                 input.request.name
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -771,10 +755,7 @@ impl RpcService {
             desired_placement_id: authority.desired_placement_id,
             observed_placement_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "cancel_placement_promotion",
             &Self::topology_scope(registry_id, cache_id),
@@ -786,7 +767,6 @@ impl RpcService {
                 "keep writes fenced until the controller reconciles that generation".to_string(),
             ],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -884,10 +864,7 @@ impl RpcService {
             placement_id: current.id,
             baseline_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_placement",
             &Self::topology_scope(registry_id, cache_id),
@@ -901,7 +878,6 @@ impl RpcService {
                 "leave backing storage objects unchanged".to_string(),
             ],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

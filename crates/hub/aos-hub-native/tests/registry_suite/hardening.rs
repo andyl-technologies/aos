@@ -2,10 +2,10 @@
 //! anti-rollback floors, stale-vs-failed classification, and incremental
 //! channel refresh.
 
-mod common;
+use crate::common;
 
 use aos_hub_native::db::Database;
-use aos_hub_native::fetch::{fetch_mirror_upstream, is_fetch_error, LocalFsFetch, SurfaceFetch};
+use aos_hub_native::fetch::{LocalFsFetch, SurfaceFetch, fetch_mirror_upstream, is_fetch_error};
 use aos_hub_native::indexer::index_and_record;
 
 async fn register(db: &Database, fixture: &common::Fixture) {
@@ -147,7 +147,7 @@ async fn unchanged_refs_take_incremental_path() {
 
 #[tokio::test]
 async fn closure_cap_aborts_oversized_index() {
-    use aos_hub_native::surface::load::{load_registry_tree, MAX_CLOSURE_ENTRIES};
+    use aos_hub_native::surface::load::{MAX_CLOSURE_ENTRIES, load_registry_tree};
     use aos_hub_native::surface::object::ObjectKind;
 
     let dir = tempfile::tempdir().unwrap();

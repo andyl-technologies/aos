@@ -1,13 +1,7 @@
 //! Handles hub access token commands and their domain-specific request validation.
 
-use crate::cli::{
-    HubAccessTokenCmd, HubAccessTokenIssueCmd, HubAccessTokenRetireCmd, HubReviewedApplyArgs,
-};
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
-use crate::commands::hub::mutation::{
-    retained_apply_mutation, retained_plan_mutation, topology_mutation, topology_read,
-};
+use crate::cli::{HubAccessTokenCmd, HubAccessTokenIssueCmd, HubAccessTokenRetireCmd};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -24,10 +18,9 @@ pub(super) async fn access_token(printer: &Printer, command: &HubAccessTokenCmd)
             scope,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListAccessTokensResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListAccessTokens,
                 &hub_types::ListAccessTokensRequest {
                     scope: scope.clone(),
@@ -47,20 +40,10 @@ pub(super) async fn access_token(printer: &Printer, command: &HubAccessTokenCmd)
                 comment,
                 if_version,
             } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, if_version.as_deref());
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::AccessTokenResponse,
-                    _,
-                >(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanIssueAccessToken,
-                    HubTopologyMethod::IssueAccessToken,
                     &hub_types::PlanIssueAccessTokenRequest {
                         owner: owner.clone(),
                         scope: scope.clone(),
@@ -70,12 +53,12 @@ pub(super) async fn access_token(printer: &Printer, command: &HubAccessTokenCmd)
                         idempotency_key: request.idempotency_key.clone(),
                         comment: comment.clone().unwrap_or_default(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
-            HubAccessTokenIssueCmd::Apply(apply) => apply_access_token_issue(printer, apply).await,
+            HubAccessTokenIssueCmd::Apply(apply) => {
+                run_apply(printer, apply, HubTopologyMethod::IssueAccessToken).await
+            }
         },
         HubAccessTokenCmd::Retire { command } => match command {
             HubAccessTokenRetireCmd::Plan {
@@ -83,71 +66,21 @@ pub(super) async fn access_token(printer: &Printer, command: &HubAccessTokenCmd)
                 token_id,
                 if_version,
             } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::AccessTokenRetirementResponse,
-                    _,
-                >(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanRetireAccessToken,
-                    HubTopologyMethod::RetireAccessToken,
                     &hub_types::PlanRetireAccessTokenRequest {
                         token_id: token_id.clone(),
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubAccessTokenRetireCmd::Apply(apply) => {
-                apply_access_token_retirement(printer, apply).await
+                run_apply(printer, apply, HubTopologyMethod::RetireAccessToken).await
             }
         },
     }
-}
-
-async fn apply_access_token_issue(printer: &Printer, apply: &HubReviewedApplyArgs) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    let mutation = retained_apply_mutation(apply);
-    topology_mutation::<_, hub_types::ApplyTopologyPlanRequest, hub_types::AccessTokenResponse, _>(
-        printer,
-        &client,
-        HubTopologyMethod::PlanIssueAccessToken,
-        HubTopologyMethod::IssueAccessToken,
-        &hub_types::PlanIssueAccessTokenRequest::default(),
-        &mutation,
-        apply_topology_plan,
-    )
-    .await
-}
-
-async fn apply_access_token_retirement(
-    printer: &Printer,
-    apply: &HubReviewedApplyArgs,
-) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    let mutation = retained_apply_mutation(apply);
-    topology_mutation::<
-        _,
-        hub_types::ApplyTopologyPlanRequest,
-        hub_types::AccessTokenRetirementResponse,
-        _,
-    >(
-        printer,
-        &client,
-        HubTopologyMethod::PlanRetireAccessToken,
-        HubTopologyMethod::RetireAccessToken,
-        &hub_types::PlanRetireAccessTokenRequest::default(),
-        &mutation,
-        apply_topology_plan,
-    )
-    .await
 }

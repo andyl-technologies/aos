@@ -8,10 +8,10 @@ use crate::cache_models::{
     POPULATION_VALIDATION_GATES, describe_coverage, population_target_is_positive,
     validate_population_spec,
 };
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::{display_or, nonempty};
 use crate::mutation::{
-    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
+    PendingPlan, PlanState, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
 use crate::transport::ApiClient;
 use leptos::ev::SubmitEvent;
@@ -345,10 +345,7 @@ fn PopulationAction(
                 <label><span>"Release tag (optional)"</span><input prop:value=move || release_tag.get() on:input=move |event| release_tag.set(event_target_value(&event))/></label>
             })}
             <button class=if matches!(action, PopulationActionKind::Delete) { "danger-button" } else { "table-action" } type="button" disabled=move || busy.get() on:click=on_plan>{action.label()}</button>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </div>
     }
 }
@@ -433,49 +430,20 @@ fn PopulationEditor(
             idempotency_key: key.clone(),
         };
         let client = plan_client.clone();
-        let planned_epoch = draft_epoch.get_untracked();
-        error.set(None);
-        pending.set(None);
-        busy.set(true);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_SET_POPULATION_TARGET_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, key));
-            match result {
-                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
-                    pending.set(Some(reviewed));
-                }
-                Ok(_) => {}
-                Err(detail) => error.set(Some(detail)),
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::CACHE_INTEGRATION_SERVICE_PLAN_SET_POPULATION_TARGET_PATH,
+            request,
+            key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::PopulationTargetResponse>(
-                    aos_hub_api::CACHE_INTEGRATION_SERVICE_SET_POPULATION_TARGET_PATH,
-                    &reviewed.cache_plan_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::PopulationTargetResponse>(
+        client.clone(),
+        aos_hub_api::CACHE_INTEGRATION_SERVICE_SET_POPULATION_TARGET_PATH,
+        PendingPlan::cache_plan_apply,
+    );
     view! {
         <section class="subworkflow">
             <h4>{if editing { "Edit population target" } else { "Create population target" }}</h4>
@@ -531,8 +499,7 @@ fn PopulationEditor(
                 </label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review population target"</button></div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }

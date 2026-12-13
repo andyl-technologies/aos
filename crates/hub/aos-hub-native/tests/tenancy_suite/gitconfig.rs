@@ -7,56 +7,24 @@
 //! audit entry for out-of-band commits; and the `GitService` RPCs surface the
 //! committed log, config diffs, and change-request list.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{Database, RegistryRecord};
 use aos_hub_native::domain::{Permission, Principal};
 use aos_hub_native::fetch::LocalFsFetch;
-use aos_hub_native::server::{router, AppState};
 use aos_hub_native::indexer;
-use aos_hub_native::surface::object::{decode_loose, parse_commit, ObjectKind, Oid};
+use aos_hub_native::server::{AppState, router};
+use aos_hub_native::surface::object::{ObjectKind, Oid, decode_loose, parse_commit};
 use aos_hub_service::{git, gitwrite};
-use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
-use tower::ServiceExt;
+use axum::http::StatusCode;
 
 const TEST_JWT_SECRET: &[u8] = b"gitconfig-test-secret-32-byte!!!";
 
 async fn app_state(db: Arc<Database>) -> Arc<AppState> {
-    let auth = Arc::new(AuthState {
-        db: Arc::clone(&db),
-        jwt_keys: JwtKeys::from_secret(TEST_JWT_SECRET),
-        access_token_ttl: 900,
-        ratelimit: aos_hub_native::ratelimit::RateLimiter::new().into(),
-        trusted_proxy: false,
-    });
-    Arc::new(AppState {
-        db,
-        external_url: "http://127.0.0.1:8420".into(),
-        deployment_id: None,
-        ratelimit: auth.ratelimit.clone(),
-        trusted_proxy: false,
-        auth,
-        leases: std::sync::Arc::new(aos_hub_service::lease::InMemoryLease::new()),
-        sealer: aos_hub_native::auth::oidc::dev_sealer(),
-        secret_versions: aos_hub_model::secret_version::EmptySecretVersionResolver::shared(),
-        http: aos_hub_native::fetch::hardened_client().await,
-        image_snapshots: None,
-        mailer: std::sync::Arc::new(aos_hub_native::auth::magic::LogMailer),
-        dev: false,
-        delivery_attestation_verifier: None,
-        domain_probe_terminator: None,
-        identity_domain_verifier: None,
-        route_reservation_keyring: None,
-        container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
-        release_evidence: None,
-        supervisor: None,
-        maintenance_jobs: None,
-    })
+    crate::support::app_state_with(db, TEST_JWT_SECRET, false).await
 }
 
 async fn bearer(db: &Database, principal: Principal, scope: &str, perms: &[Permission]) -> String {
@@ -76,27 +44,7 @@ async fn rpc(
     json: serde_json::Value,
     auth: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut req = Request::builder()
-        .method("POST")
-        .uri(format!("/aos.hub.v1.{method}"))
-        .header(header::HOST, "127.0.0.1:8420")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("connect-protocol-version", "1");
-    if let Some(auth) = auth {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {auth}"));
-    }
-    let resp = app
-        .clone()
-        .oneshot(req.body(Body::from(json.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
+    crate::support::post_connect(app, method, json, auth).await
 }
 
 /// Build a fixture surface bound to a managed `public` registry at `acme/cdn`,
@@ -223,11 +171,13 @@ async fn propose_writes_signed_draft_commit_ref_and_records() {
     assert_eq!(revisions[0].object_type, "registry_file");
     assert_eq!(revisions[0].object_id, "registry.toml");
     assert_eq!(revisions[0].new_json.as_deref(), Some(new_toml));
-    assert!(revisions[0]
-        .old_json
-        .as_deref()
-        .unwrap()
-        .contains("Fixture registry"));
+    assert!(
+        revisions[0]
+            .old_json
+            .as_deref()
+            .unwrap()
+            .contains("Fixture registry")
+    );
 
     // An audit row ties the change request to the draft commit.
     let audit = db
@@ -301,7 +251,7 @@ async fn indexer_trailer_marks_known_change_request_applied() {
 
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let org = db.create_org("acme", "Acme").await.unwrap();
-    let binding =
+    let _binding =
         common::create_local_binding(&db, org, "primary", dir.path().to_str().unwrap()).await;
     db.create_managed_registry(
         org,
@@ -342,10 +292,11 @@ async fn indexer_trailer_marks_known_change_request_applied() {
     assert_eq!(cs.git_commit.as_deref(), Some(outcome.commit.as_str()));
 
     // No external-commit audit row is synthesized when a trailer matched.
-    assert!(!db
-        .audit_exists_for_commit("index.external_commit", &outcome.commit)
-        .await
-        .unwrap());
+    assert!(
+        !db.audit_exists_for_commit("index.external_commit", &outcome.commit)
+            .await
+            .unwrap()
+    );
 }
 
 // -- indexer: a foreign-scoped change-id trailer does NOT mark applied --------
@@ -363,7 +314,7 @@ async fn indexer_ignores_change_id_scoped_to_another_registry() {
 
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let org = db.create_org("acme", "Acme").await.unwrap();
-    let binding =
+    let _binding =
         common::create_local_binding(&db, org, "primary", dir.path().to_str().unwrap()).await;
     db.create_managed_registry(
         org,
@@ -410,10 +361,11 @@ async fn indexer_ignores_change_id_scoped_to_another_registry() {
     assert!(cs.git_commit.as_deref() != Some(outcome.commit.as_str()));
 
     // The commit is instead treated as external (an audit row is synthesized).
-    assert!(db
-        .audit_exists_for_commit("index.external_commit", &outcome.commit)
-        .await
-        .unwrap());
+    assert!(
+        db.audit_exists_for_commit("index.external_commit", &outcome.commit)
+            .await
+            .unwrap()
+    );
 }
 
 // -- indexer: external-audit synthesis for a no-trailer commit (idempotent) ---
@@ -520,9 +472,11 @@ async fn git_service_log_diff_and_change_requests() {
     assert!(!value["commits"].as_array().unwrap().is_empty());
     // The fixture HEAD is the root commit; Connect-JSON omits an empty
     // repeated field, so `parents` is absent rather than `[]`.
-    assert!(value["commits"][0]["parents"]
-        .as_array()
-        .is_none_or(|p| p.is_empty()));
+    assert!(
+        value["commits"][0]["parents"]
+            .as_array()
+            .is_none_or(|p| p.is_empty())
+    );
 
     // GitDiff between the base HEAD and the draft commit shows the edit.
     let head = db
@@ -582,10 +536,12 @@ async fn git_service_log_diff_and_change_requests() {
     assert_eq!(crs.len(), 1);
     assert_eq!(crs[0]["changeId"], proposed.change_id.as_str());
     assert_eq!(crs[0]["status"], "draft");
-    assert!(crs[0]["mergeCommand"]
-        .as_str()
-        .unwrap()
-        .contains("apr change merge"));
+    assert!(
+        crs[0]["mergeCommand"]
+            .as_str()
+            .unwrap()
+            .contains("apr change merge")
+    );
     let file_diff = crs[0]["fileDiffs"][0]["diff"].as_str().unwrap();
     assert!(
         file_diff.contains("+description = \"changed\""),

@@ -2,7 +2,7 @@
 
 use crate::cli::{DirectUploadArgs, HubAccessArgs, HubPublishCmd};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::run_read;
 use crate::commands::hub::output::print_topology_message;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
@@ -30,10 +30,9 @@ pub(in crate::commands::hub) async fn publish(
             state,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListRegistryPublicationsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListRegistryPublications,
                 &hub_types::ListRegistryPublicationsRequest {
                     registry: registry.clone(),
@@ -76,10 +75,9 @@ pub(in crate::commands::hub) async fn publish(
             access,
             publication_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::RegistryPublication>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetRegistryPublication,
                 &hub_types::GetRegistryPublicationRequest {
                     publication_id: publication_id.clone(),
@@ -91,10 +89,9 @@ pub(in crate::commands::hub) async fn publish(
             access,
             publication_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::RegistryPublication>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::CommitRegistryPublication,
                 &hub_types::CommitRegistryPublicationRequest {
                     publication_id: publication_id.clone(),
@@ -106,10 +103,9 @@ pub(in crate::commands::hub) async fn publish(
             access,
             publication_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::RegistryPublication>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::AbortRegistryPublication,
                 &hub_types::AbortRegistryPublicationRequest {
                     publication_id: publication_id.clone(),

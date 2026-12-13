@@ -6,20 +6,20 @@
 use std::net::IpAddr;
 use std::str::FromStr;
 
-use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::components::{
-    HashValue, HelpTooltip, InlineError, ProviderProbeEditor, ReviewedPlanCard, StatusBadge,
+    HashValue, HelpTooltip, InlineError, PlanReview, ProviderProbeEditor, ReviewedPlanCard,
+    StatusBadge,
 };
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::GatewayWorkflow;
 use super::network_policies::{GrantPinResolutionsSection, PinImpactsList};
-use super::organization_scope::organization_authorization_scope;
+use super::organization_scope::OrgScopedWorkflow;
 
 /// Renders endpoint workflows and delegates unrelated pages onward.
 #[component]
@@ -51,31 +51,20 @@ fn OrganizationEndpoints(
     organization: String,
     creation_only: bool,
 ) -> impl IntoView {
-    let resolve_client = client.clone();
-    let view_organization = organization.clone();
-    let scope = LocalResource::new(move || {
-        let client = resolve_client.clone();
-        let slug = organization.clone();
-        async move { organization_authorization_scope(&client, slug).await }
+    let view_client = client.clone();
+    let view_org = organization.clone();
+    let render = Callback::new(move |owner_scope_key: String| {
+        view! {
+            <Endpoints
+                client=view_client.clone()
+                owner_scope_key=owner_scope_key
+                organization=view_org.clone()
+                creation_only=creation_only
+            />
+        }
+        .into_any()
     });
-
-    view! {
-        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization scope…"</p> }>
-            {move || {
-                let client = client.clone();
-                let organization = view_organization.clone();
-                Suspend::new(async move {
-                    match scope.await.as_ref() {
-                        Ok(owner_scope_key) => view! {
-        <Endpoints client=client owner_scope_key=owner_scope_key.clone() organization=organization.clone() creation_only=creation_only/>
-                        }
-                        .into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                    }
-                })
-            }}
-        </Suspense>
-    }
+    view! { <OrgScopedWorkflow client=client organization=organization render=render/> }
 }
 
 #[component]
@@ -414,49 +403,22 @@ fn EndpointCreateForm(
             revision,
             idempotency_key.clone(),
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_CREATE_ENDPOINT_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_CREATE_ENDPOINT_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
     let apply_return_path = return_path.clone();
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        let destination = apply_return_path.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::EndpointResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_CREATE_ENDPOINT_PATH,
-                    &reviewed.endpoint_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::navigate(&destination),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_navigate::<_, aos_hub_api::EndpointResponse>(
+            client.clone(),
+            aos_hub_api::DELIVERY_SERVICE_CREATE_ENDPOINT_PATH,
+            PendingPlan::endpoint_apply,
+            apply_return_path.clone(),
+        );
     view! {
         <section class="panel editor-panel">
             <div class="section-heading"><div><p class="section-kicker">"Guided setup"</p><h2>"Create endpoint"<HelpTooltip term="Create endpoint" summary="Choose resources by name. The endpoint pins their immutable identifiers and current generations for you."/></h2></div></div>
@@ -489,8 +451,7 @@ fn EndpointCreateForm(
                 <ProviderProbeEditor probe_ref=probe_ref/>
                 <div class="form-actions"><a class="secondary-button" href=return_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get() || host.get().is_empty() || boundary_id.get().is_empty()>"Review creation"</button></div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }
@@ -582,46 +543,22 @@ fn EndpointGenerationRow(
             expected_resource_version: endpoint_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_ACTIVATE_ENDPOINT_GENERATION_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_ACTIVATE_ENDPOINT_GENERATION_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
     let apply_client = client;
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = apply_client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::EndpointResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_ACTIVATE_ENDPOINT_GENERATION_PATH,
-                    &reviewed.endpoint_generation_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <div class="revision-card"><div class="compact-list-row"><div><strong>{format!("Generation {}", generation.generation)}</strong><span>{format!("boundary revision {}", generation.desired.as_ref().map(|value| value.boundary_revision).unwrap_or_default())}</span><HashValue value=generation.content_digest/></div>{if generation.selected { view! { <StatusBadge state="selected".to_string() positive=true/> }.into_any() } else if can_manage { view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_plan>"Review activation"</button> }.into_any() } else { ().into_any() }}</div>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</div> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::EndpointResponse>(
+            apply_client.clone(),
+            aos_hub_api::DELIVERY_SERVICE_ACTIVATE_ENDPOINT_GENERATION_PATH,
+            PendingPlan::endpoint_generation_apply,
+        );
+    view! { <div class="revision-card"><div class="compact-list-row"><div><strong>{format!("Generation {}", generation.generation)}</strong><span>{format!("boundary revision {}", generation.desired.as_ref().map(|value| value.boundary_revision).unwrap_or_default())}</span><HashValue value=generation.content_digest/></div>{if generation.selected { view! { <StatusBadge state="selected".to_string() positive=true/> }.into_any() } else if can_manage { view! { <button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_plan>"Review activation"</button> }.into_any() } else { ().into_any() }}</div><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></div> }
 }
 
 #[component]
@@ -711,47 +648,20 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
             &version,
             idempotency_key.clone(),
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_STAGE_ENDPOINT_GENERATION_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_STAGE_ENDPOINT_GENERATION_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::EndpointGenerationResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_STAGE_ENDPOINT_GENERATION_PATH,
-                    &reviewed.endpoint_generation_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::EndpointGenerationResponse>(
+        client.clone(),
+        aos_hub_api::DELIVERY_SERVICE_STAGE_ENDPOINT_GENERATION_PATH,
+        PendingPlan::endpoint_generation_apply,
+    );
     view! {
         <section class="subworkflow">
             <h4>"Stage generation"</h4>
@@ -803,8 +713,7 @@ fn EndpointStage(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl Int
                 })}
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Stage generation"</button>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }
@@ -841,47 +750,20 @@ fn EndpointGrants(
             &scope.get_untracked(),
             idempotency_key.clone(),
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_GRANT_ENDPOINT_SCOPE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_GRANT_ENDPOINT_SCOPE_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_GRANT_ENDPOINT_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        client.clone(),
+        aos_hub_api::DELIVERY_SERVICE_GRANT_ENDPOINT_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+    );
     view! {
         <section class="subworkflow">
             <h4>"Consumer scopes"</h4>
@@ -947,47 +829,20 @@ fn EndpointGrantRow(
             idempotency_key.clone(),
             built_resolutions,
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_REVOKE_ENDPOINT_SCOPE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_REVOKE_ENDPOINT_SCOPE_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_REVOKE_ENDPOINT_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        client.clone(),
+        aos_hub_api::DELIVERY_SERVICE_REVOKE_ENDPOINT_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+    );
     let live_pin_impacts = grant.live_pin_impacts;
     let has_live_pins = !live_pin_impacts.is_empty();
     view! {
@@ -1050,45 +905,21 @@ fn EndpointDelete(client: ApiClient, endpoint: aos_hub_api::Endpoint) -> impl In
             expected_resource_version: Some(version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_PLAN_DELETE_ENDPOINT_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DELIVERY_SERVICE_PLAN_DELETE_ENDPOINT_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
-                    aos_hub_api::DELIVERY_SERVICE_DELETE_ENDPOINT_PATH,
-                    &reviewed.delete_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete endpoint"</h4><p>"Deletion remains blocked by routes, defaults, gateways, grants, and live generation pins."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+        client.clone(),
+        aos_hub_api::DELIVERY_SERVICE_DELETE_ENDPOINT_PATH,
+        PendingPlan::delete_apply,
+    );
+    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete endpoint"</h4><p>"Deletion remains blocked by routes, defaults, gateways, grants, and live generation pins."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 fn endpoint_host(kind: &str, value: &str) -> Result<aos_hub_api::EndpointHost, String> {

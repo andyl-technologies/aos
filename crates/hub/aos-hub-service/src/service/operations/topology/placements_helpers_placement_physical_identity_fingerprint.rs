@@ -726,10 +726,7 @@ impl RpcService {
         } else {
             "revise_placement_policy"
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             plan_kind,
             &Self::topology_scope(input.registry_id, input.cache_id),
@@ -745,7 +742,6 @@ impl RpcService {
                 input.request.policy_id
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -1125,10 +1121,7 @@ impl RpcService {
             resulting_state: resulting_state.to_string(),
             resulting_read_enabled,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             plan_kind,
             &Self::topology_scope(registry_id, cache_id),
@@ -1139,7 +1132,6 @@ impl RpcService {
                 format!("set placement read selection to {resulting_read_enabled}"),
             ],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

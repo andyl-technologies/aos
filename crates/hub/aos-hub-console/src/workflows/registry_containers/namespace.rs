@@ -6,7 +6,7 @@
 
 use leptos::prelude::*;
 
-use crate::components::{InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{InlineError, PlanReview, StatusBadge};
 use crate::formatting::{display_or, format_utc_timestamp};
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
@@ -202,15 +202,6 @@ fn NamespaceEditor(
                 </div>
             </div>
         })}
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard
-                plan=reviewed.plan
-                applying=busy.get()
-                on_apply=on_apply
-                on_cancel=Callback::new(move |()| pending.set(None))
-                action_label="Update OCI namespace"
-            />
-        })}
+        <PlanReview pending=pending busy=busy error=error on_apply=on_apply action_label="Update OCI namespace"/>
     }
 }
