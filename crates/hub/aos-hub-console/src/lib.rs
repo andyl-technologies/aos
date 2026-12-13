@@ -63,6 +63,7 @@ mod workflows;
 pub fn mount() {
     use leptos::prelude::*;
 
+    #[cfg(debug_assertions)]
     std::panic::set_hook(Box::new(|information| {
         leptos::web_sys::console::error_1(&format!("{information}").into());
     }));

@@ -153,6 +153,7 @@
         "--@rules_rust//rust/settings:lto=fat"
         "--@rules_rust//rust/settings:codegen_units=1"
         "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z"
+        "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort"
         "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
       ];
     };

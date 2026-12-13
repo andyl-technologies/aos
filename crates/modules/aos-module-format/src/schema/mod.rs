@@ -332,6 +332,7 @@ impl ValueConstraint {
 }
 
 
+mod pattern;
 mod validate;
 #[cfg(test)]
 mod tests;

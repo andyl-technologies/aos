@@ -351,7 +351,7 @@ async fn deliver_storage(
             (start < target.object_size).then_some((start, end.min(target.object_size - 1)))
         })
     };
-    let body = if method == worker::Method::Head {
+    let streamed_body = if method == worker::Method::Head {
         let head = if target.external_binding.is_some() {
             crate::surface::hybrid_s3_delivery_head(env, &target).await
         } else {
@@ -362,7 +362,7 @@ async fn deliver_storage(
             worker::console_error!("hybrid_delivery_head_failed: {error:#}");
             return Response::error("hybrid delivery unavailable", 503);
         }
-        axum::body::Body::empty()
+        None
     } else {
         let read = if target.external_binding.is_some() {
             crate::surface::hybrid_s3_delivery_read(env, &target, served).await
@@ -380,45 +380,56 @@ async fn deliver_storage(
         if read.range != served {
             return Response::error("hybrid delivery range changed", 503);
         }
-        read.body
+        Some(read.body)
     };
 
-    let mut response = axum::response::Response::builder().status(
-        planned.map_or(if served.is_some() { 206 } else { 200 }, |planned| {
-            planned.status
-        }),
-    );
+    let status = planned.map_or(if served.is_some() { 206 } else { 200 }, |planned| {
+        planned.status
+    });
+    let headers = Headers::new();
     if let Some(planned) = planned {
         for (name, value) in &planned.headers {
-            response = response.header(name.as_str(), value.as_str());
+            headers.append(name.as_str(), value.as_str())?;
         }
     } else {
-        response = response
-            .header("content-type", &target.content_type)
-            .header("cache-control", &target.cache_control)
-            .header("accept-ranges", "bytes");
+        headers.set("content-type", &target.content_type)?;
+        headers.set("cache-control", &target.cache_control)?;
+        headers.set("accept-ranges", "bytes")?;
         if target.cache_control == "private, no-store" {
-            response = response.header("vary", "Authorization, Cookie");
+            headers.set("vary", "Authorization, Cookie")?;
         }
         if target.producer_document {
-            response = response
-                .header("content-security-policy", "sandbox")
-                .header("content-disposition", "attachment");
+            headers.set("content-security-policy", "sandbox")?;
+            headers.set("content-disposition", "attachment")?;
         }
-        response = match served {
-            Some((start, end)) => response
-                .header(
+        match served {
+            Some((start, end)) => {
+                headers.set(
                     "content-range",
-                    format!("bytes {start}-{end}/{}", target.object_size),
-                )
-                .header("content-length", end - start + 1),
-            None => response.header("content-length", target.object_size),
-        };
+                    &format!("bytes {start}-{end}/{}", target.object_size),
+                )?;
+                headers.set("content-length", &(end - start + 1).to_string())?;
+            }
+            None => {
+                headers.set("content-length", &target.object_size.to_string())?;
+            }
+        }
     }
-    let response = response
-        .body(body)
-        .map_err(|error| worker::Error::RustError(format!("hybrid delivery response: {error}")))?;
-    let response = crate::bridge::to_worker(response).await?;
+    let response = match streamed_body {
+        Some(body) if !aos_hub_service::fetch::StreamHttpBody::is_end_stream(&body) => {
+            use futures_util::TryStreamExt as _;
+            let stream = body
+                .into_data_stream()
+                .map_ok(|chunk| chunk.to_vec())
+                .map_err(|err| worker::Error::RustError(format!("hybrid delivery body: {err}")));
+            Response::from_stream(stream)?
+                .with_status(status)
+                .with_headers(headers)
+        }
+        _ => Response::empty()?
+            .with_status(status)
+            .with_headers(headers),
+    };
     let Some(key) = cache_key else {
         return Ok(response);
     };

@@ -57,6 +57,7 @@ fn main() -> BuildResult<()> {
     preserve_protojson_integer_syntax()?;
     preserve_open_enum_numbers(&descriptor)?;
     preserve_protojson_null_as_unset()?;
+    slim_pbjson_metadata()?;
     generate_connect_descriptors(&descriptor)?;
 
     println!("cargo:rerun-if-changed={proto}");
@@ -271,6 +272,101 @@ fn preserve_protojson_null_as_unset() -> BuildResult<()> {
         "nullable instance-settings map field",
     )?;
     std::fs::write(path, source)?;
+    Ok(())
+}
+
+/// Strips redundant protobuf type-name and `FIELDS` diagnostic metadata from
+/// generated `pbjson` serde impls while preserving exact ProtoJSON wire behavior.
+fn slim_pbjson_metadata() -> BuildResult<()> {
+    let path = generated_serde_path()?;
+    let source = std::fs::read_to_string(&path)?;
+
+    let mut out = String::with_capacity(source.len());
+    let mut lines = source.lines();
+    let mut stripped_const_fields = 0usize;
+    let mut stripped_type_names = 0usize;
+
+    while let Some(line) = lines.next() {
+        let trimmed = line.trim();
+        if trimmed == "const FIELDS: &[&str] = &[" {
+            stripped_const_fields += 1;
+            for inner in lines.by_ref() {
+                if inner.trim() == "];" {
+                    break;
+                }
+            }
+            continue;
+        }
+        if trimmed == "const FIELDS: &[&str] = &[];" {
+            stripped_const_fields += 1;
+            continue;
+        }
+
+        if let Some((prefix, rest)) = line.split_once("serializer.serialize_struct(\"aos.hub.v1.")
+            && let Some((_, suffix)) = rest.split_once('"')
+        {
+            stripped_type_names += 1;
+            out.push_str(prefix);
+            out.push_str("serializer.serialize_struct(\"\"");
+            out.push_str(suffix);
+            out.push('\n');
+            continue;
+        }
+
+        if let Some((prefix, rest)) = line.split_once("formatter.write_str(\"struct aos.hub.v1.")
+            && let Some((_, suffix)) = rest.split_once('"')
+        {
+            stripped_type_names += 1;
+            out.push_str(prefix);
+            out.push_str("formatter.write_str(\"struct\"");
+            out.push_str(suffix);
+            out.push('\n');
+            continue;
+        }
+
+        if let Some((prefix, rest)) = line.split_once("deserializer.deserialize_struct(\"aos.hub.v1.")
+            && rest.ends_with(", FIELDS, GeneratedVisitor)")
+        {
+            stripped_type_names += 1;
+            out.push_str(prefix);
+            out.push_str("deserializer.deserialize_map(GeneratedVisitor)\n");
+            continue;
+        }
+
+        if let Some((prefix, suffix)) =
+            line.split_once("write!(formatter, \"expected one of: {:?}\", &FIELDS)")
+        {
+            out.push_str(prefix);
+            out.push_str("formatter.write_str(\"expected known value\")");
+            out.push_str(suffix);
+            out.push('\n');
+            continue;
+        }
+
+        if line.contains("unknown_field(value, FIELDS)") {
+            out.push_str(&line.replace("unknown_field(value, FIELDS)", "unknown_field(value, &[])"));
+            out.push('\n');
+            continue;
+        }
+
+        if line.contains("unknown_variant(value, FIELDS)") {
+            out.push_str(
+                &line.replace("unknown_variant(value, FIELDS)", "unknown_variant(value, &[])"),
+            );
+            out.push('\n');
+            continue;
+        }
+
+        out.push_str(line);
+        out.push('\n');
+    }
+
+    if stripped_const_fields == 0 || stripped_type_names == 0 {
+        return Err(failure(format!(
+            "pbjson-build: expected metadata to strip (fields={stripped_const_fields}, names={stripped_type_names})"
+        )));
+    }
+    std::fs::write(path, out)?;
     Ok(())
 }
 

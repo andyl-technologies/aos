@@ -281,6 +281,11 @@ impl SurfaceListingBudget {
     }
 }
 
+/// Streaming HTTP body type used by [`StreamedRead`].
+pub use axum::body::Body as StreamBody;
+/// Body-inspection trait for checking whether a [`StreamBody`] is empty.
+pub use axum::body::HttpBody as StreamHttpBody;
+
 /// A streaming read of a surface object: the body, the object's total size, and
 /// the served byte range (`None` = the whole object was served).
 ///

@@ -24,6 +24,8 @@
       "--platforms=//tools/bazel/toolchains:wasm32"
       "--@rules_rust//rust/settings:lto=fat"
       "--@rules_rust//rust/settings:codegen_units=1"
+      "--@rules_rust//rust/settings:extra_exec_rustc_flag=--cfg=erase_components"
+      "--@rules_rust//rust/settings:extra_rustc_flag=--cfg=erase_components"
       "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z"
       "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort"
       "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
@@ -98,8 +100,10 @@ in
           # so Native scrubbing cannot change the edge's immutable identity.
           ${buildNukeReferences}/bin/nuke-refs \
             "$out/hub-console.js" "$out/hub-console_bg.wasm" "$out/hub-console.css"
+          gzip -9 -n -c "$out/hub-console_bg.wasm" > "$out/hub-console_bg.wasm.gz"
           test -s "$out/hub-console.js"
           test -s "$out/hub-console_bg.wasm"
+          test -s "$out/hub-console_bg.wasm.gz"
           test -s "$out/hub-console.css"
           console_wasm_size=$(wc -c < "$out/hub-console_bg.wasm")
           if [ "$console_wasm_size" -gt 26214400 ]; then

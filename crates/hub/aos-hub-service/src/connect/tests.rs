@@ -133,19 +133,10 @@ fn public_schema_has_no_legacy_storage_binding_or_placement_contracts() {
 
 #[test]
 fn every_descriptor_procedure_is_declared_by_the_shared_router() {
-    let router_source = [
-        include_str!("rpc_routes/tenancy.rs"),
-        include_str!("rpc_routes/topology.rs"),
-        include_str!("rpc_routes/oci.rs"),
-        include_str!("rpc_routes/assessment.rs"),
-        include_str!("rpc_routes/cache.rs"),
-        include_str!("rpc_routes/hybrid.rs"),
-    ]
-    .join("\n");
-    let missing = pb::EXPECTED_CONNECT_PATHS
+    let missing = pb::EXPECTED_CONNECT_METHODS
         .iter()
-        .copied()
-        .filter(|path| !router_source.contains(&format!("\"{path}\"")))
+        .filter(|descriptor| !rpc_routes::is_known_unary_rpc(descriptor.service, descriptor.method))
+        .map(|descriptor| descriptor.path)
         .collect::<Vec<_>>();
     assert!(
         missing.is_empty(),
