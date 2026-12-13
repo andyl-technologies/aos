@@ -14,8 +14,8 @@ use crate::commands::hub::cache::retention::cache_retention;
 use crate::commands::hub::cache::roots::{cache_lease, cache_root};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_delete_topology_resource, plan_delete_topology_resource, topology_apply, topology_plan,
-    topology_read,
+    apply_delete_topology_resource, plan_delete_topology_resource, run_read, topology_apply,
+    topology_plan, topology_read,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -110,10 +110,9 @@ async fn cache_list(
 }
 
 async fn cache_show(printer: &Printer, access: &HubAccessArgs, cache: &str) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::BinaryCacheResponse>(
+    run_read::<_, hub_types::BinaryCacheResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetBinaryCache,
         &hub_types::GetBinaryCacheRequest {
             cache_id: cache.to_owned(),
@@ -301,10 +300,9 @@ async fn cache_objects(printer: &Printer, command: &HubCacheObjectsCmd) -> Resul
             query,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::SearchCacheResponse>(
+            run_read::<_, hub_types::SearchCacheResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::SearchCache,
                 &hub_types::SearchCacheRequest {
                     cache_id: cache.clone(),
@@ -320,10 +318,9 @@ async fn cache_objects(printer: &Printer, command: &HubCacheObjectsCmd) -> Resul
             cache,
             store_hash,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetCacheObjectResponse>(
+            run_read::<_, hub_types::GetCacheObjectResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetCacheObject,
                 &hub_types::GetCacheObjectRequest {
                     cache_id: cache.clone(),
@@ -337,10 +334,9 @@ async fn cache_objects(printer: &Printer, command: &HubCacheObjectsCmd) -> Resul
             cache,
             store_hash,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::CacheClosureResponse>(
+            run_read::<_, hub_types::CacheClosureResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::CacheClosure,
                 &hub_types::CacheClosureRequest {
                     cache_id: cache.clone(),

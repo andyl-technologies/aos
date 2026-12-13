@@ -14,19 +14,19 @@ pub(super) mod topology;
 
 use std::sync::Arc;
 
+use axum::Router;
 use axum::body::Bytes;
 use axum::extract::{Request, State};
-use axum::http::{header, HeaderMap, Method, StatusCode};
+use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse as _, Response};
-use axum::Router;
 
 use crate::service::RpcService;
 
 use super::browse_routes;
 use super::transport::{
-    auth_header, from_state, into_state, protected_direct_upload_required, send_bridge,
-    validate_connect_headers, SharedState, CONNECT_REQUEST_BODY_LIMIT_BYTES,
+    CONNECT_REQUEST_BODY_LIMIT_BYTES, SharedState, auth_header, from_state, into_state,
+    protected_direct_upload_required, send_bridge, validate_connect_headers,
 };
 
 fn is_direct_upload_control(service: &str, method: &str) -> bool {
@@ -78,27 +78,50 @@ async fn dispatch_connect_rpc_inner(
         return response;
     }
     let auth = auth_header(&headers);
-    let dispatched =
-        tenancy::dispatch(&service, &method, Arc::clone(&svc), auth.clone(), body.clone())
-            .or_else(|| {
-                topology::dispatch(&service, &method, Arc::clone(&svc), auth.clone(), body.clone())
-            })
-            .or_else(|| {
-                oci::dispatch(&service, &method, Arc::clone(&svc), auth.clone(), body.clone())
-            })
-            .or_else(|| {
-                assessment::dispatch(
-                    &service,
-                    &method,
-                    Arc::clone(&svc),
-                    auth.clone(),
-                    body.clone(),
-                )
-            })
-            .or_else(|| {
-                cache::dispatch(&service, &method, Arc::clone(&svc), auth.clone(), body.clone())
-            })
-            .or_else(|| hybrid::dispatch(&service, &method, svc, auth, body));
+    let dispatched = tenancy::dispatch(
+        &service,
+        &method,
+        Arc::clone(&svc),
+        auth.clone(),
+        body.clone(),
+    )
+    .or_else(|| {
+        topology::dispatch(
+            &service,
+            &method,
+            Arc::clone(&svc),
+            auth.clone(),
+            body.clone(),
+        )
+    })
+    .or_else(|| {
+        oci::dispatch(
+            &service,
+            &method,
+            Arc::clone(&svc),
+            auth.clone(),
+            body.clone(),
+        )
+    })
+    .or_else(|| {
+        assessment::dispatch(
+            &service,
+            &method,
+            Arc::clone(&svc),
+            auth.clone(),
+            body.clone(),
+        )
+    })
+    .or_else(|| {
+        cache::dispatch(
+            &service,
+            &method,
+            Arc::clone(&svc),
+            auth.clone(),
+            body.clone(),
+        )
+    })
+    .or_else(|| hybrid::dispatch(&service, &method, svc, auth, body));
     match dispatched {
         Some(fut) => fut.await,
         None => StatusCode::NOT_FOUND.into_response(),

@@ -27,7 +27,7 @@ struct AlertRule {
 
 #[test]
 fn oci_alert_rules_are_parseable_complete_and_low_cardinality() {
-    let source = include_str!("../monitoring/oci-alerts.rules.yml");
+    let source = include_str!("../../monitoring/oci-alerts.rules.yml");
     let parsed: RuleFile = serde_json::from_str(source).expect(
         "the checked Prometheus rule file uses the JSON subset of YAML for parser coverage",
     );
@@ -44,10 +44,7 @@ fn oci_alert_rules_are_parseable_complete_and_low_cardinality() {
             "AosHubOciDigestMismatch",
             "aos_hub_oci_digest_mismatches > 0",
         ),
-        (
-            "AosHubOciGcPlanningBlocked",
-            "aos_hub_oci_gc_blockers > 0",
-        ),
+        ("AosHubOciGcPlanningBlocked", "aos_hub_oci_gc_blockers > 0"),
         (
             "AosHubOciInventoryStale",
             "aos_hub_oci_gc_stale_inventories > 0 or aos_hub_oci_inventory_age_seconds{stat=\"max\"} > 900",

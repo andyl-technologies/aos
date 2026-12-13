@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 use aos_hub_native::auth::oidc::{
-    self, begin_login, code_challenge_s256, complete_login, dev_sealer, CallbackParams, IdpConfig,
+    self, CallbackParams, IdpConfig, begin_login, code_challenge_s256, complete_login, dev_sealer,
 };
 use aos_hub_native::coreports::HubHttpClient;
 use aos_hub_native::db::{Database, IdentityLink, IdpConfigRecord};
@@ -203,7 +203,9 @@ async fn spawn_idp() -> (String, IdpState) {
     // cleartext listener can exercise the real flow without weakening release
     // builds or accepting non-loopback HTTP issuers.
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
+    unsafe {
+        std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+    }
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let idp = IdpState::new(&base);
@@ -404,9 +406,11 @@ async fn default_role_granted_when_no_group_maps() {
         .effective_scopes(Principal::user(login.user_id))
         .await
         .unwrap();
-    assert!(grants
-        .iter()
-        .any(|(scope, role)| *scope == Scope::parse(&org.stable_id) && *role == Role::Viewer));
+    assert!(
+        grants
+            .iter()
+            .any(|(scope, role)| *scope == Scope::parse(&org.stable_id) && *role == Role::Viewer)
+    );
 }
 
 #[tokio::test]
@@ -520,16 +524,18 @@ async fn concurrent_login_tabs_keep_independent_flows() {
 
     let second_hash = oidc::browser_binding_digest(&second.browser_binding).unwrap();
     let first_hash = oidc::browser_binding_digest(&first.browser_binding).unwrap();
-    assert!(db
-        .take_oidc_flow(&second.state, &second_hash)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(db
-        .take_oidc_flow(&first.state, &first_hash)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.take_oidc_flow(&second.state, &second_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        db.take_oidc_flow(&first.state, &first_hash)
+            .await
+            .unwrap()
+            .is_some()
+    );
 }
 
 #[tokio::test]
@@ -548,13 +554,14 @@ async fn expired_flow_is_rejected() {
         None,
         -1,
     )
-        .await
-        .unwrap();
-    assert!(db
-        .take_oidc_flow("st", &binding_hash)
-        .await
-        .unwrap()
-        .is_none());
+    .await
+    .unwrap();
+    assert!(
+        db.take_oidc_flow("st", &binding_hash)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -852,8 +859,8 @@ async fn provider_profile_does_not_replace_an_existing_mailbox_owner() {
     )
     .await
     .unwrap();
-    assert!(db
-        .accept_invitation(
+    assert!(
+        db.accept_invitation(
             "mailbox-invitation",
             org_id,
             provider_user,
@@ -861,9 +868,10 @@ async fn provider_profile_does_not_replace_an_existing_mailbox_owner() {
         )
         .await
         .unwrap()
-        .is_none());
-    assert!(db
-        .accept_invitation(
+        .is_none()
+    );
+    assert!(
+        db.accept_invitation(
             "mailbox-invitation",
             org_id,
             mailbox_owner,
@@ -871,7 +879,8 @@ async fn provider_profile_does_not_replace_an_existing_mailbox_owner() {
         )
         .await
         .unwrap()
-        .is_some());
+        .is_some()
+    );
 }
 
 #[tokio::test]

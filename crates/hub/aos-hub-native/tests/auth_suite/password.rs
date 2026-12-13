@@ -6,11 +6,11 @@
 //! rate-limited), the session-authed `POST /account/password` set/change flow,
 //! and the "no password set" account behavior.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::{AuthState, mint_csrf_token};
+use aos_hub_native::auth::extract::mint_csrf_token;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::auth::password::{hash_password, verify_password};
 use aos_hub_native::auth::session::COOKIE_NAME;
@@ -24,36 +24,7 @@ const TEST_JWT_SECRET: &[u8] = b"password-test-secret-32-byte-key";
 
 /// Build an [`AppState`] over `db` with deterministic JWT keys.
 async fn app_state(db: Arc<Database>) -> Arc<AppState> {
-    let auth = Arc::new(AuthState {
-        db: Arc::clone(&db),
-        jwt_keys: JwtKeys::from_secret(TEST_JWT_SECRET),
-        access_token_ttl: 900,
-        ratelimit: aos_hub_native::ratelimit::RateLimiter::new().into(),
-        trusted_proxy: false,
-    });
-    Arc::new(AppState {
-        db,
-        external_url: "http://127.0.0.1:8420".into(),
-        deployment_id: None,
-        ratelimit: auth.ratelimit.clone(),
-        trusted_proxy: false,
-        auth,
-        leases: std::sync::Arc::new(aos_hub_service::lease::InMemoryLease::new()),
-        sealer: aos_hub_native::auth::oidc::dev_sealer(),
-        secret_versions: aos_hub_model::secret_version::EmptySecretVersionResolver::shared(),
-        http: aos_hub_native::fetch::hardened_client().await,
-        image_snapshots: None,
-        mailer: Arc::new(aos_hub_native::auth::magic::LogMailer),
-        dev: true,
-        delivery_attestation_verifier: None,
-        domain_probe_terminator: None,
-        identity_domain_verifier: None,
-        route_reservation_keyring: None,
-        container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
-        release_evidence: None,
-        supervisor: None,
-        maintenance_jobs: None,
-    })
+    crate::support::app_state_with(db, TEST_JWT_SECRET, true).await
 }
 
 /// A captured HTTP response.

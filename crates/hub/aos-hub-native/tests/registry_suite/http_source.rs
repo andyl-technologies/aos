@@ -6,18 +6,18 @@
 //! route; byte delivery remains unavailable until topology declares
 //! an endpoint and route explicitly.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use aos_hub_native::db::Database;
-use aos_hub_native::fetch::{safe_join, HttpFetch};
+use aos_hub_native::fetch::{HttpFetch, safe_join};
 use aos_hub_native::indexer::index_and_record;
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
 use axum::extract::{Path as AxPath, State};
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower::ServiceExt;

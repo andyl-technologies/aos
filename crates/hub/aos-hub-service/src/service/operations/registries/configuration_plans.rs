@@ -79,10 +79,7 @@ impl RpcService {
             request: req,
             org_id: org.id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_registry",
             &owner_scope,
@@ -93,7 +90,6 @@ impl RpcService {
                 org.slug, input.request.project_path, input.request.name
             )],
             vec!["publishing remains disabled until a placement and authority reconcile".into()],
-            Some(confirmation_hash),
         )
         .await
     }
@@ -196,10 +192,7 @@ impl RpcService {
             owner_scope_key: registry.owner_scope_key.clone(),
             expected_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "update_registry",
             &registry.scope_key,
@@ -207,7 +200,6 @@ impl RpcService {
             &idempotency_key,
             effects,
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -298,10 +290,7 @@ impl RpcService {
             registry_db_id: registry.id,
             baseline_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "set_registry_mirror",
             self.registry_scope(&registry).await?.as_str(),
@@ -336,7 +325,6 @@ impl RpcService {
             } else {
                 Vec::new()
             },
-            Some(confirmation_hash),
         )
         .await
     }
@@ -393,10 +381,7 @@ impl RpcService {
             registry_db_id: registry.id,
             baseline_resource_version: current.resource_version,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_registry_mirror",
             self.registry_scope(&registry).await?.as_str(),
@@ -407,7 +392,6 @@ impl RpcService {
                 registry.slug
             )],
             vec!["previously mirrored objects are not deleted".to_string()],
-            Some(confirmation_hash),
         )
         .await
     }

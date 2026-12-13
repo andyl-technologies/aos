@@ -9,7 +9,7 @@ use crate::cache_models::{
     find_existing_population_version, find_existing_retention_version, parse_recent_release_count,
     registry_settings_href,
 };
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::required;
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
@@ -526,14 +526,7 @@ fn PublicationStepCard(
                     })}
                 </div>
             })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard
-                    plan=reviewed.plan
-                    applying=busy.get()
-                    on_apply=on_apply
-                    on_cancel=Callback::new(move |()| pending.set(None))
-                />
-            })}
+            <PlanReview pending=pending busy=busy on_apply=on_apply/>
         </div>
     }
 }
@@ -669,14 +662,7 @@ fn RetentionStepCard(
             {move || completed.get().then(|| view! {
                 <StatusBadge state="retention subscription active".to_string() positive=true/>
             })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard
-                    plan=reviewed.plan
-                    applying=busy.get()
-                    on_apply=on_apply
-                    on_cancel=Callback::new(move |()| pending.set(None))
-                />
-            })}
+            <PlanReview pending=pending busy=busy on_apply=on_apply/>
         </div>
     }
 }
@@ -812,14 +798,7 @@ fn PopulationStepCard(
             {move || completed.get().then(|| view! {
                 <StatusBadge state="population target configured".to_string() positive=true/>
             })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard
-                    plan=reviewed.plan
-                    applying=busy.get()
-                    on_apply=on_apply
-                    on_cancel=Callback::new(move |()| pending.set(None))
-                />
-            })}
+            <PlanReview pending=pending busy=busy on_apply=on_apply/>
         </div>
     }
 }

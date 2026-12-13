@@ -54,20 +54,20 @@ impl RpcService {
         let current = self
             .authorized_gateway(auth, &req.stable_id, Permission::GatewayManage)
             .await?;
-        self.claim_controller_fence(
-            &claims,
-            "gateway",
-            &current.id,
-            &req.controller_lease_id,
-            req.controller_generation,
-        )
-        .await?;
-        let expected = parse_resource_version(&req.expected_observation_version, 0)?;
-        if expected <= 0 || expected != current.resource_version {
-            return Err(RpcError::FailedPrecondition(
-                "gateway resource version is required and must be current".to_string(),
-            ));
-        }
+        let fence = self
+            .claim_controller_fence_for(
+                &claims,
+                "gateway",
+                &current.id,
+                &req.controller_lease_id,
+                req.controller_generation,
+            )
+            .await?;
+        let expected = Self::require_current_resource_version(
+            &req.expected_observation_version,
+            current.resource_version,
+            "gateway resource version is required and must be current",
+        )?;
         let record = self
             .db
             .observe_gateway_fenced(
@@ -76,13 +76,7 @@ impl RpcService {
                 &req.state,
                 (!req.error.is_empty()).then_some(req.error.as_str()),
                 expected,
-                &aos_hub_db::db::ControllerLeaseFence {
-                    target_kind: "gateway",
-                    target_id: &current.id,
-                    lease_id: &req.controller_lease_id,
-                    generation: req.controller_generation,
-                    owner_service_account_id: claims.owner_id,
-                },
+                &fence,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
@@ -97,21 +91,22 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyDeleteTopologyResourceRequest,
     ) -> Result<pb::GatewayResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "enable_gateway",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        self.apply_gateway_lifecycle(auth, req, "enable")
-            .await?
-            .map_err(|_| RpcError::internal(anyhow::anyhow!("enable returned delete response")))
+        let req = &req;
+        self.execute_or_replay(
+            auth,
+            &req.plan_id,
+            "enable_gateway",
+            Some(&req.confirmation_hash),
+            &req.idempotency_key,
+            || async {
+                self.apply_gateway_lifecycle(auth, req.clone(), "enable")
+                    .await?
+                    .map_err(|_| {
+                        RpcError::internal(anyhow::anyhow!("enable returned delete response"))
+                    })
+            },
+        )
+        .await
     }
 
     /// Applies a gateway disable plan exactly once.
@@ -120,21 +115,22 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyDeleteTopologyResourceRequest,
     ) -> Result<pb::GatewayResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "disable_gateway",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        self.apply_gateway_lifecycle(auth, req, "disable")
-            .await?
-            .map_err(|_| RpcError::internal(anyhow::anyhow!("disable returned delete response")))
+        let req = &req;
+        self.execute_or_replay(
+            auth,
+            &req.plan_id,
+            "disable_gateway",
+            Some(&req.confirmation_hash),
+            &req.idempotency_key,
+            || async {
+                self.apply_gateway_lifecycle(auth, req.clone(), "disable")
+                    .await?
+                    .map_err(|_| {
+                        RpcError::internal(anyhow::anyhow!("disable returned delete response"))
+                    })
+            },
+        )
+        .await
     }
 
     /// Applies gateway deletion exactly once.
@@ -143,21 +139,22 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyDeleteTopologyResourceRequest,
     ) -> Result<pb::DeleteTopologyResourceResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "delete_gateway",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        self.apply_gateway_lifecycle(auth, req, "delete")
-            .await?
-            .err()
-            .ok_or_else(|| RpcError::internal(anyhow::anyhow!("delete returned gateway response")))
+        let req = &req;
+        self.execute_or_replay(
+            auth,
+            &req.plan_id,
+            "delete_gateway",
+            Some(&req.confirmation_hash),
+            &req.idempotency_key,
+            || async {
+                self.apply_gateway_lifecycle(auth, req.clone(), "delete")
+                    .await?
+                    .err()
+                    .ok_or_else(|| {
+                        RpcError::internal(anyhow::anyhow!("delete returned gateway response"))
+                    })
+            },
+        )
+        .await
     }
 }

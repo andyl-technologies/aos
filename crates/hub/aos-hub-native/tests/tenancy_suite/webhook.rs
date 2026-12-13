@@ -6,7 +6,7 @@
 //! `WebhookService` ConnectRPC create/list/delete authz, and the Prometheus
 //! `/metrics` rendering.
 
-mod common;
+use crate::common;
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,11 +17,11 @@ use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{Database, DueDelivery};
 use aos_hub_native::domain::{Permission, Principal};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use aos_hub_native::webhook::{self, WebhookEvent};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{header, HeaderMap, Request, StatusCode};
+use axum::http::{HeaderMap, Request, StatusCode, header};
 use axum::routing::post;
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
@@ -103,10 +103,14 @@ fn remote_guard(allow: bool) -> RemoteGuard {
     let prior = std::env::var_os("AOS_HUB_ALLOW_LOCAL_REMOTES");
     if allow {
         // SAFETY: test-only environment mutation serialized by test setup.
-        unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
+        unsafe {
+            std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+        }
     } else {
         // SAFETY: test-only environment mutation serialized by test setup.
-        unsafe { std::env::remove_var("AOS_HUB_ALLOW_LOCAL_REMOTES"); }
+        unsafe {
+            std::env::remove_var("AOS_HUB_ALLOW_LOCAL_REMOTES");
+        }
     }
     RemoteGuard { _lock, prior }
 }
@@ -221,27 +225,7 @@ async fn rpc(
     json: serde_json::Value,
     auth: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut req = Request::builder()
-        .method("POST")
-        .uri(format!("/aos.hub.v1.{method}"))
-        .header(header::HOST, "127.0.0.1:8420")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("connect-protocol-version", "1");
-    if let Some(auth) = auth {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {auth}"));
-    }
-    let resp = app
-        .clone()
-        .oneshot(req.body(Body::from(json.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
+    crate::support::post_connect(app, method, json, auth).await
 }
 
 async fn planned_rpc(
@@ -402,11 +386,12 @@ async fn deliver_one_marks_delivered_and_signs_body_on_2xx() {
     // The delivery is now delivered and no longer due.
     let (pending, delivered, failed) = db.delivery_status_counts().await.unwrap();
     assert_eq!((pending, delivered, failed), (0, 1, 0));
-    assert!(db
-        .claim_due_deliveries(i64::MAX, 100, 30)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.claim_due_deliveries(i64::MAX, 100, 30)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -452,9 +437,11 @@ async fn unavailable_secret_provider_consumes_retry_budget_without_posting() {
     let due = db.claim_due_deliveries(i64::MAX, 100, 30).await.unwrap();
     let unavailable = test_resolver(std::iter::empty::<(String, String)>());
     let http = aos_hub_native::fetch::hardened_client().await;
-    assert!(!webhook::deliver_one(&http, &db, &unavailable, &due[0])
-        .await
-        .unwrap());
+    assert!(
+        !webhook::deliver_one(&http, &db, &unavailable, &due[0])
+            .await
+            .unwrap()
+    );
     assert!(rx.captured.lock().unwrap().is_empty());
     assert_eq!(db.delivery_status_counts().await.unwrap(), (1, 0, 0));
     let retry = db
@@ -624,18 +611,19 @@ async fn delivery_claims_fence_duplicates_and_recover_after_crash() {
     let claim_at = i64::MAX - 100;
     let first = db.claim_due_deliveries(claim_at, 1, 30).await.unwrap();
     assert_eq!(first.len(), 1);
-    assert!(db
-        .claim_due_deliveries(claim_at + 1, 1, 30)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.claim_due_deliveries(claim_at + 1, 1, 30)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     let recovered = db.claim_due_deliveries(claim_at + 31, 1, 30).await.unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].delivery_id, first[0].delivery_id);
     assert_ne!(recovered[0].claim_token, first[0].claim_token);
-    assert!(db
-        .mark_delivery(
+    assert!(
+        db.mark_delivery(
             first[0].id,
             &first[0].claim_token,
             "delivered",
@@ -644,7 +632,8 @@ async fn delivery_claims_fence_duplicates_and_recover_after_crash() {
             None,
         )
         .await
-        .is_err());
+        .is_err()
+    );
     db.mark_delivery(
         recovered[0].id,
         &recovered[0].claim_token,
@@ -655,11 +644,12 @@ async fn delivery_claims_fence_duplicates_and_recover_after_crash() {
     )
     .await
     .unwrap();
-    assert!(db
-        .claim_delivery_by_stable_id(&recovered[0].delivery_id, 2_000_000, 30)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.claim_delivery_by_stable_id(&recovered[0].delivery_id, 2_000_000, 30)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 // -- RPC create/list/delete authz -------------------------------------------
@@ -774,28 +764,36 @@ async fn webhook_rpc_create_list_delete_with_authz() {
     assert!(hooks[0].get("secret").is_none() || hooks[0]["secret"].is_null());
     assert_eq!(hooks[0]["secretVersionRef"], RPC_SECRET_REF);
     let persisted_plan = db.topology_plan(&plan_id).await.unwrap().unwrap();
-    assert!(!persisted_plan
-        .apply_result_json
-        .unwrap()
-        .contains(RPC_SECRET_VALUE));
+    assert!(
+        !persisted_plan
+            .apply_result_json
+            .unwrap()
+            .contains(RPC_SECRET_VALUE)
+    );
     for revision in db.list_revisions(&plan_id).await.unwrap() {
-        assert!(!revision
-            .old_json
-            .as_deref()
-            .unwrap_or_default()
-            .contains(RPC_SECRET_VALUE));
-        assert!(!revision
-            .new_json
-            .as_deref()
-            .unwrap_or_default()
-            .contains(RPC_SECRET_VALUE));
+        assert!(
+            !revision
+                .old_json
+                .as_deref()
+                .unwrap_or_default()
+                .contains(RPC_SECRET_VALUE)
+        );
+        assert!(
+            !revision
+                .new_json
+                .as_deref()
+                .unwrap_or_default()
+                .contains(RPC_SECRET_VALUE)
+        );
     }
     for audit in db.list_audit(&org_scope).await.unwrap() {
-        assert!(!audit
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains(RPC_SECRET_VALUE));
+        assert!(
+            !audit
+                .detail
+                .as_deref()
+                .unwrap_or_default()
+                .contains(RPC_SECRET_VALUE)
+        );
     }
 
     // A non-admin (only read) is denied create.

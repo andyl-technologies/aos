@@ -2,7 +2,10 @@
 
 use std::path::Path;
 
-use crate::cli::{HubReviewedApplyArgs, HubReviewedOperationApplyArgs, HubReviewedPlanArgs};
+use crate::cli::{
+    HubAccessArgs, HubReviewedApplyArgs, HubReviewedOperationApplyArgs, HubReviewedPlanArgs,
+    ReviewedCmd,
+};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
 use crate::commands::hub::operation::print_or_wait_operation;
@@ -16,14 +19,151 @@ use aos_hub_client::{HubClient, HubRpc, hub_types};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-/// Internal adapter used by retained-control command handlers that share
-/// [`topology_mutation`] while exposing sealed `plan` and `apply` subcommands.
-#[derive(Debug, Clone, Default)]
-pub(super) struct HubMutationArgs {
-    pub idempotency_key: Option<String>,
-    pub plan_id: Option<String>,
-    pub confirm_hash: Option<String>,
-    pub yes: bool,
+/// Connects a Hub client and invokes [`topology_read`].
+pub(super) async fn run_read<Req, Resp>(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    method: impl HubRpc<Request = Req, Response = Resp>,
+    request: &Req,
+) -> Result<()>
+where
+    Req: Serialize,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
+{
+    let client = hub_client(&access.hub, access.token.as_deref()).await?;
+    topology_read(printer, &client, method, request).await
+}
+
+/// Connects a Hub client and invokes [`topology_plan`].
+pub(super) async fn run_plan<PlanReq>(
+    printer: &Printer,
+    request: &HubReviewedPlanArgs,
+    plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
+    plan_request: &PlanReq,
+) -> Result<()>
+where
+    PlanReq: Serialize + DeserializeOwned,
+{
+    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
+    topology_plan(
+        printer,
+        &client,
+        plan_method,
+        plan_request,
+        &request.idempotency_key,
+    )
+    .await
+}
+
+/// Reviewed plan-application envelopes sharing `(plan_id, idempotency_key, confirmation_hash)`.
+pub(super) trait ReviewedApplyEnvelope: Serialize {
+    /// Constructs the apply envelope from sealed plan confirmation material.
+    fn from_reviewed(plan_id: &str, idempotency_key: &str, confirmation_hash: &str) -> Self;
+}
+
+macro_rules! impl_reviewed_apply_envelope {
+    ($($ty:ident),* $(,)?) => {
+        $(
+            impl ReviewedApplyEnvelope for hub_types::$ty {
+                fn from_reviewed(
+                    plan_id: &str,
+                    idempotency_key: &str,
+                    confirmation_hash: &str,
+                ) -> Self {
+                    Self {
+                        plan_id: plan_id.into(),
+                        confirmation_hash: confirmation_hash.into(),
+                        idempotency_key: idempotency_key.into(),
+                    }
+                }
+            }
+        )*
+    };
+}
+
+impl_reviewed_apply_envelope!(
+    ApplyBinaryCacheMutationRequest,
+    ApplyBindingCredentialRequest,
+    ApplyBindingMutationRequest,
+    ApplyCachePlanRequest,
+    ApplyConsumerScopeGrantRequest,
+    ApplyContainerMutationRequest,
+    ApplyDeleteTopologyResourceRequest,
+    ApplyDeliveryDestinationRequest,
+    ApplyDomainConfigurationRequest,
+    ApplyDomainMutationRequest,
+    ApplyEndpointGenerationRequest,
+    ApplyEndpointMutationRequest,
+    ApplyGatewayMutationRequest,
+    ApplyNetworkPolicyLifecycleRequest,
+    ApplyNetworkPolicyMutationRequest,
+    ApplyNetworkPolicyRevisionRequest,
+    ApplyOrganizationMutationRequest,
+    ApplyProjectMutationRequest,
+    ApplyRegistryMutationRequest,
+    ApplyRouteAdvertisementRequest,
+    ApplyRouteMutationRequest,
+    ApplySetTopologyDefaultsRequest,
+    ApplyTopologyPlanRequest,
+    ApplyWebhookMutationRequest,
+);
+
+/// Connects a Hub client and applies a reviewed plan whose request implements
+/// [`ReviewedApplyEnvelope`].
+pub(super) async fn run_apply<ApplyReq, Resp>(
+    printer: &Printer,
+    apply: &HubReviewedApplyArgs,
+    apply_method: impl HubRpc<Request = ApplyReq, Response = Resp>,
+) -> Result<()>
+where
+    ApplyReq: ReviewedApplyEnvelope,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
+{
+    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
+    topology_apply(
+        printer,
+        &client,
+        apply_method,
+        apply,
+        ApplyReq::from_reviewed,
+    )
+    .await
+}
+
+/// Connects a Hub client and invokes [`topology_operation_apply`].
+pub(super) async fn run_operation_apply(
+    printer: &Printer,
+    apply: &HubReviewedOperationApplyArgs,
+    apply_method: impl HubRpc<
+        Request = hub_types::ApplyTopologyPlanRequest,
+        Response = hub_types::OperationResponse,
+    >,
+) -> Result<()> {
+    let client = hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
+    topology_operation_apply(printer, &client, apply_method, apply).await
+}
+
+/// Executes a [`ReviewedCmd`] (plan or sealed apply) using [`run_plan`] and [`run_apply`].
+pub(super) async fn run_planned_mutation<P, PlanReq, ApplyReq, Resp>(
+    printer: &Printer,
+    command: &ReviewedCmd<P>,
+    plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
+    apply_method: impl HubRpc<Request = ApplyReq, Response = Resp>,
+    build_plan: impl FnOnce(&P) -> Result<(&HubReviewedPlanArgs, PlanReq)>,
+) -> Result<()>
+where
+    P: clap::Args,
+    PlanReq: Serialize + DeserializeOwned,
+    ApplyReq: ReviewedApplyEnvelope,
+    Resp: DeserializeOwned + Serialize + HubCliResponse,
+{
+    match command {
+        ReviewedCmd::Plan(args) => {
+            let (request, plan_req) = build_plan(args)?;
+            run_plan(printer, request, plan_method, &plan_req).await
+        }
+        ReviewedCmd::Apply(apply) => run_apply(printer, apply, apply_method).await,
+    }
 }
 
 /// Builds the reviewed topology-plan application request.
@@ -32,24 +172,7 @@ pub(super) fn apply_topology_plan(
     idempotency_key: &str,
     confirmation_hash: &str,
 ) -> hub_types::ApplyTopologyPlanRequest {
-    hub_types::ApplyTopologyPlanRequest {
-        plan_id: plan_id.into(),
-        confirmation_hash: confirmation_hash.into(),
-        idempotency_key: idempotency_key.into(),
-    }
-}
-
-/// Builds the reviewed organization-plan application request.
-pub(super) fn apply_organization_plan(
-    plan_id: &str,
-    idempotency_key: &str,
-    confirmation_hash: &str,
-) -> hub_types::ApplyOrganizationMutationRequest {
-    hub_types::ApplyOrganizationMutationRequest {
-        plan_id: plan_id.into(),
-        confirmation_hash: confirmation_hash.into(),
-        idempotency_key: idempotency_key.into(),
-    }
+    hub_types::ApplyTopologyPlanRequest::from_reviewed(plan_id, idempotency_key, confirmation_hash)
 }
 
 /// Builds the reviewed registry-plan application request.
@@ -58,37 +181,11 @@ pub(super) fn apply_registry_plan(
     idempotency_key: &str,
     confirmation_hash: &str,
 ) -> hub_types::ApplyRegistryMutationRequest {
-    hub_types::ApplyRegistryMutationRequest {
-        plan_id: plan_id.into(),
-        confirmation_hash: confirmation_hash.into(),
-        idempotency_key: idempotency_key.into(),
-    }
-}
-
-/// Builds the reviewed project-plan application request.
-pub(super) fn apply_project_plan(
-    plan_id: &str,
-    idempotency_key: &str,
-    confirmation_hash: &str,
-) -> hub_types::ApplyProjectMutationRequest {
-    hub_types::ApplyProjectMutationRequest {
-        plan_id: plan_id.into(),
-        confirmation_hash: confirmation_hash.into(),
-        idempotency_key: idempotency_key.into(),
-    }
-}
-
-/// Builds the reviewed webhook-plan application request.
-pub(super) fn apply_webhook_plan(
-    plan_id: &str,
-    idempotency_key: &str,
-    confirmation_hash: &str,
-) -> hub_types::ApplyWebhookMutationRequest {
-    hub_types::ApplyWebhookMutationRequest {
-        plan_id: plan_id.into(),
-        confirmation_hash: confirmation_hash.into(),
-        idempotency_key: idempotency_key.into(),
-    }
+    hub_types::ApplyRegistryMutationRequest::from_reviewed(
+        plan_id,
+        idempotency_key,
+        confirmation_hash,
+    )
 }
 
 /// Calls and prints one read-only topology RPC.
@@ -215,54 +312,6 @@ pub(super) async fn topology_operation_apply(
     print_or_wait_operation(printer, client, &response, &apply.operation).await
 }
 
-/// Executes the shared plan/apply protocol for one retained-control mutation.
-///
-/// # Errors
-///
-/// Returns an error if request validation, credential resolution, or a hub API call fails.
-pub(super) async fn topology_mutation<PlanReq, ApplyReq, Resp, BuildApply>(
-    printer: &Printer,
-    client: &HubClient,
-    plan_method: impl HubRpc<Request = PlanReq, Response = hub_types::TopologyPlanResponse>,
-    apply_method: impl HubRpc<Request = ApplyReq, Response = Resp> + Copy,
-    plan_request: &PlanReq,
-    mutation: &HubMutationArgs,
-    build_apply: BuildApply,
-) -> Result<()>
-where
-    PlanReq: Serialize + DeserializeOwned,
-    ApplyReq: Serialize,
-    Resp: DeserializeOwned + Serialize + HubCliResponse,
-    BuildApply: Fn(&str, &str, &str) -> ApplyReq,
-{
-    let idempotency_key = if mutation.plan_id.is_some() {
-        mutation
-            .idempotency_key
-            .clone()
-            .context("--idempotency-key is required when applying a reviewed plan")?
-    } else {
-        mutation
-            .idempotency_key
-            .clone()
-            .unwrap_or_else(new_idempotency_key)
-    };
-    if let Some(plan_id) = mutation.plan_id.as_deref() {
-        let apply = HubReviewedApplyArgs {
-            access: crate::cli::HubAccessArgs {
-                hub: None,
-                token: None,
-            },
-            plan_id: plan_id.to_string(),
-            confirm_hash: mutation.confirm_hash.clone().unwrap_or_default(),
-            idempotency_key,
-            yes: mutation.yes,
-        };
-        return topology_apply(printer, client, apply_method, &apply, build_apply).await;
-    }
-
-    topology_plan(printer, client, plan_method, plan_request, &idempotency_key).await
-}
-
 /// Creates a fresh idempotency key for a hub mutation.
 pub(in crate::commands) fn new_idempotency_key() -> String {
     format!("aos-cli-{:032x}", rand::random::<u128>())
@@ -273,29 +322,6 @@ pub(super) fn topology_stable_id(explicit: Option<&str>, kind: &str) -> String {
     explicit
         .map(str::to_string)
         .unwrap_or_else(|| format!("{kind}:{:032x}", rand::random::<u128>()))
-}
-
-/// Adapts one explicit retained-control plan subcommand to the shared RPC
-/// executor without reintroducing overloaded mutation flags in clap.
-pub(super) fn retained_plan_mutation(
-    idempotency_key: &str,
-    _if_version: Option<&str>,
-) -> HubMutationArgs {
-    HubMutationArgs {
-        idempotency_key: Some(idempotency_key.to_string()),
-        ..HubMutationArgs::default()
-    }
-}
-
-/// Adapts one sealed retained-control apply subcommand to the shared RPC
-/// executor.
-pub(super) fn retained_apply_mutation(apply: &HubReviewedApplyArgs) -> HubMutationArgs {
-    HubMutationArgs {
-        idempotency_key: Some(apply.idempotency_key.clone()),
-        plan_id: Some(apply.plan_id.clone()),
-        confirm_hash: Some(apply.confirm_hash.clone()),
-        yes: apply.yes,
-    }
 }
 
 /// Requests confirmation unless the caller supplied the affirmative CLI flag.

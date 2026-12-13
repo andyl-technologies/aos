@@ -8,13 +8,13 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::components::{HelpTooltip, InlineError, PlanReview, ReviewedPlanCard, StatusBadge};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::network_policies::NetworkPolicyWorkflow;
-use super::organization_scope::organization_authorization_scope;
+use super::organization_scope::OrgScopedWorkflow;
 
 /// Renders networking workflows for instance and organization scopes.
 #[component]
@@ -43,31 +43,20 @@ fn OrganizationDomains(
     organization: String,
     creation_only: bool,
 ) -> impl IntoView {
-    let resolve_client = client.clone();
-    let view_organization = organization.clone();
-    let scope = LocalResource::new(move || {
-        let client = resolve_client.clone();
-        let slug = organization.clone();
-        async move { organization_authorization_scope(&client, slug).await }
+    let view_client = client.clone();
+    let view_org = organization.clone();
+    let render = Callback::new(move |owner_scope_key: String| {
+        view! {
+            <Domains
+                client=view_client.clone()
+                owner_scope_key=owner_scope_key
+                organization=view_org.clone()
+                creation_only=creation_only
+            />
+        }
+        .into_any()
     });
-
-    view! {
-        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization scope…"</p> }>
-            {move || {
-                let client = client.clone();
-                let organization = view_organization.clone();
-                Suspend::new(async move {
-                    match scope.await.as_ref() {
-                        Ok(owner_scope_key) => view! {
-        <Domains client=client owner_scope_key=owner_scope_key.clone() organization=organization.clone() creation_only=creation_only/>
-                        }
-                        .into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                    }
-                })
-            }}
-        </Suspense>
-    }
+    view! { <OrgScopedWorkflow client=client organization=organization render=render/> }
 }
 
 #[component]
@@ -173,51 +162,24 @@ fn DomainCreate(client: ApiClient, owner_scope_key: String, return_path: String)
             idempotency_key: idempotency_key.clone(),
             expected_resource_version: String::new(),
         };
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DOMAIN_SERVICE_PLAN_CREATE_DOMAIN_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                }
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DOMAIN_SERVICE_PLAN_CREATE_DOMAIN_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
     let apply_return_path = return_path.clone();
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        let destination = apply_return_path.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::DomainResponse>(
-                    aos_hub_api::DOMAIN_SERVICE_CREATE_DOMAIN_PATH,
-                    &reviewed.domain_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::navigate(&destination),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_navigate::<_, aos_hub_api::DomainResponse>(
+            client.clone(),
+            aos_hub_api::DOMAIN_SERVICE_CREATE_DOMAIN_PATH,
+            PendingPlan::domain_apply,
+            apply_return_path.clone(),
+        );
 
-    view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Hostname ownership"</p><h2>"Add domain"<HelpTooltip term="Add domain" summary="Create the durable hostname first, then configure DNS and certificate intent from its card."/></h2></div></div><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Hostname"<HelpTooltip term="Hostname" summary="Hostname identity is immutable. Configure DNS and certificates after creation."/></span><input required placeholder="packages.example.com" autocomplete="off" prop:value=move || hostname.get() on:input=move |event| hostname.set(event_target_value(&event))/></label><div class="form-actions"><a class="secondary-button" href=return_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    view! { <section class="panel editor-panel"><div class="section-heading"><div><p class="section-kicker">"Hostname ownership"</p><h2>"Add domain"<HelpTooltip term="Add domain" summary="Create the durable hostname first, then configure DNS and certificate intent from its card."/></h2></div></div><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Hostname"<HelpTooltip term="Hostname" summary="Hostname identity is immutable. Configure DNS and certificates after creation."/></span><input required placeholder="packages.example.com" autocomplete="off" prop:value=move || hostname.get() on:input=move |event| hostname.set(event_target_value(&event))/></label><div class="form-actions"><a class="secondary-button" href=return_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button></div></form><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 #[component]
@@ -509,45 +471,21 @@ fn DomainVerify(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
             expected_resource_version: version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DOMAIN_SERVICE_PLAN_VERIFY_DOMAIN_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DOMAIN_SERVICE_PLAN_VERIFY_DOMAIN_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::OperationResponse>(
-                    aos_hub_api::DOMAIN_SERVICE_VERIFY_DOMAIN_PATH,
-                    &reviewed.topology_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <section class="subworkflow"><h4>"Verify observations"</h4><p>"Probe configured DNS and certificate state; a click cannot assert success."</p><button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_plan>"Verify"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::OperationResponse>(
+            client.clone(),
+            aos_hub_api::DOMAIN_SERVICE_VERIFY_DOMAIN_PATH,
+            PendingPlan::topology_apply,
+        );
+    view! { <section class="subworkflow"><h4>"Verify observations"</h4><p>"Probe configured DNS and certificate state; a click cannot assert success."</p><button class="secondary-button" type="button" disabled=move || busy.get() on:click=on_plan>"Verify"</button><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 #[component]
@@ -566,45 +504,21 @@ fn DomainDelete(client: ApiClient, domain: aos_hub_api::Domain) -> impl IntoView
             expected_resource_version: Some(version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::DOMAIN_SERVICE_PLAN_DELETE_DOMAIN_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::DOMAIN_SERVICE_PLAN_DELETE_DOMAIN_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
-                    aos_hub_api::DOMAIN_SERVICE_DELETE_DOMAIN_PATH,
-                    &reviewed.delete_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete domain"</h4><p>"Deletion fails while defaults, endpoints, routes, or live pins reference this identity."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+        client.clone(),
+        aos_hub_api::DOMAIN_SERVICE_DELETE_DOMAIN_PATH,
+        PendingPlan::delete_apply,
+    );
+    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete domain"</h4><p>"Deletion fails while defaults, endpoints, routes, or live pins reference this identity."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 fn format_timestamp(value: i64) -> String {

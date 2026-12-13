@@ -6,9 +6,7 @@ use crate::cli::{
 };
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_generation_ref;
-use crate::commands::hub::mutation::{
-    apply_topology_plan, topology_apply, topology_plan, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_read, topology_plan, topology_read};
 use crate::commands::hub::route::surface_message;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
@@ -219,10 +217,9 @@ async fn policy_list(
     surface: &str,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListPlacementPoliciesResponse>(
+    run_read::<_, hub_types::ListPlacementPoliciesResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListPlacementPolicies,
         &hub_types::SurfaceListRequest {
             surface: Some(surface_message(surface)?),
@@ -274,10 +271,9 @@ async fn policy_revisions(
     policy: &str,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListPlacementPolicyRevisionsResponse>(
+    run_read::<_, hub_types::ListPlacementPolicyRevisionsResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListPlacementPolicyRevisions,
         &hub_types::ListPlacementPolicyRevisionsRequest {
             surface: Some(surface_message(surface)?),
@@ -318,13 +314,10 @@ async fn policy_create(printer: &Printer, command: &HubPlacementPolicyMutationCm
             .await
         }
         HubPlacementPolicyMutationCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::PlacementPolicyResponse, _>(
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::PlacementPolicyResponse>(
                 printer,
-                &client,
-                HubTopologyMethod::CreatePlacementPolicy,
                 apply,
-                apply_topology_plan,
+                HubTopologyMethod::CreatePlacementPolicy,
             )
             .await
         }
@@ -360,14 +353,10 @@ async fn policy_revise(printer: &Printer, command: &HubPlacementPolicyMutationCm
             .await
         }
         HubPlacementPolicyMutationCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::PlacementPolicyRevisionResponse, _>(
-                printer,
-                &client,
-                HubTopologyMethod::RevisePlacementPolicy,
-                apply,
-                apply_topology_plan,
-            )
+            run_apply::<
+                hub_types::ApplyTopologyPlanRequest,
+                hub_types::PlacementPolicyRevisionResponse,
+            >(printer, apply, HubTopologyMethod::RevisePlacementPolicy)
             .await
         }
     }
@@ -383,10 +372,9 @@ struct PolicyTestRequest<'a> {
 }
 
 async fn policy_test(printer: &Printer, req: PolicyTestRequest<'_>) -> Result<()> {
-    let client = hub_client(&req.access.hub, req.access.token.as_deref()).await?;
-    topology_read::<_, hub_types::TestPlacementPolicyRevisionResponse>(
+    run_read::<_, hub_types::TestPlacementPolicyRevisionResponse>(
         printer,
-        &client,
+        req.access,
         HubTopologyMethod::TestPlacementPolicyRevision,
         &hub_types::TestPlacementPolicyRevisionRequest {
             surface: Some(surface_message(req.surface)?),

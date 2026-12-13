@@ -8,15 +8,15 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::components::{HelpTooltip, InlineError, PlanReview, ReviewedPlanCard, StatusBadge};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::gateways::{binding_option_label, endpoint_option_label, gateway_option_label};
 use super::network_policies::{GrantPinResolutionsSection, PinImpactsList};
 use super::networking::NetworkingWorkflow;
-use super::organization_scope::organization_authorization_scope;
+use super::organization_scope::{OrgScopedWorkflow, organization_authorization_scope};
 
 /// Renders infrastructure pages handled by this implementation boundary.
 #[component]
@@ -67,37 +67,21 @@ fn OrganizationBindings(
     organization: String,
     creation_only: bool,
 ) -> impl IntoView {
-    let resolve_client = client.clone();
-    let resolve_slug = organization.clone();
-    let scope = LocalResource::new(move || {
-        let client = resolve_client.clone();
-        let slug = resolve_slug.clone();
-        async move { organization_authorization_scope(&client, slug).await }
+    let view_client = client.clone();
+    let view_org = organization.clone();
+    let render = Callback::new(move |owner_scope_key: String| {
+        view! {
+            <Bindings
+                client=view_client.clone()
+                owner_scope_key=owner_scope_key
+                organization_slug=Some(view_org.clone())
+                include_granted=true
+                creation_only=creation_only
+            />
+        }
+        .into_any()
     });
-
-    view! {
-        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization scope…"</p> }>
-            {move || {
-                let client = client.clone();
-                let organization = organization.clone();
-                Suspend::new(async move {
-                    match scope.await.as_ref() {
-                        Ok(owner_scope_key) => view! {
-                            <Bindings
-                                client=client
-                                owner_scope_key=owner_scope_key.clone()
-                                organization_slug=Some(organization)
-                                include_granted=true
-                                creation_only=creation_only
-                            />
-                        }
-                        .into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                    }
-                })
-            }}
-        </Suspense>
-    }
+    view! { <OrgScopedWorkflow client=client organization=organization render=render/> }
 }
 
 #[component]
@@ -257,51 +241,24 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
             provider,
             idempotency_key.clone(),
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINDING_SERVICE_PLAN_CREATE_BINDING_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                }
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINDING_SERVICE_PLAN_CREATE_BINDING_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
 
     let apply_client = client;
     let apply_return_path = return_path.clone();
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = apply_client.clone();
-        let destination = apply_return_path.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::BindingResponse>(
-                    aos_hub_api::BINDING_SERVICE_CREATE_BINDING_PATH,
-                    &reviewed.binding_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::navigate(&destination),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_navigate::<_, aos_hub_api::BindingResponse>(
+            apply_client.clone(),
+            aos_hub_api::BINDING_SERVICE_CREATE_BINDING_PATH,
+            PendingPlan::binding_apply,
+            apply_return_path.clone(),
+        );
 
     view! {
         <section class="panel editor-panel">
@@ -329,8 +286,7 @@ fn BindingCreate(client: ApiClient, owner_scope_key: String, return_path: String
                 }}
                 <div class="form-actions"><a class="secondary-button" href=return_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button></div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }
@@ -653,47 +609,20 @@ fn StorageCredentialValidation(
             expected_resource_version: credential_version.get_untracked().trim().to_string(),
             idempotency_key: idempotency_key.clone(),
         };
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINDING_SERVICE_PLAN_VALIDATE_BINDING_CREDENTIAL_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                }
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINDING_SERVICE_PLAN_VALIDATE_BINDING_CREDENTIAL_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::OperationResponse>(
-                    aos_hub_api::BINDING_SERVICE_VALIDATE_BINDING_CREDENTIAL_PATH,
-                    &reviewed.topology_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::OperationResponse>(
+            client.clone(),
+            aos_hub_api::BINDING_SERVICE_VALIDATE_BINDING_CREDENTIAL_PATH,
+            PendingPlan::topology_apply,
+        );
     view! {
         <section class="subworkflow"><h4>"Validate credential"</h4><p>"Validation runs through the storage controller and records capability evidence."</p>
             <form class="stacked-form" on:submit=on_plan>
@@ -709,8 +638,7 @@ fn StorageCredentialValidation(
                 <label><span>"Credential resource version"</span><input required prop:value=move || credential_version.get() on:input=move |event| credential_version.set(event_target_value(&event))/></label>
                 <button class="secondary-button" type="submit" disabled=move || busy.get()>"Validate"</button>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }
@@ -746,49 +674,22 @@ fn StorageGrantEditor(
             &consumer_scope.get_untracked(),
             idempotency_key.clone(),
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINDING_SERVICE_PLAN_GRANT_BINDING_SCOPE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                }
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINDING_SERVICE_PLAN_GRANT_BINDING_SCOPE_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
     let grant_client = client.clone();
     let apply_client = client;
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = apply_client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::BINDING_SERVICE_GRANT_BINDING_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        apply_client.clone(),
+        aos_hub_api::BINDING_SERVICE_GRANT_BINDING_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+    );
     view! {
         <section class="subworkflow">
             <h4>"Consumer scopes"</h4>
@@ -855,47 +756,20 @@ fn StorageGrantRow(
             idempotency_key.clone(),
             built_resolutions,
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINDING_SERVICE_PLAN_REVOKE_BINDING_SCOPE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                }
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINDING_SERVICE_PLAN_REVOKE_BINDING_SCOPE_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::BINDING_SERVICE_REVOKE_BINDING_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        client.clone(),
+        aos_hub_api::BINDING_SERVICE_REVOKE_BINDING_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+    );
     let live_pin_impacts = grant.live_pin_impacts;
     let has_live_pins = !live_pin_impacts.is_empty();
     view! {
@@ -958,45 +832,21 @@ fn BindingDelete(client: ApiClient, binding: aos_hub_api::Binding) -> impl IntoV
             expected_resource_version: Some(version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINDING_SERVICE_PLAN_DELETE_BINDING_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINDING_SERVICE_PLAN_DELETE_BINDING_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
-                    aos_hub_api::BINDING_SERVICE_DELETE_BINDING_PATH,
-                    &reviewed.delete_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete binding"</h4><p>"Deletion is blocked by placements, gateways, defaults, grants, or write-authority evidence."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+        client.clone(),
+        aos_hub_api::BINDING_SERVICE_DELETE_BINDING_PATH,
+        PendingPlan::delete_apply,
+    );
+    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete binding"</h4><p>"Deletion is blocked by placements, gateways, defaults, grants, or write-authority evidence."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 #[component]
@@ -1257,23 +1107,13 @@ fn TopologyDefaultsForm(
         } else {
             aos_hub_api::BINDING_SERVICE_PLAN_SET_INSTANCE_TOPOLOGY_DEFAULTS_PATH
         };
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(path, &request)
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            path,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
     let apply_client = client;
     let on_apply = Callback::new(move |()| {
@@ -1301,7 +1141,7 @@ fn TopologyDefaultsForm(
             busy.set(false);
         });
     });
-    view! { <div class="workflow-stack"><section class="panel effective-overview"><div class="section-heading"><div><p class="section-kicker">"Defaults for future workflows"</p><h2>"Topology defaults"<HelpTooltip term="Topology defaults" summary="New storage and delivery plans start from these choices. Existing placements and routes do not change."/></h2></div></div><div class="resource-identity"><div><span>"Binding"</span><code>{current_binding}</code></div><div><span>"Domain"</span><code>{current_domain}</code></div><div><span>"Endpoint"</span><code>{current_endpoint}</code></div><div><span>"Gateway"</span><code>{current_gateway}</code></div></div><details><summary>"Configuration metadata"</summary><div class="resource-identity"><div><span>"Version"</span><code>{current_version}</code></div></div></details></section>{if can_manage { view! { <details class="panel advanced-controls"><summary>"Change topology defaults"</summary><form class="editor-form" on:submit=on_plan><label><span>"Binding"</span><select prop:value=move || binding.get() on:change=move |event| binding.set(event_target_value(&event))><option value="">"No default"</option>{choices.bindings.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{binding_option_label(choice)}</option> }).collect_view()}</select></label><label><span>"Domain"</span><select prop:value=move || domain.get() on:change=move |event| domain.set(event_target_value(&event))><option value="">"No default"</option>{choices.domains.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{choice.hostname.clone()}</option> }).collect_view()}</select></label><label><span>"Endpoint"</span><select prop:value=move || endpoint.get() on:change=on_endpoint_change><option value="">"No default"</option>{endpoint_choices.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{endpoint_option_label(choice)}</option> }).collect_view()}</select></label><label><span>"Endpoint generation"</span><input readonly aria-readonly="true" prop:value=move || endpoint_generation.get()/></label><label><span>"Gateway"</span><select prop:value=move || gateway.get() on:change=on_gateway_change><option value="">"No default"</option>{gateway_choices.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{gateway_option_label(choice)}</option> }).collect_view()}</select></label><label><span>"Gateway generation"</span><input readonly aria-readonly="true" prop:value=move || gateway_generation.get()/></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review defaults"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</details> }.into_any() } else { view! { <section class="panel"><p class="muted">"You have read-only access to these defaults."</p></section> }.into_any() }}</div> }
+    view! { <div class="workflow-stack"><section class="panel effective-overview"><div class="section-heading"><div><p class="section-kicker">"Defaults for future workflows"</p><h2>"Topology defaults"<HelpTooltip term="Topology defaults" summary="New storage and delivery plans start from these choices. Existing placements and routes do not change."/></h2></div></div><div class="resource-identity"><div><span>"Binding"</span><code>{current_binding}</code></div><div><span>"Domain"</span><code>{current_domain}</code></div><div><span>"Endpoint"</span><code>{current_endpoint}</code></div><div><span>"Gateway"</span><code>{current_gateway}</code></div></div><details><summary>"Configuration metadata"</summary><div class="resource-identity"><div><span>"Version"</span><code>{current_version}</code></div></div></details></section>{if can_manage { view! { <details class="panel advanced-controls"><summary>"Change topology defaults"</summary><form class="editor-form" on:submit=on_plan><label><span>"Binding"</span><select prop:value=move || binding.get() on:change=move |event| binding.set(event_target_value(&event))><option value="">"No default"</option>{choices.bindings.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{binding_option_label(choice)}</option> }).collect_view()}</select></label><label><span>"Domain"</span><select prop:value=move || domain.get() on:change=move |event| domain.set(event_target_value(&event))><option value="">"No default"</option>{choices.domains.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{choice.hostname.clone()}</option> }).collect_view()}</select></label><label><span>"Endpoint"</span><select prop:value=move || endpoint.get() on:change=on_endpoint_change><option value="">"No default"</option>{endpoint_choices.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{endpoint_option_label(choice)}</option> }).collect_view()}</select></label><label><span>"Endpoint generation"</span><input readonly aria-readonly="true" prop:value=move || endpoint_generation.get()/></label><label><span>"Gateway"</span><select prop:value=move || gateway.get() on:change=on_gateway_change><option value="">"No default"</option>{gateway_choices.iter().map(|choice| view! { <option value=choice.stable_id.clone()>{gateway_option_label(choice)}</option> }).collect_view()}</select></label><label><span>"Gateway generation"</span><input readonly aria-readonly="true" prop:value=move || gateway_generation.get()/></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review defaults"</button></div></form><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></details> }.into_any() } else { view! { <section class="panel"><p class="muted">"You have read-only access to these defaults."</p></section> }.into_any() }}</div> }
 }
 
 fn display_default(value: &str) -> String {

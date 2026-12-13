@@ -6,20 +6,19 @@
 //! drives the Org/Project/Storage/Registry write RPCs over Connect-JSON
 //! with a bearer JWT minted from the hub's own keys.
 
-mod common;
+use crate::common;
 
 use std::path::Path;
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{Database, SurfaceTarget};
 use aos_hub_native::domain::{Permission, Principal, Role};
 use aos_hub_native::fetch::LocalFsFetch;
 use aos_hub_native::indexer::index_and_record;
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
 
 /// Deterministic HS256 key so tests can mint matching JWTs.
@@ -27,36 +26,7 @@ const TEST_JWT_SECRET: &[u8] = b"tenancy-test-secret-32byte-key!!";
 
 /// Build an [`AppState`] over `db` with deterministic JWT keys.
 async fn app_state(db: Arc<Database>) -> Arc<AppState> {
-    let auth = Arc::new(AuthState {
-        db: Arc::clone(&db),
-        jwt_keys: JwtKeys::from_secret(TEST_JWT_SECRET),
-        access_token_ttl: 900,
-        ratelimit: aos_hub_native::ratelimit::RateLimiter::new().into(),
-        trusted_proxy: false,
-    });
-    Arc::new(AppState {
-        db,
-        external_url: "http://127.0.0.1:8420".into(),
-        deployment_id: None,
-        ratelimit: auth.ratelimit.clone(),
-        trusted_proxy: false,
-        auth,
-        leases: std::sync::Arc::new(aos_hub_service::lease::InMemoryLease::new()),
-        sealer: aos_hub_native::auth::oidc::dev_sealer(),
-        secret_versions: aos_hub_model::secret_version::EmptySecretVersionResolver::shared(),
-        http: aos_hub_native::fetch::hardened_client().await,
-        image_snapshots: None,
-        mailer: std::sync::Arc::new(aos_hub_native::auth::magic::LogMailer),
-        dev: false,
-        delivery_attestation_verifier: None,
-        domain_probe_terminator: None,
-        identity_domain_verifier: None,
-        route_reservation_keyring: None,
-        container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
-        release_evidence: None,
-        supervisor: None,
-        maintenance_jobs: None,
-    })
+    crate::support::app_state_with(db, TEST_JWT_SECRET, false).await
 }
 
 /// Mint a bearer JWT for `principal` scoped to `scope` with `perms`.
@@ -115,27 +85,7 @@ async fn rpc(
     json: serde_json::Value,
     auth: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut req = Request::builder()
-        .method("POST")
-        .uri(format!("/aos.hub.v1.{method}"))
-        .header(header::HOST, "127.0.0.1:8420")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("connect-protocol-version", "1");
-    if let Some(auth) = auth {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {auth}"));
-    }
-    let resp = app
-        .clone()
-        .oneshot(req.body(Body::from(json.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
+    crate::support::post_connect(app, method, json, auth).await
 }
 
 /// Executes a reviewed plan/apply pair using the returned confirmation hash.
@@ -692,9 +642,11 @@ async fn rpc_create_org_project_binding_registry_happy_path() {
     let org_scope = org.stable_id.clone();
     // The auto-grant made the founder an Owner of acme.
     let grants = db.effective_scopes(Principal::user(user)).await.unwrap();
-    assert!(grants
-        .iter()
-        .any(|(s, r)| s.as_str() == org_scope && *r == Role::Owner));
+    assert!(
+        grants
+            .iter()
+            .any(|(s, r)| s.as_str() == org_scope && *r == Role::Owner)
+    );
 
     // As Owner, the founder has registry.configure on acme — mint a token
     // carrying it for the subsequent mutations.
@@ -775,11 +727,12 @@ async fn rpc_create_org_project_binding_registry_happy_path() {
         .unwrap()
         .unwrap();
     assert_eq!(record.visibility, "private");
-    assert!(db
-        .list_surface_placements(aos_hub_native::db::SurfaceTarget::Registry(record.id))
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_surface_placements(aos_hub_native::db::SurfaceTarget::Registry(record.id))
+            .await
+            .unwrap()
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -944,16 +897,18 @@ async fn rpc_create_org_rejects_scope_smuggling_slugs() {
         "attacker must hold no grant after rejected creates: {grants:?}"
     );
     // And the victim org's roster gained no Owner.
-    assert!(db
-        .list_members_of_scope(&common::org_scope(&db, "victimorg").await)
-        .await
-        .unwrap()
-        .is_empty());
-    assert!(db
-        .list_members_of_scope("instance")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_members_of_scope(&common::org_scope(&db, "victimorg").await)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        db.list_members_of_scope("instance")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Regression: a normal slug still creates the org and grants Owner at
     // exactly that org's scope.
@@ -974,9 +929,11 @@ async fn rpc_create_org_rejects_scope_smuggling_slugs() {
         .unwrap();
     assert_eq!(grants.len(), 1);
     let acme_scope = common::org_scope(&db, "acme").await;
-    assert!(grants
-        .iter()
-        .any(|(s, r)| s.as_str() == acme_scope && *r == Role::Owner));
+    assert!(
+        grants
+            .iter()
+            .any(|(s, r)| s.as_str() == acme_scope && *r == Role::Owner)
+    );
 }
 
 #[tokio::test]

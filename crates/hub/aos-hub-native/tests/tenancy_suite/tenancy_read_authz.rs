@@ -13,11 +13,10 @@
 //!   member; an anonymous caller is denied/empty, a member sees their org's data,
 //!   and a binding's `root` host path is redacted from a non-admin member.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 
-use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::{
     ChannelSummary, Database, EndpointHostInput, EndpointRevisionSpec, GrantResource,
@@ -36,36 +35,7 @@ const TEST_JWT_SECRET: &[u8] = b"tenancy-test-secret-32byte-key!!";
 
 /// Build an [`AppState`] over `db` with deterministic JWT keys.
 async fn app_state(db: Arc<Database>) -> Arc<AppState> {
-    let auth = Arc::new(AuthState {
-        db: Arc::clone(&db),
-        jwt_keys: JwtKeys::from_secret(TEST_JWT_SECRET),
-        access_token_ttl: 900,
-        ratelimit: aos_hub_native::ratelimit::RateLimiter::new().into(),
-        trusted_proxy: false,
-    });
-    Arc::new(AppState {
-        db,
-        external_url: "http://127.0.0.1:8420".into(),
-        deployment_id: None,
-        ratelimit: auth.ratelimit.clone(),
-        trusted_proxy: false,
-        auth,
-        leases: std::sync::Arc::new(aos_hub_service::lease::InMemoryLease::new()),
-        sealer: aos_hub_native::auth::oidc::dev_sealer(),
-        secret_versions: aos_hub_model::secret_version::EmptySecretVersionResolver::shared(),
-        http: aos_hub_native::fetch::hardened_client().await,
-        image_snapshots: None,
-        mailer: Arc::new(aos_hub_native::auth::magic::LogMailer),
-        dev: false,
-        delivery_attestation_verifier: None,
-        domain_probe_terminator: None,
-        identity_domain_verifier: None,
-        route_reservation_keyring: None,
-        container_rollout: aos_hub_service::container_rollout::ContainerRollout::all_enabled(),
-        release_evidence: None,
-        supervisor: None,
-        maintenance_jobs: None,
-    })
+    crate::support::app_state_with(db, TEST_JWT_SECRET, false).await
 }
 
 /// Mint a bearer JWT for `principal` scoped to `scope` with `perms`.
@@ -87,27 +57,7 @@ async fn rpc(
     json: serde_json::Value,
     auth: Option<&str>,
 ) -> (StatusCode, serde_json::Value) {
-    let mut req = Request::builder()
-        .method("POST")
-        .uri(format!("/aos.hub.v1.{method}"))
-        .header(header::HOST, "127.0.0.1:8420")
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("connect-protocol-version", "1");
-    if let Some(auth) = auth {
-        req = req.header(header::AUTHORIZATION, format!("Bearer {auth}"));
-    }
-    let resp = app
-        .clone()
-        .oneshot(req.body(Body::from(json.to_string())).unwrap())
-        .await
-        .unwrap();
-    let status = resp.status();
-    let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
-        .await
-        .unwrap();
-    let value: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    (status, value)
+    crate::support::post_connect(app, method, json, auth).await
 }
 
 /// Executes one final-topology plan/apply mutation pair.
@@ -260,7 +210,7 @@ async fn private_registry_inventory_is_denied_to_anonymous() {
     db.create_project(org, "internal", "Internal")
         .await
         .unwrap();
-    let binding = common::create_local_binding(&db, org, "b", "/var/lib/aos/storage/victim").await;
+    let _binding = common::create_local_binding(&db, org, "b", "/var/lib/aos/storage/victim").await;
     let id = db
         .create_managed_registry(org, "internal", "secret", "private", &[], false)
         .await
@@ -1515,7 +1465,7 @@ async fn topology_placement_mutations_enforce_tenancy_cas_and_plan_apply() {
 async fn topology_cache_placements_enforce_visibility_and_org_tenancy() {
     let db = Arc::new(Database::open_in_memory().await.unwrap());
     let org = db.create_org("cache-owner", "Cache Owner").await.unwrap();
-    let other_org = db.create_org("other-org", "Other Org").await.unwrap();
+    let _other_org = db.create_org("other-org", "Other Org").await.unwrap();
     let binding =
         common::create_local_binding(&db, org, "cache-origin", "/var/lib/aos/caches").await;
     let public_cache = db

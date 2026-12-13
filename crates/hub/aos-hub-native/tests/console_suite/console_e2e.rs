@@ -15,7 +15,7 @@
 //! 6. Registry mirrors, assessment dispositions, OCI namespaces, signing keys,
 //!    instance maintenance triggers, and instance OCI routes
 
-mod common;
+use crate::common;
 
 use std::sync::{Arc, Mutex};
 

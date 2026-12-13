@@ -2809,19 +2809,13 @@ impl Database {
     }
 }
 
-fn row_to_oci_blob(row: &Row) -> Result<OciBlobRecord> {
-    Ok(OciBlobRecord {
-        registry_id: row.get(0)?,
-        digest: parse_digest(row.get(1)?)?,
-        byte_size: parse_size(row.get(2)?)?,
-        media_type: parse_media_type(row.get(3)?)?,
-        surface_object_id: row.get(4)?,
-        object_key: row.get(5)?,
-        lifecycle_state: row.get(6)?,
-        created_at: row.get(7)?,
-        updated_at: row.get(8)?,
-    })
-}
+row_decoder!(fn row_to_oci_blob(r) -> OciBlobRecord {
+    registry_id,
+    digest = parse_digest(r.next()?)?,
+    byte_size = parse_size(r.next()?)?,
+    media_type = parse_media_type(r.next()?)?,
+    surface_object_id, object_key, lifecycle_state, created_at, updated_at,
+});
 
 fn row_to_oci_manifest(row: &Row) -> Result<OciManifestRecord> {
     let os = row.get::<Option<String>>(7)?;
@@ -2912,15 +2906,11 @@ fn row_to_oci_edge(row: &Row) -> Result<OciDescriptorEdgeRecord> {
     })
 }
 
-fn row_to_oci_tag(row: &Row) -> Result<OciTagRecord> {
-    Ok(OciTagRecord {
-        name: Tag::parse(&row.get::<String>(0)?)?,
-        digest: parse_digest(row.get(1)?)?,
-        source_kind: row.get(2)?,
-        resource_version: row.get(3)?,
-        updated_at: row.get(4)?,
-    })
-}
+row_decoder!(fn row_to_oci_tag(r) -> OciTagRecord {
+    name = Tag::parse(&r.next::<String>()?)?,
+    digest = parse_digest(r.next()?)?,
+    source_kind, resource_version, updated_at,
+});
 
 fn parse_digest(value: String) -> Result<Sha256Digest> {
     Sha256Digest::parse(&value).map_err(Into::into)
@@ -5731,15 +5721,8 @@ mod tests {
         assert_eq!(completed.state, "complete");
     }
 }
-fn row_to_oci_repository(row: &Row) -> Result<OciRepositoryRecord> {
-    Ok(OciRepositoryRecord {
-        id: row.get(0)?,
-        registry_id: row.get(1)?,
-        name: RepositoryName::parse(&row.get::<String>(2)?)?,
-        visibility: row.get(3)?,
-        lifecycle_state: row.get(4)?,
-        resource_version: row.get(5)?,
-        created_at: row.get(6)?,
-        updated_at: row.get(7)?,
-    })
-}
+row_decoder!(fn row_to_oci_repository(r) -> OciRepositoryRecord {
+    id, registry_id,
+    name = RepositoryName::parse(&r.next::<String>()?)?,
+    visibility, lifecycle_state, resource_version, created_at, updated_at,
+});

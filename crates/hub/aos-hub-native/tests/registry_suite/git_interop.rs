@@ -11,8 +11,6 @@
 //! sandboxes without the toolchain — so it gates correctness where it
 //! can run without breaking builds where it cannot.
 
-mod common;
-
 use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;

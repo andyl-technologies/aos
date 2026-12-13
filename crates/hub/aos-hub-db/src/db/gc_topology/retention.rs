@@ -5,7 +5,6 @@ use sha2::{Digest as _, Sha256};
 
 use crate::backend::Statement;
 use crate::db::{AtomicPlanCommit, Database};
-use crate::value::Row;
 
 use super::types::{
     BeginRetentionRefresh, CacheRetentionSubscriptionRecord, CacheRootReasonRecord,
@@ -1654,80 +1653,26 @@ const RETENTION_SUBSCRIPTION_COLUMNS: &str = "subscription.id, subscription.cach
     subscription.refresh_error, subscription.retired_at, subscription.resource_version, \
     subscription.created_at, subscription.updated_at";
 
-fn row_to_cache_retention_subscription(row: &Row) -> Result<CacheRetentionSubscriptionRecord> {
-    Ok(CacheRetentionSubscriptionRecord {
-        id: row.get(0)?,
-        cache_id: row.get(1)?,
-        registry_id: row.get(2)?,
-        selector_json: row.get(3)?,
-        selector_digest: row.get(4)?,
-        removal_grace_secs: row.get(5)?,
-        exposure_acknowledged_at: row.get(6)?,
-        enabled: row.get(7)?,
-        last_successful_revision: row.get(8)?,
-        last_refresh_at: row.get(9)?,
-        current_refresh_id: row.get(10)?,
-        refresh_state: row.get(11)?,
-        refresh_error: row.get(12)?,
-        retired_at: row.get(13)?,
-        resource_version: row.get(14)?,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-    })
-}
+row_decoder!(fn row_to_cache_retention_subscription -> CacheRetentionSubscriptionRecord {
+    id, cache_id, registry_id, selector_json, selector_digest, removal_grace_secs,
+    exposure_acknowledged_at, enabled, last_successful_revision, last_refresh_at,
+    current_refresh_id, refresh_state, refresh_error, retired_at, resource_version,
+    created_at, updated_at,
+});
 
-fn row_to_manual_retention_root(row: &Row) -> Result<ManualRetentionRootRecord> {
-    Ok(ManualRetentionRootRecord {
-        id: row.get(0)?,
-        cache_id: row.get(1)?,
-        store_hash: row.get(2)?,
-        protection_kind: row.get(3)?,
-        current_lease_id: row.get(4)?,
-        reason: row.get(5)?,
-        owner_kind: row.get(6)?,
-        owner_id: row.get(7)?,
-        created_by: row.get(8)?,
-        created_at: row.get(9)?,
-        deleted_at: row.get(10)?,
-        resource_version: row.get(11)?,
-    })
-}
+row_decoder!(fn row_to_manual_retention_root -> ManualRetentionRootRecord {
+    id, cache_id, store_hash, protection_kind, current_lease_id, reason, owner_kind,
+    owner_id, created_by, created_at, deleted_at, resource_version,
+});
 
-fn row_to_retention_lease(row: &Row) -> Result<RetentionLeaseRecord> {
-    Ok(RetentionLeaseRecord {
-        id: row.get(0)?,
-        manual_retention_root_id: row.get(1)?,
-        begins_at: row.get(2)?,
-        expires_at: row.get(3)?,
-        renewed_from_lease_id: row.get(4)?,
-        state: row.get(5)?,
-        renewed_by: row.get(6)?,
-        renewed_at: row.get(7)?,
-        revoked_by: row.get(8)?,
-        revoked_at: row.get(9)?,
-        resource_version: row.get(10)?,
-    })
-}
+row_decoder!(fn row_to_retention_lease -> RetentionLeaseRecord {
+    id, manual_retention_root_id, begins_at, expires_at, renewed_from_lease_id, state,
+    renewed_by, renewed_at, revoked_by, revoked_at, resource_version,
+});
 
-fn row_to_cache_root_reason(row: &Row) -> Result<CacheRootReasonRecord> {
-    Ok(CacheRootReasonRecord {
-        id: row.get(0)?,
-        cache_id: row.get(1)?,
-        registry_id: row.get(2)?,
-        store_hash: row.get(3)?,
-        reason_key: row.get(4)?,
-        source_kind: row.get(5)?,
-        refresh_id: row.get(6)?,
-        retention_subscription_id: row.get(7)?,
-        manual_retention_root_id: row.get(8)?,
-        retention_lease_id: row.get(9)?,
-        release_id: row.get(10)?,
-        release_snapshot_id: row.get(11)?,
-        channel_id: row.get(12)?,
-        partition_bucket: row.get(13)?,
-        source_ref: row.get(14)?,
-        source_revision: row.get(15)?,
-        expires_at: row.get(16)?,
-        refreshed_at: row.get(17)?,
-    })
-}
+row_decoder!(fn row_to_cache_root_reason -> CacheRootReasonRecord {
+    id, cache_id, registry_id, store_hash, reason_key, source_kind, refresh_id,
+    retention_subscription_id, manual_retention_root_id, retention_lease_id, release_id,
+    release_snapshot_id, channel_id, partition_bucket, source_ref, source_revision,
+    expires_at, refreshed_at,
+});

@@ -12,8 +12,8 @@ use crate::cache_models::{
     RetentionDraft, format_removal_grace, operation_failure_message, parse_retention_spec,
     retention_refresh_is_positive, summarize_retention_spec,
 };
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::components::{HelpTooltip, InlineError, PlanReview, StatusBadge};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 use super::cache_manual_roots::ManualRetentionRoots;
@@ -407,15 +407,7 @@ fn SubscriptionAction(
             >
                 {action.label()}
             </button>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard
-                    plan=reviewed.plan
-                    applying=busy.get()
-                    on_apply=on_apply
-                    on_cancel=Callback::new(move |()| pending.set(None))
-                />
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </div>
     }
 }
@@ -523,26 +515,12 @@ fn RetentionEditor(
             busy.set(false);
         });
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::RetentionSubscriptionResponse>(
-                    aos_hub_api::CACHE_INTEGRATION_SERVICE_SET_RETENTION_SUBSCRIPTION_PATH,
-                    &reviewed.cache_plan_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::RetentionSubscriptionResponse>(
+        client.clone(),
+        aos_hub_api::CACHE_INTEGRATION_SERVICE_SET_RETENTION_SUBSCRIPTION_PATH,
+        PendingPlan::cache_plan_apply,
+    );
 
     view! {
         <section class="panel resource-panel">
@@ -651,10 +629,7 @@ fn RetentionEditor(
                 </label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review subscription"</button></div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }

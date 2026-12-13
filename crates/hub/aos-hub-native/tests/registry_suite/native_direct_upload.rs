@@ -14,12 +14,12 @@
 use std::{
     collections::BTreeMap,
     sync::{
-        atomic::{AtomicUsize, Ordering},
         Arc,
+        atomic::{AtomicUsize, Ordering},
     },
 };
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 use aos_hub_db::db::Database;
 use aos_hub_db::db::NewBindingWriteRevision;
@@ -32,12 +32,12 @@ use aos_hub_model::domain::Principal;
 use aos_hub_model::secret_version::ResolvedSecretVersion;
 use aos_hub_model::secret_version::SecretVersionResolver;
 use axum::{
+    Router,
     body::{Body, Bytes},
     extract::State,
-    http::{header, Method, Request, StatusCode},
+    http::{Method, Request, StatusCode, header},
     response::{IntoResponse as _, Response},
     routing::any,
-    Router,
 };
 use base64::Engine as _;
 use md5::Digest as _;
@@ -111,12 +111,16 @@ async fn storage(State(store): State<Arc<Store>>, request: Request<Body>) -> Res
                 .unwrap(),
             body.len().to_string()
         );
-        assert!(query["X-Amz-SignedHeaders"]
-            .split(';')
-            .any(|name| name == "content-length"));
-        assert!(query["X-Amz-SignedHeaders"]
-            .split(';')
-            .any(|name| name == "content-md5"));
+        assert!(
+            query["X-Amz-SignedHeaders"]
+                .split(';')
+                .any(|name| name == "content-length")
+        );
+        assert!(
+            query["X-Amz-SignedHeaders"]
+                .split(';')
+                .any(|name| name == "content-md5")
+        );
         let md5 = base64::engine::general_purpose::STANDARD.encode(md5::Md5::digest(&body));
         assert_eq!(headers.get("content-md5").unwrap().to_str().unwrap(), md5);
         store.uploaded_bytes.fetch_add(body.len(), Ordering::SeqCst);
@@ -572,10 +576,12 @@ async fn upload(
             let url = url::Url::parse(&grant.url).unwrap();
             assert_eq!(url.scheme(), "https");
             assert_eq!(url.host_str(), Some("s3.fleet.test"));
-            assert!(grant
-                .required_headers
-                .iter()
-                .all(|header| !matches!(header.name.as_str(), "authorization" | "cookie")));
+            assert!(
+                grant
+                    .required_headers
+                    .iter()
+                    .all(|header| !matches!(header.name.as_str(), "authorization" | "cookie"))
+            );
             let start = grant.part.offset.get() as usize;
             let end = start + grant.part.byte_size.get() as usize;
             let mut request = fixture.http.put(&grant.url);
@@ -661,10 +667,12 @@ async fn upload(
         )
         .await;
         if corrupt_hash && !response.errors.is_empty() {
-            assert!(response
-                .errors
-                .iter()
-                .all(|error| error.code == DirectItemErrorCode::Invalid));
+            assert!(
+                response
+                    .errors
+                    .iter()
+                    .all(|error| error.code == DirectItemErrorCode::Invalid)
+            );
             return status.clone();
         }
         assert!(
@@ -725,10 +733,12 @@ async fn native_only_parallel_signed_multipart_uploads_commit_without_workers() 
         stored.objects["bucket/managed/cache/nar/object-2.nar"],
         bytes
     );
-    assert!(stored
-        .objects
-        .keys()
-        .all(|path| !path.contains(".aos-direct-upload/native/")));
+    assert!(
+        stored
+            .objects
+            .keys()
+            .all(|path| !path.contains(".aos-direct-upload/native/"))
+    );
     drop(stored);
     let cache = fixture
         .db
@@ -772,13 +782,15 @@ async fn native_only_wrong_full_hash_never_promotes_or_completes_ticket() {
     let fixture = fixture().await;
     let status = upload(&fixture, 3, vec![9_u8; 31], true).await;
     assert_ne!(status.state, DirectSessionState::Committed);
-    assert!(!fixture
-        .store
-        .data
-        .lock()
-        .await
-        .objects
-        .contains_key("bucket/managed/cache/nar/object-3.nar"));
+    assert!(
+        !fixture
+            .store
+            .data
+            .lock()
+            .await
+            .objects
+            .contains_key("bucket/managed/cache/nar/object-3.nar")
+    );
     let ticket = fixture
         .db
         .cache_write_ticket(&status.session.session_id)
@@ -1053,10 +1065,12 @@ async fn native_empty_upload_creates_and_replaces_without_multipart_or_duplicate
         "empty objects must not create multipart uploads"
     );
     assert!(stored.objects["bucket/managed/cache/nar/empty.nar"].is_empty());
-    assert!(stored
-        .objects
-        .keys()
-        .all(|path| !path.contains(".aos-direct-upload/native/")));
+    assert!(
+        stored
+            .objects
+            .keys()
+            .all(|path| !path.contains(".aos-direct-upload/native/"))
+    );
     drop(stored);
     let cache = fixture
         .db

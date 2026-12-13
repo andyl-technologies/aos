@@ -159,40 +159,7 @@ pub struct RetentionPruneReport {
 }
 
 impl RetentionPruneReport {
-    /// Returns the sum of rows deleted across every pruned table.
-    #[must_use]
-    pub fn total_deleted(&self) -> u64 {
-        self.sessions
-            .saturating_add(self.device_codes)
-            .saturating_add(self.magic_links)
-            .saturating_add(self.webauthn_challenges)
-            .saturating_add(self.refresh_token_families)
-            .saturating_add(self.tokens)
-            .saturating_add(self.topology_plans)
-            .saturating_add(self.topology_operations)
-            .saturating_add(self.webhook_deliveries)
-            .saturating_add(self.topology_event_outbox)
-            .saturating_add(self.worker_job_executions)
-            .saturating_add(self.oci_provider_inventory_entries)
-            .saturating_add(self.oci_provider_inventory_generations)
-            .saturating_add(self.cache_write_ticket_parts)
-            .saturating_add(self.cache_write_tickets)
-            .saturating_add(self.object_deletion_attempt_receipts)
-            .saturating_add(self.object_deletion_jobs)
-            .saturating_add(self.oci_upload_sessions)
-            .saturating_add(self.oci_gc_runs)
-            .saturating_add(self.cache_gc_marks)
-            .saturating_add(self.cache_gc_plans)
-            .saturating_add(self.staged_releases)
-    }
-
-    /// Returns whether any table reached `batch_size`, indicating more rows may
-    /// remain for a follow-up pass.
-    #[must_use]
-    pub fn has_more_work(&self, batch_size: u64) -> bool {
-        if batch_size == 0 {
-            return false;
-        }
+    fn counts(&self) -> [u64; 22] {
         [
             self.sessions,
             self.device_codes,
@@ -217,62 +184,261 @@ impl RetentionPruneReport {
             self.cache_gc_plans,
             self.staged_releases,
         ]
-        .into_iter()
-        .any(|count| count >= batch_size)
+    }
+
+    fn counts_mut(&mut self) -> [&mut u64; 22] {
+        [
+            &mut self.sessions,
+            &mut self.device_codes,
+            &mut self.magic_links,
+            &mut self.webauthn_challenges,
+            &mut self.refresh_token_families,
+            &mut self.tokens,
+            &mut self.topology_plans,
+            &mut self.topology_operations,
+            &mut self.webhook_deliveries,
+            &mut self.topology_event_outbox,
+            &mut self.worker_job_executions,
+            &mut self.oci_provider_inventory_entries,
+            &mut self.oci_provider_inventory_generations,
+            &mut self.cache_write_ticket_parts,
+            &mut self.cache_write_tickets,
+            &mut self.object_deletion_attempt_receipts,
+            &mut self.object_deletion_jobs,
+            &mut self.oci_upload_sessions,
+            &mut self.oci_gc_runs,
+            &mut self.cache_gc_marks,
+            &mut self.cache_gc_plans,
+            &mut self.staged_releases,
+        ]
+    }
+
+    /// Returns the sum of rows deleted across every pruned table.
+    #[must_use]
+    pub fn total_deleted(&self) -> u64 {
+        self.counts().into_iter().fold(0_u64, u64::saturating_add)
+    }
+
+    /// Returns whether any table reached `batch_size`, indicating more rows may
+    /// remain for a follow-up pass.
+    #[must_use]
+    pub fn has_more_work(&self, batch_size: u64) -> bool {
+        batch_size > 0 && self.counts().into_iter().any(|count| count >= batch_size)
     }
 
     /// Accumulates another pass's counts into `self`.
     pub fn add_assign(&mut self, other: &Self) {
-        self.sessions = self.sessions.saturating_add(other.sessions);
-        self.device_codes = self.device_codes.saturating_add(other.device_codes);
-        self.magic_links = self.magic_links.saturating_add(other.magic_links);
-        self.webauthn_challenges = self
-            .webauthn_challenges
-            .saturating_add(other.webauthn_challenges);
-        self.refresh_token_families = self
-            .refresh_token_families
-            .saturating_add(other.refresh_token_families);
-        self.tokens = self.tokens.saturating_add(other.tokens);
-        self.topology_plans = self.topology_plans.saturating_add(other.topology_plans);
-        self.topology_operations = self
-            .topology_operations
-            .saturating_add(other.topology_operations);
-        self.webhook_deliveries = self
-            .webhook_deliveries
-            .saturating_add(other.webhook_deliveries);
-        self.topology_event_outbox = self
-            .topology_event_outbox
-            .saturating_add(other.topology_event_outbox);
-        self.worker_job_executions = self
-            .worker_job_executions
-            .saturating_add(other.worker_job_executions);
-        self.oci_provider_inventory_entries = self
-            .oci_provider_inventory_entries
-            .saturating_add(other.oci_provider_inventory_entries);
-        self.oci_provider_inventory_generations = self
-            .oci_provider_inventory_generations
-            .saturating_add(other.oci_provider_inventory_generations);
-        self.cache_write_ticket_parts = self
-            .cache_write_ticket_parts
-            .saturating_add(other.cache_write_ticket_parts);
-        self.cache_write_tickets = self
-            .cache_write_tickets
-            .saturating_add(other.cache_write_tickets);
-        self.object_deletion_attempt_receipts = self
-            .object_deletion_attempt_receipts
-            .saturating_add(other.object_deletion_attempt_receipts);
-        self.object_deletion_jobs = self
-            .object_deletion_jobs
-            .saturating_add(other.object_deletion_jobs);
-        self.oci_upload_sessions = self
-            .oci_upload_sessions
-            .saturating_add(other.oci_upload_sessions);
-        self.oci_gc_runs = self.oci_gc_runs.saturating_add(other.oci_gc_runs);
-        self.cache_gc_marks = self.cache_gc_marks.saturating_add(other.cache_gc_marks);
-        self.cache_gc_plans = self.cache_gc_plans.saturating_add(other.cache_gc_plans);
-        self.staged_releases = self.staged_releases.saturating_add(other.staged_releases);
+        for (dst, src) in self.counts_mut().into_iter().zip(other.counts()) {
+            *dst = dst.saturating_add(src);
+        }
     }
 }
+
+/// Declarative descriptor for a single-key bounded-batch `DELETE` statement.
+///
+/// The nested subquery wrapper (`SELECT <pk> FROM (SELECT ... LIMIT ?N) AS <alias>`)
+/// keeps MySQL/MariaDB compatible alongside SQLite and PostgreSQL without
+/// per-table boilerplate.
+struct BoundedDeleteRule {
+    table: &'static str,
+    pk: &'static str,
+    select_pk: &'static str,
+    from: &'static str,
+    predicate: &'static str,
+    order_by: &'static str,
+    limit_param: usize,
+    alias: &'static str,
+}
+
+const MAGIC_LINKS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "magic_links",
+    pk: "token_hash",
+    select_pk: "token_hash",
+    from: "magic_links",
+    predicate: "expires_at <= ?1",
+    order_by: "expires_at, token_hash",
+    limit_param: 2,
+    alias: "expired_magic_links",
+};
+
+const WEBAUTHN_CHALLENGES_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "webauthn_challenges",
+    pk: "challenge",
+    select_pk: "challenge",
+    from: "webauthn_challenges",
+    predicate: "expires_at <= ?1",
+    order_by: "expires_at, challenge",
+    limit_param: 2,
+    alias: "expired_webauthn_challenges",
+};
+
+const TOKENS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "tokens",
+    pk: "id",
+    select_pk: "t.id",
+    from: "tokens t",
+    predicate: "((t.revoked_at IS NOT NULL AND t.revoked_at < ?1) \
+        OR (t.expires_at IS NOT NULL AND t.expires_at < ?1) \
+        OR (t.rotated_at IS NOT NULL AND t.rotated_at < ?2)) \
+        AND NOT EXISTS (SELECT 1 FROM refresh_token_families f WHERE f.token_id = t.id) \
+        AND NOT EXISTS (\
+            SELECT 1 FROM device_codes dc \
+            WHERE dc.issued_token_id = t.id AND dc.delivered_at IS NULL \
+              AND dc.denied = 0 AND dc.expires_at >= ?1\
+        )",
+    order_by: "COALESCE(t.revoked_at, t.expires_at, t.rotated_at), t.id",
+    limit_param: 3,
+    alias: "expired_tokens",
+};
+
+const TOPOLOGY_PLANS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "topology_plans",
+    pk: "plan_id",
+    select_pk: "p.plan_id",
+    from: "topology_plans p",
+    predicate: "p.applied_at IS NULL AND p.expired_at IS NOT NULL \
+        AND p.apply_idempotency_key IS NULL AND p.expires_at <= ?1 \
+        AND NOT EXISTS (SELECT 1 FROM physical_storage_authorities a WHERE a.creation_plan_id = p.plan_id) \
+        AND NOT EXISTS (SELECT 1 FROM physical_storage_aliases a WHERE a.approval_plan_id = p.plan_id) \
+        AND NOT EXISTS (SELECT 1 FROM binding_storage_authority_revisions r WHERE r.approval_plan_id = p.plan_id) \
+        AND NOT EXISTS (SELECT 1 FROM storage_authority_attestations t WHERE t.approval_plan_id = p.plan_id) \
+        AND NOT EXISTS (SELECT 1 FROM storage_authority_admission_revisions r WHERE r.approval_plan_id = p.plan_id)",
+    order_by: "p.expires_at, p.plan_id",
+    limit_param: 2,
+    alias: "expired_topology_plans",
+};
+
+const WEBHOOK_DELIVERIES_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "webhook_deliveries",
+    pk: "id",
+    select_pk: "d.id",
+    from: "webhook_deliveries d",
+    predicate: "d.status IN ('delivered', 'failed') \
+        AND COALESCE(d.delivered_at, d.created_at) <= ?1 \
+        AND (d.outbox_event_id IS NULL OR NOT EXISTS (\
+            SELECT 1 FROM topology_event_outbox o WHERE o.event_id = d.outbox_event_id\
+        ))",
+    order_by: "COALESCE(d.delivered_at, d.created_at), d.id",
+    limit_param: 2,
+    alias: "terminal_webhook_deliveries",
+};
+
+const WORKER_JOBS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "worker_job_executions",
+    pk: "operation_id",
+    select_pk: "operation_id",
+    from: "worker_job_executions",
+    predicate: "state = 'completed' AND completed_at IS NOT NULL AND completed_at <= ?1",
+    order_by: "completed_at, operation_id",
+    limit_param: 2,
+    alias: "completed_worker_jobs",
+};
+
+const OCI_INVENTORY_GENERATIONS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "oci_provider_inventory_generations",
+    pk: "id",
+    select_pk: "g.id",
+    from: "oci_provider_inventory_generations g",
+    predicate: "g.state IN ('complete', 'failed') AND g.completed_at IS NOT NULL AND g.completed_at <= ?1 \
+        AND NOT EXISTS (SELECT 1 FROM oci_provider_inventory_heads h WHERE h.generation_id = g.id) \
+        AND NOT EXISTS (SELECT 1 FROM oci_untracked_repair_plans r WHERE r.inventory_generation_id = g.id) \
+        AND NOT EXISTS (SELECT 1 FROM oci_provider_inventory_entries e WHERE e.generation_id = g.id)",
+    order_by: "g.completed_at, g.id",
+    limit_param: 2,
+    alias: "superseded_oci_inventory_generations",
+};
+
+const CACHE_MULTIPART_UPLOADS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "cache_multipart_uploads",
+    pk: "ticket_id",
+    select_pk: "u.ticket_id",
+    from: "cache_multipart_uploads u JOIN cache_write_tickets t ON t.ticket_id = u.ticket_id",
+    predicate: "u.state IN ('completed', 'aborted', 'leaked') \
+        AND u.settled_at IS NOT NULL AND u.settled_at <= ?1 \
+        AND (u.create_dispatched_at IS NULL OR u.create_closed_at IS NOT NULL \
+            OR (u.create_expires_at IS NOT NULL AND u.create_expires_at + ?3 <= ?1)) \
+        AND (u.complete_dispatched_at IS NULL OR u.complete_closed_at IS NOT NULL \
+            OR (u.complete_expires_at IS NOT NULL AND u.complete_expires_at + ?3 <= ?1)) \
+        AND ((t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL) \
+            OR t.state IN ('aborted', 'failed')) \
+        AND COALESCE(t.finished_at, t.expires_at) <= ?1",
+    order_by: "u.settled_at, u.ticket_id",
+    limit_param: 2,
+    alias: "terminal_cache_multipart_uploads",
+};
+
+const OBJECT_DELETION_RECEIPTS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "object_deletion_attempt_receipts",
+    pk: "request_id",
+    select_pk: "r.request_id",
+    from: "object_deletion_attempt_receipts r \
+        JOIN object_deletion_jobs j ON j.job_id = r.job_id AND j.cache_id = r.cache_id",
+    predicate: "r.state = 'finalized' AND r.finalized_at IS NOT NULL AND r.finalized_at <= ?1 \
+        AND (r.settled_at IS NOT NULL OR r.settlement_expires_at IS NULL OR r.settlement_expires_at <= ?1) \
+        AND j.state IN ('succeeded', 'abandoned', 'cancelled')",
+    order_by: "r.finalized_at, r.request_id",
+    limit_param: 2,
+    alias: "terminal_deletion_receipts",
+};
+
+const OBJECT_DELETION_JOBS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "object_deletion_jobs",
+    pk: "job_id",
+    select_pk: "j.job_id",
+    from: "object_deletion_jobs j",
+    predicate: "j.state IN ('succeeded', 'abandoned', 'cancelled') \
+        AND COALESCE(j.finished_at, j.created_at) <= ?1 \
+        AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts r WHERE r.job_id = j.job_id AND r.cache_id = j.cache_id) \
+        AND NOT EXISTS (SELECT 1 FROM cache_gc_retry_requests rr WHERE rr.job_id = j.job_id AND rr.cache_id = j.cache_id) \
+        AND NOT EXISTS (SELECT 1 FROM cache_gc_action_jobs aj WHERE aj.job_id = j.job_id AND aj.cache_id = j.cache_id) \
+        AND NOT EXISTS (SELECT 1 FROM cache_gc_operation_jobs oj WHERE oj.job_id = j.job_id AND oj.cache_id = j.cache_id)",
+    order_by: "COALESCE(j.finished_at, j.created_at), j.job_id",
+    limit_param: 2,
+    alias: "terminal_deletion_jobs",
+};
+
+const OCI_UPLOAD_SESSIONS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "oci_upload_sessions",
+    pk: "id",
+    select_pk: "s.id",
+    from: "oci_upload_sessions s",
+    predicate: "s.state IN ('complete', 'cancelled', 'failed') \
+        AND s.cleanup_state IN ('none', 'complete') \
+        AND COALESCE(s.finished_at, s.expires_at) <= ?1 \
+        AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions d WHERE d.oci_upload_id = s.id)",
+    order_by: "COALESCE(s.finished_at, s.expires_at), s.id",
+    limit_param: 2,
+    alias: "terminal_oci_upload_sessions",
+};
+
+const OCI_GC_RUNS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "oci_gc_runs",
+    pk: "id",
+    select_pk: "r.id",
+    from: "oci_gc_runs r",
+    predicate: "r.state IN ('complete', 'aborted', 'failed') \
+        AND r.finished_at IS NOT NULL AND r.finished_at <= ?1 \
+        AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks l WHERE l.run_id = r.id)",
+    order_by: "r.finished_at, r.id",
+    limit_param: 2,
+    alias: "terminal_oci_gc_runs",
+};
+
+const TOPOLOGY_OPERATIONS_PRUNE: BoundedDeleteRule = BoundedDeleteRule {
+    table: "topology_operations",
+    pk: "operation_id",
+    select_pk: "op.operation_id",
+    from: "topology_operations op",
+    predicate: "op.state IN ('succeeded', 'failed', 'cancelled') \
+        AND op.finished_at IS NOT NULL AND op.finished_at <= ?1 \
+        AND NOT EXISTS (SELECT 1 FROM cache_object_mutation_fences f WHERE f.operation_id = op.operation_id) \
+        AND NOT EXISTS (SELECT 1 FROM cache_gc_plans p WHERE p.operation_id = op.operation_id) \
+        AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs j WHERE j.originating_operation_id = op.operation_id) \
+        AND NOT EXISTS (SELECT 1 FROM cache_gc_operation_jobs oj WHERE oj.operation_id = op.operation_id)",
+    order_by: "op.finished_at, op.operation_id",
+    limit_param: 2,
+    alias: "terminal_topology_operations",
+};
 
 impl Database {
     /// Runs one bounded-batch retention pruning pass across all expired
@@ -391,6 +557,58 @@ impl Database {
         })
     }
 
+    async fn execute_bounded_delete(
+        &self,
+        rule: &BoundedDeleteRule,
+        limit: i64,
+        params: &[Value],
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let sql = format!(
+            "DELETE FROM {table}
+             WHERE {pk} IN (
+               SELECT {pk} FROM (
+                 SELECT {select_pk} FROM {from}
+                 WHERE {predicate}
+                 ORDER BY {order_by}
+                 LIMIT ?{limit_param}
+               ) AS {alias}
+             )",
+            table = rule.table,
+            pk = rule.pk,
+            select_pk = rule.select_pk,
+            from = rule.from,
+            predicate = rule.predicate,
+            order_by = rule.order_by,
+            limit_param = rule.limit_param,
+            alias = rule.alias,
+        );
+        self.backend.execute(&sql, params).await
+    }
+
+    async fn prune_selected_rows(
+        &self,
+        select_sql: &str,
+        cutoff: i64,
+        limit: i64,
+        mut push_deletes: impl FnMut(&crate::value::Row, &mut Vec<Statement>) -> Result<()>,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(select_sql, &vals![cutoff, limit])
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len());
+        for row in &rows {
+            push_deletes(row, &mut statements)?;
+        }
+        self.backend.batch(&statements).await?;
+        Ok(u64::try_from(rows.len())?)
+    }
+
     /// Prunes up to `limit` expired, idle-dead, or absolute-lifetime-dead rows
     /// from `sessions`, leaving a clock-skew grace margin of
     /// [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now` per
@@ -403,7 +621,6 @@ impl Database {
     pub async fn prune_expired_sessions(&self, now: i64, limit: i64) -> Result<u64> {
         use aos_hub_model::auth::session::{ABSOLUTE_LIFETIME_SECS, IDLE_TIMEOUT_SECS};
 
-        ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         let idle_cutoff = cutoff.saturating_sub(IDLE_TIMEOUT_SECS);
         let absolute_cutoff = cutoff.saturating_sub(ABSOLUTE_LIFETIME_SECS);
@@ -534,21 +751,8 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_magic_links(&self, now: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM magic_links
-                 WHERE token_hash IN (
-                   SELECT token_hash FROM (
-                     SELECT token_hash FROM magic_links
-                     WHERE expires_at <= ?1
-                     ORDER BY expires_at, token_hash
-                     LIMIT ?2
-                   ) AS expired_magic_links
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&MAGIC_LINKS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -560,21 +764,8 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_expired_webauthn_challenges(&self, now: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM webauthn_challenges
-                 WHERE challenge IN (
-                   SELECT challenge FROM (
-                     SELECT challenge FROM webauthn_challenges
-                     WHERE expires_at <= ?1
-                     ORDER BY expires_at, challenge
-                     LIMIT ?2
-                   ) AS expired_webauthn_challenges
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&WEBAUTHN_CHALLENGES_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -599,7 +790,6 @@ impl Database {
     ) -> Result<(u64, u64)> {
         use aos_hub_model::auth::token::REFRESH_TOKEN_IDLE_TTL_SECS;
 
-        ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         let idle_cutoff = cutoff.saturating_sub(REFRESH_TOKEN_IDLE_TTL_SECS);
         let rotation_cutoff = cutoff.saturating_sub(super::ROTATION_GRACE_SECS);
@@ -674,34 +864,8 @@ impl Database {
         // Delete dead parent tokens only after child refresh families are gone
         // and no live uncollected device code still points at the token.
         let tokens = self
-            .backend
-            .execute(
-                "DELETE FROM tokens
-                 WHERE id IN (
-                   SELECT id FROM (
-                     SELECT t.id FROM tokens t
-                     WHERE ((t.revoked_at IS NOT NULL AND t.revoked_at < ?1)
-                         OR (t.expires_at IS NOT NULL AND t.expires_at < ?1)
-                         OR (t.rotated_at IS NOT NULL AND t.rotated_at < ?2))
-                       AND NOT EXISTS (
-                         SELECT 1 FROM refresh_token_families f
-                         WHERE f.token_id = t.id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM device_codes dc
-                         WHERE dc.issued_token_id = t.id
-                           AND dc.delivered_at IS NULL
-                           AND dc.denied = 0
-                           AND dc.expires_at >= ?1
-                       )
-                     ORDER BY COALESCE(t.revoked_at, t.expires_at, t.rotated_at), t.id
-                     LIMIT ?3
-                   ) AS expired_tokens
-                 )",
-                &vals![cutoff, rotation_cutoff, limit],
-            )
+            .execute_bounded_delete(&TOKENS_PRUNE, limit, &vals![cutoff, rotation_cutoff, limit])
             .await?;
-
         Ok((families, tokens))
     }
 
@@ -772,42 +936,7 @@ impl Database {
                 &vals![cutoff, limit],
             )
             .await?;
-        self.backend
-            .execute(
-                "DELETE FROM topology_plans
-                 WHERE plan_id IN (
-                   SELECT plan_id FROM (
-                     SELECT p.plan_id FROM topology_plans p
-                     WHERE p.applied_at IS NULL
-                       AND p.expired_at IS NOT NULL
-                       AND p.apply_idempotency_key IS NULL
-                       AND p.expires_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM physical_storage_authorities a
-                         WHERE a.creation_plan_id = p.plan_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM physical_storage_aliases a
-                         WHERE a.approval_plan_id = p.plan_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM binding_storage_authority_revisions r
-                         WHERE r.approval_plan_id = p.plan_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM storage_authority_attestations t
-                         WHERE t.approval_plan_id = p.plan_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM storage_authority_admission_revisions r
-                         WHERE r.approval_plan_id = p.plan_id
-                       )
-                     ORDER BY p.expires_at, p.plan_id
-                     LIMIT ?2
-                   ) AS expired_topology_plans
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&TOPOLOGY_PLANS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -824,26 +953,7 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_webhook_deliveries(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM webhook_deliveries
-                 WHERE id IN (
-                   SELECT id FROM (
-                     SELECT d.id FROM webhook_deliveries d
-                     WHERE d.status IN ('delivered', 'failed')
-                       AND COALESCE(d.delivered_at, d.created_at) <= ?1
-                       AND (d.outbox_event_id IS NULL
-                         OR NOT EXISTS (
-                           SELECT 1 FROM topology_event_outbox o
-                           WHERE o.event_id = d.outbox_event_id
-                         ))
-                     ORDER BY COALESCE(d.delivered_at, d.created_at), d.id
-                     LIMIT ?2
-                   ) AS terminal_webhook_deliveries
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&WEBHOOK_DELIVERIES_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -1004,22 +1114,7 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_completed_worker_jobs(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM worker_job_executions
-                 WHERE operation_id IN (
-                   SELECT operation_id FROM (
-                     SELECT operation_id FROM worker_job_executions
-                     WHERE state = 'completed'
-                       AND completed_at IS NOT NULL
-                       AND completed_at <= ?1
-                     ORDER BY completed_at, operation_id
-                     LIMIT ?2
-                   ) AS completed_worker_jobs
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&WORKER_JOBS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -1036,44 +1131,33 @@ impl Database {
         cutoff: i64,
         limit: i64,
     ) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        let rows = self
-            .backend
-            .query(
-                "SELECT e.generation_id, e.object_key
-                 FROM oci_provider_inventory_entries e
-                 JOIN oci_provider_inventory_generations g ON g.id = e.generation_id
-                 WHERE g.state IN ('complete', 'failed')
-                   AND g.completed_at IS NOT NULL
-                   AND g.completed_at <= ?1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM oci_provider_inventory_heads h
-                     WHERE h.generation_id = g.id
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM oci_untracked_repair_plans r
-                     WHERE r.inventory_generation_id = g.id
-                   )
-                 ORDER BY g.completed_at, e.generation_id, e.object_key
-                 LIMIT ?2",
-                &vals![cutoff, limit],
-            )
-            .await?;
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let mut statements = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let generation_id: String = row.get(0)?;
-            let object_key: String = row.get(1)?;
-            statements.push(Statement::new(
-                "DELETE FROM oci_provider_inventory_entries
-                 WHERE generation_id = ?1 AND object_key = ?2",
-                vals![generation_id, object_key],
-            ));
-        }
-        self.backend.batch(&statements).await?;
-        Ok(u64::try_from(rows.len())?)
+        self.prune_selected_rows(
+            "SELECT e.generation_id, e.object_key
+             FROM oci_provider_inventory_entries e
+             JOIN oci_provider_inventory_generations g ON g.id = e.generation_id
+             WHERE g.state IN ('complete', 'failed')
+               AND g.completed_at IS NOT NULL
+               AND g.completed_at <= ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM oci_provider_inventory_heads h WHERE h.generation_id = g.id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM oci_untracked_repair_plans r WHERE r.inventory_generation_id = g.id
+               )
+             ORDER BY g.completed_at, e.generation_id, e.object_key
+             LIMIT ?2",
+            cutoff,
+            limit,
+            |row, stmts| {
+                stmts.push(Statement::new(
+                    "DELETE FROM oci_provider_inventory_entries
+                     WHERE generation_id = ?1 AND object_key = ?2",
+                    vals![row.get::<String>(0)?, row.get::<String>(1)?],
+                ));
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Prunes up to `limit` superseded, empty, terminal
@@ -1087,35 +1171,12 @@ impl Database {
         cutoff: i64,
         limit: i64,
     ) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM oci_provider_inventory_generations
-                 WHERE id IN (
-                   SELECT id FROM (
-                     SELECT g.id FROM oci_provider_inventory_generations g
-                     WHERE g.state IN ('complete', 'failed')
-                       AND g.completed_at IS NOT NULL
-                       AND g.completed_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM oci_provider_inventory_heads h
-                         WHERE h.generation_id = g.id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM oci_untracked_repair_plans r
-                         WHERE r.inventory_generation_id = g.id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM oci_provider_inventory_entries e
-                         WHERE e.generation_id = g.id
-                       )
-                     ORDER BY g.completed_at, g.id
-                     LIMIT ?2
-                   ) AS superseded_oci_inventory_generations
-                 )",
-                &vals![cutoff, limit],
-            )
-            .await
+        self.execute_bounded_delete(
+            &OCI_INVENTORY_GENERATIONS_PRUNE,
+            limit,
+            &vals![cutoff, limit],
+        )
+        .await
     }
 
     /// Prunes up to `limit` `cache_write_ticket_parts` belonging to terminal,
@@ -1134,42 +1195,32 @@ impl Database {
         cutoff: i64,
         limit: i64,
     ) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        let rows = self
-            .backend
-            .query(
-                "SELECT p.ticket_id, p.part_number
-                 FROM cache_write_ticket_parts p
-                 JOIN cache_write_tickets t ON t.ticket_id = p.ticket_id
-                 WHERE (
-                     (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
-                     OR t.state IN ('aborted', 'failed')
-                   )
-                   AND COALESCE(t.finished_at, t.expires_at) <= ?1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM direct_upload_sessions d
-                     WHERE d.cache_ticket_id = t.ticket_id
-                   )
-                 ORDER BY COALESCE(t.finished_at, t.expires_at), p.ticket_id, p.part_number
-                 LIMIT ?2",
-                &vals![cutoff, limit],
-            )
-            .await?;
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let mut statements = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let ticket_id: String = row.get(0)?;
-            let part_number: i64 = row.get(1)?;
-            statements.push(Statement::new(
-                "DELETE FROM cache_write_ticket_parts
-                 WHERE ticket_id = ?1 AND part_number = ?2",
-                vals![ticket_id, part_number],
-            ));
-        }
-        self.backend.batch(&statements).await?;
-        Ok(u64::try_from(rows.len())?)
+        self.prune_selected_rows(
+            "SELECT p.ticket_id, p.part_number
+             FROM cache_write_ticket_parts p
+             JOIN cache_write_tickets t ON t.ticket_id = p.ticket_id
+             WHERE (
+                 (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                 OR t.state IN ('aborted', 'failed')
+               )
+               AND COALESCE(t.finished_at, t.expires_at) <= ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM direct_upload_sessions d WHERE d.cache_ticket_id = t.ticket_id
+               )
+             ORDER BY COALESCE(t.finished_at, t.expires_at), p.ticket_id, p.part_number
+             LIMIT ?2",
+            cutoff,
+            limit,
+            |row, stmts| {
+                stmts.push(Statement::new(
+                    "DELETE FROM cache_write_ticket_parts
+                     WHERE ticket_id = ?1 AND part_number = ?2",
+                    vals![row.get::<String>(0)?, row.get::<i64>(1)?],
+                ));
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Prunes up to `limit` settled `cache_multipart_uploads` rows belonging to
@@ -1184,38 +1235,12 @@ impl Database {
         cutoff: i64,
         limit: i64,
     ) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM cache_multipart_uploads
-                 WHERE ticket_id IN (
-                   SELECT ticket_id FROM (
-                     SELECT u.ticket_id
-                     FROM cache_multipart_uploads u
-                     JOIN cache_write_tickets t ON t.ticket_id = u.ticket_id
-                     WHERE u.state IN ('completed', 'aborted', 'leaked')
-                       AND u.settled_at IS NOT NULL
-                       AND u.settled_at <= ?1
-                       AND (u.create_dispatched_at IS NULL
-                         OR u.create_closed_at IS NOT NULL
-                         OR (u.create_expires_at IS NOT NULL
-                           AND u.create_expires_at + ?3 <= ?1))
-                       AND (u.complete_dispatched_at IS NULL
-                         OR u.complete_closed_at IS NOT NULL
-                         OR (u.complete_expires_at IS NOT NULL
-                           AND u.complete_expires_at + ?3 <= ?1))
-                       AND (
-                         (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
-                         OR t.state IN ('aborted', 'failed')
-                       )
-                       AND COALESCE(t.finished_at, t.expires_at) <= ?1
-                     ORDER BY u.settled_at, u.ticket_id
-                     LIMIT ?2
-                   ) AS terminal_cache_multipart_uploads
-                 )",
-                &vals![cutoff, limit, super::CACHE_GC_CLOCK_SKEW_SECS],
-            )
-            .await
+        self.execute_bounded_delete(
+            &CACHE_MULTIPART_UPLOADS_PRUNE,
+            limit,
+            &vals![cutoff, limit, super::CACHE_GC_CLOCK_SKEW_SECS],
+        )
+        .await
     }
 
     /// Prunes up to `limit` terminal, unreferenced `cache_write_tickets` older
@@ -1231,7 +1256,6 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_cache_write_tickets(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
         let _ = self
             .prune_terminal_cache_multipart_uploads(cutoff, limit)
             .await?;
@@ -1295,30 +1319,12 @@ impl Database {
         cutoff: i64,
         limit: i64,
     ) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM object_deletion_attempt_receipts
-                 WHERE request_id IN (
-                   SELECT request_id FROM (
-                     SELECT r.request_id
-                     FROM object_deletion_attempt_receipts r
-                     JOIN object_deletion_jobs j
-                       ON j.job_id = r.job_id AND j.cache_id = r.cache_id
-                     WHERE r.state = 'finalized'
-                       AND r.finalized_at IS NOT NULL
-                       AND r.finalized_at <= ?1
-                       AND (r.settled_at IS NOT NULL
-                         OR r.settlement_expires_at IS NULL
-                         OR r.settlement_expires_at <= ?1)
-                       AND j.state IN ('succeeded', 'abandoned', 'cancelled')
-                     ORDER BY r.finalized_at, r.request_id
-                     LIMIT ?2
-                   ) AS terminal_deletion_receipts
-                 )",
-                &vals![cutoff, limit],
-            )
-            .await
+        self.execute_bounded_delete(
+            &OBJECT_DELETION_RECEIPTS_PRUNE,
+            limit,
+            &vals![cutoff, limit],
+        )
+        .await
     }
 
     /// Prunes up to `limit` terminal `object_deletion_jobs` older than `cutoff`
@@ -1332,37 +1338,7 @@ impl Database {
         cutoff: i64,
         limit: i64,
     ) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM object_deletion_jobs
-                 WHERE job_id IN (
-                   SELECT job_id FROM (
-                     SELECT j.job_id FROM object_deletion_jobs j
-                     WHERE j.state IN ('succeeded', 'abandoned', 'cancelled')
-                       AND COALESCE(j.finished_at, j.created_at) <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM object_deletion_attempt_receipts r
-                         WHERE r.job_id = j.job_id AND r.cache_id = j.cache_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM cache_gc_retry_requests rr
-                         WHERE rr.job_id = j.job_id AND rr.cache_id = j.cache_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM cache_gc_action_jobs aj
-                         WHERE aj.job_id = j.job_id AND aj.cache_id = j.cache_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM cache_gc_operation_jobs oj
-                         WHERE oj.job_id = j.job_id AND oj.cache_id = j.cache_id
-                       )
-                     ORDER BY COALESCE(j.finished_at, j.created_at), j.job_id
-                     LIMIT ?2
-                   ) AS terminal_deletion_jobs
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&OBJECT_DELETION_JOBS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -1374,26 +1350,7 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_oci_upload_sessions(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM oci_upload_sessions
-                 WHERE id IN (
-                   SELECT id FROM (
-                     SELECT s.id FROM oci_upload_sessions s
-                     WHERE s.state IN ('complete', 'cancelled', 'failed')
-                       AND s.cleanup_state IN ('none', 'complete')
-                       AND COALESCE(s.finished_at, s.expires_at) <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM direct_upload_sessions d
-                         WHERE d.oci_upload_id = s.id
-                       )
-                     ORDER BY COALESCE(s.finished_at, s.expires_at), s.id
-                     LIMIT ?2
-                   ) AS terminal_oci_upload_sessions
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&OCI_UPLOAD_SESSIONS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -1404,26 +1361,7 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_oci_gc_runs(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM oci_gc_runs
-                 WHERE id IN (
-                   SELECT id FROM (
-                     SELECT r.id FROM oci_gc_runs r
-                     WHERE r.state IN ('complete', 'aborted', 'failed')
-                       AND r.finished_at IS NOT NULL
-                       AND r.finished_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM oci_gc_registry_locks l
-                         WHERE l.run_id = r.id
-                       )
-                     ORDER BY r.finished_at, r.id
-                     LIMIT ?2
-                   ) AS terminal_oci_gc_runs
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&OCI_GC_RUNS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 
@@ -1436,48 +1374,40 @@ impl Database {
     /// Returns an error if `limit` is out of range or any database operation
     /// fails.
     pub async fn prune_superseded_cache_gc_marks(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        let rows = self
-            .backend
-            .query(
-                "SELECT m.cache_id, m.generation_id, m.cache_object_id
-                 FROM cache_gc_marks m
-                 JOIN cache_gc_generations g
-                   ON g.generation_id = m.generation_id AND g.cache_id = m.cache_id
-                 WHERE g.state IN ('complete', 'failed')
-                   AND g.completed_at IS NOT NULL
-                   AND g.completed_at <= ?1
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_heads h
-                     WHERE h.cache_id = g.cache_id
-                       AND h.current_mark_generation_id = g.generation_id
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_plans p
-                     WHERE p.cache_id = g.cache_id
-                       AND p.generation_id = g.generation_id
-                   )
-                 ORDER BY g.completed_at, m.cache_id, m.generation_id, m.cache_object_id
-                 LIMIT ?2",
-                &vals![cutoff, limit],
-            )
-            .await?;
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let mut statements = Vec::with_capacity(rows.len());
-        for row in &rows {
-            let cache_id: i64 = row.get(0)?;
-            let generation_id: String = row.get(1)?;
-            let cache_object_id: i64 = row.get(2)?;
-            statements.push(Statement::new(
-                "DELETE FROM cache_gc_marks
-                 WHERE cache_id = ?1 AND generation_id = ?2 AND cache_object_id = ?3",
-                vals![cache_id, generation_id, cache_object_id],
-            ));
-        }
-        self.backend.batch(&statements).await?;
-        Ok(u64::try_from(rows.len())?)
+        self.prune_selected_rows(
+            "SELECT m.cache_id, m.generation_id, m.cache_object_id
+             FROM cache_gc_marks m
+             JOIN cache_gc_generations g
+               ON g.generation_id = m.generation_id AND g.cache_id = m.cache_id
+             WHERE g.state IN ('complete', 'failed')
+               AND g.completed_at IS NOT NULL
+               AND g.completed_at <= ?1
+               AND NOT EXISTS (
+                 SELECT 1 FROM cache_gc_heads h
+                 WHERE h.cache_id = g.cache_id AND h.current_mark_generation_id = g.generation_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM cache_gc_plans p
+                 WHERE p.cache_id = g.cache_id AND p.generation_id = g.generation_id
+               )
+             ORDER BY g.completed_at, m.cache_id, m.generation_id, m.cache_object_id
+             LIMIT ?2",
+            cutoff,
+            limit,
+            |row, stmts| {
+                stmts.push(Statement::new(
+                    "DELETE FROM cache_gc_marks
+                     WHERE cache_id = ?1 AND generation_id = ?2 AND cache_object_id = ?3",
+                    vals![
+                        row.get::<i64>(0)?,
+                        row.get::<String>(1)?,
+                        row.get::<i64>(2)?,
+                    ],
+                ));
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Prunes up to `limit` old expired unapplied or completed `cache_gc_plans`
@@ -1492,71 +1422,63 @@ impl Database {
     /// Returns an error if `limit` is out of range or any database operation
     /// fails.
     pub async fn prune_old_cache_gc_plans(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        let rows = self
-            .backend
-            .query(
-                "SELECT p.plan_id, p.cache_id
-                 FROM cache_gc_plans p
-                 LEFT JOIN topology_operations op ON op.operation_id = p.operation_id
-                 WHERE (
-                     (p.applied_at IS NULL AND p.expires_at <= ?1)
-                     OR (
-                       p.applied_at IS NOT NULL
-                       AND op.state IN ('succeeded', 'failed', 'cancelled')
-                       AND op.finished_at IS NOT NULL
-                       AND op.finished_at <= ?1
-                     )
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_action_jobs aj
-                     WHERE aj.plan_id = p.plan_id AND aj.cache_id = p.cache_id
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1 FROM cache_gc_operation_jobs oj
-                     WHERE oj.plan_id = p.plan_id AND oj.cache_id = p.cache_id
-                   )
-                   AND NOT EXISTS (
-                     SELECT 1
-                     FROM cache_gc_first_sweep_acknowledgements ack
-                     JOIN cache_gc_heads h
-                       ON h.cache_id = ack.cache_id
-                      AND h.first_sweep_acknowledgement_id = ack.acknowledgement_id
-                     WHERE ack.gc_plan_id = p.plan_id AND ack.cache_id = p.cache_id
-                   )
-                 ORDER BY p.expires_at, p.plan_id
-                 LIMIT ?2",
-                &vals![cutoff, limit],
-            )
-            .await?;
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let mut statements = Vec::with_capacity(rows.len() * 9);
-        for row in &rows {
-            let plan_id: String = row.get(0)?;
-            let cache_id: i64 = row.get(1)?;
-            // Delete non-cascading grandchild rows before their parent detail
-            // tables, then delete the plan row itself.
-            for sql in [
-                "DELETE FROM cache_gc_action_dependencies WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_plan_object_actions WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_apply_assertions WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_plan_build_assertions WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_apply_claims WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_plan_objects WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_plan_actions WHERE plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_first_sweep_acknowledgements WHERE gc_plan_id = ?1 AND cache_id = ?2",
-                "DELETE FROM cache_gc_plans WHERE plan_id = ?1 AND cache_id = ?2",
-            ] {
-                statements.push(Statement::new(
-                    sql,
-                    vec![Value::Text(plan_id.clone()), Value::Int(cache_id)],
-                ));
-            }
-        }
-        self.backend.batch(&statements).await?;
-        Ok(u64::try_from(rows.len())?)
+        const PLAN_DELETE_SQLS: [&str; 9] = [
+            "DELETE FROM cache_gc_action_dependencies WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_plan_object_actions WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_apply_assertions WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_plan_build_assertions WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_apply_claims WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_plan_objects WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_plan_actions WHERE plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_first_sweep_acknowledgements WHERE gc_plan_id = ?1 AND cache_id = ?2",
+            "DELETE FROM cache_gc_plans WHERE plan_id = ?1 AND cache_id = ?2",
+        ];
+        self.prune_selected_rows(
+            "SELECT p.plan_id, p.cache_id
+             FROM cache_gc_plans p
+             LEFT JOIN topology_operations op ON op.operation_id = p.operation_id
+             WHERE (
+                 (p.applied_at IS NULL AND p.expires_at <= ?1)
+                 OR (
+                   p.applied_at IS NOT NULL
+                   AND op.state IN ('succeeded', 'failed', 'cancelled')
+                   AND op.finished_at IS NOT NULL
+                   AND op.finished_at <= ?1
+                 )
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM cache_gc_action_jobs aj
+                 WHERE aj.plan_id = p.plan_id AND aj.cache_id = p.cache_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1 FROM cache_gc_operation_jobs oj
+                 WHERE oj.plan_id = p.plan_id AND oj.cache_id = p.cache_id
+               )
+               AND NOT EXISTS (
+                 SELECT 1
+                 FROM cache_gc_first_sweep_acknowledgements ack
+                 JOIN cache_gc_heads h
+                   ON h.cache_id = ack.cache_id
+                  AND h.first_sweep_acknowledgement_id = ack.acknowledgement_id
+                 WHERE ack.gc_plan_id = p.plan_id AND ack.cache_id = p.cache_id
+               )
+             ORDER BY p.expires_at, p.plan_id
+             LIMIT ?2",
+            cutoff,
+            limit,
+            |row, stmts| {
+                let plan_id: String = row.get(0)?;
+                let cache_id: i64 = row.get(1)?;
+                for sql in PLAN_DELETE_SQLS {
+                    stmts.push(Statement::new(
+                        sql,
+                        vec![Value::Text(plan_id.clone()), Value::Int(cache_id)],
+                    ));
+                }
+                Ok(())
+            },
+        )
+        .await
     }
 
     /// Prunes up to `limit` terminal `topology_operations` (`succeeded`,
@@ -1567,38 +1489,7 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_topology_operations(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM topology_operations
-                 WHERE operation_id IN (
-                   SELECT operation_id FROM (
-                     SELECT op.operation_id FROM topology_operations op
-                     WHERE op.state IN ('succeeded', 'failed', 'cancelled')
-                       AND op.finished_at IS NOT NULL
-                       AND op.finished_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM cache_object_mutation_fences f
-                         WHERE f.operation_id = op.operation_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM cache_gc_plans p
-                         WHERE p.operation_id = op.operation_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM object_deletion_jobs j
-                         WHERE j.originating_operation_id = op.operation_id
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM cache_gc_operation_jobs oj
-                         WHERE oj.operation_id = op.operation_id
-                       )
-                     ORDER BY op.finished_at, op.operation_id
-                     LIMIT ?2
-                   ) AS terminal_topology_operations
-                 )",
-                &vals![cutoff, limit],
-            )
+        self.execute_bounded_delete(&TOPOLOGY_OPERATIONS_PRUNE, limit, &vals![cutoff, limit])
             .await
     }
 

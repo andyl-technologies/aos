@@ -6,7 +6,7 @@
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{CopyButton, InlineError, ReviewedPlanCard};
+use crate::components::{CopyButton, InlineError, PlanReview};
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
@@ -221,10 +221,7 @@ fn MetadataEditor(
             </fieldset>
         </form>
         {(!can_manage).then(|| view! { <p class="muted">"You have read-only access to this registry."</p> })}
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None)) action_label="Create draft"/>
-        })}
+        <PlanReview pending=pending busy=busy error=error on_apply=on_apply action_label="Create draft"/>
         {move || saved.get().map(|response| view! {
             <div class="notice" role="status">
                 <h3>"Metadata draft created"</h3>

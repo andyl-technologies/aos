@@ -708,7 +708,11 @@ impl ApiClient {
             .map_err(|error| TransportError::Json(error.to_string()))
     }
 
-    async fn call_raw(&self, path: &str, request_body: String) -> Result<String, TransportError> {
+    pub(crate) async fn call_raw(
+        &self,
+        path: &str,
+        request_body: String,
+    ) -> Result<String, TransportError> {
         if !is_generated_connect_path(path) {
             return Err(TransportError::InvalidPath);
         }

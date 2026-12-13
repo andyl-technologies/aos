@@ -7,7 +7,7 @@
 //! missing machine path on demand, verifies it by oid, persists it, and serves
 //! it.
 
-mod common;
+use crate::common;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -15,10 +15,10 @@ use std::sync::Arc;
 use aos_hub_native::db::Database;
 use aos_hub_native::fetch::safe_join;
 use aos_hub_native::mirror::{fetch_through, sync_full_mirror};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
 use axum::extract::{Path as AxPath, State};
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use tower::ServiceExt;
@@ -41,7 +41,9 @@ async fn serve_file(State(root): State<Arc<PathBuf>>, AxPath(path): AxPath<Strin
 /// can be pointed at the `127.0.0.1` test server (production never sets this).
 async fn serve_upstream(surface: PathBuf) -> String {
     // SAFETY: test-only environment mutation serialized by test setup.
-    unsafe { std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1"); }
+    unsafe {
+        std::env::set_var("AOS_HUB_ALLOW_LOCAL_REMOTES", "1");
+    }
     let app = axum::Router::new()
         .route("/{*path}", get(serve_file))
         .with_state(Arc::new(surface));

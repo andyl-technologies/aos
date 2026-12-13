@@ -14,7 +14,7 @@ use crate::commands::hub::input::parse_generation_ref;
 use crate::commands::hub::mutation::{
     ConsumerScopeMutationPlan, apply_consumer_scope_mutation, apply_delete_topology_resource,
     apply_topology_state_mutation, plan_consumer_scope_mutation, plan_delete_topology_resource,
-    plan_topology_state_mutation, topology_apply, topology_plan, topology_read, topology_stable_id,
+    plan_topology_state_mutation, run_read, topology_apply, topology_plan, topology_stable_id,
 };
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
@@ -66,10 +66,9 @@ async fn gateway_list(
     include_granted: bool,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListGatewaysResponse>(
+    run_read::<_, hub_types::ListGatewaysResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListGateways,
         &hub_types::ListGatewaysRequest {
             binding: binding.map(parse_binding_ref).transpose()?,
@@ -83,10 +82,9 @@ async fn gateway_list(
 }
 
 async fn gateway_show(printer: &Printer, access: &HubAccessArgs, gateway: &str) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::GatewayResponse>(
+    run_read::<_, hub_types::GatewayResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetGateway,
         &hub_types::GetTopologyResourceRequest {
             stable_id: gateway.to_owned(),
@@ -96,10 +94,9 @@ async fn gateway_show(printer: &Printer, access: &HubAccessArgs, gateway: &str) 
 }
 
 async fn gateway_preview(printer: &Printer, access: &HubAccessArgs, gateway: &str) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::GatewayRoutePreviewResponse>(
+    run_read::<_, hub_types::GatewayRoutePreviewResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::PreviewGatewayRoutes,
         &hub_types::GetTopologyResourceRequest {
             stable_id: gateway.to_owned(),

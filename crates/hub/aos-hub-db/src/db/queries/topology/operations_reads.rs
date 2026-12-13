@@ -79,16 +79,13 @@ impl Database {
                 ],
             )
             .await?;
-        let mut records = rows
-            .iter()
-            .map(row_to_topology_operation)
-            .collect::<Result<Vec<_>>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.operation_id.clone())
-        } else {
-            None
-        };
+        let (records, next_cursor) = super::row_decode::trim_cursor_page(
+            rows.iter()
+                .map(row_to_topology_operation)
+                .collect::<Result<Vec<_>>>()?,
+            limit as usize,
+            |record| record.operation_id.clone(),
+        );
         Ok(TopologyOperationPage {
             records,
             next_cursor,
@@ -172,16 +169,13 @@ impl Database {
                 ],
             )
             .await?;
-        let mut records = rows
-            .iter()
-            .map(row_to_topology_operation)
-            .collect::<Result<Vec<_>>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.operation_id.clone())
-        } else {
-            None
-        };
+        let (records, next_cursor) = super::row_decode::trim_cursor_page(
+            rows.iter()
+                .map(row_to_topology_operation)
+                .collect::<Result<Vec<_>>>()?,
+            limit as usize,
+            |record| record.operation_id.clone(),
+        );
 
         Ok(TopologyOperationPage {
             records,

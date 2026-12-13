@@ -10,7 +10,7 @@ use leptos::prelude::*;
 use crate::cache_models::{
     deletion_job_can_abandon, deletion_job_can_retry, deletion_job_is_positive,
 };
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::{display_or, format_utc_timestamp};
 use crate::mutation::{PendingPlan, idempotency_key};
 use crate::transport::ApiClient;
@@ -278,8 +278,7 @@ fn JobAction(
     view! {
         <div class="subworkflow">
             <button class=if matches!(action, JobActionKind::Abandon) { "danger-button" } else { "table-action" } type="button" disabled=move || busy.get() on:click=on_plan>{label}</button>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </div>
     }
 }

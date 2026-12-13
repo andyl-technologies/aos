@@ -9,9 +9,9 @@ use aos_hub_native::auth::extract::AuthState;
 use aos_hub_native::auth::jwt::JwtKeys;
 use aos_hub_native::db::Database;
 use aos_hub_native::domain::{Permission, Principal};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use axum::body::Body;
-use axum::http::{header, Request, StatusCode};
+use axum::http::{Request, StatusCode, header};
 use tower::ServiceExt;
 
 const JWT_SECRET: &[u8] = b"oauth-test-secret-32-byte-key!!!!!";
@@ -180,10 +180,11 @@ async fn device_grant_rotates_and_revokes_refresh_credentials() {
     let device_code = authorization["device_code"].as_str().unwrap();
     let user_code = authorization["user_code"].as_str().unwrap();
     assert_eq!(authorization["interval"], 5);
-    assert!(db
-        .approve_device(user_code, Principal::user(owner_id), &[])
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(user_code, Principal::user(owner_id), &[])
+            .await
+            .unwrap()
+    );
 
     let device_body = url::form_urlencoded::Serializer::new(String::new())
         .append_pair("grant_type", DEVICE_GRANT)
@@ -253,10 +254,11 @@ async fn remote_oauth_client_matches_the_live_native_http_contract() {
         aos_hub_client::start_device_authorization(&origin, Some(&scope), &["read", "publish"])
             .await
             .unwrap();
-    assert!(db
-        .approve_device(&authorization.user_code, Principal::user(owner_id), &[],)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&authorization.user_code, Principal::user(owner_id), &[],)
+            .await
+            .unwrap()
+    );
     let first = match aos_hub_client::poll_device_token(&origin, &authorization.device_code)
         .await
         .unwrap()
@@ -273,9 +275,11 @@ async fn remote_oauth_client_matches_the_live_native_http_contract() {
     aos_hub_client::revoke_refresh_token(&origin, &second_refresh)
         .await
         .unwrap();
-    assert!(aos_hub_client::refresh_token(&origin, &second_refresh)
-        .await
-        .is_err());
+    assert!(
+        aos_hub_client::refresh_token(&origin, &second_refresh)
+            .await
+            .is_err()
+    );
 
     server.abort();
 }

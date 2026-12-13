@@ -10,7 +10,7 @@ use aos_hub_native::db::{
     Database, OciRegistryPurgeFenceAction, PlanOciGc, PlanOciRegistryPurgeFence,
 };
 use aos_hub_native::domain::{Permission, Principal};
-use aos_hub_native::server::{router, AppState};
+use aos_hub_native::server::{AppState, router};
 use reqwest::StatusCode;
 
 const TEST_JWT_SECRET: &[u8] = b"native-container-admin-test-secret";
@@ -1352,10 +1352,12 @@ async fn reviewed_container_administration_is_private_actor_bound_and_idempotent
 
     let listed_gc: pb::ListContainerGcRunsResponse =
         hub.call("ListContainerGcRuns", &owner, &gc_list).await;
-    assert!(listed_gc
-        .runs
-        .iter()
-        .any(|listed| listed.run_id == gc_run.run_id));
+    assert!(
+        listed_gc
+            .runs
+            .iter()
+            .any(|listed| listed.run_id == gc_run.run_id)
+    );
     assert!(!listed_gc.mutation_epoch.is_empty());
 
     let candidates: pb::ListContainerGcCandidatesResponse = hub

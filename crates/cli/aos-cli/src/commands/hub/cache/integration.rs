@@ -8,7 +8,7 @@ use crate::cli::{
 use crate::commands::hub::cache::retention::{RetentionSpecInput, retention_spec};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_topology_plan, topology_apply, topology_plan, topology_read, topology_stable_id,
+    run_apply, run_read, topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::output::print_topology_message;
 use anyhow::{Context as _, Result};
@@ -43,10 +43,9 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
 ) -> Result<()> {
     match command {
         HubRegistryCacheStackCmd::Show { access, registry } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ConsumerCacheStackResponse>(
+            run_read::<_, hub_types::ConsumerCacheStackResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetConsumerCacheStack,
                 &hub_types::GetConsumerCacheStackRequest {
                     registry_id: registry.clone(),
@@ -55,10 +54,9 @@ pub(in crate::commands::hub) async fn registry_cache_stack(
             .await
         }
         HubRegistryCacheStackCmd::Validate { access, registry } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ConsumerCacheStackValidationResponse>(
+            run_read::<_, hub_types::ConsumerCacheStackValidationResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ValidateConsumerCacheStack,
                 &hub_types::GetConsumerCacheStackRequest {
                     registry_id: registry.clone(),
@@ -195,13 +193,10 @@ async fn apply_registry_cache_stack_mutation(
     printer: &Printer,
     apply: &HubReviewedApplyArgs,
 ) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    topology_apply::<_, hub_types::ConsumerCacheChangesetResponse, _>(
+    run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::ConsumerCacheChangesetResponse>(
         printer,
-        &client,
-        HubTopologyMethod::CreateConsumerCacheChangeset,
         apply,
-        apply_topology_plan,
+        HubTopologyMethod::CreateConsumerCacheChangeset,
     )
     .await
 }
@@ -262,10 +257,9 @@ pub(in crate::commands::hub) async fn cache_integration(
             cache,
             registry,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::CacheIntegrationResponse>(
+            run_read::<_, hub_types::CacheIntegrationResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetCacheRegistryIntegration,
                 &hub_types::GetCacheRegistryIntegrationRequest {
                     cache_id: cache.clone(),
@@ -359,10 +353,9 @@ pub(in crate::commands::hub) async fn preview_cache_integration(
             placement_policy_revision_id: String::new(),
             validation_gate: "integrity".into(),
         });
-    let client = hub_client(&preview.access.hub, preview.access.token.as_deref()).await?;
-    topology_read::<_, hub_types::PreviewCacheIntegrationResponse>(
+    run_read::<_, hub_types::PreviewCacheIntegrationResponse>(
         printer,
-        &client,
+        preview.access,
         HubTopologyMethod::PreviewCacheIntegration,
         &hub_types::PreviewCacheIntegrationRequest {
             cache_id: preview.cache.into(),

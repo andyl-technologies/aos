@@ -1,13 +1,7 @@
 //! Handles hub membership commands and their domain-specific request validation.
 
-use crate::cli::{
-    HubMembershipRemoveCmd, HubMembershipSetRoleCmd, HubOrgMemberCmd, HubReviewedApplyArgs,
-};
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
-use crate::commands::hub::mutation::{
-    retained_apply_mutation, retained_plan_mutation, topology_mutation, topology_read,
-};
+use crate::cli::{HubMembershipRemoveCmd, HubMembershipSetRoleCmd, HubOrgMemberCmd};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -25,10 +19,9 @@ pub(super) async fn org_member(printer: &Printer, command: &HubOrgMemberCmd) -> 
             principal_kind,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListMembershipsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListMemberships,
                 &hub_types::ListMembershipsRequest {
                     scope: scope.clone(),
@@ -45,10 +38,9 @@ pub(super) async fn org_member(printer: &Printer, command: &HubOrgMemberCmd) -> 
             principal,
             scope,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::MembershipResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetMembership,
                 &hub_types::GetMembershipRequest {
                     principal_kind: principal_kind.clone(),
@@ -78,7 +70,9 @@ pub(super) async fn org_member(printer: &Printer, command: &HubOrgMemberCmd) -> 
                 )
                 .await
             }
-            HubMembershipSetRoleCmd::Apply(apply) => apply_membership(printer, apply).await,
+            HubMembershipSetRoleCmd::Apply(apply) => {
+                run_apply(printer, apply, HubTopologyMethod::SetMembership).await
+            }
         },
         HubOrgMemberCmd::Remove { command } => match command {
             HubMembershipRemoveCmd::Plan {
@@ -99,7 +93,9 @@ pub(super) async fn org_member(printer: &Printer, command: &HubOrgMemberCmd) -> 
                 )
                 .await
             }
-            HubMembershipRemoveCmd::Apply(apply) => apply_membership(printer, apply).await,
+            HubMembershipRemoveCmd::Apply(apply) => {
+                run_apply(printer, apply, HubTopologyMethod::SetMembership).await
+            }
         },
     }
 }
@@ -113,13 +109,10 @@ async fn plan_membership(
     role: &str,
     if_version: &str,
 ) -> Result<()> {
-    let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-    let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-    topology_mutation::<_, hub_types::ApplyTopologyPlanRequest, hub_types::MembershipResponse, _>(
+    run_plan(
         printer,
-        &client,
+        request,
         HubTopologyMethod::PlanSetMembership,
-        HubTopologyMethod::SetMembership,
         &hub_types::PlanSetMembershipRequest {
             principal_kind: principal_kind.to_string(),
             principal_ref: principal.to_string(),
@@ -128,23 +121,6 @@ async fn plan_membership(
             expected_resource_version: if_version.to_string(),
             idempotency_key: request.idempotency_key.clone(),
         },
-        &mutation,
-        apply_topology_plan,
-    )
-    .await
-}
-
-async fn apply_membership(printer: &Printer, apply: &HubReviewedApplyArgs) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    let mutation = retained_apply_mutation(apply);
-    topology_mutation::<_, hub_types::ApplyTopologyPlanRequest, hub_types::MembershipResponse, _>(
-        printer,
-        &client,
-        HubTopologyMethod::PlanSetMembership,
-        HubTopologyMethod::SetMembership,
-        &hub_types::PlanSetMembershipRequest::default(),
-        &mutation,
-        apply_topology_plan,
     )
     .await
 }

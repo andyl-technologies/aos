@@ -107,10 +107,7 @@ impl RpcService {
             binding_db_id: None,
             baseline_resource_version: None,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_binding",
             &input.request.owner_scope_key,
@@ -118,7 +115,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("create binding '{}'", input.request.stable_id)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -209,10 +205,7 @@ impl RpcService {
             baseline_resource_version: expected,
             reservation_id: Some(reservation.reservation_id),
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_binding",
             &owner_scope_key,
@@ -220,7 +213,6 @@ impl RpcService {
             &req.idempotency_key,
             vec![format!("delete binding '{}'", input.stable_id)],
             vec!["credential revisions are deleted with the binding".to_string()],
-            Some(confirmation_hash),
         )
         .await
     }

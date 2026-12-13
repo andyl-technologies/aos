@@ -15,7 +15,7 @@ use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
-use super::organization_scope::organization_authorization_scope;
+use super::organization_scope::OrgScopedWorkflow;
 use super::organization_sso::OrganizationSsoWorkflow;
 
 /// Renders organization IAM workflows and delegates unrelated pages onward.
@@ -202,37 +202,19 @@ fn ServiceAccountCard(
 
 #[component]
 fn OrganizationMembers(client: ApiClient, organization: String) -> impl IntoView {
-    let resolve_client = client.clone();
-    let resolve_org = organization.clone();
-    let org_scope = LocalResource::new(move || {
-        let client = resolve_client.clone();
-        let org = resolve_org.clone();
-        async move { organization_authorization_scope(&client, org).await }
+    let view_client = client.clone();
+    let view_org = organization.clone();
+    let render = Callback::new(move |authorization_scope_key: String| {
+        view! {
+            <OrganizationMembersScoped
+                client=view_client.clone()
+                organization=view_org.clone()
+                authorization_scope_key=authorization_scope_key
+            />
+        }
+        .into_any()
     });
-    let view_client = client;
-    let view_org = organization;
-
-    view! {
-        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization authorization scope…"</p> }>
-            {move || {
-                let client = view_client.clone();
-                let organization = view_org.clone();
-                Suspend::new(async move {
-                    match org_scope.await.as_ref() {
-                        Ok(authorization_scope_key) => view! {
-                            <OrganizationMembersScoped
-                                client=client
-                                organization=organization
-                                authorization_scope_key=authorization_scope_key.clone()
-                            />
-                        }
-                        .into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                    }
-                })
-            }}
-        </Suspense>
-    }
+    view! { <OrgScopedWorkflow client=client organization=organization render=render/> }
 }
 
 #[component]

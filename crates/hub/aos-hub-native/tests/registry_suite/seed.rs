@@ -9,8 +9,8 @@
 use aos_hub_native::auth::password::verify_password;
 use aos_hub_native::db::Database;
 use aos_hub_native::seed::{
-    seed_dev, SeedOutcome, SeedRouteConfig, DEMO_EMAIL, DEMO_ORG, DEMO_PASSWORD,
-    DEMO_PRIVATE_REGISTRY,
+    DEMO_EMAIL, DEMO_ORG, DEMO_PASSWORD, DEMO_PRIVATE_REGISTRY, SeedOutcome, SeedRouteConfig,
+    seed_dev,
 };
 use aos_hub_service::service::RouteReservationKey;
 
@@ -107,11 +107,12 @@ async fn seed_creates_browsable_registry_and_login() {
             .expect("each registry owns its completed release catalog");
         assert!(!catalog.is_empty());
         // These payload-only packages publish no generated module reference.
-        assert!(db
-            .native_documentation_at_release(registry_id, "1.0.0")
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(
+            db.native_documentation_at_release(registry_id, "1.0.0")
+                .await
+                .unwrap()
+                .is_empty()
+        );
         let publication = db
             .registry_publication_state(registry_id)
             .await
