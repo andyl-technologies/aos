@@ -1,236 +1,120 @@
-//! Binary cache and registry cache-integration Connect RPC routes.
+//! Binary-cache, retention, and cache-integration Connect RPC routes.
+
+use std::sync::Arc;
 
 use axum::body::Bytes;
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::put;
-use axum::{Json, Router};
 
-use super::super::transport::{
-    auth_header, error_response, from_state, rpc_route, send_bridge, SharedState,
-    CONNECT_REQUEST_BODY_LIMIT_BYTES,
-};
+use crate::service::RpcService;
 
-/// Mounts binary cache and cache-integration RPC handlers onto `r`.
-pub(super) fn mount(mut r: Router<SharedState>) -> Router<SharedState> {
-    // BinaryCacheService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/ListBinaryCaches",
-        list_binary_caches
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetBinaryCache",
-        get_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanCreateBinaryCache",
-        plan_create_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/CreateBinaryCache",
-        create_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanUpdateBinaryCache",
-        plan_update_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/UpdateBinaryCache",
-        update_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanDeleteBinaryCache",
-        plan_delete_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/DeleteBinaryCache",
-        delete_binary_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetCacheGcPolicy",
-        get_cache_gc_policy
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanSetCacheGcPolicy",
-        plan_set_cache_gc_policy
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/SetCacheGcPolicy",
-        set_cache_gc_policy
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanRunCacheGc",
-        plan_run_cache_gc
-    );
-    r = rpc_route!(r, "/aos.hub.v1.BinaryCacheService/RunCacheGc", run_cache_gc);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanAcknowledgeCacheGcFirstSweep",
-        plan_acknowledge_cache_gc_first_sweep
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/AcknowledgeCacheGcFirstSweep",
-        acknowledge_cache_gc_first_sweep
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetCacheGcPlan",
-        get_cache_gc_plan
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetCacheGcRun",
-        get_cache_gc_run
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/ListCacheGcRuns",
-        list_cache_gc_runs
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetCacheGcDeletionJob",
-        get_cache_gc_deletion_job
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/ListCacheGcDeletionJobs",
-        list_cache_gc_deletion_jobs
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanRetryCacheGcDeletionJob",
-        plan_retry_cache_gc_deletion_job
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/RetryCacheGcDeletionJob",
-        retry_cache_gc_deletion_job
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanAbandonCacheGcDeletionJob",
-        plan_abandon_cache_gc_deletion_job
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/AbandonCacheGcDeletionJob",
-        abandon_cache_gc_deletion_job
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/ListRootReasons",
-        list_root_reasons
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetRetentionRoot",
-        get_retention_root
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/ListRetentionRoots",
-        list_retention_roots
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanCreateManualRetentionRoot",
-        plan_create_manual_retention_root
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/CreateManualRetentionRoot",
-        create_manual_retention_root
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanRenewRetentionLease",
-        plan_renew_retention_lease
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/RenewRetentionLease",
-        renew_retention_lease
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanRevokeRetentionLease",
-        plan_revoke_retention_lease
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/RevokeRetentionLease",
-        revoke_retention_lease
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanDeleteManualRetentionRoot",
-        plan_delete_manual_retention_root
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/DeleteManualRetentionRoot",
-        delete_manual_retention_root
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanRefreshAllRetention",
-        plan_refresh_all_retention
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/RefreshAllRetention",
-        refresh_all_retention
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/PlanRunPlacementEviction",
-        plan_run_placement_eviction
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/RunPlacementEviction",
-        run_placement_eviction
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/SearchCache",
-        search_cache
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/GetCacheObject",
-        get_cache_object
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/CacheClosure",
-        cache_closure
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/CreateCacheObjectUploads",
-        create_cache_object_uploads
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/RegisterCacheNarinfos",
-        register_cache_narinfos
-    );
+use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+
+macro_rules! routes {
+    ($macro:ident $(, $arg:expr)*) => {
+        $macro!($($arg,)* {
+            ("BinaryCacheService", "ListBinaryCaches") => list_binary_caches,
+            ("BinaryCacheService", "GetBinaryCache") => get_binary_cache,
+            ("BinaryCacheService", "PlanCreateBinaryCache") => plan_create_binary_cache,
+            ("BinaryCacheService", "CreateBinaryCache") => create_binary_cache,
+            ("BinaryCacheService", "PlanUpdateBinaryCache") => plan_update_binary_cache,
+            ("BinaryCacheService", "UpdateBinaryCache") => update_binary_cache,
+            ("BinaryCacheService", "PlanDeleteBinaryCache") => plan_delete_binary_cache,
+            ("BinaryCacheService", "DeleteBinaryCache") => delete_binary_cache,
+            ("BinaryCacheService", "GetCacheGcPolicy") => get_cache_gc_policy,
+            ("BinaryCacheService", "PlanSetCacheGcPolicy") => plan_set_cache_gc_policy,
+            ("BinaryCacheService", "SetCacheGcPolicy") => set_cache_gc_policy,
+            ("BinaryCacheService", "PlanRunCacheGc") => plan_run_cache_gc,
+            ("BinaryCacheService", "RunCacheGc") => run_cache_gc,
+            ("BinaryCacheService", "PlanAcknowledgeCacheGcFirstSweep") => plan_acknowledge_cache_gc_first_sweep,
+            ("BinaryCacheService", "AcknowledgeCacheGcFirstSweep") => acknowledge_cache_gc_first_sweep,
+            ("BinaryCacheService", "GetCacheGcPlan") => get_cache_gc_plan,
+            ("BinaryCacheService", "GetCacheGcRun") => get_cache_gc_run,
+            ("BinaryCacheService", "ListCacheGcRuns") => list_cache_gc_runs,
+            ("BinaryCacheService", "GetCacheGcDeletionJob") => get_cache_gc_deletion_job,
+            ("BinaryCacheService", "ListCacheGcDeletionJobs") => list_cache_gc_deletion_jobs,
+            ("BinaryCacheService", "PlanRetryCacheGcDeletionJob") => plan_retry_cache_gc_deletion_job,
+            ("BinaryCacheService", "RetryCacheGcDeletionJob") => retry_cache_gc_deletion_job,
+            ("BinaryCacheService", "PlanAbandonCacheGcDeletionJob") => plan_abandon_cache_gc_deletion_job,
+            ("BinaryCacheService", "AbandonCacheGcDeletionJob") => abandon_cache_gc_deletion_job,
+            ("BinaryCacheService", "ListRootReasons") => list_root_reasons,
+            ("BinaryCacheService", "GetRetentionRoot") => get_retention_root,
+            ("BinaryCacheService", "ListRetentionRoots") => list_retention_roots,
+            ("BinaryCacheService", "PlanCreateManualRetentionRoot") => plan_create_manual_retention_root,
+            ("BinaryCacheService", "CreateManualRetentionRoot") => create_manual_retention_root,
+            ("BinaryCacheService", "PlanRenewRetentionLease") => plan_renew_retention_lease,
+            ("BinaryCacheService", "RenewRetentionLease") => renew_retention_lease,
+            ("BinaryCacheService", "PlanRevokeRetentionLease") => plan_revoke_retention_lease,
+            ("BinaryCacheService", "RevokeRetentionLease") => revoke_retention_lease,
+            ("BinaryCacheService", "PlanDeleteManualRetentionRoot") => plan_delete_manual_retention_root,
+            ("BinaryCacheService", "DeleteManualRetentionRoot") => delete_manual_retention_root,
+            ("BinaryCacheService", "PlanRefreshAllRetention") => plan_refresh_all_retention,
+            ("BinaryCacheService", "RefreshAllRetention") => refresh_all_retention,
+            ("BinaryCacheService", "PlanRunPlacementEviction") => plan_run_placement_eviction,
+            ("BinaryCacheService", "RunPlacementEviction") => run_placement_eviction,
+            ("BinaryCacheService", "SearchCache") => search_cache,
+            ("BinaryCacheService", "GetCacheObject") => get_cache_object,
+            ("BinaryCacheService", "CacheClosure") => cache_closure,
+            ("BinaryCacheService", "CreateCacheObjectUploads") => create_cache_object_uploads,
+            ("BinaryCacheService", "RegisterCacheNarinfos") => register_cache_narinfos,
+            ("BinaryCacheService", "BeginCacheMultipartUpload") => begin_cache_multipart_upload,
+            ("BinaryCacheService", "CompleteCacheMultipartUpload") => complete_cache_multipart_upload,
+            ("BinaryCacheService", "AbortCacheMultipartUpload") => abort_cache_multipart_upload,
+            ("CacheIntegrationService", "ListRegistryCacheIntegrations") => list_registry_cache_integrations,
+            ("CacheIntegrationService", "ListCacheRegistryIntegrations") => list_cache_registry_integrations,
+            ("CacheIntegrationService", "GetCacheRegistryIntegration") => get_cache_registry_integration,
+            ("CacheIntegrationService", "PreviewCacheIntegration") => preview_cache_integration,
+            ("CacheIntegrationService", "GetConsumerCacheStack") => get_consumer_cache_stack,
+            ("CacheIntegrationService", "ValidateConsumerCacheStack") => validate_consumer_cache_stack,
+            ("CacheIntegrationService", "PlanCreateConsumerCacheChangeset") => plan_create_consumer_cache_changeset,
+            ("CacheIntegrationService", "CreateConsumerCacheChangeset") => create_consumer_cache_changeset,
+            ("CacheIntegrationService", "GetRetentionSubscription") => get_retention_subscription,
+            ("CacheIntegrationService", "ListRetentionSubscriptions") => list_retention_subscriptions,
+            ("CacheIntegrationService", "PlanSetRetentionSubscription") => plan_set_retention_subscription,
+            ("CacheIntegrationService", "SetRetentionSubscription") => set_retention_subscription,
+            ("CacheIntegrationService", "PlanDeleteRetentionSubscription") => plan_delete_retention_subscription,
+            ("CacheIntegrationService", "DeleteRetentionSubscription") => delete_retention_subscription,
+            ("CacheIntegrationService", "PlanRefreshRetentionSubscription") => plan_refresh_retention_subscription,
+            ("CacheIntegrationService", "RefreshRetentionSubscription") => refresh_retention_subscription,
+            ("CacheIntegrationService", "ExplainRetention") => explain_retention,
+            ("CacheIntegrationService", "GetPopulationTarget") => get_population_target,
+            ("CacheIntegrationService", "ListPopulationTargets") => list_population_targets,
+            ("CacheIntegrationService", "PlanSetPopulationTarget") => plan_set_population_target,
+            ("CacheIntegrationService", "SetPopulationTarget") => set_population_target,
+            ("CacheIntegrationService", "PlanDeletePopulationTarget") => plan_delete_population_target,
+            ("CacheIntegrationService", "DeletePopulationTarget") => delete_population_target,
+            ("CacheIntegrationService", "PlanRunPopulation") => plan_run_population,
+            ("CacheIntegrationService", "RunPopulation") => run_population,
+            ("CacheIntegrationService", "GetCoverage") => get_coverage,
+            ("CacheIntegrationService", "PlanRunCoverageValidation") => plan_run_coverage_validation,
+            ("CacheIntegrationService", "RunCoverageValidation") => run_coverage_validation,
+            ("CacheIntegrationService", "PlanRunCoverageRepair") => plan_run_coverage_repair,
+            ("CacheIntegrationService", "RunCoverageRepair") => run_coverage_repair,
+        })
+    };
+}
+
+pub(super) fn is_known(service: &str, method: &str) -> bool {
+    routes!(rpc_known, service, method)
+}
+
+pub(super) fn dispatch(
+    service: &str,
+    method: &str,
+    svc: Arc<RpcService>,
+    auth: Option<String>,
+    body: Bytes,
+) -> Option<RpcFuture> {
+    routes!(rpc_dispatch, service, method, svc, auth, body)
+}
+
+/// Mounts streaming binary-cache upload PUT routes onto `r`.
+pub(super) fn mount_uploads(mut r: axum::Router<super::super::transport::SharedState>) -> axum::Router<super::super::transport::SharedState> {
+    use axum::extract::{Path, Request, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse as _;
+    use axum::routing::put;
+    use axum::Json;
+    use super::super::transport::{auth_header, error_response, from_state, send_bridge, SharedState, CONNECT_REQUEST_BODY_LIMIT_BYTES};
+
     r = r.route(
         "/aos.hub.v1.BinaryCacheService/UploadObject/{cache_id}/{ticket_id}/{encoded_path}",
         put(
@@ -333,21 +217,7 @@ pub(super) fn mount(mut r: Router<SharedState>) -> Router<SharedState> {
             },
         ),
     );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/BeginCacheMultipartUpload",
-        begin_cache_multipart_upload
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/CompleteCacheMultipartUpload",
-        complete_cache_multipart_upload
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheService/AbortCacheMultipartUpload",
-        abort_cache_multipart_upload
-    );
+
     r = r.route(
         "/aos.hub.v1.BinaryCacheService/UploadPart/{upload_id}/{part_number}",
         put(
@@ -453,158 +323,6 @@ pub(super) fn mount(mut r: Router<SharedState>) -> Router<SharedState> {
                 })
             },
         ),
-    );
-    // CacheIntegrationService — independent publication, retention, and population facts.
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/ListRegistryCacheIntegrations",
-        list_registry_cache_integrations
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/ListCacheRegistryIntegrations",
-        list_cache_registry_integrations
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/GetCacheRegistryIntegration",
-        get_cache_registry_integration
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PreviewCacheIntegration",
-        preview_cache_integration
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/GetConsumerCacheStack",
-        get_consumer_cache_stack
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/ValidateConsumerCacheStack",
-        validate_consumer_cache_stack
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanCreateConsumerCacheChangeset",
-        plan_create_consumer_cache_changeset
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/CreateConsumerCacheChangeset",
-        create_consumer_cache_changeset
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/GetRetentionSubscription",
-        get_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/ListRetentionSubscriptions",
-        list_retention_subscriptions
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanSetRetentionSubscription",
-        plan_set_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/SetRetentionSubscription",
-        set_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanDeleteRetentionSubscription",
-        plan_delete_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/DeleteRetentionSubscription",
-        delete_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanRefreshRetentionSubscription",
-        plan_refresh_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/RefreshRetentionSubscription",
-        refresh_retention_subscription
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/ExplainRetention",
-        explain_retention
-    );
-    // CacheIntegrationService population and coverage
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/GetPopulationTarget",
-        get_population_target
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/ListPopulationTargets",
-        list_population_targets
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanSetPopulationTarget",
-        plan_set_population_target
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/SetPopulationTarget",
-        set_population_target
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanDeletePopulationTarget",
-        plan_delete_population_target
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/DeletePopulationTarget",
-        delete_population_target
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanRunPopulation",
-        plan_run_population
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/RunPopulation",
-        run_population
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/GetCoverage",
-        get_coverage
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanRunCoverageValidation",
-        plan_run_coverage_validation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/RunCoverageValidation",
-        run_coverage_validation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/PlanRunCoverageRepair",
-        plan_run_coverage_repair
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.CacheIntegrationService/RunCoverageRepair",
-        run_coverage_repair
     );
     r
 }

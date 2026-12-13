@@ -40,18 +40,18 @@ CONSOLE_DEPS = [
     "serde_json",
     "sha2",
     "thiserror",
-    "url",
 ]) + select({
     "@platforms//cpu:wasm32": [
         "@aos_wasm_crates//:futures",
-        "@aos_wasm_crates//:gloo-net",
         "@aos_wasm_crates//:js-sys",
         "@aos_wasm_crates//:leptos",
         "@aos_wasm_crates//:wasm-bindgen",
         "@aos_wasm_crates//:wasm-bindgen-futures",
         "@aos_wasm_crates//:web-sys",
     ],
-    "//conditions:default": [],
+    "//conditions:default": [
+        "@aos_crates//:url",
+    ],
 })
 
 rust_library(

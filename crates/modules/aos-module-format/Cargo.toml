@@ -10,7 +10,6 @@ aos-artifact-evidence.workspace = true
 anyhow = { workspace = true }
 aos-core.workspace = true
 schemars = { workspace = true }
-regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

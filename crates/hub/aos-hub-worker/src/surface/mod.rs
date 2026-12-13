@@ -12,27 +12,37 @@
 
 #[cfg(feature = "do-e2e")]
 mod e2e;
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 mod inspect;
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) mod metadata_batch;
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) mod prepared_control;
 mod r2;
 mod s3;
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 mod storage_work;
 
 #[cfg(feature = "do-e2e")]
 pub(crate) use e2e::e2e_assert_r2_js_shape;
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) use inspect::read_bounded_source;
 #[cfg(feature = "worker-only")]
 pub use r2::{R2SurfaceProvider, R2SurfaceWriteProvider};
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) use r2::{
     hybrid_delivery_head, hybrid_delivery_read, hybrid_publication_companion_pack,
+    resume_r2_multipart,
+};
+pub(crate) use r2::{
     hybrid_r2_abort_multipart, hybrid_r2_complete, hybrid_r2_create_multipart, hybrid_r2_delete,
     hybrid_r2_head, hybrid_r2_put, hybrid_r2_put_with_attempt, hybrid_r2_upload_part,
-    resume_r2_multipart,
 };
 #[cfg(feature = "worker-only")]
 pub use s3::WorkerOriginFetch;
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) use s3::{hybrid_s3_delivery_head, hybrid_s3_delivery_read};
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) use storage_work::{
     execute_external_storage_work, execute_r2_storage_work, storage_work_result,
 };

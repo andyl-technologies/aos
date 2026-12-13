@@ -1,666 +1,176 @@
-//! Tenancy, registry, identity, audit, publishing, and git Connect RPC routes.
+//! Tenancy, identity, auth, registry, publication, and webhook Connect RPC routes.
 
-use axum::extract::{Path, Request, State};
-use axum::http::{HeaderMap, StatusCode};
-use axum::response::IntoResponse;
-use axum::routing::{post, put};
-use axum::{Json, Router};
+use std::sync::Arc;
 
-use super::super::transport::{
-    auth_header, error_response, from_state, protected_direct_upload_required, rpc_route,
-    send_bridge, SharedState, CONNECT_REQUEST_BODY_LIMIT_BYTES,
-};
+use axum::body::Bytes;
 
-/// Mounts registry, organization, identity, publishing, and git RPC handlers onto `r`.
-pub(super) fn mount(mut r: Router<SharedState>) -> Router<SharedState> {
-    // RegistryService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/ListRegistries",
-        list_registries
-    );
-    r = rpc_route!(r, "/aos.hub.v1.RegistryService/GetRegistry", get_registry);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/GetRegistryMetadata",
-        get_registry_metadata
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/PlanUpdateRegistryMetadata",
-        plan_update_registry_metadata
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/UpdateRegistryMetadata",
-        update_registry_metadata
-    );
-    r = rpc_route!(r, "/aos.hub.v1.RegistryService/ListReleases", list_releases);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/PlanCreateRegistry",
-        plan_create_registry
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/CreateRegistry",
-        apply_create_registry
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/PlanUpdateRegistry",
-        plan_update_registry
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/UpdateRegistry",
-        apply_update_registry
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/PlanDeleteRegistry",
-        plan_delete_registry
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryService/DeleteRegistry",
-        apply_delete_registry
-    );
-    // OrganizationService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/ListOrganizations",
-        list_organizations
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/GetOrganization",
-        get_organization
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/PlanCreateOrganization",
-        plan_create_organization
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/CreateOrganization",
-        apply_create_organization
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/PlanUpdateOrganization",
-        plan_update_organization
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/UpdateOrganization",
-        apply_update_organization
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/PlanDeleteOrganization",
-        plan_delete_organization
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OrganizationService/DeleteOrganization",
-        apply_delete_organization
-    );
-    // SigningKeyService — immutable public generations and typed usage pins.
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/ListSigningKeys",
-        list_signing_keys
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/GetSigningKey",
-        get_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/GetSigningKeyUsage",
-        get_signing_key_usage
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/PlanEnrollSigningKey",
-        plan_enroll_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/EnrollSigningKey",
-        apply_enroll_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/PlanRotateSigningKey",
-        plan_rotate_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/RotateSigningKey",
-        apply_rotate_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/PlanRetireSigningKey",
-        plan_retire_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/RetireSigningKey",
-        apply_retire_signing_key
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/PlanSetSigningKeyUsage",
-        plan_set_signing_key_usage
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.SigningKeyService/SetSigningKeyUsage",
-        apply_set_signing_key_usage
-    );
-    // DirectUploadService uses the deployment's protected metadata dispatch.
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/GetCapabilities",
-        post(protected_direct_upload_required),
-    );
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/BeginBatch",
-        post(protected_direct_upload_required),
-    );
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/StatusBatch",
-        post(protected_direct_upload_required),
-    );
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/GrantPartsBatch",
-        post(protected_direct_upload_required),
-    );
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/ReportPartsBatch",
-        post(protected_direct_upload_required),
-    );
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/CompleteBatch",
-        post(protected_direct_upload_required),
-    );
-    r = r.route(
-        "/aos.hub.v1.DirectUploadService/Abort",
-        post(protected_direct_upload_required),
-    );
-    // RegistryMirrorService — registry-owned upstream synchronization.
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/GetRegistryMirror",
-        get_registry_mirror
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/PlanSetRegistryMirror",
-        plan_set_registry_mirror
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/SetRegistryMirror",
-        set_registry_mirror
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/PlanDeleteRegistryMirror",
-        plan_delete_registry_mirror
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/DeleteRegistryMirror",
-        delete_registry_mirror
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/PlanSyncRegistryMirror",
-        plan_sync_registry_mirror
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryMirrorService/SyncRegistryMirror",
-        sync_registry_mirror
-    );
-    // ProjectService
-    r = rpc_route!(r, "/aos.hub.v1.ProjectService/ListProjects", list_projects);
-    r = rpc_route!(r, "/aos.hub.v1.ProjectService/GetProject", get_project);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.ProjectService/PlanCreateProject",
-        plan_create_project
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.ProjectService/CreateProject",
-        apply_create_project
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.ProjectService/PlanDeleteProject",
-        plan_delete_project
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.ProjectService/DeleteProject",
-        apply_delete_project
-    );
-    // AuditService
-    r = rpc_route!(r, "/aos.hub.v1.AuditService/ListAudit", list_audit);
-    // InstanceService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/GetInstanceSettings",
-        get_instance_settings
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/PlanSetInstanceSettings",
-        plan_set_instance_settings
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/SetInstanceSettings",
-        apply_set_instance_settings
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/TriggerInstanceMaintenance",
-        trigger_instance_maintenance
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/ListInstanceOciRoutes",
-        list_instance_oci_routes
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/GetInstanceOciRoute",
-        get_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/PlanCreateInstanceOciRoute",
-        plan_create_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/CreateInstanceOciRoute",
-        create_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/PlanUpdateInstanceOciRoute",
-        plan_update_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/UpdateInstanceOciRoute",
-        update_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/PlanDeleteInstanceOciRoute",
-        plan_delete_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/DeleteInstanceOciRoute",
-        delete_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/PlanConvertRouteToInstanceOciRoute",
-        plan_convert_route_to_instance_oci_route
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.InstanceService/ConvertRouteToInstanceOciRoute",
-        convert_route_to_instance_oci_route
-    );
-    // RegistryConfigurationService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryConfigurationService/ListChangesets",
-        list_changesets
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RegistryConfigurationService/GetChangeset",
-        get_changeset
-    );
-    // IdentityService — service-account / grant / token management (the machine API
-    // behind the console's identity settings).
-    r = rpc_route!(r, "/aos.hub.v1.IdentityService/WhoAmI", who_am_i);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ListServiceAccounts",
-        list_service_accounts
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/GetServiceAccount",
-        get_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanCreateServiceAccount",
-        plan_create_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/CreateServiceAccount",
-        apply_create_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanUpdateServiceAccount",
-        plan_update_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/UpdateServiceAccount",
-        apply_update_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanDeleteServiceAccount",
-        plan_delete_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/DeleteServiceAccount",
-        apply_delete_service_account
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ListMemberships",
-        list_memberships
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/GetMembership",
-        get_membership
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanSetMembership",
-        plan_set_membership
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/SetMembership",
-        apply_set_membership
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ListInvitations",
-        list_invitations
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/GetInvitation",
-        get_invitation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanCreateInvitation",
-        plan_create_invitation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/CreateInvitation",
-        apply_create_invitation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanCancelInvitation",
-        plan_cancel_invitation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/CancelInvitation",
-        apply_cancel_invitation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/AcceptInvitation",
-        accept_invitation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/GetIdentityProvider",
-        get_identity_provider
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanSetIdentityProvider",
-        plan_set_identity_provider
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/SetIdentityProvider",
-        apply_set_identity_provider
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanRemoveIdentityProvider",
-        plan_remove_identity_provider
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/RemoveIdentityProvider",
-        apply_remove_identity_provider
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ListOrganizationDomains",
-        list_organization_domains
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/GetOrganizationDomain",
-        get_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanClaimOrganizationDomain",
-        plan_claim_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ClaimOrganizationDomain",
-        apply_claim_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanVerifyOrganizationDomain",
-        plan_verify_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/VerifyOrganizationDomain",
-        apply_verify_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanReleaseOrganizationDomain",
-        plan_release_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ReleaseOrganizationDomain",
-        apply_release_organization_domain
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanIssueAccessToken",
-        plan_issue_access_token
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/IssueAccessToken",
-        apply_issue_access_token
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/PlanRetireAccessToken",
-        plan_retire_access_token
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/RetireAccessToken",
-        apply_retire_access_token
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.IdentityService/ListAccessTokens",
-        list_access_tokens
-    );
-    // WebhookService
-    r = rpc_route!(r, "/aos.hub.v1.WebhookService/ListWebhooks", list_webhooks);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.WebhookService/PlanCreateWebhook",
-        plan_create_webhook
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.WebhookService/CreateWebhook",
-        apply_create_webhook
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.WebhookService/PlanDeleteWebhook",
-        plan_delete_webhook
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.WebhookService/DeleteWebhook",
-        apply_delete_webhook
-    );
-    // PublishService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/UpsertStagedRelease",
-        upsert_staged_release
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/GetStagedRelease",
-        get_staged_release
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/ListStagedReleases",
-        list_staged_releases
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/FinalizeStagedRelease",
-        finalize_staged_release
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/DiscardStagedRelease",
-        discard_staged_release
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/BeginRegistryPublication",
-        begin_registry_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/BeginRegistryPublicationManifest",
-        begin_registry_publication_manifest
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/AppendRegistryPublicationManifest",
-        append_registry_publication_manifest
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/SealRegistryPublicationManifest",
-        seal_registry_publication_manifest
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/BeginRegistryPublicationMultipartUpload",
-        begin_registry_publication_multipart_upload
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/CompleteRegistryPublicationMultipartUpload",
-        complete_registry_publication_multipart_upload
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/AbortRegistryPublicationMultipartUpload",
-        abort_registry_publication_multipart_upload
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/ListRegistryPublications",
-        list_registry_publications
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/GetRegistryPublication",
-        get_registry_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/CommitRegistryPublication",
-        commit_registry_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/AbortRegistryPublication",
-        abort_registry_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/BeginReleasePublication",
-        begin_release_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/CommitReleasePublication",
-        commit_release_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/RecordReleaseQualification",
-        record_release_qualification
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/PromoteReleasePublication",
-        promote_release_publication
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/GetReleaseReceipt",
-        get_release_receipt
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/PublishReleaseTimestamp",
-        publish_release_timestamp
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.PublishService/AdvanceReleaseChannel",
-        advance_release_channel
-    );
+use crate::service::RpcService;
+
+use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+
+macro_rules! routes {
+    ($macro:ident $(, $arg:expr)*) => {
+        $macro!($($arg,)* {
+            ("RegistryService", "ListRegistries") => list_registries,
+            ("RegistryService", "GetRegistry") => get_registry,
+            ("RegistryService", "GetRegistryMetadata") => get_registry_metadata,
+            ("RegistryService", "PlanUpdateRegistryMetadata") => plan_update_registry_metadata,
+            ("RegistryService", "UpdateRegistryMetadata") => update_registry_metadata,
+            ("RegistryService", "ListReleases") => list_releases,
+            ("RegistryService", "PlanCreateRegistry") => plan_create_registry,
+            ("RegistryService", "CreateRegistry") => apply_create_registry,
+            ("RegistryService", "PlanUpdateRegistry") => plan_update_registry,
+            ("RegistryService", "UpdateRegistry") => apply_update_registry,
+            ("RegistryService", "PlanDeleteRegistry") => plan_delete_registry,
+            ("RegistryService", "DeleteRegistry") => apply_delete_registry,
+            ("OrganizationService", "ListOrganizations") => list_organizations,
+            ("OrganizationService", "GetOrganization") => get_organization,
+            ("OrganizationService", "PlanCreateOrganization") => plan_create_organization,
+            ("OrganizationService", "CreateOrganization") => apply_create_organization,
+            ("OrganizationService", "PlanUpdateOrganization") => plan_update_organization,
+            ("OrganizationService", "UpdateOrganization") => apply_update_organization,
+            ("OrganizationService", "PlanDeleteOrganization") => plan_delete_organization,
+            ("OrganizationService", "DeleteOrganization") => apply_delete_organization,
+            ("SigningKeyService", "ListSigningKeys") => list_signing_keys,
+            ("SigningKeyService", "GetSigningKey") => get_signing_key,
+            ("SigningKeyService", "GetSigningKeyUsage") => get_signing_key_usage,
+            ("SigningKeyService", "PlanEnrollSigningKey") => plan_enroll_signing_key,
+            ("SigningKeyService", "EnrollSigningKey") => apply_enroll_signing_key,
+            ("SigningKeyService", "PlanRotateSigningKey") => plan_rotate_signing_key,
+            ("SigningKeyService", "RotateSigningKey") => apply_rotate_signing_key,
+            ("SigningKeyService", "PlanRetireSigningKey") => plan_retire_signing_key,
+            ("SigningKeyService", "RetireSigningKey") => apply_retire_signing_key,
+            ("SigningKeyService", "PlanSetSigningKeyUsage") => plan_set_signing_key_usage,
+            ("SigningKeyService", "SetSigningKeyUsage") => apply_set_signing_key_usage,
+            ("RegistryMirrorService", "GetRegistryMirror") => get_registry_mirror,
+            ("RegistryMirrorService", "PlanSetRegistryMirror") => plan_set_registry_mirror,
+            ("RegistryMirrorService", "SetRegistryMirror") => set_registry_mirror,
+            ("RegistryMirrorService", "PlanDeleteRegistryMirror") => plan_delete_registry_mirror,
+            ("RegistryMirrorService", "DeleteRegistryMirror") => delete_registry_mirror,
+            ("RegistryMirrorService", "PlanSyncRegistryMirror") => plan_sync_registry_mirror,
+            ("RegistryMirrorService", "SyncRegistryMirror") => sync_registry_mirror,
+            ("ProjectService", "ListProjects") => list_projects,
+            ("ProjectService", "GetProject") => get_project,
+            ("ProjectService", "PlanCreateProject") => plan_create_project,
+            ("ProjectService", "CreateProject") => apply_create_project,
+            ("ProjectService", "PlanDeleteProject") => plan_delete_project,
+            ("ProjectService", "DeleteProject") => apply_delete_project,
+            ("AuditService", "ListAudit") => list_audit,
+            ("InstanceService", "GetInstanceSettings") => get_instance_settings,
+            ("InstanceService", "PlanSetInstanceSettings") => plan_set_instance_settings,
+            ("InstanceService", "SetInstanceSettings") => apply_set_instance_settings,
+            ("InstanceService", "TriggerInstanceMaintenance") => trigger_instance_maintenance,
+            ("InstanceService", "ListInstanceOciRoutes") => list_instance_oci_routes,
+            ("InstanceService", "GetInstanceOciRoute") => get_instance_oci_route,
+            ("InstanceService", "PlanCreateInstanceOciRoute") => plan_create_instance_oci_route,
+            ("InstanceService", "CreateInstanceOciRoute") => create_instance_oci_route,
+            ("InstanceService", "PlanUpdateInstanceOciRoute") => plan_update_instance_oci_route,
+            ("InstanceService", "UpdateInstanceOciRoute") => update_instance_oci_route,
+            ("InstanceService", "PlanDeleteInstanceOciRoute") => plan_delete_instance_oci_route,
+            ("InstanceService", "DeleteInstanceOciRoute") => delete_instance_oci_route,
+            ("InstanceService", "PlanConvertRouteToInstanceOciRoute") => plan_convert_route_to_instance_oci_route,
+            ("InstanceService", "ConvertRouteToInstanceOciRoute") => convert_route_to_instance_oci_route,
+            ("RegistryConfigurationService", "ListChangesets") => list_changesets,
+            ("RegistryConfigurationService", "GetChangeset") => get_changeset,
+            ("IdentityService", "WhoAmI") => who_am_i,
+            ("IdentityService", "ListServiceAccounts") => list_service_accounts,
+            ("IdentityService", "GetServiceAccount") => get_service_account,
+            ("IdentityService", "PlanCreateServiceAccount") => plan_create_service_account,
+            ("IdentityService", "CreateServiceAccount") => apply_create_service_account,
+            ("IdentityService", "PlanUpdateServiceAccount") => plan_update_service_account,
+            ("IdentityService", "UpdateServiceAccount") => apply_update_service_account,
+            ("IdentityService", "PlanDeleteServiceAccount") => plan_delete_service_account,
+            ("IdentityService", "DeleteServiceAccount") => apply_delete_service_account,
+            ("IdentityService", "ListMemberships") => list_memberships,
+            ("IdentityService", "GetMembership") => get_membership,
+            ("IdentityService", "PlanSetMembership") => plan_set_membership,
+            ("IdentityService", "SetMembership") => apply_set_membership,
+            ("IdentityService", "ListInvitations") => list_invitations,
+            ("IdentityService", "GetInvitation") => get_invitation,
+            ("IdentityService", "PlanCreateInvitation") => plan_create_invitation,
+            ("IdentityService", "CreateInvitation") => apply_create_invitation,
+            ("IdentityService", "PlanCancelInvitation") => plan_cancel_invitation,
+            ("IdentityService", "CancelInvitation") => apply_cancel_invitation,
+            ("IdentityService", "AcceptInvitation") => accept_invitation,
+            ("IdentityService", "GetIdentityProvider") => get_identity_provider,
+            ("IdentityService", "PlanSetIdentityProvider") => plan_set_identity_provider,
+            ("IdentityService", "SetIdentityProvider") => apply_set_identity_provider,
+            ("IdentityService", "PlanRemoveIdentityProvider") => plan_remove_identity_provider,
+            ("IdentityService", "RemoveIdentityProvider") => apply_remove_identity_provider,
+            ("IdentityService", "ListOrganizationDomains") => list_organization_domains,
+            ("IdentityService", "GetOrganizationDomain") => get_organization_domain,
+            ("IdentityService", "PlanClaimOrganizationDomain") => plan_claim_organization_domain,
+            ("IdentityService", "ClaimOrganizationDomain") => apply_claim_organization_domain,
+            ("IdentityService", "PlanVerifyOrganizationDomain") => plan_verify_organization_domain,
+            ("IdentityService", "VerifyOrganizationDomain") => apply_verify_organization_domain,
+            ("IdentityService", "PlanReleaseOrganizationDomain") => plan_release_organization_domain,
+            ("IdentityService", "ReleaseOrganizationDomain") => apply_release_organization_domain,
+            ("IdentityService", "PlanIssueAccessToken") => plan_issue_access_token,
+            ("IdentityService", "IssueAccessToken") => apply_issue_access_token,
+            ("IdentityService", "PlanRetireAccessToken") => plan_retire_access_token,
+            ("IdentityService", "RetireAccessToken") => apply_retire_access_token,
+            ("IdentityService", "ListAccessTokens") => list_access_tokens,
+            ("WebhookService", "ListWebhooks") => list_webhooks,
+            ("WebhookService", "PlanCreateWebhook") => plan_create_webhook,
+            ("WebhookService", "CreateWebhook") => apply_create_webhook,
+            ("WebhookService", "PlanDeleteWebhook") => plan_delete_webhook,
+            ("WebhookService", "DeleteWebhook") => apply_delete_webhook,
+            ("PublishService", "UpsertStagedRelease") => upsert_staged_release,
+            ("PublishService", "GetStagedRelease") => get_staged_release,
+            ("PublishService", "ListStagedReleases") => list_staged_releases,
+            ("PublishService", "FinalizeStagedRelease") => finalize_staged_release,
+            ("PublishService", "DiscardStagedRelease") => discard_staged_release,
+            ("PublishService", "BeginRegistryPublication") => begin_registry_publication,
+            ("PublishService", "BeginRegistryPublicationManifest") => begin_registry_publication_manifest,
+            ("PublishService", "AppendRegistryPublicationManifest") => append_registry_publication_manifest,
+            ("PublishService", "SealRegistryPublicationManifest") => seal_registry_publication_manifest,
+            ("PublishService", "BeginRegistryPublicationMultipartUpload") => begin_registry_publication_multipart_upload,
+            ("PublishService", "CompleteRegistryPublicationMultipartUpload") => complete_registry_publication_multipart_upload,
+            ("PublishService", "AbortRegistryPublicationMultipartUpload") => abort_registry_publication_multipart_upload,
+            ("PublishService", "ListRegistryPublications") => list_registry_publications,
+            ("PublishService", "GetRegistryPublication") => get_registry_publication,
+            ("PublishService", "CommitRegistryPublication") => commit_registry_publication,
+            ("PublishService", "AbortRegistryPublication") => abort_registry_publication,
+            ("PublishService", "BeginReleasePublication") => begin_release_publication,
+            ("PublishService", "CommitReleasePublication") => commit_release_publication,
+            ("PublishService", "RecordReleaseQualification") => record_release_qualification,
+            ("PublishService", "PromoteReleasePublication") => promote_release_publication,
+            ("PublishService", "GetReleaseReceipt") => get_release_receipt,
+            ("PublishService", "PublishReleaseTimestamp") => publish_release_timestamp,
+            ("PublishService", "AdvanceReleaseChannel") => advance_release_channel,
+            ("GitService", "GitLog") => git_log,
+            ("GitService", "GitDiff") => git_diff,
+            ("GitService", "ListChangeRequests") => list_change_requests,
+        })
+    };
+}
+
+pub(super) fn is_known(service: &str, method: &str) -> bool {
+    routes!(rpc_known, service, method)
+}
+
+pub(super) fn dispatch(
+    service: &str,
+    method: &str,
+    svc: Arc<RpcService>,
+    auth: Option<String>,
+    body: Bytes,
+) -> Option<RpcFuture> {
+    routes!(rpc_dispatch, service, method, svc, auth, body)
+}
+
+/// Mounts streaming publication upload PUT routes onto `r`.
+pub(super) fn mount_uploads(mut r: axum::Router<super::super::transport::SharedState>) -> axum::Router<super::super::transport::SharedState> {
+    use axum::extract::{Path, Request, State};
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::response::IntoResponse as _;
+    use axum::routing::put;
+    use axum::Json;
+    use super::super::CONNECT_REQUEST_BODY_LIMIT_BYTES;
+    use super::super::transport::{
+        SharedState, auth_header, error_response, from_state, send_bridge,
+    };
+
     r = r.route(
         "/aos.hub.v1.PublishService/UploadObject/{publication_id}/{object_id}",
         put(
@@ -846,14 +356,6 @@ pub(super) fn mount(mut r: Router<SharedState>) -> Router<SharedState> {
                 })
             },
         ),
-    );
-    // GitService
-    r = rpc_route!(r, "/aos.hub.v1.GitService/GitLog", git_log);
-    r = rpc_route!(r, "/aos.hub.v1.GitService/GitDiff", git_diff);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.GitService/ListChangeRequests",
-        list_change_requests
     );
     r
 }

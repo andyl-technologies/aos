@@ -22,9 +22,9 @@ pub(crate) use policy::{
 pub(crate) use shield::ShieldLimits;
 pub(crate) use shield::{OriginClass, OriginShield, Refusal};
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
 mod runtime;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
 pub(crate) use runtime::{cached_response, header_map, proxy, store_response};
 
 /// Provides the same cache/admission ordering for Worker and HTTP fixtures.

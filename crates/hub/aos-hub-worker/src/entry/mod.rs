@@ -420,6 +420,14 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
 
     let hybrid = hybrid_mode(&env)?;
+    #[cfg(not(feature = "do-e2e"))]
+    if hybrid {
+        return Response::error(
+            "HUB_TOPOLOGY=hybrid requires the hybrid Worker bundle, not the worker-only bundle",
+            503,
+        );
+    }
+    #[cfg(feature = "do-e2e")]
     if hybrid && req.url()?.path() == DEPLOYMENT_ID_PATH {
         if !matches!(req.method(), Method::Get | Method::Head) {
             return Response::error("method not allowed", 405);
@@ -504,6 +512,7 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         };
     }
 
+    #[cfg(feature = "do-e2e")]
     if hybrid {
         let ingress_key_wired = env
             .secret("HUB_HYBRID_INGRESS_KEY")
@@ -705,7 +714,13 @@ async fn queue(
 ) -> Result<()> {
     crate::tracinglog::init();
     if hybrid_mode(&env)? {
+        #[cfg(feature = "do-e2e")]
         return crate::direct_upload::verification::consume(&batch, &env).await;
+        #[cfg(not(feature = "do-e2e"))]
+        return Err(worker::Error::RustError(
+            "HUB_TOPOLOGY=hybrid requires the hybrid Worker bundle, not the worker-only bundle"
+                .into(),
+        ));
     }
     #[derive(serde::Deserialize)]
     #[serde(untagged)]

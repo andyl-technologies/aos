@@ -31,6 +31,9 @@ rsa = { workspace = true }
 jwt-rustcrypto = "0.2"
 async-trait = { workspace = true }
 ed25519-dalek = { workspace = true }
+# Decompresses the pre-gzipped embedded console WASM for clients that do not
+# advertise `Accept-Encoding: gzip` (pure-Rust backend, no native zlib dep).
+flate2 = { workspace = true, optional = true }
 # Concurrent read fan-out in the browse render paths (`web::browse`): a registry
 # page's independent per-`registry.id` SQL reads are dispatched together with
 # `future::join*` instead of serially, so the Worker pays one SQL round-trip wave
@@ -83,7 +86,7 @@ full-service = ["aos-hub-db/database"]
 # Embed static browse/console asset bytes into the binary for standalone native
 # servers and local workerd e2e fixtures. Disabled on production Cloudflare
 # Workers where `[assets]` serves `$out/assets/_assets/` at the CDN edge.
-embedded-assets = []
+embedded-assets = ["dep:flate2"]
 # Enable the postgres / mysql sqlx Database backends. sqlite is always compiled
 # in (native); these add the matching sqlx driver and the SqlxBackend enum arm.
 # The native hub re-delegates its own postgres/mysql features to these.

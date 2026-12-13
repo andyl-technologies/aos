@@ -15,6 +15,25 @@ PACKAGE = aos_rust_package(
 )
 
 rust_library(
+    name = "aos_nar_core",
+    crate_name = "aos_nar",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    lint_config = "//tools/bazel/rules:workspace_lints",
+    package = PACKAGE,
+    deps = [
+        "//crates/core/aos-core:aos_core",
+    ] + aos_crates_deps([
+        "anyhow",
+        "base64",
+        "ed25519-dalek",
+        "hex",
+        "sha2",
+        "zeroize",
+    ]),
+)
+
+rust_library(
     name = "aos_nar",
     crate_name = "aos_nar",
     srcs = glob(["src/**/*.rs"]),

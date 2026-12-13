@@ -190,6 +190,34 @@ fn portable_patterns_reject_engine_specific_constructs() {
     ));
     assert!(!portable_pattern_is_valid("([a])\\1", 128));
     assert!(!portable_pattern_is_valid("(?=prefix).*", 128));
+    assert!(!portable_pattern_is_valid("[z-a]", 128));
+    assert!(!portable_pattern_is_valid("a{3,2}", 128));
+    assert!(!portable_pattern_is_valid("(unclosed", 128));
+}
+
+#[test]
+fn portable_pattern_matcher_handles_classes_groups_alternation_and_quantifiers() {
+    let uuid = ValueConstraint::StringPattern {
+        pattern: "[0-9a-f]{8}-[0-9a-f]{4}".into(),
+    };
+    assert!(uuid.admits(&serde_json::json!("0123abcd-45ef")));
+    assert!(!uuid.admits(&serde_json::json!("0123abcd-45ef0")));
+    assert!(!uuid.admits(&serde_json::json!("0123abcd-45e")));
+
+    let disk = ValueConstraint::StringPattern {
+        pattern: "/dev/disk/by-id/[A-Za-z0-9._:+-]+".into(),
+    };
+    assert!(disk.admits(&serde_json::json!("/dev/disk/by-id/nvme-eui.001+a:b_c")));
+    assert!(!disk.admits(&serde_json::json!("/dev/disk/by-id/")));
+
+    let alt = ValueConstraint::StringPattern {
+        pattern: "(alpha|beta)\\.[0-9]{1,3}(-[^0-9]+)?".into(),
+    };
+    assert!(alt.admits(&serde_json::json!("alpha.7")));
+    assert!(alt.admits(&serde_json::json!("beta.42-rc")));
+    assert!(!alt.admits(&serde_json::json!("alphaX7")));
+    assert!(!alt.admits(&serde_json::json!("beta.42-1")));
+    assert!(!alt.admits(&serde_json::json!("gamma.1")));
 }
 
 #[test]

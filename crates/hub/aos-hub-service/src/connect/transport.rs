@@ -189,66 +189,118 @@ pub(super) fn validate_connect_headers(headers: &HeaderMap) -> Result<(), Respon
     Ok(())
 }
 
-/// Drive one unary Connect-JSON call: decode → invoke `call` → encode.
-///
-/// `call` receives the shared service, the owned `Authorization` header, and the
-/// decoded request, and returns the service result. Success encodes as a JSON
-/// `200`; an [`RpcError`] encodes as the Connect error envelope.
-pub(super) async fn unary<Req, Resp, F, Fut>(
-    svc: Arc<RpcService>,
-    headers: HeaderMap,
-    body: Bytes,
-    call: F,
-) -> Response
-where
-    Req: DeserializeOwned + 'static,
-    Resp: Serialize + 'static,
-    F: FnOnce(Arc<RpcService>, Option<String>, Req) -> Fut,
-    Fut: std::future::Future<Output = Result<Resp, RpcError>>,
-{
-    if let Err(response) = validate_connect_headers(&headers) {
-        return response;
-    }
-    let auth = auth_header(&headers);
-    let req: Req = match decode_request(&body) {
-        Ok(req) => req,
-        Err(err) => return error_response(&err),
-    };
-    match call(svc, auth, req).await {
-        Ok(resp) => (
-            [
-                (header::CACHE_CONTROL, "no-store"),
-                (header::PRAGMA, "no-cache"),
-                (header::REFERRER_POLICY, "no-referrer"),
-            ],
-            Json(resp),
-        )
-            .into_response(),
+/// Encodes a serialized Connect-JSON success body with standard no-store headers.
+#[inline(never)]
+pub(super) fn json_ok_response(bytes: Vec<u8>) -> Response {
+    (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::PRAGMA, "no-cache"),
+            (header::REFERRER_POLICY, "no-referrer"),
+        ],
+        bytes,
+    )
+        .into_response()
+}
+
+/// Encodes a typed unary Connect-JSON service result into an HTTP response.
+pub(super) fn encode_unary_result<Resp: Serialize>(result: Result<Resp, RpcError>) -> Response {
+    match result {
+        Ok(resp) => match serde_json::to_vec(&resp) {
+            Ok(bytes) => json_ok_response(bytes),
+            Err(err) => {
+                tracing::error!(error = %err, "failed to encode Connect response");
+                error_response(&RpcError::Internal)
+            }
+        },
         Err(err) => error_response(&err),
     }
 }
 
-/// Registers one unary Connect-JSON POST route delegating to a same-named [`RpcService`] method.
-macro_rules! rpc_route {
-    ($router:expr, $path:expr, $method:ident) => {
-        $router.route(
-            $path,
-            axum::routing::post(
-                |axum::extract::State(state): axum::extract::State<
-                    $crate::connect::transport::SharedState,
-                >,
-                 headers: axum::http::HeaderMap,
-                 body: axum::body::Bytes| {
-                    let svc = $crate::connect::transport::from_state(state);
-                    $crate::connect::transport::send_bridge($crate::connect::transport::unary(
-                        svc,
-                        headers,
-                        body,
-                        |svc, auth, req| async move { svc.$method(auth.as_deref(), req).await },
-                    ))
-                },
-            ),
-        )
+/// Boxed unary Connect-JSON response future, keeping the dispatcher stack frame small.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type RpcFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Response> + Send + 'static>>;
+/// See the native definition (`?Send` on single-threaded wasm32; wrapped via [`send_bridge`]).
+#[cfg(target_arch = "wasm32")]
+pub(super) type RpcFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Response> + 'static>>;
+
+/// Trait alias for unary service futures (`Send` on native, `?Send` on wasm32).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) trait RpcCallFuture<Resp>:
+    std::future::Future<Output = Result<Resp, RpcError>> + Send + 'static
+{
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<Resp, T> RpcCallFuture<Resp> for T where
+    T: std::future::Future<Output = Result<Resp, RpcError>> + Send + 'static
+{
+}
+
+/// See the native definition (`?Send` on single-threaded wasm32).
+#[cfg(target_arch = "wasm32")]
+pub(super) trait RpcCallFuture<Resp>:
+    std::future::Future<Output = Result<Resp, RpcError>> + 'static
+{
+}
+#[cfg(target_arch = "wasm32")]
+impl<Resp, T> RpcCallFuture<Resp> for T where
+    T: std::future::Future<Output = Result<Resp, RpcError>> + 'static
+{
+}
+
+/// Dispatches one validated unary Connect-JSON call (`decode -> invoke -> encode`).
+///
+/// Header validation and bearer extraction happen once in the shared Connect
+/// dispatcher before invoking this helper, eliminating per-method Axum handler
+/// and extractor monomorphization.
+pub(super) fn dispatch_unary<Req, Resp, F, Fut>(
+    svc: Arc<RpcService>,
+    auth: Option<String>,
+    body: Bytes,
+    call: F,
+) -> RpcFuture
+where
+    Req: DeserializeOwned + 'static,
+    Resp: Serialize + 'static,
+    F: FnOnce(Arc<RpcService>, Option<String>, Req) -> Fut,
+    Fut: RpcCallFuture<Resp>,
+{
+    let req: Req = match decode_request(&body) {
+        Ok(req) => req,
+        Err(err) => {
+            let resp = error_response(&err);
+            return Box::pin(async move { resp });
+        }
+    };
+    let fut = call(svc, auth, req);
+    Box::pin(async move { encode_unary_result(fut.await) })
+}
+
+/// Evaluates one `match` arm table mapping `("Service", "Method")` to [`RpcService`] methods.
+macro_rules! rpc_dispatch {
+    ($service:expr, $method:expr, $svc:expr, $auth:expr, $body:expr, { $( ($svc_name:literal, $rpc_name:literal) => $fn_name:ident ),* $(,)? }) => {
+        match ($service, $method) {
+            $(
+                ($svc_name, $rpc_name) => Some($crate::connect::transport::dispatch_unary(
+                    $svc,
+                    $auth,
+                    $body,
+                    |svc, auth, req| async move { svc.$fn_name(auth.as_deref(), req).await },
+                )),
+            )*
+            _ => None,
+        }
+    };
+}
+
+/// Checks whether `("Service", "Method")` is present in a group's RPC dispatch table.
+macro_rules! rpc_known {
+    ($service:expr, $method:expr, { $( ($svc_name:literal, $rpc_name:literal) => $fn_name:ident ),* $(,)? }) => {
+        matches!(($service, $method), $( ($svc_name, $rpc_name) )|*)
     };
 }
 
@@ -264,4 +316,5 @@ pub(super) async fn protected_direct_upload_required(headers: HeaderMap) -> Resp
     ))
 }
 
-pub(super) use rpc_route;
+pub(super) use rpc_dispatch;
+pub(super) use rpc_known;

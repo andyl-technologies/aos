@@ -131,7 +131,13 @@ mod worker_jobs;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod cache_rescan;
 
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod control_receipt;
 
@@ -149,12 +155,18 @@ mod bridge_dispatch;
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod maintenance;
 
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 pub(crate) mod binding_custody;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(test, all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e"))))]
 pub(crate) mod upload_gate;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod bridge;
 #[cfg(target_arch = "wasm32")]
 pub mod consoleports;
@@ -163,15 +175,30 @@ pub mod consoleports;
 mod coordinator_protocol;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod coordinatorobj;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
 pub(crate) mod direct_digest;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_guard;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod direct_upload;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 pub use direct_upload::HybridDirectUpload;
 #[cfg(all(target_arch = "wasm32", feature = "do-e2e"))]
 mod e2e_surface;
@@ -182,7 +209,7 @@ pub mod edgeratelimit;
 mod frozen_surface_access;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod handlers;
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(target_arch = "wasm32", any(not(feature = "worker-only"), feature = "do-e2e")))]
 mod hybrid;
 
 #[cfg(any(test, target_arch = "wasm32"))]
@@ -191,13 +218,28 @@ mod runtime_gate;
 
 #[cfg(target_arch = "wasm32")]
 mod digest;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod documentation_projection;
 
-#[cfg(target_arch = "wasm32")]
+#[cfg(all(
+    target_arch = "wasm32",
+    any(not(feature = "worker-only"), feature = "do-e2e")
+))]
 pub mod hybrid_binding;
-#[cfg(any(test, target_arch = "wasm32"))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod hybrid_frozen_cleanup;
 #[cfg(target_arch = "wasm32")]
@@ -207,10 +249,22 @@ pub mod hybrid_object;
 mod hybrid_object_state;
 #[cfg(all(target_arch = "wasm32", feature = "worker-only"))]
 pub mod indexer;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod tree_projection;
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(
+    test,
+    all(
+        target_arch = "wasm32",
+        any(not(feature = "worker-only"), feature = "do-e2e")
+    )
+))]
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 mod validated_cache;
 // Pure (no `worker`/wasm dependency) DO-SQLite placeholder translation, so it
