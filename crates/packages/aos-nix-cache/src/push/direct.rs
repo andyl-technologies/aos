@@ -4,10 +4,9 @@
 //! exact provider objects; Native receives authenticated parsed projections
 //! from storage workers, rather than raw narinfo batches from this client.
 
-use std::io::Write as _;
 use std::time::Duration;
 
-use anyhow::{Context as _, Result};
+use anyhow::Result;
 use aos_hub_api::direct_upload::{
     DirectCapabilitiesTarget, DirectDependencyPhase, DirectUploadTarget,
 };
@@ -16,9 +15,9 @@ use aos_nar::info as narinfo;
 use aos_nix::PathInfo;
 use aos_transfer::direct_upload::AdmittedSource;
 use futures::stream::{StreamExt as _, TryStreamExt as _};
-use sha2::{Digest as _, Sha256};
 
 use super::build_narinfo;
+use crate::backend::spool_bytes_blocking;
 use crate::compress::{compression_ext, streaming_compress_to_file};
 use crate::progress::CacheReporter;
 
@@ -112,13 +111,6 @@ async fn metadata_source(bytes: &[u8], part_size: u64) -> Result<AdmittedSource>
         bytes.len() <= 1024 * 1024,
         "direct cache metadata exceeds its bound"
     );
-    let mut file = tempfile::tempfile().context("creating direct cache metadata snapshot")?;
-    file.write_all(bytes)?;
-    Ok(AdmittedSource::admit(
-        file,
-        bytes.len() as u64,
-        &hex::encode(Sha256::digest(bytes)),
-        part_size,
-    )
-    .await?)
+    let spooled = spool_bytes_blocking(bytes.to_vec(), "direct cache metadata snapshot").await?;
+    Ok(AdmittedSource::admit(spooled.file, spooled.size, &spooled.sha256, part_size).await?)
 }

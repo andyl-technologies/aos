@@ -17,11 +17,12 @@ use aos_transfer::protocol::conditional::content_version;
 use aos_transfer::{TransferEngine, TransferRequest};
 
 use super::conditional::{
-    outcome_with_reported_versions, read_small_object, send_conditional_put, validate_relative_path,
+    classify_head_batch_missing, outcome_with_reported_versions, read_small_object,
+    send_conditional_put, validate_relative_path,
 };
 use super::{
     CacheBackend, ConditionalOutcome, Expectation, ObjectVersion, TransferOptions,
-    add_static_metadata_headers,
+    add_static_metadata_headers, create_named_spool_blocking, named_spool_identity_blocking,
 };
 
 /// SFTP cache backend.
@@ -96,17 +97,15 @@ impl CacheBackend for SftpBackend {
         if self.engine.head(&url).await?.status == 404 {
             return Ok(None);
         }
-        let snapshot = tempfile::NamedTempFile::new()?;
+        let snapshot = create_named_spool_blocking("SFTP identity snapshot").await?;
         self.engine
             .execute(TransferRequest::get_to_file(
                 &url,
                 snapshot.path().to_path_buf(),
             ))
             .await?;
-        let (byte_size, sha256) = crate::upload_resume::source_identity(
-            &aos_transfer::MultipartSource::File(snapshot.path().to_path_buf()),
-        )?;
-        Ok(Some(super::StaticFileIdentity { byte_size, sha256 }))
+        let identity = named_spool_identity_blocking(snapshot).await?;
+        Ok(Some(identity))
     }
 
     async fn put_static_file(
@@ -118,6 +117,7 @@ impl CacheBackend for SftpBackend {
         content_disposition: Option<&str>,
         sha256: Option<&str>,
     ) -> Result<()> {
+        validate_relative_path(relative_path)?;
         let url = self.remote_url(relative_path);
         let mut req = TransferRequest::put_file(&url, source.to_path_buf());
         add_static_metadata_headers(
@@ -201,6 +201,7 @@ impl CacheBackend for SftpBackend {
     }
 
     async fn get_nar(&self, path: &str) -> Result<Vec<u8>> {
+        validate_relative_path(path)?;
         let url = self.remote_url(path);
         let result = self
             .engine
@@ -227,15 +228,7 @@ impl CacheBackend for SftpBackend {
         let urls: Vec<String> = store_hashes.iter().map(|h| self.narinfo_url(h)).collect();
         let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
         let results = self.engine.head_batch(&url_refs).await;
-
-        let mut missing = Vec::new();
-        for (i, result) in results.into_iter().enumerate() {
-            let head = result.with_context(|| format!("SFTP stat {}", urls[i]))?;
-            if head.status == 404 {
-                missing.push(store_hashes[i].to_string());
-            }
-        }
-        Ok(missing)
+        classify_head_batch_missing("SFTP stat", store_hashes, &urls, results)
     }
 
     async fn ensure_cache_info(&self, store_dir: &str) -> Result<()> {
@@ -273,5 +266,50 @@ impl CacheBackend for SftpBackend {
 
     fn transfer_options(&self) -> TransferOptions {
         self.transfer.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_transfer::TransferEngineConfig;
+
+    fn test_backend() -> SftpBackend {
+        let engine = Arc::new(TransferEngine::new(TransferEngineConfig::default()));
+        SftpBackend::new(
+            "sftp://user@example.invalid/srv/cache",
+            "/srv/cache",
+            engine,
+        )
+    }
+
+    #[tokio::test]
+    async fn put_static_file_and_get_nar_reject_path_traversal() {
+        let backend = test_backend();
+        let dummy_source = std::path::Path::new("unused-local-source");
+
+        for invalid in [
+            "",
+            "/etc/passwd",
+            "../escape",
+            "nar/../../escape",
+            "nar/./file",
+            "nar//file",
+            "nul\0byte",
+        ] {
+            let put_err = backend
+                .put_static_file(invalid, dummy_source, None, None, None, None)
+                .await;
+            assert!(
+                put_err.is_err(),
+                "put_static_file must reject invalid path {invalid:?}"
+            );
+
+            let get_err = backend.get_nar(invalid).await;
+            assert!(
+                get_err.is_err(),
+                "get_nar must reject invalid path {invalid:?}"
+            );
+        }
     }
 }

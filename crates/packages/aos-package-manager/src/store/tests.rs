@@ -1,5 +1,7 @@
 //! Unit tests for local package store staging, caching, and metadata verification.
 
+use std::os::unix::fs::PermissionsExt as _;
+
 use super::*;
 use tempfile::TempDir;
 

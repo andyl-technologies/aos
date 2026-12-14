@@ -79,7 +79,7 @@ struct InstalledPackageRef {
 /// loaded, if `package` is neither installed nor in any registry, or if a
 /// live `nix-store` reference query fails.
 pub async fn depends(config: &ApmConfig, package: &str, printer: &Printer) -> Result<()> {
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     crate::query::warn_unsynced_scope(config, printer);
     let profile = Profile::open_readonly(config.scope);
     let installed = meta::list_meta(&profile)?;
@@ -162,7 +162,7 @@ pub async fn depends(config: &ApmConfig, package: &str, printer: &Printer) -> Re
 /// Returns an error if registry caches or profile metadata cannot be
 /// loaded, or if `package` is neither installed nor in any registry.
 pub async fn rdepends(config: &ApmConfig, package: &str, printer: &Printer) -> Result<()> {
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     crate::query::warn_unsynced_scope(config, printer);
 
     let profile = Profile::open_readonly(config.scope);
@@ -277,7 +277,7 @@ pub async fn rdepends(config: &ApmConfig, package: &str, printer: &Printer) -> R
 /// Returns an error if registry caches or profile metadata cannot be
 /// loaded, or if `package` is neither installed nor in any registry.
 pub async fn policy(config: &ApmConfig, package: &str, printer: &Printer) -> Result<()> {
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     crate::query::warn_unsynced_scope(config, printer);
 
     // Check installed version.
@@ -408,9 +408,8 @@ pub async fn files(config: &ApmConfig, package: &str, printer: &Printer) -> Resu
 
 // Internal helpers
 
-
-mod tree;
 #[cfg(test)]
 mod tests;
+mod tree;
 
 use tree::*;

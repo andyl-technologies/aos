@@ -52,7 +52,7 @@ pub async fn search(
     registry_filter: Option<&str>,
     printer: &Printer,
 ) -> Result<()> {
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     warn_unsynced_scope(config, printer);
 
     if installed_only {
@@ -72,9 +72,10 @@ pub async fn search(
 
     for reg in registries.registries() {
         if let Some(filter) = registry_filter
-            && reg.config.name != filter {
-                continue;
-            }
+            && reg.config.name != filter
+        {
+            continue;
+        }
 
         let matches = reg.search(pattern, names_only);
 
@@ -140,9 +141,10 @@ async fn search_installed(
             continue;
         };
         if let Some(filter) = registry_filter
-            && apm.registry != filter {
-                continue;
-            }
+            && apm.registry != filter
+        {
+            continue;
+        }
 
         let description = installed_description(registries, &apm.registry, &meta.store_path);
         let name_match = apm.name.to_lowercase().contains(&pattern_lower);
@@ -220,16 +222,17 @@ pub async fn show(
     registry_filter: Option<&str>,
     printer: &Printer,
 ) -> Result<()> {
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     warn_unsynced_scope(config, printer);
     let profile = Profile::open_readonly(config.scope);
     let meta_list = list_meta(&profile)?;
 
     if let Some(filter) = registry_filter {
         if let Some(reg) = registries.get_registry(filter)
-            && let Some(meta) = reg.get(package) {
-                return show_registry_package(config, reg, meta, &meta_list, printer);
-            }
+            && let Some(meta) = reg.get(package)
+        {
+            return show_registry_package(config, reg, meta, &meta_list, printer);
+        }
 
         if let Some(installed) = find_installed_package(&meta_list, package, Some(filter)) {
             return show_installed_unavailable(installed, &meta_list, config.scope, printer).await;
@@ -342,28 +345,27 @@ fn show_registry_package(
         if is_installed
             && let Some((sysroot_refs, _sys_name, _sys_version)) =
                 sysroot_lock::get_sysroot_references(config)?
-            {
-                let lookup = sysroot_lock::build_registry_lookup(config)?;
-                let pkg_refs: Vec<String> = meta
-                    .references
-                    .iter()
-                    .cloned()
-                    .chain(std::iter::once(
-                        store_path_hash(&meta.store_path).to_string(),
-                    ))
-                    .collect();
-                let violations =
-                    sysroot_lock::check_sysroot_lock(&sysroot_refs, &pkg_refs, &lookup);
-                if !violations.is_empty() {
-                    printer.kv("Sysroot-lock violations", "");
-                    for v in &violations {
-                        printer.plain(&format!(
-                            "  {:<16} sysroot: {:<12}  installed: {}",
-                            v.name, v.sysroot_version, v.package_version,
-                        ));
-                    }
+        {
+            let lookup = sysroot_lock::build_registry_lookup(config)?;
+            let pkg_refs: Vec<String> = meta
+                .references
+                .iter()
+                .cloned()
+                .chain(std::iter::once(
+                    store_path_hash(&meta.store_path).to_string(),
+                ))
+                .collect();
+            let violations = sysroot_lock::check_sysroot_lock(&sysroot_refs, &pkg_refs, &lookup);
+            if !violations.is_empty() {
+                printer.kv("Sysroot-lock violations", "");
+                for v in &violations {
+                    printer.plain(&format!(
+                        "  {:<16} sysroot: {:<12}  installed: {}",
+                        v.name, v.sysroot_version, v.package_version,
+                    ));
                 }
             }
+        }
     }
 
     Ok(())
@@ -529,18 +531,15 @@ fn find_installed_package<'a>(
         let Some(apm) = meta.apm.as_ref() else {
             return false;
         };
-        apm.name == package
-            && registry_filter.is_none_or(|filter| apm.registry == filter)
+        apm.name == package && registry_filter.is_none_or(|filter| apm.registry == filter)
     })
 }
 
 // List
 
-
 mod list;
 #[cfg(test)]
 mod tests;
 
-pub use list::{format_size, list, orphans, resolve_dependency_names};
 pub(crate) use list::warn_unsynced_scope;
-use list::load_registries;
+pub use list::{format_size, list, orphans, resolve_dependency_names};

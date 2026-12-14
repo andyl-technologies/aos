@@ -1,5 +1,7 @@
 //! Actual old-server discovery and legacy-body credential confinement.
 
+use std::io::Write as _;
+
 use super::*;
 use crate::backend::{AuthOptions, CacheBackend};
 use aos_transfer::{Credential, TransferEngine, TransferEngineConfig, TransferRequest};

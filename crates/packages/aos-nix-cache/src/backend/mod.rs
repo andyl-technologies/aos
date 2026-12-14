@@ -25,6 +25,7 @@ mod fs_resume;
 pub mod http;
 pub mod s3;
 pub mod sftp;
+mod spool;
 mod streaming;
 mod traits;
 
@@ -33,6 +34,10 @@ use anyhow::Result;
 pub use auth::{AuthOptions, TransferOptions, transfer_engine_config};
 pub use conditional::{
     ConditionalOutcome, ConditionalWriteUnsupported, Expectation, ObjectVersion,
+};
+pub(crate) use spool::{
+    create_named_spool_blocking, named_spool_identity_blocking, spool_bytes_blocking,
+    spool_named_blocking,
 };
 pub use streaming::{IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL};
 pub(crate) use streaming::{StreamingSha256Sink, add_static_metadata_headers};

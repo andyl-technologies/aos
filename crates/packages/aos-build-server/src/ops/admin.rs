@@ -1,7 +1,7 @@
 //! Build derivation validation, view garbage collection, and provisioning token
 //! exchange operations.
 
-use std::process::Stdio;
+use std::time::Duration;
 
 use tokio::process::Command;
 
@@ -12,6 +12,18 @@ use crate::evict::{self, EvictionCandidate};
 use crate::routes::AppState;
 
 use super::OpsError;
+
+/// Maximum wall-clock time permitted for a single `nix-store --gc` pass.
+const NIX_GC_TIMEOUT: Duration = Duration::from_secs(3600);
+
+/// Grace period between `SIGTERM` and `SIGKILL` when `nix-store --gc` times out.
+const NIX_GC_KILL_GRACE: Duration = Duration::from_secs(10);
+
+/// Maximum stdout retained from `nix-store --gc --print-freed` (16 MiB).
+const MAX_GC_STDOUT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum stderr retained from `nix-store --gc --print-freed` (256 KiB).
+const MAX_GC_STDERR_BYTES: usize = 256 * 1024;
 
 /// Pre-flight check for single-derivation and closure builds: rejects requests
 /// while draining, rejects empty lists, and confirms every `.drv` is valid in
@@ -121,22 +133,23 @@ pub async fn run_view_gc(
     };
 
     let collected_bytes = if opts.collect && !opts.dry_run {
-        let child = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .arg("--gc")
-            .arg("--print-freed")
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| {
-                tracing::error!(view = %view, %error, "spawning nix-store --gc failed");
-                OpsError::Internal(format!("spawning nix-store --gc: {error}"))
-            })?;
+        let mut command = Command::new("nix-store");
+        command.envs(aos_nix_env()).arg("--gc").arg("--print-freed");
 
-        let output = child.wait_with_output().await.map_err(|error| {
-            tracing::error!(view = %view, %error, "waiting for nix-store --gc failed");
-            OpsError::Internal(format!("waiting for nix-store --gc: {error}"))
-        })?;
+        let limits = aos_proc::CommandLimits::new()
+            .timeout(NIX_GC_TIMEOUT)
+            .kill_grace(NIX_GC_KILL_GRACE)
+            .max_stdout_bytes(MAX_GC_STDOUT_BYTES)
+            .max_stderr_bytes(MAX_GC_STDERR_BYTES)
+            .stdout_policy(aos_proc::CapturePolicy::Truncate)
+            .stderr_policy(aos_proc::CapturePolicy::Truncate);
+
+        let output = aos_proc::run_bounded_async(command, &limits)
+            .await
+            .map_err(|error| {
+                tracing::error!(view = %view, %error, "running nix-store --gc failed");
+                OpsError::Internal(format!("running nix-store --gc: {error}"))
+            })?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -144,6 +157,14 @@ pub async fn run_view_gc(
             return Err(OpsError::Internal(format!(
                 "nix-store --gc failed: {stderr}"
             )));
+        }
+
+        if output.stdout_truncated {
+            tracing::warn!(
+                view = %view,
+                limit = MAX_GC_STDOUT_BYTES,
+                "nix-store --gc stdout exceeded capture cap; freed byte count may be unavailable"
+            );
         }
 
         let stdout = String::from_utf8_lossy(&output.stdout);
