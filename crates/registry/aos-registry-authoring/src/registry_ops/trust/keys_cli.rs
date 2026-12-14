@@ -39,89 +39,142 @@ pub(super) fn generate_roster_key(
     request: &GenerateRosterKeyRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let GenerateRosterKeyRequest {
-        id,
-        add,
-        no_commit,
-        signing_key,
-        signing_key_id,
-        registry,
-    } = *request;
-    validate_roster_key_id(id)?;
-    let registry_name = resolve_registry_name(config, registry)?;
-
+    validate_roster_key_id(request.id)?;
+    let registry_name = resolve_registry_name(config, request.registry)?;
     let keys_dir = config.scope.config_dir().join("keys");
+    let key_path = keys_dir.join(format!("{registry_name}-{}.key", request.id));
 
     if aos_registry_client::dry_run::active() {
-        let key_path = keys_dir.join(format!("{registry_name}-{id}.key"));
-        if key_path.exists() {
-            bail!(
-                "private key file {} already exists (refusing to overwrite an existing key)",
-                key_path.display()
-            );
-        }
-        printer.info(&format!(
-            "Would mint an Ed25519 keypair '{id}' for registry '{registry_name}'"
-        ));
-        printer.kv("Would write private key", &key_path.display().to_string());
-        if add {
-            printer.info(if no_commit {
-                "  --add --no-commit: the key would be appended to keys.toml, uncommitted."
-            } else {
-                "  --add: the key would be appended to keys.toml in a signed commit."
-            });
-        }
-        // The public half is not printed: it does not exist yet, and a real run
-        // mints different key material than any preview could show.
-        printer.info("Dry run: no key was generated and nothing was written.");
-        return Ok(());
+        return preview_generate_roster_key(&registry_name, &key_path, request, printer);
     }
 
-    {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
-        builder
-            .create(&keys_dir)
-            .with_context(|| format!("creating key directory {}", keys_dir.display()))?;
-    }
-
-    let key_path = keys_dir.join(format!("{registry_name}-{id}.key"));
-    let keypair = sshkey::Ed25519Keypair::generate();
-    let pem = keypair.to_openssh_private_key(&format!("{registry_name}-{id}"));
-    {
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt as _;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&key_path).with_context(|| {
-            format!(
-                "creating private key file {} (refusing to overwrite an existing key)",
-                key_path.display(),
-            )
-        })?;
-        std::io::Write::write_all(&mut file, pem.as_bytes())
-            .with_context(|| format!("writing {}", key_path.display()))?;
-    }
-
+    let keypair = mint_and_write_private_key(&keys_dir, &key_path, &registry_name, request.id)?;
     let trust_key = keypair.trust_key_line(&registry_name);
     let key_path_str = key_path.display().to_string();
+    let fingerprint = key_fingerprint(&keypair.public_key_base64());
 
+    let (config_path, configured) =
+        record_generated_key_in_config(config, &registry_name, request.id, &key_path_str, printer)?;
+
+    printer.kv("Key id", request.id);
+    printer.kv("Private key", &key_path_str);
+    printer.kv("Public key", &trust_key);
+    printer.kv("Fingerprint", &fingerprint);
+
+    let committed = if request.add {
+        add_generated_key_to_roster(
+            config,
+            &registry_name,
+            request,
+            &trust_key,
+            &key_path_str,
+            printer,
+        )?
+    } else {
+        false
+    };
+
+    if printer.mode() == OutputMode::Json {
+        printer.json(&serde_json::json!({
+            "action": "keys_generate",
+            "status": "generated",
+            "registry": registry_name,
+            "id": request.id,
+            "private_key": key_path_str,
+            "public_key": trust_key,
+            "fingerprint": fingerprint,
+            "configured": configured,
+            "config": configured.then(|| config_path.to_string_lossy().to_string()),
+            "added": request.add,
+            "committed": committed,
+        }));
+    }
+
+    Ok(())
+}
+
+fn preview_generate_roster_key(
+    registry_name: &str,
+    key_path: &std::path::Path,
+    request: &GenerateRosterKeyRequest<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    if key_path.exists() {
+        bail!(
+            "private key file {} already exists (refusing to overwrite an existing key)",
+            key_path.display()
+        );
+    }
+    printer.info(&format!(
+        "Would mint an Ed25519 keypair '{}' for registry '{registry_name}'",
+        request.id
+    ));
+    printer.kv("Would write private key", &key_path.display().to_string());
+    if request.add {
+        printer.info(if request.no_commit {
+            "  --add --no-commit: the key would be appended to keys.toml, uncommitted."
+        } else {
+            "  --add: the key would be appended to keys.toml in a signed commit."
+        });
+    }
+    // The public half is not printed: it does not exist yet, and a real run
+    // mints different key material than any preview could show.
+    printer.info("Dry run: no key was generated and nothing was written.");
+    Ok(())
+}
+
+fn mint_and_write_private_key(
+    keys_dir: &std::path::Path,
+    key_path: &std::path::Path,
+    registry_name: &str,
+    id: &str,
+) -> Result<sshkey::Ed25519Keypair> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt as _;
+        builder.mode(0o700);
+    }
+    builder
+        .create(keys_dir)
+        .with_context(|| format!("creating key directory {}", keys_dir.display()))?;
+
+    let keypair = sshkey::Ed25519Keypair::generate();
+    let pem = keypair.to_openssh_private_key(&format!("{registry_name}-{id}"));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let mut file = options.open(key_path).with_context(|| {
+        format!(
+            "creating private key file {} (refusing to overwrite an existing key)",
+            key_path.display(),
+        )
+    })?;
+    std::io::Write::write_all(&mut file, pem.as_bytes())
+        .with_context(|| format!("writing {}", key_path.display()))?;
+    Ok(keypair)
+}
+
+fn record_generated_key_in_config(
+    config: &ApmConfig,
+    registry_name: &str,
+    id: &str,
+    key_path_str: &str,
+    printer: &Printer,
+) -> Result<(std::path::PathBuf, bool)> {
     // Record the private key path so `--key-id <id>` resolves.
-    let config_path = config.registry_config_path_for_update(&registry_name);
+    let config_path = config.registry_config_path_for_update(registry_name);
     let configured = config_path.exists();
     if configured {
         state::upsert_signing_key(
             &config_path,
             id,
-            &SigningKeySource::Path(key_path_str.clone()),
+            &SigningKeySource::Path(key_path_str.to_string()),
         )?;
         printer.kv("Config", &config_path.display().to_string());
     } else {
@@ -131,73 +184,51 @@ pub(super) fn generate_roster_key(
             config_path.display(),
         ));
     }
+    Ok((config_path, configured))
+}
 
-    printer.kv("Key id", id);
-    printer.kv("Private key", &key_path_str);
-    printer.kv("Public key", &trust_key);
-    printer.kv(
-        "Fingerprint",
-        &key_fingerprint(&keypair.public_key_base64()),
-    );
-
-    let mut committed = false;
-    if add {
-        let dir = config.scope.registries_path().join(&registry_name);
-        let mut roster = load_committed_roster(&dir)?;
-        if roster.active.is_empty() {
-            bail!(
-                "registry '{registry_name}' has an empty trust roster; seed the first key with \
-                 `apr create {registry_name} --trust-key {trust_key} --key {key_path_str}` instead \
-                 of --add"
-            );
-        }
-        let commit_key = if no_commit {
-            None
-        } else {
-            resolve_roster_commit_key(
-                config,
-                &dir,
-                &registry_name,
-                &roster,
-                signing_key,
-                signing_key_id,
-            )?
-        };
-        add_roster_key(&mut roster, &registry_name, id, &trust_key)?;
-        persist_committed_roster(
+fn add_generated_key_to_roster(
+    config: &ApmConfig,
+    registry_name: &str,
+    request: &GenerateRosterKeyRequest<'_>,
+    trust_key: &str,
+    key_path_str: &str,
+    printer: &Printer,
+) -> Result<bool> {
+    let dir = config.scope.registries_path().join(registry_name);
+    let mut roster = load_committed_roster(&dir)?;
+    if roster.active.is_empty() {
+        bail!(
+            "registry '{registry_name}' has an empty trust roster; seed the first key with \
+             `apr create {registry_name} --trust-key {trust_key} --key {key_path_str}` instead \
+             of --add"
+        );
+    }
+    let commit_key = if request.no_commit {
+        None
+    } else {
+        resolve_roster_commit_key(
+            config,
             &dir,
+            registry_name,
             &roster,
-            no_commit,
-            &format!("registry: add signing key {id}"),
-            commit_key.as_ref().map(|k| k.path()),
-        )?;
-        committed = !no_commit;
-        printer.success(&format!(
-            "Added active signing key '{id}' to registry '{registry_name}'."
-        ));
-    }
-
-    if printer.mode() == OutputMode::Json {
-        printer.json(&serde_json::json!({
-            "action": "keys_generate",
-            "status": "generated",
-            "registry": registry_name,
-            "id": id,
-            "private_key": key_path_str,
-            "public_key": trust_key,
-            "fingerprint": key_fingerprint(&keypair.public_key_base64()),
-            "configured": configured,
-            "config": if configured {
-                Some(config_path.to_string_lossy().to_string())
-            } else {
-                None
-            },
-            "added": add,
-            "committed": committed,
-        }));
-    }
-
-    Ok(())
+            request.signing_key,
+            request.signing_key_id,
+        )?
+    };
+    add_roster_key(&mut roster, registry_name, request.id, trust_key)?;
+    persist_committed_roster(
+        &dir,
+        &roster,
+        request.no_commit,
+        &format!("registry: add signing key {}", request.id),
+        commit_key.as_ref().map(|k| k.path()),
+    )?;
+    printer.success(&format!(
+        "Added active signing key '{}' to registry '{registry_name}'.",
+        request.id
+    ));
+    Ok(!request.no_commit)
 }
 
 /// `apr keys register <id>`

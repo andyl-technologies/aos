@@ -40,6 +40,8 @@
 //!   flattened into the priority list consumers resolve.
 //! - [`store`] — signed realization-graph records carrying exact NAR identity
 //!   and dependency edges for modern package metadata.
+//! - [`url_scheme`] — case-insensitive ASCII URL scheme prefix helpers shared
+//!   across native clients, authoring tools, and the WebAssembly SPA.
 //!
 //! The crate deliberately excludes the surface *transport* (the trait that
 //! fetches loose objects over `file://`/HTTP, or `fetch()` in a browser)
@@ -64,6 +66,7 @@ pub mod store;
 pub mod support;
 pub mod tag;
 pub mod tagobject;
+pub mod url_scheme;
 
 /// Portable registry consumer records and source configuration.
 pub mod consumer;

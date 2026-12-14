@@ -10,6 +10,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use aos_registry_format::url_scheme::{
+    has_url_scheme_prefix, is_http_or_https_url, strip_url_scheme_prefix,
+};
 use aos_transfer::progress::TransferProgress;
 use aos_transfer::{TransferEngine, TransferEngineConfig, TransferRequest};
 use aos_transfer::{TransferEvent, TransferObserver};
@@ -20,11 +23,11 @@ use aos_transfer::{TransferEvent, TransferObserver};
 /// configuration. Passing that surface to the native local transport would
 /// interpret its SHA-256 object IDs using Git's SHA-1 default.
 pub fn uses_static_git_reader(origin: &str) -> bool {
-    let origin = origin.strip_prefix("git+").unwrap_or(origin);
-    if origin.starts_with("http://") || origin.starts_with("https://") {
+    let origin = strip_url_scheme_prefix(origin, "git+").unwrap_or(origin);
+    if is_http_or_https_url(origin) {
         return true;
     }
-    let path = if origin.starts_with("file://") {
+    let path = if has_url_scheme_prefix(origin, "file://") {
         let Ok(url) = url::Url::parse(origin) else {
             return false;
         };
@@ -56,7 +59,7 @@ impl RegistryTransport {
     ///
     /// Returns an error for malformed origins or unsupported URL schemes.
     pub fn new(origin: &str) -> Result<Self> {
-        let origin = origin.strip_prefix("git+").unwrap_or(origin);
+        let origin = strip_url_scheme_prefix(origin, "git+").unwrap_or(origin);
         let mut parsed = if origin.contains("://") {
             url::Url::parse(origin).context("parsing registry origin")?
         } else {

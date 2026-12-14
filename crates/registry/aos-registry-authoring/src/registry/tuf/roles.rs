@@ -1,104 +1,33 @@
-//! Signed catalog generation for registry publication candidates.
+//! Per-role TUF metadata construction, version floors, policy thresholds, and envelope signing.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use aos_registry_client::registry::tuf::*;
 use aos_registry_format::tuf::*;
-use futures_util::FutureExt as _;
 use serde::Serialize;
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::{Path, PathBuf};
-/// Local private key material available for signing TUF metadata.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MetadataSigningKey {
-    /// Key id as named in `tuf/root.json` role specifications.
-    pub key_id: String,
-    /// Path to the OpenSSH private key used for detached signatures.
-    pub key_path: PathBuf,
-    /// Public trust line in `registry:Ed25519:<base64>` form.
-    pub key: String,
-    /// Whether this key belongs to the new root role policy.
-    pub role_key: bool,
+
+use super::signer::{MetadataSigningIdentity, MetadataSigningRequest, RegistryMetadataSigner};
+
+pub(super) struct MetadataContext<'a> {
+    pub(super) registry: &'a str,
+    pub(super) release: &'a semver::Version,
 }
 
-pub mod signer;
-
-pub use signer::{MetadataSigningIdentity, MetadataSigningRequest, RegistryMetadataSigner};
-
-use signer::FileMetadataSigner;
-
-struct MetadataContext<'a> {
-    registry: &'a str,
-    release: &'a semver::Version,
-}
-
-struct PreparedTufMetadata {
-    root: Vec<u8>,
-    targets: Vec<u8>,
-    snapshot: Vec<u8>,
-    timestamp: Vec<u8>,
-}
-
-/// Generate and write release TUF metadata in a registry authoring clone.
-///
-/// The catalog covers every file in the current worktree except `tuf/`.
-/// The caller commits the returned changes before creating the release tag,
-/// so the signed tag covers both the catalog and the generated metadata.
-///
-/// # Errors
-///
-/// Returns an error if existing metadata is malformed, the signing key is
-/// not authorized for every role it must sign, threshold verification fails,
-/// catalog files cannot be read, or metadata files cannot be written.
-pub fn write_release_metadata_worktree(
-    repo_dir: &Path,
-    registry: &str,
-    release: &semver::Version,
-    signing_keys: &[MetadataSigningKey],
-) -> Result<bool> {
-    let mut signer = FileMetadataSigner { keys: signing_keys };
-    // The file adapter performs synchronous signing and cannot yield. Keeping
-    // this wrapper synchronous preserves APR's existing producer API without
-    // starting or nesting an async runtime.
-    let prepared = sign_metadata_with_signer(repo_dir, registry, release, &mut signer, true)
-        .now_or_never()
-        .context("synchronous catalog metadata signer unexpectedly yielded")??;
-    write_tuf_files_sync(&repo_dir.join(TUF_DIR), &prepared)
-}
-
-/// Regenerates catalog metadata over an isolated candidate's current files.
-///
-/// The candidate's `HEAD` may still name its frozen base. The producer hashes
-/// the current worktree, signs all four catalog roles, verifies current and
-/// previous root thresholds, and writes metadata before review digests freeze.
-///
-/// # Errors
-///
-/// Returns an error for invalid or incomplete root authorization, signing or
-/// threshold failures, malformed prior metadata, or unreadable candidate files.
-pub async fn write_release_metadata_worktree_with_signer(
-    repo_dir: &Path,
-    registry: &str,
-    release: &semver::Version,
-    signer: &mut dyn RegistryMetadataSigner,
-) -> Result<bool> {
-    let prepared = sign_metadata_with_signer(repo_dir, registry, release, signer, true).await?;
-    write_tuf_files_async(&repo_dir.join(TUF_DIR), &prepared).await
-}
-
-struct ExistingMetadataHistory {
-    existing_root: Option<Envelope<RootSigned>>,
-    existing_targets: Option<Envelope<TargetsSigned>>,
-    existing_snapshot: Option<Envelope<SnapshotSigned>>,
-    existing_timestamp: Option<Envelope<TimestampSigned>>,
-    published_root: Option<Envelope<RootSigned>>,
-    published_targets: Option<Envelope<TargetsSigned>>,
-    published_snapshot: Option<Envelope<SnapshotSigned>>,
-    published_timestamp: Option<Envelope<TimestampSigned>>,
+pub(super) struct ExistingMetadataHistory {
+    pub(super) existing_root: Option<Envelope<RootSigned>>,
+    pub(super) existing_targets: Option<Envelope<TargetsSigned>>,
+    pub(super) existing_snapshot: Option<Envelope<SnapshotSigned>>,
+    pub(super) existing_timestamp: Option<Envelope<TimestampSigned>>,
+    pub(super) published_root: Option<Envelope<RootSigned>>,
+    pub(super) published_targets: Option<Envelope<TargetsSigned>>,
+    pub(super) published_snapshot: Option<Envelope<SnapshotSigned>>,
+    pub(super) published_timestamp: Option<Envelope<TimestampSigned>>,
 }
 
 impl ExistingMetadataHistory {
-    fn load(repo_dir: &Path, release: &semver::Version) -> Result<Self> {
+    pub(super) fn load(repo_dir: &Path, release: &semver::Version) -> Result<Self> {
         let tuf_dir = repo_dir.join(TUF_DIR);
         let existing_root = read_worktree_envelope::<RootSigned>(&tuf_dir.join("root.json"))?;
         let existing_targets =
@@ -141,72 +70,19 @@ impl ExistingMetadataHistory {
         })
     }
 
-    fn previous_root(&self) -> Option<&Envelope<RootSigned>> {
+    pub(super) fn previous_root(&self) -> Option<&Envelope<RootSigned>> {
         self.published_root.as_ref().or(self.existing_root.as_ref())
     }
 }
 
-struct RoleSigningContext<'a> {
-    history: &'a ExistingMetadataHistory,
-    signing_keys: &'a [MetadataSigningIdentity],
-    metadata: &'a MetadataContext<'a>,
-    now: u64,
+pub(super) struct RoleSigningContext<'a> {
+    pub(super) history: &'a ExistingMetadataHistory,
+    pub(super) signing_keys: &'a [MetadataSigningIdentity],
+    pub(super) metadata: &'a MetadataContext<'a>,
+    pub(super) now: u64,
 }
 
-async fn sign_metadata_with_signer(
-    repo_dir: &Path,
-    registry: &str,
-    release: &semver::Version,
-    signer: &mut dyn RegistryMetadataSigner,
-    current_worktree: bool,
-) -> Result<PreparedTufMetadata> {
-    let signing_keys = signer.signing_identities();
-    if signing_keys.is_empty() {
-        bail!("at least one TUF metadata signing key is required");
-    }
-    if !signing_keys.iter().any(|signer| signer.role_key) {
-        bail!("at least one TUF metadata role key is required");
-    }
-
-    let metadata = MetadataContext { registry, release };
-    let history = ExistingMetadataHistory::load(repo_dir, release)?;
-    let ctx = RoleSigningContext {
-        history: &history,
-        signing_keys: &signing_keys,
-        metadata: &metadata,
-        now: unix_now_secs(),
-    };
-
-    let (root, root_bytes) = sign_and_verify_root(&ctx, signer).await?;
-    let (targets, targets_bytes) =
-        sign_and_verify_targets(repo_dir, current_worktree, &ctx, &root, signer).await?;
-    let (snapshot, snapshot_bytes) = sign_and_verify_snapshot(
-        &ctx,
-        &root,
-        &root_bytes,
-        targets.signed.version,
-        &targets_bytes,
-        signer,
-    )
-    .await?;
-    let timestamp_bytes = sign_and_verify_timestamp(
-        &ctx,
-        &root,
-        snapshot.signed.version,
-        &snapshot_bytes,
-        signer,
-    )
-    .await?;
-
-    Ok(PreparedTufMetadata {
-        root: root_bytes,
-        targets: targets_bytes,
-        snapshot: snapshot_bytes,
-        timestamp: timestamp_bytes,
-    })
-}
-
-async fn sign_and_verify_root(
+pub(super) async fn sign_and_verify_root(
     ctx: &RoleSigningContext<'_>,
     signer: &mut dyn RegistryMetadataSigner,
 ) -> Result<(Envelope<RootSigned>, Vec<u8>)> {
@@ -264,7 +140,7 @@ async fn sign_and_verify_root(
     Ok((root, root_bytes))
 }
 
-async fn sign_and_verify_targets(
+pub(super) async fn sign_and_verify_targets(
     repo_dir: &Path,
     current_worktree: bool,
     ctx: &RoleSigningContext<'_>,
@@ -318,7 +194,7 @@ async fn sign_and_verify_targets(
     Ok((targets, targets_bytes))
 }
 
-async fn sign_and_verify_snapshot(
+pub(super) async fn sign_and_verify_snapshot(
     ctx: &RoleSigningContext<'_>,
     root: &Envelope<RootSigned>,
     root_bytes: &[u8],
@@ -374,7 +250,7 @@ async fn sign_and_verify_snapshot(
     Ok((snapshot, snapshot_bytes))
 }
 
-async fn sign_and_verify_timestamp(
+pub(super) async fn sign_and_verify_timestamp(
     ctx: &RoleSigningContext<'_>,
     root: &Envelope<RootSigned>,
     snapshot_version: u64,
@@ -417,28 +293,6 @@ async fn sign_and_verify_timestamp(
     )?;
 
     envelope_bytes(&timestamp)
-}
-
-fn write_tuf_files_sync(tuf_dir: &Path, prepared: &PreparedTufMetadata) -> Result<bool> {
-    fs::create_dir_all(tuf_dir).with_context(|| format!("creating {}", tuf_dir.display()))?;
-    let mut changed = false;
-    changed |= write_if_changed(&tuf_dir.join("root.json"), &prepared.root)?;
-    changed |= write_if_changed(&tuf_dir.join("targets.json"), &prepared.targets)?;
-    changed |= write_if_changed(&tuf_dir.join("snapshot.json"), &prepared.snapshot)?;
-    changed |= write_if_changed(&tuf_dir.join("timestamp.json"), &prepared.timestamp)?;
-    Ok(changed)
-}
-
-async fn write_tuf_files_async(tuf_dir: &Path, prepared: &PreparedTufMetadata) -> Result<bool> {
-    tokio::fs::create_dir_all(tuf_dir)
-        .await
-        .with_context(|| format!("creating {}", tuf_dir.display()))?;
-    let mut changed = false;
-    changed |= write_if_changed_async(&tuf_dir.join("root.json"), &prepared.root).await?;
-    changed |= write_if_changed_async(&tuf_dir.join("targets.json"), &prepared.targets).await?;
-    changed |= write_if_changed_async(&tuf_dir.join("snapshot.json"), &prepared.snapshot).await?;
-    changed |= write_if_changed_async(&tuf_dir.join("timestamp.json"), &prepared.timestamp).await?;
-    Ok(changed)
 }
 
 fn next_version(previous: Option<u64>) -> u64 {
@@ -602,31 +456,3 @@ fn metadata_signing_request<T: Serialize>(
         payload: payload.to_vec(),
     })
 }
-
-const MAX_TUF_METADATA_BYTES: usize = 4 * 1024 * 1024;
-
-fn write_if_changed(path: &Path, bytes: &[u8]) -> Result<bool> {
-    if let Some(existing) = aos_fs::read_regular_optional(
-        path,
-        aos_fs::RegularReadOptions::nofollow(MAX_TUF_METADATA_BYTES),
-    )
-    .with_context(|| format!("reading {}", path.display()))?
-        && existing == bytes
-    {
-        return Ok(false);
-    }
-    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
-        .with_context(|| format!("writing {}", path.display()))?;
-    Ok(true)
-}
-
-async fn write_if_changed_async(path: &Path, bytes: &[u8]) -> Result<bool> {
-    let target = path.to_path_buf();
-    let payload = bytes.to_vec();
-    tokio::task::spawn_blocking(move || write_if_changed(&target, &payload))
-        .await
-        .context("joining TUF metadata write task")?
-}
-
-#[cfg(test)]
-mod tests;

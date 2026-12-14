@@ -1,26 +1,22 @@
 //! Hub publication admission, stage coordination, bounded class uploads, and commit.
 
+mod objects;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{HubClient, hub_rpc as HubTopologyMethod, hub_types};
-use aos_transfer::retry::{RetryConfig, compute_retry_delay};
-use aos_transfer::{TransferEngine, TransferEngineConfig};
-use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
 
 use super::direct_upload;
 use super::inventory::{
     pinned_publication_from_root, publication_from_root, publication_manifest_request,
-    snapshot_publication_object,
 };
 use super::manifest_chunking::{begin_registry_publication_chunked, bind_publication_parent};
-use super::multipart::upload_publication_multipart;
-use super::{
-    MAX_PUBLICATION_PART_BYTES, PublicationAccess, publication_client,
-    publication_objects_in_upload_order,
-};
+use super::{PublicationAccess, publication_client, publication_objects_in_upload_order};
+
+use objects::upload_publication_object_class;
 
 pub(super) struct PublicationUploadRequest<'a> {
     pub access: &'a PublicationAccess,
@@ -433,234 +429,4 @@ async fn verify_prepared_publication(
         );
     }
     Ok(result)
-}
-
-/// Uploads one publication class with bounded request concurrency.
-async fn upload_publication_object_class<'objects>(
-    access: &PublicationAccess,
-    publication_id: &str,
-    root: &std::os::fd::OwnedFd,
-    inputs: &[hub_types::RegistryPublicationObjectInput],
-    objects: &[&'objects hub_types::RegistryPublicationObject],
-    printer: &Printer,
-    label: &str,
-) -> Result<()> {
-    const CONCURRENT_IMMUTABLE_UPLOADS: usize = 32;
-    const SNAPSHOT_PERMIT_BYTES: u64 = 1024 * 1024;
-    // Cloudflare Durable Objects have a 128 MiB isolate limit. A request body
-    // exists in both the Worker stream and the verified Rust buffer while R2
-    // accepts it, so bounding client-side snapshots to 32 MiB leaves room for
-    // the router, database transport, and provider SDK. Request count is also
-    // bounded independently: even tiny uploads retain a Wasm request context
-    // until R2 and the publication coordinator confirm the write. The keyed
-    // publication-object lookup keeps each remote-SQL response constant-sized;
-    // near-limit objects naturally serialize through the byte budget.
-    const SNAPSHOT_BUDGET_PERMITS: u32 = 32;
-    // Each multipart object sends one part at a time, so its Hub-side body is
-    // one part. Four lanes keep the accounted bytes within the snapshot budget
-    // while hiding most of the per-part request latency.
-    const CONCURRENT_MULTIPART_UPLOADS: usize = 4;
-
-    let snapshot_budget = std::sync::Arc::new(tokio::sync::Semaphore::new(
-        SNAPSHOT_BUDGET_PERMITS as usize,
-    ));
-    let multipart_budget =
-        std::sync::Arc::new(tokio::sync::Semaphore::new(CONCURRENT_MULTIPART_UPLOADS));
-    let total_bytes =
-        objects
-            .iter()
-            .filter(|object| !object.verified)
-            .try_fold(0_u64, |total, object| {
-                let size = u64::try_from(object.byte_size)
-                    .context("Hub publication response returned a negative object size")?;
-                total
-                    .checked_add(size)
-                    .context("publication byte total overflow")
-            })?;
-    let progress = printer.transfer(label, total_bytes);
-    let transfer_manager =
-        std::sync::Arc::new(TransferEngine::new(TransferEngineConfig::default()));
-    // The first pointer upload opens the durable pointer phase and each
-    // placement's pointer advance, so it runs alone. Later pointers refresh
-    // the same publication lease and write independent per-object evidence;
-    // watermarks move only at commit, which re-verifies every object. Each
-    // pointer request costs many sequential Hub database round trips, so a
-    // few concurrent requests hide that latency without crowding the Hub.
-    const CONCURRENT_POINTER_UPLOADS: usize = 8;
-    let pointers = objects
-        .iter()
-        .any(|object| object.kind == "mutable_pointer");
-    let request_concurrency = if pointers {
-        CONCURRENT_POINTER_UPLOADS
-    } else {
-        CONCURRENT_IMMUTABLE_UPLOADS
-    };
-    let leading = if pointers {
-        objects.iter().position(|object| !object.verified)
-    } else {
-        None
-    };
-
-    let inputs = inputs
-        .iter()
-        .map(|input| (input.path.as_str(), input))
-        .collect::<BTreeMap<_, _>>();
-    // The named lifetime keeps each upload future tied to the objects slice
-    // rather than making the closure higher-ranked over its argument.
-    let upload_one = |object: &'objects hub_types::RegistryPublicationObject| {
-        let declared = inputs.get(object.path.as_str()).copied();
-        let snapshot_budget = std::sync::Arc::clone(&snapshot_budget);
-        let multipart_budget = std::sync::Arc::clone(&multipart_budget);
-        let progress = &progress;
-        let transfer_manager = std::sync::Arc::clone(&transfer_manager);
-        async move {
-            let declared =
-                declared.context("Hub publication response introduced an undeclared path")?;
-            anyhow::ensure!(
-                declared.sha256 == object.sha256
-                    && declared.byte_size == object.byte_size
-                    && declared.kind == object.kind
-                    && declared.media_type == object.media_type,
-                "Hub publication response changed the identity of {}",
-                object.path
-            );
-            if object.verified {
-                return Ok(());
-            }
-
-            let byte_size = u64::try_from(object.byte_size)
-                .context("Hub publication response returned a negative object size")?;
-            // Multipart snapshots remain on disk. Reserve the one part body a
-            // multipart object has in flight at the Hub; its parts are
-            // sequential, and the client-side transport copy is local memory.
-            let resident_bytes = if object.upload_url.is_empty() {
-                byte_size.min(MAX_PUBLICATION_PART_BYTES)
-            } else {
-                byte_size
-            };
-            let snapshot_permits = u32::try_from(
-                resident_bytes
-                    .div_ceil(SNAPSHOT_PERMIT_BYTES)
-                    .max(1)
-                    .min(u64::from(SNAPSHOT_BUDGET_PERMITS)),
-            )
-            .context("publication snapshot permit count overflowed")?;
-            // Hold the permit across snapshotting and upload so active request
-            // buffers remain within the aggregate byte budget.
-            let _snapshot_permit = snapshot_budget
-                .acquire_many_owned(snapshot_permits)
-                .await
-                .context("publication snapshot budget closed unexpectedly")?;
-            // Bound independent multipart objects as well as their buffers.
-            // Each object's parts remain sequential for its SHA-256 state.
-            let _multipart_permit = if object.upload_url.is_empty() {
-                Some(
-                    multipart_budget
-                        .acquire_owned()
-                        .await
-                        .context("publication multipart budget closed unexpectedly")?,
-                )
-            } else {
-                None
-            };
-            upload_declared_publication_object(
-                access,
-                publication_id,
-                root,
-                declared,
-                object,
-                progress,
-                transfer_manager.as_ref(),
-            )
-            .await
-        }
-    };
-    let result = async {
-        if let Some(index) = leading {
-            upload_one(objects[index]).await?;
-        }
-        stream::iter(
-            objects
-                .iter()
-                .enumerate()
-                .filter(|(index, _)| Some(*index) != leading)
-                .map(|(_, object)| upload_one(object)),
-        )
-        .buffer_unordered(request_concurrency)
-        .try_collect::<Vec<()>>()
-        .await
-    }
-    .await;
-    progress.finish();
-    result.map(|_| ())
-}
-
-async fn upload_declared_publication_object(
-    access: &PublicationAccess,
-    publication_id: &str,
-    root: &std::os::fd::OwnedFd,
-    declared: &hub_types::RegistryPublicationObjectInput,
-    object: &hub_types::RegistryPublicationObject,
-    progress: &aos_cli_ui::output::TransferProgress,
-    transfer_manager: &TransferEngine,
-) -> Result<()> {
-    if object.upload_url.is_empty() {
-        let file = snapshot_publication_object(root, declared)?;
-        upload_publication_multipart(
-            transfer_manager,
-            access,
-            publication_id,
-            object,
-            file,
-            progress,
-        )
-        .await
-        .with_context(|| format!("uploading publication path {}", object.path))
-    } else {
-        upload_publication_single_object(access, root, declared, object)
-            .await
-            .with_context(|| format!("uploading publication path {}", object.path))?;
-        progress.inc(u64::try_from(object.byte_size)?);
-        Ok(())
-    }
-}
-
-/// Retries transport failures without changing a declared object's bytes.
-async fn upload_publication_single_object(
-    access: &PublicationAccess,
-    root: &std::os::fd::OwnedFd,
-    declared: &hub_types::RegistryPublicationObjectInput,
-    object: &hub_types::RegistryPublicationObject,
-) -> Result<()> {
-    let retry = RetryConfig::default();
-    let mut attempt = 0;
-
-    loop {
-        // Each request owns an independent snapshot and resolves the current
-        // profile, so retries neither share stream offsets nor reuse old tokens.
-        let file = snapshot_publication_object(root, declared)?;
-        let result = publication_client(access)
-            .await?
-            .upload_publication_object(&object.upload_url, file, &object.path)
-            .await;
-
-        match result {
-            Ok(()) => return Ok(()),
-            Err(error) => {
-                attempt += 1;
-                let transport_failure = error.chain().any(|cause| {
-                    cause
-                        .downcast_ref::<reqwest::Error>()
-                        .is_some_and(|error| error.is_connect() || error.is_timeout())
-                });
-                if !transport_failure || attempt >= retry.max_attempts {
-                    return Err(error);
-                }
-
-                // The declared object endpoint is idempotent even if the
-                // previous request stored its bytes before the connection failed.
-                tokio::time::sleep(compute_retry_delay(&retry, attempt - 1)).await;
-            }
-        }
-    }
 }
