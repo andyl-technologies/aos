@@ -261,12 +261,12 @@ impl ProductionVmLifecycleLoop {
     }
 
     /// Snapshots the lifecycle's current canonical `EventLog` and `RunJournal`
-    /// digests as a final [`crucible_engine::GuestTapeExpectedCheckpoint`].
+    /// digests, frontier ticks, and entry counts as a final
+    /// [`crucible_engine::GuestTapeExpectedCheckpoint`].
     ///
-    /// `state_root_v0_hex` is left as `None` because serialized `GuestTape`
-    /// documents do not embed `StateRootWorldConfig`; callers comparing against
-    /// `crucible-model diff-run` verify every cryptographic `EventLog` and
-    /// `RunJournal` digest field byte-for-byte.
+    /// `state_root_v0_hex` is left as `None` on this raw scheduler snapshot;
+    /// callers verifying `StateRootV0` across boundaries use
+    /// [`Self::compute_state_root_v0`] or [`crate::vm_lifecycle::seal_live_guest_tape`].
     #[must_use]
     pub fn guest_tape_expected_final(&mut self) -> crucible_engine::GuestTapeExpectedCheckpoint {
         self.authority.inner.loop_impl().guest_tape_expected_final()

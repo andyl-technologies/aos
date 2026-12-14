@@ -1442,4 +1442,184 @@ mod state_root_v0_conformance {
         );
         Ok(())
     }
+
+    #[test]
+    fn seal_live_guest_tape_with_tx_frames_console_and_state_root_v0_matches_lean_diff_run()
+    -> TestResult {
+        use crucible_daemon::vm_lifecycle::seal_live_guest_tape;
+        use crucible_engine::{
+            GuestTapeEdgeInit, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNodeInit,
+            GuestTapePhysicalStop, GuestTapeStepRecord, GuestTapeTxFrame,
+            SIM_TICKS_PER_INSTRUCTION,
+        };
+
+        let header = GuestTapeHeader {
+            scenario_name: String::from("stage1-live-seal-tx-console-stateroot"),
+            root_seed: 42,
+            nodes: vec![
+                GuestTapeNodeInit {
+                    node_id: String::from("ground-rx"),
+                    initial_icount: 0,
+                    ticks_per_instruction: SIM_TICKS_PER_INSTRUCTION,
+                    activity: Some(String::from("runnable")),
+                    ..GuestTapeNodeInit::default()
+                },
+                GuestTapeNodeInit {
+                    node_id: String::from("sat-tx"),
+                    initial_icount: 0,
+                    ticks_per_instruction: SIM_TICKS_PER_INSTRUCTION,
+                    activity: Some(String::from("runnable")),
+                    ..GuestTapeNodeInit::default()
+                },
+            ],
+            edges: vec![
+                GuestTapeEdgeInit {
+                    from_node: String::from("sat-tx"),
+                    to_node: String::from("ground-rx"),
+                    min_latency_ticks: 1_000,
+                },
+                GuestTapeEdgeInit {
+                    from_node: String::from("ground-rx"),
+                    to_node: String::from("sat-tx"),
+                    min_latency_ticks: 1_000,
+                },
+            ],
+            links: vec![GuestTapeLinkInit {
+                link_id: String::from("ground-rx--sat-tx"),
+                src_node: String::from("sat-tx"),
+                dst_node: String::from("ground-rx"),
+                base_latency_ticks: 1_000,
+                floor_ticks: Some(1_000),
+                faults: None,
+            }],
+            ..GuestTapeHeader::default()
+        };
+
+        let recorded_steps = vec![
+            GuestTapeStepRecord {
+                quantum_index: 0,
+                node_id: String::from("sat-tx"),
+                run_seq: 1,
+                before_icount: 100,
+                published_ceiling_icount: 250,
+                reached_icount: 200,
+                physical_stop: GuestTapePhysicalStop::NetworkOutput,
+                tx_frames: vec![GuestTapeTxFrame {
+                    frame_id: 1,
+                    link_id: String::from("ground-rx--sat-tx"),
+                    payload_hex: String::from("deadbeef00112233"),
+                }],
+                console_hex: Some(String::from("626f6f740a")),
+                ..GuestTapeStepRecord::default()
+            },
+            GuestTapeStepRecord {
+                quantum_index: 1,
+                node_id: String::from("ground-rx"),
+                run_seq: 2,
+                before_icount: 50,
+                published_ceiling_icount: 300,
+                reached_icount: 220,
+                physical_stop: GuestTapePhysicalStop::Idle,
+                ..GuestTapeStepRecord::default()
+            },
+            GuestTapeStepRecord {
+                quantum_index: 2,
+                node_id: String::from("sat-tx"),
+                run_seq: 3,
+                before_icount: 200,
+                published_ceiling_icount: 400,
+                reached_icount: 350,
+                physical_stop: GuestTapePhysicalStop::Horizon,
+                tx_frames: vec![GuestTapeTxFrame {
+                    frame_id: 2,
+                    link_id: String::from("ground-rx--sat-tx"),
+                    payload_hex: String::from("cafebabe"),
+                }],
+                ..GuestTapeStepRecord::default()
+            },
+        ];
+
+        let tape = seal_live_guest_tape(header, &recorded_steps, 16)?;
+        assert_eq!(tape.steps.len(), 3);
+        assert!(tape.state_root_config.is_some());
+        assert_eq!(tape.steps[0].tx_frames.len(), 1);
+        assert_eq!(tape.steps[0].console_hex.as_deref(), Some("626f6f740a"));
+        assert_eq!(tape.steps[2].tx_frames.len(), 1);
+
+        for (idx, step) in tape.steps.iter().enumerate() {
+            let ckpt = step
+                .expected_checkpoint
+                .as_ref()
+                .ok_or("sealed step missing expected_checkpoint")?;
+            assert!(
+                ckpt.frontier_ticks.is_some(),
+                "step {idx} missing frontier_ticks"
+            );
+            assert_eq!(ckpt.offset_prefix_hex.len(), 64);
+            assert!(ckpt.offset_bytes.is_some());
+            assert!(ckpt.offset_events.is_some());
+            assert_eq!(ckpt.entry_prefix_digest_hex.len(), 64);
+            assert!(ckpt.entry_prefix_count.is_some());
+            assert_eq!(ckpt.causal_prefix_digest_hex.len(), 64);
+            assert!(ckpt.causal_prefix_count.is_some());
+            assert!(ckpt.elogseg_hex.is_some());
+            assert_eq!(
+                ckpt.segment_chain_digest_hex.as_deref().map(str::len),
+                Some(64)
+            );
+            assert_eq!(ckpt.state_root_v0_hex.as_deref().map(str::len), Some(64));
+        }
+
+        let final_ckpt = tape
+            .expected_final
+            .as_ref()
+            .ok_or("sealed tape missing expected_final")?;
+        assert_eq!(
+            final_ckpt.state_root_v0_hex,
+            tape.steps[2]
+                .expected_checkpoint
+                .as_ref()
+                .and_then(|c| c.state_root_v0_hex.clone())
+        );
+        // Step 0 emitted console_output (observational) + quantum boundary (causal);
+        // steps 1 and 2 each emitted 1 quantum boundary (causal).
+        assert_eq!(final_ckpt.offset_events, Some(4));
+        assert_eq!(final_ckpt.entry_prefix_count, Some(4));
+        assert_eq!(final_ckpt.causal_prefix_count, Some(3));
+
+        let Some(model_bin) = find_crucible_model_bin() else {
+            return Ok(());
+        };
+
+        let json = tape.to_json_string()?;
+        let mut child = Command::new(&model_bin)
+            .args(["diff-run", "--verify-every-quantum", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(json.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+            format!(
+                "diff-run invalid JSON ({err}): stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+        assert!(
+            output.status.success(),
+            "crucible-model diff-run --verify-every-quantum rejected sealed tape: {verdict}"
+        );
+        assert_eq!(verdict["ok"], json!(true));
+        assert_eq!(verdict["quanta"], json!(3));
+        assert_eq!(verdict["checkpoints_verified"], json!(4));
+        assert_eq!(
+            verdict["final"]["state_root_v0_hex"],
+            json!(final_ckpt.state_root_v0_hex)
+        );
+        Ok(())
+    }
 }

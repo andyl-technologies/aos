@@ -264,10 +264,21 @@ impl SingleScheduler {
         let nodes = self
             .nodes
             .iter()
-            .map(|runtime| crate::guest_tape::GuestTapeNodeInit {
-                node_id: runtime.id.node.name.clone(),
-                initial_icount: runtime.counter.ticks,
-                ticks_per_instruction,
+            .map(|runtime| {
+                let activity = match runtime.activity {
+                    SchedulerNodeActivity::Runnable => "runnable",
+                    SchedulerNodeActivity::Idle => "idle",
+                    SchedulerNodeActivity::Halted => "halted",
+                    SchedulerNodeActivity::Done => "done",
+                };
+                crate::guest_tape::GuestTapeNodeInit {
+                    node_id: runtime.id.node.name.clone(),
+                    initial_icount: runtime.counter.ticks,
+                    ticks_per_instruction,
+                    activity: Some(String::from(activity)),
+                    local_deadline_ticks: None,
+                    white_box_policy: None,
+                }
             })
             .collect();
         let edges = self
@@ -288,6 +299,8 @@ impl SingleScheduler {
                 src_node: runtime.source().name.clone(),
                 dst_node: runtime.target().name.clone(),
                 base_latency_ticks: runtime.link.base_latency_ticks(),
+                floor_ticks: Some(runtime.link.floor_ticks()),
+                faults: None,
             })
             .collect();
 
@@ -297,6 +310,12 @@ impl SingleScheduler {
             nodes,
             edges,
             links,
+            time_limit_ticks: Some(self.time_limit.ticks),
+            seal_target_bytes: None,
+            blocks: Vec::new(),
+            nineps: Vec::new(),
+            event_graph: Vec::new(),
+            assertions: Vec::new(),
         }
     }
 
@@ -304,13 +323,75 @@ impl SingleScheduler {
     /// digests as a final [`GuestTapeExpectedCheckpoint`](crate::guest_tape::GuestTapeExpectedCheckpoint).
     #[must_use]
     pub fn guest_tape_expected_final(&self) -> crate::guest_tape::GuestTapeExpectedCheckpoint {
+        let offset = self.event_log.offset();
+        let entry_prefix = self.event_log.entry_prefix_digest();
+        let causal_prefix = self.event_log.causal_prefix_digest();
         crate::guest_tape::GuestTapeExpectedCheckpoint {
+            frontier_ticks: Some(self.frontier.ticks),
             offset_prefix_hex: self.event_log.offset_prefix().to_hex(),
-            entry_prefix_digest_hex: self.event_log.entry_prefix_digest().digest().to_hex(),
-            causal_prefix_digest_hex: self.event_log.causal_prefix_digest().digest().to_hex(),
+            offset_bytes: Some(offset.bytes),
+            offset_events: Some(offset.events),
+            entry_prefix_digest_hex: entry_prefix.digest().to_hex(),
+            entry_prefix_count: Some(entry_prefix.entry_count()),
+            causal_prefix_digest_hex: causal_prefix.digest().to_hex(),
+            causal_prefix_count: Some(causal_prefix.causal_count()),
             elogseg_hex: None,
             segment_chain_digest_hex: Some(self.event_log.segment_chain_digest().digest().to_hex()),
             state_root_v0_hex: None,
+        }
+    }
+
+    /// Projects one post-commit scheduler state and segment into a
+    /// [`GuestTapeExpectedCheckpoint`](crate::guest_tape::GuestTapeExpectedCheckpoint).
+    pub(super) fn guest_tape_step_checkpoint(
+        &self,
+        segment_bytes: &[u8],
+    ) -> crate::guest_tape::GuestTapeExpectedCheckpoint {
+        let mut checkpoint = self.guest_tape_expected_final();
+        checkpoint.elogseg_hex =
+            (!segment_bytes.is_empty()).then(|| crate::guest_tape::encode_lower_hex(segment_bytes));
+        checkpoint
+    }
+
+    /// Projects one observed [`BackendNetworkOutput`] into a pure observer
+    /// [`GuestTapeTxFrame`](crate::guest_tape::GuestTapeTxFrame) without mutating
+    /// scheduler or link state.
+    pub(super) fn guest_tape_tx_frame_for_output(
+        &self,
+        output: &BackendNetworkOutput,
+    ) -> crate::guest_tape::GuestTapeTxFrame {
+        let link_id = output
+            .route
+            .as_ref()
+            .map(|route| route.link.name.clone())
+            .or_else(|| {
+                self.world_network_links
+                    .values()
+                    .find(|runtime| {
+                        runtime.source() == &output.source
+                            && runtime.target() == &output.destination
+                    })
+                    .map(|runtime| runtime.canonical_id.name.clone())
+            })
+            .or_else(|| {
+                let mut matching = self
+                    .world_network_links
+                    .values()
+                    .filter(|runtime| runtime.source() == &output.source);
+                let first = matching.next()?;
+                matching
+                    .next()
+                    .is_none()
+                    .then(|| first.canonical_id.name.clone())
+            })
+            .unwrap_or_else(|| {
+                crate::LinkId::for_endpoints(&output.source, &output.destination).name
+            });
+
+        crate::guest_tape::GuestTapeTxFrame {
+            frame_id: output.sequence,
+            link_id,
+            payload_hex: crate::guest_tape::encode_lower_hex(&output.payload),
         }
     }
 

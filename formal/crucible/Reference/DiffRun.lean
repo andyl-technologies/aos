@@ -1,12 +1,18 @@
 import Crucible.Core.RngExec
 import Crucible.Crypto.Blake3
 import Crucible.Device.NetLinkExec
+import Crucible.Engine.FaultSignal.Catalog
+import Crucible.Engine.FaultSignal.NetworkAdapter
+import Crucible.Engine.FaultSignal.StorageAdapter
 import Crucible.Engine.Scheduler.EventCodec
 import Crucible.Engine.Scheduler.WorldReducer
 import Crucible.Engine.StateRootV0
 import Crucible.Engine.Trigger.ConditionsExec
+import Reference.DeviceExec
+import Reference.FaultAdaptersAbi
 import Reference.Json
 import Reference.Run
+import Reference.WorldReducer
 
 /-!
 # Reference command `"state-root-diff-run"` and CLI `crucible-model diff-run`
@@ -31,6 +37,9 @@ open Lean
 open Crucible.Core.RngExec (DecisionRng)
 open Crucible.Crypto.Blake3 (Blake3Digest bytesOfHex? bytesToHex)
 open Crucible.Device.NetLinkExec (LinkFaults NetLinkState)
+open Crucible.Engine.FaultSignal.Catalog (EffectKind FaultPhase FaultTargetKind)
+open Crucible.Engine.FaultSignal.NetworkAdapter (NetworkAction)
+open Crucible.Engine.FaultSignal.StorageAdapter (StorageAction)
 open Crucible.Engine.Scheduler.EventCodec
 open Crucible.Engine.Scheduler.WorldReducer
 open Crucible.Engine.StateRootV0
@@ -92,6 +101,26 @@ private def parseTxPayload (j : Json) : Except String ByteArray := do
     | some bs => return bs
     | none => throw "invalid hex in 'payload_hex'"
   | none => parseBytesOrUtf8 j "hex" "utf8"
+
+private def parseOpDataBytes (j : Json) : Except String ByteArray := do
+  match fieldOpt String j "hex" with
+  | some h =>
+    match bytesOfHex? h with
+    | some bs => return bs
+    | none => throw "invalid hex in 'hex'"
+  | none =>
+    match fieldOpt String j "data_hex" with
+    | some h =>
+      match bytesOfHex? h with
+      | some bs => return bs
+      | none => throw "invalid hex in 'data_hex'"
+    | none =>
+      match fieldOpt String j "utf8" with
+      | some s => return s.toUTF8
+      | none =>
+        match fieldOpt String j "data_utf8" with
+        | some s => return s.toUTF8
+        | none => return ByteArray.empty
 
 private def parseDigest (j : Json) (key : String) (default : Blake3Digest := zeroDigest) :
     Except String Blake3Digest := do
@@ -351,10 +380,27 @@ private def parseEntryPayloadBody (j : Json) : Except String EntryPayloadBody :=
   | _ => .error s!"unknown EntryPayloadBody kind '{kind}'"
 
 private def isRecordedQuantumBoundary (j : Json) : Bool :=
-  (fieldOptObj j "body").isNone
-    && fieldOpt String j "kind" == some "evaluation_boundary"
-    && fieldOpt String j "body_kind" == some "evaluation_boundary"
-    && fieldOr String j "detail" "" == "quantum"
+  if fieldOpt String j "kind" != some "evaluation_boundary" then
+    false
+  else
+    match fieldOptObj j "body" with
+    | none =>
+      fieldOpt String j "body_kind" == some "evaluation_boundary"
+        && fieldOr String j "detail" "" == "quantum"
+    | some bj =>
+      let attrs := items j "attributes"
+      let isDefaultQuantumAttrs :=
+        attrs.isEmpty ||
+        match attrs with
+        | [kv] =>
+          fieldOpt String kv "key" == some "boundary"
+            && fieldOpt String kv "type" == some "string"
+            && fieldOpt String kv "value" == some "quantum"
+        | _ => false
+      let boundaryStr := fieldOr String bj "boundary" ""
+      fieldOpt String bj "kind" == some "evaluation_boundary"
+        && (boundaryStr == "quantum" || boundaryStr == "Quantum")
+        && isDefaultQuantumAttrs
 
 private def parseProposedEvent (j : Json) : Except String ProposedWorldEvent := do
   let kind ← field String j "kind"
@@ -370,7 +416,10 @@ private def parseProposedEvent (j : Json) : Except String ProposedWorldEvent := 
       match fieldOpt String j "body_kind" with
       | some "diagnostic" => .ok (.diagnostic (fieldOr String j "detail" "") level [])
       | _ => .ok (.evaluationBoundary .quantum)
-  .ok { eventKind := kind, source, level, attributes := attrs, body, observable := none }
+  let observable ← match fieldOptObj j "observable" with
+    | some oj => .ok (some (← Reference.WorldReducer.parseObservablePayload oj))
+    | none => .ok none
+  .ok { eventKind := kind, source, level, attributes := attrs, body, observable }
 
 private def parseWorldNode (j : Json) : Except String WorldNodeState := do
   .ok
@@ -387,19 +436,51 @@ private def parseWorldEdge (j : Json) : Except String WorldLookaheadEdge := do
       toNode := ← fieldAlt j "to" "to_node"
       latencyTicks := parseU64Alt j "latency_ticks" "min_latency_ticks" 100 }
 
-private def parseWorldLink (j : Json) : Except String WorldLinkState := do
+private def resolveSrcNode (sortedNodes : List WorldNodeState) (j : Json) : UInt32 :=
+  match j.getObjVal? "src_node" with
+  | .ok (.num _) => parseU32 j "src_node" 0
+  | .ok (.str name) =>
+    match sortedNodes.zipIdx.find? (fun (n, _) => n.nodeId == name) with
+    | some (_, idx) => UInt32.ofNat idx
+    | none => 0
+  | _ => 0
+
+private def parseWorldLink (sortedNodes : List WorldNodeState) (j : Json) :
+    Except String WorldLinkState := do
   let linkId ← field String j "link_id"
-  let srcNode := parseU32 j "src_node" 0
+  let srcNode := resolveSrcNode sortedNodes j
   let latencyTicks := parseU64Alt j "latency_ticks" "base_latency_ticks" 50
   let floorTicks := parseU64 j "floor_ticks" (if latencyTicks == 0 then 1 else latencyTicks)
-  match NetLinkState.new srcNode latencyTicks floorTicks LinkFaults.none with
+  let faults ← match fieldOptObj j "faults" with
+    | some fj => Reference.DeviceExec.parseLinkFaults fj
+    | none => .ok LinkFaults.none
+  match NetLinkState.new srcNode latencyTicks floorTicks faults with
   | .ok link => .ok { linkId, link }
   | .error _ => .error s!"invalid NetLinkState parameters for link '{linkId}'"
 
+private def parseWorldBlock (j : Json) : Except String WorldBlockState := do
+  let deviceId ← field String j "device_id"
+  let device ← Reference.DeviceExec.parseBlockDeviceExec j
+  .ok
+    { deviceId
+      device
+      nextRequestId := parseU32 j "next_request_id" 1
+      epoch := parseU64 j "epoch" 0 }
+
+private def parseWorldNinep (j : Json) : Except String WorldNinepState := do
+  let deviceId ← field String j "device_id"
+  let device ← Reference.DeviceExec.parseNinepDeviceExec j
+  .ok { deviceId, device }
+
 private def parseWorldState (j : Json) : Except String WorldState := do
   let nodes ← (items j "nodes").mapM parseWorldNode
+  let sortedNodes := sortUniqueBy (fun (n : WorldNodeState) => n.nodeId) nodes
   let edges ← (items j "edges").mapM parseWorldEdge
-  let links ← (items j "links").mapM parseWorldLink
+  let links ← (items j "links").mapM (parseWorldLink sortedNodes)
+  let blocks ← (items j "blocks").mapM parseWorldBlock
+  let nineps ← (items j "nineps").mapM parseWorldNinep
+  let eventGraph ← (items j "event_graph").mapM Reference.WorldReducer.parseGraphEvent
+  let assertions ← (items j "assertions").mapM Reference.WorldReducer.parseHostAssertionDef
   let seed := parseU64Alt j "seed" "root_seed" 0
   let timeLimitTicks := parseU64 j "time_limit_ticks" 1_000_000
   let sealTarget := fieldOr Nat j "seal_target_bytes" RUN_JOURNAL_SEAL_TARGET_BYTES
@@ -408,8 +489,70 @@ private def parseWorldState (j : Json) : Except String WorldState := do
       nodes
       edges
       links
+      blocks
+      nineps
       rng := DecisionRng.new seed
+      eventGraph
+      assertionEvaluator := HostAssertionEvaluator.new assertions
       journal := RunJournalWriter.empty sealTarget }
+
+private def parseFaultTargetKindOpt (primary fallback : Json) :
+    Except String (Option FaultTargetKind) :=
+  let raw := (fieldOpt String primary "target_kind").orElse (fun _ => fieldOpt String fallback "target_kind")
+  match raw with
+  | none => .ok none
+  | some s =>
+    match FaultTargetKind.fromStr? s with
+    | some tk => .ok (some tk)
+    | none => .error s!"unknown target_kind '{s}'"
+
+private def parseFaultPhaseOpt (primary fallback : Json) :
+    Except String (Option FaultPhase) :=
+  let raw := (fieldOpt String primary "phase").orElse (fun _ => fieldOpt String fallback "phase")
+  match raw with
+  | none => .ok none
+  | some s =>
+    match FaultPhase.fromStr? s with
+    | some ph => .ok (some ph)
+    | none => .error s!"unknown phase '{s}'"
+
+private def parseNetworkAction (defaultKey : String) (j : Json) : Except String NetworkAction := do
+  let key :=
+    match fieldOpt String j "effect_key" with
+    | some s => s
+    | none => fieldOr String j "effect" defaultKey
+  let k ← match EffectKind.fromKey? key with
+    | some e => .ok e
+    | none => .error s!"unknown network_action EffectKind '{key}'"
+  let specJson := (fieldOptObj j "params").getD j
+  let tk ← parseFaultTargetKindOpt j specJson
+  let ph ← parseFaultPhaseOpt j specJson
+  let spec ← Reference.FaultAdaptersAbi.parseNetworkSpec k specJson
+  .ok { effectKind := k, targetKind := tk, phase := ph, spec }
+
+private def parseStorageAction (defaultKey : String) (j : Json) : Except String StorageAction := do
+  let key :=
+    match fieldOpt String j "effect_key" with
+    | some s => s
+    | none => fieldOr String j "effect" defaultKey
+  let k ← match EffectKind.fromKey? key with
+    | some e => .ok e
+    | none => .error s!"unknown storage_action EffectKind '{key}'"
+  let specJson := (fieldOptObj j "params").getD j
+  let tk ← parseFaultTargetKindOpt j specJson
+  let ph ← parseFaultPhaseOpt j specJson
+  let spec ← Reference.FaultAdaptersAbi.parseStorageSpec k specJson
+  .ok { effectKind := k, targetKind := tk, phase := ph, spec }
+
+private def parseProposedFaultEffect (j : Json) : Except String ProposedFaultEffect := do
+  let effectKey ← fieldAlt j "effect_key" "effect"
+  let networkAction ← match fieldOptObj j "network_action" with
+    | some naj => .ok (some (← parseNetworkAction effectKey naj))
+    | none => .ok none
+  let storageAction ← match fieldOptObj j "storage_action" with
+    | some saj => .ok (some (← parseStorageAction effectKey saj))
+    | none => .ok none
+  .ok { effectKey, networkAction, storageAction }
 
 private def parseExpectedSnapshot (j : Json) : ExpectedDigestSnapshot :=
   { frontierTicks := parseOptU64 j "frontier_ticks"
@@ -443,9 +586,10 @@ private def parseGuestStepRecord (defaultIdx : Nat) (j : Json) : Except String G
       | none => fieldOr String bj "kind" ""
     .ok
       { opKind
+        deviceId := fieldOpt String bj "device_id"
         offset := parseU64 bj "offset" 0
         length := parseU32 bj "length" 0
-        data := ← parseBytesOrUtf8 bj "hex" "utf8"
+        data := ← parseOpDataBytes bj
         fua := flag bj "fua" }
   let ninepOps ← (items j "ninep_ops").mapM fun nj => do
     let opKind := match fieldOpt String nj "op_kind" with
@@ -453,13 +597,13 @@ private def parseGuestStepRecord (defaultIdx : Nat) (j : Json) : Except String G
       | none => fieldOr String nj "kind" ""
     .ok
       { opKind
+        deviceId := fieldOpt String nj "device_id"
         path := fieldOr String nj "path" ""
         offset := parseU64 nj "offset" 0
-        data := ← parseBytesOrUtf8 nj "hex" "utf8" }
+        data := ← parseOpDataBytes nj }
   let rawEvents := (items j "events").filter (fun ej => !isRecordedQuantumBoundary ej)
   let events ← rawEvents.mapM parseProposedEvent
-  let faultEffects ← (items j "fault_effects").mapM fun efj => do
-    .ok { effectKey := ← field String efj "effect_key" }
+  let faultEffects ← (items j "fault_effects").mapM parseProposedFaultEffect
   let consoleOutput ← match fieldOpt String j "console_utf8" with
     | some s => .ok (some s.toUTF8)
     | none =>
@@ -475,11 +619,14 @@ private def parseGuestStepRecord (defaultIdx : Nat) (j : Json) : Except String G
       | some bs => .ok (some bs)
       | none => .error "invalid scheduler_bytes_hex"
     | none => .ok none
+  let stateRootOverride ← match fieldOptObj j "state_root_override" with
+    | some sj => .ok (some (← parseStateRootWorldConfig sj))
+    | none => .ok none
   let expectedCheckpoint := (fieldOptObj j "expected_checkpoint").map parseExpectedSnapshot
   .ok
     { quantumIndex, nodeId, runSeq, beforeIcount, publishedCeilingIcount, reachedIcount
       physicalStop, txFrames, blockOps, ninepOps, events, faultEffects, consoleOutput
-      schedulerBytes := schedBytes, expectedCheckpoint }
+      schedulerBytes := schedBytes, stateRootOverride, expectedCheckpoint }
 
 /-- Parses a `crucible.guest-tape.v1` JSON document into a `GuestTape`. -/
 def parseGuestTape (j : Json) : Except String GuestTape := do

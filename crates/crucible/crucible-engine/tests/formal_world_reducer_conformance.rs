@@ -3042,6 +3042,7 @@ fn live_single_scheduler_guest_tape_passes_crucible_model_diff_run_with_zero_div
             virtual_time: target_vt,
             body_kind: String::from("diagnostic"),
             detail: String::from("future-extension"),
+            ..GuestTapeEventRecord::default()
         });
     let unknown_event_json = unknown_event_tape.to_json_string()?;
     let (unknown_code, unknown_verdict) =

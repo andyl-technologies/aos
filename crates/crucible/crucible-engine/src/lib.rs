@@ -111,10 +111,15 @@ pub use formal_trace::{
     TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
 };
 pub use guest_tape::{
-    GUEST_TAPE_SCHEMA_VERSION, GuestTape, GuestTapeEdgeInit, GuestTapeError, GuestTapeEventRecord,
-    GuestTapeExpectedCheckpoint, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNodeInit,
-    GuestTapePhysicalStop, GuestTapeRecorder, GuestTapeSink, GuestTapeSlot, GuestTapeStepRecord,
-    GuestTapeTxFrame, NoopGuestTapeSink, VecGuestTapeSink,
+    GUEST_TAPE_SCHEMA_VERSION, GuestTape, GuestTapeBlockInit, GuestTapeBlockOp, GuestTapeEdgeInit,
+    GuestTapeError, GuestTapeEventRecord, GuestTapeExpectedCheckpoint, GuestTapeFailedHostIo,
+    GuestTapeFaultEffect, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNinepInit, GuestTapeNinepOp,
+    GuestTapeNodeInit, GuestTapeNodeServiceState, GuestTapeNodeServiceStateKind,
+    GuestTapePhysicalStop, GuestTapeRecordedControl, GuestTapeRecordedControlNodeTime,
+    GuestTapeRecorder, GuestTapeSelectableCatalogPlan, GuestTapeSink, GuestTapeSlot,
+    GuestTapeStateRootConfig, GuestTapeStepRecord, GuestTapeTerminalCause,
+    GuestTapeTerminalVerdict, GuestTapeTxFrame, NoopGuestTapeSink, VecGuestTapeSink,
+    canonical_world_scheduler_bytes_for_tape,
 };
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;

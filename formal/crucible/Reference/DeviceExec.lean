@@ -99,7 +99,7 @@ private def parseCorruptionStrategy (j : Json) : Except String LinkCorruptionStr
   | "truncation" => return .truncation (u64Field j "max_bytes" 1)
   | other => throw s!"unknown corruption strategy '{other}'"
 
-private def parseLinkFaults (j : Json) : Except String LinkFaults := do
+def parseLinkFaults (j : Json) : Except String LinkFaults := do
   let bw := (fieldOr (List Nat) j "bandwidth_bits_per_sec" []).map UInt64.ofNat
   let addLoss := (items j "additional_loss").map parseProbability
   let strategies ← (items j "corruption_strategies").mapM parseCorruptionStrategy
@@ -342,7 +342,7 @@ section Block
 
 open Crucible.Device.BlockExec
 
-private def parseBlockOp : String → Except String BlockOp
+def parseBlockOp : String → Except String BlockOp
   | "read" => .ok .read
   | "write" => .ok .write
   | "flush" => .ok .flush
@@ -417,7 +417,7 @@ private def parseDiscardSemantics : String → Except String BlockDiscardSemanti
   | "undefined_keyed" => .ok .undefinedKeyed
   | other => .error s!"unknown discard_semantics '{other}'"
 
-private def parseDurabilityConfig (j : Json) (defaultLen : UInt64) :
+def parseDurabilityConfig (j : Json) (defaultLen : UInt64) :
     Except String BlockDurabilityConfig := do
   let len := u64Field j "length_bytes" defaultLen
   let defaultMax := if len == 0 then 1 else len
@@ -614,6 +614,55 @@ private def blockErrorToString : BlockError → String
   | .invalidDirective r => s!"invalid_directive({r})"
   | .cacheFull req avail => s!"cache_full({req},{avail})"
   | .serviceQueueFull _ depth => s!"service_queue_full({depth})"
+
+/-- Parses a `BlockDeviceExec` initialization object (for `world.blocks`),
+hydrating `BaseImage` (`base_hex` / `base_utf8` / `base_text`, zero-padded to
+`length_bytes` / `capacity_bytes`), `CowOverlay.empty`, and optional
+`durability` / `durability_config` via `parseDurabilityConfig`. -/
+def parseBlockDeviceExec (j : Json) : Except String BlockDeviceExec := do
+  let rawBase ←
+    if let some h := fieldOpt String j "base_hex" then
+      match bytesOfHex? h with
+      | some bs => pure bs
+      | none => throw "invalid hex in 'base_hex'"
+    else if let some t := fieldOpt String j "base_utf8" then
+      pure t.toUTF8
+    else if let some t := fieldOpt String j "base_text" then
+      pure t.toUTF8
+    else
+      pure ByteArray.empty
+  let durObj :=
+    match optObj j "durability" with
+    | some d => some d
+    | none => optObj j "durability_config"
+  let explicitLen : Option UInt64 :=
+    match fieldOpt Nat j "length_bytes" with
+    | some n => some (UInt64.ofNat n)
+    | none =>
+      match fieldOpt Nat j "capacity_bytes" with
+      | some n => some (UInt64.ofNat n)
+      | none =>
+        match durObj.bind (fun dj => fieldOpt Nat dj "length_bytes") with
+        | some n => some (UInt64.ofNat n)
+        | none => none
+  let baseBytes ←
+    match explicitLen with
+    | none => pure rawBase
+    | some len =>
+      if rawBase.size > len.toNat then
+        throw s!"block base image ({rawBase.size} bytes) exceeds length ({len.toNat})"
+      else if rawBase.size < len.toNat then
+        pure (rawBase ++ ByteArray.mk (Array.replicate (len.toNat - rawBase.size) (0 : UInt8)))
+      else
+        pure rawBase
+  let base := BaseImage.new baseBytes
+  match durObj with
+  | none => pure (BlockDeviceExec.writeThrough base)
+  | some dj =>
+    let cfg ← parseDurabilityConfig dj base.len
+    match BlockDeviceExec.withConfig base cfg with
+    | .ok dev => pure dev
+    | .error e => throw (blockErrorToString e)
 
 private def runBlockExec (input : Json) : Except String Json := do
   let baseBytes ← parseBytesOpt input "base_hex" "base_text"
@@ -856,7 +905,7 @@ section Ninep
 
 open Crucible.Device.NinepExec
 
-private partial def parseFsNode (j : Json) : Except String FsNode := do
+partial def parseFsNode (j : Json) : Except String FsNode := do
   let kind ← field String j "kind"
   match kind with
   | "file" =>
@@ -874,12 +923,23 @@ private partial def parseFsNode (j : Json) : Except String FsNode := do
     return .directory sorted
   | other => throw s!"unknown fs node kind '{other}'"
 
-private def parseFsTree (j : Json) : Except String FsTree := do
+def parseFsTree (j : Json) : Except String FsTree := do
   match optObj j "tree" with
   | none => return FsTree.empty
   | some tj =>
     let root ← parseFsNode tj
     return { root }
+
+/-- Parses a `NinepDeviceExec` initialization object (for `world.nineps`),
+hydrating optional `tree` via `parseFsTree` and optional `msize` (clamped). -/
+def parseNinepDeviceExec (j : Json) : Except String NinepDeviceExec := do
+  let tree ← parseFsTree j
+  let dev0 := NinepDeviceExec.new tree
+  match fieldOpt Nat j "msize" with
+  | none => return dev0
+  | some m =>
+    let clamped := clampMsize (UInt32.ofNat m)
+    return { dev0 with server := { dev0.server with msize := clamped } }
 
 private def parseObjectVersion (j : Json) : Except String NinepObjectVersion := do
   let path ← field String j "path"
