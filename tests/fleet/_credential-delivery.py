@@ -1,6 +1,7 @@
 """Typed named-credential resolution and delivery lifecycle acceptance script."""
 
-import base64
+# Embedded via builtins.readFile after _guest_fs_common.py and tool path exports.
+
 import json
 
 STATE = "/var/lib/aos-credential-delivery-test"
@@ -9,13 +10,9 @@ BETA = "credential-delivery-test-beta"
 
 
 def write_host(name, text):
-    encoded = base64.b64encode(text.encode()).decode()
     path = f"/run/credential-delivery-test-{name}"
-    target.succeed(
-        f"mkdir -p {path}; chmod 0700 {path}; "
-        f"printf '%s' {encoded} | base64 -d > {path}/configuration.nix; "
-        f"chmod 0600 {path}/configuration.nix"
-    )
+    target.succeed(f"mkdir -p {path} && chmod 0700 {path}")
+    guest_write_file(target, f"{path}/configuration.nix", text, mode="0600")
     return path
 
 

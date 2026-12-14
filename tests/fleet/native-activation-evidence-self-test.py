@@ -7,7 +7,20 @@ import unittest
 from pathlib import Path
 
 
-specification = importlib.util.spec_from_file_location("native_activation_evidence", Path(sys.argv[1]))
+evidence_path = Path(sys.argv[1])
+model_path = (
+    Path(sys.argv[2])
+    if len(sys.argv) > 2
+    else evidence_path.parent / "_native_activation_evidence_model.py"
+)
+model_spec = importlib.util.spec_from_file_location("_native_activation_evidence_model", model_path)
+if model_spec is None or model_spec.loader is None:
+    raise RuntimeError("cannot load native activation evidence model")
+model_module = importlib.util.module_from_spec(model_spec)
+sys.modules["_native_activation_evidence_model"] = model_module
+model_spec.loader.exec_module(model_module)
+
+specification = importlib.util.spec_from_file_location("native_activation_evidence", evidence_path)
 if specification is None or specification.loader is None:
     raise RuntimeError("cannot load native activation evidence")
 EVIDENCE = importlib.util.module_from_spec(specification)

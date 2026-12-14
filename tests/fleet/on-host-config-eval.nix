@@ -83,5 +83,7 @@ in {
         certificate = testCertificate;
       })}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_on-host-config-eval.py;
 }

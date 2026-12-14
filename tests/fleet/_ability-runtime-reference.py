@@ -1,7 +1,6 @@
 # Fleet test helpers extracted from tests/fleet/_ability-runtime-reference.nix.
-# Embedded via builtins.readFile after tool and store path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and tool and store path exports.
 
-import base64
 import hashlib
 import json
 import re
@@ -19,13 +18,14 @@ def write_reference_worktree(path, settings=None, extra_module=""):
         + json.dumps(json.dumps(settings, separators=(",", ":")))
         + ") { " + extra_module + " } ]; }\n"
     )
-    encoded = base64.b64encode(source.encode()).decode()
     runtime.succeed(f"{COREUTILS}/install -d -m 0700 {shlex.quote(path)}")
-    runtime.succeed(
-        f"printf '%s' {shlex.quote(encoded)} | {COREUTILS}/base64 -d "
-        f"> {shlex.quote(path + '/reference.nix')}"
+    guest_write_file(
+        runtime,
+        path + "/reference.nix",
+        source,
+        coreutils=COREUTILS,
+        mode="0600",
     )
-    runtime.succeed(f"{COREUTILS}/chmod 0600 {shlex.quote(path + '/reference.nix')}")
     return path
 
 
