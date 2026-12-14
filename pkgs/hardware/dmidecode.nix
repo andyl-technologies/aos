@@ -6,8 +6,11 @@
   gnumake,
 }: let
   version = "3.7";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "dmidecode";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -35,29 +38,15 @@ in
       urls = ["https://download.savannah.gnu.org/releases/dmidecode/dmidecode-${version}.tar.xz"];
       hash = "sha256-LDrtEshaHmqUENQG1eQXxFVGbcG8fIkni7Ms98rZHoo=";
     };
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd dmidecode-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES" CC="$CC"'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install prefix="$out"
-          "$out/sbin/dmidecode" --version | grep -qx '${version}'
-        '';
-      }
-    ];
+
+    sourceRoot = "dmidecode-${version}";
+    buildFlags = [''CC="$CC"''];
+    installFlags = [''prefix="$out"''];
+    postInstall = ''
+      "$out/sbin/dmidecode" --version | grep -qx '${version}'
+    '';
     checks = {
       testing,
       self,

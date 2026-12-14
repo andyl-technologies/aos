@@ -1,15 +1,14 @@
 ##! bash-completion — Programmable completion functions for Bash
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   autoconf,
   automake,
-  gnumake,
 }: let
   version = "2.18.0";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "bash-completion";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -39,11 +38,12 @@ in
       hash = "sha256-iLz4UST3f3Ty8vi80WrEOC2AeoJ+3nQqZJQMcRauoz8=";
     };
 
-    buildDeps = [autoconf automake gnumake];
+    buildDeps = [autoconf automake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    configureFlags = "--without-cowsay --without-gnuplot";
+    dontDisableStatic = true;
+    configureFlags = ["--without-cowsay" "--without-gnuplot"];
 
     checks = {
       testing,

@@ -13,12 +13,15 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use crate::vm_lifecycle::{
-    hot_fork_adoption_count_for_test,
+    ProductionVmHotForkNodeBoundary, hot_fork_adoption_count_for_test,
     prepared_multi_node_hot_fork_source_world_for_scenario_for_test,
     prepared_multi_node_hot_fork_source_world_with_powered_off_for_scenario_for_test,
     reset_hot_fork_adoption_count_for_test,
 };
-use crate::{ProductionFaultEvidenceSnapshot, ProductionVmNodeReplayLaunchProfile};
+use crate::{
+    ProductionFaultEvidenceSnapshot, ProductionVmHotForkNodeServiceState,
+    ProductionVmNodeReplayLaunchProfile,
+};
 use crucible_campaign::{
     AlternativeId, AssignmentId, Attempt, AttemptResourceLimits, AttemptStart, AttemptStartMode,
     BooleanDomain, BranchPath, BranchPathSegment, BudgetGrant, CampaignCommandId,
@@ -36,15 +39,15 @@ use crucible_engine::model::MeasurementTerminalState;
 use crucible_engine::{
     Configuration, ContentHash, Decision, EventLog, ExecutionFingerprint, FingerprintSample,
     Icount, MarkerId, NodeId, ObservableEvent, ScenarioDefForm, ScenarioSelectableLimits,
-    ScenarioSelectables, SchedulerEventLogEntry, SchedulerNodeActivity, SchedulerQuiescence,
-    SelectionDecision, World, WorldNodeDef,
+    ScenarioSelectables, SchedulerError, SchedulerEventLogEntry, SchedulerNodeActivity,
+    SchedulerQuiescence, SelectionDecision, World, WorldNodeDef,
 };
 use crucible_qemu_host::{
-    LinuxQemuHotForkChildProcessAuthority, QemuChildProcessContract, QemuHotForkChildProcessBasis,
-    QemuHotForkChildProcessOwner, QemuLaunchResourceRequirements, QemuNodeChannelError,
-    QemuNodeSelectablePendingRequest, QemuPreparedRunDirectory, QemuProcessIdentity,
-    QemuTestHotForkIsolationFault, QemuTestHotForkOutcome, QemuVmRealizationError,
-    linux_process_identity, scripted_hot_fork_source_for_test,
+    LinuxQemuHotForkChildProcessAuthority, QemuAsyncDriverPolicy, QemuChildProcessContract,
+    QemuHotForkChildProcessBasis, QemuHotForkChildProcessOwner, QemuLaunchResourceRequirements,
+    QemuNodeChannelError, QemuNodeSelectablePendingRequest, QemuPreparedRunDirectory,
+    QemuProcessIdentity, QemuShutdownPolicy, QemuTestHotForkIsolationFault, QemuTestHotForkOutcome,
+    QemuVmRealizationError, linux_process_identity, scripted_hot_fork_source_for_test,
     scripted_hot_fork_source_with_state_for_test,
 };
 use crucible_qemu_protocol::SelectionRequest;
@@ -60,28 +63,34 @@ use crucible_store::content_store::{
 use rustix::process::{Pid, PidfdFlags, pidfd_open};
 
 use super::*;
+use crate::managed_qemu_hot_fork_source_world_pool::QemuHotForkSourceWorldLease;
 use crate::packaged_qemu_executor::PackagedQemuInitialExecutionRunner;
 use crate::qemu_campaign_lifecycle::{
-    QemuAttemptExecutionEvidence, QemuTerminalEvidenceExecutionRunner,
-    QemuTerminalEvidenceExecutionRunnerError,
+    QemuAttemptExecutionEvidence, QemuObservedFreshAttemptLifecycleFactory,
+    QemuTerminalEvidenceExecutionRunner, QemuTerminalEvidenceExecutionRunnerError,
 };
 use crate::{
-    AttemptExecutionKey, AttemptExecutionRuntimeBasis, AttemptResultStageOutcome,
-    AttemptWorkerReconcileOutcome, AuthenticatedCanonicalQemuHotForkSource, CompletionOutcome,
-    CrucibleExecutionModel, CrucibleExecutionRunner, CrucibleMaterializationTier,
-    ExactCheckpointStore, ExecutionCancellation, ExecutionCheckpointRequest, ExecutorCapacity,
-    HotCheckpointFallback, HotCheckpointHotnessSignals, HotCheckpointLimits,
-    HotCheckpointPlannedDemotion, HotCheckpointPoolKey, HotCheckpointResourceProfile,
-    HotCheckpointSourceDemoter, HotCheckpointTemplateDemotionFailure,
-    HotCheckpointTemplateDemotionSink, LocalAttemptWorker, LocalExecutorSupervisor,
-    ManagedQemuHotForkSourceWorld, ManagedQemuHotForkSourceWorldPool, MemoryAssignmentLedger,
-    MemoryHotCheckpointFallbackRetentionStore, PreparedAttemptWorkResult,
-    QemuAttemptExecutionRouter, QemuAttemptOperationalBoundary, QemuAttemptResourceGuard,
-    QemuAttemptStartReplayProof, QemuAttemptStartVerifier, QemuFreshModeledDriver,
-    QemuHotFirstExecutionRouter, QemuHotForkSourceWorldDemoter,
-    QemuHotForkSourceWorldDemotionError, QemuOrdinaryResumeRunner, QemuSavepointReplayProof,
-    QemuSelectedOriginResumeRunner, QemuSelectedOriginVerifier, RepositoryAttemptAdmission,
-    RepositoryAttemptWorker, SharedManagedQemuHotForkSourceWorldPool,
+    AttemptExecutionContext, AttemptExecutionDisposition, AttemptExecutionKey,
+    AttemptExecutionProduct, AttemptExecutionReconciliationStep, AttemptExecutionRuntimeBasis,
+    AttemptResultStageOutcome, AttemptWorkerFailure, AttemptWorkerReconcileOutcome,
+    AuthenticatedCanonicalQemuHotForkSource, CompletionOutcome, CrucibleAttemptExecution,
+    CrucibleExecutionModel, CrucibleExecutionOutcome, CrucibleExecutionRunner,
+    CrucibleMaterializationTier, ExactCheckpointStore, ExecutionCancellation,
+    ExecutionCheckpointRequest, ExecutorCapacity, HotCheckpointFallback,
+    HotCheckpointHotnessSignals, HotCheckpointLimits, HotCheckpointPlannedDemotion,
+    HotCheckpointPoolKey, HotCheckpointResourceProfile, HotCheckpointSourceDemoter,
+    HotCheckpointTemplateDemotionFailure, HotCheckpointTemplateDemotionSink, LocalAttemptWorker,
+    LocalExecutorSupervisor, ManagedQemuHotForkSourceWorld, ManagedQemuHotForkSourceWorldPool,
+    MemoryAssignmentLedger, MemoryHotCheckpointFallbackRetentionStore, PreparedAttemptWorkResult,
+    ProductionVmHotForkSourceWorld, QemuAttemptExecutionRouter, QemuAttemptOperationalBoundary,
+    QemuAttemptProcessResourceGuard, QemuAttemptResourceGuard, QemuAttemptResourceGuardFactory,
+    QemuAttemptStartReplayProof, QemuAttemptStartVerifier, QemuFreshAttemptDriver,
+    QemuFreshAttemptLifecycle, QemuFreshAttemptLifecycleOwner, QemuFreshDriveOutcome,
+    QemuFreshModeledDriver, QemuHotFirstExecutionRouter, QemuHotForkReconciliationStep,
+    QemuHotForkSourceWorldDemoter, QemuHotForkSourceWorldDemotionError, QemuOrdinaryResumeRunner,
+    QemuProductionHotForkWorldLifecycle, QemuSavepointReplayProof, QemuSelectedOriginResumeRunner,
+    QemuSelectedOriginVerifier, RepositoryAttemptAdmission, RepositoryAttemptWorker,
+    SharedManagedQemuHotForkSourceWorldPool,
     decode_crucible_configuration_artifact_with_selections, encode_crucible_configuration_artifact,
     encode_crucible_scenario_artifact, prepare_attempt_result, publish_prepared_attempt_result,
     reconcile_published_attempt_result, stage_prepared_attempt_result,

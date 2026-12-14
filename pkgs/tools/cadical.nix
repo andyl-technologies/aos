@@ -9,8 +9,11 @@
   # Lean 4 pins this release for `bv_decide`; its LRAT proof output is part
   # of the contract Lean's checker consumes, so move both together.
   version = "2.1.2";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "cadical";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -43,58 +46,39 @@ in
       hash = "sha256-KSwruNcS1tBfzj099juSK4+kXgOXSnn3uuW/aMKE8TE=";
     };
 
-    buildDeps = [gnumake bash];
+    extraBuildDeps = [bash];
     runtimeDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd cadical-rel-${version}
-          sed -i '1s|^#!/bin/sh$|#!${bash}/bin/bash|' configure scripts/*.sh
+    sourceRoot = "cadical-rel-${version}";
+    postUnpack = ''
+      sed -i '1s|^#!/bin/sh$|#!${bash}/bin/bash|' configure scripts/*.sh
 
-          # The generated build header otherwise records the build time and
-          # the builder's kernel and hostname. Keep the release identity only.
-          sed -i \
-            -e 's|^DATE=.*|DATE="release ${version}"|' \
-            -e 's|^OS=.*|OS="linux"|' \
-            scripts/make-build-header.sh
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          CXX="$CXX" ${bash}/bin/bash ./configure
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES" SHELL=${bash}/bin/bash
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin" "$out/lib" "$out/include" "$out/share/licenses/cadical"
-          install -m755 build/cadical build/mobical "$out/bin/"
-          install -m644 build/libcadical.a "$out/lib/"
-          install -m644 src/cadical.hpp src/ccadical.h src/ipasir.h src/tracer.hpp "$out/include/"
-          install -m644 LICENSE "$out/share/licenses/cadical/"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          printf 'p cnf 1 2\n1 0\n-1 0\n' > unsat.cnf
-          status=0
-          "$out/bin/cadical" -q unsat.cnf > unsat.out || status=$?
-          test "$status" -eq 20
-          grep -qx 's UNSATISFIABLE' unsat.out
-        '';
-      }
-    ];
+      # The generated build header otherwise records the build time and
+      # the builder's kernel and hostname. Keep the release identity only.
+      sed -i \
+        -e 's|^DATE=.*|DATE="release ${version}"|' \
+        -e 's|^OS=.*|OS="linux"|' \
+        scripts/make-build-header.sh
+    '';
+    configurePhase = ''
+      CXX="$CXX" ${bash}/bin/bash ./configure
+    '';
+    buildFlags = ["SHELL=${bash}/bin/bash"];
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/lib" "$out/include" "$out/share/licenses/cadical"
+      install -m755 build/cadical build/mobical "$out/bin/"
+      install -m644 build/libcadical.a "$out/lib/"
+      install -m644 src/cadical.hpp src/ccadical.h src/ipasir.h src/tracer.hpp "$out/include/"
+      install -m644 LICENSE "$out/share/licenses/cadical/"
+    '';
+    checkAfterInstall = true;
+    checkPhase = ''
+      printf 'p cnf 1 2\n1 0\n-1 0\n' > unsat.cnf
+      status=0
+      "$out/bin/cadical" -q unsat.cnf > unsat.out || status=$?
+      test "$status" -eq 20
+      grep -qx 's UNSATISFIABLE' unsat.out
+    '';
 
     meta = {
       description = "CaDiCaL conflict-driven clause-learning SAT solver";

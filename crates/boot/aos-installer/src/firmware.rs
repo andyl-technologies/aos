@@ -12,11 +12,16 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use aos_boot_media::process::run_bounded_output;
 
 const EFIVARS: &str = "/sys/firmware/efi/efivars";
 const ENTRY_LABEL: &str = "AOS";
+const EFIBOOTMGR_TIMEOUT: Duration = Duration::from_secs(30);
+const EFIBOOTMGR_MAX_STDOUT: usize = 256 * 1024;
+const EFIBOOTMGR_MAX_STDERR: usize = 64 * 1024;
 
 /// Returns the removable-media fallback loader path for this architecture.
 ///
@@ -48,15 +53,21 @@ pub fn boot_next(
     ensure_efivars(mount)?;
     let before = entries(efibootmgr)?;
 
-    let output = Command::new(efibootmgr)
+    let mut create = Command::new(efibootmgr);
+    create
         .arg("--create")
         .arg("--disk")
         .arg(disk)
         .arg("--part")
         .arg(esp_partition.to_string())
-        .args(["--label", ENTRY_LABEL, "--loader", fallback_loader()?])
-        .output()
-        .context("running efibootmgr --create")?;
+        .args(["--label", ENTRY_LABEL, "--loader", fallback_loader()?]);
+    let output = run_bounded_output(
+        &mut create,
+        EFIBOOTMGR_TIMEOUT,
+        EFIBOOTMGR_MAX_STDOUT,
+        EFIBOOTMGR_MAX_STDERR,
+    )
+    .context("running efibootmgr --create")?;
     ensure!(
         output.status.success(),
         "efibootmgr could not create the boot entry: {}",
@@ -69,10 +80,15 @@ pub fn boot_next(
         .next()
         .cloned()
         .context("efibootmgr reported no new boot entry")?;
-    let status = Command::new(efibootmgr)
-        .args(["--bootnext", &created])
-        .output()
-        .context("running efibootmgr --bootnext")?;
+    let mut set_next = Command::new(efibootmgr);
+    set_next.args(["--bootnext", &created]);
+    let status = run_bounded_output(
+        &mut set_next,
+        EFIBOOTMGR_TIMEOUT,
+        EFIBOOTMGR_MAX_STDOUT,
+        EFIBOOTMGR_MAX_STDERR,
+    )
+    .context("running efibootmgr --bootnext")?;
     ensure!(
         status.status.success(),
         "efibootmgr could not set BootNext: {}",
@@ -99,9 +115,14 @@ fn ensure_efivars(mount: &Path) -> Result<()> {
 
 /// Lists the four-digit hexadecimal identities of every `BootXXXX` entry.
 fn entries(efibootmgr: &Path) -> Result<BTreeSet<String>> {
-    let output = Command::new(efibootmgr)
-        .output()
-        .context("running efibootmgr")?;
+    let mut list = Command::new(efibootmgr);
+    let output = run_bounded_output(
+        &mut list,
+        EFIBOOTMGR_TIMEOUT,
+        EFIBOOTMGR_MAX_STDOUT,
+        EFIBOOTMGR_MAX_STDERR,
+    )
+    .context("running efibootmgr")?;
     ensure!(
         output.status.success(),
         "efibootmgr could not list boot entries: {}",

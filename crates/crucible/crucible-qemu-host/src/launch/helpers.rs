@@ -87,17 +87,17 @@ pub(super) fn validate_fd(field: &'static str, fd: i32) -> Result<(), QemuLaunch
     }
 }
 
-pub(super) fn content_hash_hex(hash: ContentHash) -> String {
-    let mut hex = String::with_capacity(hash.bytes.len() * 2);
-    for byte in hash.bytes {
-        hex.push(nibble_to_hex(byte >> 4));
-        hex.push(nibble_to_hex(byte & 0x0f));
+pub(super) fn encode_lowercase_hex(bytes: &[u8]) -> String {
+    const LOWER_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
+    let mut hex = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        hex.push(char::from(LOWER_HEX_DIGITS[usize::from(byte >> 4)]));
+        hex.push(char::from(LOWER_HEX_DIGITS[usize::from(byte & 0x0f)]));
     }
     hex
 }
 
-fn nibble_to_hex(nibble: u8) -> char {
-    const LOWER_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-    char::from(LOWER_HEX_DIGITS[usize::from(nibble & 0x0f)])
+pub(super) fn content_hash_hex(hash: ContentHash) -> String {
+    encode_lowercase_hex(&hash.bytes)
 }

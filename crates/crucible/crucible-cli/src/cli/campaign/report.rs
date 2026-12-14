@@ -188,27 +188,38 @@ where
         snapshot,
         args,
         summary,
-        start_after,
-        after,
-        pages_scanned,
-        response_bytes,
-        endpoints,
+        ReportPageMetrics {
+            start_after,
+            next_after: after,
+            pages_scanned,
+            response_bytes,
+            endpoints,
+        },
     )
 }
 
-// crucible-lint: allow rust-allow -- report assembly keeps each snapshot, pagination, and evidence input explicit.
-#[allow(clippy::too_many_arguments)]
-fn report_view(
-    campaign: &CampaignName,
-    snapshot: CampaignSnapshotId,
-    args: &CampaignReportArgs,
-    summary: CampaignReportSummary,
+struct ReportPageMetrics {
     start_after: Option<u32>,
     next_after: Option<u32>,
     pages_scanned: u32,
     response_bytes: u64,
     endpoints: Vec<CampaignReportEndpointView>,
+}
+
+fn report_view(
+    campaign: &CampaignName,
+    snapshot: CampaignSnapshotId,
+    args: &CampaignReportArgs,
+    summary: CampaignReportSummary,
+    metrics: ReportPageMetrics,
 ) -> Result<CampaignReport, CliError> {
+    let ReportPageMetrics {
+        start_after,
+        next_after,
+        pages_scanned,
+        response_bytes,
+        endpoints,
+    } = metrics;
     let semantic = summary.semantic();
     let continuations = semantic.continuations();
     let outcomes = summary.outcomes();

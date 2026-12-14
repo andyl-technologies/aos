@@ -123,8 +123,7 @@ pub fn registry_list(config: &ApmConfig, mode: RegistryCliMode, printer: &Printe
                 printer.kv("Last update", ts);
             }
             if let Some(ref commit) = summary.last_commit {
-                let short = &commit[..commit.len().min(12)];
-                printer.kv("Last commit", short);
+                printer.kv("Last commit", short_commit(commit));
             }
         } else {
             printer.kv(
@@ -251,7 +250,7 @@ where
                 details.packages_added,
                 details.packages_updated,
                 details.packages_removed,
-                &details.new_commit[..details.new_commit.len().min(12)]
+                short_commit(&details.new_commit)
             ));
             if !details.pruned_overlays.is_empty() {
                 printer.info(&format!(
@@ -558,6 +557,10 @@ pub fn run_trust(config: &ApmConfig, command: &TrustCommand, printer: &Printer) 
     }
 }
 
+fn short_commit(commit: &str) -> &str {
+    aos_core::text::truncate_chars(commit, 12)
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -575,14 +578,9 @@ mod tests {
 
     #[test]
     fn trust_command_parses_pin_list_remove_and_unpin_alias() {
-        let pin = TrustCli::try_parse_from([
-            "trust",
-            "pin",
-            "core",
-            "core:Ed25519:AAAA",
-            "--replace",
-        ])
-        .unwrap();
+        let pin =
+            TrustCli::try_parse_from(["trust", "pin", "core", "core:Ed25519:AAAA", "--replace"])
+                .unwrap();
         assert!(matches!(
             pin.command,
             TrustCommand::Pin {
@@ -662,6 +660,20 @@ mod tests {
             RegistryCliMode::Consumer.add_command_hint(),
             "apm registry add <url>"
         );
-        assert_eq!(RegistryCliMode::Authoring.add_command_hint(), "apr add <url>");
+        assert_eq!(
+            RegistryCliMode::Authoring.add_command_hint(),
+            "apr add <url>"
+        );
+    }
+
+    #[test]
+    fn short_commit_truncates_multibyte_utf8_without_panicking() {
+        // 11 ASCII bytes followed by a multi-byte UTF-8 character straddling byte 12.
+        let multibyte = "12345678901éabcdef";
+        assert_eq!(short_commit(multibyte), "12345678901é");
+
+        let cjk = "日本語テストコミットハッシュ長文";
+        assert_eq!(short_commit(cjk), "日本語テストコミットハッ");
+        assert_eq!(short_commit("abc"), "abc");
     }
 }

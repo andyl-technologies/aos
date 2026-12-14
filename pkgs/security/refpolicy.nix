@@ -20,8 +20,11 @@
   grep,
 }: let
   version = "2.20240916";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "refpolicy";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -50,8 +53,7 @@ in
       hash = "sha256-pOOQcqyRvwkqCGYLJGpJ8+mGyiwWQCpbH60643To10c=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       m4
       python3
       util-linux
@@ -65,106 +67,80 @@ in
     module = ./_refpolicy;
     moduleDeps = [service-management aos-filesystem-provider aos-configuration-lower kernel-interface];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          # The release tarball may extract as "refpolicy" or "refpolicy-${version}"
-          if [ -d refpolicy-${version} ]; then
-            cd refpolicy-${version}
-          elif [ -d refpolicy ]; then
-            cd refpolicy
-          else
-            cd "$(ls -d */ | head -1)"
-          fi
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          # Set policy build options
-          sed -i \
-            -e 's/^#\?DISTRO.*/DISTRO = redhat/' \
-            -e 's/^#\?UBAC.*/UBAC = y/' \
-            -e 's/^#\?DIRECT_INITRC.*/DIRECT_INITRC = n/' \
-            -e 's/^#\?MONOLITHIC.*/MONOLITHIC = n/' \
-            -e 's|^#\?PREFIX.*|PREFIX = '"$out"'|' \
-            build.conf
+    configurePhase = ''
+      # Set policy build options
+      sed -i \
+        -e 's/^#\?DISTRO.*/DISTRO = redhat/' \
+        -e 's/^#\?UBAC.*/UBAC = y/' \
+        -e 's/^#\?DIRECT_INITRC.*/DIRECT_INITRC = n/' \
+        -e 's/^#\?MONOLITHIC.*/MONOLITHIC = n/' \
+        -e 's|^#\?PREFIX.*|PREFIX = '"$out"'|' \
+        build.conf
 
-          # Override individual tool paths in the Makefile.
-          # checkmodule/checkpolicy come from the checkpolicy package,
-          # semodule_package/semodule_link/semodule_expand from semodule-utils,
-          # and semodule/load_policy/setfiles/sefcontext_compile from policycoreutils.
-          sed -i \
-            -e 's|^CHECKPOLICY ?=.*|CHECKPOLICY := ${checkpolicy}/bin/checkpolicy|' \
-            -e 's|^CHECKMODULE ?=.*|CHECKMODULE := ${checkpolicy}/bin/checkmodule|' \
-            -e 's|^SEMOD_PKG ?=.*|SEMOD_PKG := ${semodule-utils}/bin/semodule_package|' \
-            -e 's|^SEMOD_LNK ?=.*|SEMOD_LNK := ${semodule-utils}/bin/semodule_link|' \
-            -e 's|^SEMOD_EXP ?=.*|SEMOD_EXP := ${semodule-utils}/bin/semodule_expand|' \
-            -e 's|^SEMODULE ?=.*|SEMODULE := ${policycoreutils}/sbin/semodule|' \
-            -e 's|^LOADPOLICY ?=.*|LOADPOLICY := ${policycoreutils}/sbin/load_policy|' \
-            -e 's|^SETFILES ?=.*|SETFILES := ${policycoreutils}/sbin/setfiles|' \
-            -e 's|^SEFCONTEXT_COMPILE ?=.*|SEFCONTEXT_COMPILE := ${policycoreutils}/sbin/sefcontext_compile|' \
-            Makefile
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          # Generate modules.conf with all modules enabled
-          make conf
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install DESTDIR=$out
-          make install-headers DESTDIR=$out
+      # Override individual tool paths in the Makefile.
+      # checkmodule/checkpolicy come from the checkpolicy package,
+      # semodule_package/semodule_link/semodule_expand from semodule-utils,
+      # and semodule/load_policy/setfiles/sefcontext_compile from policycoreutils.
+      sed -i \
+        -e 's|^CHECKPOLICY ?=.*|CHECKPOLICY := ${checkpolicy}/bin/checkpolicy|' \
+        -e 's|^CHECKMODULE ?=.*|CHECKMODULE := ${checkpolicy}/bin/checkmodule|' \
+        -e 's|^SEMOD_PKG ?=.*|SEMOD_PKG := ${semodule-utils}/bin/semodule_package|' \
+        -e 's|^SEMOD_LNK ?=.*|SEMOD_LNK := ${semodule-utils}/bin/semodule_link|' \
+        -e 's|^SEMOD_EXP ?=.*|SEMOD_EXP := ${semodule-utils}/bin/semodule_expand|' \
+        -e 's|^SEMODULE ?=.*|SEMODULE := ${policycoreutils}/sbin/semodule|' \
+        -e 's|^LOADPOLICY ?=.*|LOADPOLICY := ${policycoreutils}/sbin/load_policy|' \
+        -e 's|^SETFILES ?=.*|SETFILES := ${policycoreutils}/sbin/setfiles|' \
+        -e 's|^SEFCONTEXT_COMPILE ?=.*|SEFCONTEXT_COMPILE := ${policycoreutils}/sbin/sefcontext_compile|' \
+        Makefile
+    '';
+    preBuild = ''
+      # Generate modules.conf with all modules enabled
+      make conf
+    '';
+    installFlags = [''DESTDIR="$out"''];
+    postInstall = ''
+      make install-headers DESTDIR="$out"
 
-          # Homes are persisted under /var and bound into their FHS locations.
-          # Apply the same labels before and after those bind mounts exist.
-          contexts="$out/etc/selinux/refpolicy/contexts/files/file_contexts.subs_dist"
-          test -f "$contexts"
-          printf '%s\n' '/var/home /home' '/var/roothome /root' >> "$contexts"
+      # Homes are persisted under /var and bound into their FHS locations.
+      # Apply the same labels before and after those bind mounts exist.
+      contexts="$out/etc/selinux/refpolicy/contexts/files/file_contexts.subs_dist"
+      test -f "$contexts"
+      printf '%s\n' '/var/home /home' '/var/roothome /root' >> "$contexts"
 
-          checkmodule -M -m \
-            -o "$out/usr/share/selinux/refpolicy/aos_base.mod" \
-            ${./refpolicy-aos-base.te}
-          semodule_package \
-            -o "$out/usr/share/selinux/refpolicy/aos_base.pp" \
-            -m "$out/usr/share/selinux/refpolicy/aos_base.mod"
+      checkmodule -M -m \
+        -o "$out/usr/share/selinux/refpolicy/aos_base.mod" \
+        ${./refpolicy-aos-base.te}
+      semodule_package \
+        -o "$out/usr/share/selinux/refpolicy/aos_base.pp" \
+        -m "$out/usr/share/selinux/refpolicy/aos_base.mod"
 
-          mkdir -p "$out/libexec"
-          sed \
-            -e "s|@bash@|${bash}|g" \
-            -e "s|@coreutils@|${coreutils}|g" \
-            -e "s|@grep@|${grep}|g" \
-            -e "s|@policycoreutils@|${policycoreutils}|g" \
-            -e "s|@libselinux@|${libselinux}|g" \
-            -e "s|@out@|$out|g" \
-            ${./refpolicy-load-policy.sh} \
-            > "$out/libexec/aos-selinux-load-policy"
-          chmod 0755 "$out/libexec/aos-selinux-load-policy"
-          test -s "$out/usr/share/selinux/refpolicy/aos_base.pp"
+      mkdir -p "$out/libexec"
+      sed \
+        -e "s|@bash@|${bash}|g" \
+        -e "s|@coreutils@|${coreutils}|g" \
+        -e "s|@grep@|${grep}|g" \
+        -e "s|@policycoreutils@|${policycoreutils}|g" \
+        -e "s|@libselinux@|${libselinux}|g" \
+        -e "s|@out@|$out|g" \
+        ${./refpolicy-load-policy.sh} \
+        > "$out/libexec/aos-selinux-load-policy"
+      chmod 0755 "$out/libexec/aos-selinux-load-policy"
+      test -s "$out/usr/share/selinux/refpolicy/aos_base.pp"
 
-          # Patch the installed devel Makefile to use store paths instead
-          # of hardcoded /usr and /etc paths
-          DEVMK=$out/usr/share/selinux/refpolicy/include/Makefile
-          sed -i \
-            -e 's|^NAME ?=.*|NAME := refpolicy|' \
-            -e 's|^SHAREDIR ?=.*|SHAREDIR := '"$out"'/usr/share/selinux|' \
-            -e 's|^PREFIX :=.*|PREFIX := '"$out"'/usr|' \
-            -e 's|^BINDIR :=.*|BINDIR := ${checkpolicy}/bin|' \
-            -e 's|^SBINDIR :=.*|SBINDIR := ${policycoreutils}/sbin|' \
-            -e 's|^CHECKMODULE :=.*|CHECKMODULE := ${checkpolicy}/bin/checkmodule|' \
-            -e 's|^SEMODULE :=.*|SEMODULE := ${policycoreutils}/sbin/semodule|' \
-            -e 's|^SEMOD_PKG :=.*|SEMOD_PKG := ${semodule-utils}/bin/semodule_package|' \
-            "$DEVMK"
-        '';
-      }
-    ];
+      # Patch the installed devel Makefile to use store paths instead
+      # of hardcoded /usr and /etc paths
+      DEVMK=$out/usr/share/selinux/refpolicy/include/Makefile
+      sed -i \
+        -e 's|^NAME ?=.*|NAME := refpolicy|' \
+        -e 's|^SHAREDIR ?=.*|SHAREDIR := '"$out"'/usr/share/selinux|' \
+        -e 's|^PREFIX :=.*|PREFIX := '"$out"'/usr|' \
+        -e 's|^BINDIR :=.*|BINDIR := ${checkpolicy}/bin|' \
+        -e 's|^SBINDIR :=.*|SBINDIR := ${policycoreutils}/sbin|' \
+        -e 's|^CHECKMODULE :=.*|CHECKMODULE := ${checkpolicy}/bin/checkmodule|' \
+        -e 's|^SEMODULE :=.*|SEMODULE := ${policycoreutils}/sbin/semodule|' \
+        -e 's|^SEMOD_PKG :=.*|SEMOD_PKG := ${semodule-utils}/bin/semodule_package|' \
+        "$DEVMK"
+    '';
 
     meta = {
       description = "SELinux Reference Policy — base SELinux policy";

@@ -4,7 +4,7 @@
 //! repository lock, keeping the rebuildable `run.json` projection synchronized
 //! with the verified journal state.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 
@@ -23,14 +23,18 @@ impl StateStore {
     pub(crate) fn read_journal(&self, run_id: &str) -> Result<Vec<JournalEvent>> {
         let directory = self.run_directory(run_id)?;
         let path = directory.join("journal.ndjson");
-        let bytes = match fs::read(&path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => return Err(error).context("reading maintenance journal"),
+        let max_bytes = usize::try_from(MAX_STATE_DOCUMENT_BYTES).unwrap_or(usize::MAX);
+        let Some(bytes) =
+            aos_fs::read_regular_optional(&path, aos_fs::RegularReadOptions::nofollow(max_bytes))
+                .map_err(|error| match error {
+                aos_fs::FsError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("maintenance journal exceeds size limit")
+                }
+                other => anyhow::Error::new(other).context("reading maintenance journal"),
+            })?
+        else {
+            return Ok(Vec::new());
         };
-        if bytes.len() as u64 > MAX_STATE_DOCUMENT_BYTES {
-            bail!("maintenance journal exceeds size limit");
-        }
         let mut events = Vec::new();
         for line in bytes.split(|byte| *byte == b'\n') {
             if line.is_empty() {

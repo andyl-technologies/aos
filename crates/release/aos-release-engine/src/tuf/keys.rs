@@ -19,7 +19,7 @@ use crate::capture;
 /// # Errors
 ///
 /// Returns an error for a missing role or different key IDs or threshold.
-pub(in crate) fn require_policy_match(
+pub(crate) fn require_policy_match(
     root: &RootMetadataV1,
     plan: &ReleasePlan,
     role: TufRole,
@@ -190,8 +190,8 @@ mod tests {
     use aos_release_format::tuf::{TUF_ROOT_V1, TUF_SPEC_VERSION, TufKeyV1};
 
     use super::*;
-    use crate::tuf::parse_utc;
     use crate::tuf::signing::metadata_version;
+    use aos_release_format::validation::parse_utc_rfc3339 as parse_utc;
 
     fn make_key_bytes(seed: u8) -> [u8; 32] {
         [seed; 32]
@@ -203,8 +203,8 @@ mod tests {
         Ok(path)
     }
 
-    fn sample_root_and_plan()
-    -> Result<(RootMetadataV1, ReleasePlan, [u8; 32], [u8; 32], [u8; 32])> {
+    fn sample_root_and_plan() -> Result<(RootMetadataV1, ReleasePlan, [u8; 32], [u8; 32], [u8; 32])>
+    {
         let k1 = make_key_bytes(0x11);
         let k2 = make_key_bytes(0x22);
         let k3 = make_key_bytes(0x33);

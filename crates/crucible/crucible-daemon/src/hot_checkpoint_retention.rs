@@ -646,11 +646,7 @@ fn load_directory_records(
         if name.starts_with(".staging-") {
             continue;
         }
-        if name.len() != 4
-            || !name
-                .bytes()
-                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-        {
+        if !aos_core::digest::is_lower_hex_len(&name, 4) {
             return Err(corrupt("record-name"));
         }
         if !entry
@@ -820,8 +816,13 @@ fn open_existing_writer_lock(path: &Path) -> Result<File, HotCheckpointFallbackR
 }
 
 fn sync_directory(path: &Path) -> Result<(), HotCheckpointFallbackRetentionError> {
-    crate::anchored_fs::sync_directory(path)
-        .map_err(|source| io_error("sync-directory", path, source))
+    aos_fs::sync_directory(path).map_err(|error| {
+        io_error(
+            "sync-directory",
+            path,
+            crate::anchored_fs::fs_error_to_io(error),
+        )
+    })
 }
 
 fn push_bytes(target: &mut Vec<u8>, value: &[u8]) {

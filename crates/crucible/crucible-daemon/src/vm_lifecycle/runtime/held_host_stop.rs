@@ -255,17 +255,18 @@ impl ProductionVmLifecycleLoop {
                 message: String::from("selected network marker phase changed before release"),
             });
         }
+        let release = network_faults::CampaignMarkerRelease {
+            node,
+            marker,
+            marker_icount: proof.marker_icount,
+            physical_raw_icount: proof.physical_raw_icount,
+            physical_icount: proof.physical_icount,
+            selected,
+        };
         self.authority
             .inner
             .network_output_interceptor()
-            .validate_campaign_marker_release(
-                node,
-                marker,
-                proof.marker_icount,
-                proof.physical_raw_icount,
-                proof.physical_icount,
-                selected,
-            )?;
+            .validate_campaign_marker_release(release)?;
         if self.transients.pending_held_host_outcomes.is_some() {
             return Err(SchedulerError::BoundaryViolation {
                 message: String::from("marker release preceded retained peer publication"),
@@ -296,16 +297,7 @@ impl ProductionVmLifecycleLoop {
                 backend.release_parked_campaign_marker(node, marker)?;
                 Ok(())
             },
-            || {
-                network.record_campaign_marker_release(
-                    node,
-                    marker,
-                    proof.marker_icount,
-                    proof.physical_raw_icount,
-                    proof.physical_icount,
-                    selected,
-                )
-            },
+            || network.record_campaign_marker_release(release),
         )?;
         *scheduler = staged_scheduler;
         self.authority
@@ -393,12 +385,14 @@ impl ProductionVmLifecycleLoop {
                 .network_output_interceptor()
                 .validate_campaign_marker_release_for_plan(
                     Some(&staged_plan),
-                    node,
-                    marker,
-                    proof.marker_icount,
-                    proof.physical_raw_icount,
-                    proof.physical_icount,
-                    selected_id,
+                    network_faults::CampaignMarkerRelease {
+                        node,
+                        marker,
+                        marker_icount: proof.marker_icount,
+                        physical_raw_icount: proof.physical_raw_icount,
+                        physical_icount: proof.physical_icount,
+                        selected: selected_id,
+                    },
                 )?;
         }
 

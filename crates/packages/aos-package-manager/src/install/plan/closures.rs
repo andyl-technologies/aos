@@ -1,0 +1,433 @@
+//! Closure resolution, installed-flag tracking, `--no-deps` guards, and profile-root pruning.
+
+use std::collections::{HashMap, HashSet};
+
+use anyhow::{Context, Result};
+use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryDetails};
+use aos_nar::info as narinfo;
+
+use crate::download::{ResolvedDownload, reference_store_path};
+use crate::registry::{RegistrySet, store_path_hash};
+use crate::remove::retained_installed_indexes;
+use crate::resolve::{ResolvedClosure, resolve_multiple};
+use crate::store::{closure_paths, filter_missing};
+
+use super::super::output::install_package_json;
+
+/// The user-controlled flags carried across reinstalls: whether the package
+/// was explicitly installed and whether it is held from upgrades.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct InstalledFlags {
+    pub(crate) explicit: bool,
+    pub(crate) held: bool,
+}
+
+/// Resolve a closure per requested package.
+///
+/// With `preserve_installed_sources` (a reinstall without an explicit
+/// `--registry`), each package is re-resolved from the registry it was
+/// originally installed from instead of the highest-priority provider, so a
+/// reinstall cannot silently switch a package's source.
+pub(in crate::install) fn resolve_install_closures(
+    registries: &RegistrySet,
+    packages: &[String],
+    registry_filter: Option<&str>,
+    preserve_installed_sources: bool,
+    installed: &[InstalledPackageRecord],
+) -> Result<Vec<ResolvedClosure>> {
+    if !preserve_installed_sources {
+        return resolve_multiple(registries, packages, registry_filter);
+    }
+
+    let mut closures = Vec::with_capacity(packages.len());
+    for package in packages {
+        let registry_name = installed_source_registry(package, installed)
+            .ok_or_else(|| anyhow::anyhow!("package not installed: {package}"))?;
+        let resolved = resolve_multiple(
+            registries,
+            std::slice::from_ref(package),
+            Some(registry_name),
+        )
+        .with_context(|| format!("resolving package '{package}'"))?;
+        closures.extend(resolved);
+    }
+    Ok(closures)
+}
+
+/// The registry an installed package was originally installed from, if any.
+fn installed_source_registry<'a>(
+    package: &str,
+    installed: &'a [InstalledPackageRecord],
+) -> Option<&'a str> {
+    let mut fallback = None;
+
+    for meta in installed {
+        let Some(apm) = meta.apm.as_ref() else {
+            continue;
+        };
+        if apm.name != package {
+            continue;
+        }
+
+        if apm.explicit {
+            return Some(apm.registry.as_str());
+        }
+        if fallback.is_none() {
+            fallback = Some(apm.registry.as_str());
+        }
+    }
+
+    fallback
+}
+
+/// Partition base-provided roots out of `closures` while retaining every other
+/// requested root for profile installation.
+pub(in crate::install) fn partition_base_provided_closures(
+    closures: &mut Vec<ResolvedClosure>,
+    mut provided_by: impl FnMut(&ResolvedClosure) -> Option<(String, String)>,
+) -> Vec<(serde_json::Value, String, String)> {
+    let mut provided = Vec::new();
+    closures.retain(|closure| {
+        let Some((name, version)) = provided_by(closure) else {
+            return true;
+        };
+        provided.push((
+            install_package_json(&closure.registry_name, &closure.root, true),
+            name,
+            version,
+        ));
+        false
+    });
+    provided
+}
+
+/// Whether the install would be a no-op: every requested root is already
+/// installed explicitly *at the same store hash*, and every closure member
+/// has an installed-metadata record.
+pub(in crate::install) fn requested_closures_already_installed(
+    closures: &[ResolvedClosure],
+    installed: &[InstalledPackageRecord],
+) -> bool {
+    if closures.is_empty() {
+        return false;
+    }
+
+    closures.iter().all(|closure| {
+        let root_hash = store_path_hash(&closure.root.store_path);
+        let root_explicit =
+            installed_apm_for_hash(installed, root_hash).is_some_and(|apm| apm.explicit);
+
+        root_explicit
+            && closure.closure.iter().all(|meta| {
+                installed_apm_for_hash(installed, store_path_hash(&meta.store_path)).is_some()
+            })
+    })
+}
+
+/// Fail with a "package(s) not installed" error when any requested name has
+/// no installed-metadata record (reinstall precondition).
+pub(in crate::install) fn ensure_reinstall_targets_installed(
+    packages: &[String],
+    installed: &[InstalledPackageRecord],
+) -> Result<()> {
+    let installed_names: HashSet<&str> = installed
+        .iter()
+        .filter_map(|meta| meta.apm.as_ref().map(|apm| apm.name.as_str()))
+        .collect();
+    let missing: Vec<&str> = packages
+        .iter()
+        .map(String::as_str)
+        .filter(|package| !installed_names.contains(package))
+        .collect();
+
+    match missing.as_slice() {
+        [] => Ok(()),
+        [package] => anyhow::bail!("package not installed: {package}"),
+        packages => anyhow::bail!("packages not installed: {}", packages.join(", ")),
+    }
+}
+
+/// Look up the apm metadata record for a store-path hash, if installed.
+fn installed_apm_for_hash<'a>(
+    installed: &'a [InstalledPackageRecord],
+    hash: &str,
+) -> Option<&'a PackageInventoryDetails> {
+    installed.iter().find_map(|meta| {
+        if store_path_hash(&meta.store_path) == hash {
+            meta.apm.as_ref()
+        } else {
+            None
+        }
+    })
+}
+
+/// Index existing explicit/held flags by store-path hash, so an unchanged
+/// path keeps its flags when its metadata is rewritten.
+pub(in crate::install) fn installed_flags_by_hash(
+    installed: &[InstalledPackageRecord],
+) -> HashMap<&str, InstalledFlags> {
+    installed
+        .iter()
+        .filter_map(|meta| {
+            let apm = meta.apm.as_ref()?;
+            Some((
+                store_path_hash(&meta.store_path),
+                InstalledFlags {
+                    explicit: apm.explicit,
+                    held: apm.held,
+                },
+            ))
+        })
+        .collect()
+}
+
+/// Index existing explicit/held flags by package name, so a package whose
+/// store path changed (reinstall from another registry) still keeps them.
+pub(crate) fn installed_flags_by_name(
+    installed: &[InstalledPackageRecord],
+) -> HashMap<&str, InstalledFlags> {
+    let mut flags: HashMap<&str, InstalledFlags> = HashMap::new();
+
+    for meta in installed {
+        let Some(apm) = meta.apm.as_ref() else {
+            continue;
+        };
+        let incoming = InstalledFlags {
+            explicit: apm.explicit,
+            held: apm.held,
+        };
+        match flags.get(apm.name.as_str()) {
+            Some(current) if current.explicit => {}
+            Some(_) if !incoming.explicit => {}
+            _ => {
+                flags.insert(apm.name.as_str(), incoming);
+            }
+        }
+    }
+
+    flags
+}
+
+/// `--no-deps`: shrink each closure to just its root package and fix up the
+/// total NAR size accordingly.
+pub(in crate::install) fn prune_dependency_members(closures: &mut [ResolvedClosure]) {
+    for closure in closures {
+        let root_hash = store_path_hash(&closure.root.store_path).to_string();
+        closure
+            .closure
+            .retain(|meta| store_path_hash(&meta.store_path) == root_hash);
+
+        if closure.closure.is_empty() {
+            closure.closure.push(closure.root.clone());
+        }
+
+        closure.total_nar_size = closure.closure.iter().map(|m| m.nar_size).sum();
+    }
+}
+
+/// `--no-deps` safety check against registry metadata: every dependency
+/// that would normally be installed must already exist in the local store,
+/// otherwise installing only the roots would leave dangling references.
+pub(in crate::install) async fn ensure_skipped_dependencies_present(
+    closures: &[ResolvedClosure],
+) -> Result<()> {
+    let requested_hashes: HashSet<String> = closures
+        .iter()
+        .map(|closure| store_path_hash(&closure.root.store_path).to_string())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut skipped = Vec::new();
+
+    for closure in closures {
+        for meta in &closure.closure {
+            let hash = store_path_hash(&meta.store_path).to_string();
+            if requested_hashes.contains(&hash) || !seen.insert(hash) {
+                continue;
+            }
+            skipped.push(meta);
+        }
+    }
+
+    if skipped.is_empty() {
+        return Ok(());
+    }
+
+    let store_paths: Vec<String> = skipped.iter().map(|meta| meta.store_path.clone()).collect();
+    let missing = filter_missing(&store_paths).await?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let missing_set: HashSet<&str> = missing.iter().map(|path| path.as_str()).collect();
+    let labels: Vec<String> = skipped
+        .iter()
+        .filter(|meta| missing_set.contains(meta.store_path.as_str()))
+        .map(|meta| format!("{} ({})", meta.name, meta.store_path))
+        .collect();
+
+    anyhow::bail!(
+        "--no-deps requested but dependency store path(s) are missing: {}",
+        labels.join(", ")
+    );
+}
+
+/// `--no-deps` safety check against fetched narinfos: the references the
+/// binary cache reports for each root (which can be more current than the
+/// registry metadata) must also be present locally before import.
+pub(in crate::install) async fn ensure_narinfo_references_present(resolved: &[ResolvedDownload]) -> Result<()> {
+    let requested_hashes: HashSet<String> = resolved
+        .iter()
+        .map(|item| narinfo::store_hash(&item.narinfo.store_path).to_string())
+        .collect();
+    let mut seen = HashSet::new();
+    let mut references = Vec::new();
+
+    for item in resolved {
+        let parent_hash = narinfo::store_hash(&item.narinfo.store_path);
+
+        for reference in &item.narinfo.references {
+            let reference_hash = narinfo::store_hash(reference);
+            if reference_hash == parent_hash
+                || requested_hashes.contains(reference_hash)
+                || !seen.insert(reference_hash.to_string())
+            {
+                continue;
+            }
+
+            references.push(reference_store_path(reference, &item.narinfo.store_path));
+        }
+    }
+
+    if references.is_empty() {
+        return Ok(());
+    }
+
+    let missing = filter_missing(&references).await?;
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    anyhow::bail!(
+        "--no-deps requested but dependency store path(s) are missing: {}",
+        missing.join(", ")
+    );
+}
+
+/// Store-path hashes no longer needed after an install or reinstall.
+///
+/// The new closure is always needed. Live closures of unrelated explicit
+/// packages are also needed so their shared implicit dependencies remain
+/// rooted. Other APM-installed entries can be dropped from the next
+/// generation.
+pub(in crate::install) async fn obsolete_installed_hashes_after_install(
+    installed: &[InstalledPackageRecord],
+    explicit_names: &HashSet<&str>,
+    closures: &[ResolvedClosure],
+) -> Result<HashSet<String>> {
+    let mut needed = HashSet::new();
+    for closure in closures {
+        for meta in &closure.closure {
+            needed.insert(store_path_hash(&meta.store_path).to_string());
+            if !meta.source_drv.is_empty() {
+                needed.insert(store_path_hash(&meta.source_drv).to_string());
+            }
+        }
+    }
+
+    let pending_remove_hashes = hashes_for_installed_names(installed, explicit_names);
+    for index in retained_installed_indexes(installed, &pending_remove_hashes) {
+        let meta = &installed[index];
+        let Some(apm) = meta.apm.as_ref() else {
+            continue;
+        };
+
+        for path in closure_paths(&meta.store_path)
+            .await
+            .with_context(|| format!("querying closure for installed package {}", apm.name))?
+        {
+            needed.insert(store_path_hash(&path).to_string());
+        }
+        if !apm.source_drv.is_empty() {
+            needed.insert(store_path_hash(&apm.source_drv).to_string());
+        }
+    }
+
+    Ok(obsolete_installed_hashes(installed, &needed))
+}
+
+fn hashes_for_installed_names(
+    installed: &[InstalledPackageRecord],
+    names: &HashSet<&str>,
+) -> HashSet<String> {
+    installed
+        .iter()
+        .filter_map(|meta| {
+            let apm = meta.apm.as_ref()?;
+            names
+                .contains(apm.name.as_str())
+                .then(|| store_path_hash(&meta.store_path).to_string())
+        })
+        .collect()
+}
+
+pub(in crate::install) fn obsolete_installed_hashes(
+    installed: &[InstalledPackageRecord],
+    needed_hashes: &HashSet<String>,
+) -> HashSet<String> {
+    let mut hashes = HashSet::new();
+    for meta in installed {
+        let Some(apm) = meta.apm.as_ref() else {
+            continue;
+        };
+
+        let hash = store_path_hash(&meta.store_path).to_string();
+        if needed_hashes.contains(&hash) {
+            continue;
+        }
+
+        hashes.insert(hash);
+        if !apm.source_drv.is_empty() {
+            hashes.insert(store_path_hash(&apm.source_drv).to_string());
+        }
+    }
+    hashes
+}
+
+/// Copies profile GC-root symlinks into a replacement generation.
+///
+/// Hashes in `skip_hashes` belong to replaced packages. Existing destination
+/// links are preserved.
+pub(crate) fn copy_roots_except_hashes(
+    from: &crate::profile::Generation,
+    to: &crate::profile::Generation,
+    skip_hashes: &HashSet<String>,
+) -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    for directory in ["usr", "src", "docs", "abilities"] {
+        let source = from.path.join(directory);
+        let destination = to.path.join(directory);
+        std::fs::create_dir_all(&destination)
+            .with_context(|| format!("creating {}", destination.display()))?;
+
+        if source.is_dir() {
+            for entry in std::fs::read_dir(&source)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if skip_hashes.contains(name_str.as_ref()) {
+                    continue;
+                }
+                let target = std::fs::read_link(entry.path())?;
+                let dest = destination.join(&name);
+                if dest.symlink_metadata().is_err() {
+                    symlink(&target, &dest).with_context(|| {
+                        format!("copying root {} -> {}", dest.display(), target.display())
+                    })?;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}

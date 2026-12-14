@@ -335,13 +335,17 @@ pub(in crate::registry_ops) fn append_package_provenance_transparency_log(
             provenance_file_ref
         );
     }
+    const MAX_PROVENANCE_FILE_BYTES: usize = 4 * 1024 * 1024;
+    const MAX_TRANSPARENCY_LOG_BYTES: usize = 64 * 1024 * 1024;
     ensure_safe_package_provenance_statement_path(&provenance_file_ref)?;
-    let provenance_file = fs::read(provenance_file_path).with_context(|| {
-        format!(
-            "reading provenance artifact {}",
-            provenance_file_path.display()
-        )
-    })?;
+    let provenance_file =
+        crate::fs_io::read_bounded_bytes(provenance_file_path, MAX_PROVENANCE_FILE_BYTES)
+            .with_context(|| {
+                format!(
+                    "reading provenance artifact {}",
+                    provenance_file_path.display()
+                )
+            })?;
     let measurement = artifact
         .attestation
         .measurement
@@ -372,9 +376,9 @@ pub(in crate::registry_ops) fn append_package_provenance_transparency_log(
         },
     };
 
-    if path.is_file() {
-        let content =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    if let Some(content) =
+        crate::fs_io::read_bounded_utf8_optional(&path, MAX_TRANSPARENCY_LOG_BYTES)?
+    {
         let (_, _, entries) =
             parse_package_provenance_transparency_log(&content, &path.display().to_string())?;
         if let Some(existing) = entries
@@ -414,12 +418,10 @@ pub(in crate::registry_ops) fn append_package_provenance_transparency_log(
 pub(in crate::registry_ops) fn read_package_provenance_transparency_log_state(
     path: &Path,
 ) -> Result<(u64, Option<String>)> {
-    let content = match fs::read_to_string(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            return Ok((0, None));
-        }
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    const MAX_TRANSPARENCY_LOG_BYTES: usize = 64 * 1024 * 1024;
+    let Some(content) = crate::fs_io::read_bounded_utf8_optional(path, MAX_TRANSPARENCY_LOG_BYTES)?
+    else {
+        return Ok((0, None));
     };
     let (next_sequence, previous_entry_hash, _) =
         parse_package_provenance_transparency_log(&content, &path.display().to_string())?;
@@ -497,14 +499,12 @@ pub(in crate::registry_ops) fn parse_package_provenance_transparency_log(
 }
 
 fn ensure_transparency_log_extends_head(dir: &Path, path: &Path) -> Result<()> {
+    const MAX_TRANSPARENCY_LOG_BYTES: usize = 64 * 1024 * 1024;
     let Some(head_log) = head_package_provenance_transparency_log(dir)? else {
         return Ok(());
     };
-    let current = match fs::read(path) {
-        Ok(content) => content,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
-    };
+    let current = crate::fs_io::read_bounded_bytes_optional(path, MAX_TRANSPARENCY_LOG_BYTES)?
+        .unwrap_or_default();
     ensure_transparency_bytes_extend_head(dir, &current, &head_log, &path.display().to_string())
 }
 

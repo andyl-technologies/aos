@@ -77,6 +77,8 @@ pub struct ReleaseTrustReceipt {
 /// File placed beside authenticated package/store metadata after sync.
 pub const RELEASE_TRUST_RECEIPT: &str = ".release-trust.json";
 
+const MAX_RELEASE_TRUST_RECEIPT_BYTES: usize = 64 * 1024;
+
 /// Reads and validates the locally retained authenticated-release receipt.
 ///
 /// # Errors
@@ -88,13 +90,16 @@ pub fn load_release_trust_receipt(
     expected_registry: &str,
 ) -> Result<Option<ReleaseTrustReceipt>> {
     let path = registry_dir.join(RELEASE_TRUST_RECEIPT);
-    if !path.is_file() {
-        return Ok(None);
-    }
-    let receipt: ReleaseTrustReceipt = serde_json::from_slice(
-        &std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?,
+    let Some(bytes) = aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_RELEASE_TRUST_RECEIPT_BYTES),
     )
-    .with_context(|| format!("parsing {}", path.display()))?;
+    .with_context(|| format!("reading {}", path.display()))?
+    else {
+        return Ok(None);
+    };
+    let receipt: ReleaseTrustReceipt =
+        serde_json::from_slice(&bytes).with_context(|| format!("parsing {}", path.display()))?;
     if receipt.schema != "aos.registry-release-trust/v1"
         || receipt.registry != expected_registry
         || semver::Version::parse(&receipt.release_tag).is_err()

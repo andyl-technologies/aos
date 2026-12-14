@@ -49,6 +49,7 @@
       candidateNames = lib.unique (
         lib.optionals (pname != null && major != null && minor != null) [
           "${pname}-${major}_${minor}"
+          "${pname}-${major}-${minor}"
         ]
         ++ lib.optionals (pname != null && major != null) ["${pname}-${major}"]
         ++ lib.optional (pname != null) pname

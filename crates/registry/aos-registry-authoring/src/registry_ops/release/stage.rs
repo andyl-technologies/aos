@@ -2,6 +2,8 @@
 
 use super::*;
 
+const MAX_PREPARATION_CHECKPOINT_BYTES: usize = 1024 * 1024;
+
 pub(super) fn print_stage_record(
     record: &crate::registry::staging::StageRecord,
     printer: &Printer,
@@ -31,23 +33,22 @@ pub(super) struct StageReleaseRequest<'a> {
     pub container_graph: Option<&'a aos_registry_format::staging::StageContainerGraph>,
 }
 
-pub(super) async fn stage_registry_release(
-    request: StageReleaseRequest<'_>,
-    printer: &Printer,
-) -> Result<()> {
-    let StageReleaseRequest {
-        dir,
-        registry,
-        id,
-        expected_revision,
-        options,
-        container_layout,
-        container_graph,
-    } = request;
-    if options.dry_run {
-        print_release_plan(dir, registry, options, printer);
-        return Ok(());
-    }
+struct PreparedStageWorkspace {
+    stages: crate::registry::staging::LocalStageStore,
+    _source_lock: ReleaseLock,
+    source_branch: String,
+    workspace: PathBuf,
+    prepared: ReleaseTreeOptions,
+}
+
+fn prepare_stage_workspace(
+    dir: &Path,
+    registry: &str,
+    id: &str,
+    expected_revision: Option<u64>,
+    options: &ReleaseTreeOptions,
+    container_graph: Option<&aos_registry_format::staging::StageContainerGraph>,
+) -> Result<PreparedStageWorkspace> {
     let stages = crate::registry::staging::LocalStageStore::open(dir)?;
     let _source_lock = ReleaseLock::acquire(dir)?;
     let source_branch = git2::Repository::open(dir)?
@@ -105,6 +106,56 @@ pub(super) async fn stage_registry_release(
         // pointer. Retrying artifact generation must never reauthor it.
         prepared.store_publish = None;
     }
+    Ok(PreparedStageWorkspace {
+        stages,
+        _source_lock,
+        source_branch,
+        workspace,
+        prepared,
+    })
+}
+
+pub(super) async fn stage_registry_release(
+    request: StageReleaseRequest<'_>,
+    printer: &Printer,
+) -> Result<()> {
+    let StageReleaseRequest {
+        dir,
+        registry,
+        id,
+        expected_revision,
+        options,
+        container_layout,
+        container_graph,
+    } = request;
+    if options.dry_run {
+        print_release_plan(dir, registry, options, printer);
+        return Ok(());
+    }
+    let dir_owned = dir.to_path_buf();
+    let registry_owned = registry.to_string();
+    let id_owned = id.to_string();
+    let options_owned = options.clone();
+    let container_graph_owned = container_graph.cloned();
+    let PreparedStageWorkspace {
+        stages,
+        _source_lock,
+        source_branch,
+        workspace,
+        prepared,
+    } = tokio::task::spawn_blocking(move || {
+        prepare_stage_workspace(
+            &dir_owned,
+            &registry_owned,
+            &id_owned,
+            expected_revision,
+            &options_owned,
+            container_graph_owned.as_ref(),
+        )
+    })
+    .await
+    .context("joining stage workspace preparation task")??;
+
     let preparation_printer = Printer::new(0, printer.mode() == OutputMode::Quiet, false);
     prepare_release_registry_tree(&workspace, registry, &prepared, false, &preparation_printer)
         .await?;
@@ -112,11 +163,18 @@ pub(super) async fn stage_registry_release(
         .map(crate::registry::container_stage::graph_objects)
         .unwrap_or_default();
     if let (Some(layout), Some(graph)) = (container_layout, container_graph) {
-        crate::registry::container_stage::capture_layout_objects(
-            layout,
-            graph,
-            &stages.objects_path(),
-        )?;
+        let layout_owned = layout.to_path_buf();
+        let graph_owned = graph.clone();
+        let objects_path = stages.objects_path();
+        tokio::task::spawn_blocking(move || {
+            crate::registry::container_stage::capture_layout_objects(
+                &layout_owned,
+                &graph_owned,
+                &objects_path,
+            )
+        })
+        .await
+        .context("joining container layout capture task")??;
     }
     let mut canonical_registry = registry.to_string();
     for destination in &options.upload_urls {
@@ -127,20 +185,21 @@ pub(super) async fn stage_registry_release(
             canonical_registry = target.registry;
         }
     }
+    let release_id = options.version.to_string();
     let captured = stages
-        .capture(
+        .capture(&crate::registry::staging::StageCaptureRequest {
             id,
-            &canonical_registry,
-            &options.version.to_string(),
-            &source_branch,
-            &workspace,
+            registry: &canonical_registry,
+            release_id: &release_id,
+            source_branch: &source_branch,
+            workspace: &workspace,
             expected_revision,
-            Some(&prepared.cache_dir),
-            &options.upload_urls,
-            &options.upload_auth,
+            cache_dir: Some(&prepared.cache_dir),
+            destinations: &options.upload_urls,
+            auth: &options.upload_auth,
             container_graph,
-            &graph_objects,
-        )
+            graph_objects: &graph_objects,
+        })
         .await?;
     let record = stages
         .upload(
@@ -270,26 +329,35 @@ pub(super) fn restore_preparation_checkpoint(
     options: &ReleaseTreeOptions,
 ) -> Result<bool> {
     let path = preparation_checkpoint_path(workspace)?;
-    if path.exists() {
-        if fs::metadata(&path)?.len() > 1024 * 1024 {
+    match aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PREPARATION_CHECKPOINT_BYTES),
+    ) {
+        Ok(Some(bytes)) => {
+            let saved: PreparationCheckpoint = serde_json::from_slice(&bytes)?;
+            if saved != *checkpoint {
+                bail!(
+                    "interrupted preparation has different authoring inputs; restore its exact source commit and release options before resuming"
+                );
+            }
+        }
+        Ok(None) => {
+            if workspace.exists() {
+                bail!(
+                    "candidate workspace exists without a preparation checkpoint; inspect it before reuse"
+                );
+            }
+            crate::registry::publication_surface::write_new_durable(
+                &path,
+                &serde_json::to_vec(checkpoint)?,
+            )?;
+        }
+        Err(aos_fs::FsError::ExceedsLimit { .. }) => {
             bail!("stage preparation checkpoint exceeds its size limit");
         }
-        let saved: PreparationCheckpoint = serde_json::from_slice(&fs::read(&path)?)?;
-        if saved != *checkpoint {
-            bail!(
-                "interrupted preparation has different authoring inputs; restore its exact source commit and release options before resuming"
-            );
+        Err(error) => {
+            return Err(error).with_context(|| format!("reading {}", path.display()));
         }
-    } else {
-        if workspace.exists() {
-            bail!(
-                "candidate workspace exists without a preparation checkpoint; inspect it before reuse"
-            );
-        }
-        crate::registry::publication_surface::write_new_durable(
-            &path,
-            &serde_json::to_vec(checkpoint)?,
-        )?;
     }
 
     if !workspace.exists() {
@@ -378,30 +446,29 @@ pub fn load_container_release_attachment(
 }
 
 pub(super) fn read_bounded_container_json(path: &Path, label: &str) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path)
-        .with_context(|| format!("reading {label} metadata {}", path.display()))?;
-    if !metadata.file_type().is_file() {
-        bail!(
-            "{label} is not a non-symlink regular file: {}",
-            path.display()
-        );
-    }
-    let size = usize::try_from(metadata.len()).unwrap_or(usize::MAX);
-    if size > MAX_JSON_BYTES {
-        bail!(
-            "{label} is {size} bytes; the limit is {MAX_JSON_BYTES} bytes: {}",
-            path.display()
-        );
-    }
-    let bytes = fs::read(path).with_context(|| format!("reading {label} {}", path.display()))?;
-    if bytes.len() > MAX_JSON_BYTES {
-        bail!(
-            "{label} grew to {} bytes; the limit is {MAX_JSON_BYTES} bytes: {}",
-            bytes.len(),
-            path.display()
-        );
-    }
-    Ok(bytes)
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(MAX_JSON_BYTES)).map_err(
+        |error| match error {
+            aos_fs::FsError::ExceedsLimit { max_bytes } => anyhow::anyhow!(
+                "{label} exceeds the {max_bytes} byte limit: {}",
+                path.display()
+            ),
+            aos_fs::FsError::NotRegularFile => anyhow::anyhow!(
+                "{label} is not a non-symlink regular file: {}",
+                path.display()
+            ),
+            aos_fs::FsError::Io { source, .. }
+                if rustix::io::Errno::from_io_error(&source) == Some(rustix::io::Errno::LOOP) =>
+            {
+                anyhow::anyhow!(
+                    "{label} is not a non-symlink regular file: {}",
+                    path.display()
+                )
+            }
+            other => {
+                anyhow::Error::new(other).context(format!("reading {label} {}", path.display()))
+            }
+        },
+    )
 }
 
 /// Publish a release's `--store-path` into the registry tree.

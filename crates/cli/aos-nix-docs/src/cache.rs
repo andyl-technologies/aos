@@ -16,6 +16,9 @@ use anyhow::{Context, Result};
 
 use crate::model::{DOC_INDEX_SCHEMA_VERSION, DocIndex};
 
+/// Maximum documentation cache file size read into memory (64 MiB).
+const MAX_DOC_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Returns the cache file path for a local source root.
 ///
 /// For local repos: `<root>/.aos-doc-cache.json`
@@ -33,22 +36,25 @@ pub fn cache_path_for_remote(source_hash: &str) -> Option<PathBuf> {
 
 /// Loads a cached [`DocIndex`] from disk, if the file exists.
 ///
-/// Returns `Ok(None)` when `cache_file` is not a regular file, so a missing
-/// cache is not an error.
+/// Returns `Ok(None)` when `cache_file` does not exist, so a missing cache is
+/// not an error.
 ///
 /// # Errors
 ///
-/// Returns an error if the file exists but cannot be read, or if its
-/// contents are not a valid JSON-serialized [`DocIndex`].
+/// Returns an error if the file exists but is not a bounded regular file,
+/// cannot be read, or its contents are not a valid JSON-serialized
+/// [`DocIndex`].
 pub fn load_cache(cache_file: &Path) -> Result<Option<DocIndex>> {
-    if !cache_file.is_file() {
+    let Some(bytes) = aos_fs::read_regular_optional(
+        cache_file,
+        aos_fs::RegularReadOptions::nofollow(MAX_DOC_CACHE_BYTES),
+    )
+    .with_context(|| format!("reading cache at {}", cache_file.display()))?
+    else {
         return Ok(None);
-    }
+    };
 
-    let data = std::fs::read_to_string(cache_file)
-        .with_context(|| format!("reading cache at {}", cache_file.display()))?;
-
-    let index: DocIndex = serde_json::from_str(&data)
+    let index: DocIndex = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing cache at {}", cache_file.display()))?;
 
     Ok(Some(index))

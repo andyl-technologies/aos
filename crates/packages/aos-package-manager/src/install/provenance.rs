@@ -6,15 +6,15 @@
 //! validates key lifetimes against the transparency log sequence.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
-use std::io::Read as _;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context, Result};
 use aos_registry_format::consumer::{
     PackageMeta, RegistryRootConfig, validate_attestation_provenance_ref, validate_registry_name,
 };
+
+/// Upper bound on cached registry provenance and trust artifacts (16 MiB).
+const MAX_REGISTRY_ARTIFACT_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::config::ApmConfig;
 use crate::provenance;
@@ -296,14 +296,11 @@ fn read_registry_cache_artifact(
         );
     }
 
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&path)
-        .with_context(|| format!("reading {label} {}", path.display()))?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)
-        .with_context(|| format!("reading {label} {}", path.display()))?;
+    let content = aos_fs::read_regular_to_string(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_ARTIFACT_BYTES),
+    )
+    .with_context(|| format!("reading {label} {}", path.display()))?;
     Ok((path, content))
 }
 

@@ -90,85 +90,27 @@ in rec {
           ebpf-net-package
         ]
         ++ pkgs.lib.optional (cross-aarch64-build != null) cross-aarch64-build;
-    } ''
-      assert_static_elf() {
-        bin="$1"
-        test -x "$bin"
-        if ${pkgs.binutils}/bin/readelf -l "$bin" | grep -Fq 'INTERP'; then
-          echo "expected static ELF without PT_INTERP: $bin" >&2
-          exit 1
-        fi
-        if ${pkgs.binutils}/bin/readelf -d "$bin" 2>/dev/null | grep -Fq '(NEEDED)'; then
-          echo "expected static ELF without NEEDED entries: $bin" >&2
-          exit 1
-        fi
-      }
-
-      assert_static_elf ${crucible-guest-package}/bin/crucible-guest
-      assert_static_elf ${nix-store-provider-package}/bin/aos-nix-store-provider
-      assert_static_elf ${ebpf-lsm-package}/bin/aos-ebpf-lsm-provider
-      assert_static_elf ${ebpf-net-package}/bin/aos-ebpf-net-policy-provider
-
-      ${crucible-guest-package}/bin/crucible-guest --help > "$TMPDIR/crucible-guest.help"
-      grep -Fq 'verbs:' "$TMPDIR/crucible-guest.help"
-
-      if ${nix-store-provider-package}/bin/aos-nix-store-provider --invalid-probe 2>"$TMPDIR/nix-store.err"; then
-        echo "aos-nix-store-provider unexpectedly accepted invalid arguments" >&2
-        exit 1
-      fi
-      test -s "$TMPDIR/nix-store.err"
-
-      assert_bpf_object() {
-        obj="$1"
-        test -f "$obj"
-        ${pkgs.binutils}/bin/readelf -h "$obj" | grep -Fq 'Linux BPF'
-        ${pkgs.binutils}/bin/readelf -S "$obj" | grep -Fq '.BTF'
-        if ${pkgs.binutils}/bin/readelf -S "$obj" | grep -Fq '.debug_info'; then
-          echo "expected DWARF stripped from eBPF object: $obj" >&2
-          exit 1
-        fi
-      }
-
-      assert_bpf_object ${ebpf-lsm-package}/lib/bpf/aos-ebpf-lsm-task-audit.bpf.o
-      assert_bpf_object ${ebpf-net-package}/lib/bpf/aos-ebpf-net-policy.bpf.o
-
-      cat > "$TMPDIR/lsm-policy.json" <<'JSON'
-      {
-        "version": 1,
-        "name": "aos-lsm-task-audit",
-        "programs": ["aos_lsm_file_mprotect"]
-      }
-      JSON
-      ${ebpf-lsm-package}/libexec/aos-ebpf-lsm-loader validate \
-        --policy "$TMPDIR/lsm-policy.json" \
-        --object ${ebpf-lsm-package}/lib/bpf/aos-ebpf-lsm-task-audit.bpf.o
-
-      cat > "$TMPDIR/net-policy.json" <<'JSON'
-      {
-        "version": 1,
-        "package": "sample",
-        "mode": "private",
-        "securityLabel": "aos-pkg-sample",
-        "tcp": {"bind": [8000], "connect": [443]},
-        "ebpf": {
-          "identity": "aos-pkg-sample",
-          "hooks": ["socket_bind", "socket_connect"],
-          "tcp": {"bind": [8000], "connect": [443]}
-        }
-      }
-      JSON
-      ${ebpf-net-package}/libexec/aos-ebpf-net-policy-loader validate \
-        --policy "$TMPDIR/net-policy.json" \
-        --object ${ebpf-net-package}/lib/bpf/aos-ebpf-net-policy.bpf.o
-
-      ${pkgs.lib.optionalString (cross-aarch64-build != null) ''
-        ${pkgs.python3}/bin/python3 ${../../tools/bazel/tests/verify_cross_aarch64_elf.py} \
-          ${cross-aarch64-build}/packages ${pkgs.binutils}/bin/readelf
-      ''}
-
-      mkdir -p "$out"
-      printf 'PASS\n' > "$out/result"
-    '';
+    } (
+      ''
+        READELF=${pkgs.lib.escapeShellArg "${pkgs.binutils}/bin/readelf"}
+        PYTHON3=${pkgs.lib.escapeShellArg "${pkgs.python3}/bin/python3"}
+        CRUCIBLE_GUEST_PKG=${pkgs.lib.escapeShellArg "${crucible-guest-package}"}
+        NIX_STORE_PROVIDER_PKG=${pkgs.lib.escapeShellArg "${nix-store-provider-package}"}
+        EBPF_LSM_PKG=${pkgs.lib.escapeShellArg "${ebpf-lsm-package}"}
+        EBPF_NET_PKG=${pkgs.lib.escapeShellArg "${ebpf-net-package}"}
+        CROSS_AARCH64_PACKAGES=${pkgs.lib.escapeShellArg (
+          if cross-aarch64-build != null
+          then "${cross-aarch64-build}/packages"
+          else ""
+        )}
+        VERIFY_CROSS_AARCH64_PY=${pkgs.lib.escapeShellArg (
+          if cross-aarch64-build != null
+          then "${../../tools/bazel/tests/verify_cross_aarch64_elf.py}"
+          else ""
+        )}
+      ''
+      + builtins.readFile ./_bazel-cross-static-ebpf.sh
+    );
 
   dev-parity-workspace = devParityWorkspace;
 

@@ -4,8 +4,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
+use aos_boot_media::process::{DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, run_bounded_output};
+
+const MAX_PROC_METRICS_BYTES: usize = 1024 * 1024;
+const ZPOOL_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs one bounded maintenance operation.
 ///
@@ -53,11 +58,17 @@ fn check_health(pool: &str) -> Result<()> {
 }
 
 fn publish_metrics(pool: &str, destination: &Path) -> Result<()> {
-    let arcstats = fs::read_to_string("/proc/spl/kstat/zfs/arcstats")
-        .context("reading OpenZFS ARC statistics")?;
+    let arcstats = crate::read_bounded_proc_or_sys_text(
+        Path::new("/proc/spl/kstat/zfs/arcstats"),
+        MAX_PROC_METRICS_BYTES,
+    )
+    .context("reading OpenZFS ARC statistics")?;
     let buddyinfo =
-        fs::read_to_string("/proc/buddyinfo").context("reading buddy allocator state")?;
-    let vmstat = fs::read_to_string("/proc/vmstat").context("reading virtual-memory counters")?;
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/buddyinfo"), MAX_PROC_METRICS_BYTES)
+            .context("reading buddy allocator state")?;
+    let vmstat =
+        crate::read_bounded_proc_or_sys_text(Path::new("/proc/vmstat"), MAX_PROC_METRICS_BYTES)
+            .context("reading virtual-memory counters")?;
     let health = zpool_output(&["list", "-H", "-o", "health", pool])?;
     let fragmentation = zpool_output(&["list", "-H", "-o", "fragmentation", pool])?;
 
@@ -68,21 +79,26 @@ fn publish_metrics(pool: &str, destination: &Path) -> Result<()> {
     write_vm_metrics(&mut metrics, &vmstat)?;
     write_pool_metrics(&mut metrics, pool, health.trim(), fragmentation.trim())?;
 
-    let parent = destination
-        .parent()
-        .context("metrics destination has no parent")?;
-    fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let staging = destination.with_extension("tmp");
-    fs::write(&staging, metrics).with_context(|| format!("writing {}", staging.display()))?;
-    fs::rename(&staging, destination)
-        .with_context(|| format!("publishing {}", destination.display()))
+    aos_fs::write_atomic(
+        destination,
+        metrics.as_bytes(),
+        aos_fs::AtomicWriteOptions::new()
+            .mode(0o644)
+            .create_parents(true),
+    )
+    .with_context(|| format!("publishing {}", destination.display()))
 }
 
 fn zpool_output(arguments: &[&str]) -> Result<String> {
-    let output = Command::new("zpool")
-        .args(arguments)
-        .output()
-        .context("executing zpool")?;
+    let mut command = Command::new("zpool");
+    command.args(arguments);
+    let output = run_bounded_output(
+        &mut command,
+        ZPOOL_TIMEOUT,
+        DEFAULT_MAX_STDOUT,
+        DEFAULT_MAX_STDERR,
+    )
+    .context("executing zpool")?;
     ensure!(
         output.status.success(),
         "zpool {} failed: {}",
@@ -213,8 +229,8 @@ fn write_numa_metrics(output: &mut String) -> Result<()> {
         if !path.is_file() {
             continue;
         }
-        let contents =
-            fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        let contents = crate::read_bounded_proc_or_sys_text(&path, MAX_PROC_METRICS_BYTES)
+            .with_context(|| format!("reading {}", path.display()))?;
         for line in contents.lines() {
             let columns = line.split_whitespace().collect::<Vec<_>>();
             if columns.len() < 4 {

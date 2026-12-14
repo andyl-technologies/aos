@@ -63,7 +63,7 @@ fn run_accessor(
         &mut command,
         None,
         limit,
-        &crate::input::ImportControl(cancellation),
+        &aos_activation::adapter::FixedRuntimeControl::new(60_000).with_cancellation(cancellation),
         &environment,
     )?;
     ensure!(

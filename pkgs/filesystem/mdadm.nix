@@ -33,8 +33,11 @@
     AUTO +1.x -all
     CREATE owner=root group=root mode=0600 auto=yes metadata=1.2
   '';
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     smokeTest = lib.qualification.pythonScriptProbe {
       primary = {
@@ -63,71 +66,50 @@ in
       hash = "sha256-m0iPNe0VPfmZJLX+Qe7TgOhRLejxihGGKMrN1oGx1XM=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       pkg-config
     ];
     # libudev synchronizes array creation with udev's /dev/md/<name> symlink
     # publication; the udev rules and the monitor units reference systemd.
     runtimeDeps = [systemd];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd mdadm-${version}
-        '';
-      }
-      {
-        name = "build";
-        # The plain Makefile honors CC and the CWFLAGS/CXFLAGS pair. Upstream's
-        # CWFLAGS carries -Werror, which is not stable across compiler
-        # releases, so the warning set is restated without it. BINDIR is the
-        # absolute store path because the udev rules and systemd units embed
-        # it verbatim; the rootfs has no /sbin/mdadm. CHECK_RUN_DIR=0 skips
-        # the /run existence probe that cannot succeed in the build sandbox.
-        script = ''
-          make -j$NIX_BUILD_CORES \
-            CC="$CC" \
-            CWFLAGS="-Wall -Wextra -Wno-unused-parameter -Wformat -Wformat-security -fstack-protector-strong -fPIE" \
-            CXFLAGS="-O2" \
-            CHECK_RUN_DIR=0 \
-            BINDIR="$out/sbin" \
-            CONFFILE=/etc/mdadm.conf \
-            CONFFILE2="$out/etc/mdadm.conf" \
-            UDEVDIR="$out/lib/udev" \
-            SYSTEMD_DIR="$out/lib/systemd/system" \
-            MANDIR="$out/share/man" \
-            mdadm mdmon
-        '';
-      }
-      {
-        name = "install";
-        # The Makefile hardcodes /usr/bin/install and splices $(STRIP) into
-        # the install command line; the build environment exports STRIP as
-        # the path to the strip binary, which install would treat as a file
-        # to copy. Name the coreutils install and clear STRIP explicitly.
-        script = ''
-          make \
-            INSTALL=install \
-            STRIP= \
-            CHECK_RUN_DIR=0 \
-            BINDIR="$out/sbin" \
-            CONFFILE=/etc/mdadm.conf \
-            CONFFILE2="$out/etc/mdadm.conf" \
-            UDEVDIR="$out/lib/udev" \
-            SYSTEMD_DIR="$out/lib/systemd/system" \
-            MANDIR="$out/share/man" \
-            install install-systemd
-
-          mkdir -p $out/etc
-          cat > $out/etc/mdadm.conf <<'CONF'
-          ${defaultConfig}
-          CONF
-        '';
-      }
+    sourceRoot = "mdadm-${version}";
+    # BINDIR is the absolute store path because the udev rules and systemd
+    # units embed it verbatim; the rootfs has no /sbin/mdadm. CHECK_RUN_DIR=0
+    # skips the /run existence probe that cannot succeed in the build sandbox.
+    makeFlags = [
+      "CHECK_RUN_DIR=0"
+      ''BINDIR="$out/sbin"''
+      "CONFFILE=/etc/mdadm.conf"
+      ''CONFFILE2="$out/etc/mdadm.conf"''
+      ''UDEVDIR="$out/lib/udev"''
+      ''SYSTEMD_DIR="$out/lib/systemd/system"''
+      ''MANDIR="$out/share/man"''
     ];
+    # The plain Makefile honors CC and the CWFLAGS/CXFLAGS pair. Upstream's
+    # CWFLAGS carries -Werror, which is not stable across compiler releases, so
+    # the warning set is restated without it.
+    buildFlags = [
+      ''CC="$CC"''
+      ''CWFLAGS="-Wall -Wextra -Wno-unused-parameter -Wformat -Wformat-security -fstack-protector-strong -fPIE"''
+      ''CXFLAGS="-O2"''
+    ];
+    buildTargets = ["mdadm" "mdmon"];
+    # The Makefile hardcodes /usr/bin/install and splices $(STRIP) into the
+    # install command line; the build environment exports STRIP as the path to
+    # the strip binary, which install would treat as a file to copy. Name the
+    # coreutils install and clear STRIP explicitly.
+    installFlags = [
+      "INSTALL=install"
+      "STRIP="
+    ];
+    installTargets = ["install" "install-systemd"];
+    postInstall = ''
+      mkdir -p "$out/etc"
+      cat > "$out/etc/mdadm.conf" <<'CONF'
+      ${defaultConfig}
+      CONF
+    '';
 
     meta = {
       description = "mdadm — manage Linux MD software RAID arrays";

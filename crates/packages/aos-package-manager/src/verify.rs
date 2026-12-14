@@ -32,8 +32,6 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use aos_archive::{ArchiveError, Codec, DecodeLimits};
-#[cfg(test)]
-use base64::Engine as _;
 
 use crate::error::PackageError;
 use aos_cli_ui::output::Printer;
@@ -47,7 +45,7 @@ use aos_registry_client::registry::store_path_hash;
 use aos_nar::verify::sha256_hashes_equal;
 
 #[cfg(test)]
-use aos_nar::verify::{extract_regular_file_nar, sha256_file, sha256_stream};
+use aos_nar::verify::{sha256_file, sha256_stream};
 
 /// Verifies a transport payload against its expected download digest.
 ///
@@ -144,20 +142,18 @@ pub fn verify_nar_blessed_with_compression(
     };
     let file = File::open(path)
         .with_context(|| format!("opening {} for blessed NAR verification", path.display()))?;
-    let (digest, total) = aos_archive::hash_decompressed(
-        BufReader::new(file),
-        codec,
-        DecodeLimits::new(cap),
-    )
-    .map_err(|error| match error {
-        ArchiveError::ExceedsOutputLimit { limit } => anyhow::anyhow!(
-            "decompressed NAR from {} exceeds the largest blessed size ({limit} bytes); \
+    let (digest, total) =
+        aos_archive::hash_decompressed(BufReader::new(file), codec, DecodeLimits::new(cap))
+            .map_err(|error| match error {
+                ArchiveError::ExceedsOutputLimit { limit } => anyhow::anyhow!(
+                    "decompressed NAR from {} exceeds the largest blessed size ({limit} bytes); \
              refusing to continue decompressing untrusted input",
-            path.display(),
-        ),
-        other => anyhow::Error::new(other)
-            .context(format!("decompressing {}", path.display())),
-    })?;
+                    path.display(),
+                ),
+                other => {
+                    anyhow::Error::new(other).context(format!("decompressing {}", path.display()))
+                }
+            })?;
 
     let actual = digest.to_string();
     if blessed.iter().any(|nar| nar.matches(&actual, total)) {

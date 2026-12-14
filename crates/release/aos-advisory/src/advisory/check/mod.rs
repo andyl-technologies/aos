@@ -222,16 +222,63 @@ pub fn evaluate_check_with_options(options: &CheckOptions) -> AdvisoryCheckRepor
     acc.into_report(today_label, effective_offline, options.hermetic)
 }
 
+/// Upper bound on captured stdout or stderr per stream from `nix-build -A checks.advisories`.
+const MAX_NIX_GATE_STREAM_BYTES: usize = 2 * 1024 * 1024;
+
 pub(super) fn run_nix_advisory_gate(repo: &Path) -> Result<()> {
-    let output = Command::new("nix-build")
+    let mut child = Command::new("nix-build")
         .args(["-A", "checks.advisories", "--no-out-link"])
         .current_dir(repo)
-        .output()
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .context("failed to invoke `nix-build -A checks.advisories --no-out-link`")?;
-    if output.status.success() {
+
+    let stdout = child
+        .stdout
+        .take()
+        .context("capturing nix-build stdout pipe")?;
+    let stderr = child
+        .stderr
+        .take()
+        .context("capturing nix-build stderr pipe")?;
+
+    // Drain stdout and stderr concurrently so neither pipe buffer can fill and
+    // deadlock the child process before wait().
+    let stdout_handle =
+        std::thread::spawn(move || aos_core::io::read_bounded(stdout, MAX_NIX_GATE_STREAM_BYTES));
+    let stderr_handle =
+        std::thread::spawn(move || aos_core::io::read_bounded(stderr, MAX_NIX_GATE_STREAM_BYTES));
+
+    let stdout_result = stdout_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("nix-build stdout reader thread panicked"))?;
+    let stderr_result = stderr_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("nix-build stderr reader thread panicked"))?;
+
+    let stderr_bytes = match (stdout_result, stderr_result) {
+        (Ok(_), Ok(stderr_bytes)) => stderr_bytes,
+        (Err(error), _) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).context("reading bounded nix-build stdout");
+        }
+        (_, Err(error)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error).context("reading bounded nix-build stderr");
+        }
+    };
+
+    let status = child
+        .wait()
+        .context("waiting for `nix-build -A checks.advisories --no-out-link`")?;
+    if status.success() {
         return Ok(());
     }
-    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     let tail = stderr
         .lines()
         .rev()
@@ -243,8 +290,7 @@ pub(super) fn run_nix_advisory_gate(repo: &Path) -> Result<()> {
         .join("\n");
     bail!(
         "nix-build -A checks.advisories failed (status {}): {}",
-        output
-            .status
+        status
             .code()
             .map_or_else(|| "signal".to_string(), |c| c.to_string()),
         tail.trim()

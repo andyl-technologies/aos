@@ -402,7 +402,7 @@ impl QemuLaunchPluginConfig {
             format!("{PLUGIN_ARG_SLOT}={}", self.slot),
             format!(
                 "{PLUGIN_ARG_FAULT_NODE_HASH}={}",
-                lowercase_hex(&self.fault_node_hash)
+                super::helpers::encode_lowercase_hex(&self.fault_node_hash)
             ),
             format!(
                 "{PLUGIN_ARG_PROCESS_GENERATION}={}",
@@ -627,32 +627,17 @@ fn validate_plugin_resource_limit(
     }
 }
 
-fn lowercase_hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    encoded
-}
-
 fn encode_stream_positions(positions: &BTreeMap<String, u64>) -> String {
     positions
         .iter()
-        .map(|(name, draws)| format!("{}:{draws}", hex_encode(name.as_bytes())))
+        .map(|(name, draws)| {
+            format!(
+                "{}:{draws}",
+                super::helpers::encode_lowercase_hex(name.as_bytes())
+            )
+        })
         .collect::<Vec<_>>()
         .join(";")
-}
-
-fn hex_encode(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len().saturating_mul(2));
-    for byte in bytes {
-        encoded.push(char::from(DIGITS[usize::from(byte >> 4)]));
-        encoded.push(char::from(DIGITS[usize::from(byte & 0x0f)]));
-    }
-    encoded
 }
 
 #[cfg(test)]

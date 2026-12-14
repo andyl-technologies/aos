@@ -237,8 +237,12 @@ fn logical_components(path: &Path) -> Result<VecDeque<OsString>> {
 
 /// Reads the fields required from an os-release identity document.
 fn parse_os_release(path: &Path) -> Result<BTreeMap<String, String>> {
-    let contents = fs::read_to_string(path)
-        .with_context(|| format!("reading AOS identity {}", path.display()))?;
+    const MAX_OS_RELEASE_BYTES: usize = 64 * 1024;
+    let contents = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_OS_RELEASE_BYTES),
+    )
+    .with_context(|| format!("reading AOS identity {}", path.display()))?;
     let mut values = BTreeMap::new();
     for line in contents.lines() {
         let line = line.trim();

@@ -266,169 +266,55 @@ in
     phases = [
       {
         name = "check";
-        script = ''
-          ${pkgs.jq}/bin/jq -en --slurpfile full ${full} --slurpfile projection ${projection} \
-            '$full == $projection and ($projection[0].moduleEnvelopes | keys) == ["native-projection-payload", "native-projection-schema"]' >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg payload ${lib.escapeShellArg (toString package)} \
-            --arg unused ${lib.escapeShellArg (toString package.unused)} \
-            'any(.paths[]; .path == $payload) and (all(.paths[]; .path != $unused))' \
-            ${fullInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg payload ${lib.escapeShellArg (toString package)} \
-            --arg unused ${lib.escapeShellArg (toString package.unused)} \
-            --arg source ${lib.escapeShellArg (toString package.module)} \
-            --arg schemaPayload ${lib.escapeShellArg (toString schema)} \
-            --arg schemaSource ${lib.escapeShellArg (toString schema.module)} \
-            --arg envelope ${lib.escapeShellArg (toString package.deploymentArtifact)} \
-            --arg schemaEnvelope ${lib.escapeShellArg (toString schema.deploymentArtifact)} \
-            --arg custody ${lib.escapeShellArg (toString custodySource)} \
-            'all(.paths[]; .path != $payload and .path != $unused and .path != $schemaPayload)
-              and any(.paths[]; .path == $source)
-              and any(.paths[]; .path == $schemaSource)
-              and any(.paths[]; .path == $envelope)
-              and any(.paths[]; .path == $schemaEnvelope)
-              and any(.paths[]; .path == $custody)' \
-            ${projectionInventory}/inventory.json >/dev/null
-          # Admitted source-only packages preserve their authenticated catalogs
-          # without becoming installed payloads, even in a profile bundle.
-          ${pkgs.jq}/bin/jq -e '
-            .packages.artifacts == [] and .packageEnvelopes == {}
-              and (.packages.modules | map(.name)) == ["native-projection-payload", "native-projection-schema"]
-              and (.moduleEnvelopes | keys) == ["native-projection-payload", "native-projection-schema"]' \
-            ${sourceOnlyDescriptor} >/dev/null
-          ${pkgs.jq}/bin/jq -e '. == []' ${sourceOnly}/installed.json >/dev/null
-          ${pkgs.jq}/bin/jq -e '.artifacts == [] and (.packages | length) == 2' \
-            ${sourceOnly}/transaction.json >/dev/null
-          for inventory in \
-            ${sourceOnlyDescriptorInventory}/inventory.json \
-            ${sourceOnlyInventory}/inventory.json; do
-            ${pkgs.jq}/bin/jq -e --arg payload ${lib.escapeShellArg (toString package)} \
-              --arg unused ${lib.escapeShellArg (toString package.unused)} \
-              --arg tool ${lib.escapeShellArg (toString pkgs.binutils)} \
-              --arg source ${lib.escapeShellArg (toString package.module)} \
-              --arg schemaSource ${lib.escapeShellArg (toString schema.module)} \
-              --arg envelope ${lib.escapeShellArg (toString package.deploymentArtifact)} \
-              --arg schemaEnvelope ${lib.escapeShellArg (toString schema.deploymentArtifact)} \
-              'all(.paths[]; .path != $payload and .path != $unused and .path != $tool)
-                and any(.paths[]; .path == $source)
-                and any(.paths[]; .path == $schemaSource)
-                and any(.paths[]; .path == $envelope)
-                and any(.paths[]; .path == $schemaEnvelope)' "$inventory" >/dev/null
-          done
-          ${pkgs.jq}/bin/jq -e --arg payload ${lib.escapeShellArg (toString package)} \
-            --arg unused ${lib.escapeShellArg (toString package.unused)} \
-            --arg tool ${lib.escapeShellArg (toString pkgs.binutils)} \
-            'any(.paths[]; .path == $payload)
-              and all(.paths[]; .path != $unused and .path != $tool)' \
-            ${sourceOnlyConsumedInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e '. == []' ${sourceOnlyConsumed}/installed.json >/dev/null
-          # The complete catalogs remain readable while only chosen outputs
-          # and dependencies used by the graph enter each actual store closure.
-          ${pkgs.jq}/bin/jq -e --arg primary ${lib.escapeShellArg (toString package)} \
-            --arg alternate ${lib.escapeShellArg (toString package.unused)} \
-            --arg dependency ${lib.escapeShellArg (toString dependency)} \
-            'any(.paths[]; .path == $primary)
-              and all(.paths[]; .path != $alternate and .path != $dependency)' \
-            ${primaryBundleInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg primary ${lib.escapeShellArg (toString package)} \
-            --arg alternate ${lib.escapeShellArg (toString package.unused)} \
-            --arg dependency ${lib.escapeShellArg (toString dependency)} \
-            'any(.paths[]; .path == $alternate)
-              and all(.paths[]; .path != $primary and .path != $dependency)' \
-            ${alternateBundleInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg primary ${lib.escapeShellArg (toString package)} \
-            --arg alternate ${lib.escapeShellArg (toString package.unused)} \
-            --arg dependency ${lib.escapeShellArg (toString dependency)} \
-            'any(.paths[]; .path == $primary)
-              and any(.paths[]; .path == $alternate)
-              and any(.paths[]; .path == $dependency)' \
-            ${consumedBundleInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg alternate ${lib.escapeShellArg (toString package.unused)} \
-            --arg dependency ${lib.escapeShellArg (toString dependency)} \
-            '.artifacts[0].outputs.unused == $alternate
-              and any(.packages[]; .artifacts.dependencies."native-projection-available-dependency".path == $dependency)' \
-            ${primaryBundle}/transaction.json >/dev/null
-          # Compiler-backed JSON writers used to retain this real build tool
-          # merely because its inert catalog path was scanner-visible.
-          for inventory in \
-            ${fullInventory}/inventory.json \
-            ${projectionInventory}/inventory.json \
-            ${primaryBundleInventory}/inventory.json \
-            ${alternateBundleInventory}/inventory.json \
-            ${capsuleInventory}/inventory.json; do
-            ${pkgs.jq}/bin/jq -e --arg tool ${lib.escapeShellArg (toString pkgs.binutils)} \
-              'all(.paths[]; .path != $tool)' "$inventory" >/dev/null
-          done
-          ${pkgs.jq}/bin/jq -e --arg tool ${lib.escapeShellArg (toString pkgs.binutils)} \
-            'any(.paths[]; .path == $tool)' \
-            ${consumedBundleInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg tool ${lib.escapeShellArg (toString pkgs.binutils)} \
-            'any(.packages[]; .artifacts.dependencies.binutils.path == $tool)' \
-            ${primaryBundle}/transaction.json >/dev/null
-          test -L ${capsule}/evaluation.json
-          cmp ${capsule}/evaluation.json ${projection}
-          ${pkgs.jq}/bin/jq -e --arg dev ${lib.escapeShellArg (toString pkgs.glibc.dev)} \
-            --arg static ${lib.escapeShellArg (toString pkgs.glibc.static)} \
-            --arg source ${lib.escapeShellArg (toString custodySource)} \
-            'all(.paths[]; .path != $dev and .path != $static)
-              and any(.paths[]; .path == $source)' \
-            ${metadataCompanionInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg dev ${lib.escapeShellArg (toString pkgs.glibc.dev)} \
-            --arg static ${lib.escapeShellArg (toString pkgs.glibc.static)} \
-            --arg source ${lib.escapeShellArg (toString custodySource)} \
-            'all(.paths[]; .path != $dev)
-              and any(.paths[]; .path == $static)
-              and any(.paths[]; .path == $source)' \
-            ${selectedCompanionInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg dev ${lib.escapeShellArg (toString pkgs.glibc.dev)} \
-            --arg static ${lib.escapeShellArg (toString pkgs.glibc.static)} \
-            'all(.paths[]; .path != $dev and .path != $static)' \
-            ${glibcToolsEnvelopeInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg dev ${lib.escapeShellArg (toString pkgs.glibc.dev)} \
-            --arg static ${lib.escapeShellArg (toString pkgs.glibc.static)} \
-            '.available == $dev and .selected == $static' \
-            ${metadataCompanion}/catalog.json >/dev/null
-          # The OCI metadata writer must preserve authenticated sibling output
-          # locators without importing the compiler's development payloads.
-          ${pkgs.jq}/bin/jq -e --arg selected ${lib.escapeShellArg (toString pkgs.glibc)} \
-            --arg dev ${lib.escapeShellArg (toString pkgs.glibc.dev)} \
-            --arg static ${lib.escapeShellArg (toString pkgs.glibc.static)} \
-            'any(.paths[]; .path == $selected)
-              and all(.paths[]; .path != $dev and .path != $static)' \
-            ${ociDeploymentInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --argjson expected ${lib.escapeShellArg (builtins.toJSON glibcCatalog)} \
-            '.platforms[0].packages.artifacts == [$expected]
-              and .platforms[0].transaction.artifacts == [$expected]' \
-            ${ociDeployment.artifact}/deployment.json >/dev/null
-          # Image admission needs runtime roots and native envelopes. Release
-          # probes retain their own tools and debug outputs separately.
-          ${pkgs.jq}/bin/jq -e --arg runtime ${lib.escapeShellArg (toString qualifiedPackage)} \
-            --arg dependency ${lib.escapeShellArg (toString dependency)} \
-            --arg envelope ${lib.escapeShellArg (toString qualifiedPackage.deploymentArtifact)} \
-            --arg qualification ${lib.escapeShellArg (toString qualifiedPackage.qualificationArtifact)} \
-            --arg debug ${lib.escapeShellArg (toString qualifiedPackage.vmlinux)} \
-            --arg probe ${lib.escapeShellArg (toString qualificationTool)} \
-            'any(.paths[]; .path == $runtime)
-              and any(.paths[]; .path == $dependency)
-              and any(.paths[]; .path == $envelope)
-              and all(.paths[]; .path != $qualification and .path != $debug and .path != $probe)' \
-            ${qualifiedImageInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e 'length == 1 and .[0].apm.qualification == null
-            and .[0].apm.deployment != null' ${qualifiedImage}/installed.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg runtime ${lib.escapeShellArg (toString qualifiedPackage)} \
-            --arg debug ${lib.escapeShellArg (toString qualifiedPackage.vmlinux)} \
-            --arg probe ${lib.escapeShellArg (toString qualificationTool)} \
-            'any(.paths[]; .path == $runtime)
-              and any(.paths[]; .path == $debug)
-              and any(.paths[]; .path == $probe)' \
-            ${releaseQualificationInventory}/inventory.json >/dev/null
-          ${pkgs.jq}/bin/jq -e --arg debug ${lib.escapeShellArg (toString qualifiedPackage.vmlinux)} \
-            --arg probe ${lib.escapeShellArg (toString qualificationTool)} \
-            'any(.artifacts[]; .selector.output == "vmlinux" and .path == $debug)
-              and any(.artifacts[]; .selector.package == "native-projection-qualification-tool" and .path == $probe)' \
-            ${qualifiedPackage.qualificationArtifact}/qualification.json >/dev/null
-          mkdir -p "$out"
-          echo PASS > "$out/result"
-        '';
+        script =
+          ''
+            JQ_BIN="${pkgs.jq}/bin/jq"
+            FULL="${full}"
+            PROJECTION="${projection}"
+            PACKAGE_OUT=${lib.escapeShellArg (toString package)}
+            PACKAGE_UNUSED=${lib.escapeShellArg (toString package.unused)}
+            PACKAGE_MODULE=${lib.escapeShellArg (toString package.module)}
+            PACKAGE_ENVELOPE=${lib.escapeShellArg (toString package.deploymentArtifact)}
+            SCHEMA_OUT=${lib.escapeShellArg (toString schema)}
+            SCHEMA_MODULE=${lib.escapeShellArg (toString schema.module)}
+            SCHEMA_ENVELOPE=${lib.escapeShellArg (toString schema.deploymentArtifact)}
+            CUSTODY_SOURCE=${lib.escapeShellArg (toString custodySource)}
+            DEPENDENCY_OUT=${lib.escapeShellArg (toString dependency)}
+            BINUTILS_OUT=${lib.escapeShellArg (toString pkgs.binutils)}
+            FULL_INVENTORY="${fullInventory}"
+            PROJECTION_INVENTORY="${projectionInventory}"
+            CAPSULE="${capsule}"
+            CAPSULE_INVENTORY="${capsuleInventory}"
+            SOURCE_ONLY_DESCRIPTOR="${sourceOnlyDescriptor}"
+            SOURCE_ONLY="${sourceOnly}"
+            SOURCE_ONLY_CONSUMED="${sourceOnlyConsumed}"
+            SOURCE_ONLY_DESCRIPTOR_INVENTORY="${sourceOnlyDescriptorInventory}"
+            SOURCE_ONLY_INVENTORY="${sourceOnlyInventory}"
+            SOURCE_ONLY_CONSUMED_INVENTORY="${sourceOnlyConsumedInventory}"
+            PRIMARY_BUNDLE="${primaryBundle}"
+            PRIMARY_BUNDLE_INVENTORY="${primaryBundleInventory}"
+            ALTERNATE_BUNDLE_INVENTORY="${alternateBundleInventory}"
+            CONSUMED_BUNDLE_INVENTORY="${consumedBundleInventory}"
+            GLIBC_OUT=${lib.escapeShellArg (toString pkgs.glibc)}
+            GLIBC_DEV=${lib.escapeShellArg (toString pkgs.glibc.dev)}
+            GLIBC_STATIC=${lib.escapeShellArg (toString pkgs.glibc.static)}
+            METADATA_COMPANION="${metadataCompanion}"
+            METADATA_COMPANION_INVENTORY="${metadataCompanionInventory}"
+            SELECTED_COMPANION_INVENTORY="${selectedCompanionInventory}"
+            GLIBC_TOOLS_ENVELOPE_INVENTORY="${glibcToolsEnvelopeInventory}"
+            OCI_DEPLOYMENT_ARTIFACT="${ociDeployment.artifact}"
+            OCI_DEPLOYMENT_INVENTORY="${ociDeploymentInventory}"
+            GLIBC_CATALOG_JSON=${lib.escapeShellArg (builtins.toJSON glibcCatalog)}
+            QUALIFIED_PACKAGE_OUT=${lib.escapeShellArg (toString qualifiedPackage)}
+            QUALIFIED_PACKAGE_ENVELOPE=${lib.escapeShellArg (toString qualifiedPackage.deploymentArtifact)}
+            QUALIFIED_PACKAGE_QUALIFICATION=${lib.escapeShellArg (toString qualifiedPackage.qualificationArtifact)}
+            QUALIFIED_PACKAGE_VMLINUX=${lib.escapeShellArg (toString qualifiedPackage.vmlinux)}
+            QUALIFICATION_TOOL_OUT=${lib.escapeShellArg (toString qualificationTool)}
+            QUALIFIED_IMAGE="${qualifiedImage}"
+            QUALIFIED_IMAGE_INVENTORY="${qualifiedImageInventory}"
+            RELEASE_QUALIFICATION_INVENTORY="${releaseQualificationInventory}"
+          ''
+          + builtins.readFile ./_native-projection-input.bash;
       }
     ];
   }

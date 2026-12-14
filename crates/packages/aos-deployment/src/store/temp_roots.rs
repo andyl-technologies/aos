@@ -299,7 +299,7 @@ pub fn fixed_path(
         &mut command,
         None,
         64 * 1024,
-        &crate::input::ImportControl(cancellation),
+        &aos_activation::adapter::FixedRuntimeControl::new(60_000).with_cancellation(cancellation),
         &environment,
     )?;
     ensure!(

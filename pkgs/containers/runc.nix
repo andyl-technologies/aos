@@ -10,8 +10,12 @@
   libselinux,
 }: let
   version = "1.5.1";
+  mkGoEnv = import ../build-support/_go-env.nix;
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "runc";
     smokeTest = lib.qualification.commandProbe {
@@ -97,8 +101,7 @@ in
       hash = "sha256-MihvGImaZE7HwViWiKlgC6VMxlJk8j8fWHe6IUynbnU=";
     };
 
-    buildDeps = [
-      gnumake
+    extraBuildDeps = [
       buildPackages.go
       pkg-config
     ];
@@ -108,50 +111,27 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd runc-${version}
-        '';
+    sourceRoot = "runc-${version}";
+    preBuild =
+      mkGoEnv {
+        cgoEnabled = true;
+        gopathImportPath = "github.com/opencontainers/runc";
       }
-      {
-        name = "setup-gopath";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          mkdir -p $GOPATH/src/github.com/opencontainers
-          ln -sf $PWD $GOPATH/src/github.com/opencontainers/runc
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=1
-          export GOPROXY=off
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          export BUILDTAGS="seccomp selinux"
-          export CGO_CFLAGS="-I${libseccomp}/include -I${libselinux}/include"
-          export CGO_LDFLAGS="-L${libseccomp}/lib -L${libselinux}/lib"
-          mkdir -p "$GOCACHE"
-          make SHELL="$CONFIG_SHELL" BUILDTAGS="$BUILDTAGS" \
-            COMMIT=v${version} \
-            runc
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/sbin
-          install -m 755 runc $out/sbin/runc
-        '';
-      }
+      + ''
+        export BUILDTAGS="seccomp selinux"
+        export CGO_CFLAGS="-I${libseccomp}/include -I${libselinux}/include"
+        export CGO_LDFLAGS="-L${libseccomp}/lib -L${libselinux}/lib"
+      '';
+    buildFlags = [
+      ''SHELL="$CONFIG_SHELL"''
+      ''BUILDTAGS="$BUILDTAGS"''
+      "COMMIT=v${version}"
     ];
+    buildTargets = ["runc"];
+    installPhase = ''
+      mkdir -p $out/sbin
+      install -m 755 runc $out/sbin/runc
+    '';
 
     checks = {
       testing,

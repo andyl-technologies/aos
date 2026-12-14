@@ -82,19 +82,16 @@ pub async fn validate_imported_path(store_path: &str) -> Result<(), String> {
     // process exits non-zero with `error: experimental Nix feature
     // 'nix-command' is disabled` on stderr. The aos rootfs ships no
     // system-wide `nix.conf`, so we have to opt in per-invocation.
-    let output = tokio::process::Command::new("nix")
-        .envs(aos_nix_env())
-        .args([
-            "--extra-experimental-features",
-            "nix-command",
-            "path-info",
-            "--json",
-            store_path,
-        ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output()
+    let mut command = Command::new("nix");
+    command.envs(aos_nix_env()).args([
+        "--extra-experimental-features",
+        "nix-command",
+        "path-info",
+        "--json",
+        store_path,
+    ]);
+    let limits = aos_proc::CommandLimits::new().stdout_policy(aos_proc::CapturePolicy::Reject);
+    let output = aos_proc::run_bounded_async(command, &limits)
         .await
         .map_err(|e| format!("failed to query path info: {e}"))?;
 

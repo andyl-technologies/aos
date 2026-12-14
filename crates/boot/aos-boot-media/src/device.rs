@@ -12,8 +12,15 @@ use std::fs;
 use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use crate::MediaError;
+use crate::process::run_bounded_output;
+
+const MAX_SYSFS_ATTR_BYTES: u64 = 4096;
+const BLKID_TIMEOUT: Duration = Duration::from_secs(30);
+const BLKID_MAX_STDOUT: usize = 256 * 1024;
+const BLKID_MAX_STDERR: usize = 64 * 1024;
 
 /// The GPT partition labels that identify an installed AOS disk.
 pub const INSTALLED_PARTITION_LABELS: [&str; 6] = [
@@ -128,10 +135,16 @@ pub fn matching_devices(
     field: &str,
     value: &str,
 ) -> Result<Vec<PathBuf>, MediaError> {
-    let output = Command::new(blkid)
+    let mut command = Command::new(blkid);
+    command
         .args(["-c", "/dev/null", "-o", "device", "-t"])
-        .arg(format!("{field}={value}"))
-        .output()?;
+        .arg(format!("{field}={value}"));
+    let output = run_bounded_output(
+        &mut command,
+        BLKID_TIMEOUT,
+        BLKID_MAX_STDOUT,
+        BLKID_MAX_STDERR,
+    )?;
     // blkid exits 2 when no device carries the requested tag.
     if output.status.code() == Some(2) {
         return Ok(Vec::new());
@@ -167,10 +180,16 @@ pub fn matching_devices(
 ///
 /// Returns [`MediaError`] when `blkid` cannot run or prints non-UTF-8 output.
 pub fn probe_type(blkid: &Path, device: &Path) -> Result<Option<String>, MediaError> {
-    let output = Command::new(blkid)
+    let mut command = Command::new(blkid);
+    command
         .args(["-c", "/dev/null", "-p", "-s", "TYPE", "-o", "value"])
-        .arg(device)
-        .output()?;
+        .arg(device);
+    let output = run_bounded_output(
+        &mut command,
+        BLKID_TIMEOUT,
+        BLKID_MAX_STDOUT,
+        BLKID_MAX_STDERR,
+    )?;
     if !output.status.success() {
         return Ok(None);
     }
@@ -244,7 +263,9 @@ pub fn disk_of(device: &Path) -> Result<PathBuf, MediaError> {
 ///
 /// Returns [`MediaError`] when the `removable` attribute cannot be read.
 pub fn is_removable(disk: &Path) -> Result<bool, MediaError> {
-    Ok(fs::read_to_string(disk.join("removable"))?.trim() != "0")
+    let bytes = crate::read_bounded_file(&disk.join("removable"), MAX_SYSFS_ATTR_BYTES)?;
+    let text = String::from_utf8(bytes).map_err(|error| MediaError::Topology(error.to_string()))?;
+    Ok(text.trim() != "0")
 }
 
 /// Rejects a device or any of its partitions that is mounted or held.
@@ -269,7 +290,9 @@ pub fn ensure_unused(device: &Path) -> Result<(), MediaError> {
                 node.display()
             )));
         }
-        let device_id = fs::read_to_string(node.join("dev"))?;
+        let device_id_bytes = crate::read_bounded_file(&node.join("dev"), MAX_SYSFS_ATTR_BYTES)?;
+        let device_id = String::from_utf8(device_id_bytes)
+            .map_err(|error| MediaError::Topology(error.to_string()))?;
         let device_id = device_id.trim();
         if crate::mountinfo::is_device_mounted(&mounts, device_id) {
             return Err(MediaError::Topology(format!(

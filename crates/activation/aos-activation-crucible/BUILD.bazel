@@ -16,7 +16,10 @@ PACKAGE = aos_rust_package(
 rust_library(
     name = "aos_activation_crucible",
     crate_name = "aos_activation_crucible",
-    srcs = ["src/lib.rs"],
+    srcs = glob(
+        ["src/**/*.rs"],
+        exclude = ["src/main.rs"],
+    ),
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = [

@@ -1,12 +1,14 @@
 //! Durable no-clobber file installation, retirement naming, and digest helpers.
 
-use std::fs::{self, File};
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
 use serde::Serialize;
+
+pub(crate) use crate::write_new_file;
 
 /// Returns the first free `<name>.retired-<n>` sibling path beside `path`.
 ///
@@ -36,17 +38,6 @@ pub(crate) fn digest_string(bytes: &[u8]) -> String {
 /// Returns an error when encoding fails or the file exists.
 pub(crate) fn write_new_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
     write_new_file(path, &canonical::to_vec(value)?)
-}
-
-/// Writes a new file through a synced temporary and a no-clobber rename.
-///
-/// # Errors
-/// Returns an error when `path` exists or any write, sync, or rename fails.
-pub(crate) fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = parent_of(path);
-    fs::create_dir_all(parent)?;
-    aos_fs::write_new(path, bytes, 0o600)
-        .with_context(|| format!("installing new file {}", path.display()))
 }
 
 /// Replaces a file through a synced temporary and an atomic rename.

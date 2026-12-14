@@ -35,6 +35,7 @@ use aos_boot_media::{MediaError, Tools, digest, mountinfo, stderr_reason};
 use crate::device::{discover_host_layout, discover_recovery_media};
 use crate::maintenance::RestoreAuthorization;
 use crate::status::RecoveryCopy;
+use crate::{HELPER_TIMEOUT, run_bounded_helper};
 
 const MEDIA_MOUNT: &str = "/run/aos-recovery/media";
 const BUNDLE_DIR: &str = "/run/aos-recovery/media/aos/recovery";
@@ -186,11 +187,12 @@ fn mount_media_read_only(device: &Path) -> Result<(), RestoreError> {
     if mount_is_read_only_filesystem(MEDIA_MOUNT, device, "ext4")? {
         return Ok(());
     }
-    let output = Command::new("/bin/mount")
+    let mut command = Command::new("/bin/mount");
+    command
         .args(["-t", "ext4", "-o", "ro,nodev,nosuid,noexec"])
         .arg(device)
-        .arg(MEDIA_MOUNT)
-        .output()?;
+        .arg(MEDIA_MOUNT);
+    let output = run_bounded_helper(&mut command, HELPER_TIMEOUT)?;
     if output.status.success() {
         Ok(())
     } else {
@@ -258,12 +260,13 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let output = Command::new(program).args(args).output()?;
-    if output.status.success() {
-        Ok(())
-    } else {
-        Err(RestoreError::Helper(stderr_reason(&output)))
-    }
+    crate::run_success(
+        program,
+        args,
+        HELPER_TIMEOUT,
+        RestoreError::Io,
+        RestoreError::Helper,
+    )
 }
 
 fn slot_suffix(slot: BootSlot) -> &'static str {

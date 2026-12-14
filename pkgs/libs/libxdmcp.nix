@@ -8,7 +8,9 @@
   docbook-xml-4-3,
   docbook-xsl,
 }: let
-  version = "1.1.5";
+  mkXorgPackage = import ./_xorg-package.nix {
+    inherit lib mkAutotoolsPackage fetchurl buildPackages;
+  };
   probeSource = ''
     #include <stdio.h>
     #include <string.h>
@@ -48,9 +50,14 @@
     exit_code = 0;
   };
 in
-  mkAutotoolsPackage {
-    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
+  mkXorgPackage {
     pname = "libxdmcp";
+    upstreamName = "libXdmcp";
+    # Keep module compatibility at this release until a broader policy is reviewed.
+    version = "1.1.5";
+    versionPin = true;
+    hash = "1312l8x3asib77wgf123w3nbabnky61mb6pnmmqapbf350l259fq";
+
     smokeTest = lib.qualification.commandProbe {
       primary = {
         input = "A two-byte X display manager protocol field.";
@@ -86,17 +93,11 @@ in
         ];
       };
     };
-    # Keep module compatibility at this release until a broader policy is reviewed.
-    version = "=${version}";
-    src = fetchurl {
-      urls = ["https://www.x.org/releases/individual/lib/libXdmcp-${version}.tar.xz"];
-      hash = "1312l8x3asib77wgf123w3nbabnky61mb6pnmmqapbf350l259fq";
-    };
-    buildDeps = [buildPackages.pkg-config buildPackages.xmlto buildPackages.libxslt buildPackages.xorg-sgml-doctools];
+
+    extraBuildDeps = [buildPackages.xmlto buildPackages.libxslt buildPackages.xorg-sgml-doctools];
     runtimeDeps = [xorgproto];
     propagatedDeps = [xorgproto];
 
-    dontDisableStatic = true;
     env.XML_CATALOG_FILES = "${docbook-xml-4-3}/share/xml/docbook/schema/dtd/4.3/catalog.xml ${docbook-xsl}/share/xml/docbook/stylesheet/catalog.xml";
     configureFlags = [
       "--enable-shared"
@@ -105,14 +106,6 @@ in
       "--with-xmlto"
       "--with-xsltproc"
     ];
-    doCheck = true;
-    postInstall = ''
-      mkdir -p "$out/share/licenses/libxdmcp"
-      cp COPYING "$out/share/licenses/libxdmcp/"
-    '';
-    meta = {
-      description = "X Display Manager Control Protocol library";
-      homepage = "https://www.x.org/";
-      license = "MIT";
-    };
+
+    description = "X Display Manager Control Protocol library";
   }

@@ -1,14 +1,15 @@
 //! Loads producer signing keys and creates OpenSSH detached signatures.
 
-use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use ssh_key::{HashAlg, LineEnding, PrivateKey};
 
+const MAX_SIGNING_KEY_BYTES: usize = 64 * 1024;
+
 /// Reads an unencrypted OpenSSH private key from `key_path`.
 fn read_openssh_private_key(key_path: &Path) -> Result<PrivateKey> {
-    let contents = fs::read_to_string(key_path)
+    let contents = crate::fs_io::read_bounded_utf8_follow(key_path, MAX_SIGNING_KEY_BYTES)
         .with_context(|| format!("reading signing key {}", key_path.display()))?;
     PrivateKey::from_openssh(contents.trim())
         .with_context(|| format!("reading signing key {}", key_path.display()))

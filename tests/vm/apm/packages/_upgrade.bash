@@ -11,51 +11,10 @@ BETA_V1_HASH=$(basename "$BETA_V1_STORE" | cut -d- -f1)
 BETA_V2_HASH=$(basename "$BETA_V2_STORE" | cut -d- -f1)
 MAINTAINER_HOME=/tmp
 CONSUMER_HOME=/tmp/upgrade-consumer
+APM_CONSUMER_USER=upgradeuser
 PROFILE="/var/lib/profiles/per-user/upgradeuser"
 ALPHA_BIN="$PROFILE/current/bin/upgrade-alpha"
 BETA_BIN="$PROFILE/current/bin/upgrade-beta"
-
-as_maintainer() {
-  export HOME="$MAINTAINER_HOME"
-  export USER=root
-}
-
-as_consumer() {
-  export HOME="$CONSUMER_HOME"
-  export USER=upgradeuser
-  mkdir -p "$HOME"
-}
-
-assert_file_not_contains() {
-  if grep -q "$2" "$1" 2>/dev/null; then
-    fail "$3 (pattern '$2' unexpectedly found in $1)"
-    cat "$1" 2>/dev/null || true
-  else
-    pass "$3"
-  fi
-}
-
-generation_count() {
-  if [ -d "$PROFILE" ]; then
-    find "$PROFILE" -maxdepth 1 -type d -name 'gen-*' | wc -l | tr -d ' '
-  else
-    printf '0'
-  fi
-}
-
-cache_nar_count() {
-  find "$HOME/.cache/apm" -type f -name '*.nar.zst' 2>/dev/null | wc -l | tr -d ' '
-}
-
-wait_for_cache_server() {
-  for _i in 1 2 3 4 5 6 7 8 9 10; do
-    if curl -sf http://127.0.0.1:18092/nix-cache-info >/dev/null; then
-      return 0
-    fi
-    sleep 1
-  done
-  return 1
-}
 
 publish_upgrade_tool() {
   store="$1"
@@ -119,12 +78,11 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 
 "$IP" link set lo up || true
 "$IP" addr add 127.0.0.1/8 dev lo 2>/dev/null || true
-PYTHONUNBUFFERED=1 python3 -m http.server 18092 --bind 127.0.0.1 \
-  --directory /tmp/upgrade-cache > /tmp/upgrade-cache-http.log 2>&1 &
-CACHE_PID=$!
-if wait_for_cache_server; then
+if start_static_http_server /tmp/upgrade-cache 18092 /tmp/upgrade-cache-http.log 18092; then
+  CACHE_PID=$HTTP_SERVER_PID
   pass "static cache HTTP server started"
 else
+  CACHE_PID=$HTTP_SERVER_PID
   cat /tmp/upgrade-cache-http.log || true
   fail "static cache HTTP server started"
 fi

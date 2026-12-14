@@ -366,14 +366,14 @@ fn selected_campaign_fault_drops_frames_across_successive_route_calls() -> Resul
             world.links().to_vec(),
         );
         interceptor.install_campaign_replay(Some(replay.clone()), None)?;
-        interceptor.record_campaign_marker_release(
-            &node("left").id,
-            "fault.transport.ready",
-            Icount { retired: 550 },
-            Icount { retired: 11 },
-            Icount { retired: 600 },
-            replay.branches()[0].selected().id(),
-        )?;
+        interceptor.record_campaign_marker_release(CampaignMarkerRelease {
+            node: &node("left").id,
+            marker: "fault.transport.ready",
+            marker_icount: Icount { retired: 550 },
+            physical_raw_icount: Icount { retired: 11 },
+            physical_icount: Icount { retired: 600 },
+            selected: replay.branches()[0].selected().id(),
+        })?;
         // The outage is selected and checkpointable before any frame reaches
         // the interceptor. Its interval ends at the exact virtual deadline.
         assert_eq!(interceptor.active_outages(0)?.len(), 1);
@@ -887,24 +887,24 @@ fn production_boundary_drops_a_preexisting_world_link_frame() {
         .network_continuation_digest()
         .unwrap_or_else(|error| panic!("scheduler should digest: {error}"));
     let mut mismatched_pending = Vec::new();
-    let mismatch = ProductionFaultNetworkInterceptor::restore(
-        down_plan(segment.clone()),
-        Some(Arc::new(NoArtifacts)),
-        ContentHash::from_bytes(b"production-availability-drop"),
-        super::super::test_support::duplicate_network_fault_checkpoint_fixture(
+    let mismatch = ProductionFaultNetworkInterceptor::restore(NetworkFaultRestoreRequest {
+        plan: down_plan(segment.clone()),
+        artifacts: Some(Arc::new(NoArtifacts)),
+        scenario_seed: ContentHash::from_bytes(b"production-availability-drop"),
+        checkpoint: super::super::test_support::duplicate_network_fault_checkpoint_fixture(
             &checkpoint,
             &down_plan(segment.clone()),
         ),
-        super::super::fault_implementation::test_host_manifests(),
-        &mut nodes,
-        world.fault_topology().clone(),
-        world.links().to_vec(),
-        &mut restored_scheduler,
-        &mut mismatched_pending,
-        Arc::new(Mutex::new(
+        host_manifests: super::super::fault_implementation::test_host_manifests(),
+        nodes: &mut nodes,
+        topology: world.fault_topology().clone(),
+        links: world.links().to_vec(),
+        scheduler: &mut restored_scheduler,
+        pending_outputs: &mut mismatched_pending,
+        observations: Arc::new(Mutex::new(
             super::storage_faults::ProductionFaultObservationJournal::default(),
         )),
-    )
+    })
     .err()
     .unwrap_or_else(|| panic!("mismatched scheduler continuation should fail closed"));
     assert!(
@@ -926,21 +926,21 @@ fn production_boundary_drops_a_preexisting_world_link_frame() {
         .network_continuation_digest()
         .unwrap_or_else(|error| panic!("scheduler should digest: {error}"));
     let mut rejected_pending = Vec::new();
-    let error = ProductionFaultNetworkInterceptor::restore(
-        down_plan(segment.clone()),
-        Some(Arc::new(NoArtifacts)),
-        ContentHash::from_bytes(b"production-availability-drop"),
-        malformed,
-        super::super::fault_implementation::test_host_manifests(),
-        &mut nodes,
-        world.fault_topology().clone(),
-        world.links().to_vec(),
-        &mut restored_scheduler,
-        &mut rejected_pending,
-        Arc::new(Mutex::new(
+    let error = ProductionFaultNetworkInterceptor::restore(NetworkFaultRestoreRequest {
+        plan: down_plan(segment.clone()),
+        artifacts: Some(Arc::new(NoArtifacts)),
+        scenario_seed: ContentHash::from_bytes(b"production-availability-drop"),
+        checkpoint: malformed,
+        host_manifests: super::super::fault_implementation::test_host_manifests(),
+        nodes: &mut nodes,
+        topology: world.fault_topology().clone(),
+        links: world.links().to_vec(),
+        scheduler: &mut restored_scheduler,
+        pending_outputs: &mut rejected_pending,
+        observations: Arc::new(Mutex::new(
             super::storage_faults::ProductionFaultObservationJournal::default(),
         )),
-    )
+    })
     .err()
     .unwrap_or_else(|| panic!("malformed adapter checkpoint should fail closed"));
     assert!(error.to_string().contains("network adapter checkpoint"));
@@ -959,21 +959,21 @@ fn production_boundary_drops_a_preexisting_world_link_frame() {
             &restored_plan,
         );
     let (restored_interceptor, restored_committed_frontier) =
-        ProductionFaultNetworkInterceptor::restore(
-            restored_plan,
-            Some(Arc::new(NoArtifacts)),
-            ContentHash::from_bytes(b"production-availability-drop"),
-            restored_fault_checkpoint,
-            super::super::fault_implementation::test_host_manifests(),
-            &mut nodes,
-            world.fault_topology().clone(),
-            world.links().to_vec(),
-            &mut restored_scheduler,
-            &mut restored_pending,
-            Arc::new(Mutex::new(
+        ProductionFaultNetworkInterceptor::restore(NetworkFaultRestoreRequest {
+            plan: restored_plan,
+            artifacts: Some(Arc::new(NoArtifacts)),
+            scenario_seed: ContentHash::from_bytes(b"production-availability-drop"),
+            checkpoint: restored_fault_checkpoint,
+            host_manifests: super::super::fault_implementation::test_host_manifests(),
+            nodes: &mut nodes,
+            topology: world.fault_topology().clone(),
+            links: world.links().to_vec(),
+            scheduler: &mut restored_scheduler,
+            pending_outputs: &mut restored_pending,
+            observations: Arc::new(Mutex::new(
                 super::storage_faults::ProductionFaultObservationJournal::default(),
             )),
-        )
+        })
         .unwrap_or_else(|error| panic!("network continuation should restore: {error}"));
     assert_eq!(restored_committed_frontier, committed_frontier);
     assert_eq!(

@@ -45,13 +45,14 @@ mod save;
 use reporting::*;
 pub(crate) use reporting::{campaign_run_report, format_error_chain};
 pub(crate) use resume::run_local_qemu_campaign_resume_workflow;
+#[cfg(test)]
 use resume::*;
 pub(super) use resume::{guarded_campaign_resume_eligible, run_local_qemu_campaign_replay};
+pub(super) use save::run_local_qemu_campaign_save_workflow;
 use save::*;
-pub(super) use save::{guarded_campaign_save_eligible, run_local_qemu_campaign_save_workflow};
 
 /// Returns whether the shared batch campaign owner can execute this run exactly.
-pub(super) fn batch_campaign_run_eligible(plan: &RunInvocationPlan) -> bool {
+fn batch_campaign_run_eligible(plan: &RunInvocationPlan) -> bool {
     guarded_discovery_stop(plan).is_ok() && guarded_campaign_execution_shape_eligible(plan)
 }
 

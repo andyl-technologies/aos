@@ -15,14 +15,10 @@ use std::path::Path;
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 
-/// Computes the exact payload digest used by transport pins and source wrappers.
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    aos_core::digest::sha256_hex(bytes)
-}
-
 /// Maximum encoded bundle size, also applied by the HTTP transport.
 pub const MAX_BUNDLE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SOURCE_BYTES: usize = 8 * 1024 * 1024;
+const MAX_SIGNATURE_BYTES: usize = 64 * 1024;
 const MAX_FILES: usize = 1024;
 /// Exact authenticated source document retained with the materialized tree.
 pub const BUNDLE_FILE: &str = "config-bundle.json";
@@ -129,7 +125,8 @@ impl ConfigBundle {
             if let Some(parent) = destination.parent() {
                 std::fs::create_dir_all(parent)?;
             }
-            std::fs::write(destination, bytes)?;
+            aos_fs::write_new(&destination, &bytes, 0o600)
+                .with_context(|| format!("materializing bundle file {}", destination.display()))?;
         }
         Ok(())
     }
@@ -156,7 +153,7 @@ impl ConfigBundle {
     pub fn host_module(&self, bytes: &[u8]) -> String {
         format!(
             "# aos.config-bundle/v1 sha256:{}\nimport ./source/{}\n",
-            sha256_hex(bytes),
+            aos_core::digest::sha256_hex(bytes),
             self.entrypoint
         )
     }
@@ -219,7 +216,12 @@ fn read_tree(
                 budget.1 <= MAX_SOURCE_BYTES,
                 "source tree exceeds bundle size limit"
             );
-            files.insert(relative, std::fs::read(path)?);
+            let bytes = aos_fs::read_regular(
+                &path,
+                aos_fs::RegularReadOptions::nofollow(expected_bytes.len()),
+            )
+            .with_context(|| format!("reading bundle source file {}", path.display()))?;
+            files.insert(relative, bytes);
         } else {
             bail!("bundle source contains a link or special file");
         }
@@ -259,19 +261,41 @@ pub fn validate_path(path: &str) -> Result<()> {
 /// tree, or I/O failures. Literal inputs are a successful no-op.
 pub fn copy_source(source: &Path, destination: &Path) -> Result<()> {
     let path = source.join(BUNDLE_FILE);
-    if !path.exists() {
+    let max_bundle_bytes =
+        usize::try_from(MAX_BUNDLE_BYTES).context("bundle size limit overflow")?;
+    let Some(bytes) = aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(max_bundle_bytes),
+    )
+    .with_context(|| format!("reading configuration bundle {}", path.display()))?
+    else {
         return Ok(());
-    }
-    let bytes = std::fs::read(path)?;
+    };
     let bundle = parse(&bytes)?.context("retained bundle has no supported schema")?;
     bundle.verify_tree(&source.join(SOURCE_DIR))?;
     bundle.materialize(&destination.join(SOURCE_DIR))?;
-    std::fs::write(destination.join(BUNDLE_FILE), bytes)?;
-    if let Some(signature) = ["config-bundle.json.sig", "user-data.sig", "host.nix.sig"]
-        .into_iter()
-        .find_map(|name| std::fs::read(source.join(name)).ok())
-    {
-        std::fs::write(destination.join("config-bundle.json.sig"), signature)?;
+    aos_fs::write_atomic(
+        &destination.join(BUNDLE_FILE),
+        &bytes,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .context("writing configuration bundle atomically")?;
+    for name in ["config-bundle.json.sig", "user-data.sig", "host.nix.sig"] {
+        let signature_path = source.join(name);
+        if let Some(signature) = aos_fs::read_regular_optional(
+            &signature_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_SIGNATURE_BYTES),
+        )
+        .with_context(|| format!("reading bundle signature {}", signature_path.display()))?
+        {
+            aos_fs::write_atomic(
+                &destination.join("config-bundle.json.sig"),
+                &signature,
+                aos_fs::AtomicWriteOptions::new().mode(0o600),
+            )
+            .context("writing configuration bundle signature atomically")?;
+            break;
+        }
     }
     Ok(())
 }
@@ -294,7 +318,11 @@ mod tests {
 
         std::fs::write(root.join("data/settings.toml"), b"x = 2\n").unwrap();
         assert!(bundle.verify_tree(&root).is_err());
-        assert!(bundle.host_module(bytes).contains(&sha256_hex(bytes)));
+        assert!(
+            bundle
+                .host_module(bytes)
+                .contains(&aos_core::digest::sha256_hex(bytes))
+        );
     }
 
     #[test]

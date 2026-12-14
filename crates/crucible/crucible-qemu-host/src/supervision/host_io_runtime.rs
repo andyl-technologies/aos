@@ -25,14 +25,12 @@
 use std::fs::File;
 use std::os::fd::BorrowedFd;
 use std::sync::Arc;
-use std::thread;
 use std::time::Duration;
 
 use crucible_engine::model::ContentHash;
 use crucible_qemu_shmem::{
-    DequeuedFaultEvent, DequeuedFaultResult, HARD_FAULT_EVENT_CAPACITY, HostPublicationWaitOutcome,
-    IDLE_WAKE_NONE, MappedSetupRegion, STATUS_DONE, STATUS_IDLE, authorize_advance_ceiling,
-    mmap_setup_region,
+    DequeuedFaultEvent, DequeuedFaultResult, HARD_FAULT_EVENT_CAPACITY, IDLE_WAKE_NONE,
+    MappedSetupRegion, STATUS_IDLE, authorize_advance_ceiling, mmap_setup_region,
 };
 
 use super::accelerator_io_servicer::QemuLiveAcceleratorServicer;
@@ -50,13 +48,23 @@ use crate::{
 };
 use deadline::{AdvanceWaitDeadline, DEFAULT_POLL_INTERVAL};
 
+mod advance_poll;
 mod boundary;
+mod checkpoint_devices;
+mod checkpoint_pause;
 mod control;
 mod deadline;
 mod device_service;
+mod error;
+mod fault_result;
 mod performance;
+mod servicing;
 mod wait_observation;
+
 use boundary::*;
+pub use error::QemuLiveHostIoRuntimeError;
+use error::map_slot_error;
+use servicing::{BlockIoServicing, NinepIoServicing};
 
 /// A production host-I/O runtime backed by an independently mapped shared-memory view.
 ///
@@ -107,9 +115,6 @@ pub struct QemuLiveHostIoRuntime {
     /// completion policy budget under heavy host contention.
     clamp_timeout: Duration,
 }
-
-mod servicing;
-use servicing::{BlockIoServicing, NinepIoServicing};
 
 /// Owns exact signal evaluation around one live block servicing pass.
 ///
@@ -162,45 +167,6 @@ pub trait QemuNinepFaultCoordinator: Send {
 }
 
 impl QemuLiveHostIoRuntime {
-    /// Parks on the slot's host-publication futex word until a new publication
-    /// arrives after `observed_signal` or the bounded liveness backstop elapses.
-    ///
-    /// Returns `true` when the wait ended because the backstop elapsed (or
-    /// fell back to sleep), and `false` when woken by a publication or signal.
-    pub(super) fn wait_for_node_publication(
-        &mut self,
-        observed_signal: u32,
-        remaining: Duration,
-    ) -> bool {
-        self.performance.pending_sleep();
-        let backstop = self.poll_interval.min(remaining);
-        if backstop.is_zero() {
-            return false;
-        }
-        let Ok(slot) = self.region.node_slot(self.vm_slot) else {
-            thread::sleep(backstop);
-            return true;
-        };
-        match slot.wait_host_publication(observed_signal, backstop) {
-            Ok(HostPublicationWaitOutcome::TimedOut) => true,
-            Ok(_) => false,
-            Err(_) => {
-                thread::sleep(backstop);
-                true
-            }
-        }
-    }
-
-    pub(super) fn sample_host_publication_signal(
-        &self,
-    ) -> Result<u32, QemuAsyncDriverRuntimeError> {
-        Ok(self
-            .region
-            .node_slot(self.vm_slot)
-            .map_err(map_slot_error)?
-            .host_publication_signal())
-    }
-
     /// Maps `shmem_fd`, clones `wake_fd`, and binds the runtime to `vm_slot`.
     ///
     /// The shmem descriptor is the same region the node's hot-path channel writes;
@@ -367,198 +333,6 @@ impl QemuLiveHostIoRuntime {
         self.accelerator = Some(servicer);
         self
     }
-
-    /// Polls the node slot for a quantum boundary within a bounded attempt count.
-    ///
-    /// Signals the plugin wake eventfd once before polling.
-    ///
-    /// Publishing the scheduler ceiling already wakes and orders the plugin's
-    /// idle futex. A node parked at a later deterministic deadline therefore
-    /// needs no additional main-loop acknowledgement: the published idle state
-    /// remains a valid boundary for every smaller ceiling. Only device work
-    /// serviced while polling can invalidate the observed state, so that path
-    /// records the plugin generation and requires a later publication.
-    fn poll_advance_completion(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<QemuAsyncWaitOutcome, QemuAsyncDriverRuntimeError> {
-        if !self.advance_wait_deadline.start(timeout) {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "start advance completion deadline",
-                "timeout deadline overflow",
-            ));
-        }
-        let initial = self
-            .region
-            .node_slot(self.vm_slot)
-            .map_err(map_slot_error)?
-            .snapshot();
-        self.wait_observation.begin(timeout);
-        self.device_wake_publish_generation = None;
-        self.completed_settlement_snapshot = None;
-        self.checkpoint_idle_coordinate = checkpoint_idle_coordinate(&initial);
-        if self.checkpoint_idle_coordinate.is_some() {
-            // A QMP-resumed checkpoint retains the plugin's completed
-            // all-halted edge. An acknowledged control boundary republishes
-            // the coordinate and re-arms that edge before the fresh ceiling
-            // may be classified; a bare doorbell cannot make that transition.
-            let _request = self.signal_wake(None)?;
-        } else {
-            self.write_wake_doorbell()?;
-        }
-        self.repoll_advance_completion(timeout)
-    }
-
-    /// Polls for a quantum boundary after the initial plugin wake was sent.
-    ///
-    /// A host-serviced device transition rings the eventfd and records the
-    /// preceding plugin generation. A later generation proves QEMU consumed
-    /// that transition before the runtime accepts a boundary. The
-    /// completed-quantum clamp performs a separate post-device control-token
-    /// handshake before this runtime returns.
-    fn repoll_advance_completion(
-        &mut self,
-        timeout: Duration,
-    ) -> Result<QemuAsyncWaitOutcome, QemuAsyncDriverRuntimeError> {
-        let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
-            QemuAsyncDriverRuntimeError::new(
-                "repoll advance completion",
-                "initial await did not establish a deadline",
-            )
-        })?;
-        self.wait_observation.observe_remaining(remaining);
-        if remaining.is_zero() {
-            return Ok(QemuAsyncWaitOutcome::TimedOut);
-        }
-        let mut backstop_timeouts: u64 = 0;
-        loop {
-            let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
-                QemuAsyncDriverRuntimeError::new(
-                    "repoll advance completion",
-                    "initial await did not establish a deadline",
-                )
-            })?;
-            self.wait_observation.observe_remaining(remaining);
-            if remaining.is_zero() {
-                return Ok(QemuAsyncWaitOutcome::TimedOut);
-            }
-
-            self.service_console_output()?;
-            let publication_signal = self.sample_host_publication_signal()?;
-            let snapshot = self
-                .region
-                .node_slot(self.vm_slot)
-                .map_err(map_slot_error)?
-                .snapshot();
-            if self
-                .scheduler_input_publish_generation
-                .is_some_and(|generation| snapshot.publish_gen != generation)
-            {
-                self.scheduler_input_publish_generation = None;
-            }
-            if self
-                .device_wake_publish_generation
-                .is_some_and(|generation| snapshot.publish_gen != generation)
-            {
-                self.device_wake_publish_generation = None;
-            }
-            let output_stop = self.network_output_stop_write_index(&snapshot)?;
-            let checkpoint_idle_unreleased = output_stop.is_none()
-                && !snapshot.settles_current_advance()
-                && checkpoint_idle_publication_is_unreleased(
-                    self.checkpoint_idle_coordinate,
-                    &snapshot,
-                );
-            if !checkpoint_idle_unreleased {
-                self.checkpoint_idle_coordinate = None;
-            }
-            // Service block I/O before classifying the boundary: a guest blocked
-            // on a probe read cannot reach the ceiling until its response is
-            // delivered, so draining and delivering at the observed icount is what
-            // lets the advance make progress.
-            let block_progress = self.service_block_io(&snapshot)?;
-            let ninep_progress = self.service_ninep_io(&snapshot)?;
-            let accelerator_progress = self.service_accelerator_io(&snapshot)?;
-            if (block_progress || ninep_progress || accelerator_progress)
-                && self.device_wake_publish_generation.is_none()
-            {
-                self.device_wake_publish_generation = Some(snapshot.publish_gen);
-            }
-            self.publish_device_completion_deadline()?;
-            let idle = idle_state_from_snapshot(snapshot);
-            let wake_unacknowledged = device_wake_publication_is_unobserved(
-                self.device_wake_publish_generation,
-                &snapshot,
-            );
-            let scheduler_input_unobserved = device_wake_publication_is_unobserved(
-                self.scheduler_input_publish_generation,
-                &snapshot,
-            );
-            let device_io_freeze_pending =
-                output_stop.is_none() && device_io_freeze_is_pending(&snapshot);
-            let boundary = if checkpoint_idle_unreleased || device_io_freeze_pending {
-                QuantumBoundary::Pending
-            } else {
-                classify_after_scheduler_and_host_wake(
-                    &idle,
-                    snapshot.max_advance_icount,
-                    self.advance_stop_condition,
-                    snapshot.settles_current_advance(),
-                    scheduler_input_unobserved,
-                    wake_unacknowledged,
-                )
-            };
-            match boundary {
-                QuantumBoundary::Reached { .. } | QuantumBoundary::Paused { .. } => {
-                    self.scheduler_input_publish_generation = None;
-                    self.checkpoint_idle_coordinate = None;
-                    self.completed_settlement_snapshot = Some(snapshot);
-                    self.clamp_completed_quantum_or_fast_skip(
-                        &snapshot,
-                        block_progress || ninep_progress || accelerator_progress,
-                        output_stop.is_some(),
-                        timeout.max(self.clamp_timeout),
-                    )?;
-                    self.completed_outbound_write_index = self.outbound_write_index()?;
-                    self.service_console_output()?;
-                    return Ok(QemuAsyncWaitOutcome::Completed);
-                }
-                QuantumBoundary::Pending => {
-                    if snapshot.status == STATUS_DONE {
-                        self.device_wake_publish_generation = None;
-                        self.checkpoint_idle_coordinate = None;
-                        return Ok(QemuAsyncWaitOutcome::Completed);
-                    }
-                    if backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16) {
-                        if self.device_wake_publish_generation.is_none()
-                            && checkpoint_idle_unreleased
-                            && (snapshot.control_boundary_ack & 1) != 0
-                        {
-                            let _request = self.signal_wake(None)?;
-                        } else {
-                            self.write_wake_doorbell()?;
-                        }
-                    }
-                }
-            }
-            let remaining = self.advance_wait_deadline.remaining().ok_or_else(|| {
-                QemuAsyncDriverRuntimeError::new(
-                    "repoll advance completion",
-                    "initial await did not establish a deadline",
-                )
-            })?;
-            self.wait_observation.observe_remaining(remaining);
-            if remaining.is_zero() {
-                return Ok(QemuAsyncWaitOutcome::TimedOut);
-            }
-            self.observe_pending_wait("advance-pending", &snapshot, None, remaining);
-            if self.wait_for_node_publication(publication_signal, remaining) {
-                backstop_timeouts = backstop_timeouts.wrapping_add(1);
-            } else {
-                backstop_timeouts = 0;
-            }
-        }
-    }
 }
 
 impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
@@ -596,129 +370,13 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         region_len: u64,
         console: Option<crate::QemuHotForkChildConsoleObservation>,
     ) -> Result<Box<dyn QemuHostIoRuntime>, QemuAsyncDriverRuntimeError> {
-        if self.console.is_some() != console.is_some() {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "clone hot-fork host-I/O continuation",
-                "source and child console observation capabilities differ",
-            ));
-        }
-        if self.scheduler_input_publish_generation.is_some()
-            || self.device_wake_publish_generation.is_some()
-        {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "clone hot-fork host-I/O continuation",
-                "scheduler or device publication remains unsettled",
-            ));
-        }
-        if self
-            .region
-            .fingerprint_sample(self.vm_slot)
-            .map_err(map_slot_error)?
-            .pending_capture_request_v1()
-            .is_some()
-        {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "clone hot-fork host-I/O continuation",
-                "on-demand fingerprint capture request remains pending",
-            ));
-        }
-
-        let block = self
-            .block
-            .as_mut()
-            .map(|block| -> Result<_, QemuAsyncDriverRuntimeError> {
-                block
-                    .lock_servicer("clone hot-fork block continuation")?
-                    .clone_hot_fork_continuation(shmem_fd, region_len, execution_binding)
-                    .map(|servicer| (servicer, block.coordinator_required))
-                    .map_err(|source| {
-                        QemuAsyncDriverRuntimeError::new(
-                            "clone hot-fork block continuation",
-                            source.to_string(),
-                        )
-                    })
-            })
-            .transpose()?;
-        let ninep = self
-            .ninep
-            .as_mut()
-            .map(|ninep| {
-                ninep
-                    .servicer
-                    .clone_hot_fork_continuation(shmem_fd, region_len, execution_binding)
-                    .map(|servicer| (servicer, ninep.coordinator_required))
-            })
-            .transpose()
-            .map_err(|source| {
-                QemuAsyncDriverRuntimeError::new(
-                    "clone hot-fork 9p continuation",
-                    source.to_string(),
-                )
-            })?;
-        let accelerator = self
-            .accelerator
-            .as_ref()
-            .map(|accelerator| accelerator.clone_hot_fork_continuation(shmem_fd, region_len))
-            .transpose()
-            .map_err(|source| {
-                QemuAsyncDriverRuntimeError::new(
-                    "clone hot-fork accelerator continuation",
-                    source.to_string(),
-                )
-            })?;
-
-        let mut continuation = Self::from_shmem_fd_with_poll_interval(
+        self.clone_hot_fork_host_io_continuation_impl(
+            execution_binding,
             shmem_fd,
             wake_fd,
             region_len,
-            self.vm_slot,
-            self.poll_interval,
+            console,
         )
-        .map_err(|source| {
-            QemuAsyncDriverRuntimeError::new("clone hot-fork host-I/O runtime", source.to_string())
-        })?;
-        continuation.clamp_timeout = self.clamp_timeout;
-        continuation.checkpoint_idle_coordinate = self.checkpoint_idle_coordinate;
-        continuation.staged_fault_events = self.staged_fault_events.clone();
-        continuation.fault_event_staging_limit = self.fault_event_staging_limit;
-        continuation.fault_event_canonical_current_offset =
-            self.fault_event_canonical_current_offset;
-        continuation.fault_event_configured_limit = self.fault_event_configured_limit;
-        continuation.console = console.map(crate::QemuHotForkChildConsoleObservation::into_reader);
-        if let Some((servicer, coordinator_required)) = block {
-            servicer
-                .shared_device()
-                .attach_notification_wake(Arc::clone(&continuation.wake))
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "attach hot-fork block notification",
-                        source.to_string(),
-                    )
-                })?;
-            let (worker, servicer) = super::QemuLiveBlockHostWorkPool::from_servicer(servicer)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "start hot-fork block host worker",
-                        source.to_string(),
-                    )
-                })?;
-            continuation.block = Some(BlockIoServicing {
-                servicer,
-                worker,
-                diagnostics: BlockIoDiagnostics::shared(),
-                coordinator_required,
-            });
-        }
-        if let Some((servicer, coordinator_required)) = ninep {
-            continuation.ninep = Some(NinepIoServicing {
-                servicer,
-                diagnostics: NinepIoDiagnostics::shared(),
-                coordinator: None,
-                coordinator_required,
-            });
-        }
-        continuation.accelerator = accelerator;
-        Ok(Box::new(continuation))
     }
 
     fn set_fault_event_staging_limit(
@@ -769,163 +427,14 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         &mut self,
         timeout: Duration,
     ) -> Result<bool, QemuAsyncDriverRuntimeError> {
-        if timeout.is_zero() {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "probe checkpoint device boundary",
-                "checkpoint device probe timeout is zero",
-            ));
-        }
-        let request = self.signal_wake(None)?;
-        let deadline = HostSupervisionDeadline::start(timeout);
-        let mut last_observed = None;
-        loop {
-            if !deadline.has_time_remaining() {
-                break;
-            }
-
-            self.drain_fault_events_for_pump(
-                self.fault_event_staging_limit,
-                &deadline,
-                timeout,
-                "probe checkpoint device boundary",
-            )?;
-            self.service_console_output()?;
-            let publication_signal = self.sample_host_publication_signal()?;
-            let snapshot = self
-                .region
-                .node_slot(self.vm_slot)
-                .map_err(map_slot_error)?
-                .snapshot();
-            let block_progress = self.service_block_io(&snapshot)?;
-            let ninep_progress = self.service_ninep_io(&snapshot)?;
-            let accelerator_progress = self.service_accelerator_io(&snapshot)?;
-            let device_progress = block_progress || ninep_progress || accelerator_progress;
-            self.publish_device_completion_deadline()?;
-            last_observed = Some((
-                snapshot.control_boundary_ack,
-                snapshot.current_icount,
-                snapshot.device_io_active,
-                device_progress,
-            ));
-            if control_boundary_request_is_acknowledged(request, &snapshot) {
-                return Ok(!device_progress && snapshot.device_io_active == 0);
-            }
-            let Some(remaining) = deadline.remaining() else {
-                break;
-            };
-            self.wait_for_node_publication(publication_signal, remaining);
-        }
-        Err(QemuAsyncDriverRuntimeError::new(
-            "probe checkpoint device boundary",
-            format!(
-                "QEMU did not acknowledge control token {} within {timeout:?}; last observation {}",
-                request.generation,
-                last_observed.map_or_else(
-                    || String::from("none"),
-                    |(ack, current, active, progress)| format!(
-                        "token {ack}, current icount {current}, device I/O active {active}, device progress {progress}"
-                    ),
-                )
-            ),
-        ))
+        self.probe_checkpoint_device_io_impl(timeout)
     }
 
     fn publish_current_execution_fingerprint(
         &mut self,
         timeout: Duration,
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
-        if timeout.is_zero() {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "publish current execution fingerprint",
-                "execution fingerprint control-boundary timeout is zero",
-            ));
-        }
-
-        let fingerprint_request = self
-            .region
-            .fingerprint_sample(self.vm_slot)
-            .map_err(map_slot_error)?
-            .request_capture_v1();
-        let fingerprint_acknowledgement = fingerprint_request.wrapping_add(1);
-        let request = self.signal_wake(Some(fingerprint_request))?;
-        let deadline = HostSupervisionDeadline::start(timeout);
-        let mut last_observed = None;
-        let mut backstop_timeouts: u64 = 0;
-        loop {
-            if !deadline.has_time_remaining() {
-                break;
-            }
-
-            self.drain_fault_events_for_pump(
-                self.fault_event_staging_limit,
-                &deadline,
-                timeout,
-                "publish current execution fingerprint",
-            )?;
-            self.service_console_output()?;
-            let publication_signal = self.sample_host_publication_signal()?;
-            let snapshot = self
-                .region
-                .node_slot(self.vm_slot)
-                .map_err(map_slot_error)?
-                .snapshot();
-            let fingerprint_ack = self
-                .region
-                .fingerprint_sample(self.vm_slot)
-                .map_err(map_slot_error)?
-                .capture_request_generation();
-            last_observed = Some((
-                snapshot.control_boundary_ack,
-                snapshot.current_icount,
-                snapshot.status,
-                fingerprint_ack,
-            ));
-            if control_boundary_request_is_acknowledged(request, &snapshot) {
-                if fingerprint_ack == fingerprint_acknowledgement {
-                    // The plugin publishes the synchronous digest sample before
-                    // its release acknowledgement. This acquire load therefore
-                    // makes the exact sample visible through the independent
-                    // mapping.
-                    return Ok(());
-                }
-                if fingerprint_ack != fingerprint_request {
-                    return Err(QemuAsyncDriverRuntimeError::new(
-                        "publish current execution fingerprint",
-                        format!(
-                            "plugin acknowledged control token {} for fingerprint request {fingerprint_request}, but observed unrelated fingerprint generation {fingerprint_ack}",
-                            request.generation,
-                        ),
-                    ));
-                }
-            }
-            let Some(remaining) = deadline.remaining() else {
-                break;
-            };
-            if backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16) {
-                self.write_wake_doorbell()?;
-            }
-            if self.wait_for_node_publication(publication_signal, remaining) {
-                backstop_timeouts = backstop_timeouts.wrapping_add(1);
-            } else {
-                backstop_timeouts = 0;
-            }
-        }
-
-        Err(QemuAsyncDriverRuntimeError::new(
-            "publish current execution fingerprint",
-            format!(
-                "QEMU did not acknowledge fingerprint control token {} within {timeout:?}; last observation {}",
-                request.generation,
-                last_observed.map_or_else(
-                    || String::from("none"),
-                    |(ack, current, status, fingerprint)| {
-                        format!(
-                            "token {ack}, current icount {current}, status {status}, fingerprint generation {fingerprint}"
-                        )
-                    },
-                )
-            ),
-        ))
+        self.publish_current_execution_fingerprint_impl(timeout)
     }
 
     /// Requests an exact plugin boundary and hands QEMU's execution path to QMP.
@@ -933,243 +442,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         &mut self,
         timeout: Duration,
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
-        if timeout.is_zero() {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "quiesce for checkpoint",
-                "checkpoint pause timeout is zero",
-            ));
-        }
-        let mut deadline = AdvanceWaitDeadline::default();
-        if !deadline.start(timeout) {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "quiesce for checkpoint",
-                "checkpoint pause timeout exceeds the host supervision clock range",
-            ));
-        }
-        let mut initial_snapshot = self
-            .region
-            .node_slot(self.vm_slot)
-            .map_err(map_slot_error)?
-            .snapshot();
-        let reached_boundary_control_wake = initial_snapshot.status != STATUS_IDLE;
-
-        if reached_boundary_control_wake {
-            // Warm realization pulses the main-loop doorbell while connecting
-            // QMP. Its final two-pass callback can still own QEMU's coalescing
-            // token after the primer thread joins. Fence that ordinary control
-            // work before publishing pause; otherwise the old callback can run
-            // before pause is visible, clear the token, and strand the reached-
-            // ceiling vCPU on its condition variable indefinitely.
-            self.probe_checkpoint_device_io(timeout)?;
-            initial_snapshot = self
-                .region
-                .node_slot(self.vm_slot)
-                .map_err(map_slot_error)?
-                .snapshot();
-        }
-        let remaining = deadline.remaining().unwrap_or_default();
-        if remaining.is_zero() {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "quiesce for checkpoint",
-                "pre-pause control fence exhausted the checkpoint pause timeout",
-            ));
-        }
-        let slot = self
-            .region
-            .node_slot(self.vm_slot)
-            .map_err(map_slot_error)?;
-        let initial_publish_gen = initial_snapshot.publish_gen;
-        if let Err(source) = self.region.header().request_pause([slot]) {
-            return self.fail_checkpoint_pause(QemuAsyncDriverRuntimeError::new(
-                "request checkpoint pause",
-                source.to_string(),
-            ));
-        }
-        // Revoke the unused tail of the preceding quantum. Publishing this
-        // ceiling also wakes the scheduler futex, so the plugin observes the
-        // already-visible pause without a main-loop eventfd wake. A later
-        // normal quantum must publish a fresh ceiling.
-        let checkpoint_ceiling = authorize_advance_ceiling(
-            initial_snapshot.current_icount,
-            initial_snapshot.current_icount,
-            None,
-        )
-        .map_err(|source| {
-            QemuAsyncDriverRuntimeError::new("clamp checkpoint ceiling", source.to_string())
-        });
-        let checkpoint_ceiling = match checkpoint_ceiling {
-            Ok(ceiling) => ceiling,
-            Err(source) => return self.fail_checkpoint_pause(source),
-        };
-        if let Err(source) = slot.publish_scheduler_advance(
-            checkpoint_ceiling,
-            crucible_qemu_shmem::AdvanceStopCondition::Ceiling,
-        ) {
-            return self.fail_checkpoint_pause(QemuAsyncDriverRuntimeError::new(
-                "publish checkpoint ceiling",
-                source.to_string(),
-            ));
-        }
-        let device_servicers_attached =
-            self.block.is_some() || self.ninep.is_some() || self.accelerator.is_some();
-        let clamped_idle_control_wake = device_servicers_attached
-            && initial_snapshot.status == STATUS_IDLE
-            && (initial_snapshot.idle_wake_icount == initial_snapshot.current_icount
-                || initial_snapshot.max_advance_icount <= initial_snapshot.current_icount);
-        let tokenized_checkpoint_control_wake =
-            reached_boundary_control_wake || clamped_idle_control_wake;
-        if tokenized_checkpoint_control_wake
-            || checkpoint_pause_requires_control_doorbell(
-                &initial_snapshot,
-                device_servicers_attached,
-            )
-        {
-            // A reached-ceiling publication is parked on QEMU's condition
-            // variable rather than the scheduler futex, so the clamped ceiling
-            // cannot make it observe the pause. The pre-pause fence publishes
-            // an idle-looking control boundary without changing that underlying
-            // wait, so preserve the original reached-state provenance here.
-            // Ring the main-loop doorbell in that state even with devices
-            // attached: QEMU's two-pass control boundary orders any resulting
-            // device bottom half before it publishes quiescence. An originally
-            // unclamped idle device VM with a future deadline retains the
-            // stricter no-doorbell path to avoid admitting a latent waiter. A
-            // zero-length idle publication or a post-quantum clamped idle
-            // publication (`max_advance_icount <= current_icount`, where QEMU's
-            // idle control bridge parks on `halt_cond` instead of the scheduler
-            // futex) uses the same tokenized two-pass handoff as a reached
-            // boundary.
-            let wake = if tokenized_checkpoint_control_wake {
-                // The paired token makes a vCPU resume callback yield without
-                // interpreting this control edge as guest authorization.
-                self.signal_wake(None).map(|_request| ())
-            } else {
-                self.write_wake_doorbell()
-            };
-            if let Err(source) = wake {
-                return self.fail_checkpoint_pause(source);
-            }
-        }
-        let mut last_observed = None;
-        let mut backstop_timeouts: u64 = 0;
-        loop {
-            if !deadline
-                .remaining()
-                .is_some_and(|remaining| !remaining.is_zero())
-            {
-                break;
-            }
-
-            let publication_signal = match self.sample_host_publication_signal() {
-                Ok(signal) => signal,
-                Err(source) => return self.fail_checkpoint_pause(source),
-            };
-            let snapshot = match self.region.node_slot(self.vm_slot).map_err(map_slot_error) {
-                Ok(slot) => slot.snapshot(),
-                Err(source) => return self.fail_checkpoint_pause(source),
-            };
-            // A request can enter QEMU's device coroutine in the main-loop
-            // slice between the plugin's exact pause publication and native
-            // stop consuming its queued request. The RR fence prevents any
-            // further guest dispatch, while servicing here lets QEMU's normal
-            // block/ninep/accelerator drain reach the same quiescent boundary.
-            let block_progress = match self.service_block_io(&snapshot) {
-                Ok(progress) => progress,
-                Err(source) => return self.fail_checkpoint_pause(source),
-            };
-            let ninep_progress = match self.service_ninep_io(&snapshot) {
-                Ok(progress) => progress,
-                Err(source) => return self.fail_checkpoint_pause(source),
-            };
-            let accelerator_progress = match self.service_accelerator_io(&snapshot) {
-                Ok(progress) => progress,
-                Err(source) => return self.fail_checkpoint_pause(source),
-            };
-            let device_progress = block_progress || ninep_progress || accelerator_progress;
-            if let Err(source) = self.publish_device_completion_deadline() {
-                return self.fail_checkpoint_pause(source);
-            }
-            // Servicing a device or publishing its next completion deadline can
-            // wake QEMU and cause a fresh plugin boundary after `snapshot` was
-            // read. Decide only from a post-service acquire snapshot; using the
-            // stale pre-service state allowed checkpoint assembly to observe a
-            // transient reached slot immediately after this method returned.
-            let settled_snapshot = match self.region.node_slot(self.vm_slot).map_err(map_slot_error)
-            {
-                Ok(slot) => slot.snapshot(),
-                Err(source) => return self.fail_checkpoint_pause(source),
-            };
-            last_observed = Some((
-                settled_snapshot.publish_gen,
-                settled_snapshot.status,
-                settled_snapshot.current_icount,
-                settled_snapshot.idle_wake_icount,
-                settled_snapshot.device_io_active,
-                settled_snapshot.control_boundary_ack,
-                self.region.header().pause_requested(),
-            ));
-            if settled_snapshot.publish_gen != initial_publish_gen
-                && !device_progress
-                && settled_snapshot.status == crucible_qemu_shmem::STATUS_IDLE
-                && settled_snapshot.idle_wake_icount == settled_snapshot.current_icount
-                && settled_snapshot.device_io_active == 0
-            {
-                // The plugin has queued native VM stop from the exact futex
-                // callback. Wake QEMU's main loop so it can consume that
-                // request and release the BQL to QMP. The patched block driver
-                // suppresses request-coroutine wakeups while this stop is
-                // pending, so the handoff cannot admit post-pause I/O.
-                self.write_wake_doorbell()?;
-                return Ok(());
-            }
-            let Some(remaining) = deadline.remaining() else {
-                break;
-            };
-            if remaining.is_zero() {
-                break;
-            }
-            // Publishing the clamped ceiling already wakes the plugin's
-            // scheduler futex. Do not ring the main-loop eventfd here: a
-            // control-only wake can admit a latent block poll after the
-            // readiness probe and create a future completion that cannot
-            // retire at the frozen checkpoint coordinate. A reached
-            // boundary is different: QMP-connect wake pulsing may have
-            // consumed the coalesced callback token just before the pause
-            // request. Re-publish its acknowledged token periodically so
-            // coalescing cannot lose the required handoff.
-            if tokenized_checkpoint_control_wake
-                && backstop_timeouts > 0
-                && backstop_timeouts.is_multiple_of(16)
-                && let Err(source) = self.signal_wake(None)
-            {
-                return self.fail_checkpoint_pause(source);
-            }
-            if self.wait_for_node_publication(publication_signal, remaining) {
-                backstop_timeouts = backstop_timeouts.wrapping_add(1);
-            } else {
-                backstop_timeouts = 0;
-            }
-        }
-        let detail = last_observed.map_or_else(
-            || String::from("no node-slot snapshot was observed"),
-            |(
-                publish_gen,
-                status,
-                current_icount,
-                idle_wake_icount,
-                device_io_active,
-                control_ack,
-                pause_requested,
-            )| {
-                format!(
-                    "initial publish generation {initial_publish_gen}, last publish generation {publish_gen}, status {status}, current icount {current_icount}, idle wake icount {idle_wake_icount}, device I/O active {device_io_active}, control serial {control_ack}, pause requested {pause_requested}"
-                )
-            },
-        );
-        self.fail_checkpoint_pause(QemuAsyncDriverRuntimeError::new(
-            "await checkpoint pause",
-            format!("plugin did not acknowledge an exact boundary within {remaining:?}: {detail}"),
-        ))
+        self.quiesce_for_checkpoint_impl(timeout)
     }
 
     fn clear_checkpoint_pause_while_stopped(&mut self) -> Result<(), QemuAsyncDriverRuntimeError> {
@@ -1187,83 +460,14 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
     }
 
     fn has_pending_device_io(&mut self) -> Result<bool, QemuAsyncDriverRuntimeError> {
-        let block = self
-            .block
-            .as_ref()
-            .map(|block| {
-                block
-                    .lock_servicer("inspect pending block I/O")?
-                    .has_pending_work()
-                    .map_err(|source| {
-                        QemuAsyncDriverRuntimeError::new(
-                            "inspect pending block I/O",
-                            source.to_string(),
-                        )
-                    })
-            })
-            .transpose()
-            .map(Option::unwrap_or_default)?;
-        let ninep = self
-            .ninep
-            .as_mut()
-            .map(|ninep| ninep.servicer.has_pending_work())
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(|source| {
-                QemuAsyncDriverRuntimeError::new("inspect pending 9p I/O", source.to_string())
-            })?;
-        let accelerator = self
-            .accelerator
-            .as_mut()
-            .map(QemuLiveAcceleratorServicer::has_pending_work)
-            .transpose()
-            .map(Option::unwrap_or_default)
-            .map_err(|source| {
-                QemuAsyncDriverRuntimeError::new(
-                    "inspect pending accelerator I/O",
-                    source.to_string(),
-                )
-            })?;
-        Ok(block || ninep || accelerator)
+        self.has_pending_device_io_impl()
     }
 
     fn checkpoint_host_io(
         &mut self,
         execution_binding: ContentHash,
     ) -> Result<QemuHostIoCheckpoint, QemuAsyncDriverRuntimeError> {
-        let block = self
-            .block
-            .as_ref()
-            .map(|block| {
-                block
-                    .lock_servicer("checkpoint host block I/O")?
-                    .checkpoint(execution_binding)
-                    .map_err(|source| {
-                        QemuAsyncDriverRuntimeError::new(
-                            "checkpoint host block I/O",
-                            source.to_string(),
-                        )
-                    })
-            })
-            .transpose()?;
-        let ninep = self
-            .ninep
-            .as_mut()
-            .map(|ninep| ninep.servicer.checkpoint(execution_binding))
-            .transpose()
-            .map_err(|source| {
-                QemuAsyncDriverRuntimeError::new("checkpoint host 9p I/O", source.to_string())
-            })?;
-        let accelerator = self
-            .accelerator
-            .as_ref()
-            .map(QemuLiveAcceleratorServicer::checkpoint);
-        Ok(QemuHostIoCheckpoint::with_devices(
-            execution_binding,
-            block,
-            ninep,
-            accelerator,
-        ))
+        self.checkpoint_host_io_impl(execution_binding)
     }
 
     fn validate_host_io_checkpoint(
@@ -1271,59 +475,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         execution_binding: ContentHash,
         checkpoint: &QemuHostIoCheckpoint,
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
-        if checkpoint.execution_binding != execution_binding {
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "validate host-I/O checkpoint",
-                "host-I/O checkpoint is paired with another QEMU VMState identity",
-            ));
-        }
-        match (self.block.as_mut(), checkpoint.block.as_ref()) {
-            (Some(block), Some(checkpoint)) => block
-                .lock_servicer("validate host block-I/O checkpoint")?
-                .validate_checkpoint(execution_binding, checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "validate host block-I/O checkpoint",
-                        source.to_string(),
-                    )
-                }),
-            (None, None) => Ok(()),
-            _ => Err(QemuAsyncDriverRuntimeError::new(
-                "validate host-I/O checkpoint",
-                "captured block topology does not match the live host-I/O runtime",
-            )),
-        }?;
-        match (self.ninep.as_mut(), checkpoint.ninep.as_ref()) {
-            (Some(ninep), Some(checkpoint)) => ninep
-                .servicer
-                .validate_checkpoint(execution_binding, checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "validate host 9p-I/O checkpoint",
-                        source.to_string(),
-                    )
-                }),
-            (None, None) => Ok(()),
-            _ => Err(QemuAsyncDriverRuntimeError::new(
-                "validate host-I/O checkpoint",
-                "captured 9p topology does not match the live host-I/O runtime",
-            )),
-        }?;
-        match (self.accelerator.as_ref(), checkpoint.accelerator.as_ref()) {
-            (Some(accelerator), Some(checkpoint)) => accelerator
-                .validate_checkpoint(checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "validate host accelerator checkpoint",
-                        source.to_string(),
-                    )
-                }),
-            (None, None) => Ok(()),
-            _ => Err(QemuAsyncDriverRuntimeError::new(
-                "validate host-I/O checkpoint",
-                "captured accelerator topology does not match the live host-I/O runtime",
-            )),
-        }
+        self.validate_host_io_checkpoint_impl(execution_binding, checkpoint)
     }
 
     fn restore_host_io_checkpoint(
@@ -1331,134 +483,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         execution_binding: ContentHash,
         checkpoint: &QemuHostIoCheckpoint,
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
-        self.validate_host_io_checkpoint(execution_binding, checkpoint)?;
-        let prior_block = self
-            .block
-            .as_ref()
-            .map(|block| {
-                block
-                    .lock_servicer("capture block rollback checkpoint")?
-                    .checkpoint(execution_binding)
-                    .map_err(|source| {
-                        QemuAsyncDriverRuntimeError::new(
-                            "capture block rollback checkpoint",
-                            source.to_string(),
-                        )
-                    })
-            })
-            .transpose()?;
-        let prior_ninep = self
-            .ninep
-            .as_mut()
-            .map(|ninep| ninep.servicer.checkpoint(execution_binding))
-            .transpose()
-            .map_err(|source| {
-                QemuAsyncDriverRuntimeError::new(
-                    "capture 9p rollback checkpoint",
-                    source.to_string(),
-                )
-            })?;
-        let prior_accelerator = self
-            .accelerator
-            .as_ref()
-            .map(QemuLiveAcceleratorServicer::checkpoint);
-        match (self.block.as_mut(), checkpoint.block.as_ref()) {
-            (Some(block), Some(checkpoint)) => block
-                .lock_servicer("restore host block-I/O checkpoint")?
-                .restore_checkpoint(execution_binding, checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "restore host block-I/O checkpoint",
-                        source.to_string(),
-                    )
-                }),
-            (None, None) => Ok(()),
-            _ => Err(QemuAsyncDriverRuntimeError::new(
-                "restore host-I/O checkpoint",
-                "validated block topology changed before commit",
-            )),
-        }?;
-        let ninep_result = match (self.ninep.as_mut(), checkpoint.ninep.as_ref()) {
-            (Some(ninep), Some(checkpoint)) => ninep
-                .servicer
-                .restore_checkpoint(execution_binding, checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "restore host 9p-I/O checkpoint",
-                        source.to_string(),
-                    )
-                }),
-            (None, None) => Ok(()),
-            _ => Err(QemuAsyncDriverRuntimeError::new(
-                "restore host-I/O checkpoint",
-                "validated 9p topology changed before commit",
-            )),
-        };
-        if let Err(error) = ninep_result {
-            if let (Some(block), Some(prior)) = (self.block.as_mut(), prior_block.as_ref()) {
-                block
-                    .lock_servicer("roll back host block-I/O checkpoint")?
-                    .restore_checkpoint(execution_binding, prior)
-                    .map_err(|rollback| {
-                        QemuAsyncDriverRuntimeError::new(
-                            "roll back host block-I/O checkpoint",
-                            format!(
-                                "9p restore failed: {error}; block rollback failed: {rollback}"
-                            ),
-                        )
-                    })?;
-            }
-            return Err(error);
-        }
-        let accelerator_result = match (self.accelerator.as_mut(), checkpoint.accelerator.as_ref())
-        {
-            (Some(accelerator), Some(checkpoint)) => accelerator
-                .restore_checkpoint(checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "restore host accelerator checkpoint",
-                        source.to_string(),
-                    )
-                }),
-            (None, None) => Ok(()),
-            _ => Err(QemuAsyncDriverRuntimeError::new(
-                "restore host-I/O checkpoint",
-                "validated accelerator topology changed before commit",
-            )),
-        };
-        if let Err(error) = accelerator_result {
-            let mut rollback_failures = Vec::new();
-            if let (Some(ninep), Some(prior)) = (self.ninep.as_mut(), prior_ninep.as_ref())
-                && let Err(rollback) = ninep.servicer.restore_checkpoint(execution_binding, prior)
-            {
-                rollback_failures.push(format!("9p: {rollback}"));
-            }
-            if let (Some(block), Some(prior)) = (self.block.as_mut(), prior_block.as_ref())
-                && let Err(rollback) = block
-                    .lock_servicer("roll back aggregate block checkpoint")?
-                    .restore_checkpoint(execution_binding, prior)
-            {
-                rollback_failures.push(format!("block: {rollback}"));
-            }
-            if let (Some(accelerator), Some(prior)) =
-                (self.accelerator.as_mut(), prior_accelerator.as_ref())
-                && let Err(rollback) = accelerator.restore_checkpoint(prior)
-            {
-                rollback_failures.push(format!("accelerator: {rollback}"));
-            }
-            if rollback_failures.is_empty() {
-                return Err(error);
-            }
-            return Err(QemuAsyncDriverRuntimeError::new(
-                "roll back aggregate host-I/O checkpoint",
-                format!(
-                    "accelerator restore failed: {error}; rollback failed: {}",
-                    rollback_failures.join(", ")
-                ),
-            ));
-        }
-        self.publish_device_completion_deadline()?;
-        Ok(())
+        self.restore_host_io_checkpoint_impl(execution_binding, checkpoint)
     }
 
     fn checkpoint_block_boundary_state(
@@ -1651,11 +676,6 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         self.staged_fault_events.len()
     }
 }
-
-mod error;
-pub use error::QemuLiveHostIoRuntimeError;
-use error::map_slot_error;
-mod fault_result;
 
 #[cfg(test)]
 pub(crate) mod tests;

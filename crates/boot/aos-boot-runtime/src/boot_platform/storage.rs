@@ -6,15 +6,20 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_core::Sha256Digest;
+use aos_core::io::{Sha256Writer, copy_bounded, hash_reader_bounded};
+use aos_fs::{
+    AtomicWriteOptions, Durability, FsError, OverwritePolicy, RegularReadOptions, StagedFile,
+    open_regular_nofollow, read_regular, read_regular_optional,
+};
 use serde::Serialize;
 
 use crate::image_profile::{BOOT_ROOT, IMAGE_PROFILE, PayloadSource, private_directory};
 
 use super::promotion::checked_staged_bytes;
 use super::{
-    ImageGeneration, ImageIdentity, InstalledBootEntry, RETENTION_ROOT, RetentionManifest,
-    RolloutRequest, generation_for, image_state, installed_entry, now_millis, safe_entry_path,
-    stable_entry, sync_parent, value, write_atomic,
+    ImageGeneration, ImageIdentity, InstalledBootEntry, MAX_IMAGE_STATE_BYTES, MAX_MANIFEST_BYTES,
+    MAX_UKI_BYTES, RETENTION_ROOT, RetentionManifest, RolloutRequest, generation_for, image_state,
+    installed_entry, now_millis, safe_entry_path, stable_entry, sync_parent, value, write_atomic,
 };
 
 #[derive(Debug, Serialize)]
@@ -30,8 +35,8 @@ pub(super) fn storage_observation(
     rollout: &RolloutRequest,
 ) -> Result<serde_json::Value> {
     let manifest = retention_directory(rollout)?.join("manifest.json");
-    match fs::read(&manifest) {
-        Ok(bytes) => {
+    match read_regular_optional(&manifest, RegularReadOptions::nofollow(MAX_MANIFEST_BYTES)) {
+        Ok(Some(bytes)) => {
             let retained: RetentionManifest = serde_json::from_slice(&bytes)
                 .with_context(|| format!("decoding {}", manifest.display()))?;
             validate_retention(rollout, &manifest, &retained)?;
@@ -41,7 +46,7 @@ pub(super) fn storage_observation(
                 payload_digest: Some(Sha256Digest::of_bytes(&bytes)),
             })
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => value(&StorageObservation {
+        Ok(None) => value(&StorageObservation {
             schema: observation_schema,
             state: "absent",
             payload_digest: None,
@@ -49,7 +54,6 @@ pub(super) fn storage_observation(
         Err(error) => Err(error).with_context(|| format!("reading {}", manifest.display())),
     }
 }
-
 
 pub(super) fn retention_directory(rollout: &RolloutRequest) -> Result<PathBuf> {
     let digest = Sha256Digest::of_canonical("aos.boot.artifact-storage-request/v1", rollout)?;
@@ -95,7 +99,6 @@ pub(super) fn retain_payloads(rollout: &RolloutRequest) -> Result<()> {
     )
 }
 
-
 pub(super) fn copy_identity_payload(
     identity: &ImageIdentity,
     entry: &str,
@@ -113,13 +116,19 @@ pub(super) fn copy_identity_payload(
                 &source.resolve(Path::new(BOOT_ROOT), Path::new(IMAGE_PROFILE)),
             )?;
             let digest = Sha256Digest::of_bytes(&bytes);
-            if destination.exists() {
-                ensure!(
-                    fs::read(destination)? == bytes,
-                    "retained staged UKI changed"
-                );
-            } else {
-                write_atomic(destination, &bytes)?;
+            match read_regular_optional(destination, RegularReadOptions::nofollow(bytes.len())) {
+                Ok(Some(existing)) => {
+                    ensure!(existing == bytes, "retained staged UKI changed");
+                }
+                Ok(None) => write_atomic(destination, &bytes)?,
+                Err(FsError::ExceedsLimit { .. } | FsError::NotRegularFile) => {
+                    bail!("retained staged UKI changed");
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("reading retained staged UKI {}", destination.display())
+                    });
+                }
             }
             return Ok(digest);
         }
@@ -129,26 +138,37 @@ pub(super) fn copy_identity_payload(
 
 pub(super) fn copy_payload(entry: &str, destination: &Path) -> Result<Sha256Digest> {
     let source = Path::new(BOOT_ROOT).join("EFI/Linux").join(entry);
-    let bytes = fs::read(&source).with_context(|| format!("reading {}", source.display()))?;
-    let digest = Sha256Digest::of_bytes(&bytes);
-    match fs::symlink_metadata(destination) {
-        Ok(metadata) => {
+    let mut source_file = open_regular_nofollow(&source, false)
+        .with_context(|| format!("opening {}", source.display()))?;
+    match open_regular_nofollow(destination, false) {
+        Ok(mut existing) => {
+            let (digest, _) = hash_reader_bounded(&mut source_file, MAX_UKI_BYTES)
+                .with_context(|| format!("hashing {}", source.display()))?;
+            let (existing_digest, _) = hash_reader_bounded(&mut existing, MAX_UKI_BYTES)
+                .with_context(|| format!("hashing {}", destination.display()))?;
             ensure!(
-                metadata.file_type().is_file(),
-                "retained boot payload is not a regular file"
-            );
-            ensure!(
-                Sha256Digest::of_bytes(&fs::read(destination)?) == digest,
+                existing_digest == digest,
                 "retained boot payload differs from the installed entry"
             );
             return Ok(digest);
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(FsError::NotRegularFile) => {
+            bail!("retained boot payload is not a regular file");
+        }
+        Err(error) if error.is_not_found() => {}
         Err(error) => {
             return Err(error).with_context(|| format!("inspecting {}", destination.display()));
         }
     }
-    write_atomic(destination, &bytes)?;
+    let staged = StagedFile::new(destination, AtomicWriteOptions::new().mode(0o600))
+        .with_context(|| format!("staging retained boot payload {}", destination.display()))?;
+    let mut writer = Sha256Writer::new(staged);
+    copy_bounded(&mut source_file, &mut writer, MAX_UKI_BYTES)
+        .with_context(|| format!("copying {}", source.display()))?;
+    let (staged, digest, _) = writer.finalize();
+    staged
+        .persist(OverwritePolicy::FailIfExists, Durability::Full)
+        .with_context(|| format!("publishing retained boot payload {}", destination.display()))?;
     Ok(digest)
 }
 
@@ -156,9 +176,14 @@ pub(super) fn release_payloads(rollout: &RolloutRequest) -> Result<()> {
     let directory = retention_directory(rollout)?;
     let mut retained = None;
     if directory.exists() {
-        let bytes = fs::read(directory.join("manifest.json"))?;
+        let manifest_path = directory.join("manifest.json");
+        let bytes = read_regular(
+            &manifest_path,
+            RegularReadOptions::nofollow(MAX_MANIFEST_BYTES),
+        )
+        .with_context(|| format!("reading {}", manifest_path.display()))?;
         let manifest: RetentionManifest = serde_json::from_slice(&bytes)?;
-        validate_retention(rollout, &directory.join("manifest.json"), &manifest)?;
+        validate_retention(rollout, &manifest_path, &manifest)?;
         retained = Some(manifest);
     }
     if let Some(retained) = retained.as_ref() {
@@ -260,7 +285,6 @@ pub(super) fn retired_payload_is_absent(
     Ok(true)
 }
 
-
 pub(super) fn validate_retention(
     rollout: &RolloutRequest,
     manifest_path: &Path,
@@ -295,20 +319,25 @@ pub(super) fn validate_retention(
         ("predecessor.efi", retained.predecessor_sha256),
     ] {
         let path = directory.join(name);
-        let metadata = fs::symlink_metadata(&path)?;
+        let mut file = match open_regular_nofollow(&path, false) {
+            Ok(file) => file,
+            Err(FsError::NotRegularFile) => bail!("retained boot payload is not a regular file"),
+            Err(error) => {
+                return Err(error).with_context(|| format!("opening {}", path.display()));
+            }
+        };
         ensure!(
-            metadata.file_type().is_file(),
-            "retained boot payload is not a regular file"
-        );
-        ensure!(
-            Sha256Digest::of_bytes(&fs::read(&path)?) == expected,
+            Sha256Digest::from_reader(&mut file)? == expected,
             "retained boot payload digest differs from its manifest"
         );
     }
     Ok(())
 }
 
-pub(super) fn remove_inactive_payload(rollout: &RolloutRequest, retained: &RetentionManifest) -> Result<()> {
+pub(super) fn remove_inactive_payload(
+    rollout: &RolloutRequest,
+    retained: &RetentionManifest,
+) -> Result<()> {
     let _lock = aos_fs::FileLock::open_private(
         &Path::new(IMAGE_PROFILE).join("candidate-stage.lock"),
         aos_fs::LockMode::TryExclusive,
@@ -325,7 +354,12 @@ pub(super) fn remove_inactive_payload(rollout: &RolloutRequest, retained: &Reten
         bail!("running image is outside the checked rollout pair");
     };
     let state_path = Path::new(IMAGE_PROFILE).join("state.json");
-    let mut document: serde_json::Value = serde_json::from_slice(&fs::read(&state_path)?)?;
+    let state_bytes = read_regular(
+        &state_path,
+        RegularReadOptions::nofollow(MAX_IMAGE_STATE_BYTES),
+    )
+    .with_context(|| format!("reading {}", state_path.display()))?;
+    let mut document: serde_json::Value = serde_json::from_slice(&state_bytes)?;
     ensure!(
         document.get("pending").and_then(serde_json::Value::as_u64)
             != Some(u64::from(inactive.number)),
@@ -456,4 +490,3 @@ pub(super) fn remove_regular_payload(path: &Path) -> Result<()> {
         Err(error) => Err(error.into()),
     }
 }
-

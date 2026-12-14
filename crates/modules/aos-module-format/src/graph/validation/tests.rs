@@ -82,3 +82,24 @@ fn nullable_references_preserve_the_producer_type() {
     assert!(reference_fits(&text, &nullable));
     assert!(!reference_fits(&OptionType::Bool, &nullable));
 }
+
+#[test]
+fn check_input_rejects_nesting_beyond_structural_depth_limit() {
+    let limit = ABILITY_LIMITS_V1.max_structural_depth as usize;
+
+    // Exactly `limit` levels (1 root leaf + limit-1 wrappers) is admitted.
+    let mut at_limit = json!(true);
+    for _ in 1..limit {
+        at_limit = json!([at_limit]);
+    }
+    assert!(check_concrete(&at_limit, &OptionType::Json).is_ok());
+
+    // One additional level exceeds `max_structural_depth` and must fail closed
+    // before overflowing the call stack.
+    let over_limit = json!([at_limit]);
+    let error = check_concrete(&over_limit, &OptionType::Json).unwrap_err();
+    assert!(
+        error.to_string().contains("depth"),
+        "expected depth limit error, got: {error:#}"
+    );
+}

@@ -212,7 +212,7 @@ fn directory_ledger_reopens_exact_records_and_attempt_state() {
                 .compare_exchange_attempt(key, None, Some(completed))
                 .expect("stale attempt state compare"),
             AttemptStateCas::Conflict {
-                current: Some(running)
+                current: Some(Box::new(running))
             }
         );
         assert_eq!(
@@ -884,7 +884,7 @@ fn memory_retention_inventory_is_generation_bound_and_single_pass() {
             .compare_exchange_attempt(first_key, None, Some(first_state))
             .expect("reject stale attempt compare"),
         AttemptStateCas::Conflict {
-            current: Some(first_state)
+            current: Some(Box::new(first_state))
         }
     );
     let after_conflict = {

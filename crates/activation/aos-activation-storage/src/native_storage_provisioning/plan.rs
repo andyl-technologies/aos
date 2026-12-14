@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
+use aos_fs::{AtomicWriteOptions, RegularReadOptions, read_regular_to_string, write_atomic};
 use aos_storage_layout::{
     FALLBACK_LABEL, OPERATOR_LABEL, PENDING_LABEL, PartitionSpec, ProvisioningPlan, StoragePlan,
     assign_missing_partition_uuids, normalize_marker_uuid, validate_provisioning_plan,
@@ -14,6 +15,8 @@ use super::{
     Desired, DesiredPlan, PartitionTarget, ProvisioningRequest, REPART_DIR, REPART_TARGETS_FILE,
     SENTINEL_TYPE_GUID, STORAGE_PLAN_FILE,
 };
+
+const MAX_TARGET_INDEX_BYTES: usize = 64 * 1024;
 
 pub(super) struct RenderedPlan {
     pub(super) directory: PathBuf,
@@ -25,7 +28,11 @@ pub(super) struct RenderedTarget {
 }
 
 /// Starts a transaction with a pending marker before any topology can change.
-pub(super) fn render_pending(desired: &Desired, target: &str, scratch_root: &Path) -> Result<RenderedPlan> {
+pub(super) fn render_pending(
+    desired: &Desired,
+    target: &str,
+    scratch_root: &Path,
+) -> Result<RenderedPlan> {
     render(desired, target, scratch_root, PENDING_LABEL)
 }
 
@@ -71,9 +78,11 @@ pub(super) fn render_provisioning_plan(
     assign_missing_partition_uuids(plan, &marker_uuid);
     let topology = aos_storage_layout::topology::resolve_topology(plan, measured_boot)?;
     aos_storage_layout::topology::render_topology(scratch_dir, &topology)?;
-    fs::write(
-        scratch_dir.join(STORAGE_PLAN_FILE),
-        serde_json::to_vec_pretty(plan).context("serializing provisioning plan")?,
+    let plan_bytes = serde_json::to_vec_pretty(plan).context("serializing provisioning plan")?;
+    write_atomic(
+        &scratch_dir.join(STORAGE_PLAN_FILE),
+        &plan_bytes,
+        AtomicWriteOptions::new(),
     )
     .context("writing provisioning-plan.json")?;
 
@@ -124,24 +133,27 @@ pub(super) fn render_provisioning_plan(
             } else {
                 partition.format.as_deref()
             };
-            fs::write(&path, render_partition(partition, format))
+            let rendered = render_partition(partition, format);
+            write_atomic(&path, rendered.as_bytes(), AtomicWriteOptions::new())
                 .with_context(|| format!("writing {}", path.display()))?;
             written.push(path);
         }
         if device == "root" {
             let marker = directory.join("0000-aos-provisioning-marker.conf");
-            fs::write(
-                &marker,
-                format!(
-                    "[Partition]\nType={SENTINEL_TYPE_GUID}\nLabel={marker_label}\nUUID={marker_uuid}\nSizeMinBytes=1M\nSizeMaxBytes=1M\nPriority=1000000\n"
-                ),
-            )
-            .with_context(|| format!("writing {}", marker.display()))?;
+            let marker_body = format!(
+                "[Partition]\nType={SENTINEL_TYPE_GUID}\nLabel={marker_label}\nUUID={marker_uuid}\nSizeMinBytes=1M\nSizeMaxBytes=1M\nPriority=1000000\n"
+            );
+            write_atomic(&marker, marker_body.as_bytes(), AtomicWriteOptions::new())
+                .with_context(|| format!("writing {}", marker.display()))?;
             written.push(marker);
         }
     }
-    fs::write(scratch_dir.join(REPART_TARGETS_FILE), targets)
-        .context("writing repart target index")?;
+    write_atomic(
+        &scratch_dir.join(REPART_TARGETS_FILE),
+        targets.as_bytes(),
+        AtomicWriteOptions::new(),
+    )
+    .context("writing repart target index")?;
     Ok(written)
 }
 
@@ -205,9 +217,15 @@ pub(super) fn shared_plan(plan: &DesiredPlan) -> ProvisioningPlan {
     }
 }
 
-pub(super) fn rendered_targets(rendered: &RenderedPlan, root_disk: &str) -> Result<Vec<RenderedTarget>> {
-    let index = fs::read_to_string(rendered.directory.join(REPART_TARGETS_FILE))
-        .context("reading rendered target index")?;
+pub(super) fn rendered_targets(
+    rendered: &RenderedPlan,
+    root_disk: &str,
+) -> Result<Vec<RenderedTarget>> {
+    let index = read_regular_to_string(
+        &rendered.directory.join(REPART_TARGETS_FILE),
+        RegularReadOptions::nofollow(MAX_TARGET_INDEX_BYTES),
+    )
+    .context("reading rendered target index")?;
     let mut targets = Vec::new();
     for line in index.lines() {
         let (device, directory) = line
@@ -345,4 +363,3 @@ pub(super) fn validate_device_path(value: &str) -> Result<()> {
     );
     Ok(())
 }
-

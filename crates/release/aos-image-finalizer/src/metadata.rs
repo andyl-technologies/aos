@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
+use aos_fs::RegularReadOptions;
 use aos_release_format::artifact::BundlePath;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
@@ -199,8 +200,17 @@ pub fn self_contained(input: &SelfContainedInput) -> Result<Vec<u8>> {
         "image identity is empty"
     );
     let logical = artifact_fact("logical-disk", "image.logical.raw", &input.logical_disk)?;
-    let table: ObservedTable =
-        serde_json::from_slice(&read_regular(&input.partition_table, 1024 * 1024)?)?;
+    let table_bytes = aos_fs::read_regular(
+        &input.partition_table,
+        RegularReadOptions::nofollow(1024 * 1024).require_unchanged(),
+    )
+    .with_context(|| {
+        format!(
+            "reading bounded partition table {}",
+            input.partition_table.display()
+        )
+    })?;
+    let table: ObservedTable = serde_json::from_slice(&table_bytes)?;
     let (layout, disk_guid) = table.layout(logical.size_bytes)?;
     verify_zero_partition(
         &input.logical_disk,
@@ -233,7 +243,11 @@ pub fn self_contained(input: &SelfContainedInput) -> Result<Vec<u8>> {
                 size,
                 digest,
             )?;
-            let bytes = read_regular(hash, 256)?;
+            let bytes = aos_fs::read_regular(
+                hash,
+                RegularReadOptions::nofollow(256).require_unchanged(),
+            )
+            .with_context(|| format!("reading bounded verity root hash {}", hash.display()))?;
             let value = std::str::from_utf8(&bytes)?.trim();
             Sha256Digest::parse(&format!("sha256:{value}"))?;
             (Some(digest), Some(size), Some(value.to_owned()))
@@ -305,7 +319,13 @@ fn self_contained_uki(id: &str, source: &EfiSource) -> Result<UkiMetadata> {
     match (&source.measurement, &source.measurement_signature) {
         (Some(measurement), Some(signature)) => {
             let (_, digest) = digest_regular_file(&source.artifact)?;
-            let bytes = read_regular(measurement, 4096)?;
+            let bytes = aos_fs::read_regular(
+                measurement,
+                RegularReadOptions::nofollow(4096).require_unchanged(),
+            )
+            .with_context(|| {
+                format!("reading bounded UKI measurement {}", measurement.display())
+            })?;
             let lines = std::str::from_utf8(&bytes)?.lines().collect::<Vec<_>>();
             ensure!(
                 lines.len() == 3 && lines[0] == "aos.uki-measurement/v1",
@@ -338,24 +358,6 @@ fn self_contained_uki(id: &str, source: &EfiSource) -> Result<UkiMetadata> {
         }),
         _ => anyhow::bail!("measurement and signature must be supplied together"),
     }
-}
-
-fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let max_bytes = usize::try_from(limit).unwrap_or(usize::MAX);
-    aos_fs::read_regular(
-        path,
-        aos_fs::RegularReadOptions::nofollow(max_bytes).require_unchanged(),
-    )
-    .map_err(|error| match error {
-        aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
-            anyhow::anyhow!("metadata input is not a bounded regular file")
-        }
-        aos_fs::FsError::ChangedDuringRead { .. } => {
-            anyhow::anyhow!("metadata input changed during reading")
-        }
-        other => anyhow::Error::new(other)
-            .context("reading bounded metadata input without following symlinks"),
-    })
 }
 
 fn verify_partition(

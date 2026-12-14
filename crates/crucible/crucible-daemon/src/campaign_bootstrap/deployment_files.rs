@@ -1,6 +1,19 @@
 //! Secure deployment-file loading and path revalidation.
 
-use super::*;
+use std::fs::{self, File, Permissions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
+
+use rustix::fs::{Mode, OFlags};
+
+use crate::{MAX_CAMPAIGN_POLICY_BYTES, UnixPeerCampaignPolicy, UnixPeerCampaignPolicyLoadError};
+
+use super::error::CampaignLocalServiceError;
+
+const MAX_DEPLOYMENT_PATH_BYTES: usize = 4_095;
+pub(super) const COMPONENT_AUTHORITY_MAGIC: &[u8; 8] = b"CRUCCA01";
+pub(super) const COMPONENT_AUTHORITY_FILE_BYTES: usize = 8 + 32 + 32;
 
 pub(super) fn load_policy(
     path: &Path,

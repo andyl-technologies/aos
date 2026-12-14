@@ -683,19 +683,32 @@ pub(in crate::model::fault_signal::evaluator) fn history_at(
         .ok_or(SignalEvaluationError::HistoryUnavailable)
 }
 
-// crucible-lint: allow rust-allow -- window evaluation keeps the operator, bounds, samples, coordinate, and arithmetic policy explicit.
-#[allow(clippy::too_many_arguments)]
+pub(in crate::model::fault_signal::evaluator) struct WindowEvaluation<'a> {
+    pub(in crate::model::fault_signal::evaluator) operator: PureSignalOperator,
+    pub(in crate::model::fault_signal::evaluator) window: u64,
+    pub(in crate::model::fault_signal::evaluator) retained_samples: usize,
+    pub(in crate::model::fault_signal::evaluator) rounding: SignalRounding,
+    pub(in crate::model::fault_signal::evaluator) overflow: SignalOverflow,
+    pub(in crate::model::fault_signal::evaluator) coordinate: &'a SignalCoordinate,
+    pub(in crate::model::fault_signal::evaluator) same_coordinate_sequence: u64,
+    pub(in crate::model::fault_signal::evaluator) history: Option<&'a VecDeque<HistoryEntry>>,
+    pub(in crate::model::fault_signal::evaluator) current: &'a EvaluatedSignal,
+}
+
 pub(in crate::model::fault_signal::evaluator) fn evaluate_window(
-    operator: PureSignalOperator,
-    window: u64,
-    retained_samples: usize,
-    rounding: SignalRounding,
-    overflow: SignalOverflow,
-    coordinate: &SignalCoordinate,
-    same_coordinate_sequence: u64,
-    history: Option<&VecDeque<HistoryEntry>>,
-    current: &EvaluatedSignal,
+    input: WindowEvaluation<'_>,
 ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+    let WindowEvaluation {
+        operator,
+        window,
+        retained_samples,
+        rounding,
+        overflow,
+        coordinate,
+        same_coordinate_sequence,
+        history,
+        current,
+    } = input;
     let start = subtract_coordinate(coordinate, window)?;
     let mut values = history
         .into_iter()

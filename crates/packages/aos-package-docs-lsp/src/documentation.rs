@@ -4,7 +4,6 @@
 //! reads retain signed directory locators; remote reads verify exact bytes and
 //! completed release coordinates before sharing the runtime document reader.
 
-use std::fs;
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -199,13 +198,9 @@ fn http_response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
     response
 }
 
-fn html_escape(value: &str) -> String {
-    aos_core::text::escape_html(value)
-}
-
 fn write_bytes(bytes: &[u8], output: Option<&Path>) -> Result<()> {
     if let Some(path) = output {
-        fs::write(path, bytes).with_context(|| format!("writing {}", path.display()))
+        aos_package_manager::profile::write_atomic_file(path, bytes, 0o644)
     } else {
         let stdout = io::stdout();
         let mut output = stdout.lock();

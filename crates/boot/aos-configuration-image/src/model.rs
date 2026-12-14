@@ -238,20 +238,18 @@ impl Input {
             return Ok(());
         };
         self.validate_source(path)?;
-        let metadata = std::fs::symlink_metadata(path)?;
-        ensure!(
-            metadata.is_file() && metadata.len() <= 1024 * 1024,
-            "baseline inventory is not a bounded immutable regular file"
-        );
-        use std::io::Read as _;
-        let mut bytes = Vec::new();
-        std::fs::File::open(path)?
-            .take(1024 * 1024 + 1)
-            .read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() <= 1024 * 1024,
-            "baseline inventory grew beyond its bound"
-        );
+        let file = aos_fs::open_regular(Path::new(path), aos_fs::OpenRegularOptions::nofollow())
+            .map_err(|error| {
+                anyhow::Error::from(error)
+                    .context("baseline inventory is not a bounded immutable regular file")
+            })?;
+        let bytes = match aos_core::io::read_bounded(file, 1024 * 1024) {
+            Ok(bytes) => bytes,
+            Err(aos_core::io::BoundedReadError::ExceedsLimit { .. }) => {
+                anyhow::bail!("baseline inventory grew beyond its bound");
+            }
+            Err(aos_core::io::BoundedReadError::Io(error)) => return Err(error.into()),
+        };
         let paths: Vec<String> = serde_json::from_slice(&bytes)?;
         for path in &paths {
             validate_relative(path)?;

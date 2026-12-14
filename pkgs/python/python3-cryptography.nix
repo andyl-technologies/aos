@@ -32,8 +32,8 @@
     if stdenv.isCross
     then rust.passthru.buildTool
     else rust;
+  mkCargoBuildLinker = import ../build-support/_builders/_cargo-build-linker.nix;
   rustTarget = stdenv.hostPlatform.config;
-  nativeCargoTarget = lib.toUpper (builtins.replaceStrings ["-"] ["_"] stdenv.buildPlatform.config);
   cargoOutputDir =
     if stdenv.isCross
     then "target/${rustTarget}/release"
@@ -74,24 +74,14 @@ in
       # Build the cdylib as an extension module so it does not link libpython,
       # and on Darwin let the loading interpreter supply the C API symbols, as
       # the target sysconfig LDSHARED does for C extensions.
-      crossBuildEnvironment = lib.optionalString stdenv.isCross ''
-        export PYO3_CROSS_LIB_DIR=${python3}/lib/python${pythonMajorMinor}
-        export PYO3_BUILD_EXTENSION_MODULE=1
+      crossBuildEnvironment = lib.optionalString stdenv.isCross (
+        ''
+          export PYO3_CROSS_LIB_DIR=${python3}/lib/python${pythonMajorMinor}
+          export PYO3_BUILD_EXTENSION_MODULE=1
 
-        mkdir -p .aos-build-tools
-        cat > .aos-build-tools/cc-for-build <<'CC_EOF'
-        #!${buildPackages.bash}/bin/bash
-        unset AOS_CROSS_COMPILING AOS_TARGET_ARCH AOS_TARGET_PLATFORM
-        unset AOS_OBJECT_FORMAT AOS_RUST_TARGET AOS_GOARCH AOS_GOOS
-        unset AOS_HARDENING_DISABLE AOS_HARDENING_ENABLE
-        unset C_INCLUDE_PATH CPLUS_INCLUDE_PATH OBJC_INCLUDE_PATH
-        unset LIBRARY_PATH MACOSX_DEPLOYMENT_TARGET SDKROOT
-        unset NIX_CFLAGS_COMPILE NIX_CFLAGS_LINK NIX_LDFLAGS
-        exec ${buildPackages.cc}/bin/cc "$@"
-        CC_EOF
-        chmod +x .aos-build-tools/cc-for-build
-        export CARGO_TARGET_${nativeCargoTarget}_LINKER="$PWD/.aos-build-tools/cc-for-build"
-      '';
+        ''
+        + mkCargoBuildLinker {inherit lib stdenv buildPackages;}
+      );
 
       # A foreign extension cannot be imported on the builder.
       installCheck = lib.optionalString (!stdenv.isCross) ''

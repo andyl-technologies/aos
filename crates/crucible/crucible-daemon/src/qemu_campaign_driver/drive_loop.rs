@@ -187,13 +187,15 @@ fn drive_modeled_attempt_inner(
     let initial_network_entries = discover_or_resolve_initial_network_fault_choice(
         lifecycle,
         input,
-        &mut configuration,
-        &network_fault_tracker,
-        &mut resolved_network_branches,
-        terminal_at,
-        terminal_quiescence.as_ref(),
-        &mut discoveries,
-        replay_target.is_some(),
+        InitialNetworkFaultBoundary {
+            configuration: &mut configuration,
+            tracker: &network_fault_tracker,
+            resolved_branches: &mut resolved_network_branches,
+            frontier: terminal_at,
+            quiescence: terminal_quiescence.as_ref(),
+            discoveries: &mut discoveries,
+            replay_target_present: replay_target.is_some(),
+        },
     )?;
     if !initial_network_entries.is_empty() {
         observed_event_count = observed_event_count
@@ -375,12 +377,14 @@ fn drive_modeled_attempt_inner(
         let pending_default_network_fault = discover_quantum_network_fault_choice(
             lifecycle,
             input,
-            &network_fault_tracker,
-            &resolved_network_branches,
-            &mut outcome,
-            was_parallel_boot,
-            &discoveries,
-            replay_target.is_some(),
+            QuantumNetworkFaultBoundary {
+                tracker: &network_fault_tracker,
+                resolved_branches: &resolved_network_branches,
+                outcome: &mut outcome,
+                was_parallel_boot,
+                discoveries: &discoveries,
+                replay_target_present: replay_target.is_some(),
+            },
         )?;
 
         // This notice requires a scheduler-owned marker in a completed quantum.

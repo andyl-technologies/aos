@@ -87,6 +87,7 @@ rust_static_binary(
     package = PACKAGE,
     deps = [
         ":aos_configuration_image",
+        "//crates/core/aos-core:aos_core",
         "@aos_crates//:anyhow",
         "@aos_crates//:serde_json",
     ],

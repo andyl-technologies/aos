@@ -3,7 +3,7 @@
 use super::*;
 
 /// Returns whether the shared campaign owner can capture this save exactly.
-pub(in super::super) fn guarded_campaign_save_eligible(plan: &SaveInvocationPlan) -> bool {
+pub(super) fn guarded_campaign_save_eligible(plan: &SaveInvocationPlan) -> bool {
     guarded_campaign_save_stop(plan).is_ok()
         && plan.run_plan.save_policy == RunSavePolicy::Never
         && guarded_campaign_execution_shape_eligible(&plan.run_plan)

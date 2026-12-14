@@ -1,13 +1,10 @@
 ##! vim — Vi-compatible text editor
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
   buildPackages,
-  gnumake,
-  gettext,
-  pkg-config,
   ncurses,
   bash,
   gawk,
@@ -15,12 +12,8 @@
   python3,
 }: let
   version = "9.2.1036";
-  nativeTools =
-    if stdenv.isCross
-    then buildPackages
-    else {inherit gnumake gettext pkg-config;};
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "vim";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -80,13 +73,14 @@ in
       hash = "sha256-m9IiOjBWZ9GxniHTcEMsiqIlCpLmrxT+kxPsyYU1PQQ=";
     };
 
-    buildDeps = [nativeTools.gnumake nativeTools.gettext nativeTools.pkg-config];
+    buildDeps = [buildPackages.gettext buildPackages.pkg-config];
     runtimeDeps = [ncurses bash gawk perl python3];
     propagatedDeps = [];
     # Vim's one-byte flexible-array declarations are not compatible with
     # glibc's fortified string builtins and otherwise abort at runtime.
     hardeningDisable = ["fortify"];
-    configureFlags = builtins.concatStringsSep " " [
+    dontDisableStatic = true;
+    configureFlags = [
       "--enable-multibyte"
       "--enable-nls"
       "--with-tlib=ncursesw"

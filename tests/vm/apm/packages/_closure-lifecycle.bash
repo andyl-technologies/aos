@@ -3,22 +3,6 @@
 
 echo "==> Test: real package closure install, upgrade, rollback, remove"
 
-delete_store_path() {
-  path="$1"
-  label="$2"
-  nix-store --delete --ignore-liveness "$path" > "/tmp/delete-$label.out" 2>&1 || {
-    cat "/tmp/delete-$label.out"
-    fail "deleted $label before apm download"
-    return
-  }
-  if nix-store --check-validity "$path" > "/tmp/valid-$label.out" 2>&1; then
-    cat "/tmp/valid-$label.out"
-    fail "$label should be missing before apm download"
-  else
-    pass "$label missing before apm download"
-  fi
-}
-
 try_delete_store_path() {
   path="$1"
   label="$2"
@@ -35,17 +19,6 @@ try_delete_store_path() {
   cat "/tmp/delete-$label.out"
   pass "$label remains live; upgrade will reuse existing store path"
   return 1
-}
-
-assert_store_valid() {
-  path="$1"
-  label="$2"
-  if nix-store --check-validity "$path" > "/tmp/valid-after-$label.out" 2>&1; then
-    pass "$label valid after apm import"
-  else
-    cat "/tmp/valid-after-$label.out"
-    fail "$label should be valid after apm import"
-  fi
 }
 
 publish_version() {
@@ -117,20 +90,14 @@ git -C "$REG_DIR" push origin "$DEFAULT_BRANCH"
 "$IP" link set lo up || true
 "$IP" addr add 127.0.0.1/8 dev lo 2>/dev/null || true
 
-PYTHONUNBUFFERED=1 python3 -m http.server 18083 --bind 127.0.0.1 \
-  --directory /tmp/lifecycle-cache > /tmp/lifecycle-cache-http.log 2>&1 &
-CACHE_PID=$!
-for _i in 1 2 3 4 5 6 7 8 9 10; do
-  if curl -sf http://127.0.0.1:18083/nix-cache-info >/dev/null; then
-    break
-  fi
-  sleep 1
-done
-if ! curl -sf http://127.0.0.1:18083/nix-cache-info >/dev/null; then
+if start_static_http_server /tmp/lifecycle-cache 18083 \
+  /tmp/lifecycle-cache-http.log 18083; then
+  CACHE_PID=$HTTP_SERVER_PID
+  pass "static cache HTTP server started"
+else
+  CACHE_PID=$HTTP_SERVER_PID
   cat /tmp/lifecycle-cache-http.log || true
   fail "static cache HTTP server started"
-else
-  pass "static cache HTTP server started"
 fi
 
 export HOME=/tmp/lifecycle-consumer

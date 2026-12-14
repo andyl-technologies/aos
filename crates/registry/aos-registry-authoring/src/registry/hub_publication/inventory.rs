@@ -28,6 +28,8 @@ const MAX_PUBLICATION_PATH_BYTES: usize = 512;
 
 const MAX_PUBLICATION_DIRECTORY_DEPTH: usize = 32;
 
+const MAX_PUBLICATION_MANIFEST_BYTES: usize = 32 * 1024 * 1024;
+
 /// Inventories a publication root and validates the complete object set.
 ///
 /// # Errors
@@ -504,8 +506,11 @@ pub fn publication_manifest_request(
     manifest: &std::path::Path,
     registry: &str,
 ) -> Result<hub_types::BeginRegistryPublicationRequest> {
-    let bytes = std::fs::read(manifest)
-        .with_context(|| format!("reading publication manifest {}", manifest.display()))?;
+    let bytes = aos_fs::read_regular(
+        manifest,
+        aos_fs::RegularReadOptions::follow(MAX_PUBLICATION_MANIFEST_BYTES),
+    )
+    .with_context(|| format!("reading publication manifest {}", manifest.display()))?;
     let mut request: hub_types::BeginRegistryPublicationRequest =
         serde_json::from_slice(&bytes).context("decoding publication manifest")?;
     if !request.registry.is_empty() && request.registry != registry {

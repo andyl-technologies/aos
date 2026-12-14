@@ -1,21 +1,9 @@
 """Verifies Rust disk cache reuse across first-party edits and @aos_crates deps."""
 
-import json
 from pathlib import Path
 import sys
 
-
-def load_events(path: Path) -> list[dict]:
-    """Reads Bazel's stream of successive JSON execution records."""
-    text = path.read_text()
-    decoder = json.JSONDecoder()
-    events = []
-    while text.strip():
-        text = text.lstrip()
-        event, length = decoder.raw_decode(text)
-        events.append(event)
-        text = text[length:]
-    return events
+from _events import load_events
 
 
 def verify_exec_log(log_path: Path) -> None:

@@ -1,21 +1,24 @@
 //! Human-readable terminal rendering for advisory status, check, refresh, and disposition reports.
 
+use aos_core::text::truncate_chars;
+
 use super::*;
+
+fn format_snapshot_summary(snapshot: &SnapshotStatusSummary) -> String {
+    format!(
+        "{} ({}d old / max {}d)  rustsec={}",
+        snapshot.generated_on,
+        snapshot.age_days,
+        snapshot.maximum_age_days,
+        truncate_chars(&snapshot.rustsec_revision, 12)
+    )
+}
 
 /// Renders an [`AdvisoryStatusReport`] for interactive or screen-reader terminals.
 pub fn render_status_human(report: &AdvisoryStatusReport, screen_reader: bool, printer: &Printer) {
     printer.header("AOS Dependency Advisory Status");
     printer.kv("Date (UTC)", &report.today);
-    printer.kv(
-        "Snapshot",
-        &format!(
-            "{} ({}d old / max {}d)  rustsec={}",
-            report.snapshot.generated_on,
-            report.snapshot.age_days,
-            report.snapshot.maximum_age_days,
-            &report.snapshot.rustsec_revision[..report.snapshot.rustsec_revision.len().min(12)]
-        ),
-    );
+    printer.kv("Snapshot", &format_snapshot_summary(&report.snapshot));
     if report.snapshot.future_dated {
         printer.warning("Advisory snapshot is dated in the future");
     } else if report.snapshot.stale {
@@ -161,7 +164,11 @@ pub fn render_check_human(report: &AdvisoryCheckReport, screen_reader: bool, pri
 }
 
 /// Renders a native inventory refresh report to `printer`.
-pub fn render_refresh_human(report: &InventoryRefreshReport, _screen_reader: bool, printer: &Printer) {
+pub fn render_refresh_human(
+    report: &InventoryRefreshReport,
+    _screen_reader: bool,
+    printer: &Printer,
+) {
     printer.header("AOS Native Advisory Inventory Refresh");
     if !report.drifted {
         printer.success("Native advisory inventory is up to date");
@@ -257,7 +264,11 @@ pub fn render_generate_human(
 }
 
 /// Renders an advisory disposition verification result to `printer`.
-pub fn render_verify_human(report: &VerifyDispositionReport, _screen_reader: bool, printer: &Printer) {
+pub fn render_verify_human(
+    report: &VerifyDispositionReport,
+    _screen_reader: bool,
+    printer: &Printer,
+) {
     printer.header("AOS Release Advisory Disposition Verification");
     if !report.registry.is_empty() {
         printer.kv(
@@ -278,4 +289,65 @@ pub fn render_verify_human(report: &VerifyDispositionReport, _screen_reader: boo
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
 
+    fn sample_snapshot(rustsec_revision: &str) -> SnapshotStatusSummary {
+        SnapshotStatusSummary {
+            generated_on: "2026-10-22".to_string(),
+            maximum_age_days: 30,
+            age_days: 3,
+            stale: false,
+            future_dated: false,
+            rustsec_revision: rustsec_revision.to_string(),
+            native_findings_count: 0,
+        }
+    }
+
+    #[test]
+    fn format_snapshot_summary_truncates_multibyte_utf8_without_panicking() {
+        // Byte index 12 lands inside a multi-byte character for both strings.
+        let mixed = sample_snapshot("0123456789αβγδ");
+        assert_eq!(
+            format_snapshot_summary(&mixed),
+            "2026-10-22 (3d old / max 30d)  rustsec=0123456789αβ"
+        );
+
+        let emoji = sample_snapshot("🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀");
+        assert_eq!(
+            format_snapshot_summary(&emoji),
+            "2026-10-22 (3d old / max 30d)  rustsec=🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀🦀"
+        );
+    }
+
+    #[test]
+    fn render_status_human_handles_multibyte_rustsec_revision() {
+        let report = AdvisoryStatusReport {
+            today: "2026-10-25".to_string(),
+            healthy: true,
+            snapshot: sample_snapshot("rev-日本語-🚀-extra"),
+            native_inventory: NativeInventorySummary {
+                tracked_components: 0,
+                drifted_components: 0,
+                total_patches: 0,
+                verified_patches: 0,
+                failed_patches: 0,
+                components: Vec::new(),
+            },
+            exceptions: ExceptionsSummary {
+                total: 0,
+                active: 0,
+                expiring_soon: 0,
+                expired: 0,
+                oversized: 0,
+                entries: Vec::new(),
+            },
+            discovery_cached: false,
+            repology_vulnerable: Vec::new(),
+        };
+
+        let printer = Printer::new(0, true, false);
+        render_status_human(&report, true, &printer);
+    }
+}

@@ -33,50 +33,14 @@ pub(super) async fn publish_evaluated_package(
     request: &PublishRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
-    let PublishRequest {
-        store_path,
-        name_override,
-        version_override,
-        platform_override,
-        description,
-        homepage,
-        license,
-        maintainer,
-        previous,
-        source_drv,
-        bless,
-        no_ca,
-        no_commit,
-        message,
-        key,
-        key_id,
-        ..
-    } = *request;
-
-    if name_override.is_some()
-        || version_override.is_some()
-        || description.is_some()
-        || homepage.is_some()
-        || license.is_some()
-        || maintainer.is_some()
-        || source_drv.is_some()
-    {
-        bail!(
-            "ordinary package publication takes name, version, documentation, and source identity from evaluated Nix metadata; manual metadata flags are valid only with --sysroot"
-        );
-    }
-    if no_commit {
-        bail!(
-            "ordinary package publication is an atomic signed commit; --no-commit is valid only with --sysroot"
-        );
-    }
-
+    validate_ordinary_publish_request(request)?;
     validate_registry_name(registry_name)?;
     ensure_writable_registry_clone(registry_name, registry_dir)?;
+
     let store = StoreQueries::new();
-    let info = store.introspect(store_path)?;
+    let info = store.introspect(request.store_path)?;
     validate_store_path_release_policy(&store, &info)?;
-    let platform = resolve_publish_platform(&info.path, platform_override)?;
+    let platform = resolve_publish_platform(&info.path, request.platform_override)?;
     let (inventory, package) = evaluate_package(&info.path, &platform)?;
     let packages = publication_group(&inventory, &package)?;
     let publication = package
@@ -84,10 +48,19 @@ pub(super) async fn publish_evaluated_package(
         .as_ref()
         .context("selected evaluated package lacks publication metadata")?;
 
-    let signing_key =
-        resolve_producer_signing_key(config, registry_dir, registry_name, key, key_id)?;
-    let mut provenance_signer =
-        resolve_package_provenance_signer(registry_dir, registry_name, Some(&signing_key), key_id)?;
+    let signing_key = resolve_producer_signing_key(
+        config,
+        registry_dir,
+        registry_name,
+        request.key,
+        request.key_id,
+    )?;
+    let mut provenance_signer = resolve_package_provenance_signer(
+        registry_dir,
+        registry_name,
+        Some(&signing_key),
+        request.key_id,
+    )?;
 
     let _publish_lock = RegistryPublishLock::acquire(registry_dir)?;
     require_clean_publication_tree(registry_dir)?;
@@ -99,87 +72,16 @@ pub(super) async fn publish_evaluated_package(
         store: &store,
         printer: &internal_printer,
     };
-    let publication_result = async {
-        for package in &packages {
-            let publication = package
-                .publication
-                .as_ref()
-                .context("subpackage lacks evaluated publication metadata")?;
-            let maintainer = publication.maintainers.join(", ");
-            let primary = package
-                .outputs
-                .iter()
-                .find(|output| output.name == "out")
-                .context("subpackage lacks a primary payload")?;
-            let subpackage_request = PublishRequest {
-                store_path: &primary.store_path,
-                name_override: Some(&package.name),
-                version_override: Some(&publication.version),
-                platform_override: Some(&platform),
-                description: Some(&publication.description),
-                homepage: publication.homepage.as_deref(),
-                license: Some(&publication.license_expression),
-                maintainer: Some(&maintainer),
-                sysroot: false,
-                previous,
-                source_drv: Some(&package.derivation),
-                image_payload_paths: &[],
-                image_disk_paths: &[],
-                image_info_paths: &[],
-                image_formats: &[],
-                image_contract_schemas: &[],
-                bless,
-                no_ca,
-                no_commit: true,
-                message: None,
-                key: None,
-                key_id: None,
-                registry: None,
-            };
-            publish_to_registry_directory(
-                &target,
-                &subpackage_request,
-                Some(&mut provenance_signer),
-            )
-            .await?;
 
-            for output in package.outputs.iter().filter(|output| output.name != "out") {
-                let named_output = CanonicalNamedOutput {
-                    dir: registry_dir,
-                    registry: registry_name,
-                    store_path: &output.store_path,
-                    package: &package.name,
-                    version: &publication.version,
-                    platform: &platform,
-                    output: &output.name,
-                };
-                publish_canonical_named_output(&named_output, &store, &internal_printer)?;
-            }
-
-            publish_native_artifacts(registry_dir, package, &platform, &store, &internal_printer)?;
-            for output in &package.outputs {
-                super::output_evidence::publish_output_evidence(
-                    &super::output_evidence::OutputEvidenceTarget {
-                        directory: registry_dir,
-                        registry: registry_name,
-                        coordinate: super::PackageCoordinate {
-                            name: &package.name,
-                            version: &publication.version,
-                            platform: &platform,
-                        },
-                        output: &output.name,
-                    },
-                    &mut provenance_signer,
-                    &store,
-                )
-                .await?;
-            }
-        }
-
-        Ok::<(), anyhow::Error>(())
-    }
-    .await;
-    if let Err(error) = publication_result {
+    if let Err(error) = stage_evaluated_package_group(
+        &target,
+        &packages,
+        &platform,
+        request,
+        &mut provenance_signer,
+    )
+    .await
+    {
         rollback_publication_tree(registry_dir)?;
         return Err(error.context("publishing the evaluated package transaction"));
     }
@@ -194,7 +96,7 @@ pub(super) async fn publish_evaluated_package(
         "publish {} {} ({platform})",
         package.name, publication.version
     );
-    let commit_message = message.unwrap_or(&default_message);
+    let commit_message = request.message.unwrap_or(&default_message);
     if let Err(error) = commit_registry_paths(
         registry_dir,
         commit_message,
@@ -206,6 +108,128 @@ pub(super) async fn publish_evaluated_package(
     }
     refresh_registry_object_store(registry_dir)?;
 
+    emit_evaluated_publish_output(
+        printer,
+        registry_name,
+        registry_dir,
+        &package,
+        publication,
+        &platform,
+        &info.path,
+    )
+}
+
+fn validate_ordinary_publish_request(request: &PublishRequest<'_>) -> Result<()> {
+    if request.name_override.is_some()
+        || request.version_override.is_some()
+        || request.description.is_some()
+        || request.homepage.is_some()
+        || request.license.is_some()
+        || request.maintainer.is_some()
+        || request.source_drv.is_some()
+    {
+        bail!(
+            "ordinary package publication takes name, version, documentation, and source identity from evaluated Nix metadata; manual metadata flags are valid only with --sysroot"
+        );
+    }
+    if request.no_commit {
+        bail!(
+            "ordinary package publication is an atomic signed commit; --no-commit is valid only with --sysroot"
+        );
+    }
+    Ok(())
+}
+
+async fn stage_evaluated_package_group(
+    target: &RegistryPublishTarget<'_>,
+    packages: &[aos_release_format::inventory::DerivationPackage],
+    platform: &str,
+    request: &PublishRequest<'_>,
+    provenance_signer: &mut dyn crate::provenance::ProvenanceSigner,
+) -> Result<()> {
+    for package in packages {
+        let publication = package
+            .publication
+            .as_ref()
+            .context("subpackage lacks evaluated publication metadata")?;
+        let maintainer = publication.maintainers.join(", ");
+        let primary = package
+            .outputs
+            .iter()
+            .find(|output| output.name == "out")
+            .context("subpackage lacks a primary payload")?;
+        let subpackage_request = PublishRequest {
+            store_path: &primary.store_path,
+            name_override: Some(&package.name),
+            version_override: Some(&publication.version),
+            platform_override: Some(platform),
+            description: Some(&publication.description),
+            homepage: publication.homepage.as_deref(),
+            license: Some(&publication.license_expression),
+            maintainer: Some(&maintainer),
+            sysroot: false,
+            previous: request.previous,
+            source_drv: Some(&package.derivation),
+            image_payload_paths: &[],
+            image_disk_paths: &[],
+            image_info_paths: &[],
+            image_formats: &[],
+            image_contract_schemas: &[],
+            bless: request.bless,
+            no_ca: request.no_ca,
+            no_commit: true,
+            message: None,
+            key: None,
+            key_id: None,
+            registry: None,
+        };
+        publish_to_registry_directory(target, &subpackage_request, Some(provenance_signer)).await?;
+
+        for output in package.outputs.iter().filter(|output| output.name != "out") {
+            let named_output = CanonicalNamedOutput {
+                dir: target.dir,
+                registry: target.name,
+                store_path: &output.store_path,
+                package: &package.name,
+                version: &publication.version,
+                platform,
+                output: &output.name,
+            };
+            publish_canonical_named_output(&named_output, target.store, target.printer)?;
+        }
+
+        publish_native_artifacts(target.dir, package, platform, target.store, target.printer)?;
+        for output in &package.outputs {
+            super::output_evidence::publish_output_evidence(
+                &super::output_evidence::OutputEvidenceTarget {
+                    directory: target.dir,
+                    registry: target.name,
+                    coordinate: super::PackageCoordinate {
+                        name: &package.name,
+                        version: &publication.version,
+                        platform,
+                    },
+                    output: &output.name,
+                },
+                provenance_signer,
+                target.store,
+            )
+            .await?;
+        }
+    }
+
+    Ok(())
+}
+
+fn emit_evaluated_publish_output(
+    printer: &Printer,
+    registry_name: &str,
+    registry_dir: &Path,
+    package: &aos_release_format::inventory::DerivationPackage,
+    publication: &aos_release_format::inventory::PackagePublicationMetadata,
+    platform: &str,
+    store_path: &str,
+) -> Result<()> {
     if printer.json_if_active(&serde_json::json!({
         "action": "publish",
         "authority": "evaluated-derivation-inventory",
@@ -213,7 +237,7 @@ pub(super) async fn publish_evaluated_package(
         "package": package.name,
         "version": publication.version,
         "platform": platform,
-        "store_path": info.path,
+        "store_path": store_path,
         "outputs": package.outputs,
         "subpackages": publication.output_packages,
         "deployment": package.deployment,

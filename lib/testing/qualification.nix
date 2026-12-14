@@ -26,6 +26,7 @@
       fixtures = builtins.mapAttrs (_: fixture: builtins.toString fixture) scenarioFixtures;
     };
   };
+  aosQualificationSupport = import ./aos_qualification {inherit pkgs;};
   registry = pkgs.mkDerivation {
     pname = "${name}-scenarios";
     version = "1";
@@ -37,10 +38,12 @@
       {
         name = "bind-fixtures";
         script = ''
+          PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
           PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 \
             ${./qualification-fixture-commitments-self-test.py} \
             ${./qualification-fixture-commitments.py}
           mkdir -p "$out"
+          PYTHONPATH="${aosQualificationSupport}/share/aos-release" \
           PYTHONDONTWRITEBYTECODE=1 ${pkgs.python3}/bin/python3 \
             ${./qualification-fixture-commitments.py} \
             ${registryInputs}/inputs.json "$out/scenarios.json"

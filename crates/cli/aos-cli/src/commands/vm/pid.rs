@@ -11,6 +11,13 @@ use anyhow::{Context, Result};
 
 use super::set_private_file_permissions;
 
+/// Maximum VM PID file size read into memory.
+const MAX_PID_FILE_BYTES: usize = 256;
+
+/// Maximum `/proc/<pid>/stat` payload size read into memory.
+#[cfg(target_os = "linux")]
+const MAX_PROC_STAT_BYTES: usize = 8 * 1024;
+
 /// Removes the VM PID file when QEMU exits or fails.
 pub(super) struct PidFileGuard {
     path: PathBuf,
@@ -41,7 +48,9 @@ pub(super) fn parse_proc_stat_start_time(stat: &str) -> Option<u64> {
 pub(super) fn read_process_start_time(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let file = fs::File::open(format!("/proc/{pid}/stat")).ok()?;
+        let bytes = aos_core::io::read_bounded(file, MAX_PROC_STAT_BYTES).ok()?;
+        let stat = String::from_utf8(bytes).ok()?;
         parse_proc_stat_start_time(&stat)
     }
     #[cfg(not(target_os = "linux"))]
@@ -91,7 +100,11 @@ pub(super) fn pid_record_matches_live(record: &PidRecord) -> bool {
 }
 
 pub(super) fn read_live_pid_record(pid_path: &Path) -> Option<PidRecord> {
-    let contents = fs::read_to_string(pid_path).ok()?;
+    let contents = aos_fs::read_regular_to_string(
+        pid_path,
+        aos_fs::RegularReadOptions::nofollow(MAX_PID_FILE_BYTES),
+    )
+    .ok()?;
     let record = parse_pid_record(&contents)?;
     pid_record_matches_live(&record).then_some(record)
 }

@@ -11,6 +11,7 @@
 //! (references before referrers) so the server can import each entry as
 //! it arrives.
 
+use std::collections::HashSet;
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -24,7 +25,7 @@ use aos_nix::{NixCli, PathInfo};
 use crate::backend::{CacheBackend, ObjectUploadAdmission, UploadedNarinfo};
 use crate::bandwidth;
 use crate::compress::{compression_ext, compression_name, streaming_compress, streaming_export};
-use crate::progress::{CacheReporter, format_bytes};
+use crate::progress::{CacheReporter, ItemCounter, format_bytes};
 use crate::resolve::resolve_installables;
 
 #[cfg(unix)]
@@ -98,42 +99,143 @@ pub async fn push(
     backend: &dyn CacheBackend,
     request: &PushRequest<'_>,
 ) -> Result<()> {
-    let PushRequest {
-        installables,
-        file,
-        attr,
-        expr,
-        target,
-        jobs,
-        max_bandwidth,
-        batch_threshold,
-        compression,
-        compression_level,
-        dry_run,
-    } = *request;
-
     let start = Instant::now();
-    let nix = NixCli::new(0);
-    let batch_threshold_bytes = bandwidth::parse_size(batch_threshold)?;
+    let batch_threshold_bytes = bandwidth::parse_size(request.batch_threshold)?;
+    let discovered = discover_closure(printer, backend, request).await?;
 
+    if discovered.missing_hashes.is_empty() {
+        printer.success("All paths already cached.");
+        return Ok(());
+    }
+
+    printer.info(&format!(
+        "{}/{} paths need uploading",
+        discovered.missing_hashes.len(),
+        discovered.total_paths
+    ));
+
+    let missing_set: HashSet<&str> = discovered
+        .missing_hashes
+        .iter()
+        .map(String::as_str)
+        .collect();
+
+    if request.dry_run {
+        report_dry_run(printer, &discovered.infos, &missing_set);
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    if let Some(hub) = backend.as_hub_upload()
+        && let Some(coordinator) = hub
+            .direct_coordinator(
+                request.jobs.max(1),
+                request
+                    .max_bandwidth
+                    .map(bandwidth::parse_bandwidth)
+                    .transpose()?
+                    .unwrap_or(0),
+            )
+            .await?
+    {
+        return direct::push(
+            printer,
+            &coordinator,
+            &discovered.infos,
+            &discovered.missing_hashes,
+            request.jobs.max(1),
+            request.compression,
+            request.compression_level,
+        )
+        .await;
+    }
+
+    let (uploaded, total_bytes) = execute_upload(
+        printer,
+        backend,
+        request,
+        &discovered.infos,
+        &missing_set,
+        batch_threshold_bytes,
+    )
+    .await?;
+
+    let elapsed = start.elapsed();
+    printer.success(&format!(
+        "Uploaded {uploaded}/{} paths ({}) in {:.1}s",
+        discovered.total_paths,
+        format_bytes(total_bytes),
+        elapsed.as_secs_f64()
+    ));
+
+    Ok(())
+}
+
+/// Closure paths and cache-missing hashes resolved prior to upload.
+struct DiscoveredClosure {
+    total_paths: usize,
+    infos: Vec<PathInfo>,
+    missing_hashes: Vec<String>,
+}
+
+/// Resolves installables, enumerates their closure, loads path metadata, and
+/// queries the backend for store hashes missing from the cache.
+///
+/// Blocking Nix subprocess calls run on Tokio's blocking pool so the async
+/// runtime stays responsive.
+async fn discover_closure(
+    printer: &dyn CacheReporter,
+    backend: &dyn CacheBackend,
+    request: &PushRequest<'_>,
+) -> Result<DiscoveredClosure> {
     // 1. Resolve installables to store paths.
     printer.info("Resolving installables...");
-    let store_paths = resolve_installables(&nix, installables, file, attr, expr, target)?;
+    let installables = request.installables.to_vec();
+    let file = request.file.map(str::to_owned);
+    let attr = request.attr.map(str::to_owned);
+    let expr = request.expr.map(str::to_owned);
+    let target = request.target.map(str::to_owned);
+    let store_paths = tokio::task::spawn_blocking(move || {
+        let nix = NixCli::new(0);
+        resolve_installables(
+            &nix,
+            &installables,
+            file.as_deref(),
+            attr.as_deref(),
+            expr.as_deref(),
+            target.as_deref(),
+        )
+    })
+    .await
+    .context("installable resolution task panicked")??;
 
     // 2. Enumerate closure — one `nix-store -qR` over all installables rather
     //    than one subprocess per path.
     printer.info("Enumerating closure...");
-    let store_path_refs: Vec<&str> = store_paths.iter().map(String::as_str).collect();
-    let mut all_paths = nix.closure_many(&store_path_refs)?;
-    all_paths.sort();
-    all_paths.dedup();
+    let all_paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
+        let nix = NixCli::new(0);
+        let store_path_refs: Vec<&str> = store_paths.iter().map(String::as_str).collect();
+        let mut paths = nix.closure_many(&store_path_refs)?;
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    })
+    .await
+    .context("closure enumeration task panicked")??;
     printer.info(&format!("{} paths in closure", all_paths.len()));
 
     // 3. Gather metadata.
     printer.info("Gathering path metadata...");
-    let path_refs: Vec<&str> = all_paths.iter().map(String::as_str).collect();
-    let mut infos = nix.path_info_batch(&path_refs)?;
-    order_path_infos_for_import(&mut infos);
+    let paths_for_info = all_paths.clone();
+    let infos = tokio::task::spawn_blocking(move || -> Result<Vec<PathInfo>> {
+        let nix = NixCli::new(0);
+        let path_refs: Vec<&str> = paths_for_info.iter().map(String::as_str).collect();
+        let mut infos = nix.path_info_batch(&path_refs)?;
+        order_path_infos_for_import(&mut infos);
+        Ok(infos)
+    })
+    .await
+    .context("path metadata query task panicked")??;
 
     // 4. Query missing (in chunks of 500).
     let store_hashes: Vec<&str> = all_paths.iter().map(|p| narinfo::store_hash(p)).collect();
@@ -144,198 +246,211 @@ pub async fn push(
         missing_hashes.append(&mut chunk_missing);
     }
 
-    if missing_hashes.is_empty() {
-        printer.success("All paths already cached.");
-        return Ok(());
-    }
+    Ok(DiscoveredClosure {
+        total_paths: all_paths.len(),
+        infos,
+        missing_hashes,
+    })
+}
 
-    printer.info(&format!(
-        "{}/{} paths need uploading",
-        missing_hashes.len(),
-        all_paths.len()
-    ));
-
-    if dry_run {
-        for info in &infos {
-            let hash = narinfo::store_hash(&info.path);
-            if missing_hashes.contains(&hash.to_string()) {
-                printer.plain(&format!(
-                    "  {} ({})",
-                    narinfo::basename(&info.path),
-                    format_bytes(info.nar_size)
-                ));
-            }
+/// Reports missing paths and their NAR sizes without uploading anything.
+fn report_dry_run(printer: &dyn CacheReporter, infos: &[PathInfo], missing_set: &HashSet<&str>) {
+    for info in infos {
+        let hash = narinfo::store_hash(&info.path);
+        if missing_set.contains(hash) {
+            printer.plain(&format!(
+                "  {} ({})",
+                narinfo::basename(&info.path),
+                format_bytes(info.nar_size)
+            ));
         }
-        printer.info("Dry run — nothing uploaded.");
-        return Ok(());
     }
+    printer.info("Dry run — nothing uploaded.");
+}
 
-    #[cfg(unix)]
-    if let Some(hub) = backend.as_hub_upload()
-        && let Some(coordinator) = hub
-            .direct_coordinator(
-                jobs.max(1),
-                max_bandwidth
-                    .map(bandwidth::parse_bandwidth)
-                    .transpose()?
-                    .unwrap_or(0),
-            )
-            .await?
-    {
-        return direct::push(
-            printer,
-            &coordinator,
-            &infos,
-            &missing_hashes,
-            jobs.max(1),
-            compression,
-            compression_level,
-        )
-        .await;
-    }
-
-    // 5. Initialize cache.
+/// Initializes cache metadata and uploads all missing paths using pack mode or
+/// concurrent direct waves, returning `(uploaded_count, total_compressed_bytes)`.
+async fn execute_upload(
+    printer: &dyn CacheReporter,
+    backend: &dyn CacheBackend,
+    request: &PushRequest<'_>,
+    infos: &[PathInfo],
+    missing_set: &HashSet<&str>,
+    batch_threshold_bytes: u64,
+) -> Result<(u64, u64)> {
     backend.ensure_cache_info("/nix/store").await?;
 
-    // 6. Upload missing paths with streaming compression pipeline.
     let limiter = bandwidth::BandwidthLimiter::new(
-        max_bandwidth
+        request
+            .max_bandwidth
             .map(bandwidth::parse_bandwidth)
             .transpose()?
             .unwrap_or(0),
     );
+    let overall = printer.items("Uploading cache paths", missing_set.len() as u64);
 
-    let overall = printer.items("Uploading cache paths", missing_hashes.len() as u64);
-
-    let effective_jobs = if jobs == 0 { 1 } else { jobs };
-    let mut total_bytes: u64 = 0;
-
-    let uploaded: u64 = if backend.supports_pack() {
-        // AOS pack mode: small NARs are batched into dependency-ordered pack
-        // uploads. This accumulation is stateful, so it stays sequential.
-        let mut pack_paths: Vec<PackPath> = Vec::new();
-        let mut pack_narinfos: Vec<(String, String)> = Vec::new();
-        let mut count = 0u64;
-        for info in &infos {
-            let hash = narinfo::store_hash(&info.path);
-            if !missing_hashes.contains(&hash.to_string()) {
-                continue;
-            }
-
-            let compressed = streaming_compress(&info.path, compression, compression_level)?;
-            let file_hash = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
-            let file_size = compressed.len() as u64;
-            if limiter.is_active() {
-                limiter.acquire(file_size).await;
-            }
-            let nar_filename = format!(
-                "{}.{}",
-                file_hash.replace(':', "-"),
-                compression_ext(compression)
-            );
-            let narinfo_text =
-                build_narinfo(info, &file_hash, file_size, &nar_filename, compression);
-
-            // AOS pack upload imports Nix export streams server-side.
-            let exported = streaming_export(&info.path)?;
-            let pack_path = PackPath {
-                hash: hash.to_string(),
-                nar_data: exported,
-            };
-            let pack_narinfo = (hash.to_string(), narinfo_text);
-
-            if file_size < batch_threshold_bytes {
-                pack_paths.push(pack_path);
-                pack_narinfos.push(pack_narinfo);
-            } else {
-                upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
-                pack_paths.clear();
-                pack_narinfos.clear();
-                upload_pack_entries(backend, &[pack_path], &[pack_narinfo]).await?;
-            }
-
-            total_bytes += file_size;
-            count += 1;
-            overall.inc(1);
-        }
-        // Flush any remaining pack paths.
-        upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
-        count
+    let result = if backend.supports_pack() {
+        upload_missing_as_packs(
+            backend,
+            request,
+            infos,
+            missing_set,
+            batch_threshold_bytes,
+            &limiter,
+            overall.as_ref(),
+        )
+        .await
     } else {
-        // Direct-upload mode (the common HTTP/Worker path): genuinely
-        // concurrent. Each missing path compresses on a blocking thread and
-        // uploads independently, up to `effective_jobs` in flight at once — the
-        // earlier semaphore loop awaited each path serially, so `--jobs` had no
-        // effect. NAR bytes go straight to a presigned origin URL when the cache
-        // offers one (bypassing the Hub data proxy); narinfo admission always
-        // goes through the typed Hub API so inventory and GC stay authoritative.
-        let work: Vec<&PathInfo> = infos
-            .iter()
-            .filter(|info| missing_hashes.contains(&narinfo::store_hash(&info.path).to_string()))
-            .collect();
-        let wave_size = effective_jobs.clamp(1, MAX_DIRECT_UPLOAD_WAVE);
-        let mut completed = 0u64;
-        for wave in work.chunks(wave_size) {
-            let prepared: Vec<PreparedUpload> = futures::stream::iter(wave.iter().copied())
-                .map(|info| prepare_upload(info, compression, compression_level))
-                .buffer_unordered(effective_jobs)
-                .try_collect()
-                .await?;
-            let admission_inputs = prepared
-                .iter()
-                .map(|upload| (upload.nar_path.clone(), upload.file_size))
-                .collect::<Vec<_>>();
-            let admissions = match backend.as_hub_upload() {
-                Some(hub) => hub.create_object_uploads(&admission_inputs).await?,
-                None => std::collections::HashMap::new(),
-            };
-            let results: Vec<(u64, UploadedNarinfo)> =
-                futures::stream::iter(prepared)
-                    .map(|upload| {
-                        let limiter = &limiter;
-                        let admission = admissions.get(&upload.nar_path).cloned();
-                        async move {
-                            upload_prepared(backend, upload, admission.as_ref(), limiter).await
-                        }
-                    })
-                    .buffer_unordered(effective_jobs)
-                    .try_collect()
-                    .await?;
-            let narinfos = results
-                .iter()
-                .map(|(_, narinfo)| narinfo.clone())
-                .collect::<Vec<_>>();
-            match backend.as_hub_upload() {
-                Some(hub) => hub.register_narinfos(&narinfos).await?,
-                None => {
-                    for narinfo in &narinfos {
-                        backend
-                            .put_narinfo(&narinfo.store_hash, &narinfo.narinfo)
-                            .await?;
-                    }
-                }
-            }
-
-            let wave_count = u64::try_from(results.len()).unwrap_or(u64::MAX);
-            completed = completed.saturating_add(wave_count);
-            total_bytes =
-                total_bytes.saturating_add(results.iter().map(|(size, _)| *size).sum::<u64>());
-            overall.inc(wave_count);
-        }
-        completed
+        upload_missing_direct_waves(
+            backend,
+            request,
+            infos,
+            missing_set,
+            &limiter,
+            overall.as_ref(),
+        )
+        .await
     };
 
     overall.finish_and_clear();
+    result
+}
 
-    let elapsed = start.elapsed();
-    printer.success(&format!(
-        "Uploaded {uploaded}/{} paths ({}) in {:.1}s",
-        all_paths.len(),
-        format_bytes(total_bytes),
-        elapsed.as_secs_f64()
-    ));
+/// Uploads missing paths sequentially in dependency-ordered AOS pack batches.
+async fn upload_missing_as_packs(
+    backend: &dyn CacheBackend,
+    request: &PushRequest<'_>,
+    infos: &[PathInfo],
+    missing_set: &HashSet<&str>,
+    batch_threshold_bytes: u64,
+    limiter: &bandwidth::BandwidthLimiter,
+    overall: &dyn ItemCounter,
+) -> Result<(u64, u64)> {
+    let compression = request.compression;
+    let compression_level = request.compression_level;
+    let mut pack_paths: Vec<PackPath> = Vec::new();
+    let mut pack_narinfos: Vec<(String, String)> = Vec::new();
+    let mut count = 0u64;
+    let mut total_bytes = 0u64;
 
-    Ok(())
+    for info in infos {
+        let hash = narinfo::store_hash(&info.path);
+        if !missing_set.contains(hash) {
+            continue;
+        }
+
+        let compressed = streaming_compress(&info.path, compression, compression_level)?;
+        let file_hash = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
+        let file_size = compressed.len() as u64;
+        if limiter.is_active() {
+            limiter.acquire(file_size).await;
+        }
+        let nar_filename = format!(
+            "{}.{}",
+            file_hash.replace(':', "-"),
+            compression_ext(compression)
+        );
+        let narinfo_text = build_narinfo(info, &file_hash, file_size, &nar_filename, compression);
+
+        // AOS pack upload imports Nix export streams server-side.
+        let exported = streaming_export(&info.path)?;
+        let pack_path = PackPath {
+            hash: hash.to_string(),
+            nar_data: exported,
+        };
+        let pack_narinfo = (hash.to_string(), narinfo_text);
+
+        if file_size < batch_threshold_bytes {
+            pack_paths.push(pack_path);
+            pack_narinfos.push(pack_narinfo);
+        } else {
+            upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
+            pack_paths.clear();
+            pack_narinfos.clear();
+            upload_pack_entries(backend, &[pack_path], &[pack_narinfo]).await?;
+        }
+
+        total_bytes = total_bytes.saturating_add(file_size);
+        count = count.saturating_add(1);
+        overall.inc(1);
+    }
+
+    // Flush any remaining pack paths.
+    upload_pack_entries(backend, &pack_paths, &pack_narinfos).await?;
+    Ok((count, total_bytes))
+}
+
+/// Uploads missing paths concurrently in bounded waves with optional Hub admission.
+async fn upload_missing_direct_waves(
+    backend: &dyn CacheBackend,
+    request: &PushRequest<'_>,
+    infos: &[PathInfo],
+    missing_set: &HashSet<&str>,
+    limiter: &bandwidth::BandwidthLimiter,
+    overall: &dyn ItemCounter,
+) -> Result<(u64, u64)> {
+    let compression = request.compression;
+    let compression_level = request.compression_level;
+    let effective_jobs = request.jobs.max(1);
+    // Direct-upload mode (the common HTTP/Worker path): genuinely concurrent.
+    // Each missing path compresses on a blocking thread and uploads
+    // independently, up to `effective_jobs` in flight at once. NAR bytes go
+    // straight to a presigned origin URL when the cache offers one (bypassing
+    // the Hub data proxy); narinfo admission always goes through the typed Hub
+    // API so inventory and GC stay authoritative.
+    let work: Vec<&PathInfo> = infos
+        .iter()
+        .filter(|info| missing_set.contains(narinfo::store_hash(&info.path)))
+        .collect();
+    let wave_size = effective_jobs.clamp(1, MAX_DIRECT_UPLOAD_WAVE);
+    let mut completed = 0u64;
+    let mut total_bytes = 0u64;
+
+    for wave in work.chunks(wave_size) {
+        let prepared: Vec<PreparedUpload> = futures::stream::iter(wave.iter().copied())
+            .map(|info| prepare_upload(info, compression, compression_level))
+            .buffer_unordered(effective_jobs)
+            .try_collect()
+            .await?;
+        let admission_inputs = prepared
+            .iter()
+            .map(|upload| (upload.nar_path.clone(), upload.file_size))
+            .collect::<Vec<_>>();
+        let admissions = match backend.as_hub_upload() {
+            Some(hub) => hub.create_object_uploads(&admission_inputs).await?,
+            None => std::collections::HashMap::new(),
+        };
+        let results: Vec<(u64, UploadedNarinfo)> = futures::stream::iter(prepared)
+            .map(|upload| {
+                let admission = admissions.get(&upload.nar_path).cloned();
+                async move { upload_prepared(backend, upload, admission.as_ref(), limiter).await }
+            })
+            .buffer_unordered(effective_jobs)
+            .try_collect()
+            .await?;
+        let narinfos = results
+            .iter()
+            .map(|(_, narinfo)| narinfo.clone())
+            .collect::<Vec<_>>();
+        match backend.as_hub_upload() {
+            Some(hub) => hub.register_narinfos(&narinfos).await?,
+            None => {
+                for narinfo in &narinfos {
+                    backend
+                        .put_narinfo(&narinfo.store_hash, &narinfo.narinfo)
+                        .await?;
+                }
+            }
+        }
+
+        let wave_count = u64::try_from(results.len()).unwrap_or(u64::MAX);
+        completed = completed.saturating_add(wave_count);
+        total_bytes =
+            total_bytes.saturating_add(results.iter().map(|(size, _)| *size).sum::<u64>());
+        overall.inc(wave_count);
+    }
+
+    Ok((completed, total_bytes))
 }
 
 /// Builds the narinfo text for a path from its metadata and computed NAR file

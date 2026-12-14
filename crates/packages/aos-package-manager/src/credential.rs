@@ -5,8 +5,6 @@
 //! signed-PCR credential sealing depends on target/runtime key material.
 
 use std::ffi::OsStr;
-use std::fs::Permissions;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -84,24 +82,20 @@ fn validate_regular_file(path: &Path, label: &str) -> Result<()> {
 }
 
 fn write_ciphertext_output(path: &Path, ciphertext: &str) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(_) => bail!("credential output already exists: {}", path.display()),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-        Err(err) => {
-            return Err(err).with_context(|| format!("checking {}", path.display()));
-        }
-    }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::write(path, format!("{ciphertext}\n"))
-        .with_context(|| format!("writing {}", path.display()))?;
-    std::fs::set_permissions(path, Permissions::from_mode(0o600))
-        .with_context(|| format!("setting mode on {}", path.display()))?;
-    Ok(())
+    let payload = format!("{ciphertext}\n");
+    aos_fs::write_new(path, payload.as_bytes(), 0o600).map_err(|error| {
+        if error.is_already_exists() {
+            anyhow::anyhow!("credential output already exists: {}", path.display())
+        } else {
+            anyhow::Error::new(error).context(format!("writing {}", path.display()))
+        }
+    })
 }
 
 fn encrypt_with_selected_provider(
@@ -158,9 +152,9 @@ fn selected_provider(override_path: Option<&OsStr>, locator: &Path) -> Result<Pa
                 aos_fs::FsError::NotRegularFile => anyhow::anyhow!(
                     "credential encryption provider locator must be a bounded regular file"
                 ),
-                aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
-                    "credential encryption provider locator exceeds its byte bound"
-                ),
+                aos_fs::FsError::ExceedsLimit { .. } => {
+                    anyhow::anyhow!("credential encryption provider locator exceeds its byte bound")
+                }
                 aos_fs::FsError::InvalidUtf8 { source, .. } => anyhow::Error::new(source)
                     .context("reading the selected credential encryption provider locator"),
                 other => anyhow::Error::new(other)

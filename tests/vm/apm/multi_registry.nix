@@ -169,7 +169,7 @@
     GREP="${pkgs.grep}/bin/grep"
     AOS="${self}/bin/aos"
   '';
-  multiRegistryBody = builtins.readFile ./_multi-registry.bash;
+  multiRegistryCommon = builtins.readFile ./multi-registry/_common.bash;
 in {
   multi-registry-priority = testing.mkVMTest {
     name = "multi-registry-priority";
@@ -194,8 +194,25 @@ in {
         SWITCH_LOW_TOOL="${switchLowTool}"
         SWITCH_HIGH_TOOL="${switchHighTool}"
       ''
-      + multiRegistryBody
-      + "\nrun_multi_registry_priority\n";
+      + builtins.readFile ./multi-registry/_priority-helpers.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_setup-and-discovery.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_duplicate-install-and-hold.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_duplicate-upgrade-and-remove.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_high-priority-and-switch.bash
+      + "\n"
+      + builtins.readFile ./multi-registry/_priority/_low-priority-and-policy.bash
+      + ''
+
+        run_priority_setup_and_discovery
+        run_priority_duplicate_install_and_hold
+        run_priority_duplicate_upgrade_and_remove
+        run_priority_high_and_switch
+        run_priority_low_and_policy
+      '';
   };
 
   multi-registry-cross-containment = testing.mkVMTest {
@@ -204,7 +221,9 @@ in {
     memory = 1024;
     testScript =
       toolExports
-      + multiRegistryBody
+      + multiRegistryCommon
+      + "\n"
+      + builtins.readFile ./multi-registry/_cross-containment.bash
       + "\nrun_multi_registry_cross_containment\n";
   };
 
@@ -214,7 +233,9 @@ in {
     memory = 1024;
     testScript =
       toolExports
-      + multiRegistryBody
+      + multiRegistryCommon
+      + "\n"
+      + builtins.readFile ./multi-registry/_mirror.bash
       + "\nrun_multi_registry_mirror\n";
   };
 }

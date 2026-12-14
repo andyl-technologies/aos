@@ -46,19 +46,28 @@ pub(in super::super) fn uniform_inclusive(draw: u64, maximum: u64) -> u64 {
     ((u128::from(draw) * range) >> 64) as u64
 }
 
-// crucible-lint: allow rust-allow -- recipient selection authenticates action, opportunity, seed, topology, and membership version together.
-#[allow(clippy::too_many_arguments)]
+/// Policy parameters governing multicast or broadcast recipient subsetting.
+pub(in super::super) struct NetworkRecipientSubsetPolicy<'a> {
+    pub(in super::super) membership_version: &'a FaultObjectId,
+    pub(in super::super) drop_members: Option<&'a crucible_engine::model::ObjectIdSet>,
+    pub(in super::super) selection: Option<&'a crucible_engine::model::NetworkSelection>,
+    pub(in super::super) retain_count: Option<&'a crucible_engine::model::BoundedCount>,
+}
+
 pub(in super::super) fn apply_network_recipient_subset(
     effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
     action: &ResolvedBindingAction,
     opportunity: &FaultOpportunity,
     scenario_seed: ContentHash,
     topology: &crucible_engine::model::WorldFaultTopology,
-    membership_version: &FaultObjectId,
-    drop_members: Option<&crucible_engine::model::ObjectIdSet>,
-    selection: Option<&crucible_engine::model::NetworkSelection>,
-    retain_count: Option<&crucible_engine::model::BoundedCount>,
+    policy: NetworkRecipientSubsetPolicy<'_>,
 ) -> Result<(), SchedulerError> {
+    let NetworkRecipientSubsetPolicy {
+        membership_version,
+        drop_members,
+        selection,
+        retain_count,
+    } = policy;
     let declaration = topology
         .network_policy_artifact(membership_version)
         .ok_or_else(|| {

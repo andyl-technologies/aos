@@ -2,19 +2,32 @@
 
 use super::*;
 
-// crucible-lint: allow rust-allow -- seeded fields retain all spatial quantization, correlation, distribution, and identity inputs.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SeededFieldRequest<'a> {
+    pub(super) node: &'a SignalNode,
+    pub(super) field_seed_domain: &'a SignalId,
+    pub(super) coordinate_frame: &'a SignalId,
+    pub(super) quantization_mm: [u64; 3],
+    pub(super) correlation_mm: [u64; 3],
+    pub(super) distribution: &'a SignalId,
+    pub(super) parameters: &'a [i64],
+    pub(super) coordinate: &'a SignalCoordinate,
+    pub(super) choice: &'a SignalChoiceContext,
+}
+
 pub(super) fn evaluate_seeded_field(
-    node: &SignalNode,
-    field_seed_domain: &SignalId,
-    coordinate_frame: &SignalId,
-    quantization_mm: [u64; 3],
-    correlation_mm: [u64; 3],
-    distribution: &SignalId,
-    parameters: &[i64],
-    coordinate: &SignalCoordinate,
-    choice: &SignalChoiceContext,
+    request: SeededFieldRequest<'_>,
 ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+    let SeededFieldRequest {
+        node,
+        field_seed_domain,
+        coordinate_frame,
+        quantization_mm,
+        correlation_mm,
+        distribution,
+        parameters,
+        coordinate,
+        choice,
+    } = request;
     let SignalCoordinate::Spatial {
         frame,
         x_mm,

@@ -3,22 +3,40 @@
 use super::*;
 use crucible_session::{EngineState, Outcome};
 
+/// Mutable event buffers and cursor shared across control-plane event drains.
+pub(crate) struct ControlStreamState<'a> {
+    pub(crate) streamed_events: &'a mut Vec<String>,
+    pub(crate) streamed_event_frames: &'a mut Vec<Vec<u8>>,
+    pub(crate) coverage_events: &'a mut Vec<crucible_engine::ObservableEvent>,
+    pub(crate) streamed_event_cursor: &'a mut u64,
+}
+
+/// Parameters for stopping a session that reached a virtual-time or quantum budget.
+pub(super) struct BudgetTimeoutStopRequest {
+    pub(super) final_state: String,
+    pub(super) initial: crucible_control_api::SessionSummary,
+    pub(super) watch_statuses: Vec<String>,
+    pub(super) watch_streams_live_status: bool,
+    pub(super) event_timeout_ms: u64,
+}
+
 pub(crate) async fn observe_next_event(
     control: &mut crucible_control_client::ClientControlStream,
     timeout_ms: u64,
-    streamed_events: &mut Vec<String>,
-    streamed_event_frames: &mut Vec<Vec<u8>>,
-    coverage_events: &mut Vec<crucible_engine::ObservableEvent>,
-    streamed_event_cursor: &mut u64,
+    stream_state: &mut ControlStreamState<'_>,
 ) -> Result<bool, CliError> {
     match tokio::time::timeout(Duration::from_millis(timeout_ms), control.recv_event()).await {
         Ok(Ok(Some(frame))) => {
             if let Some(event) = coverage_event_from_streaming_frame(&frame)? {
-                coverage_events.push(event);
+                stream_state.coverage_events.push(event);
             }
-            *streamed_event_cursor = frame.next_cursor.next_sequence;
-            streamed_event_frames.push(canonical_streaming_event_frame_bytes(&frame));
-            streamed_events.push(streaming_event_summary(&frame));
+            *stream_state.streamed_event_cursor = frame.next_cursor.next_sequence;
+            stream_state
+                .streamed_event_frames
+                .push(canonical_streaming_event_frame_bytes(&frame));
+            stream_state
+                .streamed_events
+                .push(streaming_event_summary(&frame));
             Ok(false)
         }
         Ok(Ok(None)) => Ok(true),
@@ -27,18 +45,13 @@ pub(crate) async fn observe_next_event(
     }
 }
 
-// crucible-lint: allow rust-allow -- the terminal drain carries the control stream, terminal extent, timeout, decoded events, exact frames, coverage events, and cursor as distinct ownership domains.
-#[allow(clippy::too_many_arguments)]
 pub(crate) async fn drain_terminal_event_log(
     control: &mut crucible_control_client::ClientControlStream,
     terminal_event_log_len: u64,
     timeout_ms: u64,
-    streamed_events: &mut Vec<String>,
-    streamed_event_frames: &mut Vec<Vec<u8>>,
-    coverage_events: &mut Vec<crucible_engine::ObservableEvent>,
-    streamed_event_cursor: &mut u64,
+    stream_state: &mut ControlStreamState<'_>,
 ) -> Result<(), CliError> {
-    while *streamed_event_cursor < terminal_event_log_len {
+    while *stream_state.streamed_event_cursor < terminal_event_log_len {
         let received = tokio::time::timeout(
             Duration::from_millis(timeout_ms.max(1)),
             control.recv_event(),
@@ -47,56 +60,58 @@ pub(crate) async fn drain_terminal_event_log(
         .map_err(|_| {
             backend_error(format!(
                 "terminal event-log drain timed out at cursor {} before retained tail {terminal_event_log_len}",
-                *streamed_event_cursor
+                *stream_state.streamed_event_cursor
             ))
         })?
         .map_err(control_client_error)?;
         let Some(frame) = received else {
             return Err(backend_error(format!(
                 "terminal event-log stream closed at cursor {} before retained tail {terminal_event_log_len}",
-                *streamed_event_cursor
+                *stream_state.streamed_event_cursor
             )));
         };
         if let Some(event) = coverage_event_from_streaming_frame(&frame)? {
-            coverage_events.push(event);
+            stream_state.coverage_events.push(event);
         }
-        *streamed_event_cursor = frame.next_cursor.next_sequence;
-        streamed_event_frames.push(canonical_streaming_event_frame_bytes(&frame));
-        streamed_events.push(streaming_event_summary(&frame));
+        *stream_state.streamed_event_cursor = frame.next_cursor.next_sequence;
+        stream_state
+            .streamed_event_frames
+            .push(canonical_streaming_event_frame_bytes(&frame));
+        stream_state
+            .streamed_events
+            .push(streaming_event_summary(&frame));
     }
     Ok(())
 }
 
-// crucible-lint: allow rust-allow -- the bounded stop carries distinct control, status, and event-stream ownership domains.
-#[allow(clippy::too_many_arguments)]
 pub(super) async fn stop_budget_timed_out_session<C>(
     client: &C,
     // crucible-lint: allow host-nondeterminism-state -- the typed client stream is observation transport; the session engine remains authoritative.
     control: &mut crucible_control_client::ClientControlStream,
-    command_id: &mut u64,
-    acknowledged_commands: &mut Vec<SessionCommandKind>,
-    final_state: String,
-    initial: crucible_control_api::SessionSummary,
-    mut watch_statuses: Vec<String>,
-    watch_streams_live_status: bool,
-    event_timeout_ms: u64,
-    streamed_events: &mut Vec<String>,
-    streamed_event_frames: &mut Vec<Vec<u8>>,
-    coverage_events: &mut Vec<crucible_engine::ObservableEvent>,
-    streamed_event_cursor: &mut u64,
+    command_trace: &mut ControlCommandTrace<'_>,
+    request: BudgetTimeoutStopRequest,
+    stream_state: &mut ControlStreamState<'_>,
 ) -> Result<RunObservation, CliError>
 where
     // crucible-lint: allow host-nondeterminism-state -- the typed client only transports authoritative session summaries and commands.
     C: ControlClient + Sync,
 {
+    let BudgetTimeoutStopRequest {
+        final_state,
+        initial,
+        mut watch_statuses,
+        watch_streams_live_status,
+        event_timeout_ms,
+    } = request;
+
     let stopped = if initial.state == LiveStateKind::Stopped {
         initial
     } else {
         acknowledge_stream_command(
             control,
-            command_id,
+            command_trace.command_id,
             SessionCommandKind::ExhaustBudget,
-            acknowledged_commands,
+            command_trace.acknowledged_commands,
         )
         .await?;
         let mut stopped = initial;
@@ -125,10 +140,7 @@ where
         control,
         stopped.event_log_len,
         event_timeout_ms,
-        streamed_events,
-        streamed_event_frames,
-        coverage_events,
-        streamed_event_cursor,
+        stream_state,
     )
     .await?;
 
@@ -138,8 +150,8 @@ where
         terminal_savepoint: stopped.terminal_savepoint,
         terminal_configuration: query_run_terminal_configuration(
             control,
-            command_id,
-            acknowledged_commands,
+            command_trace.command_id,
+            command_trace.acknowledged_commands,
         )
         .await?,
         frontier_ticks: stopped.frontier.ticks,

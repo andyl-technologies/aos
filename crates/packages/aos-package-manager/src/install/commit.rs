@@ -8,10 +8,12 @@ use aos_deployment_format::inventory::{InstalledPackageRecord, PackageInventoryD
 use aos_registry_format::consumer::PackageMeta;
 
 use crate::config::ApmConfig;
-use crate::profile::Profile;
+use crate::download::ResolvedDownload;
 use crate::profile::merge::build_generation_fhs_tree;
 use crate::profile::meta::{delete_meta, write_meta};
+use crate::profile::{Generation, Profile};
 use crate::registry::store_path_hash;
+use crate::resolve::ResolvedClosure;
 use crate::store::create_gc_roots;
 
 use super::native;
@@ -32,7 +34,6 @@ pub(super) async fn commit_install(
     acquired: AcquiredInstall,
     printer: &Printer,
 ) -> Result<()> {
-    let json_mode = printer.mode() == OutputMode::Json;
     let PlannedInstall {
         registries,
         _profile_guard,
@@ -55,65 +56,118 @@ pub(super) async fn commit_install(
         obsolete_installed_hashes_after_install(&installed, &explicit_names, &closures)
             .await
             .context("computing post-install profile roots")?;
-    let native = native::prepare(
+    let native = native::prepare(&native::PrepareRequest {
         config,
-        &profile,
-        &registries,
-        &installed,
-        &closures,
-        &realized_modules,
-        &obsolete_hashes,
-        None,
-    )?;
+        profile: &profile,
+        registries: &registries,
+        installed: &installed,
+        closures: &closures,
+        realized_modules: &realized_modules,
+        obsolete: &obsolete_hashes,
+        refresh_names: None,
+    })?;
     let new_gen = profile.new_generation()?;
 
-    if let Some(ref prev) = prev_gen {
-        copy_roots_except_hashes(prev, &new_gen, &obsolete_hashes)?;
+    let metadata_profile = stage_generation_roots_and_carryover(
+        &profile,
+        prev_gen.as_ref(),
+        &new_gen,
+        &closures,
+        &native,
+        &installed,
+        &obsolete_hashes,
+    )
+    .await?;
+    write_installed_metadata_records(
+        &metadata_profile,
+        &closures,
+        &native,
+        &installed,
+        &explicit_names,
+    )?;
+
+    build_generation_fhs_tree(&new_gen, printer)?;
+    native.commit(&profile, &new_gen)?;
+
+    let committed =
+        crate::profile::deployment::committed_generation(&profile.path, new_gen.number)?;
+    report_install_completion(
+        &InstallCompletion {
+            packages,
+            closures: &closures,
+            options,
+            resolved: &resolved,
+            downloaded_count,
+            imported_count,
+            generation_number: new_gen.number,
+            startup_pending: &committed.deferred,
+        },
+        printer,
+    );
+
+    Ok(())
+}
+
+async fn stage_generation_roots_and_carryover(
+    profile: &Profile,
+    prev_gen: Option<&Generation>,
+    new_gen: &Generation,
+    closures: &[ResolvedClosure],
+    native: &native::Prepared,
+    installed: &[InstalledPackageRecord],
+    obsolete_hashes: &HashSet<String>,
+) -> Result<Profile> {
+    if let Some(prev) = prev_gen {
+        copy_roots_except_hashes(prev, new_gen, obsolete_hashes)?;
     }
 
-    let all_closure_metas: Vec<PackageMeta> = closures
-        .iter()
-        .flat_map(|c| c.closure.iter().cloned())
-        .chain(native.additional.iter().map(|(_, meta)| meta.clone()))
-        .collect();
     let unique_for_roots: Vec<PackageMeta> = {
         let mut seen = HashSet::new();
-        all_closure_metas
-            .into_iter()
+        closures
+            .iter()
+            .flat_map(|c| c.closure.iter().cloned())
+            .chain(native.additional.iter().map(|(_, meta)| meta.clone()))
             .filter(|m| seen.insert(store_path_hash(&m.store_path).to_string()))
             .collect()
     };
     create_gc_roots(&new_gen.path, &unique_for_roots)?;
 
-    let metadata_profile = {
-        let selected = native.selected_paths();
-        for (hash, path) in new_gen.roots()? {
-            if !selected.contains(path.to_str().context("profile root is not UTF-8")?) {
-                std::fs::remove_file(new_gen.path.join("usr").join(hash))?;
-            }
+    let selected = native.selected_paths();
+    for (hash, path) in new_gen.roots()? {
+        if !selected.contains(path.to_str().context("profile root is not UTF-8")?) {
+            tokio::fs::remove_file(new_gen.path.join("usr").join(hash)).await?;
         }
-        let staged = Profile {
-            path: new_gen.path.clone(),
-            scope: profile.scope,
-        };
-        for meta in &installed {
-            if selected.contains(meta.store_path.as_str()) {
-                write_meta(&staged, store_path_hash(&meta.store_path), meta)?;
-            }
-        }
-        staged
-    };
-
-    for hash in &obsolete_hashes {
-        delete_meta(&metadata_profile, hash)?;
     }
+
+    let staged = Profile {
+        path: new_gen.path.clone(),
+        scope: profile.scope,
+    };
+    for meta in installed {
+        if selected.contains(meta.store_path.as_str()) {
+            write_meta(&staged, store_path_hash(&meta.store_path), meta)?;
+        }
+    }
+    for hash in obsolete_hashes {
+        delete_meta(&staged, hash)?;
+    }
+    Ok(staged)
+}
+
+fn write_installed_metadata_records(
+    metadata_profile: &Profile,
+    closures: &[ResolvedClosure],
+    native: &native::Prepared,
+    installed: &[InstalledPackageRecord],
+    explicit_names: &HashSet<&str>,
+) -> Result<()> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs() as i64;
     let now_iso = aos_core::time::format_iso8601_utc_signed(now);
-    let installed_flags_by_hash = installed_flags_by_hash(&installed);
-    let installed_flags_by_name = installed_flags_by_name(&installed);
+    let flags_by_hash = installed_flags_by_hash(installed);
+    let flags_by_name = installed_flags_by_name(installed);
 
     let entries = closures
         .iter()
@@ -129,14 +183,15 @@ pub(super) async fn commit_install(
                 .iter()
                 .map(|(registry, meta)| (registry.as_str(), meta)),
         );
+
     for (registry_name, meta) in entries {
         let hash = store_path_hash(&meta.store_path).to_string();
-        let hash_flags = installed_flags_by_hash
+        let hash_flags = flags_by_hash
             .get(hash.as_str())
             .copied()
             .unwrap_or_default();
         let name_flags = if explicit_names.contains(meta.name.as_str()) {
-            installed_flags_by_name
+            flags_by_name
                 .get(meta.name.as_str())
                 .copied()
                 .unwrap_or_default()
@@ -149,7 +204,7 @@ pub(super) async fn commit_install(
         };
         let is_explicit = explicit_names.contains(meta.name.as_str()) || existing_flags.explicit;
 
-        let installed = InstalledPackageRecord {
+        let record = InstalledPackageRecord {
             store_path: meta.store_path.clone(),
             pushed_at: now,
             pushed_by: "apm".into(),
@@ -173,57 +228,63 @@ pub(super) async fn commit_install(
             }),
         };
 
-        write_meta(&metadata_profile, &hash, &installed)?;
+        write_meta(metadata_profile, &hash, &record)?;
     }
 
-    build_generation_fhs_tree(&new_gen, printer)?;
-    native.commit(&profile, &new_gen)?;
+    Ok(())
+}
 
-    let committed =
-        crate::profile::deployment::committed_generation(&profile.path, new_gen.number)?;
-    let startup_pending = &committed.deferred;
+struct InstallCompletion<'a> {
+    packages: &'a [String],
+    closures: &'a [ResolvedClosure],
+    options: &'a InstallOptions<'a>,
+    resolved: &'a [ResolvedDownload],
+    downloaded_count: usize,
+    imported_count: usize,
+    generation_number: u32,
+    startup_pending: &'a std::collections::BTreeSet<String>,
+}
 
+fn report_install_completion(completion: &InstallCompletion<'_>, printer: &Printer) {
     printer.step(7, 7, "Done!");
-    let verb = if options.reinstall {
+    let verb = if completion.options.reinstall {
         "Reinstalled"
     } else {
         "Installed"
     };
-    let completion = if startup_pending.is_empty() {
+    let message = if completion.startup_pending.is_empty() {
         format!(
             "{verb} {} package(s) in generation {}.",
-            packages.len(),
-            new_gen.number
+            completion.packages.len(),
+            completion.generation_number,
         )
     } else {
         format!(
             "{verb} files for {} package(s) in generation {}; startup activation pending for {} effect(s).",
-            packages.len(),
-            new_gen.number,
-            startup_pending.len(),
+            completion.packages.len(),
+            completion.generation_number,
+            completion.startup_pending.len(),
         )
     };
-    printer.success(&completion);
+    printer.success(&message);
 
-    if json_mode {
+    if printer.mode() == OutputMode::Json {
         let mut result = install_result_json(&InstallResultSummary {
-            status: if options.reinstall {
+            status: if completion.options.reinstall {
                 "reinstalled"
             } else {
                 "installed"
             },
-            packages,
-            closures: &closures,
-            options,
+            packages: completion.packages,
+            closures: completion.closures,
+            options: completion.options,
             dry_run: false,
-            resolved_downloads: &resolved,
-            downloaded: downloaded_count,
-            imported: imported_count,
-            generation: Some(new_gen.number),
+            resolved_downloads: completion.resolved,
+            downloaded: completion.downloaded_count,
+            imported: completion.imported_count,
+            generation: Some(completion.generation_number),
         });
-        result["startup_pending"] = serde_json::json!(startup_pending);
+        result["startup_pending"] = serde_json::json!(completion.startup_pending);
         printer.json(&result);
     }
-
-    Ok(())
 }

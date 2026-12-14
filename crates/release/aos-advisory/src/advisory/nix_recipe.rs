@@ -2,15 +2,18 @@
 //! security backport patches from repository `.nix` recipes.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use aos_fs::RegularReadOptions;
 use regex::Regex;
 
 use super::inventory::{
     normalize_lexical, resolve_repo_relative_path, verify_repo_contained_components,
 };
+
+/// Upper bound on repository `.nix` recipe files read for version and backport inspection.
+const MAX_NIX_RECIPE_BYTES: usize = 4 * 1024 * 1024;
 
 /// One backport patch entry parsed from a Nix package recipe.
 #[derive(Clone, Debug)]
@@ -34,8 +37,11 @@ pub(crate) fn read_nix_literal_version(
         relative_path,
         &format!("native component {relative_path}.path"),
     )?;
-    let source = fs::read_to_string(&source_path)
-        .with_context(|| format!("reading Nix recipe {}", source_path.display()))?;
+    let source = aos_fs::read_regular_to_string(
+        &source_path,
+        RegularReadOptions::nofollow(MAX_NIX_RECIPE_BYTES),
+    )
+    .with_context(|| format!("reading Nix recipe {}", source_path.display()))?;
     let pattern = Regex::new(&format!(
         r#"(?m)^\s*{}\s*=\s*"([^"]+)";"#,
         regex::escape(field)
@@ -97,8 +103,11 @@ pub(crate) fn parse_nix_backports(
 ) -> Result<BTreeMap<String, RecipeBackport>> {
     use rnix::types::{EntryHolder as _, TypedNode as _};
 
-    let source = fs::read_to_string(recipe_path)
-        .with_context(|| format!("reading Nix recipe {}", recipe_path.display()))?;
+    let source = aos_fs::read_regular_to_string(
+        recipe_path,
+        RegularReadOptions::nofollow(MAX_NIX_RECIPE_BYTES),
+    )
+    .with_context(|| format!("reading Nix recipe {}", recipe_path.display()))?;
     let canonical_repo = repo
         .canonicalize()
         .with_context(|| format!("canonicalizing repository root {}", repo.display()))?;
@@ -183,4 +192,3 @@ pub(crate) fn parse_nix_backports(
 
     Ok(backports)
 }
-

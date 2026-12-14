@@ -14,6 +14,7 @@
   glib,
 }: let
   version = "2.2.0";
+  mkGpgrtConfig = import ../build-support/_builders/_gpgrt-config.nix;
 in
   mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
@@ -54,19 +55,16 @@ in
     propagatedDeps = [libassuan libgpg-error];
 
     dontDisableStatic = true;
-    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-      # The native libgpg-error supplies yat2m, but its config helper would
-      # select native libraries. Resolve target metadata with the build shell.
-      mkdir -p .aos-build-tools
-      cat > .aos-build-tools/gpgrt-config <<EOF
-      #!$CONFIG_SHELL
-      exec "$CONFIG_SHELL" ${libgpg-error}/bin/gpgrt-config "\$@"
-      EOF
-      chmod +x .aos-build-tools/gpgrt-config
-      export GPGRT_CONFIG="$PWD/.aos-build-tools/gpgrt-config"
-      export PKG_CONFIG_LIBDIR=
-      export PKG_CONFIG_PATH="${libgpg-error}/lib/pkgconfig:${libassuan}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-    '';
+    preConfigure = lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) (
+      ''
+        # The native libgpg-error supplies yat2m, but its config helper would
+        # select native libraries. Resolve target metadata with the build shell.
+      ''
+      + mkGpgrtConfig {
+        inherit libgpg-error;
+        pkgConfigDeps = [libgpg-error libassuan];
+      }
+    );
     configureFlags = [
       "--enable-fixed-path=${gnupg}/bin"
       "--with-libgpg-error-prefix=${libgpg-error}"

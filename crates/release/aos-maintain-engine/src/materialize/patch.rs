@@ -2,12 +2,13 @@
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
 use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::run::{MaterializationRecordV1, PackageUpdateRunV1};
+
+use crate::git::git_text;
 
 use super::super::state::StateStore;
 
@@ -92,15 +93,9 @@ pub(super) fn checked_adopted_patch(
         }
     }
     if !untracked_paths.is_empty() {
-        let mut add = Command::new("git");
-        add.arg("-C")
-            .arg(root)
-            .args(["add", "-N", "--"])
-            .args(&untracked_paths)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0");
-        let output = add
-            .output()
+        let mut add = aos_proc::noninteractive_git(root);
+        add.args(["add", "-N", "--"]).args(&untracked_paths);
+        let output = aos_proc::run_bounded(add, &aos_proc::CommandLimits::new())
             .context("recording intent-to-add for new package patch files")?;
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -271,16 +266,6 @@ pub(super) fn verify_recorded_patch(root: &Path, record: &MaterializationRecordV
         bail!("worktree diff no longer matches the recorded deterministic attempt");
     }
     Ok(())
-}
-
-pub(super) fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 pub(super) fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {

@@ -27,6 +27,34 @@ use super::history::{
     require_history_floor, snapshot_worktree,
 };
 
+/// Inputs controlling TUF metadata verification for a single registry commit.
+#[derive(Clone, Copy, Debug)]
+pub struct CommitMetadataVerification<'a> {
+    /// Path to the local bare or working git repository.
+    pub repo_dir: &'a Path,
+    /// Logical registry name expected in every signed TUF envelope.
+    pub registry: &'a str,
+    /// Commit hash whose committed `tuf/` metadata and catalog are verified.
+    pub commit: &'a str,
+    /// Previously accepted commit hash used for root rotation and version continuity.
+    pub previous_commit: Option<&'a str>,
+    /// Trusted public key strings accepted for bootstrapping root verification.
+    pub trusted_keys: &'a [String],
+    /// Persisted registry state carrying previously accepted TUF version floors.
+    pub state: &'a RegistryState,
+    /// Current wall-clock time in Unix seconds for expiry checks.
+    pub now_secs: u64,
+    /// Whether missing metadata and expired envelopes are rejected.
+    pub enforce_expiry: bool,
+}
+
+struct ParsedCommitEnvelopes {
+    root: Envelope<RootSigned>,
+    targets: Envelope<TargetsSigned>,
+    snapshot: Envelope<SnapshotSigned>,
+    timestamp: Envelope<TimestampSigned>,
+}
+
 /// Verify committed TUF metadata for a selected registry commit.
 ///
 /// Missing metadata is accepted only for immutable sync modes that do not
@@ -40,28 +68,52 @@ use super::history::{
 /// threshold, metadata is expired, versions go backwards, snapshot or
 /// timestamp hashes do not match, or the targets catalog does not match
 /// the selected commit's non-`tuf/` files.
-#[allow(clippy::too_many_arguments)]
 pub fn verify_commit_metadata(
-    repo_dir: &Path,
-    registry: &str,
-    commit: &str,
-    previous_commit: Option<&str>,
-    trusted_keys: &[String],
-    state: &RegistryState,
-    now_secs: u64,
-    enforce_expiry: bool,
+    request: &CommitMetadataVerification<'_>,
 ) -> Result<Option<VerifiedMetadata>> {
-    let has_tuf_floors = state_has_tuf_floors(state);
-    let Some(files) = load_commit_metadata(repo_dir, commit)? else {
+    let has_tuf_floors = state_has_tuf_floors(request.state);
+    let Some(files) = load_commit_metadata(request.repo_dir, request.commit)? else {
         if has_tuf_floors {
-            bail!("registry commit {commit} removes previously accepted TUF metadata");
+            bail!(
+                "registry commit {} removes previously accepted TUF metadata",
+                request.commit
+            );
         }
-        if enforce_expiry {
-            bail!("registry commit {commit} is missing required TUF metadata");
+        if request.enforce_expiry {
+            bail!(
+                "registry commit {} is missing required TUF metadata",
+                request.commit
+            );
         }
         return Ok(None);
     };
 
+    let envelopes = parse_and_validate_envelopes(
+        &files,
+        request.registry,
+        request.now_secs,
+        request.enforce_expiry,
+    )?;
+    verify_previous_commit_continuity(request, has_tuf_floors, &envelopes)?;
+    verify_role_signatures(&envelopes)?;
+    verify_state_version_floors(request.state, &envelopes)?;
+    verify_cross_role_bindings(&files, &envelopes)?;
+    verify_commit_catalog(request.repo_dir, request.commit, &envelopes.targets)?;
+
+    Ok(Some(VerifiedMetadata {
+        root_version: envelopes.root.signed.version,
+        targets_version: envelopes.targets.signed.version,
+        snapshot_version: envelopes.snapshot.signed.version,
+        timestamp_version: envelopes.timestamp.signed.version,
+    }))
+}
+
+fn parse_and_validate_envelopes(
+    files: &super::CommitMetadataFiles,
+    registry: &str,
+    now_secs: u64,
+    enforce_expiry: bool,
+) -> Result<ParsedCommitEnvelopes> {
     let root: Envelope<RootSigned> = parse_envelope(&files.root, ROOT_JSON)?;
     let targets: Envelope<TargetsSigned> = parse_envelope(&files.targets, TARGETS_JSON)?;
     let snapshot: Envelope<SnapshotSigned> = parse_envelope(&files.snapshot, SNAPSHOT_JSON)?;
@@ -72,10 +124,12 @@ pub fn verify_commit_metadata(
     ensure_registry(&targets.signed.registry, registry, TARGETS_JSON)?;
     ensure_registry(&snapshot.signed.registry, registry, SNAPSHOT_JSON)?;
     ensure_registry(&timestamp.signed.registry, registry, TIMESTAMP_JSON)?;
+
     ensure_schema(&root.signed.schema, SCHEMA_ROOT, ROOT_JSON)?;
     ensure_schema(&targets.signed.schema, SCHEMA_TARGETS, TARGETS_JSON)?;
     ensure_schema(&snapshot.signed.schema, SCHEMA_SNAPSHOT, SNAPSHOT_JSON)?;
     ensure_schema(&timestamp.signed.schema, SCHEMA_TIMESTAMP, TIMESTAMP_JSON)?;
+
     for (path, spec) in [
         (ROOT_JSON, root.signed.spec_version.as_str()),
         (TARGETS_JSON, targets.signed.spec_version.as_str()),
@@ -94,17 +148,32 @@ pub fn verify_commit_metadata(
         ensure_not_expired(TIMESTAMP_JSON, &timestamp.signed.expires, now_secs)?;
     }
 
-    let previous_files = previous_commit
-        .map(|previous| load_commit_metadata(repo_dir, previous))
+    Ok(ParsedCommitEnvelopes {
+        root,
+        targets,
+        snapshot,
+        timestamp,
+    })
+}
+
+fn verify_previous_commit_continuity(
+    request: &CommitMetadataVerification<'_>,
+    has_tuf_floors: bool,
+    envelopes: &ParsedCommitEnvelopes,
+) -> Result<()> {
+    let previous_files = request
+        .previous_commit
+        .map(|previous| load_commit_metadata(request.repo_dir, previous))
         .transpose()?
         .flatten();
     let previous_root = previous_files
         .as_ref()
         .map(|previous| parse_envelope::<RootSigned>(&previous.root, ROOT_JSON))
         .transpose()?;
+
     if let Some(previous_root) = &previous_root {
         verify_envelope(
-            &root,
+            &envelopes.root,
             ROLE_ROOT,
             &previous_root.signed.keys,
             &previous_root.signed.roles,
@@ -115,21 +184,25 @@ pub fn verify_commit_metadata(
             ROOT_JSON,
             previous_root.signed.version,
             &signed_payload_bytes(&previous_root.signed)?,
-            root.signed.version,
-            &signed_payload_bytes(&root.signed)?,
+            envelopes.root.signed.version,
+            &signed_payload_bytes(&envelopes.root.signed)?,
         )?;
     } else if has_tuf_floors {
-        bail!("previous accepted TUF metadata is unavailable for registry commit {commit}");
+        bail!(
+            "previous accepted TUF metadata is unavailable for registry commit {}",
+            request.commit
+        );
     } else {
         verify_envelope(
-            &root,
+            &envelopes.root,
             ROLE_ROOT,
-            &root.signed.keys,
-            &root.signed.roles,
-            Some(trusted_keys),
+            &envelopes.root.signed.keys,
+            &envelopes.root.signed.roles,
+            Some(request.trusted_keys),
         )
         .context("verifying bootstrap root metadata against trusted keys")?;
     }
+
     if let Some(previous_files) = &previous_files {
         let previous_targets: Envelope<TargetsSigned> =
             parse_envelope(&previous_files.targets, TARGETS_JSON)?;
@@ -137,98 +210,114 @@ pub fn verify_commit_metadata(
             parse_envelope(&previous_files.snapshot, SNAPSHOT_JSON)?;
         let previous_timestamp: Envelope<TimestampSigned> =
             parse_envelope(&previous_files.timestamp, TIMESTAMP_JSON)?;
+
         ensure_replaced_metadata_version_advances(
             TARGETS_JSON,
             previous_targets.signed.version,
             &signed_payload_bytes(&previous_targets.signed)?,
-            targets.signed.version,
-            &signed_payload_bytes(&targets.signed)?,
+            envelopes.targets.signed.version,
+            &signed_payload_bytes(&envelopes.targets.signed)?,
         )?;
         ensure_replaced_metadata_version_advances(
             SNAPSHOT_JSON,
             previous_snapshot.signed.version,
             &signed_payload_bytes(&previous_snapshot.signed)?,
-            snapshot.signed.version,
-            &signed_payload_bytes(&snapshot.signed)?,
+            envelopes.snapshot.signed.version,
+            &signed_payload_bytes(&envelopes.snapshot.signed)?,
         )?;
         ensure_replaced_metadata_version_advances(
             TIMESTAMP_JSON,
             previous_timestamp.signed.version,
             &signed_payload_bytes(&previous_timestamp.signed)?,
-            timestamp.signed.version,
-            &signed_payload_bytes(&timestamp.signed)?,
+            envelopes.timestamp.signed.version,
+            &signed_payload_bytes(&envelopes.timestamp.signed)?,
         )?;
     }
-    verify_envelope(
-        &root,
-        ROLE_ROOT,
-        &root.signed.keys,
-        &root.signed.roles,
-        None,
-    )?;
-    verify_envelope(
-        &targets,
-        ROLE_TARGETS,
-        &root.signed.keys,
-        &root.signed.roles,
-        None,
-    )?;
-    verify_envelope(
-        &snapshot,
-        ROLE_SNAPSHOT,
-        &root.signed.keys,
-        &root.signed.roles,
-        None,
-    )?;
-    verify_envelope(
-        &timestamp,
-        ROLE_TIMESTAMP,
-        &root.signed.keys,
-        &root.signed.roles,
-        None,
-    )?;
 
-    ensure_version_not_lower(ROOT_JSON, state.tuf_root_version, root.signed.version)?;
+    Ok(())
+}
+
+fn verify_role_signatures(envelopes: &ParsedCommitEnvelopes) -> Result<()> {
+    let keys = &envelopes.root.signed.keys;
+    let roles = &envelopes.root.signed.roles;
+    verify_envelope(&envelopes.root, ROLE_ROOT, keys, roles, None)?;
+    verify_envelope(&envelopes.targets, ROLE_TARGETS, keys, roles, None)?;
+    verify_envelope(&envelopes.snapshot, ROLE_SNAPSHOT, keys, roles, None)?;
+    verify_envelope(&envelopes.timestamp, ROLE_TIMESTAMP, keys, roles, None)?;
+    Ok(())
+}
+
+fn verify_state_version_floors(
+    state: &RegistryState,
+    envelopes: &ParsedCommitEnvelopes,
+) -> Result<()> {
+    ensure_version_not_lower(
+        ROOT_JSON,
+        state.tuf_root_version,
+        envelopes.root.signed.version,
+    )?;
     ensure_version_not_lower(
         TARGETS_JSON,
         state.tuf_targets_version,
-        targets.signed.version,
+        envelopes.targets.signed.version,
     )?;
     ensure_version_not_lower(
         SNAPSHOT_JSON,
         state.tuf_snapshot_version,
-        snapshot.signed.version,
+        envelopes.snapshot.signed.version,
     )?;
     ensure_version_not_lower(
         TIMESTAMP_JSON,
         state.tuf_timestamp_version,
-        timestamp.signed.version,
+        envelopes.timestamp.signed.version,
     )?;
+    Ok(())
+}
 
-    let root_meta = snapshot
+fn verify_cross_role_bindings(
+    files: &super::CommitMetadataFiles,
+    envelopes: &ParsedCommitEnvelopes,
+) -> Result<()> {
+    let root_meta = envelopes
+        .snapshot
         .signed
         .meta
         .get(ROOT_JSON)
         .ok_or_else(|| anyhow::anyhow!("{SNAPSHOT_JSON} does not reference {ROOT_JSON}"))?;
-    verify_versioned_meta(ROOT_JSON, root.signed.version, &files.root, root_meta)?;
-    let targets_meta = snapshot
+    verify_versioned_meta(
+        ROOT_JSON,
+        envelopes.root.signed.version,
+        &files.root,
+        root_meta,
+    )?;
+
+    let targets_meta = envelopes
+        .snapshot
         .signed
         .meta
         .get(TARGETS_JSON)
         .ok_or_else(|| anyhow::anyhow!("{SNAPSHOT_JSON} does not reference {TARGETS_JSON}"))?;
     verify_versioned_meta(
         TARGETS_JSON,
-        targets.signed.version,
+        envelopes.targets.signed.version,
         &files.targets,
         targets_meta,
     )?;
+
     verify_versioned_meta(
         SNAPSHOT_JSON,
-        snapshot.signed.version,
+        envelopes.snapshot.signed.version,
         &files.snapshot,
-        &timestamp.signed.snapshot,
+        &envelopes.timestamp.signed.snapshot,
     )?;
+    Ok(())
+}
 
+fn verify_commit_catalog(
+    repo_dir: &Path,
+    commit: &str,
+    targets: &Envelope<TargetsSigned>,
+) -> Result<()> {
     let actual_catalog = collect_commit_catalog(repo_dir, commit)?;
     if actual_catalog != targets.signed.targets {
         bail!("{TARGETS_JSON} catalog does not match selected commit {commit}");
@@ -241,13 +330,7 @@ pub fn verify_commit_metadata(
             actual_catalog_hash,
         );
     }
-
-    Ok(Some(VerifiedMetadata {
-        root_version: root.signed.version,
-        targets_version: targets.signed.version,
-        snapshot_version: snapshot.signed.version,
-        timestamp_version: timestamp.signed.version,
-    }))
+    Ok(())
 }
 
 fn state_has_tuf_floors(state: &RegistryState) -> bool {
@@ -443,14 +526,14 @@ pub fn verify_worktree_metadata(
             |value| value.version,
         )?;
     }
-    verify_commit_metadata(
+    verify_commit_metadata(&CommitMetadataVerification {
         repo_dir,
         registry,
-        &commit,
-        Some(&previous),
+        commit: &commit,
+        previous_commit: Some(&previous),
         trusted_keys,
-        &RegistryState::default(),
-        unix_now_secs(),
-        has_previous || has_current,
-    )
+        state: &RegistryState::default(),
+        now_secs: unix_now_secs(),
+        enforce_expiry: has_previous || has_current,
+    })
 }

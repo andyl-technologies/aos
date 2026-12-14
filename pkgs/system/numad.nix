@@ -6,8 +6,11 @@
   gnumake,
 }: let
   version = "0.5+20150602";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "numad";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -34,30 +37,14 @@ in
       hash = "sha256-Nb/5CIjfn3kXUjz+KXhev5jCKq2Ug34tfu5w6Yfb88I=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd numad-${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install prefix="$out"
-          "$out/bin/numad" -V | grep -q '${version}'
-        '';
-      }
-    ];
+    sourceRoot = "numad-${version}";
+    installFlags = [''prefix="$out"''];
+    postInstall = ''
+      "$out/bin/numad" -V | grep -q '${version}'
+    '';
 
     checks = {
       testing,

@@ -88,7 +88,9 @@ fn open_regular_at(directory: &File, name: &str) -> Result<File> {
         aos_fs::OpenRegularOptions::nofollow().require_single_link(),
     )
     .map_err(|error| match error {
-        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("OCI layout entry is not a regular file"),
+        aos_fs::FsError::NotRegularFile => {
+            anyhow::anyhow!("OCI layout entry is not a regular file")
+        }
         aos_fs::FsError::MultipleHardLinks { .. } => {
             anyhow::anyhow!("OCI layout files must not be hard-linked")
         }
@@ -435,21 +437,9 @@ fn uncompressed_digest_with_limit(
 }
 
 fn digest_reader(mut reader: impl Read) -> Result<(Sha256Digest, u64)> {
-    let mut hasher = Sha256::new();
-    let mut size = 0_u64;
-    let mut buffer = [0_u8; 128 * 1024];
-    loop {
-        let count = reader.read(&mut buffer).context("reading OCI content")?;
-        if count == 0 {
-            break;
-        }
-        hasher.update(&buffer[..count]);
-        size = size
-            .checked_add(u64::try_from(count).context("read size conversion")?)
-            .context("OCI content size overflow")?;
-    }
-    let digest = Sha256Digest::parse(&format!("sha256:{}", hex::encode(hasher.finalize())))?;
-    Ok((digest, size))
+    let (size, digest) = aos_core::digest::Sha256Digest::from_reader_counted(&mut reader)
+        .context("reading OCI content")?;
+    Ok((Sha256Digest::from_bytes(*digest.as_bytes()), size))
 }
 
 /// Streams one compressed layer into an uncompressed tar writer.
@@ -524,7 +514,7 @@ pub(crate) fn copy_verified_blob(
     }
 
     ensure!(copied == descriptor.size, "OCI blob changed while copying");
-    let actual = Sha256Digest::parse(&format!("sha256:{}", hex::encode(hasher.finalize())))?;
+    let actual = Sha256Digest::from_bytes(hasher.finalize().into());
     ensure!(
         actual == descriptor.digest,
         "OCI blob digest mismatch while copying: expected {}, got {actual}",

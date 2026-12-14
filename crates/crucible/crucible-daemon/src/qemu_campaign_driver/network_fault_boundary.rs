@@ -91,33 +91,47 @@ fn is_observable_or_resolved_entry(entry: &SchedulerEventLogEntry) -> bool {
     )
 }
 
+/// Mutable driver state and boundary evidence for initial network-fault choice discovery.
+pub(super) struct InitialNetworkFaultBoundary<'a> {
+    pub(super) configuration: &'a mut Configuration,
+    pub(super) tracker: &'a NetworkFaultMarkerTracker,
+    pub(super) resolved_branches: &'a mut Vec<crucible_engine::NetworkFaultCampaignBranch>,
+    pub(super) frontier: VirtualTime,
+    pub(super) quiescence: Option<&'a SchedulerQuiescence>,
+    pub(super) discoveries: &'a mut RetainedChoiceDiscoveries,
+    pub(super) replay_target_present: bool,
+}
+
 /// Adds or resolves a network choice already proven at the initial scheduler boundary.
 ///
 /// # Errors
 ///
 /// Returns an attempt failure if discovery, default resolution, or bounded retention fails.
-// crucible-lint: allow rust-allow -- boundary helper threads immutable context and mutable driver accumulators explicitly.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn discover_or_resolve_initial_network_fault_choice(
     lifecycle: &mut (impl QemuModeledAttemptLifecycle + ?Sized),
     input: &CrucibleAttemptExecution,
-    configuration: &mut Configuration,
-    tracker: &NetworkFaultMarkerTracker,
-    resolved_branches: &mut Vec<crucible_engine::NetworkFaultCampaignBranch>,
-    frontier: VirtualTime,
-    quiescence: Option<&SchedulerQuiescence>,
-    discoveries: &mut RetainedChoiceDiscoveries,
-    replay_target_present: bool,
+    boundary: InitialNetworkFaultBoundary<'_>,
 ) -> Result<Vec<SchedulerEventLogEntry>, AttemptWorkerFailure<QemuFreshModeledDriverError>> {
-    let Some(selectable) = next_network_fault_selectable_with_tracker(
-        lifecycle,
-        input,
+    let InitialNetworkFaultBoundary {
         configuration,
         tracker,
-        &[],
         resolved_branches,
         frontier,
         quiescence,
+        discoveries,
+        replay_target_present,
+    } = boundary;
+    let Some(selectable) = next_network_fault_selectable_with_tracker(
+        lifecycle,
+        input,
+        NetworkFaultBoundaryObservation {
+            parent: configuration,
+            tracker,
+            new_entries: &[],
+            branches: resolved_branches,
+            frontier,
+            quiescence,
+        },
     )
     .map_err(AttemptWorkerFailure::Terminal)?
     else {
@@ -171,6 +185,16 @@ pub(super) fn append_new_network_fault_discovery(
     Ok(())
 }
 
+/// Post-quantum state and boot-mode context for network-fault choice discovery.
+pub(super) struct QuantumNetworkFaultBoundary<'a> {
+    pub(super) tracker: &'a NetworkFaultMarkerTracker,
+    pub(super) resolved_branches: &'a [crucible_engine::NetworkFaultCampaignBranch],
+    pub(super) outcome: &'a mut QuantumOutcome,
+    pub(super) was_parallel_boot: bool,
+    pub(super) discoveries: &'a RetainedChoiceDiscoveries,
+    pub(super) replay_target_present: bool,
+}
+
 /// Admits a post-quantum network choice only after the serial boot boundary.
 ///
 /// Returns a pending selectable when the attempt stop does not accept
@@ -181,27 +205,30 @@ pub(super) fn append_new_network_fault_discovery(
 ///
 /// Returns an attempt failure if the all-VM proof, boot boundary, or choice
 /// identity is invalid.
-// crucible-lint: allow rust-allow -- boundary helper threads immutable context and mutable driver accumulators explicitly.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn discover_quantum_network_fault_choice(
     lifecycle: &mut (impl QemuModeledAttemptLifecycle + ?Sized),
     input: &CrucibleAttemptExecution,
-    tracker: &NetworkFaultMarkerTracker,
-    resolved_branches: &[crucible_engine::NetworkFaultCampaignBranch],
-    outcome: &mut QuantumOutcome,
-    was_parallel_boot: bool,
-    discoveries: &RetainedChoiceDiscoveries,
-    replay_target_present: bool,
+    boundary: QuantumNetworkFaultBoundary<'_>,
 ) -> Result<Option<NetworkFaultSelectable>, AttemptWorkerFailure<QemuFreshModeledDriverError>> {
+    let QuantumNetworkFaultBoundary {
+        tracker,
+        resolved_branches,
+        outcome,
+        was_parallel_boot,
+        discoveries,
+        replay_target_present,
+    } = boundary;
     let Some(selectable) = next_network_fault_selectable_with_tracker(
         lifecycle,
         input,
-        &outcome.configuration,
-        tracker,
-        &outcome.event_log_entries,
-        resolved_branches,
-        outcome.frontier,
-        outcome.scheduler_quiescence.as_ref(),
+        NetworkFaultBoundaryObservation {
+            parent: &outcome.configuration,
+            tracker,
+            new_entries: &outcome.event_log_entries,
+            branches: resolved_branches,
+            frontier: outcome.frontier,
+            quiescence: outcome.scheduler_quiescence.as_ref(),
+        },
     )
     .map_err(AttemptWorkerFailure::Terminal)?
     else {
@@ -340,6 +367,16 @@ pub(super) fn next_network_fault_discovery(
     )
 }
 
+/// Observed boundary evidence evaluated when checking for a network-fault selectable.
+pub(super) struct NetworkFaultBoundaryObservation<'a> {
+    pub(super) parent: &'a Configuration,
+    pub(super) tracker: &'a NetworkFaultMarkerTracker,
+    pub(super) new_entries: &'a [SchedulerEventLogEntry],
+    pub(super) branches: &'a [crucible_engine::NetworkFaultCampaignBranch],
+    pub(super) frontier: VirtualTime,
+    pub(super) quiescence: Option<&'a SchedulerQuiescence>,
+}
+
 #[cfg(test)]
 pub(super) fn next_network_fault_discovery_with_tracker(
     lifecycle: &mut (impl QemuModeledAttemptLifecycle + ?Sized),
@@ -353,12 +390,14 @@ pub(super) fn next_network_fault_discovery_with_tracker(
     next_network_fault_selectable_with_tracker(
         lifecycle,
         input,
-        parent,
-        tracker,
-        new_entries,
-        input.signal_fault_replay().network_branches(),
-        frontier,
-        quiescence,
+        NetworkFaultBoundaryObservation {
+            parent,
+            tracker,
+            new_entries,
+            branches: input.signal_fault_replay().network_branches(),
+            frontier,
+            quiescence,
+        },
     )?
     .map(|selectable| {
         selectable
@@ -368,18 +407,19 @@ pub(super) fn next_network_fault_discovery_with_tracker(
     .transpose()
 }
 
-// crucible-lint: allow rust-allow -- boundary check evaluates explicit tracker, entry, branch, and quiescence inputs.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn next_network_fault_selectable_with_tracker(
     lifecycle: &mut (impl QemuModeledAttemptLifecycle + ?Sized),
     input: &CrucibleAttemptExecution,
-    parent: &Configuration,
-    tracker: &NetworkFaultMarkerTracker,
-    new_entries: &[SchedulerEventLogEntry],
-    branches: &[crucible_engine::NetworkFaultCampaignBranch],
-    frontier: VirtualTime,
-    quiescence: Option<&SchedulerQuiescence>,
+    observation: NetworkFaultBoundaryObservation<'_>,
 ) -> Result<Option<NetworkFaultSelectable>, QemuFreshModeledDriverError> {
+    let NetworkFaultBoundaryObservation {
+        parent,
+        tracker,
+        new_entries,
+        branches,
+        frontier,
+        quiescence,
+    } = observation;
     if input
         .scenario()
         .selectables()
@@ -675,18 +715,31 @@ pub(crate) fn classify_barrier_quiescence(
 }
 
 #[cfg(test)]
-// crucible-lint: allow rust-allow -- test helper preserves existing 8-argument signature.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct NetworkFaultBoundaryCheck<'a> {
+    pub(super) marker_sequence: u64,
+    pub(super) marker_at: VirtualTime,
+    pub(super) frontier: VirtualTime,
+    pub(super) quiescence: Option<&'a SchedulerQuiescence>,
+    pub(super) expected_nodes: &'a BTreeSet<NodeId>,
+    pub(super) pending_network_outputs: usize,
+    pub(super) retained: &'a [SchedulerEventLogEntry],
+    pub(super) new_entries: &'a [SchedulerEventLogEntry],
+}
+
+#[cfg(test)]
 pub(super) fn validate_network_fault_boundary(
-    marker_sequence: u64,
-    marker_at: VirtualTime,
-    frontier: VirtualTime,
-    quiescence: Option<&SchedulerQuiescence>,
-    expected_nodes: &BTreeSet<NodeId>,
-    pending_network_outputs: usize,
-    retained: &[SchedulerEventLogEntry],
-    new_entries: &[SchedulerEventLogEntry],
+    check: NetworkFaultBoundaryCheck<'_>,
 ) -> Result<(), QemuFreshModeledDriverError> {
+    let NetworkFaultBoundaryCheck {
+        marker_sequence,
+        marker_at,
+        frontier,
+        quiescence,
+        expected_nodes,
+        pending_network_outputs,
+        retained,
+        new_entries,
+    } = check;
     let latest_observable_or_resolved_seq = retained
         .iter()
         .chain(new_entries)

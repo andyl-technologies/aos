@@ -8,17 +8,17 @@ mod github;
 mod go;
 mod repology;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
 use aos_package_maintenance::DISCOVERY_SNAPSHOT_V1;
 use aos_package_maintenance::discovery::{
-    DiscoverySnapshotV1, ObservationCandidate, UpstreamObservationV1, select_unit,
+    DiscoverySnapshotV1, ObservationCandidate, UnitDiscovery, UpstreamObservationV1, select_unit,
 };
 use aos_package_maintenance::envelope::InventoryEnvelopeV1;
-use aos_package_maintenance::inventory::DiscoveryProvider;
+use aos_package_maintenance::inventory::{Component, DiscoveryProvider, UpdateUnit};
 use aos_package_maintenance::workflow::TaskStatus;
 use serde_json::Value;
 
@@ -46,6 +46,325 @@ pub(super) struct ScanOutcome {
     pub(super) repology_fallbacks: u64,
 }
 
+struct ScanOptions<'a> {
+    offline: bool,
+    token_env: &'a str,
+    repology_fallback: bool,
+    repology_limit: usize,
+}
+
+struct ScanContext<'a> {
+    store: &'a StateStore,
+    client: reqwest::Client,
+    offline: bool,
+    github_token: Option<String>,
+    repology_fallback: bool,
+    repology_limit: usize,
+    evaluated_at: u64,
+    observations: BTreeMap<String, UpstreamObservationV1>,
+    repology_by_project: BTreeMap<String, UpstreamObservationV1>,
+    repology_current_versions: BTreeMap<String, BTreeSet<String>>,
+    repology_requests: usize,
+    repology_fallbacks: u64,
+    last_repology_request: Option<tokio::time::Instant>,
+    fallback_limit_reported: bool,
+    warnings: Vec<String>,
+}
+
+impl<'a> ScanContext<'a> {
+    fn new(
+        envelope: &InventoryEnvelopeV1,
+        envelope_digest: Sha256Digest,
+        store: &'a StateStore,
+        options: ScanOptions<'_>,
+        evaluated_at: u64,
+    ) -> Result<Self> {
+        let cached = store.read_discovery()?;
+        let cached_matches = cached
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.inventory_envelope_digest == envelope_digest);
+        let observations = if cached_matches {
+            cached
+                .as_ref()
+                .map(|snapshot| snapshot.observations.clone())
+                .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+        let github_token = if options.offline {
+            None
+        } else {
+            read_optional_token(options.token_env)?
+        };
+        let repology_by_project = observations
+            .values()
+            .filter(|observation| observation.provider == "repology")
+            .map(|observation| (observation.project.clone(), observation.clone()))
+            .collect::<BTreeMap<_, _>>();
+        let repology_current_versions = repology_current_versions(envelope);
+        let client =
+            crate::http::same_origin_client(UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_REQUEST_TIMEOUT)?;
+
+        Ok(Self {
+            store,
+            client,
+            offline: options.offline,
+            github_token,
+            repology_fallback: options.repology_fallback,
+            repology_limit: options.repology_limit,
+            evaluated_at,
+            observations,
+            repology_by_project,
+            repology_current_versions,
+            repology_requests: 0,
+            repology_fallbacks: 0,
+            last_repology_request: None,
+            fallback_limit_reported: false,
+            warnings: Vec::new(),
+        })
+    }
+
+    async fn scan_unit(&mut self, unit: &UpdateUnit) -> Result<UnitDiscovery> {
+        let mut primary = BTreeMap::new();
+        for (component_id, component) in &unit.components {
+            if let Some(observation) = self
+                .observe_primary_component(unit.unit_id.as_str(), component_id.as_str(), component)
+                .await
+            {
+                primary.insert(component_id.to_string(), observation);
+            }
+
+            if !self.offline {
+                self.observe_repology_advisors(
+                    unit.unit_id.as_str(),
+                    component_id.as_str(),
+                    component,
+                )
+                .await?;
+            }
+
+            self.observe_repology_fallback(
+                unit.unit_id.as_str(),
+                unit.family.as_str(),
+                component_id.as_str(),
+                component,
+            )
+            .await?;
+        }
+
+        select_unit(
+            unit,
+            &primary,
+            self.evaluated_at,
+            OBSERVATION_MAX_AGE_SECONDS,
+        )
+    }
+
+    async fn observe_primary_component(
+        &mut self,
+        unit_id: &str,
+        component_id: &str,
+        component: &Component,
+    ) -> Option<UpstreamObservationV1> {
+        let key = observation_key(unit_id, component_id, "primary");
+        if self.offline {
+            return self.observations.get(&key).cloned();
+        }
+        if let Some(fresh) = self
+            .observations
+            .get(&key)
+            .filter(|observation| observation_is_fresh(observation, self.evaluated_at))
+            .cloned()
+        {
+            return Some(fresh);
+        }
+
+        match self
+            .fetch_primary_provider(unit_id, component_id, component)
+            .await
+        {
+            Ok(Some(observation)) => {
+                self.observations.insert(key, observation.clone());
+                Some(observation)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                self.warnings.push(format!(
+                    "{unit_id} {component_id} primary discovery failed: {error:#}"
+                ));
+                None
+            }
+        }
+    }
+
+    async fn fetch_primary_provider(
+        &mut self,
+        unit_id: &str,
+        component_id: &str,
+        component: &Component,
+    ) -> Result<Option<UpstreamObservationV1>> {
+        match &component.primary {
+            Some(DiscoveryProvider::GoReleases) => go_releases(
+                &self.client,
+                self.store,
+                &component.current.upstream_id,
+                self.evaluated_at,
+            )
+            .await
+            .map(Some),
+            Some(DiscoveryProvider::GithubReleases {
+                repository,
+                tag_prefix,
+            }) => github_releases(
+                &self.client,
+                self.store,
+                repository,
+                tag_prefix,
+                &component.current.upstream_id,
+                self.evaluated_at,
+                self.github_token.as_deref(),
+            )
+            .await
+            .map(Some),
+            Some(DiscoveryProvider::GithubTags {
+                repository,
+                tag_prefix,
+            }) => github_tags(
+                &self.client,
+                self.store,
+                repository,
+                tag_prefix,
+                &component.current.upstream_id,
+                self.evaluated_at,
+                self.github_token.as_deref(),
+            )
+            .await
+            .map(Some),
+            Some(DiscoveryProvider::Repology { .. }) => {
+                self.warnings.push(format!(
+                    "{unit_id} {component_id} declares advisory-only Repology as primary"
+                ));
+                Ok(None)
+            }
+            None => Ok(None),
+        }
+    }
+
+    async fn observe_repology_advisors(
+        &mut self,
+        unit_id: &str,
+        component_id: &str,
+        component: &Component,
+    ) -> Result<()> {
+        for (index, advisor) in component.advisors.iter().enumerate() {
+            let DiscoveryProvider::Repology { project } = advisor else {
+                continue;
+            };
+            let advisor_key = observation_key(unit_id, component_id, &format!("advisor-{index}"));
+            let observed = if let Some(observation) = self
+                .repology_by_project
+                .get(project)
+                .filter(|observation| observation_is_fresh(observation, self.evaluated_at))
+            {
+                Ok(observation.clone())
+            } else {
+                self.fetch_repology_project(project).await?
+            };
+            match observed {
+                Ok(observation) => {
+                    self.observations.insert(advisor_key, observation);
+                }
+                Err(error) => self.warnings.push(format!(
+                    "{unit_id} {component_id} Repology advisory failed: {error:#}"
+                )),
+            }
+        }
+        Ok(())
+    }
+
+    async fn observe_repology_fallback(
+        &mut self,
+        unit_id: &str,
+        family: &str,
+        component_id: &str,
+        component: &Component,
+    ) -> Result<()> {
+        let has_repology_advisor = component
+            .advisors
+            .iter()
+            .any(|advisor| matches!(advisor, DiscoveryProvider::Repology { .. }));
+        if self.offline || !self.repology_fallback || has_repology_advisor {
+            return Ok(());
+        }
+
+        let fallback_key = observation_key(unit_id, component_id, "fallback-repology");
+        let cached_fallback = self
+            .observations
+            .get(&fallback_key)
+            .filter(|observation| observation_is_fresh(observation, self.evaluated_at))
+            .cloned()
+            .or_else(|| {
+                self.repology_by_project
+                    .get(family)
+                    .filter(|observation| observation_is_fresh(observation, self.evaluated_at))
+                    .cloned()
+            });
+
+        let observed = if let Some(observation) = cached_fallback {
+            Some(observation)
+        } else if self.repology_requests < self.repology_limit {
+            self.repology_requests += 1;
+            match self.fetch_repology_project(family).await? {
+                Ok(observation) => Some(observation),
+                Err(error) => {
+                    self.warnings.push(format!(
+                        "{unit_id} {component_id} Repology fallback failed: {error:#}"
+                    ));
+                    None
+                }
+            }
+        } else {
+            if !self.fallback_limit_reported {
+                self.warnings.push(format!(
+                    "Repology fallback stopped after {} uncached requests",
+                    self.repology_limit
+                ));
+                self.fallback_limit_reported = true;
+            }
+            None
+        };
+
+        if let Some(observation) = observed {
+            self.repology_fallbacks += 1;
+            self.observations.insert(fallback_key, observation);
+        }
+        Ok(())
+    }
+
+    async fn fetch_repology_project(
+        &mut self,
+        project: &str,
+    ) -> Result<Result<UpstreamObservationV1>> {
+        let relevant_versions = self
+            .repology_current_versions
+            .get(project)
+            .ok_or_else(|| anyhow::anyhow!("Repology project lacks current-version context"))?;
+        let result = paced_repology(
+            &self.client,
+            self.store,
+            project,
+            relevant_versions,
+            &mut self.last_repology_request,
+        )
+        .await;
+        if let Ok(observation) = &result {
+            self.repology_by_project
+                .insert(project.to_string(), observation.clone());
+        }
+        Ok(result)
+    }
+}
+
 /// Evaluates every declared direct provider and records bounded observations.
 pub(super) async fn scan(
     envelope: &InventoryEnvelopeV1,
@@ -64,36 +383,18 @@ pub(super) async fn scan(
         aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1,
         envelope,
     )?;
-    let cached = store.read_discovery()?;
-    let cached_matches = cached
-        .as_ref()
-        .is_some_and(|snapshot| snapshot.inventory_envelope_digest == envelope_digest);
-    let mut observations = if cached_matches {
-        cached
-            .as_ref()
-            .map(|snapshot| snapshot.observations.clone())
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
-    let mut warnings = Vec::new();
-    let github_token = if offline {
-        None
-    } else {
-        read_optional_token(token_env)?
-    };
-    let mut repology_by_project = observations
-        .values()
-        .filter(|observation| observation.provider == "repology")
-        .map(|observation| (observation.project.clone(), observation.clone()))
-        .collect::<BTreeMap<_, _>>();
-    let repology_current_versions = repology_current_versions(envelope);
-    let mut repology_requests = 0_usize;
-    let mut repology_fallbacks = 0_u64;
-    let mut last_repology_request = None;
-    let mut fallback_limit_reported = false;
-    let client =
-        crate::http::same_origin_client(UPSTREAM_CONNECT_TIMEOUT, UPSTREAM_REQUEST_TIMEOUT)?;
+    let mut ctx = ScanContext::new(
+        envelope,
+        envelope_digest,
+        store,
+        ScanOptions {
+            offline,
+            token_env,
+            repology_fallback,
+            repology_limit,
+        },
+        evaluated_at,
+    )?;
 
     let mut units = Vec::with_capacity(envelope.inventory.units.len());
     let total_units = u64::try_from(envelope.inventory.units.len()).unwrap_or(u64::MAX);
@@ -110,222 +411,7 @@ pub(super) async fn scan(
     )?;
 
     for (unit_index, unit) in envelope.inventory.units.iter().enumerate() {
-        let mut primary = BTreeMap::new();
-        for (component_id, component) in &unit.components {
-            let key = observation_key(unit.unit_id.as_str(), component_id.as_str(), "primary");
-            let fresh_primary = observations
-                .get(&key)
-                .filter(|observation| observation_is_fresh(observation, evaluated_at))
-                .cloned();
-            let observation = if offline {
-                observations.get(&key).cloned()
-            } else if fresh_primary.is_some() {
-                fresh_primary
-            } else {
-                match &component.primary {
-                    Some(DiscoveryProvider::GoReleases) => match go_releases(
-                        &client,
-                        store,
-                        &component.current.upstream_id,
-                        evaluated_at,
-                    )
-                    .await
-                    {
-                        Ok(observation) => {
-                            observations.insert(key.clone(), observation.clone());
-                            Some(observation)
-                        }
-                        Err(error) => {
-                            warnings.push(format!(
-                                "{} {} primary discovery failed: {error:#}",
-                                unit.unit_id, component_id
-                            ));
-                            None
-                        }
-                    },
-                    Some(DiscoveryProvider::GithubReleases {
-                        repository,
-                        tag_prefix,
-                    }) => match github_releases(
-                        &client,
-                        store,
-                        repository,
-                        tag_prefix,
-                        &component.current.upstream_id,
-                        evaluated_at,
-                        github_token.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(observation) => {
-                            observations.insert(key.clone(), observation.clone());
-                            Some(observation)
-                        }
-                        Err(error) => {
-                            warnings.push(format!(
-                                "{} {} primary discovery failed: {error:#}",
-                                unit.unit_id, component_id
-                            ));
-                            None
-                        }
-                    },
-                    Some(DiscoveryProvider::GithubTags {
-                        repository,
-                        tag_prefix,
-                    }) => match github_tags(
-                        &client,
-                        store,
-                        repository,
-                        tag_prefix,
-                        &component.current.upstream_id,
-                        evaluated_at,
-                        github_token.as_deref(),
-                    )
-                    .await
-                    {
-                        Ok(observation) => {
-                            observations.insert(key.clone(), observation.clone());
-                            Some(observation)
-                        }
-                        Err(error) => {
-                            warnings.push(format!(
-                                "{} {} primary discovery failed: {error:#}",
-                                unit.unit_id, component_id
-                            ));
-                            None
-                        }
-                    },
-                    Some(DiscoveryProvider::Repology { .. }) => {
-                        warnings.push(format!(
-                            "{} {} declares advisory-only Repology as primary",
-                            unit.unit_id, component_id
-                        ));
-                        None
-                    }
-                    None => None,
-                }
-            };
-            if let Some(observation) = observation {
-                primary.insert(component_id.to_string(), observation);
-            }
-
-            if !offline {
-                for (index, advisor) in component.advisors.iter().enumerate() {
-                    if let DiscoveryProvider::Repology { project } = advisor {
-                        let advisor_key = observation_key(
-                            unit.unit_id.as_str(),
-                            component_id.as_str(),
-                            &format!("advisor-{index}"),
-                        );
-                        let observed = if let Some(observation) = repology_by_project
-                            .get(project)
-                            .filter(|observation| observation_is_fresh(observation, evaluated_at))
-                        {
-                            Ok(observation.clone())
-                        } else {
-                            let relevant_versions =
-                                repology_current_versions.get(project).ok_or_else(|| {
-                                    anyhow::anyhow!(
-                                        "Repology project lacks current-version context"
-                                    )
-                                })?;
-                            let result = paced_repology(
-                                &client,
-                                store,
-                                project,
-                                relevant_versions,
-                                &mut last_repology_request,
-                            )
-                            .await;
-                            if let Ok(observation) = &result {
-                                repology_by_project.insert(project.clone(), observation.clone());
-                            }
-                            result
-                        };
-                        match observed {
-                            Ok(observation) => {
-                                observations.insert(advisor_key, observation);
-                            }
-                            Err(error) => warnings.push(format!(
-                                "{} {} Repology advisory failed: {error:#}",
-                                unit.unit_id, component_id
-                            )),
-                        }
-                    }
-                }
-            }
-
-            let has_repology_advisor = component
-                .advisors
-                .iter()
-                .any(|advisor| matches!(advisor, DiscoveryProvider::Repology { .. }));
-            if !offline && repology_fallback && !has_repology_advisor {
-                let project = unit.family.as_str();
-                let fallback_key = observation_key(
-                    unit.unit_id.as_str(),
-                    component_id.as_str(),
-                    "fallback-repology",
-                );
-                let cached_fallback = observations
-                    .get(&fallback_key)
-                    .filter(|observation| observation_is_fresh(observation, evaluated_at))
-                    .cloned()
-                    .or_else(|| {
-                        repology_by_project
-                            .get(project)
-                            .filter(|observation| observation_is_fresh(observation, evaluated_at))
-                            .cloned()
-                    });
-                let observed = if let Some(observation) = cached_fallback {
-                    Some(observation)
-                } else if repology_requests < repology_limit {
-                    repology_requests += 1;
-                    let relevant_versions =
-                        repology_current_versions.get(project).ok_or_else(|| {
-                            anyhow::anyhow!("Repology project lacks current-version context")
-                        })?;
-                    match paced_repology(
-                        &client,
-                        store,
-                        project,
-                        relevant_versions,
-                        &mut last_repology_request,
-                    )
-                    .await
-                    {
-                        Ok(observation) => {
-                            repology_by_project.insert(project.to_string(), observation.clone());
-                            Some(observation)
-                        }
-                        Err(error) => {
-                            warnings.push(format!(
-                                "{} {} Repology fallback failed: {error:#}",
-                                unit.unit_id, component_id
-                            ));
-                            None
-                        }
-                    }
-                } else {
-                    if !fallback_limit_reported {
-                        warnings.push(format!(
-                            "Repology fallback stopped after {repology_limit} uncached requests"
-                        ));
-                        fallback_limit_reported = true;
-                    }
-                    None
-                };
-                if let Some(observation) = observed {
-                    repology_fallbacks += 1;
-                    observations.insert(fallback_key, observation);
-                }
-            }
-        }
-        units.push(select_unit(
-            unit,
-            &primary,
-            evaluated_at,
-            OBSERVATION_MAX_AGE_SECONDS,
-        )?);
+        units.push(ctx.scan_unit(unit).await?);
         if (unit_index + 1) % 25 == 0 || unit_index + 1 == envelope.inventory.units.len() {
             stream.emit(
                 "discovery",
@@ -355,7 +441,7 @@ pub(super) async fn scan(
     let mut snapshot = DiscoverySnapshotV1 {
         schema: DISCOVERY_SNAPSHOT_V1.to_string(),
         inventory_envelope_digest: envelope_digest,
-        observations,
+        observations: ctx.observations,
         units,
         evaluated_at_unix: evaluated_at,
     };
@@ -364,11 +450,11 @@ pub(super) async fn scan(
     snapshot.validate()?;
     Ok(ScanOutcome {
         snapshot,
-        warnings,
+        warnings: ctx.warnings,
         advisory_newer: advisory.newer,
         advisory_vulnerable: advisory.vulnerable,
         advisory_license_change: advisory.license_change,
-        repology_fallbacks,
+        repology_fallbacks: ctx.repology_fallbacks,
     })
 }
 

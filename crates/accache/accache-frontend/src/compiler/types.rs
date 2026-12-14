@@ -1,3 +1,5 @@
+//! Language classification, color-mode settings, and top-level parse outcomes.
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,8 +16,6 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
-//! Language classification, color-mode settings, and top-level parse outcomes.
-
 use std::path::Path;
 
 /// Possible results of parsing compiler arguments.
@@ -29,22 +29,36 @@ pub enum CompilerArguments<T> {
     NotCompilation,
 }
 
-macro_rules! cannot_cache {
-    ($why:expr) => {
-        return CompilerArguments::CannotCache($why, None)
-    };
-    ($why:expr, $extra_info:expr) => {
-        return CompilerArguments::CannotCache($why, Some($extra_info))
-    };
+/// Early exit produced while parsing compiler arguments.
+pub(crate) enum ParseStop {
+    NotCompilation,
+    CannotCache(&'static str, Option<String>),
 }
 
-macro_rules! try_or_cannot_cache {
-    ($arg:expr, $why:expr) => {{
-        match $arg {
-            Ok(arg) => arg,
-            Err(e) => cannot_cache!($why, e.to_string()),
+impl ParseStop {
+    pub(crate) fn cannot_cache(reason: &'static str) -> Self {
+        Self::CannotCache(reason, None)
+    }
+
+    pub(crate) fn cannot_cache_with(reason: &'static str, detail: String) -> Self {
+        Self::CannotCache(reason, Some(detail))
+    }
+
+    pub(crate) fn into_compiler_arguments<T>(self) -> CompilerArguments<T> {
+        match self {
+            Self::NotCompilation => CompilerArguments::NotCompilation,
+            Self::CannotCache(reason, detail) => CompilerArguments::CannotCache(reason, detail),
         }
-    }};
+    }
+}
+
+impl<T> CompilerArguments<T> {
+    pub(crate) fn from_parse_result(result: Result<T, ParseStop>) -> Self {
+        match result {
+            Ok(parsed) => Self::Ok(parsed),
+            Err(stop) => stop.into_compiler_arguments(),
+        }
+    }
 }
 
 /// Source language inferred from file extension or explicit compiler `-x` flags.
@@ -135,7 +149,7 @@ impl Language {
             Language::Cxx => Some("c++"),
             Language::CxxHeader => Some("c++-header"),
             Language::CxxPreprocessed => Some("c++-cpp-output"),
-            Language::Rust => None, // Let the compiler decide
+            Language::Rust => None,          // Let the compiler decide
             Language::GenericHeader => None, // Let the compiler decide
             Language::CxxModule => Some("c++-module"),
         }

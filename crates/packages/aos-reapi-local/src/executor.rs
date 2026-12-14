@@ -110,14 +110,7 @@ pub async fn execute_action(
         ));
     }
 
-    let exec_temp = tempfile::tempdir_in(store.root().join("tmp"))?;
-    let exec_root = fs::canonicalize(exec_temp.path())?;
-
-    materialize_directory(store, input_root_digest, &exec_root, &exec_root)?;
-
     let work_rel = validate_relative_path(&command.working_directory)?;
-    let work_dir = create_dir_all_contained(&exec_root, &exec_root, &work_rel)?;
-
     let mut declared_outputs = BTreeSet::new();
     for path in command
         .output_paths
@@ -131,16 +124,13 @@ pub async fn execute_action(
         }
     }
 
-    // REAPI requires workers to pre-create parent directories for declared outputs.
-    // Walk component-by-component without following symlinks so a symlinked input
-    // directory cannot redirect mkdir outside `exec_root`.
-    for rel in &declared_outputs {
-        if let Some(parent) = rel.parent()
-            && !parent.as_os_str().is_empty()
-        {
-            create_dir_all_contained(&exec_root, &work_dir, parent)?;
-        }
-    }
+    let stage_store = store.clone();
+    let stage_input_root = input_root_digest.clone();
+    let (exec_temp, work_dir, declared_outputs) = tokio::task::spawn_blocking(move || {
+        stage_action_workspace(&stage_store, &stage_input_root, &work_rel, declared_outputs)
+    })
+    .await
+    .map_err(|err| ExecError::Io(std::io::Error::other(err)))??;
 
     let program = resolve_program(&work_dir, &command.arguments[0]);
     let mut child_cmd = TokioCommand::new(&program);
@@ -179,14 +169,69 @@ pub async fn execute_action(
     };
 
     let exit_code = output.status.code().unwrap_or(1);
-    let stdout_digest = store.put_blob_unverified(&output.stdout)?;
-    let stderr_digest = store.put_blob_unverified(&output.stderr)?;
+    let capture_store = store.clone();
+    let capture_work_dir = work_dir.clone();
+    let action_result = tokio::task::spawn_blocking(move || {
+        // Keep the execution temp directory alive until blocking capture completes,
+        // and clean it up on the blocking pool rather than the async runtime.
+        let _exec_temp = exec_temp;
+        capture_action_outputs(
+            &capture_store,
+            &capture_work_dir,
+            &declared_outputs,
+            &output.stdout,
+            &output.stderr,
+            exit_code,
+        )
+    })
+    .await
+    .map_err(|err| ExecError::Io(std::io::Error::other(err)))??;
+
+    Ok(action_result)
+}
+
+fn stage_action_workspace(
+    store: &LocalStore,
+    input_root_digest: &Digest,
+    work_rel: &Path,
+    declared_outputs: BTreeSet<PathBuf>,
+) -> Result<(tempfile::TempDir, PathBuf, BTreeSet<PathBuf>), ExecError> {
+    let exec_temp = tempfile::tempdir_in(store.root().join("tmp"))?;
+    let exec_root = fs::canonicalize(exec_temp.path())?;
+
+    materialize_directory(store, input_root_digest, &exec_root, &exec_root)?;
+    let work_dir = create_dir_all_contained(&exec_root, &exec_root, work_rel)?;
+
+    // REAPI requires workers to pre-create parent directories for declared outputs.
+    // Walk component-by-component without following symlinks so a symlinked input
+    // directory cannot redirect mkdir outside `exec_root`.
+    for rel in &declared_outputs {
+        if let Some(parent) = rel.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            create_dir_all_contained(&exec_root, &work_dir, parent)?;
+        }
+    }
+
+    Ok((exec_temp, work_dir, declared_outputs))
+}
+
+fn capture_action_outputs(
+    store: &LocalStore,
+    work_dir: &Path,
+    declared_outputs: &BTreeSet<PathBuf>,
+    stdout: &[u8],
+    stderr: &[u8],
+    exit_code: i32,
+) -> Result<ActionResult, ExecError> {
+    let stdout_digest = store.put_blob_unverified(stdout)?;
+    let stderr_digest = store.put_blob_unverified(stderr)?;
 
     let mut output_files = Vec::new();
     let mut output_directories = Vec::new();
     let mut output_symlinks = Vec::new();
 
-    for rel in &declared_outputs {
+    for rel in declared_outputs {
         let full = work_dir.join(rel);
         let rel_str = rel.to_string_lossy().into_owned();
         let meta = match fs::symlink_metadata(&full) {
@@ -217,8 +262,7 @@ pub async fn execute_action(
                 root_directory_digest: Some(root_digest),
             });
         } else if file_type.is_file() {
-            let bytes = fs::read(&full)?;
-            let digest = store.put_blob_unverified(&bytes)?;
+            let digest = store.put_blob_from_file(&full)?;
             let is_executable = (meta.mode() & 0o111) != 0;
             output_files.push(OutputFile {
                 path: rel_str,
@@ -345,10 +389,9 @@ fn materialize_directory(
     }
 
     for file in &dir.files {
-        let file_digest = file
-            .digest
-            .as_ref()
-            .ok_or_else(|| ExecError::InvalidInput(format!("FileNode {:?} missing digest", file.name)))?;
+        let file_digest = file.digest.as_ref().ok_or_else(|| {
+            ExecError::InvalidInput(format!("FileNode {:?} missing digest", file.name))
+        })?;
         let bytes = store
             .get_blob(file_digest)?
             .ok_or_else(|| ExecError::MissingBlob(file_digest.hash.clone()))?;
@@ -370,10 +413,9 @@ fn materialize_directory(
     }
 
     for sub in &dir.directories {
-        let sub_digest = sub
-            .digest
-            .as_ref()
-            .ok_or_else(|| ExecError::InvalidInput(format!("DirectoryNode {:?} missing digest", sub.name)))?;
+        let sub_digest = sub.digest.as_ref().ok_or_else(|| {
+            ExecError::InvalidInput(format!("DirectoryNode {:?} missing digest", sub.name))
+        })?;
         let sub_dir = canonical_target.join(&sub.name);
         fs::create_dir(&sub_dir)?;
         materialize_directory(store, sub_digest, exec_root, &sub_dir)?;
@@ -415,8 +457,7 @@ fn capture_directory_tree(
             children.push(child_dir);
             children.append(&mut grandchildren);
         } else if file_type.is_file() {
-            let bytes = fs::read(&path)?;
-            let digest = store.put_blob_unverified(&bytes)?;
+            let digest = store.put_blob_from_file(&path)?;
             let is_executable = (meta.mode() & 0o111) != 0;
             files.push(FileNode {
                 name,

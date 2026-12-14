@@ -31,17 +31,22 @@ where
     let (boundary, breakpoint_firing) = match save_plan.at {
         SaveAtArg::Quiescence => {
             let predicate = crucible_engine::Predicate::quiescent();
-            let (boundary, breakpoint_id) = run_save_predicate_to_boundary(
-                client,
-                created.session,
-                BreakpointSpec::suspend_once(predicate.clone()),
-                &mut command_id,
-                &mut acknowledged_commands,
-                &mut state_updates,
-                "paused remote quiescence save boundary",
-                false,
-            )
-            .await?;
+            let (boundary, breakpoint_id) = {
+                let mut trace = ControlCommandTrace {
+                    command_id: &mut command_id,
+                    acknowledged_commands: &mut acknowledged_commands,
+                    state_updates: &mut state_updates,
+                };
+                run_save_predicate_to_boundary(
+                    client,
+                    created.session,
+                    BreakpointSpec::suspend_once(predicate.clone()),
+                    &mut trace,
+                    "paused remote quiescence save boundary",
+                    false,
+                )
+                .await?
+            };
             let firings = query_save_breakpoint_firings(
                 client,
                 created.session,

@@ -16,7 +16,7 @@ use aos_fs::{AtomicWriteOptions, FileLock, write_atomic};
 use rustix::fs::{Mode, OFlags, open};
 
 use super::admin::PhysicalRepairAuthority;
-use super::directory::{create_dir_all_durable, fs_error_to_io, sync_directory};
+use super::directory::{create_dir_all_durable, fs_error_to_io};
 use super::{
     BackendCapabilities, BlobHandle, BlobInventoryFence, BlobInventoryRecord, BlobInventorySummary,
     BlobStoreAdmin, ByteRange, ContentId, ImmutableBlobBackend, PlannedDeleteDisposition,
@@ -109,7 +109,9 @@ impl LogicalQuotaStore {
     }
 
     fn load_or_recover_state(&self, reconcile_clean: bool) -> Result<QuotaState, StoreError> {
-        sync_directory(&self.state_root)?;
+        aos_fs::sync_directory(&self.state_root).map_err(|error| {
+            StoreError::from_fs_error("sync-directory", &self.state_root, error)
+        })?;
         let path = self.state_root.join(QUOTA_STATE_FILE);
         let state = match open(
             &path,
@@ -514,5 +516,6 @@ pub(super) fn mark_quota_state_dirty(root: &Path) -> Result<(), StoreError> {
             path: path.clone(),
             source,
         })?;
-    sync_directory(root)
+    aos_fs::sync_directory(root)
+        .map_err(|error| StoreError::from_fs_error("sync-directory", root, error))
 }

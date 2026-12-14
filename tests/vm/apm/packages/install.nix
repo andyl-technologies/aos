@@ -23,7 +23,7 @@
         BASIC_STORE="${installBasicTool}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_install.bash
+      + builtins.readFile ./_install/_basic.bash
       + "\nrun_install_basic\n";
   };
 
@@ -43,7 +43,7 @@
         WRAPPER_STORE="${installWithDepsTool}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_install.bash
+      + builtins.readFile ./_install/_with-deps.bash
       + "\nrun_install_with_deps\n";
   };
 
@@ -58,7 +58,7 @@
       ''
         ${fixtures.setupPreamble}
       ''
-      + builtins.readFile ./_install.bash
+      + builtins.readFile ./_install/_basic.bash
       + "\nrun_install_already_in_sysroot\n";
   };
 }

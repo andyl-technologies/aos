@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -28,6 +28,27 @@ use super::sign_share;
 use super::verify;
 use aos_release_coordinator::signer::ExternalSigner;
 
+struct FinalizeInputs {
+    plan_bytes: Vec<u8>,
+    plan: ReleasePlan,
+    plan_digest: Sha256Digest,
+    manifest_bytes: Vec<u8>,
+    manifest: ReleaseManifestV1,
+    journal: Vec<JournalEntry>,
+}
+
+struct SealedBundlePublish {
+    temporary: tempfile::TempDir,
+    sealed: PathBuf,
+    bundle: PathBuf,
+    parent: PathBuf,
+    output_path: PathBuf,
+    envelope_bytes: Vec<u8>,
+    finalized_journal: Vec<u8>,
+    trusted_keys: Vec<TrustedEd25519Key>,
+    install_into_signing_dir: bool,
+}
+
 /// Closes a payload tree, signs its manifest threshold, and advances Built to Finalized.
 pub(super) async fn run(
     args: &ReleaseFinalizeArgs,
@@ -35,31 +56,122 @@ pub(super) async fn run(
 ) -> Result<()> {
     require_utc(&args.recorded_at)?;
     let has_shares = !args.signature_shares.is_empty();
-    let install_into_signing_dir = if args.prepare_only {
-        if args.output.exists() {
+    let install_into_signing_dir = resolve_output_mode(args, has_shares).await?;
+    let mut inputs = load_finalize_inputs(args)?;
+    let requirement = release_evidence_policy(&inputs.plan)?.clone();
+
+    if args.prepare_only {
+        return run_prepare_only(args, inputs, &requirement, printer).await;
+    }
+
+    let trusted_keys = verify::load_trusted_keys(&args.signing_keys)?;
+    let identities = parse_identities(&args.verification_identities)?;
+    validate_release_keys(&requirement, &trusted_keys, &identities, has_shares)?;
+
+    let parent = args
+        .output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+    let (temporary, sealed, bundle) = stage_bundle_tree(
+        parent.clone(),
+        args.payload.clone(),
+        inputs.plan_bytes.clone(),
+        inputs.plan_digest,
+        inputs.manifest.clone(),
+    )
+    .await?;
+
+    let payload_digest = Sha256Digest::of_canonical(MANIFEST_DOMAIN, &inputs.manifest)?;
+    let signatures = collect_manifest_signatures(ManifestSignatureContext {
+        args,
+        plan: &inputs.plan,
+        plan_digest: inputs.plan_digest,
+        manifest_bytes: &inputs.manifest_bytes,
+        payload_digest,
+        requirement: &requirement,
+        trusted_keys: &trusted_keys,
+        identities: &identities,
+        has_shares,
+    })
+    .await?;
+
+    let signature_count = signatures.len();
+    let envelope = ManifestEnvelopeV1 {
+        schema_version: MANIFEST_ENVELOPE_V1.to_string(),
+        payload: inputs.manifest,
+        payload_digest,
+        signatures,
+    };
+    let envelope_bytes = canonical::to_vec(&envelope)?;
+    append_finalized_journal(
+        &mut inputs.journal,
+        inputs.plan_digest,
+        payload_digest,
+        &args.recorded_at,
+        &envelope,
+    )?;
+    let finalized_journal = encode_journal(&inputs.journal)?;
+
+    seal_and_publish_bundle(SealedBundlePublish {
+        temporary,
+        sealed,
+        bundle,
+        parent,
+        output_path: args.output.clone(),
+        envelope_bytes,
+        finalized_journal,
+        trusted_keys,
+        install_into_signing_dir,
+    })
+    .await?;
+
+    emit_finalization_result(
+        printer,
+        &inputs.plan.release_id,
+        payload_digest,
+        &args.output,
+        signature_count,
+    );
+    Ok(())
+}
+
+async fn resolve_output_mode(args: &ReleaseFinalizeArgs, has_shares: bool) -> Result<bool> {
+    let output_exists = tokio::fs::try_exists(&args.output).await?;
+    if args.prepare_only {
+        if output_exists {
             bail!(
                 "manifest signing request output already exists: {}",
                 args.output.display()
             );
         }
-        false
-    } else if args.output.exists() {
-        if has_shares && is_signing_only_dir(&args.output)? {
-            true
-        } else {
-            bail!(
-                "release finalization output already exists: {}",
-                args.output.display()
-            );
-        }
-    } else {
-        false
-    };
+        return Ok(false);
+    }
+    if !output_exists {
+        return Ok(false);
+    }
 
+    let output_dir = args.output.clone();
+    let signing_only = tokio::task::spawn_blocking(move || is_signing_only_dir(&output_dir))
+        .await
+        .context("joining signing-directory check worker")??;
+    if has_shares && signing_only {
+        Ok(true)
+    } else {
+        bail!(
+            "release finalization output already exists: {}",
+            args.output.display()
+        );
+    }
+}
+
+fn load_finalize_inputs(args: &ReleaseFinalizeArgs) -> Result<FinalizeInputs> {
     let plan_bytes = read_canonical(&args.plan, "release plan")?;
     let plan: ReleasePlan = canonical::from_slice(&plan_bytes, "release plan")?;
     plan.validate()?;
     let plan_digest = Sha256Digest::of_bytes(&plan_bytes);
+
     let manifest_bytes = read_canonical(&args.manifest_payload, "manifest payload")?;
     let manifest: ReleaseManifestV1 = canonical::from_slice(&manifest_bytes, "manifest payload")?;
     manifest.validate(&plan)?;
@@ -68,208 +180,282 @@ pub(super) async fn run(
     }
 
     let journal_bytes = capture::control_file(&args.journal, "release journal")?;
-    let mut journal = parse_journal(&journal_bytes)?;
+    let journal = parse_journal(&journal_bytes)?;
     if aos_release_format::verify::verify_journal(&journal)?.global != ReleaseState::Built
         || journal.last().map(|entry| entry.plan_digest) != Some(plan_digest)
     {
         bail!("release finalization requires the matching Built-state journal");
     }
 
-    let requirement = release_evidence_policy(&plan)?;
+    Ok(FinalizeInputs {
+        plan_bytes,
+        plan,
+        plan_digest,
+        manifest_bytes,
+        manifest,
+        journal,
+    })
+}
 
-    if args.prepare_only {
+async fn run_prepare_only(
+    args: &ReleaseFinalizeArgs,
+    inputs: FinalizeInputs,
+    requirement: &aos_release_format::signing::SignerRequirement,
+    printer: &aos_cli_ui::output::Printer,
+) -> Result<()> {
+    let payload_dir = args.payload.clone();
+    let output_path = args.output.clone();
+    let release_id = inputs.plan.release_id.clone();
+    let requirement = requirement.clone();
+
+    let request = tokio::task::spawn_blocking(move || -> Result<SigningRequestV1> {
         let staging = tempfile::Builder::new()
             .prefix(".aos-release-finalize-prepare-")
             .tempdir()?;
         let staged_bundle = staging.path().join("bundle");
-        let mut captured = capture::stage_payload_tree(&args.payload, &staged_bundle)?;
-        write_new(&staged_bundle.join("release-plan.json"), &plan_bytes)?;
+        let mut captured = capture::stage_payload_tree(&payload_dir, &staged_bundle)?;
+        crate::write_new_file_mode(
+            &staged_bundle.join("release-plan.json"),
+            &inputs.plan_bytes,
+            0o644,
+        )?;
+        captured.push(CapturedFile {
+            path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
+            size_bytes: u64::try_from(inputs.plan_bytes.len())?,
+            sha256: inputs.plan_digest,
+        });
+        require_manifest_closure(&inputs.manifest, &captured)?;
+
+        let request = SigningRequestV1::for_manifest(
+            &inputs.plan,
+            inputs.plan_digest,
+            &inputs.manifest_bytes,
+            &requirement,
+        )?;
+        sign_share::write_new_canonical(&output_path, &request, "manifest signing request")?;
+        Ok(request)
+    })
+    .await
+    .context("joining manifest signing request preparation worker")??;
+
+    let request_digest = request.digest()?;
+    if printer.json_if_active(&serde_json::json!({
+        "schema_version": "aos.release.signing-request-result/v1",
+        "release_id": release_id,
+        "artifact_kind": request.artifact_kind,
+        "request_digest": request_digest,
+        "payload_digest": request.payload_digest,
+        "threshold": request.threshold,
+        "eligible_key_ids": request.eligible_key_ids,
+        "output": args.output,
+    })) {
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Prepared manifest signing request for {release_id} ({} of {} signatures required) at {}",
+        request.threshold,
+        request.eligible_key_ids.len(),
+        args.output.display()
+    ));
+    Ok(())
+}
+
+async fn stage_bundle_tree(
+    parent: PathBuf,
+    payload_dir: PathBuf,
+    plan_bytes: Vec<u8>,
+    plan_digest: Sha256Digest,
+    manifest: ReleaseManifestV1,
+) -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+    tokio::fs::create_dir_all(&parent).await?;
+    tokio::task::spawn_blocking(move || -> Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+        let temporary = tempfile::Builder::new()
+            .prefix(".aos-release-finalize-")
+            .tempdir_in(&parent)?;
+        let sealed = temporary.path().join("sealed");
+        fs::create_dir(&sealed)?;
+        let bundle = sealed.join("bundle");
+        let mut captured = capture::stage_payload_tree(&payload_dir, &bundle)?;
+        crate::write_new_file_mode(&bundle.join("release-plan.json"), &plan_bytes, 0o644)?;
         captured.push(CapturedFile {
             path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
             size_bytes: u64::try_from(plan_bytes.len())?,
             sha256: plan_digest,
         });
         require_manifest_closure(&manifest, &captured)?;
+        Ok((temporary, sealed, bundle))
+    })
+    .await
+    .context("joining bundle staging worker")?
+}
 
-        let request =
-            SigningRequestV1::for_manifest(&plan, plan_digest, &manifest_bytes, requirement)?;
-        let request_digest = request.digest()?;
-        sign_share::write_new_canonical(&args.output, &request, "manifest signing request")?;
+struct ManifestSignatureContext<'a> {
+    args: &'a ReleaseFinalizeArgs,
+    plan: &'a ReleasePlan,
+    plan_digest: Sha256Digest,
+    manifest_bytes: &'a [u8],
+    payload_digest: Sha256Digest,
+    requirement: &'a aos_release_format::signing::SignerRequirement,
+    trusted_keys: &'a [TrustedEd25519Key],
+    identities: &'a BTreeMap<String, String>,
+    has_shares: bool,
+}
 
-        if printer.json_if_active(&serde_json::json!({
-            "schema_version": "aos.release.signing-request-result/v1",
-            "release_id": plan.release_id,
-            "artifact_kind": request.artifact_kind,
-            "request_digest": request_digest,
-            "payload_digest": request.payload_digest,
-            "threshold": request.threshold,
-            "eligible_key_ids": request.eligible_key_ids,
-            "output": args.output,
-        })) {
-            return Ok(());
-        }
-        printer.success(&format!(
-            "Prepared manifest signing request for {} ({} of {} signatures required) at {}",
-            plan.release_id,
-            request.threshold,
-            request.eligible_key_ids.len(),
-            args.output.display()
-        ));
-        return Ok(());
-    }
-
-    let trusted_keys = verify::load_trusted_keys(&args.signing_keys)?;
-    let identities = parse_identities(&args.verification_identities)?;
-    validate_release_keys(requirement, &trusted_keys, &identities, has_shares)?;
-
-    let parent = args
-        .output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let temporary = tempfile::Builder::new()
-        .prefix(".aos-release-finalize-")
-        .tempdir_in(parent)?;
-    let sealed = temporary.path().join("sealed");
-    fs::create_dir(&sealed)?;
-    let bundle = sealed.join("bundle");
-    let mut captured = capture::stage_payload_tree(&args.payload, &bundle)?;
-    write_new(&bundle.join("release-plan.json"), &plan_bytes)?;
-    captured.push(CapturedFile {
-        path: aos_release_format::artifact::BundlePath::parse("release-plan.json")?,
-        size_bytes: u64::try_from(plan_bytes.len())?,
-        sha256: plan_digest,
-    });
-    require_manifest_closure(&manifest, &captured)?;
-
-    let payload_digest = Sha256Digest::of_canonical(MANIFEST_DOMAIN, &manifest)?;
-    let signatures = if has_shares {
+async fn collect_manifest_signatures(
+    ctx: ManifestSignatureContext<'_>,
+) -> Result<Vec<ManifestSignature>> {
+    let ManifestSignatureContext {
+        args,
+        plan,
+        plan_digest,
+        manifest_bytes,
+        payload_digest,
+        requirement,
+        trusted_keys,
+        identities,
+        has_shares,
+    } = ctx;
+    if has_shares {
         let expected_request =
-            SigningRequestV1::for_manifest(&plan, plan_digest, &manifest_bytes, requirement)?;
+            SigningRequestV1::for_manifest(plan, plan_digest, manifest_bytes, requirement)?;
         let shares = args
             .signature_shares
             .iter()
             .map(|path| sign_share::read_canonical_share(path))
             .collect::<Result<Vec<_>>>()?;
-        aggregate_manifest_signatures(&expected_request, &shares, &trusted_keys, &identities)?
-    } else {
-        let external = ExternalSigner::resolve(
-            args.signer_executable.as_deref(),
-            args.signer_config.as_deref(),
-            Duration::from_secs(args.signer_timeout_seconds),
-        )?;
-        let mut signatures = Vec::with_capacity(trusted_keys.len());
-        let mut nonces = BTreeSet::new();
-        for key in &trusted_keys {
-            let nonce = fresh_nonce(&mut nonces)?;
-            let request = SigningRequest {
-                schema_version: SIGNING_REQUEST_DOMAIN.to_string(),
-                request_id: format!("manifest-{}", &nonce[..24]),
-                nonce,
-                registry: plan.registry.clone(),
-                release_id: plan.release_id.clone(),
-                plan_digest,
-                manifest_digest: Some(payload_digest),
-                role: SignerRole::ReleaseEvidence,
-                key_id: key.key_id.clone(),
-                provider_revision: requirement.provider_revision.clone(),
-                algorithm: aos_release_format::signing::SignatureAlgorithm::Ed25519,
-                operation: SigningOperation::SignPayload,
-                context: SigningContext::Payload {
-                    artifact_kind: "release-manifest".to_string(),
-                },
-                payload_digest,
-                approval_policy_digest: plan.restricted_operator_policy_digest,
-            };
-            let response = external
-                .sign_ed25519(
-                    &request,
-                    &manifest_bytes,
-                    key,
-                    identities
-                        .get(&key.key_id)
-                        .context("manifest signer lacks its pinned provider identity")?,
-                )
-                .await?;
-            signatures.push(ManifestSignature { request, response });
-        }
-        signatures
-    };
-
-    let signature_count = signatures.len();
-    let envelope = ManifestEnvelopeV1 {
-        schema_version: MANIFEST_ENVELOPE_V1.to_string(),
-        payload: manifest,
-        payload_digest,
-        signatures,
-    };
-    let envelope_bytes = canonical::to_vec(&envelope)?;
-    write_new(&bundle.join("release-manifest.json"), &envelope_bytes)?;
-
-    let captured_bundle = capture::bundle(&bundle)?;
-    aos_release_format::verify::verify_release(
-        &captured_bundle.plan_bytes,
-        &captured_bundle.manifest_bytes,
-        &captured_bundle.files,
-        &trusted_keys,
-    )?;
-    append_finalized_journal(
-        &mut journal,
-        plan_digest,
-        payload_digest,
-        &args.recorded_at,
-        &envelope,
-    )?;
-    let finalized_journal = encode_journal(&journal)?;
-    write_new(&sealed.join("release-journal.jsonl"), &finalized_journal)?;
-
-    File::open(&bundle)?.sync_all()?;
-    File::open(&sealed)?.sync_all()?;
-    if install_into_signing_dir {
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &bundle,
-            rustix::fs::CWD,
-            args.output.join("bundle"),
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            sealed.join("release-journal.jsonl"),
-            rustix::fs::CWD,
-            args.output.join("release-journal.jsonl"),
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
-        File::open(&args.output)?.sync_all()?;
-    } else {
-        rustix::fs::renameat_with(
-            rustix::fs::CWD,
-            &sealed,
-            rustix::fs::CWD,
-            &args.output,
-            rustix::fs::RenameFlags::NOREPLACE,
-        )?;
+        return aggregate_manifest_signatures(&expected_request, &shares, trusted_keys, identities);
     }
-    File::open(parent)?.sync_all()?;
 
+    let external = ExternalSigner::resolve(
+        args.signer_executable.as_deref(),
+        args.signer_config.as_deref(),
+        Duration::from_secs(args.signer_timeout_seconds),
+    )?;
+    let mut signatures = Vec::with_capacity(trusted_keys.len());
+    let mut nonces = BTreeSet::new();
+    for key in trusted_keys {
+        let nonce = fresh_nonce(&mut nonces)?;
+        let request = SigningRequest {
+            schema_version: SIGNING_REQUEST_DOMAIN.to_string(),
+            request_id: format!("manifest-{}", &nonce[..24]),
+            nonce,
+            registry: plan.registry.clone(),
+            release_id: plan.release_id.clone(),
+            plan_digest,
+            manifest_digest: Some(payload_digest),
+            role: SignerRole::ReleaseEvidence,
+            key_id: key.key_id.clone(),
+            provider_revision: requirement.provider_revision.clone(),
+            algorithm: aos_release_format::signing::SignatureAlgorithm::Ed25519,
+            operation: SigningOperation::SignPayload,
+            context: SigningContext::Payload {
+                artifact_kind: "release-manifest".to_string(),
+            },
+            payload_digest,
+            approval_policy_digest: plan.restricted_operator_policy_digest,
+        };
+        let response = external
+            .sign_ed25519(
+                &request,
+                manifest_bytes,
+                key,
+                identities
+                    .get(&key.key_id)
+                    .context("manifest signer lacks its pinned provider identity")?,
+            )
+            .await?;
+        signatures.push(ManifestSignature { request, response });
+    }
+    Ok(signatures)
+}
+
+async fn seal_and_publish_bundle(publish: SealedBundlePublish) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let SealedBundlePublish {
+            temporary: _temporary,
+            sealed,
+            bundle,
+            parent,
+            output_path,
+            envelope_bytes,
+            finalized_journal,
+            trusted_keys,
+            install_into_signing_dir,
+        } = publish;
+
+        crate::write_new_file_mode(
+            &bundle.join("release-manifest.json"),
+            &envelope_bytes,
+            0o644,
+        )?;
+        let captured_bundle = capture::bundle(&bundle)?;
+        aos_release_format::verify::verify_release(
+            &captured_bundle.plan_bytes,
+            &captured_bundle.manifest_bytes,
+            &captured_bundle.files,
+            &trusted_keys,
+        )?;
+        crate::write_new_file_mode(
+            &sealed.join("release-journal.jsonl"),
+            &finalized_journal,
+            0o644,
+        )?;
+
+        File::open(&bundle)?.sync_all()?;
+        File::open(&sealed)?.sync_all()?;
+        if install_into_signing_dir {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &bundle,
+                rustix::fs::CWD,
+                output_path.join("bundle"),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                sealed.join("release-journal.jsonl"),
+                rustix::fs::CWD,
+                output_path.join("release-journal.jsonl"),
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+            File::open(&output_path)?.sync_all()?;
+        } else {
+            rustix::fs::renameat_with(
+                rustix::fs::CWD,
+                &sealed,
+                rustix::fs::CWD,
+                &output_path,
+                rustix::fs::RenameFlags::NOREPLACE,
+            )?;
+        }
+        File::open(&parent)?.sync_all()?;
+        Ok(())
+    })
+    .await
+    .context("joining bundle sealing and publish worker")?
+}
+
+fn emit_finalization_result(
+    printer: &aos_cli_ui::output::Printer,
+    release_id: &str,
+    payload_digest: Sha256Digest,
+    output: &Path,
+    signature_count: usize,
+) {
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.finalization-result/v1",
-        "release_id": plan.release_id,
+        "release_id": release_id,
         "manifest_digest": payload_digest,
-        "bundle": args.output.join("bundle"),
-        "journal": args.output.join("release-journal.jsonl"),
+        "bundle": output.join("bundle"),
+        "journal": output.join("release-journal.jsonl"),
         "signatures": signature_count,
     })) {
-        return Ok(());
+        return;
     }
     printer.success(&format!(
-        "Finalized release {} with {} manifest signatures at {}",
-        plan.release_id,
-        signature_count,
-        args.output.display()
+        "Finalized release {release_id} with {signature_count} manifest signatures at {}",
+        output.display()
     ));
-    Ok(())
 }
 
 fn require_manifest_closure(manifest: &ReleaseManifestV1, files: &[CapturedFile]) -> Result<()> {
@@ -411,11 +597,6 @@ fn encode_journal(entries: &[JournalEntry]) -> Result<Vec<u8>> {
         bytes.push(b'\n');
     }
     Ok(bytes)
-}
-
-fn write_new(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_new(path, bytes, 0o644)
-        .with_context(|| format!("writing new release file {}", path.display()))
 }
 
 fn require_utc(value: &str) -> Result<()> {

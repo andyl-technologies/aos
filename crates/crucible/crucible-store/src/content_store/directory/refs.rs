@@ -1,8 +1,6 @@
 //! Durable filesystem-backed mutable references and shared directory durability helpers.
 
-use aos_fs::{
-    AtomicWriteOptions, FileLock, LockMode, sync_directory as fs_sync_directory, write_atomic,
-};
+use aos_fs::{AtomicWriteOptions, FileLock, LockMode, write_atomic};
 
 use super::*;
 
@@ -200,14 +198,6 @@ pub(super) fn open_pinned_object(
     Ok((Arc::new(file), logical_length))
 }
 
-pub(in crate::content_store) fn sync_directory(path: &Path) -> Result<(), StoreError> {
-    fs_sync_directory(path).map_err(|error| StoreError::Io {
-        operation: "sync-directory",
-        path: path.to_path_buf(),
-        source: fs_error_to_io(error),
-    })
-}
-
 pub(in crate::content_store) fn create_dir_all_durable(path: &Path) -> Result<(), StoreError> {
     let mut missing = Vec::new();
     let mut existing = path;
@@ -250,9 +240,11 @@ pub(in crate::content_store) fn create_dir_all_durable(path: &Path) -> Result<()
         source,
     })?;
     for directory in &missing {
-        sync_directory(directory)?;
+        aos_fs::sync_directory(directory)
+            .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
     }
-    sync_directory(existing)
+    aos_fs::sync_directory(existing)
+        .map_err(|error| StoreError::from_fs_error("sync-directory", existing, error))
 }
 
 pub(super) fn encode_digest(digest: [u8; 32]) -> String {

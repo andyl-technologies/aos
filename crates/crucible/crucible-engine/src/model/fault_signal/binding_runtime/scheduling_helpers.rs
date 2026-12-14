@@ -135,35 +135,37 @@ pub(super) fn recorded_effect_count(
     })
 }
 
-// crucible-lint: allow rust-allow -- membership scheduling preserves every binding, target, phase, effect, and mapping input.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct MembershipActionTemplate<'a> {
+    pub(super) binding: &'a FaultBinding,
+    pub(super) phases: &'a [FaultPhase],
+    pub(super) kind: BindingActionKind,
+    pub(super) effect: &'a Arc<EffectRequest>,
+    pub(super) mapping_output: &'a Arc<ResolvedMappingOutput>,
+    pub(super) mapped_digest: ContentHash,
+    pub(super) transition_sequence: u64,
+    pub(super) coordinate: FaultCoordinate,
+    pub(super) cause: &'a BindingActionCause,
+}
+
 pub(super) fn append_membership_actions(
-    binding: &FaultBinding,
+    template: &MembershipActionTemplate<'_>,
     target: &ResolvedFaultTarget,
-    phases: &[FaultPhase],
-    kind: BindingActionKind,
-    effect: &Arc<EffectRequest>,
-    mapping_output: &Arc<ResolvedMappingOutput>,
-    mapped_digest: ContentHash,
-    transition_sequence: u64,
-    coordinate: FaultCoordinate,
-    cause: &BindingActionCause,
     evaluation: &mut BindingEvaluation,
 ) {
     evaluation
         .actions
-        .extend(phases.iter().map(|phase| ResolvedBindingAction {
-            kind,
-            binding: binding.id().clone(),
+        .extend(template.phases.iter().map(|phase| ResolvedBindingAction {
+            kind: template.kind,
+            binding: template.binding.id().clone(),
             target: target.clone(),
             phase: *phase,
-            effect: effect.clone(),
-            mapping_output: mapping_output.clone(),
-            mapped_digest,
-            transition_sequence,
+            effect: template.effect.clone(),
+            mapping_output: template.mapping_output.clone(),
+            mapped_digest: template.mapped_digest,
+            transition_sequence: template.transition_sequence,
             opportunity: None,
-            coordinate,
-            cause: cause.clone(),
+            coordinate: template.coordinate,
+            cause: template.cause.clone(),
             expected_precondition: None,
         }));
 }

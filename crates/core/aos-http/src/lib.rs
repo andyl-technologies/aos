@@ -27,11 +27,19 @@
 //! - [`url`]: [`::url::Url`] origin normalization, base-URL validation, loopback
 //!   predicates, same-origin checks, bearer transport guards, and credential
 //!   redaction.
+//! - `test_server` (gated on `test` or the `test-support` feature): Reusable
+//!   loopback HTTP/1.1 test server fixtures (`TestHttpServer`,
+//!   `CapturedRequest`, `TestResponse`).
+
+#![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod body;
 pub mod client;
 pub mod retry;
 pub mod ssrf;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_server;
 pub mod url;
 
 /// Direct access to AOS TLS root store and `rustls` client configuration.

@@ -1,13 +1,12 @@
 ##! lzo — Low-latency lossless compression library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
 }: let
   version = "2.10";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lzo";
     smokeTest = lib.qualification.cCompileProbe {
@@ -35,11 +34,11 @@ in
       hash = "sha256-wPiSlDIIJm+bZUOzrjCPq2KExckOYnkxRG+0m0IhoHI=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    configureFlags = "--enable-shared --enable-static";
+    dontDisableStatic = true;
+    configureFlags = ["--enable-shared" "--enable-static"];
     doCheck = true;
 
     checks = {

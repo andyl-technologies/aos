@@ -83,18 +83,13 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 
 ## Local sandboxes
 
-<<<<<<< HEAD
-- [Local sandboxes](sandbox/README.md) gives the single-host sandbox design,
+- [Local sandboxes](sandbox/README.md) indexes the single-host sandbox design,
   its components, and the store mount model.
 - [Formal model](sandbox/formal-model.md) covers the Lean specification, its
   theorems and platform assumptions, and the conformance vectors.
 - [Terrane integration](sandbox/terrane-integration.md) covers native Terrane
   tree attachments, NAR-sanitized sandbox publication, atomic live refresh, and
   workspace seeding.
-=======
-- [Local sandboxes](sandbox/README.md) indexes the single-host sandbox design,
-  store mount model, and its Lean formal specification and conformance vectors.
->>>>>>> 744ec85f4f (docs: sync engineering workspace, package docs, build, and index pages)
 
 ## Terrane
 

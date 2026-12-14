@@ -156,10 +156,12 @@ pub(in super::super) fn apply_network_backpressure_transitions(
             queue,
             pending_outputs,
             &configuration.owner,
-            configuration.discipline,
-            parameters,
-            now,
-            None,
+            NetworkQueueRescheduleSpec {
+                discipline: configuration.discipline,
+                parameters,
+                now,
+                arriving: None,
+            },
         )?;
     }
     Ok(next_network_pause_wakeup(&state.backpressure, now))

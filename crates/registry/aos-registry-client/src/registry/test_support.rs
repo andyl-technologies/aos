@@ -59,19 +59,41 @@ pub fn make_registry_with_store(
     for (pkg_name, content) in toml_files {
         let first_letter = &pkg_name[..1];
         let dir = pkg_dir.join(first_letter);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(format!("{pkg_name}.toml")), content).unwrap();
+        if let Err(err) = fs::create_dir_all(&dir) {
+            panic!(
+                "failed to create fixture package dir {}: {err}",
+                dir.display()
+            );
+        }
+        let path = dir.join(format!("{pkg_name}.toml"));
+        if let Err(err) = fs::write(&path, content) {
+            panic!("failed to write fixture package {}: {err}", path.display());
+        }
     }
 
     for (ia, content) in store_records {
         let dir = reg_dir.join(store::STORE_DIR).join(&ia[..2]);
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join(ia), content).unwrap();
+        if let Err(err) = fs::create_dir_all(&dir) {
+            panic!(
+                "failed to create fixture store dir {}: {err}",
+                dir.display()
+            );
+        }
+        let path = dir.join(ia);
+        if let Err(err) = fs::write(&path, content) {
+            panic!(
+                "failed to write fixture store record {}: {err}",
+                path.display()
+            );
+        }
     }
 
     let config = registry_config(name, priority);
 
-    Registry::load(tmp.path(), &config, "x86_64-linux").unwrap()
+    match Registry::load(tmp.path(), &config, "x86_64-linux") {
+        Ok(registry) => registry,
+        Err(err) => panic!("failed to load fixture registry '{name}': {err:#}"),
+    }
 }
 
 /// Builds an enabled fixture registry configuration with the requested priority.

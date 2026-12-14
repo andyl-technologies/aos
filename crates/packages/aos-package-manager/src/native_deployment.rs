@@ -22,7 +22,6 @@ mod observer;
 mod profile;
 mod trust;
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -44,9 +43,7 @@ pub use bootstrap::{
 };
 pub use evaluate::{RetainedDeclarations, evaluate_input, retained_declarations};
 pub(crate) use evaluate::{os_requirements, validate_target_os, validated_declarations};
-pub(crate) use observer::{
-    configure_profile_observer, configure_profile_observer_projected,
-};
+pub(crate) use observer::{configure_profile_observer, configure_profile_observer_projected};
 pub(crate) use trust::{TrustedRoots, image_receipt_root};
 
 // Sibling submodules (`bootstrap`, `container`, `evaluate`) reuse these helpers.
@@ -209,6 +206,30 @@ impl EvaluationInputs {
     }
 }
 
+/// Reads a bounded regular file from `path` without following symlinks.
+///
+/// Opens `path` with `O_NOFOLLOW | O_NONBLOCK`, rejects non-regular files such
+/// as symlinks or FIFOs without TOCTOU races, and caps the read at `max_bytes`.
+///
+/// # Errors
+///
+/// Returns an error if `path` cannot be opened, is a symlink or non-regular
+/// file, exceeds `max_bytes`, or fails during reading.
+pub fn read_regular_bounded(path: &Path, max_bytes: usize) -> Result<Vec<u8>> {
+    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
+        match error {
+            aos_fs::FsError::NotRegularFile => {
+                anyhow::anyhow!("native document must be a bounded regular file")
+            }
+            aos_fs::FsError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("native document exceeds its byte bound")
+            }
+            other => anyhow::Error::new(other)
+                .context(format!("reading native document {}", path.display())),
+        }
+    })
+}
+
 /// Reads a bounded native document from `path`, verifying store immutability for `/nix/store` paths.
 ///
 /// # Errors
@@ -220,15 +241,5 @@ pub fn read_regular_document(path: &Path) -> Result<Vec<u8>> {
         let executable = crate::install::native::packaged_path("AOS_NIX_STORE")?;
         return read_immutable_document_in(path, &executable, &CancellationToken::default());
     }
-    let metadata = fs::symlink_metadata(path)?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= GRAPH_LIMITS.max_bytes as u64,
-        "native document must be a bounded regular file"
-    );
-    let bytes = fs::read(path)?;
-    ensure!(
-        bytes.len() <= GRAPH_LIMITS.max_bytes,
-        "native document exceeds its byte bound"
-    );
-    Ok(bytes)
+    read_regular_bounded(path, GRAPH_LIMITS.max_bytes)
 }

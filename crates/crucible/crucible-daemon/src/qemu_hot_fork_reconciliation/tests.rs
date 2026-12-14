@@ -99,13 +99,7 @@ fn typed_id(tag: &str, kind: &str, schema_version: u32, byte: u8) -> String {
 }
 
 fn encode_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut encoded = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
-    }
-    encoded
+    aos_core::digest::encode_hex(bytes)
 }
 
 fn observed(

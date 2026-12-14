@@ -130,17 +130,20 @@ where
     }
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn host_condition_is_true<O>(
+#[derive(Clone, Copy)]
+pub(in crate::trigger) struct HostConditionContext<'a> {
+    pub(in crate::trigger) white_box_policies: &'a BTreeMap<NodeId, WhiteBoxPolicy>,
+    pub(in crate::trigger) code_points: &'a BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
+    pub(in crate::trigger) mem_places: &'a BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
+    pub(in crate::trigger) scheduler_quiescence: Option<&'a SchedulerQuiescence>,
+}
+
+pub(in crate::trigger) fn host_condition_is_true<O>(
     prefix: &ConditionEventLogPrefix,
     condition: &Condition,
     oracle: &mut O,
     once_latches: &mut Vec<Condition>,
-    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
-    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
-    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
-    scheduler_quiescence: Option<&SchedulerQuiescence>,
+    context: HostConditionContext<'_>,
 ) -> bool
 where
     O: HostAssertionOracle + ?Sized,
@@ -152,25 +155,17 @@ where
         oracle,
         once_latches,
         &mut leaf_cache,
-        white_box_policies,
-        code_points,
-        mem_places,
-        scheduler_quiescence,
+        context,
     )
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn host_condition_is_true_with_cache<O>(
+pub(in crate::trigger) fn host_condition_is_true_with_cache<O>(
     prefix: &ConditionEventLogPrefix,
     condition: &Condition,
     oracle: &mut O,
     once_latches: &mut Vec<Condition>,
     leaf_cache: &mut HostConditionEvaluationCache,
-    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
-    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
-    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
-    scheduler_quiescence: Option<&SchedulerQuiescence>,
+    context: HostConditionContext<'_>,
 ) -> bool
 where
     O: HostAssertionOracle + ?Sized,
@@ -180,10 +175,10 @@ where
         oracle,
         once_latches,
         leaf_cache,
-        white_box_policies,
-        code_points,
-        mem_places,
-        scheduler_quiescence,
+        white_box_policies: context.white_box_policies,
+        code_points: context.code_points,
+        mem_places: context.mem_places,
+        scheduler_quiescence: context.scheduler_quiescence,
     };
     evaluate_condition(&mut evaluator, condition)
 }
@@ -217,18 +212,13 @@ pub(super) fn property_proximity_is_reportable(
     }
 }
 
-// crucible-lint: allow rust-allow -- local exception is documented at the allow site.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn host_condition_distance_to_satisfaction<O>(
+pub(in crate::trigger) fn host_condition_distance_to_satisfaction<O>(
     prefix: &ConditionEventLogPrefix,
     condition: &Condition,
     oracle: &mut O,
     once_latches: &[Condition],
     leaf_cache: &mut HostConditionEvaluationCache,
-    white_box_policies: &BTreeMap<NodeId, WhiteBoxPolicy>,
-    code_points: &BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
-    mem_places: &BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
-    scheduler_quiescence: Option<&SchedulerQuiescence>,
+    context: HostConditionContext<'_>,
 ) -> u128
 where
     O: HostAssertionOracle + ?Sized,
@@ -239,10 +229,10 @@ where
         oracle,
         once_latches: &mut local_once_latches,
         leaf_cache,
-        white_box_policies,
-        code_points,
-        mem_places,
-        scheduler_quiescence,
+        white_box_policies: context.white_box_policies,
+        code_points: context.code_points,
+        mem_places: context.mem_places,
+        scheduler_quiescence: context.scheduler_quiescence,
     };
     condition_distance_to_satisfaction(&mut evaluator, condition)
 }

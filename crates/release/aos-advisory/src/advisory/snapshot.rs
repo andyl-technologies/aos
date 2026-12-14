@@ -77,6 +77,11 @@ pub struct SnapshotFieldChange {
     pub updated: String,
 }
 
+/// Upper bound on `security/advisories/snapshot.json` files loaded into memory.
+const MAX_ADVISORY_SNAPSHOT_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on `security/advisories/exceptions.json` files loaded into memory.
+const MAX_ADVISORY_EXCEPTIONS_BYTES: usize = 4 * 1024 * 1024;
+
 /// Loads and validates `security/advisories/snapshot.json` from `repo`.
 ///
 /// # Errors
@@ -96,8 +101,11 @@ pub fn load_snapshot(repo: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
 /// unsupported schema, has a non-positive max age, has an empty RustSec
 /// revision, or has an invalid `generated_on` date.
 pub fn load_snapshot_from_path(path: &Path) -> Result<(AdvisorySnapshotFile, Vec<u8>)> {
-    let bytes =
-        fs::read(path).with_context(|| format!("reading advisory snapshot {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_ADVISORY_SNAPSHOT_BYTES),
+    )
+    .with_context(|| format!("reading advisory snapshot {}", path.display()))?;
     let snapshot: AdvisorySnapshotFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing advisory snapshot {}", path.display()))?;
     if snapshot.schema != SNAPSHOT_SCHEMA {
@@ -130,8 +138,11 @@ pub fn load_exceptions(repo: &Path) -> Result<AdvisoryExceptionsFile> {
 /// Returns an error if the file cannot be read or parsed or uses an
 /// unsupported schema identifier.
 pub fn load_exceptions_from_path(path: &Path) -> Result<AdvisoryExceptionsFile> {
-    let bytes = fs::read(path)
-        .with_context(|| format!("reading advisory exceptions {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_ADVISORY_EXCEPTIONS_BYTES),
+    )
+    .with_context(|| format!("reading advisory exceptions {}", path.display()))?;
     let file: AdvisoryExceptionsFile = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing advisory exceptions {}", path.display()))?;
     if file.schema != EXCEPTIONS_SCHEMA {
@@ -139,7 +150,6 @@ pub fn load_exceptions_from_path(path: &Path) -> Result<AdvisoryExceptionsFile> 
     }
     Ok(file)
 }
-
 
 pub(crate) fn is_lower_hex_sha1(value: &str) -> bool {
     aos_core::digest::is_lower_hex_len(value, 40)
@@ -292,7 +302,6 @@ pub fn refresh_snapshot(
     })
 }
 
-
 /// Normalized vulnerability finding parsed from an external OSV JSON report.
 pub struct OsvFinding {
     pub ecosystem: String,
@@ -435,6 +444,23 @@ pub fn parse_osv_report(bytes: &[u8]) -> Result<Vec<OsvFinding>> {
     bail!("unrecognized OSV report structure: expected top-level `results` or `vulnerabilities`");
 }
 
+/// Upper bound for external OSV JSON report files loaded into memory.
+pub(crate) const MAX_OSV_REPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Reads an external OSV report off the async runtime with a strict regular-file cap.
+pub(crate) async fn read_osv_report(path: &Path) -> Result<Vec<u8>> {
+    let owned = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular(
+            &owned,
+            aos_fs::RegularReadOptions::nofollow(MAX_OSV_REPORT_BYTES),
+        )
+        .with_context(|| format!("reading OSV report {}", owned.display()))
+    })
+    .await
+    .context("joining OSV report reader task")?
+}
+
 /// Atomically writes `bytes` to `destination` with `0o644` permissions, creating parent directories.
 ///
 /// # Errors
@@ -455,4 +481,3 @@ pub fn atomic_write_file(destination: &Path, bytes: &[u8]) -> Result<()> {
     .with_context(|| format!("persisting {}", destination.display()))?;
     Ok(())
 }
-

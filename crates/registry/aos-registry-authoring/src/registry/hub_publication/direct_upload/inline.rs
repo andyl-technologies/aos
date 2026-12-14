@@ -9,7 +9,6 @@
 //! staged lifecycle under its own operation identity.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Read as _;
 use std::os::fd::OwnedFd;
 use std::time::Duration;
 
@@ -106,16 +105,21 @@ async fn read_pointer(
     );
     let byte_size =
         u64::try_from(pointer.byte_size).context("publication direct object size is invalid")?;
+    let max_bytes = usize::try_from(byte_size)
+        .context("publication direct object size exceeds platform memory limit")?;
 
     let path = input.path.clone();
     let source_root = root.try_clone()?;
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let file = open_publication_object(&source_root, &path)?;
         // One byte past the declaration detects a grown file without reading it.
-        let mut bytes = Vec::new();
-        file.take(byte_size.saturating_add(1))
-            .read_to_end(&mut bytes)?;
-        Ok(bytes)
+        match aos_core::io::read_bounded(file, max_bytes) {
+            Ok(bytes) => Ok(bytes),
+            Err(aos_core::io::BoundedReadError::ExceedsLimit { .. }) => {
+                anyhow::bail!("publication pointer changed after its declaration")
+            }
+            Err(aos_core::io::BoundedReadError::Io(err)) => Err(err.into()),
+        }
     })
     .await
     .context("publication source worker failed")??;

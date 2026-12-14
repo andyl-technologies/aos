@@ -34,6 +34,7 @@
   # 29.7 requires Go 1.26.3. This is the newest daemon release compatible
   # with the self-hosted Go 1.26.0 toolchain.
   version = "29.6.2";
+  mkGoEnv = import ../build-support/_go-env.nix;
   runtimePath = builtins.concatStringsSep ":" (map (package: "${package}/bin:${package}/sbin") [
     e2fsprogs
     fuse-overlayfs
@@ -134,23 +135,18 @@ in
       }
       {
         name = "build";
-        script = ''
-          export GOPATH="$TMPDIR/go"
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export GOFLAGS="-trimpath -mod=vendor"
-          export GOPROXY=off
-          export CGO_ENABLED=1
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          export AUTO_GOPATH=1
-          export VERSION="${version}"
-          export DOCKER_GITCOMMIT="v${version}"
-          export DOCKER_BUILDTAGS="journald seccomp"
-          mkdir -p "$GOPATH" "$GOCACHE"
-          ./hack/make.sh dynbinary
-        '';
+        script =
+          mkGoEnv {
+            cgoEnabled = true;
+            goFlags = "-trimpath -mod=vendor";
+          }
+          + ''
+            export AUTO_GOPATH=1
+            export VERSION="${version}"
+            export DOCKER_GITCOMMIT="v${version}"
+            export DOCKER_BUILDTAGS="journald seccomp"
+            ./hack/make.sh dynbinary
+          '';
       }
       {
         name = "install";

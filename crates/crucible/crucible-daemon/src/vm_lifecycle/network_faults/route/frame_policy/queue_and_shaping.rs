@@ -2,29 +2,61 @@
 
 use super::*;
 
-// crucible-lint: allow rust-allow -- queue policy mutation keeps state, outputs, effects, action, opportunity, seed, and policy explicit.
-#[allow(clippy::too_many_arguments)]
+/// Mutable runtime accumulators updated while applying one network queue policy.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkQueuePolicyRuntime<'a> {
+    pub(in crate::vm_lifecycle::network_faults) state: &'a mut NetworkEffectRuntimeState,
+    pub(in crate::vm_lifecycle::network_faults) pending_outputs:
+        &'a mut Vec<crucible_engine::BackendNetworkOutput>,
+    pub(in crate::vm_lifecycle::network_faults) effects:
+        &'a mut crucible_engine::ResolvedNetworkFrameEffects,
+    pub(in crate::vm_lifecycle::network_faults) typed_response: &'a mut Option<FaultObjectId>,
+}
+
+/// Capacity, discipline, overflow, and shaping parameters for one queue policy.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkQueuePolicySpec<'a> {
+    pub(in crate::vm_lifecycle::network_faults) capacity_bytes: u64,
+    pub(in crate::vm_lifecycle::network_faults) capacity_frames: u64,
+    pub(in crate::vm_lifecycle::network_faults) discipline:
+        crucible_engine::model::NetworkQueueDiscipline,
+    pub(in crate::vm_lifecycle::network_faults) discipline_parameters: Option<&'a FaultObjectId>,
+    pub(in crate::vm_lifecycle::network_faults) overflow:
+        crucible_engine::model::NetworkQueueOverflow,
+    pub(in crate::vm_lifecycle::network_faults) overflow_response: Option<&'a FaultObjectId>,
+    pub(in crate::vm_lifecycle::network_faults) base_rate_bps: Option<u64>,
+    pub(in crate::vm_lifecycle::network_faults) service_curves: &'a [NetworkServiceCurveState],
+    pub(in crate::vm_lifecycle::network_faults) prerequisite_release: Option<u64>,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_queue_policy(
-    state: &mut NetworkEffectRuntimeState,
-    pending_outputs: &mut Vec<crucible_engine::BackendNetworkOutput>,
-    effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
-    action: &ResolvedBindingAction,
-    opportunity: &FaultOpportunity,
-    scenario_seed: ContentHash,
-    topology: &crucible_engine::model::WorldFaultTopology,
     payload: &[u8],
-    capacity_bytes: u64,
-    capacity_frames: u64,
-    discipline: crucible_engine::model::NetworkQueueDiscipline,
-    discipline_parameters: Option<&FaultObjectId>,
-    overflow: crucible_engine::model::NetworkQueueOverflow,
-    overflow_response: Option<&FaultObjectId>,
-    typed_response: &mut Option<FaultObjectId>,
-    base_rate_bps: Option<u64>,
-    service_curves: &[NetworkServiceCurveState],
-    prerequisite_release: Option<u64>,
-    resource_limits: FaultResourceLimits,
+    runtime: NetworkQueuePolicyRuntime<'_>,
+    context: FrameActionContext<'_>,
+    policy: NetworkQueuePolicySpec<'_>,
 ) -> Result<Option<u64>, SchedulerError> {
+    let NetworkQueuePolicyRuntime {
+        state,
+        pending_outputs,
+        effects,
+        typed_response,
+    } = runtime;
+    let FrameActionContext {
+        action,
+        opportunity,
+        scenario_seed,
+        topology,
+        resource_limits,
+    } = context;
+    let NetworkQueuePolicySpec {
+        capacity_bytes,
+        capacity_frames,
+        discipline,
+        discipline_parameters,
+        overflow,
+        overflow_response,
+        base_rate_bps,
+        service_curves,
+        prerequisite_release,
+    } = policy;
     let now = opportunity.coordinate().virtual_ticks;
     let payload_bytes = u64::try_from(payload.len()).map_err(|_error| {
         network_effect_application_error(action, "frame byte length exceeds queue width")
@@ -258,10 +290,12 @@ pub(in crate::vm_lifecycle::network_faults) fn apply_network_queue_policy(
         queue,
         pending_outputs,
         action,
-        discipline,
-        parameters,
-        now,
-        Some(opportunity.id()),
+        NetworkQueueRescheduleSpec {
+            discipline,
+            parameters,
+            now,
+            arriving: Some(opportunity.id()),
+        },
     )?
     .ok_or_else(|| {
         network_effect_application_error(action, "arriving queue reservation disappeared")
@@ -376,17 +410,28 @@ pub(in crate::vm_lifecycle::network_faults) fn retire_network_queue(
     Ok(())
 }
 
-// crucible-lint: allow rust-allow -- queue rescheduling preserves the queue, pending outputs, action, discipline, parameters, and time.
-#[allow(clippy::too_many_arguments)]
+/// Scheduling parameters and evaluation timestamp for rescheduling one queue.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkQueueRescheduleSpec<'a> {
+    pub(in crate::vm_lifecycle::network_faults) discipline:
+        crucible_engine::model::NetworkQueueDiscipline,
+    pub(in crate::vm_lifecycle::network_faults) parameters:
+        Option<&'a crucible_engine::model::NetworkPolicyQueueDiscipline>,
+    pub(in crate::vm_lifecycle::network_faults) now: u64,
+    pub(in crate::vm_lifecycle::network_faults) arriving: Option<ContentHash>,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn reschedule_network_queue(
     queue: &mut NetworkQueueState,
     pending_outputs: &mut [crucible_engine::BackendNetworkOutput],
     action: &impl NetworkEffectContext,
-    discipline: crucible_engine::model::NetworkQueueDiscipline,
-    parameters: Option<&crucible_engine::model::NetworkPolicyQueueDiscipline>,
-    now: u64,
-    arriving: Option<ContentHash>,
+    spec: NetworkQueueRescheduleSpec<'_>,
 ) -> Result<Option<u64>, SchedulerError> {
+    let NetworkQueueRescheduleSpec {
+        discipline,
+        parameters,
+        now,
+        arriving,
+    } = spec;
     let mut reservations = std::mem::take(&mut queue.reservations);
     let active_index = reservations
         .iter()
@@ -801,17 +846,26 @@ pub(in crate::vm_lifecycle::network_faults) fn latest_wakeup(
     }
 }
 
-// crucible-lint: allow rust-allow -- token-bucket mutation authenticates state, action, opportunity, payload size, rate, and burst capacity.
-#[allow(clippy::too_many_arguments)]
+/// Rate and burst capacities for one token-bucket shaper.
+#[derive(Clone, Copy)]
+pub(in crate::vm_lifecycle::network_faults) struct NetworkTokenBucketPolicy {
+    pub(in crate::vm_lifecycle::network_faults) rate_bps: u64,
+    pub(in crate::vm_lifecycle::network_faults) burst_bits: u64,
+    pub(in crate::vm_lifecycle::network_faults) initial_bits: u64,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_token_bucket(
     state: &mut NetworkEffectRuntimeState,
     action: &ResolvedBindingAction,
     opportunity: &FaultOpportunity,
     payload_bytes: usize,
-    rate_bps: u64,
-    burst_bits: u64,
-    initial_bits: u64,
+    policy: NetworkTokenBucketPolicy,
 ) -> Result<u64, SchedulerError> {
+    let NetworkTokenBucketPolicy {
+        rate_bps,
+        burst_bits,
+        initial_bits,
+    } = policy;
     let payload_bits = u64::try_from(payload_bytes)
         .ok()
         .and_then(|bytes| bytes.checked_mul(8))
@@ -884,20 +938,34 @@ pub(in crate::vm_lifecycle::network_faults) fn ceil_ratio_u128(
         .map(|value| value / denominator)
 }
 
-// crucible-lint: allow rust-allow -- burst-error mutation joins payload, effects, state, action, opportunity, seed, and burst policy.
-#[allow(clippy::too_many_arguments)]
+/// Transition probabilities and state-table reference for one burst-error model.
+pub(in crate::vm_lifecycle::network_faults) struct NetworkBurstErrorPolicy<'a> {
+    pub(in crate::vm_lifecycle::network_faults) good_to_bad:
+        crucible_engine::model::ProbabilityMillionths,
+    pub(in crate::vm_lifecycle::network_faults) bad_to_good:
+        crucible_engine::model::ProbabilityMillionths,
+    pub(in crate::vm_lifecycle::network_faults) parameters: &'a FaultObjectId,
+}
+
 pub(in crate::vm_lifecycle::network_faults) fn apply_network_burst_error(
     payload: &mut [u8],
     effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
     state: &mut NetworkEffectRuntimeState,
-    action: &ResolvedBindingAction,
-    opportunity: &FaultOpportunity,
-    scenario_seed: ContentHash,
-    topology: &crucible_engine::model::WorldFaultTopology,
-    good_to_bad: crucible_engine::model::ProbabilityMillionths,
-    bad_to_good: crucible_engine::model::ProbabilityMillionths,
-    parameters: &FaultObjectId,
+    context: FrameActionContext<'_>,
+    policy: NetworkBurstErrorPolicy<'_>,
 ) -> Result<(), SchedulerError> {
+    let FrameActionContext {
+        action,
+        opportunity,
+        scenario_seed,
+        topology,
+        ..
+    } = context;
+    let NetworkBurstErrorPolicy {
+        good_to_bad,
+        bad_to_good,
+        parameters,
+    } = policy;
     let declaration = topology
         .network_policy_artifact(parameters)
         .ok_or_else(|| {

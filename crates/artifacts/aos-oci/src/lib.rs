@@ -14,11 +14,15 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+extern crate self as aos_oci;
+
 pub mod archive;
 pub mod external_signing;
 pub mod layout;
 pub mod reference;
 pub mod registry;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 
 pub use archive::{
     PreparedLayout, prepare_layout, write_docker_archive, write_oci_archive, write_oci_layout,

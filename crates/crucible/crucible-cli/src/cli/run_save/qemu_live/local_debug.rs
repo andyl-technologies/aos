@@ -202,6 +202,51 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     };
 
     runtime.block_on(run_ephemeral_local_qemu_debug_async(
+        EphemeralLocalDebugRequest {
+            plan,
+            target,
+            node,
+            gdb_listen,
+            debug_authorization,
+            lifecycle,
+            host,
+            resources,
+        },
+        shutdown_signal,
+    ))
+}
+
+struct EphemeralLocalDebugRequest<'a> {
+    plan: &'a DebugInvocationPlan,
+    target: LocalDebugTarget,
+    node: crucible_engine::NodeId,
+    gdb_listen: std::net::SocketAddr,
+    debug_authorization: DebugAuthorizationPolicy,
+    lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
+    host: crucible_daemon::LinuxQemuAttemptHostConfig,
+    resources: crucible_campaign::AttemptResourceLimits,
+}
+
+struct EphemeralDebugVerbRequest<'a> {
+    daemon_url: &'a str,
+    backend_plan: &'a BackendSelectionPlan,
+    session: SessionRef,
+    node: &'a crucible_engine::NodeId,
+    gdb_listen: std::net::SocketAddr,
+    plan: &'a DebugInvocationPlan,
+    replay_quanta: u64,
+    replay_frontier_ticks: u64,
+    failure_context: Option<&'a ArtifactFailureContext>,
+}
+
+async fn run_ephemeral_local_qemu_debug_async<S>(
+    request: EphemeralLocalDebugRequest<'_>,
+    shutdown_signal: S,
+) -> Result<Vec<String>, CliError>
+where
+    S: std::future::Future<Output = Result<(), CliError>> + Send + 'static,
+{
+    let EphemeralLocalDebugRequest {
         plan,
         target,
         node,
@@ -210,25 +255,7 @@ pub(super) fn run_ephemeral_local_qemu_debug(
         lifecycle,
         host,
         resources,
-        shutdown_signal,
-    ))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_ephemeral_local_qemu_debug_async<S>(
-    plan: &DebugInvocationPlan,
-    target: LocalDebugTarget,
-    node: crucible_engine::NodeId,
-    gdb_listen: std::net::SocketAddr,
-    debug_authorization: DebugAuthorizationPolicy,
-    lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
-    host: crucible_daemon::LinuxQemuAttemptHostConfig,
-    resources: crucible_campaign::AttemptResourceLimits,
-    shutdown_signal: S,
-) -> Result<Vec<String>, CliError>
-where
-    S: std::future::Future<Output = Result<(), CliError>> + Send + 'static,
-{
+    } = request;
     // The ephemeral loopback server must admit session control (`control-attach`,
     // `goto`, `reverse-step`, `debug-attach`); `plan.read_only` is enforced by
     // `debug_authorization` (`Observe` + `Control` only, no `Mutate` / `Shell`).
@@ -333,15 +360,17 @@ where
     };
 
     let operation_result = execute_ephemeral_debug_verb(
-        &daemon_url,
-        &backend_plan,
-        session,
-        &node,
-        gdb_listen,
-        plan,
-        target.replay_quanta,
-        target.replay_frontier_ticks,
-        target.failure_context.as_ref(),
+        EphemeralDebugVerbRequest {
+            daemon_url: &daemon_url,
+            backend_plan: &backend_plan,
+            session,
+            node: &node,
+            gdb_listen,
+            plan,
+            replay_quanta: target.replay_quanta,
+            replay_frontier_ticks: target.replay_frontier_ticks,
+            failure_context: target.failure_context.as_ref(),
+        },
         shutdown_signal,
     )
     .await;
@@ -367,22 +396,24 @@ where
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn execute_ephemeral_debug_verb<S>(
-    daemon_url: &str,
-    backend_plan: &BackendSelectionPlan,
-    session: SessionRef,
-    node: &crucible_engine::NodeId,
-    gdb_listen: std::net::SocketAddr,
-    plan: &DebugInvocationPlan,
-    replay_quanta: u64,
-    replay_frontier_ticks: u64,
-    failure_context: Option<&ArtifactFailureContext>,
+    request: EphemeralDebugVerbRequest<'_>,
     shutdown_signal: S,
 ) -> Result<Vec<String>, CliError>
 where
     S: std::future::Future<Output = Result<(), CliError>> + Send + 'static,
 {
+    let EphemeralDebugVerbRequest {
+        daemon_url,
+        backend_plan,
+        session,
+        node,
+        gdb_listen,
+        plan,
+        replay_quanta,
+        replay_frontier_ticks,
+        failure_context,
+    } = request;
     let mut lines = vec![format!(
         "local-debug-session\tdaemon={daemon_url}\tsession={}:{}:{}\tnode={}",
         session.id.value,

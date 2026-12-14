@@ -1,8 +1,8 @@
 //! DAG-backed normalized signal artifact providers and bounded content caches.
 
 use super::sampling::{
-    MappedTraceEntry, evaluate_seeded_field, map_trace_coordinate, numeric_as_i128,
-    repeat_coordinate, sample_mapped_entries, trace_request_coordinate,
+    MappedTraceEntry, SeededFieldRequest, evaluate_seeded_field, map_trace_coordinate,
+    numeric_as_i128, repeat_coordinate, sample_mapped_entries, trace_request_coordinate,
 };
 use super::*;
 
@@ -215,22 +215,22 @@ impl SignalArtifactProvider for DagSignalArtifactProvider<'_> {
                 after,
                 missing,
                 time_mapping,
-            } => self.evaluate_trace(
+            } => self.evaluate_trace(TraceEvaluationRequest {
                 node,
-                *artifact,
-                *raw_provenance,
-                channel,
-                quality_channel.as_ref(),
-                *quality_accept,
-                *interpolation,
+                artifact: *artifact,
+                raw_provenance: *raw_provenance,
+                channel_id: channel,
+                quality_channel: quality_channel.as_ref(),
+                quality_accept: *quality_accept,
+                interpolation: *interpolation,
                 before,
                 after,
-                *missing,
-                time_mapping.as_ref(),
+                missing: *missing,
+                mapping: time_mapping.as_ref(),
                 coordinate,
                 same_coordinate_sequence,
                 resource_limits,
-            ),
+            }),
             SignalSourceSpecification::SeededField {
                 field_seed_domain,
                 coordinate_frame,
@@ -238,17 +238,17 @@ impl SignalArtifactProvider for DagSignalArtifactProvider<'_> {
                 correlation_mm,
                 distribution,
                 distribution_parameters,
-            } => evaluate_seeded_field(
+            } => evaluate_seeded_field(SeededFieldRequest {
                 node,
                 field_seed_domain,
                 coordinate_frame,
-                *quantization_mm,
-                *correlation_mm,
+                quantization_mm: *quantization_mm,
+                correlation_mm: *correlation_mm,
                 distribution,
-                distribution_parameters,
+                parameters: distribution_parameters,
                 coordinate,
                 choice,
-            ),
+            }),
             SignalSourceSpecification::PointSet { .. }
             | SignalSourceSpecification::RegularGrid { .. }
             | SignalSourceSpecification::TiledGrid { .. }
@@ -417,25 +417,26 @@ impl DagSignalArtifactProvider<'_> {
         Ok(chunk)
     }
 
-    // crucible-lint: allow rust-allow -- trace evaluation authenticates artifact provenance, channel selection, and sampling coordinate together.
-    #[allow(clippy::too_many_arguments)]
     fn evaluate_trace(
         &self,
-        node: &SignalNode,
-        artifact: ContentHash,
-        raw_provenance: ContentHash,
-        channel_id: &SignalId,
-        quality_channel: Option<&SignalId>,
-        quality_accept: Option<i64>,
-        interpolation: SignalInterpolation,
-        before: &SignalBoundaryBehavior,
-        after: &SignalBoundaryBehavior,
-        missing: MissingSampleBehavior,
-        mapping: Option<&TraceTimeMapping>,
-        coordinate: &SignalCoordinate,
-        same_coordinate_sequence: u64,
-        resource_limits: FaultResourceLimits,
+        request: TraceEvaluationRequest<'_>,
     ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+        let TraceEvaluationRequest {
+            node,
+            artifact,
+            raw_provenance,
+            channel_id,
+            quality_channel,
+            quality_accept,
+            interpolation,
+            before,
+            after,
+            missing,
+            mapping,
+            coordinate,
+            same_coordinate_sequence,
+            resource_limits,
+        } = request;
         let chunk_limit = usize::try_from(resource_limits.trace_chunks_total)
             .map_err(|_| SignalEvaluationError::ResourceLimit)?;
         let manifest = self.load_trace_manifest(artifact, chunk_limit)?;
@@ -455,16 +456,16 @@ impl DagSignalArtifactProvider<'_> {
         }
         let simulation_coordinate = trace_request_coordinate(coordinate)?;
         let event_sequence = channel.event_channel.then_some(same_coordinate_sequence);
-        let result = self.sample_trace_channel(
+        let result = self.sample_trace_channel(TraceChannelSampleRequest {
             channel,
-            simulation_coordinate,
+            coordinate: simulation_coordinate,
             event_sequence,
             interpolation,
             before,
             after,
             missing,
             mapping,
-        )?;
+        })?;
         if let (Some(quality_channel), Some(quality_accept)) = (quality_channel, quality_accept) {
             let quality = manifest
                 .channels
@@ -473,16 +474,16 @@ impl DagSignalArtifactProvider<'_> {
                 .ok_or_else(|| {
                     SignalEvaluationError::MissingTraceChannel(quality_channel.clone())
                 })?;
-            let quality = self.sample_trace_channel(
-                quality,
-                simulation_coordinate,
-                None,
-                SignalInterpolation::HoldPrevious,
-                &SignalBoundaryBehavior::Error,
-                &SignalBoundaryBehavior::Hold,
-                MissingSampleBehavior::Error,
+            let quality = self.sample_trace_channel(TraceChannelSampleRequest {
+                channel: quality,
+                coordinate: simulation_coordinate,
+                event_sequence: None,
+                interpolation: SignalInterpolation::HoldPrevious,
+                before: &SignalBoundaryBehavior::Error,
+                after: &SignalBoundaryBehavior::Hold,
+                missing: MissingSampleBehavior::Error,
                 mapping,
-            )?;
+            })?;
             let quality = quality.value()?;
             if numeric_as_i128(quality)? < i128::from(quality_accept) {
                 return match missing {
@@ -494,19 +495,20 @@ impl DagSignalArtifactProvider<'_> {
         Ok(result)
     }
 
-    // crucible-lint: allow rust-allow -- trace sampling preserves the complete interpolation and boundary contract.
-    #[allow(clippy::too_many_arguments)]
     fn sample_trace_channel(
         &self,
-        channel: &TraceChannel,
-        mut coordinate: u64,
-        event_sequence: Option<u64>,
-        interpolation: SignalInterpolation,
-        before: &SignalBoundaryBehavior,
-        after: &SignalBoundaryBehavior,
-        missing: MissingSampleBehavior,
-        mapping: Option<&TraceTimeMapping>,
+        request: TraceChannelSampleRequest<'_>,
     ) -> Result<EvaluatedSignal, SignalEvaluationError> {
+        let TraceChannelSampleRequest {
+            channel,
+            mut coordinate,
+            event_sequence,
+            interpolation,
+            before,
+            after,
+            missing,
+            mapping,
+        } = request;
         if channel.event_channel != event_sequence.is_some() {
             return Err(SignalEvaluationError::TraceEventCoordinateMismatch);
         }
@@ -664,4 +666,32 @@ impl DagSignalArtifactProvider<'_> {
         }
         Err(SignalEvaluationError::TraceSampleMissing)
     }
+}
+
+struct TraceEvaluationRequest<'a> {
+    node: &'a SignalNode,
+    artifact: ContentHash,
+    raw_provenance: ContentHash,
+    channel_id: &'a SignalId,
+    quality_channel: Option<&'a SignalId>,
+    quality_accept: Option<i64>,
+    interpolation: SignalInterpolation,
+    before: &'a SignalBoundaryBehavior,
+    after: &'a SignalBoundaryBehavior,
+    missing: MissingSampleBehavior,
+    mapping: Option<&'a TraceTimeMapping>,
+    coordinate: &'a SignalCoordinate,
+    same_coordinate_sequence: u64,
+    resource_limits: FaultResourceLimits,
+}
+
+struct TraceChannelSampleRequest<'a> {
+    channel: &'a TraceChannel,
+    coordinate: u64,
+    event_sequence: Option<u64>,
+    interpolation: SignalInterpolation,
+    before: &'a SignalBoundaryBehavior,
+    after: &'a SignalBoundaryBehavior,
+    missing: MissingSampleBehavior,
+    mapping: Option<&'a TraceTimeMapping>,
 }

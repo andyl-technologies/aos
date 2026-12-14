@@ -2,6 +2,7 @@
 {
   lib,
   mkDerivation,
+  mkCmakePackage,
   fetchurl,
   gnumake,
   cmake,
@@ -52,7 +53,7 @@
     hash = "sha256-6Z1zn9SlX5oR3qe9IoeiYmc+KHVQrzBxyEad0r7AwWM=";
   };
   messagePackVersion = "2.1.1";
-  messagePack = mkDerivation {
+  messagePack = mkCmakePackage {
     pname = "msgpack-c";
     version = messagePackVersion;
     src = fetchurl {
@@ -62,50 +63,22 @@
       hash = "sha256-1r7xLZWYFqOcemly8/FsByTkx/8JJ+tZo1JH3IJntgk=";
     };
 
-    buildDeps =
-      if stdenv.isCross
-      then [buildPackages.cmake]
-      else [cmake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd msgpack-c-cpp-${messagePackVersion}
+    sourceRoot = "msgpack-c-cpp-${messagePackVersion}";
+    postUnpack = ''
+      # This transition deliberately advances into the generic state
+      # handler. Make that intent explicit for AOS's -Werror build.
+      sed -i '/^            default:$/i\\            /* fall through */' \
+        include/msgpack/unpack_template.h
+    '';
 
-          # This transition deliberately advances into the generic state
-          # handler. Make that intent explicit for AOS's -Werror build.
-          sed -i '/^            default:$/i\\            /* fall through */' \
-            include/msgpack/unpack_template.h
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          cmake -S . -B build \
-            $cmakeFlags \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DMSGPACK_ENABLE_CXX=OFF \
-            -DMSGPACK_BUILD_EXAMPLES=OFF \
-            -DMSGPACK_BUILD_TESTS=OFF
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cmake --build build --parallel $NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          cmake --install build
-        '';
-      }
+    cmakeFlags = [
+      "-DCMAKE_POLICY_VERSION_MINIMUM=3.5"
+      "-DMSGPACK_ENABLE_CXX=OFF"
+      "-DMSGPACK_BUILD_EXAMPLES=OFF"
+      "-DMSGPACK_BUILD_TESTS=OFF"
     ];
 
     meta = {

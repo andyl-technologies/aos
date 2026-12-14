@@ -1,7 +1,7 @@
 ##! autogen — Automated text and program generation
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
   gnumake,
@@ -40,7 +40,7 @@
     hash = "sha256-LCcZZBrxAx//5G3qcS6H/RmJUa2Qn2UlbP5uYYeHnSk=";
   };
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "autogen";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -81,7 +81,6 @@ in
     buildDeps =
       if isDarwinCross
       then [
-        buildPackages.gnumake
         buildPackages.autoconf
         buildAutomake
         buildPackages.pkg-config
@@ -92,7 +91,7 @@ in
         buildPackages.guile
         buildPackages.autogen
       ]
-      else [gnumake autoconf buildAutomake pkg-config perl which buildFile];
+      else [autoconf buildAutomake pkg-config perl which buildFile];
     # AutoGen's libtool link includes Guile's public libraries directly in the
     # executable's DT_NEEDED set. Declare them here so the scrub phase retains
     # the corresponding RPATH entries instead of treating them as build-only
@@ -113,130 +112,118 @@ in
     hardeningDisable = ["strictflexarrays3"];
     hardeningEnable = ["strictflexarrays1"];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd autogen-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          patch -p1 < ${guile3Patch}
-          patch -p1 < ${./autogen-patches/0001-handle-overlapping-path-copies.patch}
-          patch -p1 < ${./autogen-patches/0002-fix-sprintf-buffer-sizes.patch}
-          patch -p1 < ${./autogen-patches/0003-fix-definition-buffer-growth.patch}
-          patch -p1 < ${./autogen-patches/0004-remove-unused-enum-counter.patch}
-          sed -i 's|/usr/bin/file|${buildFile}/bin/file|g' configure config/libtool.m4
-          ${lib.optionalString isLinuxCross ''
-            # The error test already removes native abort notices. Normalize
-            # the execution wrapper's notice while retaining error assertions.
-            patch -p1 < ${./autogen-patches/0005-normalize-emulator-abort-notice.patch}
+    dontDisableStatic = true;
 
-            # Linux target programs run through the configured execution
-            # wrapper. Use the just-built generators for documentation and
-            # tests instead of searching PATH for a pre-existing AutoGen.
-            sed -i \
-              -e '/^  AGexe=/c\  AGexe=$ag_top_builddir/agen5/$AGnam' \
-              -e '/^  GDexe=/c\  GDexe=$ag_top_builddir/getdefs/$GDnam' \
-              -e '/^  CLexe=/c\  CLexe=$ag_top_builddir/columns/$CLnam' \
-              configure configure.ac
+    patches =
+      [
+        guile3Patch
+        ./autogen-patches/0001-handle-overlapping-path-copies.patch
+        ./autogen-patches/0002-fix-sprintf-buffer-sizes.patch
+        ./autogen-patches/0003-fix-definition-buffer-growth.patch
+        ./autogen-patches/0004-remove-unused-enum-counter.patch
+      ]
+      # The error test already removes native abort notices. Normalize
+      # the execution wrapper's notice while retaining error assertions.
+      ++ lib.optional isLinuxCross ./autogen-patches/0005-normalize-emulator-abort-notice.patch
+      ++ lib.optional isDarwinCross ./autogen-patches/0005-darwin-stat-timespec.patch;
 
-            # make-gperf invokes this embedded path after installation, so it
-            # must identify the target make rather than the native build tool.
-            sed -i 's|mk=`set -- $(MAKE) ; command -v $$1`|mk=${gnumake}/bin/make|' \
-              agen5/Makefile.am agen5/Makefile.in
-          ''}
-          ${lib.optionalString isDarwinCross ''
-            patch -p1 < ${./autogen-patches/0005-darwin-stat-timespec.patch}
-            # Documentation generators must execute on the Linux build host.
-            sed -i \
-              -e '/^  AGexe=`which /c\  AGexe=${buildPackages.autogen}/bin/autogen' \
-              -e '/^  GDexe=`which /c\  GDexe=${buildPackages.autogen}/bin/getdefs' \
-              -e '/^  CLexe=`which /c\  CLexe=${buildPackages.autogen}/bin/columns' \
-              configure configure.ac
-            # Upstream's run-ag.sh searches the just-built target binaries
-            # unless its generator paths are set before the build starts.
-            grep -Fqx 'AGexe=/u/bkorb/tools/ag/autogen-bld/agen5/.libs/autogen' \
-              build-aux/run-ag.sh
-            sed -i \
-              -e 's|^AGexe=/u/bkorb/tools/ag/autogen-bld/agen5/.libs/autogen$|AGexe=${buildPackages.autogen}/bin/autogen\nCLexe=${buildPackages.autogen}/bin/columns|' \
-              -e 's#^test -x "CLexe"  || find_exe CLexe columns$#test -x "$CLexe" || find_exe CLexe columns#' \
-              build-aux/run-ag.sh
-          ''}'';
-      }
-      {
-        name = "configure";
-        script =
-          lib.optionalString stdenv.isCross ''
-            # Upstream either aborts or disables these libc features when it
-            # cannot execute target programs during cross configuration.
-            export ag_cv_run_strcspn=yes
-            export ag_cv_run_uname_syscall=yes
-            export libopts_cv_with_libregex=yes
-            export libopts_cv_run_realpath=yes
-            export libopts_cv_run_strftime=yes
-            export libopts_cv_run_fopen_binary=yes
-            export libopts_cv_run_fopen_text=yes
-          ''
-          + ''
-            export MAN_PAGE_DATE=1970-01-01
-            # Several installed helper programs link the in-tree libopts via
-            # libtool. Give those helpers a final-store RPATH in addition to the
-            # temporary build-tree path that libtool records.
-            export LDFLAGS="$LDFLAGS -Wl,-rpath,$out/lib"
-            ./configure $configureFlags \
-              --prefix="$out" \
-              --disable-dependency-tracking \
-              --with-libxml2=${libxml2} \
-              --with-libxml2-cflags=-I${libxml2}/include/libxml2 \
-              --enable-timeout=78 \
-              CFLAGS="-D_FILE_OFFSET_BITS=64${lib.optionalString isDarwinCross " -Wno-error=format -Wno-error=unknown-warning-option -Wno-error=missing-field-initializers -Werror=format-security"}"
-          '';
-      }
-      {
-        name = "build";
-        script = ''
-          mkdir -p .aos-autotools
-          ln -s ${buildAutomake}/bin/aclocal .aos-autotools/aclocal-1.16
-          ln -s ${buildAutomake}/bin/automake .aos-autotools/automake-1.16
-          export PATH="$PWD/.aos-autotools:$PATH"
-          make -j"$NIX_BUILD_CORES"
-        '';
-      }
-      {
-        name = "check";
-        # The Darwin binaries cannot run on the Linux cross builder.
-        script = lib.optionalString (!isDarwinCross) ''
-          if ! make -j"$NIX_BUILD_CORES" check; then
-            find . -name test-suite.log -exec cat {} \;
-            exit 1
-          fi
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-          ${lib.optionalString (!isDarwinCross) ''"$out/bin/autogen" --version''}
+    postPatch =
+      ''
+        sed -i 's|/usr/bin/file|${buildFile}/bin/file|g' configure config/libtool.m4
+      ''
+      + lib.optionalString isLinuxCross ''
+        # Linux target programs run through the configured execution
+        # wrapper. Use the just-built generators for documentation and
+        # tests instead of searching PATH for a pre-existing AutoGen.
+        sed -i \
+          -e '/^  AGexe=/c\  AGexe=$ag_top_builddir/agen5/$AGnam' \
+          -e '/^  GDexe=/c\  GDexe=$ag_top_builddir/getdefs/$GDnam' \
+          -e '/^  CLexe=/c\  CLexe=$ag_top_builddir/columns/$CLnam' \
+          configure configure.ac
 
-          # AutoGen's timeout watcher can briefly retain the installed
-          # executable after the generator exits. Wait until it releases the
-          # file so the following reference scrub can safely rewrite it.
-          attempts=0
-          while ! : >> "$out/bin/autogen"; do
-            attempts=$((attempts + 1))
-            if [ "$attempts" -ge 30 ]; then
-              echo "installed autogen executable remained busy" >&2
-              exit 1
-            fi
-            sleep 1
-          done
-        '';
-      }
+        # make-gperf invokes this embedded path after installation, so it
+        # must identify the target make rather than the native build tool.
+        sed -i 's|mk=`set -- $(MAKE) ; command -v $$1`|mk=${gnumake}/bin/make|' \
+          agen5/Makefile.am agen5/Makefile.in
+      ''
+      + lib.optionalString isDarwinCross ''
+        # Documentation generators must execute on the Linux build host.
+        sed -i \
+          -e '/^  AGexe=`which /c\  AGexe=${buildPackages.autogen}/bin/autogen' \
+          -e '/^  GDexe=`which /c\  GDexe=${buildPackages.autogen}/bin/getdefs' \
+          -e '/^  CLexe=`which /c\  CLexe=${buildPackages.autogen}/bin/columns' \
+          configure configure.ac
+        # Upstream's run-ag.sh searches the just-built target binaries
+        # unless its generator paths are set before the build starts.
+        grep -Fqx 'AGexe=/u/bkorb/tools/ag/autogen-bld/agen5/.libs/autogen' \
+          build-aux/run-ag.sh
+        sed -i \
+          -e 's|^AGexe=/u/bkorb/tools/ag/autogen-bld/agen5/.libs/autogen$|AGexe=${buildPackages.autogen}/bin/autogen\nCLexe=${buildPackages.autogen}/bin/columns|' \
+          -e 's#^test -x "CLexe"  || find_exe CLexe columns$#test -x "$CLexe" || find_exe CLexe columns#' \
+          build-aux/run-ag.sh
+      '';
+
+    preConfigure =
+      lib.optionalString stdenv.isCross ''
+        # Upstream either aborts or disables these libc features when it
+        # cannot execute target programs during cross configuration.
+        export ag_cv_run_strcspn=yes
+        export ag_cv_run_uname_syscall=yes
+        export libopts_cv_with_libregex=yes
+        export libopts_cv_run_realpath=yes
+        export libopts_cv_run_strftime=yes
+        export libopts_cv_run_fopen_binary=yes
+        export libopts_cv_run_fopen_text=yes
+      ''
+      + ''
+        export MAN_PAGE_DATE=1970-01-01
+        # Several installed helper programs link the in-tree libopts via
+        # libtool. Give those helpers a final-store RPATH in addition to the
+        # temporary build-tree path that libtool records.
+        export LDFLAGS="$LDFLAGS -Wl,-rpath,$out/lib"
+      '';
+
+    configureFlags = [
+      "--disable-dependency-tracking"
+      "--with-libxml2=${libxml2}"
+      "--with-libxml2-cflags=-I${libxml2}/include/libxml2"
+      "--enable-timeout=78"
+      ''CFLAGS="-D_FILE_OFFSET_BITS=64${lib.optionalString isDarwinCross " -Wno-error=format -Wno-error=unknown-warning-option -Wno-error=missing-field-initializers -Werror=format-security"}"''
     ];
+
+    preBuild = ''
+      mkdir -p .aos-autotools
+      ln -s ${buildAutomake}/bin/aclocal .aos-autotools/aclocal-1.16
+      ln -s ${buildAutomake}/bin/automake .aos-autotools/automake-1.16
+      export PATH="$PWD/.aos-autotools:$PATH"
+    '';
+
+    # The Darwin binaries cannot run on the Linux cross builder.
+    doCheck = !isDarwinCross;
+    doCrossCheck = !isDarwinCross;
+    checkPhase = ''
+      if ! make -j"$NIX_BUILD_CORES" check; then
+        find . -name test-suite.log -exec cat {} \;
+        exit 1
+      fi
+    '';
+
+    postInstall = ''
+      ${lib.optionalString (!isDarwinCross) ''"$out/bin/autogen" --version''}
+
+      # AutoGen's timeout watcher can briefly retain the installed
+      # executable after the generator exits. Wait until it releases the
+      # file so the following reference scrub can safely rewrite it.
+      attempts=0
+      while ! : >> "$out/bin/autogen"; do
+        attempts=$((attempts + 1))
+        if [ "$attempts" -ge 30 ]; then
+          echo "installed autogen executable remained busy" >&2
+          exit 1
+        fi
+        sleep 1
+      done
+    '';
 
     checks = {
       testing,

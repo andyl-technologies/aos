@@ -19,7 +19,6 @@ use anyhow::{Context, Result, bail, ensure};
 use aos_activation::activation::Invocation;
 use aos_activation::provider::Observation;
 use serde_json::Value;
-use sha2::{Digest, Sha256};
 
 const STATE_ROOT: &str = "/var/lib/aos/systemd-resources";
 
@@ -81,11 +80,11 @@ pub async fn execute(
 }
 
 fn key(id: &str) -> String {
-    hex::encode(Sha256::digest(id.as_bytes()))
+    aos_core::digest::sha256_hex(id.as_bytes())
 }
 
 fn digest(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
+    aos_core::digest::sha256_hex(bytes)
 }
 
 fn normalized_path(value: &str) -> Result<&Path> {

@@ -52,6 +52,10 @@
         TOOL_V5_DEP_STORE="${signedLeafToolV5}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_signed-commits.bash;
+      + builtins.readFile ./_signed-commits/_helpers.bash
+      + "\n"
+      + builtins.readFile ./_signed-commits/_initial-and-wrong-key.bash
+      + "\n"
+      + builtins.readFile ./_signed-commits/_rotation-and-retirement.bash;
   };
 }

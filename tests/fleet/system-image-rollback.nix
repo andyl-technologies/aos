@@ -337,11 +337,6 @@ in {
   testScript =
     rolloutPolicy.testPrelude
     + ''
-      import sys
-      import types
-      import textwrap
-
-      runtime = target
       SYSTEMCTL = "${pkgs.systemd}/bin/systemctl"
       SYSTEMD_RUN = "${pkgs.systemd}/bin/systemd-run"
       BOOTCTL = "${pkgs.systemd}/bin/bootctl"
@@ -352,6 +347,11 @@ in {
       SECURE_BOOT_KEYS = "${pkgs.secure-boot-test-keys}"
       UTIL_LINUX = "${pkgs.util-linux}/bin"
       GIT_BIN = "${pkgs.git}/bin"
+      COREUTILS = "${pkgs.coreutils}"
+      DIFFUTILS = "${pkgs.diffutils}"
+      BASH = "${pkgs.bash}"
+      ZSTD = "${pkgs.zstd}"
+      NIX = "${pkgs.nix}"
       CANDIDATE_TOP = "${candidateTop}"
       CANDIDATE_SOURCE_DRV = "${candidateSourceDrv}"
       CANDIDATE_IMAGE = "${candidateImage}"
@@ -362,81 +362,12 @@ in {
       BOOT_FAULT_HOOK = "${bootFaultHook}/bin/aos-image-acceptance-boot-fault"
       CANDIDATE_BOOT_CONTRACT = "${candidate.config.system.build.bootArtifactContract}"
       OBSERVER_HOST_MODULE = ${builtins.toJSON rolloutPolicy.qualificationSetupBody}
-      IMAGE_ACCEPTANCE = types.ModuleType("native_image_acceptance")
-      IMAGE_ACCEPTANCE.__dict__.update(globals())
-      exec(compile(${builtins.toJSON (builtins.readFile ./native-image-acceptance.py)},
-          "native-image-acceptance.py", "exec"), IMAGE_ACCEPTANCE.__dict__)
-
-      def install_fixture_closure(closure_name, roots, transport_name=""):
-          """Copies and verifies exact fixture objects through a read-only export."""
-          runtime.succeed(textwrap.dedent(f"""
-              set -eu
-              export NIX_REMOTE=""
-              export NIX_CONF_DIR=/tmp/native-image-nix-conf
-              ${pkgs.coreutils}/bin/mkdir -p "$NIX_CONF_DIR" /run/aos-host-store
-              printf 'experimental-features = nix-command\\nsandbox = false\\nbuild-users-group =\\n' > "$NIX_CONF_DIR/nix.conf"
-              ${pkgs.util-linux}/bin/mount -t 9p \
-                -o trans=virtio,version=9p2000.L,msize=1048576,ro \
-                aos-host-store /run/aos-host-store
-              closure=/run/aos-host-store/{shlex.quote(closure_name)}
-              test -r "$closure/registration"
-              transport_name={shlex.quote(transport_name)}
-              stage=""
-              trap 'if test -n "$stage"; then ${pkgs.coreutils}/bin/rm -rf -- "$stage"; fi' EXIT
-              if test -n "$transport_name"; then
-                transport="/run/aos-host-store/$transport_name"
-                ${pkgs.diffutils}/bin/cmp "$closure/registration" "$transport/registration"
-                ${pkgs.diffutils}/bin/cmp "$closure/store-paths" "$transport/store-paths"
-              fi
-              while IFS= read -r store_path; do
-                if test ! -e "$store_path" && test ! -L "$store_path"; then
-                  if test -n "$transport_name"; then
-                    source_path="$transport/nars/$(${pkgs.coreutils}/bin/basename "$store_path").nar.zst"
-                    # The private directory shares the /var-backed store overlay,
-                    # so publication is a rename, never a second copy or overwrite.
-                    stage=$(${pkgs.coreutils}/bin/mktemp -d /nix/store/.aos-fixture-nar.XXXXXX)
-                    ${pkgs.bash}/bin/bash -euo pipefail -c \
-                      '${pkgs.zstd}/bin/zstd -q -d -c -- "$1" | ${pkgs.nix}/bin/nix-store --restore "$2"' \
-                      aos-fixture-nar "$source_path" "$stage/object"
-                    # NAR restoration preserves executable bits but grants owner
-                    # write access. Normalize only this tree, never link targets.
-                    ${pkgs.coreutils}/bin/chmod -R -P --no-dereference a-w -- "$stage/object"
-                    ${pkgs.coreutils}/bin/mv --no-copy --no-target-directory --update=none-fail \
-                      "$stage/object" "$store_path"
-                    ${pkgs.coreutils}/bin/rmdir -- "$stage"
-                    stage=""
-                  else
-                    source_path="/run/aos-host-store/$(${pkgs.coreutils}/bin/basename "$store_path")"
-                    ${pkgs.coreutils}/bin/cp --archive --no-target-directory --no-clobber \
-                      "$source_path" "$store_path"
-                  fi
-                fi
-              done < "$closure/store-paths"
-              ${pkgs.nix}/bin/nix-store --load-db < "$closure/registration"
-              while IFS= read -r store_path; do
-                ${pkgs.nix}/bin/nix-store --verify-path "$store_path"
-              done < "$closure/store-paths"
-              ${pkgs.nix}/bin/nix-store --check-validity {shlex.join(roots)}
-              options=$(${pkgs.util-linux}/bin/findmnt --first-only --direction backward \
-                --noheadings --raw --output OPTIONS --target /run/aos-host-store)
-              case ",$options," in *,ro,*) ;; *) exit 1 ;; esac
-              case ",$options," in *,rw,*) exit 1 ;; esac
-              ${pkgs.util-linux}/bin/umount /run/aos-host-store
-          """), timeout=1800)
-
-      runtime.wait_until_succeeds(f"{SYSTEMCTL} is-active --quiet aos-image-boot-commit.service", timeout=600)
-      # The first enforcing boot replaces the disposable Setup Mode /var.
-      # Import enrollment tools first, then stage the rollout in the sealed upper.
-      install_fixture_closure(
-          ${builtins.toJSON (baseNameOf enrollmentClosureInfo)},
-          ${builtins.toJSON (map builtins.toString enrollmentFixtureRoots)},
-      )
-      IMAGE_ACCEPTANCE.secure_boot()
-      install_fixture_closure(
-          ${builtins.toJSON (baseNameOf rolloutClosureInfo)},
-          ${builtins.toJSON (map builtins.toString rolloutFixtureRoots)},
-          transport_name=${builtins.toJSON (baseNameOf rolloutTransport)},
-      )
-      IMAGE_ACCEPTANCE.run()
-    '';
+      NATIVE_IMAGE_ACCEPTANCE_SRC = ${builtins.toJSON (builtins.readFile ./native-image-acceptance.py)}
+      ENROLLMENT_CLOSURE_NAME = ${builtins.toJSON (baseNameOf enrollmentClosureInfo)}
+      ENROLLMENT_FIXTURE_ROOTS = ${builtins.toJSON (map builtins.toString enrollmentFixtureRoots)}
+      ROLLOUT_CLOSURE_NAME = ${builtins.toJSON (baseNameOf rolloutClosureInfo)}
+      ROLLOUT_FIXTURE_ROOTS = ${builtins.toJSON (map builtins.toString rolloutFixtureRoots)}
+      ROLLOUT_TRANSPORT_NAME = ${builtins.toJSON (baseNameOf rolloutTransport)}
+    ''
+    + builtins.readFile ./_system-image-rollback.py;
 }

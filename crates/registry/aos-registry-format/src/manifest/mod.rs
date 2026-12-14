@@ -281,19 +281,19 @@ pub struct ReferenceGate {
     pub requires_features: Vec<String>,
 }
 
-
 mod image;
+#[cfg(test)]
+mod image_tests;
 mod root;
 #[cfg(test)]
 mod tests;
 
+use image::validate_sha256;
 pub use image::{
     ImageArtifactContractDocumentReference, ImageArtifactContractReference, ImageCompression,
     ImageDelivery, ImageEntry, ImageStoreReference, ImageTarget,
-    immutable_image_contract_object_key, immutable_image_object_key,
-    immutable_image_object_sha256,
+    immutable_image_contract_object_key, immutable_image_object_key, immutable_image_object_sha256,
 };
-use image::validate_sha256;
 pub use root::{
     AttestationMeta, CacheEntry, CachesConfig, KEYS_TOML_SCHEMA, KeysToml, RegistryRootConfig,
     RegistryRootMeta, RevokedKey, RosterKey, SysrootImageEntry, package_name_bucket,

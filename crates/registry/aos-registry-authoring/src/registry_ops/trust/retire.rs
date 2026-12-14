@@ -204,11 +204,12 @@ pub(super) fn plan_retirement_resign(dir: &Path, survivors: &[String]) -> Result
             let channel_dir = channels_dir.join(&channel_name);
             for bucket in 0..=u8::MAX {
                 let path = channel_dir.join(channel::bucket_hex(bucket));
-                if !path.exists() {
+                const MAX_CHANNEL_PARTITION_BYTES: usize = 1024 * 1024;
+                let Some(payload) =
+                    crate::fs_io::read_bounded_bytes_optional(&path, MAX_CHANNEL_PARTITION_BYTES)?
+                else {
                     continue;
-                }
-                let payload =
-                    std::fs::read(&path).with_context(|| format!("reading {}", path.display()))?;
+                };
                 let tag = parse_tag_object(&String::from_utf8_lossy(&payload))
                     .with_context(|| format!("parsing channel partition {}", path.display()))?;
                 let version = release_tags.get(&tag.object).ok_or_else(|| {

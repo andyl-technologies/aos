@@ -16,7 +16,7 @@ pub(crate) mod solver;
 mod tests;
 
 pub use admission::VerifiedRegistryRoots;
-pub(crate) use resolver::{NativeRegistry, same_package_context};
+pub(crate) use resolver::{NativeRegistry, ScopeResolutionRequest, same_package_context};
 
 // Sibling `available.rs` imports `RootIdentity` through `super`.
 use admission::RootIdentity;

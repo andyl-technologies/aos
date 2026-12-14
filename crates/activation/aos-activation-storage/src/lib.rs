@@ -31,6 +31,14 @@ use anyhow::{Context as _, Result, ensure};
 /// GPT partition type GUID identifying the AOS one-time provisioning marker.
 pub(crate) const PROVISIONING_MARKER_TYPE_GUID: &str = "163bea60-58c7-46e7-b69a-6846a5a688af";
 
+/// Reads UTF-8 text from a `/proc` or `/sys` pseudofile within a strict byte bound.
+pub(crate) fn read_bounded_proc_or_sys_text(path: &Path, max_bytes: usize) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let bytes = aos_fs::read_bounded(&mut file, max_bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    String::from_utf8(bytes).with_context(|| format!("decoding {}", path.display()))
+}
+
 /// Resolves the parent whole-disk `/dev/<name>` for a normalized root partition path.
 pub(crate) fn resolve_root_disk(
     lsblk: &Path,
@@ -49,7 +57,11 @@ pub(crate) fn resolve_root_disk(
     let canonical_str = canonical
         .to_str()
         .context("root-device path is not valid UTF-8")?;
-    let output = process::run_native(lsblk, &["-ndo", "PKNAME", "--", canonical_str], remaining_millis)?;
+    let output = process::run_native(
+        lsblk,
+        &["-ndo", "PKNAME", "--", canonical_str],
+        remaining_millis,
+    )?;
     ensure!(
         output.status.success(),
         "lsblk could not identify the root disk"

@@ -21,6 +21,8 @@ use aos_registry_format::consumer::validate_channel_name;
 use std::collections::BTreeMap;
 use std::path::Path;
 
+const MAX_PARTITION_TAG_BYTES: usize = 64 * 1024;
+
 /// `apr channel` subcommands for staged rollouts.
 ///
 /// `init` points all 256 partitions of a channel at one release;
@@ -384,12 +386,15 @@ pub(in crate::registry_ops) fn read_channel_partition_map(
 
     for bucket in 0..=u8::MAX {
         let path = channel_dir.join(channel::bucket_hex(bucket));
-        if !path.exists() {
+        let Some(bytes) = aos_fs::read_regular_optional(
+            &path,
+            aos_fs::RegularReadOptions::nofollow(MAX_PARTITION_TAG_BYTES),
+        )
+        .with_context(|| format!("reading {}", path.display()))?
+        else {
             continue;
-        }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        let tag = parse_partition_target(content.as_bytes(), channel_name, None)
+        };
+        let tag = parse_partition_target(&bytes, channel_name, None)
             .with_context(|| format!("parsing channel partition {}", path.display()))?;
         let version = release_tags.get(&tag.object).ok_or_else(|| {
             anyhow::anyhow!(
@@ -458,8 +463,12 @@ pub(in crate::registry_ops) fn write_channel_partition_tag(
     std::fs::create_dir_all(&channel_dir)
         .with_context(|| format!("creating {}", channel_dir.display()))?;
     let partition = channel_dir.join(channel::bucket_hex(bucket));
-    std::fs::write(&partition, payload)
-        .with_context(|| format!("writing {}", partition.display()))?;
+    aos_fs::write_atomic(
+        &partition,
+        &payload,
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", partition.display()))?;
 
     Ok(())
 }

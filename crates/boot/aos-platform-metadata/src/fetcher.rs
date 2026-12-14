@@ -34,11 +34,10 @@ use super::http::MetadataHttp;
 /// [`fetch_user_data`](PlatformFetcher::fetch_user_data) then
 /// [`fetch_facts`](PlatformFetcher::fetch_facts).
 ///
-/// The trait takes `&dyn MetadataHttp` rather than the concrete
-/// `aos_transfer::TransferEngine` named in the build spec so the cloud fetchers are
-/// unit-testable against recorded fixtures with no live network; the
-/// production adapter ([`super::http::EngineHttp`]) wraps a real
-/// `TransferEngine` plus the `tokio::time::timeout` shim.
+/// The trait accepts `&dyn MetadataHttp` so cloud fetchers can be tested
+/// against recorded fixtures without a live network; the production adapter
+/// ([`super::http::EngineHttp`]) backs it with `aos_transfer::TransferEngine`
+/// and a per-request deadline.
 #[async_trait::async_trait]
 pub trait PlatformFetcher: Send + Sync {
     /// Stable identifier from the typed detector result (for example, `"aws"`,
@@ -183,7 +182,7 @@ impl UserData {
                         .into_ok_body()
                         .context("bundle pointer returned no body")?;
                     anyhow::ensure!(
-                        super::bundle::sha256_hex(&body) == pointer.sha256,
+                        aos_core::digest::sha256_hex(&body) == pointer.sha256,
                         "bundle content digest does not match descriptor"
                     );
                     let bundle = super::bundle::parse(&body)?
@@ -270,7 +269,7 @@ pub struct Facts {
     /// Instance hostname (`local-hostname` / `.hostname`).
     pub hostname: Option<String>,
     /// SSH public keys advertised by the platform. Unauthenticated: never
-    /// seeded for gen-0 login (review M-gen0key).
+    /// seeded for gen-0 login.
     pub ssh_authorized_keys: Vec<String>,
     /// Opaque platform instance id.
     pub instance_id: Option<String>,

@@ -4,16 +4,39 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
+use aos_core::Sha256Digest;
 use aos_nix::NixRunner;
+use aos_package_maintenance::discovery::DiscoverySnapshotV1;
+use aos_package_maintenance::envelope::InventoryEnvelopeV1;
+use aos_package_maintenance::identity::{CohortId, UnitId};
+use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::presentation::{
     CommandCompletion, CommandData, CommandDisposition, DiagnosticSeverity, EffectClass,
     NextAction, PrimaryValue,
 };
+use aos_package_maintenance::workflow::DiscoveryDecision;
 
-use crate::options::{Cli, MaintainArgs};
+use crate::options::{Cli, MaintainArgs, MaintainPlanArgs};
 
 use super::{completion, diagnostic, hash_refresh, inventory, state};
 
+enum StepOutcome<T> {
+    Continue(T),
+    Stop(Box<CommandCompletion>),
+}
+
+impl<T> StepOutcome<T> {
+    fn stop(completion: CommandCompletion) -> Self {
+        Self::Stop(Box::new(completion))
+    }
+}
+
+struct PlanSelection {
+    cohort: Option<CohortId>,
+    unit_id: Option<UnitId>,
+    unit_ids: Vec<UnitId>,
+    expedite_reason: Option<String>,
+}
 
 pub(super) async fn refresh_hashes_command(
     cli: &Cli,
@@ -127,22 +150,75 @@ pub(super) async fn refresh_hashes_command(
     }
 }
 
-
 pub(super) fn plan_command(
     args: &MaintainArgs,
-    command: &crate::options::MaintainPlanArgs,
+    command: &MaintainPlanArgs,
 ) -> Result<CommandCompletion> {
-    use aos_package_maintenance::identity::UnitId;
-    use aos_package_maintenance::workflow::DiscoveryDecision;
-
     let directory = std::env::current_dir().context("resolving current directory")?;
     let coordinates = inventory::repository_coordinates(&directory)?;
     let store = state::StateStore::open(args.state_dir.as_deref(), &coordinates)?;
+
+    let (envelope, mut snapshot) = match load_clean_plan_inputs(&store)? {
+        StepOutcome::Continue(inputs) => inputs,
+        StepOutcome::Stop(stopped) => return Ok(*stopped),
+    };
+
+    let selection = match resolve_plan_selection(&envelope, command)? {
+        StepOutcome::Continue(selection) => selection,
+        StepOutcome::Stop(stopped) => return Ok(*stopped),
+    };
+
+    let now = state::now_unix()?;
+    if let Some(stopped) =
+        apply_target_overrides(&envelope, &mut snapshot, &selection, command, now)?
+    {
+        return Ok(stopped);
+    }
+
+    if let Some(stopped) = verify_unit_decisions(&snapshot, &selection.unit_ids)? {
+        return Ok(stopped);
+    }
+
+    let mut plan = match aos_package_maintenance::plan::create_campaign_plan_with_expedite(
+        &envelope,
+        &snapshot,
+        selection.cohort.as_ref(),
+        &selection.unit_ids,
+        now,
+        selection.expedite_reason.as_deref(),
+    ) {
+        Ok(plan) => plan,
+        Err(error) => {
+            return completion(
+                "plan",
+                CommandDisposition::Stale,
+                CommandData::default(),
+                vec![diagnostic(
+                    "maintain.plan-stale-input",
+                    DiagnosticSeverity::Error,
+                    &error.to_string(),
+                )],
+                Vec::new(),
+                Vec::new(),
+            );
+        }
+    };
+
+    let digest = persist_or_verify_plan(&store, &mut plan)?;
+    build_plan_success_completion(plan, digest)
+}
+
+fn load_clean_plan_inputs(
+    store: &state::StateStore,
+) -> Result<StepOutcome<(InventoryEnvelopeV1, DiscoverySnapshotV1)>> {
     let Some(envelope) = store.read_inventory()? else {
-        return missing_plan_input("inventory", CommandDisposition::ActionRequired);
+        return Ok(StepOutcome::stop(missing_plan_input(
+            "inventory",
+            CommandDisposition::ActionRequired,
+        )?));
     };
     if !envelope.content.permits_write_plan() {
-        return completion(
+        return Ok(StepOutcome::stop(completion(
             "plan",
             CommandDisposition::Stale,
             CommandData::default(),
@@ -166,23 +242,38 @@ pub(super) fn plan_command(
                 effect_class: EffectClass::ReadOnly,
                 bound_context: None,
             }],
-        );
+        )?));
     }
-    let Some(mut snapshot) = store.read_discovery()? else {
-        return missing_plan_input("discovery", CommandDisposition::UpstreamUnknown);
+    let Some(snapshot) = store.read_discovery()? else {
+        return Ok(StepOutcome::stop(missing_plan_input(
+            "discovery",
+            CommandDisposition::UpstreamUnknown,
+        )?));
     };
-    let cohort = match command
-        .campaign
-        .as_ref()
-        .map(aos_package_maintenance::identity::CohortId::parse)
-        .transpose()
-    {
+    Ok(StepOutcome::Continue((envelope, snapshot)))
+}
+
+fn resolve_plan_selection(
+    envelope: &InventoryEnvelopeV1,
+    command: &MaintainPlanArgs,
+) -> Result<StepOutcome<PlanSelection>> {
+    let cohort = match command.campaign.as_ref().map(CohortId::parse).transpose() {
         Ok(cohort) => cohort,
-        Err(error) => return invalid_plan_selection("maintain.invalid-campaign", &error),
+        Err(error) => {
+            return Ok(StepOutcome::stop(invalid_plan_selection(
+                "maintain.invalid-campaign",
+                &error,
+            )?));
+        }
     };
     let unit_id = match command.unit.as_ref().map(UnitId::parse).transpose() {
         Ok(unit) => unit,
-        Err(error) => return invalid_plan_selection("maintain.invalid-unit", &error),
+        Err(error) => {
+            return Ok(StepOutcome::stop(invalid_plan_selection(
+                "maintain.invalid-unit",
+                &error,
+            )?));
+        }
     };
     let unit_ids = if let Some(cohort) = &cohort {
         let units = envelope
@@ -193,10 +284,10 @@ pub(super) fn plan_command(
             .map(|unit| unit.unit_id.clone())
             .collect::<Vec<_>>();
         if units.len() < 2 {
-            return invalid_plan_selection(
+            return Ok(StepOutcome::stop(invalid_plan_selection(
                 "maintain.invalid-campaign",
                 &anyhow::anyhow!("campaign cohort is absent or does not contain multiple units"),
-            );
+            )?));
         }
         units
     } else {
@@ -206,185 +297,169 @@ pub(super) fn plan_command(
                 .ok_or_else(|| anyhow::anyhow!("plan requires a unit or campaign"))?,
         ]
     };
-    let expedite_reason = if command.expedite {
-        let Some(reason) = command.reason.as_deref() else {
-            return invalid_plan_selection(
-                "maintain.invalid-expedite-reason",
-                &anyhow::anyhow!("--expedite requires --reason TEXT"),
-            );
-        };
-        let trimmed = reason.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 1024
-            || trimmed
-                .bytes()
-                .any(|byte| byte == 0 || byte.is_ascii_control())
-        {
-            return invalid_plan_selection(
-                "maintain.invalid-expedite-reason",
-                &anyhow::anyhow!(
-                    "--reason must be non-empty text (<= 1024 bytes) without control characters"
-                ),
-            );
-        }
-        Some(trimmed.to_string())
-    } else {
-        None
+    let expedite_reason = match parse_expedite_reason(command)? {
+        StepOutcome::Continue(reason) => reason,
+        StepOutcome::Stop(stopped) => return Ok(StepOutcome::Stop(stopped)),
     };
-    let now = state::now_unix()?;
+
+    Ok(StepOutcome::Continue(PlanSelection {
+        cohort,
+        unit_id,
+        unit_ids,
+        expedite_reason,
+    }))
+}
+
+fn parse_expedite_reason(command: &MaintainPlanArgs) -> Result<StepOutcome<Option<String>>> {
+    if !command.expedite {
+        return Ok(StepOutcome::Continue(None));
+    }
+    let Some(reason) = command.reason.as_deref() else {
+        return Ok(StepOutcome::stop(invalid_plan_selection(
+            "maintain.invalid-expedite-reason",
+            &anyhow::anyhow!("--expedite requires --reason TEXT"),
+        )?));
+    };
+    let trimmed = reason.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 1024
+        || trimmed
+            .bytes()
+            .any(|byte| byte == 0 || byte.is_ascii_control())
+    {
+        return Ok(StepOutcome::stop(invalid_plan_selection(
+            "maintain.invalid-expedite-reason",
+            &anyhow::anyhow!(
+                "--reason must be non-empty text (<= 1024 bytes) without control characters"
+            ),
+        )?));
+    }
+    Ok(StepOutcome::Continue(Some(trimmed.to_string())))
+}
+
+fn apply_target_overrides(
+    envelope: &InventoryEnvelopeV1,
+    snapshot: &mut DiscoverySnapshotV1,
+    selection: &PlanSelection,
+    command: &MaintainPlanArgs,
+    now: u64,
+) -> Result<Option<CommandCompletion>> {
     if let Some(target) = &command.target {
-        if let Err(error) = select_explicit_target(
-            &envelope,
-            &mut snapshot,
-            unit_id
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("target requires a unit"))?,
-            target,
-            now,
-            command.expedite,
-        ) {
-            return completion(
-                "plan",
-                CommandDisposition::InvalidInvocation,
-                CommandData::default(),
-                vec![diagnostic(
-                    "maintain.invalid-target",
-                    DiagnosticSeverity::Error,
-                    &error.to_string(),
-                )],
-                Vec::new(),
-                Vec::new(),
-            );
+        let unit_id = selection
+            .unit_id
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("target requires a unit"))?;
+        if let Err(error) =
+            select_explicit_target(envelope, snapshot, unit_id, target, now, command.expedite)
+        {
+            return Ok(Some(invalid_plan_selection(
+                "maintain.invalid-target",
+                &error,
+            )?));
         }
     } else if !command.component.is_empty() {
         let selections = match parse_component_selections(&command.component) {
             Ok(selections) => selections,
             Err(error) => {
-                return completion(
-                    "plan",
-                    CommandDisposition::InvalidInvocation,
-                    CommandData::default(),
-                    vec![diagnostic(
-                        "maintain.invalid-component-target",
-                        DiagnosticSeverity::Error,
-                        &error.to_string(),
-                    )],
-                    Vec::new(),
-                    Vec::new(),
-                );
+                return Ok(Some(invalid_plan_selection(
+                    "maintain.invalid-component-target",
+                    &error,
+                )?));
             }
         };
+        let unit_id = selection
+            .unit_id
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("components require a unit"))?;
         if let Err(error) = select_explicit_components(
-            &envelope,
-            &mut snapshot,
-            unit_id
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("components require a unit"))?,
+            envelope,
+            snapshot,
+            unit_id,
             &selections,
             now,
             command.expedite,
         ) {
-            return completion(
-                "plan",
-                CommandDisposition::InvalidInvocation,
-                CommandData::default(),
-                vec![diagnostic(
-                    "maintain.invalid-component-target",
-                    DiagnosticSeverity::Error,
-                    &error.to_string(),
-                )],
-                Vec::new(),
-                Vec::new(),
-            );
+            return Ok(Some(invalid_plan_selection(
+                "maintain.invalid-component-target",
+                &error,
+            )?));
         }
     } else if command.expedite {
-        for selected in &unit_ids {
-            if let Err(error) = select_expedited_unit(&envelope, &mut snapshot, selected, now) {
-                return completion(
-                    "plan",
-                    CommandDisposition::InvalidInvocation,
-                    CommandData::default(),
-                    vec![diagnostic(
-                        "maintain.expedite-selection-failed",
-                        DiagnosticSeverity::Error,
-                        &error.to_string(),
-                    )],
-                    Vec::new(),
-                    Vec::new(),
-                );
+        for selected in &selection.unit_ids {
+            if let Err(error) = select_expedited_unit(envelope, snapshot, selected, now) {
+                return Ok(Some(invalid_plan_selection(
+                    "maintain.expedite-selection-failed",
+                    &error,
+                )?));
             }
         }
     }
-    for selected in &unit_ids {
+    Ok(None)
+}
+
+fn verify_unit_decisions(
+    snapshot: &DiscoverySnapshotV1,
+    unit_ids: &[UnitId],
+) -> Result<Option<CommandCompletion>> {
+    for selected in unit_ids {
         let Some(discovered) = snapshot
             .units
             .iter()
             .find(|unit| unit.unit_id == selected.as_str())
         else {
-            return missing_plan_input("unit discovery", CommandDisposition::UpstreamUnknown);
+            return Ok(Some(missing_plan_input(
+                "unit discovery",
+                CommandDisposition::UpstreamUnknown,
+            )?));
         };
         match discovered.decision {
             DiscoveryDecision::Current => {
-                return completion(
+                return Ok(Some(completion(
                     "plan",
                     CommandDisposition::NoChange,
                     CommandData::default(),
                     Vec::new(),
                     Vec::new(),
                     Vec::new(),
-                );
+                )?));
             }
             DiscoveryDecision::Unknown => {
-                return missing_plan_input(
+                return Ok(Some(missing_plan_input(
                     "complete upstream evidence",
                     CommandDisposition::UpstreamUnknown,
-                );
+                )?));
             }
             DiscoveryDecision::Quarantined => {
-                return missing_plan_input(
+                return Ok(Some(missing_plan_input(
                     "unconflicted upstream evidence",
                     CommandDisposition::Quarantined,
-                );
+                )?));
             }
             DiscoveryDecision::UpdateAvailable => {}
         }
     }
-    let mut plan = match aos_package_maintenance::plan::create_campaign_plan_with_expedite(
-        &envelope,
-        &snapshot,
-        cohort.as_ref(),
-        &unit_ids,
-        now,
-        expedite_reason.as_deref(),
-    ) {
-        Ok(plan) => plan,
-        Err(error) => {
-            return completion(
-                "plan",
-                CommandDisposition::Stale,
-                CommandData::default(),
-                vec![diagnostic(
-                    "maintain.plan-stale-input",
-                    DiagnosticSeverity::Error,
-                    &error.to_string(),
-                )],
-                Vec::new(),
-                Vec::new(),
-            );
-        }
-    };
-    let digest = if let Some(existing) = store.read_plan(plan.plan_id.as_str())? {
+    Ok(None)
+}
+
+fn persist_or_verify_plan(
+    store: &state::StateStore,
+    plan: &mut PackageUpdatePlanV1,
+) -> Result<Sha256Digest> {
+    if let Some(existing) = store.read_plan(plan.plan_id.as_str())? {
         plan.created_at_unix = existing.created_at_unix;
-        if plan != existing {
+        if *plan != existing {
             anyhow::bail!("existing immutable plan disagrees with its deterministic identity");
         }
-        aos_core::Sha256Digest::of_canonical(
-            aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1,
-            &existing,
-        )?
+        Sha256Digest::of_canonical(aos_package_maintenance::PACKAGE_UPDATE_PLAN_V1, &existing)
     } else {
-        store.write_plan(&plan)?
-    };
+        store.write_plan(plan)
+    }
+}
+
+fn build_plan_success_completion(
+    plan: PackageUpdatePlanV1,
+    digest: Sha256Digest,
+) -> Result<CommandCompletion> {
     let mut values = BTreeMap::from([("repositoryState".to_string(), "clean".to_string())]);
     if let Some(reason) = &plan.expedite_reason {
         values.insert("expediteReason".to_string(), reason.clone());
@@ -424,7 +499,6 @@ pub(super) fn plan_command(
     )
 }
 
-
 fn invalid_plan_selection(code: &str, error: &anyhow::Error) -> Result<CommandCompletion> {
     completion(
         "plan",
@@ -440,7 +514,10 @@ fn invalid_plan_selection(code: &str, error: &anyhow::Error) -> Result<CommandCo
     )
 }
 
-pub(super) fn missing_plan_input(label: &str, disposition: CommandDisposition) -> Result<CommandCompletion> {
+pub(super) fn missing_plan_input(
+    label: &str,
+    disposition: CommandDisposition,
+) -> Result<CommandCompletion> {
     completion(
         "plan",
         disposition,

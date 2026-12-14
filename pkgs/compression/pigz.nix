@@ -14,8 +14,11 @@
   zlib,
 }: let
   version = "2.8";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "pigz";
     smokeTest = lib.qualification.commandProbe {
@@ -92,37 +95,20 @@ in
       hash = "sha256-64crTw4fDr5Zyfe9jFBsQgSJO6aoSS3jHfQW8NUXD9A=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [zlib];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd pigz-${version}
-        '';
-      }
-      {
-        name = "build";
-        # pigz has no ./configure; its Makefile picks up CC/CFLAGS/LDFLAGS
-        # from the environment. The AOS ccWrapper already injects the
-        # -isystem/-L/-Wl,-rpath flags for zlib, so a plain `make` links
-        # correctly without further hints.
-        script = ''
-          make -j$NIX_BUILD_CORES CC="$CC"
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin $out/share/man/man1
-          install -m 0755 pigz $out/bin/pigz
-          ln -s pigz $out/bin/unpigz
-          install -m 0644 pigz.1 $out/share/man/man1/pigz.1
-        '';
-      }
-    ];
+    sourceRoot = "pigz-${version}";
+    # pigz has no ./configure; its Makefile picks up CC/CFLAGS/LDFLAGS from
+    # the environment. The AOS ccWrapper already injects the
+    # -isystem/-L/-Wl,-rpath flags for zlib, so a plain `make` links
+    # correctly without further hints.
+    buildFlags = [''CC="$CC"''];
+    installPhase = ''
+      mkdir -p $out/bin $out/share/man/man1
+      install -m 0755 pigz $out/bin/pigz
+      ln -s pigz $out/bin/unpigz
+      install -m 0644 pigz.1 $out/share/man/man1/pigz.1
+    '';
 
     meta = {
       description = "pigz — parallel implementation of gzip";

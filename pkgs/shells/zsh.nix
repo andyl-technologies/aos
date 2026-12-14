@@ -1,9 +1,8 @@
 ##! zsh — Interactive shell with programmable completion
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   perl,
   texinfo,
   pkg-config,
@@ -14,7 +13,7 @@
 }: let
   version = "5.9.2";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "zsh";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -48,7 +47,7 @@ in
       hash = "sha256-NvpzQ3S0R4NYLOwJvNZ4IuL5ksd57BYkq1WW3weNL4E=";
     };
 
-    buildDeps = [gnumake perl texinfo pkg-config];
+    buildDeps = [perl texinfo pkg-config];
     # util-linux supplies Linux session tools; zsh does not use them on Darwin.
     runtimeDeps =
       [ncurses pcre2]
@@ -58,7 +57,9 @@ in
         else [util-linux]
       );
     propagatedDeps = [];
-    configureFlags = builtins.concatStringsSep " " [
+
+    dontDisableStatic = true;
+    configureFlags = [
       "--enable-maildir-support"
       "--enable-multibyte"
       "--with-tcsetpgrp"

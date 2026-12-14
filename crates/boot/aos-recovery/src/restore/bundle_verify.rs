@@ -9,12 +9,15 @@ use std::process::Command;
 use aos_boot_identity::{BootSlot, parse_normal, parse_recovery, pe::read_uki_text};
 
 use crate::trust;
+use crate::{HELPER_TIMEOUT, VERITY_TIMEOUT, run_bounded_helper};
 
 use super::{BUNDLE_DIR, Component, RestoreError, bounded_regular, sha256, stderr_reason};
 
 const MANIFEST: &str = "/run/aos-recovery/media/aos/recovery/recovery-bundle.json";
 const SIGNATURE: &str = "/run/aos-recovery/media/aos/recovery/recovery-bundle.json.sig";
 const MAX_COMPONENTS: usize = 10;
+const MAX_OS_RELEASE_BYTES: u64 = 64 * 1024;
+const MAX_SMALL_COMPONENT_BYTES: u64 = 4096;
 
 const MANIFEST_FILTER: &str = r#"
   def exact_keys($expected_keys): (keys | sort) == ($expected_keys | sort);
@@ -57,15 +60,17 @@ pub(super) fn verify_manifest_signature() -> Result<(), RestoreError> {
 
 pub(super) fn parse_manifest() -> Result<(String, BTreeMap<String, Component>), RestoreError> {
     let text = project_manifest(Path::new("/bin/jq"), Path::new(MANIFEST))?;
-    let os_release = fs::read_to_string("/etc/os-release")?;
+    let os_release_bytes =
+        aos_boot_media::read_bounded_file(Path::new("/etc/os-release"), MAX_OS_RELEASE_BYTES)?;
+    let os_release = String::from_utf8(os_release_bytes)
+        .map_err(|error| RestoreError::Manifest(error.to_string()))?;
     parse_manifest_projection(&text, &os_release, std::env::consts::ARCH)
 }
 
 pub(super) fn project_manifest(jq: &Path, manifest: &Path) -> Result<String, RestoreError> {
-    let output = Command::new(jq)
-        .args(["-er", MANIFEST_FILTER])
-        .arg(manifest)
-        .output()?;
+    let mut command = Command::new(jq);
+    command.args(["-er", MANIFEST_FILTER]).arg(manifest);
+    let output = run_bounded_helper(&mut command, HELPER_TIMEOUT)?;
     if !output.status.success() {
         return Err(RestoreError::Manifest(stderr_reason(&output)));
     }
@@ -183,7 +188,9 @@ pub(super) fn canonical_bundle_root_hash(
     let component = components
         .get("root-hash")
         .ok_or_else(|| RestoreError::Manifest("bundle has no root-hash component".into()))?;
-    let text = fs::read_to_string(&component.path)?;
+    let bytes = aos_boot_media::read_bounded_file(&component.path, MAX_SMALL_COMPONENT_BYTES)?;
+    let text =
+        String::from_utf8(bytes).map_err(|error| RestoreError::Component(error.to_string()))?;
     let root_hash = text.trim();
     if !aos_boot_media::digest::is_canonical(root_hash) {
         return Err(RestoreError::Component(
@@ -265,12 +272,13 @@ pub(super) fn verify_bundle_verity(
     let hash = components
         .get("root-verity")
         .ok_or_else(|| RestoreError::Manifest("bundle has no root-verity component".into()))?;
-    let output = Command::new("/bin/veritysetup")
+    let mut command = Command::new("/bin/veritysetup");
+    command
         .arg("verify")
         .arg(&root.path)
         .arg(&hash.path)
-        .arg(root_hash)
-        .output()?;
+        .arg(root_hash);
+    let output = run_bounded_helper(&mut command, VERITY_TIMEOUT)?;
     if !output.status.success() {
         return Err(RestoreError::Component(format!(
             "root image and verity tree are incoherent: {}",
@@ -292,7 +300,9 @@ pub(super) fn verify_recovery_entries(
             })?;
         let expected =
             format!("title AOS Recovery {copy} ({release})\nefi /EFI/AOS/recovery-{suffix}.efi\n");
-        if fs::read(&component.path)? != expected.as_bytes() {
+        if aos_boot_media::read_bounded_file(&component.path, MAX_SMALL_COMPONENT_BYTES)?
+            != expected.as_bytes()
+        {
             return Err(RestoreError::Component(format!(
                 "recovery-entry-{suffix} is not canonical for the bundle"
             )));
@@ -306,6 +316,7 @@ pub(super) fn extract_uki_section(
     section: &str,
     id: &str,
 ) -> Result<String, RestoreError> {
-    read_uki_text(uki, section)
-        .map_err(|error| RestoreError::Component(format!("cannot inspect .{section} in {id}: {error}")))
+    read_uki_text(uki, section).map_err(|error| {
+        RestoreError::Component(format!("cannot inspect .{section} in {id}: {error}"))
+    })
 }

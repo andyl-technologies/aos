@@ -112,10 +112,12 @@ fn multicast_recipient_selection_is_shared_across_route_copies() {
             &opportunity,
             ContentHash::from_bytes(b"recipient-seed"),
             &topology,
-            &membership,
-            None,
-            Some(&crucible_engine::model::NetworkSelection::KeyedUniform),
-            Some(&retain),
+            NetworkRecipientSubsetPolicy {
+                membership_version: &membership,
+                drop_members: None,
+                selection: Some(&crucible_engine::model::NetworkSelection::KeyedUniform),
+                retain_count: Some(&retain),
+            },
         )
         .unwrap_or_else(|error| panic!("recipient selection: {error}"));
         outcomes.push(effects.is_dropped());
@@ -348,13 +350,18 @@ fn burst_error_typed_effect_advances_retained_state_and_drops_frame() {
         &mut payload,
         &mut effects,
         &mut state,
-        &action,
-        &opportunity(11),
-        ContentHash::from_bytes(b"burst-error-production-path"),
-        &topology,
-        always,
-        never,
-        &id("burst-error-parameters"),
+        FrameActionContext {
+            action: &action,
+            opportunity: &opportunity(11),
+            scenario_seed: ContentHash::from_bytes(b"burst-error-production-path"),
+            topology: &topology,
+            resource_limits: FaultResourceLimits::default(),
+        },
+        NetworkBurstErrorPolicy {
+            good_to_bad: always,
+            bad_to_good: never,
+            parameters: &id("burst-error-parameters"),
+        },
     )
     .unwrap_or_else(|error| panic!("production burst-error application: {error}"));
 
@@ -456,10 +463,12 @@ fn queue_reschedule_preserves_exact_partially_served_work() {
         &mut queue,
         &mut [],
         &action,
-        crucible_engine::model::NetworkQueueDiscipline::Fifo,
-        None,
-        500_000_000_000,
-        None,
+        NetworkQueueRescheduleSpec {
+            discipline: crucible_engine::model::NetworkQueueDiscipline::Fifo,
+            parameters: None,
+            now: 500_000_000_000,
+            arriving: None,
+        },
     )
     .unwrap_or_else(|error| panic!("partial queue reschedule: {error}"));
     assert_eq!(queue.reservations[0].remaining_tick_bits, 4_000_000_000_000);

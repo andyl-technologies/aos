@@ -19,6 +19,18 @@ pub(in crate::registry_ops) fn validate_transparency_statement(
     registry_name: &str,
     key_id: &str,
 ) -> Result<()> {
+    let build_definition =
+        validate_statement_header_and_params(entry, statement, registry_name, key_id)?;
+    validate_statement_subjects(entry, statement)?;
+    validate_statement_source_dependency(entry, build_definition)
+}
+
+fn validate_statement_header_and_params<'a>(
+    entry: &PackageProvenanceTransparencyLogEntry,
+    statement: &'a Value,
+    registry_name: &str,
+    key_id: &str,
+) -> Result<&'a Value> {
     if entry.body.statement.path != entry.body.provenance {
         bail!(
             "package transparency log entry {} statement path '{}' does not match provenance '{}'",
@@ -110,17 +122,21 @@ pub(in crate::registry_ops) fn validate_transparency_statement(
         &entry.body.provenance,
         "externalParameters.provenance",
     )?;
+    Ok(build_definition)
+}
 
-    let package_subject = provenance_statement_named_object(
-        json_array(statement, "subject")?,
-        &entry.body.store_path,
-    )
-    .with_context(|| {
-        format!(
-            "locating package subject '{}' for transparency log entry {}",
-            entry.body.store_path, entry.body.sequence
-        )
-    })?;
+fn validate_statement_subjects(
+    entry: &PackageProvenanceTransparencyLogEntry,
+    statement: &Value,
+) -> Result<()> {
+    let subjects = json_array(statement, "subject")?;
+    let package_subject = provenance_statement_named_object(subjects, &entry.body.store_path)
+        .with_context(|| {
+            format!(
+                "locating package subject '{}' for transparency log entry {}",
+                entry.body.store_path, entry.body.sequence
+            )
+        })?;
     ensure_json_value(
         package_subject,
         "digest",
@@ -132,14 +148,13 @@ pub(in crate::registry_ops) fn validate_transparency_statement(
         "aos:package-runtime-binding:{}:{}:{}",
         entry.body.package, entry.body.version, entry.body.platform
     );
-    let binding_subject =
-        provenance_statement_named_object(json_array(statement, "subject")?, &binding_subject_name)
-            .with_context(|| {
-                format!(
-                    "locating runtime binding subject '{}' for transparency log entry {}",
-                    binding_subject_name, entry.body.sequence
-                )
-            })?;
+    let binding_subject = provenance_statement_named_object(subjects, &binding_subject_name)
+        .with_context(|| {
+            format!(
+                "locating runtime binding subject '{}' for transparency log entry {}",
+                binding_subject_name, entry.body.sequence
+            )
+        })?;
     let binding_digest = sha256_digest_from_statement_digest(
         binding_subject.get("digest").with_context(|| {
             format!("runtime binding subject '{binding_subject_name}' missing digest")
@@ -168,42 +183,45 @@ pub(in crate::registry_ops) fn validate_transparency_statement(
         "aos:package-measurement:{}:{}:{}",
         entry.body.package, entry.body.version, entry.body.platform
     );
-    let measurement_subject = provenance_statement_named_object(
-        json_array(statement, "subject")?,
-        &measurement_subject_name,
-    )
-    .with_context(|| {
-        format!(
-            "locating measurement subject '{}' for transparency log entry {}",
-            measurement_subject_name, entry.body.sequence
-        )
-    })?;
+    let measurement_subject =
+        provenance_statement_named_object(subjects, &measurement_subject_name).with_context(
+            || {
+                format!(
+                    "locating measurement subject '{}' for transparency log entry {}",
+                    measurement_subject_name, entry.body.sequence
+                )
+            },
+        )?;
     ensure_json_value(
         measurement_subject,
         "digest",
         &provenance_digest_map(&entry.body.measurement),
         "measurement subject digest",
-    )?;
+    )
+}
 
-    if let Some(source) = &entry.body.source {
-        let source_uri = format!("nix:{}", source.store_path);
-        let dependencies = json_array(build_definition, "resolvedDependencies")?;
-        let dependency =
-            provenance_statement_named_uri(dependencies, &source_uri).with_context(|| {
-                format!(
-                    "locating source dependency '{}' for transparency log entry {}",
-                    source_uri, entry.body.sequence
-                )
-            })?;
-        ensure_json_value(
-            dependency,
-            "digest",
-            &provenance_digest_map(&source.nar_hash),
-            "source dependency digest",
-        )?;
-    }
-
-    Ok(())
+fn validate_statement_source_dependency(
+    entry: &PackageProvenanceTransparencyLogEntry,
+    build_definition: &Value,
+) -> Result<()> {
+    let Some(source) = &entry.body.source else {
+        return Ok(());
+    };
+    let source_uri = format!("nix:{}", source.store_path);
+    let dependencies = json_array(build_definition, "resolvedDependencies")?;
+    let dependency =
+        provenance_statement_named_uri(dependencies, &source_uri).with_context(|| {
+            format!(
+                "locating source dependency '{}' for transparency log entry {}",
+                source_uri, entry.body.sequence
+            )
+        })?;
+    ensure_json_value(
+        dependency,
+        "digest",
+        &provenance_digest_map(&source.nar_hash),
+        "source dependency digest",
+    )
 }
 
 fn provenance_statement_named_object<'a>(objects: &'a [Value], name: &str) -> Result<&'a Value> {

@@ -97,8 +97,9 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                             .as_ref()
                             .is_some_and(|claim| claim.input.mount_options != input.mount_options))
                 {
-                    run_success(
+                    state::run_zfs_command(
                         &input.zfs,
+                        "zfs",
                         &["unmount", "--", &full],
                         invocation.effect.timeout_ms,
                     )?;
@@ -133,8 +134,9 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             if let Some(claim) = &claim {
                 let name = full_dataset_name(&claim.input)?;
                 if inspect(&claim.input.zfs, &name, &claim.input.properties)?.mounted {
-                    run_success(
+                    state::run_zfs_command(
                         &claim.input.zfs,
+                        "zfs",
                         &["unmount", "--", &name],
                         invocation.effect.timeout_ms,
                     )?;
@@ -245,7 +247,12 @@ fn set_property(
 ) -> Result<()> {
     validate_property(key, value)?;
     let assignment = format!("{key}={value}");
-    run_success(zfs, &["set", &assignment, "--", dataset], remaining_millis)
+    state::run_zfs_command(
+        zfs,
+        "zfs",
+        &["set", &assignment, "--", dataset],
+        remaining_millis,
+    )
 }
 
 fn push_property(arguments: &mut Vec<String>, key: &str, value: &str) -> Result<()> {
@@ -257,17 +264,7 @@ fn push_property(arguments: &mut Vec<String>, key: &str, value: &str) -> Result<
 
 fn run_owned(executable: &Path, arguments: &[String], remaining_millis: u64) -> Result<()> {
     let borrowed = arguments.iter().map(String::as_str).collect::<Vec<_>>();
-    run_success(executable, &borrowed, remaining_millis)
-}
-
-fn run_success(executable: &Path, arguments: &[&str], remaining_millis: u64) -> Result<()> {
-    let output = run_native(executable, arguments, remaining_millis)?;
-    ensure!(
-        output.status.success(),
-        "zfs command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    Ok(())
+    state::run_zfs_command(executable, "zfs", &borrowed, remaining_millis)
 }
 
 fn full_dataset_name(desired: &Desired) -> Result<String> {

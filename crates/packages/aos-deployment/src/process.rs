@@ -69,36 +69,6 @@ impl Write for OperatorDiagnostics {
     }
 }
 
-/// Supplies a fixed budget for effect-free catalog and drift probes.
-pub struct FixedBudgetControl {
-    remaining_millis: u64,
-}
-
-impl FixedBudgetControl {
-    /// Creates a fixed runtime budget measured in milliseconds.
-    pub const fn new(remaining_millis: u64) -> Self {
-        Self { remaining_millis }
-    }
-}
-
-impl RuntimeControl for FixedBudgetControl {
-    fn is_cancelled(&self) -> bool {
-        false
-    }
-
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-
-    fn attempt_remaining_millis(&self) -> u64 {
-        self.remaining_millis
-    }
-
-    fn recovery_remaining_millis(&self) -> u64 {
-        self.remaining_millis
-    }
-}
-
 /// Carries the bounded output of one fully reaped helper process.
 pub struct ProcessOutput {
     /// Records the exit status after the child is fully reaped.
@@ -231,10 +201,12 @@ fn run_with_diagnostics(
         &mut child,
         &leader,
         group,
-        input,
-        output_limit,
-        control,
-        deadline,
+        IoExchange {
+            input,
+            output_limit,
+            control,
+            deadline,
+        },
         diagnostics,
     );
     if result.is_err() {
@@ -243,15 +215,18 @@ fn run_with_diagnostics(
     result
 }
 
-#[allow(clippy::too_many_arguments)]
+struct IoExchange<'a> {
+    input: Option<&'a [u8]>,
+    output_limit: usize,
+    control: &'a dyn RuntimeControl,
+    deadline: Instant,
+}
+
 fn exchange_io(
     child: &mut Child,
     leader: &OwnedFd,
     group: rustix::process::Pid,
-    input: Option<&[u8]>,
-    output_limit: usize,
-    control: &dyn RuntimeControl,
-    deadline: Instant,
+    exchange: IoExchange<'_>,
     mut diagnostics: Option<&mut dyn Write>,
 ) -> Result<ProcessOutput, io::Error> {
     let mut stdout = child
@@ -264,7 +239,7 @@ fn exchange_io(
         .take()
         .ok_or_else(|| io::Error::other("process stderr is unavailable"))?;
     set_nonblocking(&stderr)?;
-    let mut stdin = match input {
+    let mut stdin = match exchange.input {
         Some(_) => {
             let pipe = child
                 .stdin
@@ -284,11 +259,11 @@ fn exchange_io(
     let mut group_terminated = false;
 
     loop {
-        require_budget(control, deadline)?;
+        require_budget(exchange.control, exchange.deadline)?;
 
-        if let (Some(bytes), Some(pipe)) = (input, stdin.as_mut()) {
+        if let (Some(bytes), Some(pipe)) = (exchange.input, stdin.as_mut()) {
             while input_offset < bytes.len() {
-                require_budget(control, deadline)?;
+                require_budget(exchange.control, exchange.deadline)?;
                 match pipe.write(&bytes[input_offset..]) {
                     Ok(0) => {
                         return Err(io::Error::new(
@@ -308,11 +283,23 @@ fn exchange_io(
         }
 
         if !stdout_eof {
-            stdout_eof = read_available(&mut stdout, &mut output, output_limit, control, deadline)?;
+            stdout_eof = read_available(
+                &mut stdout,
+                &mut output,
+                exchange.output_limit,
+                exchange.control,
+                exchange.deadline,
+            )?;
         }
         if !stderr_eof {
             let previous_length = errors.len();
-            stderr_eof = read_available(&mut stderr, &mut errors, output_limit, control, deadline)?;
+            stderr_eof = read_available(
+                &mut stderr,
+                &mut errors,
+                exchange.output_limit,
+                exchange.control,
+                exchange.deadline,
+            )?;
             if let Some(writer) = diagnostics.as_mut() {
                 // A closed operator console must not change mutation semantics.
                 let _ = writer.write_all(&errors[previous_length..]);
@@ -424,6 +411,8 @@ fn invalid(message: impl Into<String>) -> io::Error {
 
 #[cfg(test)]
 mod tests {
+    use aos_activation::adapter::FixedRuntimeControl;
+
     use super::*;
 
     const HELPER_TEST: &str = "process::tests::bounded_process_helper";
@@ -431,7 +420,7 @@ mod tests {
     #[test]
     fn bounded_handler_runs_with_usable_control() {
         let mut command = helper_command();
-        let control = FixedBudgetControl::new(2_000);
+        let control = FixedRuntimeControl::new(2_000);
 
         let output = run_bounded(&mut command, None, 16 * 1024, &control, &[])
             .expect("bounded native handler completes");
@@ -468,7 +457,7 @@ mod tests {
             sender: Some(sender),
         };
         let mut command = helper_command();
-        let control = FixedBudgetControl::new(2_000);
+        let control = FixedRuntimeControl::new(2_000);
 
         let output = run_handler(&mut command, b"", 16 * 1024, &control, &mut diagnostics)
             .expect("a full diagnostic queue cannot block the handler");
@@ -513,7 +502,7 @@ mod tests {
             "process::tests::diagnostic_process_helper",
             "--nocapture",
         ]);
-        let control = FixedBudgetControl::new(5_000);
+        let control = FixedRuntimeControl::new(5_000);
 
         let output = run_handler(
             &mut command,

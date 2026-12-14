@@ -13,22 +13,44 @@ pub(super) struct SearchResolution {
     pub(super) selected_transition: Option<FaultObjectId>,
 }
 
-// crucible-lint: allow rust-allow -- search policy evaluation keeps all canonical identity and mutable decision inputs explicit.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SearchPolicyContext<'a> {
+    pub(super) program: ContentHash,
+    pub(super) binding: &'a FaultBinding,
+    pub(super) opportunity: Option<&'a FaultOpportunity>,
+    pub(super) sample_identity: ContentHash,
+    pub(super) overrides: &'a BTreeMap<SearchChoiceId, SearchOverride>,
+    pub(super) coordinate: FaultCoordinate,
+    pub(super) resource_limits: FaultResourceLimits,
+}
+
+pub(super) struct SearchPolicyState<'a> {
+    pub(super) values: &'a mut Vec<SignalValue>,
+    pub(super) decision: &'a mut MappingDecision,
+    pub(super) state: &'a mut BindingRuntimeState,
+    pub(super) consumed_overrides: &'a mut std::collections::BTreeSet<SearchChoiceId>,
+    pub(super) evaluation: &'a mut BindingEvaluation,
+}
+
 pub(super) fn apply_search_policy(
-    program: ContentHash,
-    binding: &FaultBinding,
-    opportunity: Option<&FaultOpportunity>,
-    sample_identity: ContentHash,
-    values: &mut Vec<SignalValue>,
-    decision: &mut MappingDecision,
-    state: &mut BindingRuntimeState,
-    overrides: &BTreeMap<SearchChoiceId, SearchOverride>,
-    consumed_overrides: &mut std::collections::BTreeSet<SearchChoiceId>,
-    coordinate: FaultCoordinate,
-    evaluation: &mut BindingEvaluation,
-    resource_limits: FaultResourceLimits,
+    context: SearchPolicyContext<'_>,
+    policy_state: SearchPolicyState<'_>,
 ) -> Result<SearchResolution, BindingRuntimeError> {
+    let SearchPolicyContext {
+        program,
+        binding,
+        opportunity,
+        sample_identity,
+        overrides,
+        coordinate,
+        resource_limits,
+    } = context;
+    let SearchPolicyState {
+        values,
+        decision,
+        state,
+        consumed_overrides,
+        evaluation,
+    } = policy_state;
     let (candidates_digest, candidate_count, candidate_semantics, mut selected_index) =
         match binding.search() {
             BindingSearchPolicy::Fixed
@@ -196,19 +218,21 @@ pub(super) fn object_candidates_digest(candidates: &[FaultObjectId]) -> ContentH
     ContentHash::from_canonical_material("crucible.search-candidates.v1", &material)
 }
 
-// crucible-lint: allow rust-allow -- sample recording authenticates values, evidence, identity, coordinate, and opportunity together.
-#[allow(clippy::too_many_arguments)]
+pub(super) struct SampleObservationContext<'a> {
+    pub(super) binding: &'a FaultBinding,
+    pub(super) values: &'a [SignalValue],
+    pub(super) evidence: ContentHash,
+    pub(super) coordinate: FaultCoordinate,
+    pub(super) opportunity: Option<&'a FaultOpportunity>,
+    pub(super) resource_limits: FaultResourceLimits,
+}
+
 pub(super) fn record_sample(
-    binding: &FaultBinding,
-    state: &mut BindingRuntimeState,
-    values: &[SignalValue],
-    evidence: ContentHash,
+    context: SampleObservationContext<'_>,
     sample_identity: ContentHash,
-    coordinate: FaultCoordinate,
-    opportunity: Option<&FaultOpportunity>,
     force: bool,
+    state: &mut BindingRuntimeState,
     evaluation: &mut BindingEvaluation,
-    resource_limits: FaultResourceLimits,
 ) -> Result<bool, BindingRuntimeError> {
     let changed = state.last_sample_identity != Some(sample_identity);
     state.sample_count = state
@@ -224,7 +248,7 @@ pub(super) fn record_sample(
             .ok_or(BindingRuntimeError::ObservationSequenceOverflow)?
     };
     let retain = force
-        || match binding.observability().samples {
+        || match context.binding.observability().samples {
             SampleObservation::EverySample => true,
             SampleObservation::ChangesAndEffects => changed,
             SampleObservation::EveryNth { stride } => {
@@ -232,32 +256,24 @@ pub(super) fn record_sample(
             }
         };
     if retain {
-        push_sample_observation(
-            binding,
-            values,
-            evidence,
-            changed,
-            coordinate,
-            opportunity,
-            evaluation,
-            resource_limits,
-        )?;
+        push_sample_observation(context, changed, evaluation)?;
     }
     Ok(retain)
 }
 
-// crucible-lint: allow rust-allow -- observation emission preserves every canonical sample and opportunity field.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn push_sample_observation(
-    binding: &FaultBinding,
-    values: &[SignalValue],
-    evidence: ContentHash,
+    context: SampleObservationContext<'_>,
     changed: bool,
-    coordinate: FaultCoordinate,
-    opportunity: Option<&FaultOpportunity>,
     evaluation: &mut BindingEvaluation,
-    resource_limits: FaultResourceLimits,
 ) -> Result<(), BindingRuntimeError> {
+    let SampleObservationContext {
+        binding,
+        values,
+        evidence,
+        coordinate,
+        opportunity,
+        resource_limits,
+    } = context;
     evaluation.observations.push(FaultObservation {
         semantic_version: FAULT_RUNTIME_STATE_VERSION,
         kind: if changed {

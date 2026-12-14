@@ -22,39 +22,19 @@
   # glibc's malloc. Matches nixpkgs's rust-jemalloc-sys overrideAttrs.
   jemallocRust = jemalloc.overrideAttrs (old: {
     pname = "jemalloc-rust";
-    phases =
-      builtins.map (
-        p:
-          if p.name == "configure"
-          then {
-            name = "configure";
-            # jemalloc links its C++ shim through CC and otherwise leaves the
-            # Darwin libc++ ABI symbols unresolved.
-            script =
-              if stdenv.hostPlatform.isDarwin
-              then ''
-                export LDFLAGS="-lc++ -lc++abi -lunwind"
-                ./configure \
-                  --prefix=$out \
-                  --build=${stdenv.buildPlatform.config} \
-                  --host=${stdenv.hostPlatform.config} \
-                  --enable-shared \
-                  --enable-static \
-                  --with-private-namespace=_rjem_ \
-                  --with-jemalloc-prefix=_rjem_
-              ''
-              else ''
-                ./configure \
-                  --prefix=$out \
-                  --enable-shared \
-                  --enable-static \
-                  --with-private-namespace=_rjem_ \
-                  --with-jemalloc-prefix=_rjem_
-              '';
-          }
-          else p
-      )
-      old.phases;
+    # jemalloc links its C++ shim through CC and otherwise leaves the Darwin
+    # libc++ ABI symbols unresolved.
+    preConfigure =
+      lib.optionalString stdenv.hostPlatform.isDarwin ''
+        export LDFLAGS="-lc++ -lc++abi -lunwind"
+      ''
+      + (old.preConfigure or "");
+    configureFlags =
+      (old.configureFlags or [])
+      ++ [
+        "--with-private-namespace=_rjem_"
+        "--with-jemalloc-prefix=_rjem_"
+      ];
     checks = null;
   });
 in

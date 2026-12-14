@@ -178,5 +178,7 @@ in {
       SYSTEMD_PKG = ${builtins.toJSON "${pkgs.systemd}"}
       UTIL_LINUX_PKG = ${builtins.toJSON "${pkgs.util-linux}"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_config-image-generation-axes.py;
 }

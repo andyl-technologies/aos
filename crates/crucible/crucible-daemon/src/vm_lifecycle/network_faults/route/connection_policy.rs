@@ -2,24 +2,37 @@
 
 use super::*;
 
-// crucible-lint: allow rust-allow -- connection-state evaluation preserves the complete authenticated frame context.
-#[allow(clippy::too_many_arguments)]
+/// Policy parameters governing one bounded connection-state table mutation.
+pub(in super::super) struct NetworkConnectionStatePolicy<'a> {
+    pub(in super::super) table_bound: u32,
+    pub(in super::super) flow_key: &'a FaultObjectId,
+    pub(in super::super) state_machine: &'a FaultObjectId,
+    pub(in super::super) transition_event: &'a FaultObjectId,
+    pub(in super::super) overflow: &'a crucible_engine::model::NetworkConnectionOverflow,
+}
+
 pub(in super::super) fn apply_network_connection_state(
     payload: &[u8],
     effects: &mut crucible_engine::ResolvedNetworkFrameEffects,
     state: &mut NetworkEffectRuntimeState,
-    topology: &crucible_engine::model::WorldFaultTopology,
-    action: &ResolvedBindingAction,
-    opportunity: &FaultOpportunity,
-    scenario_seed: ContentHash,
-    table_bound: u32,
-    flow_key: &FaultObjectId,
-    state_machine: &FaultObjectId,
-    transition_event: &FaultObjectId,
-    overflow: &crucible_engine::model::NetworkConnectionOverflow,
+    context: FrameActionContext<'_>,
+    policy: NetworkConnectionStatePolicy<'_>,
     typed_response: &mut Option<FaultObjectId>,
-    resource_limits: FaultResourceLimits,
 ) -> Result<Option<u64>, SchedulerError> {
+    let FrameActionContext {
+        action,
+        opportunity,
+        scenario_seed,
+        topology,
+        resource_limits,
+    } = context;
+    let NetworkConnectionStatePolicy {
+        table_bound,
+        flow_key,
+        state_machine,
+        transition_event,
+        overflow,
+    } = policy;
     let flow = network_packet_key(payload, topology, flow_key, action)?;
     let owner = NetworkEffectStateKey::from_action(action);
     let initial = network_state_machine_initial(topology, state_machine, action)?;

@@ -41,53 +41,20 @@
   scenario = pkgs.writeTextFile {
     name = "linux-workerd-scenario";
     destination = "/scenario.py";
-    text = ''
-      import json
-      import os
-      import pathlib
-      import subprocess
-
-      assert os.uname().machine == "aarch64", os.uname()
-      specs = json.loads(pathlib.Path("${probeSpecs}/specs.json").read_text())
-      closure_files = ${builtins.toJSON (builtins.mapAttrs (_: value: "${value}/store-paths") packageClosures)}
-      packages = ${builtins.toJSON (builtins.listToAttrs (map (name: {
-          inherit name;
-          value = target.${name}.outPath;
-        })
-        packageNames))}
-
-      for name, output in packages.items():
-          closure = pathlib.Path(closure_files[name]).read_text().splitlines()
-          work = pathlib.Path("/tmp") / name
-          work.mkdir()
-          spec = work / "spec.json"
-          spec.write_text(json.dumps(specs[name]))
-          report = work / "report.json"
-          environment = os.environ.copy()
-          environment.update({
-              "PATH": "",
-              "AOS_QUALIFICATION_PACKAGE": name,
-              "AOS_QUALIFICATION_PLATFORM": "aarch64-linux",
-              "AOS_QUALIFICATION_PACKAGE_OUTPUTS": json.dumps({"out": output}),
-              "AOS_QUALIFICATION_PACKAGE_CLOSURE": json.dumps(closure),
-              "AOS_QUALIFICATION_PACKAGE_PROFILE": str(work / "profile"),
-              "AOS_QUALIFICATION_PROBE_WORK": str(work),
-              "AOS_QUALIFICATION_PROBE_REPORT": str(report),
-              "AOS_QUALIFICATION_PYTHON": "${target.python3}/bin/python3",
-              "AOS_QUALIFICATION_BASH": "${target.bash}/bin/bash",
-              "AOS_QUALIFICATION_CC": "/unavailable/cc",
-              "AOS_QUALIFICATION_CXX": "/unavailable/c++",
+    text =
+      ''
+        PROBE_SPECS_PATH = ${builtins.toJSON "${probeSpecs}/specs.json"}
+        CLOSURE_FILES = ${builtins.toJSON (builtins.mapAttrs (_: value: "${value}/store-paths") packageClosures)}
+        PACKAGES = ${builtins.toJSON (builtins.listToAttrs (map (name: {
+            inherit name;
+            value = target.${name}.outPath;
           })
-          subprocess.run(
-              ["${target.python3}/bin/python3", "${probeRunner}/probe.py", str(spec)],
-              env=environment,
-              check=True,
-          )
-          result = json.loads(report.read_text())
-          assert result["package"] == name, result
-          assert result["platform"] == "aarch64-linux", result
-          print(json.dumps(result, sort_keys=True), flush=True)
-    '';
+          packageNames))}
+        TARGET_PYTHON = ${builtins.toJSON "${target.python3}/bin/python3"}
+        TARGET_BASH = ${builtins.toJSON "${target.bash}/bin/bash"}
+        PROBE_RUNNER_SCRIPT = ${builtins.toJSON "${probeRunner}/probe.py"}
+      ''
+      + builtins.readFile ./_linux-workerd-scenario.py;
   };
   empty = target.writeTextFile {
     name = "linux-workerd-empty-system";

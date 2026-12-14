@@ -107,13 +107,7 @@ impl CampaignTransferOperationId {
     /// Renders the canonical lowercase operation identity.
     #[must_use]
     pub fn to_hex(self) -> String {
-        const HEX: &[u8; 16] = b"0123456789abcdef";
-        let mut encoded = String::with_capacity(64);
-        for byte in self.0 {
-            encoded.push(HEX[(byte >> 4) as usize] as char);
-            encoded.push(HEX[(byte & 0x0f) as usize] as char);
-        }
-        encoded
+        aos_core::digest::encode_hex(&self.0)
     }
 }
 

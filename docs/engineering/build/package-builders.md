@@ -6,6 +6,54 @@ dependency probing, hardening exceptions, parallelism, and fixed-output
 dependency fetches. The introductory packaging walkthrough is
 [Package an application for AOS](../../users/aos/package-authoring.md).
 
+The language-specific builders themselves live in focused modules under
+`pkgs/build-support/_builders/` (`cargo.nix`, `go.nix`, `bazel.nix`,
+`autotools.nix`, `cmake.nix`, `meson.nix`, and `python.nix`, plus shared
+`_common.nix`, `pkgs/build-support/_builders/_cc-for-build.nix`,
+`pkgs/build-support/_builders/_gpgrt-config.nix`,
+`_cargo-build-linker.nix`, and `_cross-introspection.nix` helpers) and are
+re-exported into the package set by the
+`pkgs/build-support/_language-builders.nix` facade. When cross-compiling
+packages with build-time C/C++ code generators, use
+`pkgs/build-support/_builders/_cc-for-build.nix` to generate
+`.aos-build-tools/cc-for-build` (and optionally `cxx-for-build`) wrappers that
+strip target SDK, include, library, and architecture flags before invoking the
+build compiler. For cross-compiled GnuPG-ecosystem packages that probe
+`libgpg-error` metadata through `gpgrt-config`, use
+`pkgs/build-support/_builders/_gpgrt-config.nix` to emit a native
+`.aos-build-tools/gpgrt-config` wrapper and wire `GPGRT_CONFIG`,
+`PKG_CONFIG_LIBDIR`, and `PKG_CONFIG_PATH` to the target `.pc` directories.
+
+Family-specific recipe helpers outside `_language-builders.nix` handle repeated
+packaging patterns without duplicating phase boilerplate:
+
+- `pkgs/build-support/_make-package.nix` builds plain-Makefile packages with
+  configurable subdirectories (`makeDir`), shared/per-phase flags and targets,
+  optional check phases (`doCheck` / `doCrossCheck`), and `overrideAttrs`
+  preservation.
+- `pkgs/build-support/_perl-module.nix` packages pure-Perl CPAN modules,
+  validates module loading against `buildPackages.perl` and native dependency
+  counterparts during cross-builds, and records the target runtime closure in
+  `nix-support/runtime-closure`.
+- `pkgs/build-support/_perl-xs-module.nix` builds compiled Perl XS
+  (`ExtUtils::MakeMaker`) CPAN modules with deterministic `perllocal.pod`/`.packlist`
+  cleanup, runtime-closure registration, and cross-compilation configuration.
+- `pkgs/libs/_docbook-xml.nix` packages DocBook XML 4.x document type
+  definitions under `share/xml/docbook/schema/dtd/<version>`.
+- `pkgs/libs/_xorg-package.nix` builds leaf X.Org autotools packages from
+  upstream release tarballs with `pkg-config` in `buildDeps`, cross-build
+  `--enable-malloc0returnsnull` / `--disable-malloc0returnsnull` configuration
+  for `XORG_CHECK_MALLOC_ZERO`, optional `$out/lib/pkgconfig` compatibility
+  symlinks, and `COPYING` license installation.
+- `pkgs/security/_selinux-component.nix` builds SELinux userspace components
+  from subdirectories of the shared upstream `selinux` release tarball with
+  consistent `PREFIX`, `CFLAGS`/`LDFLAGS`, and `NIX_BUILD_CORES` plumbing.
+- `pkgs/toolchain/java/_jamvm.nix` builds JamVM pure-C Java Virtual Machine
+  releases (`jamvm-1_5`, `jamvm-2_0`) against a selected GNU Classpath,
+  applying the reviewed AArch64 and Darwin backports, running positive and
+  malformed-classfile bytecode smoke tests, and creating the `bin/java`
+  symlink.
+
 ## Dependencies, hardening, and parallelism
 
 `mkDerivation` already supplies the wrapped compiler and bootstrap tools.

@@ -40,12 +40,7 @@ impl GuestEntropySeed {
     /// Returns the seed bytes as lowercase hexadecimal text.
     #[must_use]
     pub(super) fn to_lower_hex(self) -> String {
-        let mut hex = String::with_capacity(GUEST_ENTROPY_SEED_BYTES * 2);
-        for byte in self.bytes {
-            hex.push(nibble_to_hex(byte >> 4));
-            hex.push(nibble_to_hex(byte & 0x0f));
-        }
-        hex
+        super::helpers::encode_lowercase_hex(&self.bytes)
     }
 }
 
@@ -85,10 +80,4 @@ fn splitmix64(mut value: u64) -> u64 {
     value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     value ^ (value >> 31)
-}
-
-fn nibble_to_hex(nibble: u8) -> char {
-    const LOWER_HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
-
-    char::from(LOWER_HEX_DIGITS[usize::from(nibble & 0x0f)])
 }

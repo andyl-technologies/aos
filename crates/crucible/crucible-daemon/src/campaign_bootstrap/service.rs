@@ -1,11 +1,76 @@
 //! Coupled serving lifecycle for the campaign listener, runtimes, and executor.
 
 use std::io;
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use super::*;
+use crate::{
+    AttachedPackagedQemuExecutor, CampaignLoopbackServer, CampaignLoopbackServerReport,
+    CampaignLoopbackServerShutdown, ExecutorLocalServiceReport, UnixPeerCampaignPolicy,
+};
+
+use super::authority::CampaignLocalAuthorizer;
+use super::error::CampaignLocalServiceError;
+use super::maintenance::{self, CampaignStoreMaintenanceOwner};
+use super::runtime_registry::{CampaignRuntimeAttachmentHandle, CampaignRuntimeRegistryOwner};
+
+/// Exclusive owner of one durable local CampaignService incarnation.
+pub struct CampaignLocalService {
+    pub(super) server: CampaignLoopbackServer<UnixPeerCampaignPolicy, CampaignLocalAuthorizer>,
+    pub(super) executor: Option<AttachedPackagedQemuExecutor>,
+    pub(super) maintenance: Option<CampaignStoreMaintenanceOwner>,
+    pub(super) _transfer_journal: crate::DirectoryCampaignTransferJournal,
+    // This owner is last so its repository lock outlives runtime and executor
+    // cleanup even when the containing service is dropped without `serve`.
+    pub(super) runtime_registry: CampaignRuntimeRegistryOwner,
+}
+
+/// Final listener and packaged-executor reports from one campaign service incarnation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CampaignLocalServiceReport {
+    listener: CampaignLoopbackServerReport,
+    executor: Option<ExecutorLocalServiceReport>,
+}
+
+impl CampaignLocalServiceReport {
+    /// Returns bounded campaign listener and connection counters.
+    #[must_use]
+    pub const fn listener(self) -> CampaignLoopbackServerReport {
+        self.listener
+    }
+
+    /// Returns the packaged executor shutdown report when one was attached.
+    #[must_use]
+    pub const fn executor(self) -> Option<ExecutorLocalServiceReport> {
+        self.executor
+    }
+}
 
 impl CampaignLocalService {
+    /// Installs a deployment-owned operational diagnostic sink before serving.
+    ///
+    /// The sink receives validated request failures and closed connection
+    /// failure categories without gaining repository or runtime authority.
+    #[must_use]
+    pub fn with_diagnostic_sink(
+        mut self,
+        diagnostic_sink: Arc<dyn crate::CampaignServiceDiagnosticSink>,
+    ) -> Self {
+        self.server = self.server.with_diagnostic_sink(diagnostic_sink);
+        self
+    }
+
+    /// Returns a weak capability for bounded post-bind runtime attachment.
+    ///
+    /// The handle exposes no repository or component-authority access and
+    /// becomes permanently closed when this service begins shutdown or is
+    /// dropped. An attachment already in progress is allowed to finish or fail
+    /// before repository namespace ownership is released.
+    #[must_use]
+    pub fn runtime_attachment_handle(&self) -> CampaignRuntimeAttachmentHandle {
+        self.runtime_registry.handle()
+    }
+
     /// Returns a cloneable sticky shutdown authority.
     #[must_use]
     pub fn shutdown_handle(&self) -> CampaignLoopbackServerShutdown {

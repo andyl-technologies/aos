@@ -6,15 +6,13 @@
 //! are rejected before any entry is unpacked.
 
 use std::fs::{self, File};
-use std::io::{BufReader, Seek as _, SeekFrom, Write as _};
+use std::io::{BufReader, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use aos_archive::{DeterministicTarBuilder, SafeTarOptions, extract_tar_safe};
 use aos_fs::{Durability, OverwritePolicy, StagedFile};
-use aos_oci_types::{
-    ImageIndex, MediaType, RepositoryName, Sha256Digest, Tag, to_canonical_json,
-};
+use aos_oci_types::{ImageIndex, MediaType, RepositoryName, Sha256Digest, Tag, to_canonical_json};
 use serde::Serialize;
 use tempfile::{NamedTempFile, TempDir};
 
@@ -152,8 +150,12 @@ pub fn write_oci_layout(root: &Path, output: &Path) -> Result<VerifiedImage> {
     fs::create_dir_all(&blob_directory).context("creating OCI blob destination")?;
 
     let index_bytes = selected_index_bytes(&verified)?;
-    write_new_file(&output.join("oci-layout"), OCI_LAYOUT_MARKER)?;
-    write_new_file(&output.join("index.json"), &index_bytes)?;
+    let layout_path = output.join("oci-layout");
+    aos_fs::write_new(&layout_path, OCI_LAYOUT_MARKER, 0o644)
+        .with_context(|| format!("creating {}", layout_path.display()))?;
+    let index_path = output.join("index.json");
+    aos_fs::write_new(&index_path, &index_bytes, 0o644)
+        .with_context(|| format!("creating {}", index_path.display()))?;
 
     let mut descriptors = vec![verified.manifest.clone(), verified.config.clone()];
     descriptors.extend(verified.layers.clone());
@@ -187,17 +189,6 @@ fn selected_index_bytes(verified: &VerifiedImage) -> Result<Vec<u8>> {
     };
     index.validate()?;
     to_canonical_json(&index).map_err(Into::into)
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }
 
 /// Writes a deterministic Docker-load archive for one verified platform.

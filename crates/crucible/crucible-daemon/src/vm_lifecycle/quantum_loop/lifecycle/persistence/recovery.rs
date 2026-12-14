@@ -559,9 +559,5 @@ fn valid_process_identity(identity: &QemuProcessIdentity) -> bool {
 }
 
 fn valid_lifecycle_hash(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .as_bytes()
-            .iter()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+    aos_core::digest::is_lower_hex_len(value, 64)
 }

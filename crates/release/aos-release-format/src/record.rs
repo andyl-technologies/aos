@@ -244,7 +244,6 @@ impl ReleaseRecordV1 {
 mod tests {
     use super::*;
     use crate::receipt::{RECEIPT_SIGNATURE_DOMAIN, SIGNED_RECEIPT, SignedEnvelope};
-    use base64::Engine as _;
     use ed25519_dalek::{Signer as _, SigningKey};
 
     #[test]
@@ -294,8 +293,7 @@ mod tests {
             schema_version: SIGNED_RECEIPT.into(),
             key_id: "qualification-authority".into(),
             payload: serde_json::from_slice(&payload)?,
-            signature_base64: base64::engine::general_purpose::STANDARD
-                .encode(signature.to_bytes()),
+            signature_base64: aos_core::encoding::encode_base64(&signature.to_bytes()),
         })?;
 
         let record = ReleaseRecordV1::compose(

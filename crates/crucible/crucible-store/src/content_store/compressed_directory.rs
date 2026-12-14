@@ -17,7 +17,6 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -29,7 +28,7 @@ use super::admin::{
 };
 use super::directory::{
     DirectoryBlobBackend, DirectoryInventoryState, create_dir_all_durable, directory_receipt,
-    sync_directory, visit_directory_objects,
+    visit_directory_objects,
 };
 use super::*;
 
@@ -131,7 +130,9 @@ impl CompressedDirectoryBlobBackend {
                 if !self.contains(id)? {
                     return Err(StoreError::NotFound { id });
                 }
-                sync_directory(directory)?;
+                aos_fs::sync_directory(directory).map_err(|error| {
+                    StoreError::from_fs_error("sync-directory", directory, error)
+                })?;
                 return Ok(directory_receipt(self.name(), id, source.logical_length()));
             }
             Ok(_) => {
@@ -229,7 +230,8 @@ impl CompressedDirectoryBlobBackend {
                     });
                 }
             }
-            sync_directory(directory)?;
+            aos_fs::sync_directory(directory)
+                .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
             Ok(authenticated_length)
         })();
 
@@ -554,15 +556,6 @@ fn read_exact_at(file: &File, mut output: &mut [u8], mut offset: u64) -> std::io
     Ok(())
 }
 
-fn read_at_retry(file: &File, output: &mut [u8], offset: u64) -> std::io::Result<usize> {
-    loop {
-        match file.read_at(output, offset) {
-            Err(source) if source.kind() == std::io::ErrorKind::Interrupted => continue,
-            result => return result,
-        }
-    }
-}
-
 struct CompressedDirectoryInventoryFence<'a> {
     backend: &'a CompressedDirectoryBlobBackend,
     _lock: aos_fs::FileLock,
@@ -616,7 +609,8 @@ impl BlobInventoryFence for CompressedDirectoryInventoryFence<'_> {
         let directory = path.parent().ok_or(StoreError::InvalidComposition {
             reason: "planned compressed-object candidate has no parent directory",
         })?;
-        sync_directory(directory)?;
+        aos_fs::sync_directory(directory)
+            .map_err(|error| StoreError::from_fs_error("sync-directory", directory, error))?;
         Ok(PlannedDeleteDisposition::Deleted)
     }
 

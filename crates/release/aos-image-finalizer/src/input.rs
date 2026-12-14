@@ -64,7 +64,7 @@ impl VerifiedInput {
             bail!("assembly input is no longer the captured regular file");
         }
 
-        let (size, digest) = hash_reader(&mut file)?;
+        let (digest, size) = aos_core::io::hash_reader(&mut file)?;
         let after = file.metadata()?;
         if size != specification.size_bytes
             || digest != specification.sha256
@@ -367,7 +367,7 @@ fn digest_opened_regular_file(
     if require_single_link && before.nlink() != 1 {
         bail!("digest input must be a single-link regular file");
     }
-    let (size, digest) = hash_reader(&mut file)?;
+    let (digest, size) = aos_core::io::hash_reader(&mut file)?;
     let after = file.metadata()?;
     if size != before.len() || !same_snapshot(&before, &after) {
         bail!("digest input changed while it was hashed");
@@ -408,11 +408,6 @@ fn validate_tool_file(tool: &AssemblyToolV1) -> Result<()> {
         bail!("assembly tool must be a regular file without group/world writes");
     }
     Ok(())
-}
-
-fn hash_reader(reader: &mut File) -> Result<(u64, Sha256Digest)> {
-    let (digest, size) = aos_core::io::hash_reader(reader)?;
-    Ok((size, digest))
 }
 
 fn same_snapshot(left: &std::fs::Metadata, right: &std::fs::Metadata) -> bool {

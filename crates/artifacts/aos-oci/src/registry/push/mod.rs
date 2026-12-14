@@ -1,11 +1,12 @@
 //! Verified, resumable Distribution push with immutable-before-tag ordering.
 
+mod blob_upload;
 mod manifest;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -15,17 +16,15 @@ use aos_oci_types::{
     RepositoryName, Sha256Digest, to_canonical_json,
 };
 use bytes::Bytes;
-use futures_util::{StreamExt as _, TryStreamExt as _};
 use reqwest::header::{CONTENT_LENGTH, HeaderMap, HeaderValue, RANGE};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use super::{
-    PushOptions, PushResult, RegistryClient, ReleaseGraphPushResult, TransferEvent, build_headers,
-    check_response, emit, ensure_not_cancelled, header, repository_path, resolve_location,
+    PushOptions, PushResult, RegistryClient, ReleaseGraphPushResult, build_headers, check_response,
+    ensure_not_cancelled, header, repository_path, resolve_location,
 };
 use crate::layout::{
     VerifiedImage, open_verified_blob, read_root_file, read_verified_blob, verify_layout,
@@ -469,298 +468,9 @@ impl ReleaseGraphCollector<'_> {
     }
 }
 
-/// Uploads independent blobs with a bounded number of legacy transfer slots.
-async fn upload_blobs(
-    client: &RegistryClient,
-    reference: &RegistryReference,
-    descriptors: &[Descriptor],
-    scope: &str,
-    state_directory: &File,
-    options: &PushOptions,
-    mount_sources: &[RepositoryName],
-) -> Result<()> {
-    // Each slot retains at most one upload chunk. Individual checkpoints remain
-    // independent, and callers wait for every blob before publishing manifests.
-    const CONCURRENT_BLOB_UPLOADS: usize = 4;
-    // An image may reference the same layer more than once. Its single
-    // checkpoint must have one owner even when other blobs run concurrently.
-    let mut seen = BTreeSet::new();
-    let mut uploads = Vec::new();
-    for descriptor in descriptors {
-        if seen.insert(descriptor.digest) {
-            uploads.push(upload_blob(
-                client,
-                reference,
-                descriptor,
-                scope,
-                state_directory,
-                options,
-                mount_sources,
-            ));
-        }
-    }
-
-    futures_util::stream::iter(uploads)
-        .buffer_unordered(CONCURRENT_BLOB_UPLOADS)
-        .try_collect::<Vec<_>>()
-        .await?;
-    Ok(())
-}
-
-async fn upload_blob(
-    client: &RegistryClient,
-    reference: &RegistryReference,
-    descriptor: &Descriptor,
-    scope: &str,
-    state_directory: &File,
-    options: &PushOptions,
-    mount_sources: &[RepositoryName],
-) -> Result<()> {
-    ensure_not_cancelled(&options.cancellation)?;
-    emit(
-        &options.events,
-        TransferEvent::Checking {
-            digest: descriptor.digest.to_string(),
-        },
-    );
-    let repository = repository_path(reference);
-    let blob_path = format!("v2/{repository}/blobs/{}", descriptor.digest);
-    let response = client
-        .send(
-            Method::HEAD,
-            client.url(&blob_path)?,
-            scope,
-            &HeaderMap::new(),
-            None,
-            &options.cancellation,
-        )
-        .await?;
-    match response.status() {
-        StatusCode::OK => {
-            validate_remote_blob_head(&response, descriptor)?;
-            emit(
-                &options.events,
-                TransferEvent::Complete {
-                    digest: descriptor.digest.to_string(),
-                    size: descriptor.size,
-                },
-            );
-            return Ok(());
-        }
-        StatusCode::NOT_FOUND => {}
-        status => bail!("blob existence check failed with HTTP {status}"),
-    }
-
-    let checkpoint_name = checkpoint_name(reference, &descriptor.digest);
-    let mut checkpoint = match load_checkpoint(state_directory, &checkpoint_name)? {
-        Some(checkpoint) => {
-            validate_checkpoint(client, reference, descriptor, &checkpoint)?;
-            match query_upload(client, &checkpoint.location, scope, &options.cancellation).await? {
-                Some((location, offset)) => UploadCheckpoint {
-                    location: location.to_string(),
-                    offset,
-                    ..checkpoint
-                },
-                None => {
-                    let StartOutcome::Upload(checkpoint) =
-                        start_upload(client, reference, descriptor, scope, &options.cancellation)
-                            .await?
-                    else {
-                        complete_event(options, descriptor);
-                        return Ok(());
-                    };
-                    checkpoint
-                }
-            }
-        }
-        None => match try_mount(
-            client,
-            reference,
-            descriptor,
-            mount_sources,
-            &options.cancellation,
-        )
-        .await?
-        {
-            MountOutcome::Mounted => {
-                emit(
-                    &options.events,
-                    TransferEvent::Complete {
-                        digest: descriptor.digest.to_string(),
-                        size: descriptor.size,
-                    },
-                );
-                return Ok(());
-            }
-            MountOutcome::Upload(checkpoint) => checkpoint,
-            MountOutcome::Unavailable => {
-                let StartOutcome::Upload(checkpoint) =
-                    start_upload(client, reference, descriptor, scope, &options.cancellation)
-                        .await?
-                else {
-                    complete_event(options, descriptor);
-                    return Ok(());
-                };
-                checkpoint
-            }
-        },
-    };
-    save_checkpoint(state_directory, &checkpoint_name, &checkpoint)?;
-
-    let mut file = open_verified_blob(&options.source, descriptor)?;
-    file.seek(SeekFrom::Start(checkpoint.offset))
-        .context("seeking to resumed upload offset")?;
-    let mut buffer = vec![0_u8; options.chunk_bytes];
-    while checkpoint.offset < descriptor.size {
-        ensure_not_cancelled(&options.cancellation)?;
-        let remaining = descriptor.size - checkpoint.offset;
-        let wanted = usize::try_from(remaining.min(options.chunk_bytes as u64))
-            .context("upload chunk length conversion")?;
-        file.read_exact(&mut buffer[..wanted])
-            .context("reading OCI upload chunk")?;
-        let start = checkpoint.offset;
-        let end = start
-            .checked_add(u64::try_from(wanted).context("upload chunk size conversion")?)
-            .and_then(|offset| offset.checked_sub(1))
-            .context("upload range overflow")?;
-        let headers = build_headers([
-            header("content-type", "application/octet-stream")?,
-            header("content-range", &format!("{start}-{end}"))?,
-        ]);
-        let location = checked_upload_url(client, &checkpoint.location)?;
-        let response = client
-            .send(
-                Method::PATCH,
-                location.clone(),
-                scope,
-                &headers,
-                Some(Bytes::copy_from_slice(&buffer[..wanted])),
-                &options.cancellation,
-            )
-            .await?;
-        check_response(&response, &[StatusCode::ACCEPTED], "blob upload chunk")?;
-        let next_location = resolve_location(&location, &response)?;
-        validate_upload_location(client, &next_location)?;
-        checkpoint.location = next_location.to_string();
-        let submitted_end = end
-            .checked_add(1)
-            .context("upload acknowledgement overflow")?;
-        checkpoint.offset =
-            acknowledged_offset(response.headers().get(RANGE))?.unwrap_or(submitted_end);
-        ensure!(
-            checkpoint.offset > start && checkpoint.offset <= submitted_end,
-            "registry acknowledged an offset outside the submitted upload range"
-        );
-        save_checkpoint(state_directory, &checkpoint_name, &checkpoint)?;
-        emit(
-            &options.events,
-            TransferEvent::Uploading {
-                digest: descriptor.digest.to_string(),
-                offset: checkpoint.offset,
-                total: descriptor.size,
-            },
-        );
-        file.seek(SeekFrom::Start(checkpoint.offset))
-            .context("seeking to acknowledged upload offset")?;
-    }
-
-    ensure_not_cancelled(&options.cancellation)?;
-    let mut finalize = checked_upload_url(client, &checkpoint.location)?;
-    finalize
-        .query_pairs_mut()
-        .append_pair("digest", &descriptor.digest.to_string());
-    let response = client
-        .send(
-            Method::PUT,
-            finalize,
-            scope,
-            &HeaderMap::new(),
-            Some(Bytes::new()),
-            &options.cancellation,
-        )
-        .await?;
-    let finalized = response.status() == StatusCode::CREATED;
-    if !finalized {
-        ensure!(
-            matches!(
-                response.status(),
-                StatusCode::NOT_FOUND | StatusCode::CONFLICT
-            ) && remote_blob_exists(client, reference, descriptor, scope, &options.cancellation)
-                .await?,
-            "blob upload finalization failed with HTTP {}",
-            response.status()
-        );
-    }
-    if finalized && let Some(remote_digest) = response.headers().get("docker-content-digest") {
-        let remote_digest = Sha256Digest::parse(
-            remote_digest
-                .to_str()
-                .context("upload digest response header is not ASCII")?,
-        )?;
-        ensure!(
-            remote_digest == descriptor.digest,
-            "registry finalized a different blob digest"
-        );
-    }
-    match rustix::fs::unlinkat(
-        state_directory,
-        &checkpoint_name,
-        rustix::fs::AtFlags::empty(),
-    ) {
-        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
-        Err(error) => return Err(error).context("removing completed upload checkpoint"),
-    }
-    emit(
-        &options.events,
-        TransferEvent::Complete {
-            digest: descriptor.digest.to_string(),
-            size: descriptor.size,
-        },
-    );
-    Ok(())
-}
-
-async fn remote_blob_exists(
-    client: &RegistryClient,
-    reference: &RegistryReference,
-    descriptor: &Descriptor,
-    scope: &str,
-    cancellation: &CancellationToken,
-) -> Result<bool> {
-    let repository = repository_path(reference);
-    let path = format!("v2/{repository}/blobs/{}", descriptor.digest);
-    let response = client
-        .send(
-            Method::HEAD,
-            client.url(&path)?,
-            scope,
-            &HeaderMap::new(),
-            None,
-            cancellation,
-        )
-        .await?;
-    match response.status() {
-        StatusCode::OK => {
-            validate_remote_blob_head(&response, descriptor)?;
-            Ok(true)
-        }
-        StatusCode::NOT_FOUND => Ok(false),
-        status => bail!("blob race verification failed with HTTP {status}"),
-    }
-}
-
-fn complete_event(options: &PushOptions, descriptor: &Descriptor) {
-    emit(
-        &options.events,
-        TransferEvent::Complete {
-            digest: descriptor.digest.to_string(),
-            size: descriptor.size,
-        },
-    );
-}
-
 mod session;
 
+use blob_upload::{upload_blob, upload_blobs};
 use session::*;
 pub(super) use session::{
     ManifestPutRequest, cancel_uploads, delete_manifest, put_manifest, validate_remote_blob_head,

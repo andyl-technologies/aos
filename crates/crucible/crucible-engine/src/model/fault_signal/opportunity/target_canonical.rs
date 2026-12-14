@@ -244,11 +244,7 @@ fn append_text_bytes(material: &mut Vec<u8>, value: &[u8]) {
 }
 
 fn append_hash_text_bytes(material: &mut Vec<u8>, hash: &ContentHash) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     material.extend_from_slice(b"64:");
-    for byte in hash.bytes {
-        material.push(HEX[usize::from(byte >> 4)]);
-        material.push(HEX[usize::from(byte & 0x0f)]);
-    }
+    crate::model::fault_signal::codec_util::push_hex_bytes(material, &hash.bytes);
     material.push(b';');
 }

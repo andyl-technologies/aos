@@ -262,7 +262,12 @@ fn write_file(output_dir: &Path, relative_path: &str, content: &str) -> Result<P
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
-    std::fs::write(&path, content).with_context(|| format!("writing {}", path.display()))?;
+    aos_fs::write_atomic(
+        &path,
+        content.as_bytes(),
+        aos_fs::AtomicWriteOptions::new().mode(0o644),
+    )
+    .with_context(|| format!("writing {}", path.display()))?;
     Ok(path)
 }
 

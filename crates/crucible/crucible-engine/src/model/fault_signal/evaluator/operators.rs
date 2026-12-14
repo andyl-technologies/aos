@@ -61,13 +61,15 @@ impl<'a> SignalEvaluator<'a> {
                 end_value,
                 rounding,
             } => evaluate_ramp(
-                start,
-                end,
-                start_value,
-                end_value,
+                RampParameters {
+                    start,
+                    end,
+                    start_value,
+                    end_value,
+                    rounding: *rounding,
+                    overflow: SignalOverflow::Error,
+                },
                 &request.coordinate,
-                *rounding,
-                SignalOverflow::Error,
             ),
             SignalSourceSpecification::Triangle {
                 epoch,
@@ -77,13 +79,15 @@ impl<'a> SignalEvaluator<'a> {
                 maximum,
                 rounding,
             } => evaluate_triangle(
-                epoch,
-                *period,
-                *phase,
-                minimum,
-                maximum,
+                PeriodicWaveform {
+                    epoch,
+                    period: *period,
+                    phase: *phase,
+                    minimum,
+                    maximum,
+                    rounding: *rounding,
+                },
                 &request.coordinate,
-                *rounding,
             ),
             SignalSourceSpecification::Sawtooth {
                 epoch,
@@ -93,13 +97,15 @@ impl<'a> SignalEvaluator<'a> {
                 maximum,
                 rounding,
             } => evaluate_sawtooth(
-                epoch,
-                *period,
-                *phase,
-                minimum,
-                maximum,
+                PeriodicWaveform {
+                    epoch,
+                    period: *period,
+                    phase: *phase,
+                    minimum,
+                    maximum,
+                    rounding: *rounding,
+                },
                 &request.coordinate,
-                *rounding,
             ),
             SignalSourceSpecification::EventSequence { events } => evaluate_event_sequence(
                 events,
@@ -338,18 +344,18 @@ impl<'a> SignalEvaluator<'a> {
                 rounding,
                 overflow,
                 ..
-            } => evaluate_window(
-                *operator,
-                *window,
-                usize::try_from(*retained_samples)
+            } => evaluate_window(WindowEvaluation {
+                operator: *operator,
+                window: *window,
+                retained_samples: usize::try_from(*retained_samples)
                     .map_err(|_| SignalEvaluationError::ResourceLimit)?,
-                *rounding,
-                *overflow,
-                &request.coordinate,
-                request.same_coordinate_sequence,
-                self.history.get(&node.inputs[0]),
-                &inputs[0],
-            ),
+                rounding: *rounding,
+                overflow: *overflow,
+                coordinate: &request.coordinate,
+                same_coordinate_sequence: request.same_coordinate_sequence,
+                history: self.history.get(&node.inputs[0]),
+                current: &inputs[0],
+            }),
             PureSignalSpecification::Distance { metric, rounding } => {
                 evaluate_distance(metric, *rounding, inputs)
             }

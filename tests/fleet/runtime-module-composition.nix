@@ -141,5 +141,7 @@ in {
       SYSTEMCTL = ${builtins.toJSON "${pkgs.systemd}/bin/systemctl"}
       SYSTEMD_RUN = ${builtins.toJSON "${pkgs.systemd}/bin/systemd-run"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_runtime-module-composition.py;
 }

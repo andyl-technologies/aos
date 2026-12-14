@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
+use aos_fs::RegularReadOptions;
 use aos_release_format::artifact::BundlePath;
 use aos_release_format::digest::Sha256Digest;
 use aos_release_format::qualification::capabilities::{
@@ -15,6 +16,13 @@ use aos_release_format::qualification::capabilities::{
 };
 
 use crate::input::digest_image_tree_file;
+
+/// Upper bound on resolved Linux kernel `.config` inputs (typical configs are ~200 KiB).
+const MAX_KERNEL_CONFIG_BYTES: usize = 8 * 1024 * 1024;
+/// Upper bound on `modules.builtin` driver lists inside an image tree.
+const MAX_MODULES_BUILTIN_BYTES: usize = 4 * 1024 * 1024;
+/// Upper bound on single-line configuration capability marker files.
+const MAX_CAPABILITY_MARKER_BYTES: usize = 4 * 1024;
 
 /// Captures actual kernel, module and firmware availability in final trees.
 ///
@@ -29,7 +37,11 @@ pub fn capture(
     recovery_a: &Path,
     recovery_b: &Path,
 ) -> Result<ImageCapabilities> {
-    let config = fs::read(kernel_config)?;
+    let config = aos_fs::read_regular(
+        kernel_config,
+        RegularReadOptions::nofollow(MAX_KERNEL_CONFIG_BYTES),
+    )
+    .with_context(|| format!("reading kernel config {}", kernel_config.display()))?;
     let mut kernel_options = BTreeMap::new();
     for line in std::str::from_utf8(&config)?.lines() {
         let entry = if let Some((key, value)) = line.split_once('=') {
@@ -56,8 +68,13 @@ pub fn capture(
         runtime,
         Path::new(&format!("lib/modules/{kernel_release}/modules.builtin")),
     )?;
+    let builtin_text = aos_fs::read_regular_to_string(
+        &builtin,
+        RegularReadOptions::nofollow(MAX_MODULES_BUILTIN_BYTES),
+    )
+    .with_context(|| format!("reading built-in driver inventory {}", builtin.display()))?;
     let mut builtin_drivers = BTreeSet::new();
-    for path in fs::read_to_string(builtin)?.lines() {
+    for path in builtin_text.lines() {
         BundlePath::parse(path)?;
         builtin_drivers.insert(driver_name(Path::new(path))?);
     }
@@ -89,8 +106,26 @@ pub fn capture(
     let marker = Path::new("lib/aos/configuration-capabilities");
     let configuration = match (resolve(runtime, marker), resolve(initrd, marker)) {
         (Ok(runtime_marker), Ok(initrd_marker)) => {
-            let runtime_value = fs::read_to_string(runtime_marker)?;
-            let initrd_value = fs::read_to_string(initrd_marker)?;
+            let runtime_value = aos_fs::read_regular_to_string(
+                &runtime_marker,
+                RegularReadOptions::nofollow(MAX_CAPABILITY_MARKER_BYTES),
+            )
+            .with_context(|| {
+                format!(
+                    "reading runtime capability marker {}",
+                    runtime_marker.display()
+                )
+            })?;
+            let initrd_value = aos_fs::read_regular_to_string(
+                &initrd_marker,
+                RegularReadOptions::nofollow(MAX_CAPABILITY_MARKER_BYTES),
+            )
+            .with_context(|| {
+                format!(
+                    "reading initrd capability marker {}",
+                    initrd_marker.display()
+                )
+            })?;
             if runtime_value == "aos.config-bundle/v1\n" && initrd_value == runtime_value {
                 vec!["aos.config-bundle/v1".to_string()]
             } else {

@@ -4,26 +4,26 @@
 //! package configuration invokes the native retirement handler; this module
 //! never edits the image index or supplies physical retirement evidence.
 
-use std::fs::{self, OpenOptions};
-use std::io::Read as _;
+use std::fs::OpenOptions;
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result, ensure};
 use aos_cli_ui::output::Printer;
+use aos_core::io::BoundedReadError;
 use serde_json::Value;
 
 use super::{ImageRolloutRequest, RolloutImageIdentity};
-use aos_package_manager::profile::deployment::{committed_result, current_committed_generation};
 use crate::sysroot::running_image_generation;
+use aos_package_manager::profile::deployment::{committed_result, current_committed_generation};
 use aos_registry_client::config::ApmConfig;
 
 const RECEIPT: &str = "/var/lib/profiles/image/active-native-rollout.json";
-const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
+const MAX_RECEIPT_BYTES: usize = 64 * 1024;
 
 fn read_receipt(path: &Path) -> Result<Option<Value>> {
-    let mut file = match OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(path)
@@ -38,17 +38,16 @@ fn read_receipt(path: &Path) -> Result<Option<Value>> {
         "native image receipt is not an owned protected regular file"
     );
     ensure!(
-        metadata.len() <= MAX_RECEIPT_BYTES,
+        metadata.len() <= MAX_RECEIPT_BYTES as u64,
         "native image receipt exceeds its bound"
     );
-    let mut bytes = Vec::new();
-    file.by_ref()
-        .take(MAX_RECEIPT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_RECEIPT_BYTES,
-        "native image receipt exceeds its bound"
-    );
+    let bytes =
+        aos_core::io::read_bounded(file, MAX_RECEIPT_BYTES).map_err(|error| match error {
+            BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("native image receipt exceeds its bound")
+            }
+            BoundedReadError::Io(source) => source.into(),
+        })?;
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
@@ -124,14 +123,17 @@ pub(crate) fn retire_expired_image_lease(config: &ApmConfig, printer: &Printer) 
     let source = tempfile::tempdir()?;
     let staging = tempfile::tempdir()?;
     let json = serde_json::to_string(&request_value)?;
-    fs::write(
-        source.path().join("image-retirement.nix"),
-        format!(
-            "{{ ... }}: {{ aos.imageRollout.retiredRequests = [ (builtins.fromJSON {}) ]; }}\n",
-            aos_deployment::nix::nix_string(&json),
-        ),
+    let module = format!(
+        "{{ ... }}: {{ aos.imageRollout.retiredRequests = [ (builtins.fromJSON {}) ]; }}\n",
+        aos_deployment::nix::nix_string(&json),
+    );
+    aos_fs::write_atomic(
+        &source.path().join("image-retirement.nix"),
+        module.as_bytes(),
+        aos_fs::AtomicWriteOptions::new(),
     )?;
-    let snapshot = aos_package_manager::runtime_modules::snapshot(source.path(), staging.path(), true)?;
+    let snapshot =
+        aos_package_manager::runtime_modules::snapshot(source.path(), staging.path(), true)?;
     evaluation
         .configuration
         .extend(snapshot.entrypoints.iter().cloned());

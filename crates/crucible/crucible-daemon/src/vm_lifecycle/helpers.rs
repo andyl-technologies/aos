@@ -222,10 +222,7 @@ pub(super) fn exact_ram_checkpoint_qmp_identity(
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("encode exact RAM scheduler frontier: {error}"),
             })?;
-    let scheduler_hex = scheduler_bytes
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
+    let scheduler_hex = aos_core::digest::encode_hex(&scheduler_bytes);
     let frontier = ContentHash::from_canonical_material(
         "crucible.production-vm-exact-ram-frontier.v1",
         &scheduler_hex,

@@ -1,12 +1,8 @@
 ##! slirp4netns — User-mode networking for unprivileged namespaces
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
-  autoconf,
-  automake,
-  libtool,
   pkg-config,
   glib,
   libcap,
@@ -17,7 +13,7 @@
 }: let
   version = "1.3.5";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "slirp4netns";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -47,16 +43,13 @@ in
 
     buildDeps =
       if stdenv.isCross
-      then [
-        buildPackages.gnumake
-        buildPackages.autoconf
-        buildPackages.automake
-        buildPackages.libtool
-        buildPackages.pkg-config
-      ]
-      else [gnumake autoconf automake libtool pkg-config glib.dev];
+      then [buildPackages.pkg-config]
+      else [pkg-config glib.dev];
     runtimeDeps = [glib libcap libseccomp libslirp];
     propagatedDeps = [];
+
+    autoreconf = true;
+    dontDisableStatic = true;
 
     preConfigure = ''
       export ACLOCAL_PATH="${
@@ -75,7 +68,6 @@ in
         ''
         else ""
       }
-      autoreconf -fiv
     '';
 
     checks = {
