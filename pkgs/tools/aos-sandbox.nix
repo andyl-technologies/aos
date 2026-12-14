@@ -114,8 +114,8 @@ in
     pname = "aos-sandbox";
     cargoDeps = aosWorkspaceVendor;
     cargoRoot = "crates";
-    cargoFlags = "-p aos-sandbox -p aos-build-broker";
-    cargoTestFlags = "-p aos-sandbox -p aos-sandbox-core -p aos-build-broker";
+    cargoFlags = "-p aos-sandbox -p aos-build-broker -p aos-net-proxy";
+    cargoTestFlags = "-p aos-sandbox -p aos-sandbox-core -p aos-build-broker -p aos-net-proxy";
     doCheck = true;
     module = ./_aos-sandbox;
     moduleDeps = [

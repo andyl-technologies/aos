@@ -13,6 +13,7 @@ PACKAGE = aos_rust_package(
 )
 
 DEPS = [
+    "//crates/sandbox/aos-net-proxy:aos_net_proxy",
     "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
     "//crates/terrane/terrane-catalog:terrane_catalog",
     "//crates/terrane/terrane-core:terrane_core",
@@ -47,6 +48,7 @@ rust_library(
         "src/nix_wire.rs",
         "src/promote.rs",
         "src/reapi_exec.rs",
+        "src/sandbox_exec.rs",
         "src/scope.rs",
     ],
     crate_root = "src/lib.rs",
