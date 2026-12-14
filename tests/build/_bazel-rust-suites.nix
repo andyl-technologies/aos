@@ -316,6 +316,7 @@ in rec {
       "//crates/linux/aos-linux-project-quota:aos_linux_project_quota_test"
       "//crates/linux/aos-linux-seccomp:aos_linux_seccomp_test"
       "//crates/terrane/terrane-authz:terrane_authz_test"
+      "//crates/terrane/terrane-bench:terrane_bench_test"
       "//crates/terrane/terrane-cache-core:terrane_cache_core_test"
       "//crates/terrane/terrane-cached:terrane_cached_bin_test"
       "//crates/terrane/terrane-cached:terrane_cached_test"

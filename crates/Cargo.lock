@@ -8257,6 +8257,39 @@ dependencies = [
 ]
 
 [[package]]
+name = "terrane-bench"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "blake3",
+ "bytes",
+ "clap",
+ "ed25519-dalek",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "terrane-authz",
+ "terrane-catalog",
+ "terrane-cbor",
+ "terrane-compact",
+ "terrane-core",
+ "terrane-edge",
+ "terrane-format",
+ "terrane-fuse",
+ "terrane-gc",
+ "terrane-index",
+ "terrane-mount",
+ "terrane-pack",
+ "terrane-store",
+ "terrane-wire",
+ "terraned",
+ "thiserror 2.0.18",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "terrane-cache-core"
 version = "0.1.0"
 dependencies = [

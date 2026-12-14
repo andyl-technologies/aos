@@ -119,6 +119,7 @@ members = [
     "sandbox/aos-sbx-init",
 
     "terrane/terrane-authz",
+    "terrane/terrane-bench",
     "terrane/terrane-cache-core",
     "terrane/terrane-cached",
     "terrane/terrane-catalog",
@@ -389,6 +390,7 @@ aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sbx-init = { path = "sandbox/aos-sbx-init" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }
 terrane-authz = { path = "terrane/terrane-authz" }
+terrane-bench = { path = "terrane/terrane-bench" }
 terrane-cache-core = { path = "terrane/terrane-cache-core" }
 terrane-cached = { path = "terrane/terrane-cached" }
 terrane-catalog = { path = "terrane/terrane-catalog" }
