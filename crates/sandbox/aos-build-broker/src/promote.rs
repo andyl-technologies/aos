@@ -32,7 +32,7 @@ use std::path::Path;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use sha2::{Digest as _, Sha256};
+use sha2::{Digest as _, Sha256, Sha512};
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
 use terrane_catalog::wal::{EntryKind, WalEntry};
 use terrane_core::base::{ContentRef, Digest, Kind};
@@ -890,11 +890,13 @@ pub fn verify_fod_hash(
     hash_algo: &str,
     expected_hash: &str,
 ) -> Result<(), PromoteError> {
-    let (recursive, base_alg) = match hash_algo {
-        "sha256" => (false, "sha256"),
-        "r:sha256" => (true, "sha256"),
-        "blake3" => (false, "blake3"),
-        "r:blake3" => (true, "blake3"),
+    let (recursive, alg) = match hash_algo {
+        "sha256" => (false, aos_net_proxy::FetchHashAlg::Sha256),
+        "r:sha256" => (true, aos_net_proxy::FetchHashAlg::Sha256),
+        "sha512" => (false, aos_net_proxy::FetchHashAlg::Sha512),
+        "r:sha512" => (true, aos_net_proxy::FetchHashAlg::Sha512),
+        "blake3" => (false, aos_net_proxy::FetchHashAlg::Blake3),
+        "r:blake3" => (true, aos_net_proxy::FetchHashAlg::Blake3),
         _ => {
             return Err(PromoteError::InvalidFodHash {
                 algo: hash_algo.to_string(),
@@ -903,29 +905,35 @@ pub fn verify_fod_hash(
         }
     };
 
-    let expected_bytes = parse_expected_digest(base_alg, expected_hash)?;
+    let expected = aos_net_proxy::parse_expected_digest(alg, expected_hash).map_err(|_| {
+        PromoteError::InvalidFodHash {
+            algo: hash_algo.to_string(),
+            expected: expected_hash.to_string(),
+        }
+    })?;
     let target = if recursive {
         nar_bytes
     } else {
         flat_bytes.unwrap_or(nar_bytes)
     };
 
-    let actual_bytes: [u8; 32] = match base_alg {
-        "sha256" => Sha256::digest(target).into(),
-        "blake3" => *blake3::hash(target).as_bytes(),
-        _ => {
-            return Err(PromoteError::InvalidFodHash {
-                algo: hash_algo.to_string(),
-                expected: expected_hash.to_string(),
-            });
+    let actual = match alg {
+        aos_net_proxy::FetchHashAlg::Sha256 => {
+            aos_net_proxy::FetchDigest::Sha256(Sha256::digest(target).into())
+        }
+        aos_net_proxy::FetchHashAlg::Sha512 => {
+            aos_net_proxy::FetchDigest::Sha512(Sha512::digest(target).into())
+        }
+        aos_net_proxy::FetchHashAlg::Blake3 => {
+            aos_net_proxy::FetchDigest::Blake3(*blake3::hash(target).as_bytes())
         }
     };
 
-    if actual_bytes != expected_bytes {
+    if actual != expected {
         return Err(PromoteError::FodHashMismatch {
             algo: hash_algo.to_string(),
-            expected: hex::encode(expected_bytes),
-            actual: hex::encode(actual_bytes),
+            expected: expected.to_hex(),
+            actual: actual.to_hex(),
         });
     }
     Ok(())

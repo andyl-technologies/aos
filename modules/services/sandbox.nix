@@ -145,6 +145,29 @@
     buildBroker = {
       inherit (cfg.buildBroker) enable socketPath reapiSocketPath domain retireHostNixDaemon;
     };
+    netProxy = {
+      inherit
+        (cfg.netProxy)
+        enable
+        mode
+        listenPort
+        connectAllowed
+        requireSniMatch
+        allowHttp
+        allowIpv6
+        allowTaintedExplicitCidr
+        allowFodNetwork
+        mirrors
+        cacheMaxBytes
+        maxFetchBytes
+        maxRedirects
+        extraCaBundle
+        user
+        uid
+        group
+        gid
+        ;
+    };
     sandboxes = lib.mapAttrs retainedSandboxSpec enabledSandboxes;
     _resolvedSandboxBases = tailoredBases;
     _resolvedSandboxConfigModules = lib.mapAttrs resolvedConfigModulesFor enabledSandboxes;

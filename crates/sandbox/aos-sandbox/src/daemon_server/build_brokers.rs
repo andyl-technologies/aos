@@ -30,6 +30,7 @@ struct BrokerEntry {
     child: Child,
     socket_path: PathBuf,
     manifest_path: PathBuf,
+    network_policy_path: PathBuf,
 }
 
 fn registry() -> &'static Mutex<BTreeMap<u64, BrokerEntry>> {
@@ -99,6 +100,27 @@ fn write_closure_manifest(id: u64, init_path: &str) -> Result<PathBuf, String> {
     Ok(manifest_path)
 }
 
+fn broker_network_policy_path(id: u64) -> PathBuf {
+    PathBuf::from(run_dir(id)).join("broker-network.json")
+}
+
+/// Atomically writes `sbx.spec.network` into `/run/aos-sandbox/<id>/broker-network.json`
+/// (`0o600`) so the per-sandbox `aos-build-broker` observes live `allow`/`deny` updates.
+pub(crate) fn update_broker_network_policy(sbx: &LoadedSandbox) -> Result<PathBuf, String> {
+    let path = broker_network_policy_path(sbx.meta.id);
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("create dir for broker-network.json: {e}"))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let body = serde_json::to_vec(&sbx.spec.network.to_json())
+        .map_err(|e| format!("serialize broker-network.json: {e}"))?;
+    fs::write(&tmp, body).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    fs::rename(&tmp, &path).map_err(|e| format!("rename {}: {e}", path.display()))?;
+    Ok(path)
+}
+
 /// Starts a per-sandbox `aos-build-broker` process bound to
 /// `/run/aos-sandbox/<id>/build.sock` and waits until the socket is ready.
 ///
@@ -116,6 +138,7 @@ pub(crate) fn start_build_broker(
     let bin = resolve_broker_bin(config)
         .ok_or_else(|| "aos-build-broker binary not found in helper search path".to_string())?;
     let manifest_path = write_closure_manifest(id, &policy.init)?;
+    let network_policy_path = update_broker_network_policy(sbx)?;
     let socket_path = PathBuf::from(Runtime::BuildSocket.path(id));
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir for build.sock: {e}"))?;
@@ -149,10 +172,18 @@ pub(crate) fn start_build_broker(
         &broker_store.to_string_lossy(),
         "--parent-store-stage",
         &store_stage,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::inherit());
+        "--network-policy",
+        &network_policy_path.to_string_lossy(),
+    ]);
+    if config.net_proxy_allow_fod_network && !sbx.spec.network.is_offline() {
+        cmd.arg("--allow-fod-network");
+    }
+    if let Some(fetch_sock) = &config.net_proxy_fetch_socket {
+        cmd.args(["--fetch-proxy-socket", &fetch_sock.to_string_lossy()]);
+    }
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
 
     let mut child = cmd
         .spawn()
@@ -169,6 +200,7 @@ pub(crate) fn start_build_broker(
                         child,
                         socket_path,
                         manifest_path,
+                        network_policy_path,
                     },
                 );
             }
@@ -191,7 +223,7 @@ pub(crate) fn start_build_broker(
 }
 
 /// Stops any active per-sandbox `aos-build-broker` process for `id` and cleans
-/// up `/run/aos-sandbox/<id>/build.sock` and `broker-closure.json`.
+/// up `/run/aos-sandbox/<id>/build.sock`, `broker-closure.json`, and `broker-network.json`.
 pub(crate) fn stop_build_broker(id: u64) {
     if let Ok(mut map) = registry().lock()
         && let Some(mut entry) = map.remove(&id)
@@ -200,6 +232,7 @@ pub(crate) fn stop_build_broker(id: u64) {
         let _ = entry.child.wait();
         let _ = fs::remove_file(&entry.socket_path);
         let _ = fs::remove_file(&entry.manifest_path);
+        let _ = fs::remove_file(&entry.network_policy_path);
         return;
     }
     let sock = PathBuf::from(Runtime::BuildSocket.path(id));
@@ -209,5 +242,9 @@ pub(crate) fn stop_build_broker(id: u64) {
     let manifest = PathBuf::from(run_dir(id)).join("broker-closure.json");
     if manifest.exists() {
         let _ = fs::remove_file(manifest);
+    }
+    let net_pol = broker_network_policy_path(id);
+    if net_pol.exists() {
+        let _ = fs::remove_file(net_pol);
     }
 }

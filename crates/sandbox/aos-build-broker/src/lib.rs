@@ -41,14 +41,14 @@
 //! - [`drv`]: pure-Rust ATerm `.drv` parser and flat ephemeral direct-PID-1
 //!   child sandbox [`aos_sandbox_core::spec::Spec`] planner.
 //! - [`nix_wire`]: complete Nix worker wire protocol (v1.35) binary codec,
-//!   async Unix socket server, pluggable [`nix_wire::BuildExecutor`], and
-//!   async [`nix_wire::NixWireClient`].
+//!   async Unix socket server, pluggable [`nix_wire::BuildExecutor`],
+//!   host-mediated `builtin:fetchurl` routing through
+//!   [`aos_net_proxy::FetchProxyClient`], and async [`nix_wire::NixWireClient`].
 //! - [`promote`]: host-side `<worker>/output` promoter using Linux
 //!   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`,
 //!   canonical NAR serialization, independent digesting, bounded reference
-//!   scanning, FOD hash verification, and Terrane catalog binding emission.
-//! - [`fod`]: host-side singleflight FOD fetcher deduplicating concurrent
-//!   upstream fetches with cryptographic hash verification before caching.
+//!   scanning, FOD hash verification (`sha256`/`sha512`/`blake3`), and Terrane
+//!   catalog binding emission.
 //! - [`reapi_exec`]: REAPI v2 `Execution` / `Operations` dispatcher verifying
 //!   every `**/closure.json` entry against [`scope::BuildScope`], tainting
 //!   action cache keys, and planning offline ephemeral child sandboxes.
@@ -65,7 +65,6 @@ use thiserror::Error;
 
 pub mod bench;
 pub mod drv;
-pub mod fod;
 pub mod nix_wire;
 pub mod promote;
 pub mod reapi_exec;
@@ -149,6 +148,11 @@ pub struct BrokerConfig {
     /// Optional parent sandbox `MS_SHARED` `/nix/store` staging directory for
     /// atomic read-only propagation of newly built paths.
     pub parent_store_stage: Option<PathBuf>,
+    /// Optional Unix domain socket path for `aos-net-proxy`'s `fetch.sock`.
+    pub fetch_proxy_socket: Option<PathBuf>,
+    /// Optional `0o600` JSON file written by `aos-sandboxd` containing the
+    /// parent sandbox's live [`aos_sandbox_core::spec::Network`] policy.
+    pub network_policy_path: Option<PathBuf>,
 }
 
 impl Default for BrokerConfig {
@@ -169,6 +173,8 @@ impl Default for BrokerConfig {
             daemon_socket: None,
             broker_store_dir: None,
             parent_store_stage: None,
+            fetch_proxy_socket: None,
+            network_policy_path: None,
         }
     }
 }
@@ -192,9 +198,9 @@ pub enum BrokerError {
     #[error("output promotion error: {0}")]
     Promote(#[from] promote::PromoteError),
 
-    /// Fixed-output derivation fetch error.
-    #[error("FOD fetch error: {0}")]
-    Fod(#[from] fod::FodError),
+    /// Shared host network proxy error.
+    #[error("network proxy error: {0}")]
+    Proxy(#[from] aos_net_proxy::ProxyError),
 
     /// REAPI v2 execution or `closure.json` validation error.
     #[error("REAPI execution error: {0}")]

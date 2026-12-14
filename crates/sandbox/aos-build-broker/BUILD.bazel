@@ -27,7 +27,6 @@ DEPS = [
     "@aos_crates//:hex",
     "@aos_crates//:http",
     "@aos_crates//:libc",
-    "@aos_crates//:reqwest",
     "@aos_crates//:serde",
     "@aos_crates//:serde_json",
     "@aos_crates//:sha2",
@@ -43,7 +42,6 @@ rust_library(
     srcs = [
         "src/bench.rs",
         "src/drv.rs",
-        "src/fod.rs",
         "src/lib.rs",
         "src/nix_wire.rs",
         "src/promote.rs",
