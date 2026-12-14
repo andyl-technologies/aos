@@ -34,103 +34,40 @@ which part.
   `plan-apply/recreated-incarnation-refused`.
 - **Kind.** correctness.
 
-### CTL-2 Apply is still split across transactions for most plan kinds
-
-- **Requires.** Commit is one transaction: the plan's status
-  compare-and-swap, the mutation, the result, the audit record, and the
-  outbox event.
-- **Code today.** Same-batch apply exists for identity provider set and
-  remove (`db/queries/identity/principals_mutations.rs:178`, `:239`),
-  invitations (`db/queries/identity/membership_mutations.rs:692`, `:815`),
-  organization domain claim, verify, and release, and the storage-authority
-  decision (`db/storage_authority.rs:138`). `DoubleApply` is closed (the
-  completing statement now requires the reserving key), but most other plan
-  kinds still run `begin_control_plan_apply`, the mutation, and
-  `complete_control_plan` across three separate transactions
-  (`svc/service/operations/administration/configuration_helpers.rs:153-216`),
-  with crash-recovery gaps on route (`routes_helpers.rs:813-935`), gateway
-  (`gateways_helpers.rs:510-542`), endpoint (`endpoints_helpers.rs:628-651`),
-  and assessment apply handlers (`svc/service/assessment/*.rs`).
-- **Status.** confirmed.
-- **Consequence.** Concurrent same-key double-apply is closed, but a crash
-  between the mutation and `complete_control_plan` can still leave a plan
-  reserved with the mutation already committed.
-- **Support.** `store_changes_only_as_planned`, `applied_at_most_once`,
-  `applied_has_effect`, `open_plan_has_no_effect`,
-  `commit_retry_reads_result`; counterexample
-  `SplitApply.reserved_forever_after_crash`; vectors
-  `plan-apply/crash-after-reserve-resumes`,
-  `plan-apply/concurrent-same-key-one-commit`.
-- **Kind.** correctness and lifetime.
-
-### CTL-3 Plan-request idempotency is looked up after mutable state is read
-
-- **Requires.** A plan request with a known key returns the stored plan when
-  the request matches and is refused as a reused key when it does not,
-  before any permission or version check reads mutable state.
-- **Code today.** The lookup
-  (`db/queries/topology/operations_mutations.rs:60-80`) happens after reading
-  mutable state for most kinds. It comes first for storage authority,
-  delivery destination, identity provider remove, identity provider set
-  (`svc/service/operations/identity/principals_plans.rs:37`), and the
-  organization-domain kinds
-  (`svc/service/operations/topology/domains_plans.rs:179`, `:269`). In the
-  identity provider and domain kinds it still runs after
-  `require_permission`, so in no kind does it run before the permission
-  check.
-- **Status.** confirmed.
-- **Consequence.** An exact retry of a plan request can be refused, or
-  answered with a different plan, once the resource has moved or the
-  permission has changed since the first request.
-- **Support.** `plan_retry_returns_original`, `plan_retry_no_effect`; vector
-  `plan-apply/plan-retry-returns-original-after-apply`.
-- **Kind.** correctness.
-
-### CTL-4 Plan expiry is checked outside the database
-
-- **Requires.** Reserve and commit refuse at or after expiry on the
-  committing transaction's clock; a reaper records expiry; only terminal
-  plans past retention are pruned.
-- **Code today.** The plan lifetime is 15 minutes (`svc/service.rs:141`).
-  Expiry is checked in the service layer only and does not stop a plan
-  already reserved under the caller's key
-  (`svc/service/operations/administration/configuration_helpers.rs:136`,
-  `:180-186`); the database's begin and complete statements carry no expiry
-  predicate, and no reaper transitions expired plans to an explicit terminal
-  expired state. Pruning (`Database::prune_expired_topology_plans`,
-  `db/retention_prune.rs:472-505`) now guards `AND p.apply_idempotency_key IS
-  NULL` (`:481`), so reserved plans are preserved; only unapplied, unreserved
-  expired plans older than operational retention are deleted.
-- **Status.** confirmed.
-- **Consequence.** An expired plan whose service-layer check races with
-  expiry can still be reserved or completed in the database, and expired
-  unreserved plans are deleted directly by retention pruning rather than
-  transitioned through a terminal expired state.
-- **Support.** `expired_never_applies`, `open_plan_can_expire`,
-  `plan_can_be_removed`; vectors `plan-apply/expired-plan-refused`,
-  `plan-apply/reserved-then-abandoned-expires`.
-- **Kind.** correctness.
-
-### CTL-5 Permission and expiry checks still sit outside the committing SQL transaction
+### CTL-5 Actor incarnation and expiry are checked in SQL everywhere and secondary families enforce SQL RBAC, while primary families still check RBAC in service layer
 
 - **Requires.** The committing actor is the planning actor at the same
   incarnation and still holds the permission, and both are evaluated in the
   commit step that performs the mutation.
-- **Code today.** Authorization and membership-ceiling checks now run before
-  `begin_control_plan_apply` on route, gateway, token, membership,
-  invitation, and all six assessment apply handlers
-  (`svc/service/operations/identity/membership_mutations.rs:28-48`,
-  `tokens_mutations.rs`, `gateways_helpers.rs`, `routes_helpers.rs`,
-  `svc/service/assessment/*.rs`), so a caller who lost permission no longer
-  strands the plan reserved. The remaining gap is that permission, actor
-  incarnation, and plan expiry are still checked in the service layer rather
-  than inside the committing mutation transaction for most operations
-  (storage authority remains the one apply checking the actor and live
-  incarnation in SQL, `db/storage_authority.rs:140-146`).
+- **Code today.** `atomic_commit_topology_plan_statement`
+  (`db/queries/topology/operations_mutations.rs:291-427`) now enforces plan
+  expiry (`expires_at > applied_at`, `expired_at IS NULL`), confirmation hash,
+  actor identity, and live `actor_incarnation` (`users.principal_incarnation`
+  / `service_accounts.principal_incarnation`) inside the committing SQL
+  transaction across every control-plane apply family (formerly
+  [CTL-2](#conforming)), and supports an in-batch SQL RBAC `EXISTS` predicate
+  over `memberships` and `authorization_scope_ancestors` (`:375-424`, wired
+  via `atomic_plan_commit_with_permission` at
+  `svc/service/operations/administration/configuration_helpers.rs:150-169`)
+  across all 25 secondary families (administration, tenancy projects,
+  webhooks, documentation deployments, signing keys, assessment,
+  gitwrite/metadata/registry-delete, OCI namespaces, cache GC/integration,
+  and topology routes/gateways/endpoints/networks). The remaining gap is that
+  the earlier primary apply callers (`organizations_mutations.rs`,
+  `registries/configuration_mutations.rs`, `caches/configuration_mutations.rs`,
+  `caches/retention_mutations.rs`, `domains_mutations.rs`,
+  `domains_helpers.rs`, `membership_mutations.rs`, `principals_mutations.rs`,
+  `publications_mutations.rs`, `delivery_workflow.rs`, `tokens_mutations.rs`,
+  `placements_mutations.rs`, `bindings_mutations.rs`,
+  `coordination_mutations.rs`, `credentials_helpers.rs`, `service.rs:1680`,
+  and `storage_authority.rs`) still call `atomic_plan_commit` with
+  `required_permission: None` and evaluate RBAC in the service layer before
+  the committing SQL batch.
 - **Status.** confirmed.
-- **Consequence.** A caller who lost permission before calling apply can no
-  longer reserve the plan, but a permission revoked between the service-layer
-  check and the mutation transaction can still commit.
+- **Consequence.** Plan expiry, actor recreation, and secondary-family RBAC
+  are now fenced inside the committing SQL batch, while a permission revoked
+  between the service-layer RBAC check and the committing SQL batch on the
+  remaining `atomic_plan_commit` callers can still commit.
 - **Support.** `store_changes_only_as_planned`, `other_key_refused`; vectors
   `plan-apply/permission-lost-before-commit`,
   `plan-apply/actor-recreated-refused`.
@@ -143,8 +80,11 @@ which part.
   batch or none, and a plan request that names a resource or allocates an
   identity twice is refused.
 - **Code today.** A plan carries the input versions of its kind in
-  `input_versions_json`. Kinds that write several rows exist, and their
-  apply is split as in [CTL-2](#ctl-2-apply-is-still-split-across-transactions-for-most-plan-kinds).
+  `input_versions_json`. All single-resource control-plane families now
+  commit in one `AtomicPlanCommit` batch (formerly `CTL-2` under
+  [Conforming](#conforming)), but multi-resource plan kinds have not been
+  audited one by one for duplicate-resource refusal and all-or-nothing
+  version-checked batches.
 - **Status.** reported. The kinds were not opened one by one.
 - **Consequence.** A reviewed change can take effect on some of its
   resources and not others, and two plans that share a resource can both
@@ -173,8 +113,8 @@ which part.
   operation id or claim (`db/topology.rs:4675-4760`), and non-`move_endpoint`
   pin actions are not fenced by the pin job version.
 - **Status.** confirmed.
-  [CO-13](coordination.md#co-13-claimed-rows-without-an-owner-or-renewal)
-  confirms the claim statement and the 120 seconds independently.
+  [CO-13](coordination.md#co-13-topology-operation-probe-claims-persist-owner-leases-in-sql-while-probe-callers-still-do-not-thread-claim-tokens-for-renewal-or-fenced-completion)
+  tracks owner-lease claim-token threading in `topology_probe.rs`.
 - **Consequence.** Two runs at the same generation, after a reclaim or after
   a cancel and retry, are indistinguishable to child writes that do not carry
   an operation claim, so an earlier controller's child write can land after a
@@ -280,103 +220,37 @@ which part.
   `outbox/read-does-not-drain`, `outbox/malformed-dead-lettered`.
 - **Kind.** correctness and lifetime.
 
-### CTL-13 Audit records are written after commit and errors dropped
+### CTL-13 Domain mutations now write audit records in-batch, while three non-transactional audit sites remain
 
 - **Requires.** Every audit record is written in the mutation's transaction
   or derived from its outbox event.
-- **Code today.** Call sites log and drop an audit error after commit:
-  `svc/indexer/mod.rs:2110`, `svc/service/oci_namespaces.rs:1121`, `:425`,
-  `:622`, `:746`, `:942`,
-  `svc/service/operations/runtime/coordination_mutations.rs:587`, `:747`,
-  `svc/service/operations/identity/membership_mutations.rs:118`,
-  `svc/service/operations/administration/configuration_mutations.rs:62`,
-  `svc/service/operations/topology/placements_mutations.rs:671`,
-  `svc/service/operations/tenancy/organizations_mutations.rs:87`, `:272`.
-  Five more write the audit record in a separate transaction and propagate
-  the error (`svc/gitwrite.rs:361`, `svc/config/mod.rs:404`, `:831`,
-  `crates/hub/aos-hub-native/src/coreports.rs:1857`, `:1905`).
-- **Status.** confirmed, except
-  `svc/service/operations/runtime/coordination_mutations.rs:587`, which was
-  read only as far as the opening of the `record_audit` call.
-- **Consequence.** A mutation exists with no audit record and nothing
-  retries.
+- **Code today.** `Database::audit_log_statement`
+  (`db/queries/administration/audit_mutations.rs:12`) now places `audit_log`
+  inserts inside the committing `checked_batch` across instance settings and
+  config changesets (`db/queries/administration/configuration_mutations.rs:484`,
+  `:508`, `:566`), gitwrite (`db/queries/registries/git_mutations.rs:138`),
+  OCI namespaces (`db/oci_namespaces.rs:615`, `:780`, `:838`, `:1170`,
+  `:1472`), package assessment (`db/assessment/alerts.rs:227`,
+  `dispositions.rs:187`, `:218`, `scans.rs:370`, `:620`, `schedules.rs:431`,
+  `:463`), runtime write-authority and placement promotion
+  (`db/queries/runtime/coordination_mutations.rs:394`, `:1471`, `:1989`,
+  `:2111`, `:2190`, `:2329`), and no-op plan commits
+  (`db/queries/topology/operations_mutations.rs:445`). Only three
+  non-transactional `record_audit` sites remain in production code:
+  out-of-band external-commit synthesis (`svc/indexer/mod.rs:2181`, logs and
+  drops errors), skipped sole-owner OIDC role mapping (`svc/auth/oidc.rs:1001`,
+  logs and drops errors when no membership write occurred), and post-reindex
+  `index` auditing (`crates/hub/aos-hub-native/src/coreports.rs:1890`,
+  `:1938`, separate transaction propagating the error).
+- **Status.** confirmed.
+- **Consequence.** Control-plane, config, gitwrite, OCI namespace,
+  assessment, write-authority, and placement mutations now commit their
+  audit rows atomically, while the three remaining observational/reindex
+  audit sites still execute outside a committing batch.
 - **Support.** `audit_exactly_once`, `call_audit_exactly_once`,
   `inline_call_audited`; counterexample
   `BestEffortAudit.record_lost_forever`; vector
   `outbox/inline-and-derived-audited-once`.
-- **Kind.** correctness.
-
-### CTL-15 Per-item webhook POSTs do not re-check remaining claim expiry
-
-- **Requires.** One POST per claim, or a batch bounded by the lease:
-  `batch * postTimeout + margin <= lease`, and a worker starts a POST only
-  while `now + postTimeout + margin <= expires` on its own clock. The HTTP
-  client enforces the POST deadline. The standard constants are lease 30,
-  timeout 15, batch 1, margin 10, skew 5 seconds.
-- **Code today.** The native webhook worker now bounds its batch to 3
-  deliveries under a 60-second lease (`3 * 15s < 60s`,
-  `crates/hub/aos-hub-native/src/webhook.rs:250-274`), and the Worker
-  webhook transport enforces a 15-second `AbortController` timeout. The
-  remaining gap is that `deliver_due_pass` does not check
-  `now + postTimeout + margin <= claim_expires_at` before starting each
-  individual POST (`DueDelivery` omits `claim_expires_at`).
-- **Status.** confirmed.
-- **Consequence.** Batch sizing and HTTP timeouts now prevent the former
-  100-item unbounded overlap, but a stalled worker loop can still start a
-  later item's POST near or past `claim_expires_at`, creating avoidable
-  duplicate deliveries.
-- **Support.** `batch_fits`, `post_ends_before_reclaim`, `stale_ack_refused`;
-  counterexample `unbounded_batch_overlaps`; vectors
-  `webhook/posting-batch-of-100-invalid`, `webhook/posting-rule-standard`,
-  `webhook/reclaim-refuses-stale-ack`.
-- **Kind.** design change.
-
-### CTL-16 The webhook signature covers the body only
-
-- **Requires.** The signature is `HMAC-SHA-256` over the canonical delivery
-  bytes: a version byte, the delivery identifier, a timestamp, and the body.
-  The subscriber rejects a timestamp further than its tolerance from its own
-  clock. The documented header is a subscriber contract, so the change is
-  additive: the existing header stays unchanged, a timestamp header and a
-  second signature header over the canonical bytes are sent beside it, and
-  the old header is retired only after an announced overlap. The model does
-  not fix the header names.
-- **Code today.** The signature is over the body only
-  (`crates/hub/aos-hub-model/src/webhook.rs:283-293`); the headers are
-  `X-AOS-Event`, `X-AOS-Signature`, and `X-AOS-Delivery-ID`, and no
-  timestamp header is sent. `docs/engineering/hub/configuration.md:86-89`
-  documents this form to subscribers.
-- **Status.** confirmed.
-- **Consequence.** Anyone who captures one delivery can replay it to the
-  subscriber at any later time and it verifies.
-- **Support.** `replay_expires`, `retimed_replay_refused`,
-  `encodeDelivery_injective`, `mac_collisionFree`,
-  `bodyOnly_tag_is_no_delivery_tag`; counterexample
-  `bodyOnly_replay_forever`; vectors `webhook/signature-replay`,
-  `webhook/signed-bytes-cover-identity-timestamp-body`.
-- **Kind.** design change.
-
-### CTL-22 Outbox events and terminal deliveries are still pruned by separate sweeps
-
-- **Requires.** A materialized event is deleted, in one batch with its
-  delivery rows, only when its count of open deliveries is zero and its
-  retention has passed. The guard reads a counter on the event row, set by
-  materialization and decremented by the transaction that records a delivery
-  outcome, not the delivery table.
-- **Code today.** `prune_materialized_topology_outbox`
-  (`db/retention_prune.rs:569`) now excludes outbox events that still have
-  open webhook deliveries. The remaining gap is that outbox and terminal
-  delivery sweeps are still separate statements without a single batch, an
-  `open_deliveries` counter on `topology_event_outbox` (`db/schema.sql:872-894`),
-  or a foreign key on `webhook_deliveries` (`db/schema.sql:701`).
-- **Status.** confirmed.
-- **Consequence.** An event with an open delivery is no longer pruned, but
-  terminal delivery rows can still outlive their outbox row.
-- **Support.** `delivery_has_event`, `prune_needs_terminal`,
-  `openDeliveries_exact`, `prune_takes_only_its_rows`, `gone_has_audit`;
-  counterexample `ageOnly_drops_open_delivery`; vectors
-  `outbox/retention-open-delivery-refuses-prune`,
-  `outbox/retention-prune-after-deliveries-and-age`.
 - **Kind.** correctness.
 
 ### CTL-23 Dead-lettered outbox rows lack explicit dead-letter and resolved columns
@@ -464,70 +338,49 @@ which part.
   `revert_stale_refused`, `log_append_only`.
 - **Kind.** design change.
 
-## Method classification
-
-### CTL-27 Classification is a test fixture, not a gate on serving
-
-- **Requires.** A request is classified before it is served, and a method
-  the table lacks is refused.
-- **Code today.** `retained_control/classifier.rs` is checked by
-  `crates/hub/aos-hub-model/tests/retained_control_foundation.rs:3-17` and
-  has zero runtime callers outside tests.
-- **Status.** confirmed.
-- **Consequence.** A method added to the API without a class is served with
-  whatever guard its handler has.
-- **Support.** `unclassified_refused`, `classify_sound`, `classify_of_mem`;
-  vectors `method-class/call-unclassified-refused`,
-  `method-class/unknown-method-unclassified`.
-- **Kind.** design change.
-
-### CTL-28 The classifier has no request-shape rule for some classes and no admission kind
-
-- **Requires.** Every operation lifecycle method carries a key, a version,
-  and a session field and no payload; the identity ceremony carries its
-  secret and no payload; every field list is canonical. Each of the 32
-  data-plane writes has an admission kind: it opens a session, writes within
-  one (and carries a session field), compares a version (and carries a
-  version field), or is addressed by content.
-- **Code today.** The classifier's rules
-  (`crates/hub/aos-hub-model/src/retained_control/classifier.rs:146-430`,
-  `:436-680`) check exact request fields for two of the four lifecycle
-  methods, and allow-list the 32 data-plane paths with no admission kind.
-- **Status.** confirmed for the classifier. The handlers were not opened, so
-  whether each field mapped to a version by its name is in fact compared is
-  not known.
-- **Consequence.** A data-plane write or lifecycle method can be added or
-  changed with a request that cannot carry the guard its class relies on,
-  and the classifier accepts it.
-- **Support.** `quiet_names_only`, `bound_carries`, `table_checked`,
-  `table_admissions`; vectors `method-class/data-plane-writes`,
-  `method-class/lifecycle-replay-ceremony`.
-- **Kind.** design change.
-
-### CTL-29 No audit discipline is fixed per method class
-
-- **Requires.** Every durable method commits through the outbox with the
-  audit discipline of its class: inline for apply, operation lifecycle,
-  maintenance replay, identity ceremony, and append-only event; derived for
-  plan, data-plane write, and controller observation.
-- **Code today.** No per-class discipline was found; the call sites of
-  [CTL-13](#ctl-13-audit-records-are-written-after-commit-and-errors-dropped)
-  write the audit record after commit.
-- **Status.** reported. Nothing beyond the call sites of CTL-13 was opened.
-- **Consequence.** Whether a durable call is audited, and when, depends on
-  its handler and not on its class.
-- **Support.** `call_has_event`, `call_audit_exactly_once`,
-  `inline_call_audited`, `derived_call_pending_unaudited`,
-  `audit_of_logged_call`, `call_can_be_audited`; vectors
-  `method-class/call-apply-audited-inline`,
-  `method-class/call-derived-pending-then-settled`.
-- **Kind.** design change.
-
 ## Conforming
 
 These parts of the code already do what the specification requires. All are
 confirmed.
 
+- **Single-batch atomic plan apply across all control-plane families
+  (formerly `CTL-2`).** Every production control-plane apply handler now
+  commits its plan compare-and-swap, domain mutation, serialized result, and
+  (where applicable) `audit_log` entry in one `checked_batch` via
+  `AtomicPlanCommit` and `atomic_commit_topology_plan_statement` /
+  `commit_topology_plan_only` (`db/records/topology.rs:790`,
+  `db/queries/topology/operations_mutations.rs:291-448`,
+  `svc/service/operations/administration/configuration_helpers.rs:121-169`,
+  plus single-batch `apply_storage_authority_decision` at
+  `db/storage_authority.rs:138-166`). Split `begin_control_plan_apply` /
+  `complete_control_plan` helpers are retired to `#[cfg(test)]`
+  (`configuration_helpers.rs:233-295`), closing `SplitApply` and
+  `DoubleApply` across all primary and secondary plan families
+  (`store_changes_only_as_planned`, `applied_at_most_once`,
+  `applied_has_effect`, `commit_retry_reads_result`).
+- **Replay-first plan idempotency lookup across all plan endpoints (formerly
+  `CTL-3`).** Every production `create_control_plan` endpoint across
+  `aos-hub-service` now checks `try_replayed_control_plan_input`
+  (`svc/service/operations/administration/configuration_helpers.rs:99-116`)
+  or its typed family replay helper (`replayed_identity_provider_plan`,
+  `replayed_organization_domain_plan`, `replayed_control_plan_input` in
+  `storage_authority.rs:44-63`) before permission checks and mutable state
+  reads so exact plan retries return the original plan even after resource
+  movement or permission changes (`plan_retry_returns_original`,
+  `plan_retry_no_effect`, `plan-apply/plan-retry-returns-original-after-apply`).
+- **SQL plan expiry and terminal expired-state reaping (formerly `CTL-4`).**
+  Migration 0021 (`db/migration-0021-iam-passkey-incarnation.sql:9`, schema
+  generation 30) adds `expired_at` to `topology_plans`;
+  `reap_expired_topology_plans` (`db/retention_prune.rs:606`, called from
+  `prune_retention_batch` at `:311`) stamps `expired_at = now` on open expired
+  plans; `prune_expired_topology_plans` (`db/retention_prune.rs:635-672`)
+  deletes only terminal expired unreserved rows (`expired_at IS NOT NULL`,
+  `apply_idempotency_key IS NULL`); and `begin_topology_plan_apply`,
+  `complete_topology_plan_apply`, `atomic_commit_topology_plan_statement`
+  (`db/queries/topology/operations_mutations.rs:247`, `:311`, `:406`), and
+  `storage_authority.rs:141` all enforce `expired_at IS NULL` and
+  `expires_at > now` in SQL (`expired_never_applies`, `open_plan_can_expire`,
+  `plan_can_be_removed`).
 - **Stale pin-resolution job reclaim (formerly `CTL-7`).**
   `reclaim_stale_topology_pin_resolution_jobs`
   (`db/delivery_identity.rs:3382`, driven by `svc/topology_probe.rs:2163-2169`)
@@ -545,8 +398,37 @@ confirmed.
   and token minting (`db/queries/identity/tokens_mutations.rs:249-388`,
   `org_quotas.max_tokens`) lock the owning `orgs` or `users` row and enforce
   the count cap inside the inserting `checked_batch` (`never_over_cap`,
-  `pair_cannot_exceed`). Non-creation owner grants remain tracked under
-  [IAM-24](iam.md#iam-24-non-creation-owner-grants-skip-the-organization-cap-and-org-owner-sso-recovery-is-missing).
+  `pair_cannot_exceed`); non-creation owner grants now also enforce
+  `MAX_ORGS_PER_OWNER` (formerly `IAM-24`, now conforming in
+  [iam.md](iam.md#conforming-or-deliberately-kept)).
+- **Per-item webhook claim-expiry guard and bounded batching (formerly
+  `CTL-15`).** `DueDelivery` carries `claim_expires_at` (`db/records/webhooks.rs`),
+  the native webhook worker bounds its batch (`DELIVERY_BATCH_SIZE *
+  DELIVERY_TIMEOUT_SECS + DELIVERY_CLAIM_MARGIN_SECS <= lease` with
+  `DELIVERY_CLAIM_MARGIN_SECS = 10`), and `may_start_post`
+  (`crates/hub/aos-hub-native/src/webhook.rs:91-109`, `:316-326`) checks
+  `now + post_timeout + margin <= claim_expires_at` before starting each
+  POST (`batch_fits`, `post_ends_before_reclaim`).
+- **Versioned replay-resistant webhook signing (formerly `CTL-16`).**
+  `encode_delivery`, `encode_delivery_numeric`, `sign_delivery`, and
+  `verify_delivery` (`crates/hub/aos-hub-model/src/webhook.rs:419-615`)
+  implement canonical versioned HMAC-SHA-256 signing over `(version,
+  delivery_id, timestamp, body)`, verified against `webhook/signature-replay`
+  and `webhook/signed-bytes-cover-identity-timestamp-body` in
+  `crates/hub/aos-hub-model/tests/formal_conformance_vectors.rs`, and emit
+  `X-AOS-Timestamp` and `X-AOS-Signature-V1` additively alongside
+  `X-AOS-Signature` across native (`crates/hub/aos-hub-native/src/webhook.rs:220-221`),
+  Worker (`crates/hub/aos-hub-worker/src/consoleports.rs`), and hardened
+  egress (`svc/egress_protocol.rs:48-53`, `:289-314`,
+  `crates/hub/aos-hub-native/src/egress_gateway.rs`).
+- **Atomic per-event pruning of materialized outbox events and terminal
+  deliveries (formerly `CTL-22`).**
+  `prune_materialized_topology_outbox_with_deliveries`
+  (`db/retention_prune.rs:692-823`, called from `prune_retention_batch` at
+  `:312-319`) deletes each materialized `topology_event_outbox` row and its
+  linked terminal `webhook_deliveries` in one checked batch per event while
+  preserving dead-lettered rows and events with open deliveries
+  (`delivery_has_event`, `prune_needs_terminal`, `prune_takes_only_its_rows`).
 - **Package assessment CAS, isolation, reclaim, and auditing (formerly
   `CTL-30`).** `complete_assessment_scan` (`db/assessment/scans.rs:575`) and
   `upsert_assessment_schedule` (`db/assessment/schedules.rs:48`) use CAS
@@ -564,11 +446,6 @@ confirmed.
 - The webhook retry delay and the limit of six attempts
   (`crates/hub/aos-hub-model/src/webhook.rs:301-306`, `:40`), fixed by
   `backoffSecs_eq` and the vector `webhook/backoff-schedule`.
-- Method classification completeness (formerly `CTL-26`): both
-  `crates/hub/aos-hub-api/contracts/hub-api-manifest-v1.json` and
-  `crates/hub/aos-hub-model/tests/fixtures/retained-control-method-classification-v1.json`
-  now contain 476 methods with 0 missing and 0 extra, and
-  `IdentityService/ListMemberships` is classified as `read`.
 - The webhook cap of 100 per organization is a guarded insert under the
   organization row lock (`db/queries/webhooks/delivery_mutations.rs:132-158`),
   and upload bytes are charged in the batch that creates the upload

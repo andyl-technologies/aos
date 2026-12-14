@@ -28,6 +28,30 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        req.url = req.url.trim().to_string();
+        req.secret_version_ref = req.secret_version_ref.trim().to_string();
+        req.credential_fingerprint = req.credential_fingerprint.trim().to_ascii_lowercase();
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<WebhookCreatePlanInput>(
+                &claims,
+                "create_webhook",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.request.org_slug != req.org_slug
+                || stored.request.url != req.url
+                || stored.request.events != req.events
+                || stored.request.secret_version_ref != req.secret_version_ref
+                || stored.request.credential_fingerprint != req.credential_fingerprint
+                || stored.request.expected_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self.org_or_not_found(&req.org_slug).await?;
         self.require_permission(
             &claims,
@@ -47,7 +71,6 @@ impl RpcService {
                 "organization webhook limit reached".to_string(),
             ));
         }
-        req.url = req.url.trim().to_string();
         if req.url.is_empty() {
             return Err(RpcError::invalid("webhook url is required"));
         }
@@ -144,6 +167,24 @@ impl RpcService {
         mut req: pb::PlanDeleteWebhookRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<WebhookDeletePlanInput>(
+                &claims,
+                "delete_webhook",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.webhook_id != req.id
+                || req.expected_resource_version.parse::<i64>().ok()
+                    != Some(stored.expected_resource_version)
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let webhook = self
             .db
             .webhook(req.id)

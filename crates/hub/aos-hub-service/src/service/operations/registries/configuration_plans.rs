@@ -16,8 +16,32 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
-        let org = self.org_or_not_found(&req.org_slug).await?;
         req.project_path = req.project_path.trim_matches('/').to_string();
+        req.name = req.name.trim().to_string();
+        match req.visibility.as_str() {
+            "" => req.visibility = "private".to_string(),
+            "public" | "internal" | "private" => {}
+            other => return Err(RpcError::invalid(format!("invalid visibility '{other}'"))),
+        }
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RegistryCreatePlanInput>(
+                &claims,
+                "create_registry",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut candidate = req.clone();
+            candidate.idempotency_key.clear();
+            if existing.request != candidate {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different create_registry request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let org = self.org_or_not_found(&req.org_slug).await?;
         let owner_scope = if req.project_path.is_empty() {
             org.stable_id.clone()
         } else {
@@ -33,16 +57,10 @@ impl RpcService {
             &Scope::parse(&owner_scope),
         )
         .await?;
-        req.name = req.name.trim().to_string();
         if req.name.is_empty() || req.name.contains('/') {
             return Err(RpcError::invalid(
                 "registry name must be one non-empty path segment",
             ));
-        }
-        match req.visibility.as_str() {
-            "" => req.visibility = "private".to_string(),
-            "public" | "internal" | "private" => {}
-            other => return Err(RpcError::invalid(format!("invalid visibility '{other}'"))),
         }
         validate_registry_trust_keys(&req.trust_keys)?;
         if self
@@ -87,6 +105,32 @@ impl RpcService {
         mut req: pb::PlanUpdateRegistryRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RegistryUpdatePlanInput>(
+                &claims,
+                "update_registry",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let fields_match = existing.request.slug == req.slug
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && existing.request.update_mask == req.update_mask
+                && req.update_mask.iter().all(|field| match field.as_str() {
+                    "visibility" => existing.request.visibility == req.visibility,
+                    "crawl_policy" => existing.request.crawl_policy == req.crawl_policy,
+                    "llms_txt_body" => existing.request.llms_txt_body == req.llms_txt_body,
+                    "trust_keys" => existing.request.trust_keys == req.trust_keys,
+                    _ => false,
+                });
+            if !fields_match {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different update_registry request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.slug).await?;
         self.require_permission(
             &claims,
@@ -179,6 +223,27 @@ impl RpcService {
         auth: Option<&str>,
         mut req: pb::PlanRegistryMirrorMutationRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RegistryMirrorMutationPlanInput>(
+                &claims,
+                "set_registry_mirror",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut candidate = req.clone();
+            if let Some(desired) = candidate.desired.as_mut() {
+                Self::canonicalize_registry_mirror_spec(desired)?;
+            }
+            if existing.request != candidate {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different set_registry_mirror request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.registry_id).await?;
         let claims = self.authorize_registry_mirror(auth, &registry).await?;
         let desired = req
@@ -287,6 +352,23 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanDeleteTopologyResourceRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RegistryMirrorDeletePlanInput>(
+                &claims,
+                "delete_registry_mirror",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.request != req {
+                return Err(RpcError::FailedPrecondition(
+                    "idempotency key was already used with a different delete_registry_mirror request"
+                        .into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let registry = self.registry_or_not_found(&req.stable_id).await?;
         let claims = self.authorize_registry_mirror(auth, &registry).await?;
         let current = self

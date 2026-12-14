@@ -40,7 +40,7 @@ use aos_hub_service::kv::KvStore as _;
 use crate::RequestShardingMode;
 use crate::consoleports::WorkerEgressClient;
 
-use self::jobs::run_job_envelope;
+use self::jobs::{record_job_envelope, run_job_envelope};
 
 /// The Wrangler secret holding the HS256 JWT signing secret.
 pub(self) const HUB_JWT_SECRET: &str = "HUB_JWT_SECRET";
@@ -323,7 +323,11 @@ async fn request_execution_route(
     let path = url.path();
     let request_method = req.method();
     let method = request_method.as_ref();
-    if path.starts_with("/_internal/") || path.starts_with("/_admin/") {
+    if path.starts_with("/_internal/")
+        || path.starts_with("/_admin/")
+        || path == "/healthz"
+        || path == "/-/health"
+    {
         return Ok(None);
     }
     if let Some(repository) = crate::requestshard::oci_repository_from_path(path) {
@@ -415,31 +419,13 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
         return Response::error("not found", 404);
     }
 
-    match env
-        .var("HUB_RUNTIME_ROLE")
-        .ok()
-        .map(|role| role.to_string())
-        .as_deref()
-    {
-        Some("authority_issuer") => return crate::hybrid_authority_issuer::fetch(req, &env).await,
-        None | Some("hub_executor") => {}
-        Some(_) => return Response::error("unknown runtime role", 503),
-    }
-    if env.secret("HUB_AUTHORITY_ISSUER_SEED").is_ok()
-        || env.secret("HUB_AUTHORITY_PUBLISHER_KEY").is_ok()
-    {
-        return Response::error("ordinary executor contains issuer capability", 503);
-    }
-    if req.url()?.path() == aos_hub_db::storage_authority::lease::control::ISSUER_CONTROL_PATH {
-        return crate::hybrid_authority_issuer::forward(req, &env).await;
-    }
     let hybrid = hybrid_mode(&env)?;
     if hybrid && req.url()?.path() == DEPLOYMENT_ID_PATH {
         if !matches!(req.method(), Method::Get | Method::Head) {
             return Response::error("method not allowed", 405);
         }
         let expected = env.var(HUB_DEPLOYMENT_ID)?.to_string();
-        let response = crate::hybrid::proxy(req, &env).await?;
+        let response = crate::hybrid::proxy(req, &env, &ctx).await?;
         if response.status_code() != 200
             || response.headers().get("x-aos-deployment-id")?.as_deref() != Some(expected.as_str())
         {
@@ -460,6 +446,9 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
                 Ok(envelope) => envelope,
                 Err(error) => return Response::error(format!("job decode: {error}"), 400),
             };
+            if let Err(error) = record_job_envelope(&envelope, None, &env).await {
+                return Response::error(format!("job: {error}"), 500);
+            }
             match run_job_envelope(&envelope, None, &env).await {
                 Ok(()) => Response::ok("ok"),
                 Err(error) => Response::error(format!("job: {error}"), 500),
@@ -498,11 +487,6 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
 
     #[cfg(feature = "do-e2e")]
-    if req.method() == Method::Post && req.url()?.path() == "/_e2e/external-copy-stream" {
-        return crate::external_object::copy_conformance_fetch(req, &env).await;
-    }
-
-    #[cfg(feature = "do-e2e")]
     if req.method() == Method::Post && req.url()?.path() == "/_e2e/direct-guard" {
         return crate::direct_guard::conformance_fetch(req, &env).await;
     }
@@ -521,6 +505,27 @@ async fn fetch(mut req: Request, env: Env, ctx: Context) -> Result<Response> {
     }
 
     if hybrid {
+        let ingress_key_wired = env
+            .secret("HUB_HYBRID_INGRESS_KEY")
+            .ok()
+            .is_some_and(|secret| !secret.to_string().trim().is_empty());
+        let storage_work_guard_wired = env
+            .secret("HUB_STORAGE_WORK_KEY")
+            .ok()
+            .is_some_and(|secret| !secret.to_string().trim().is_empty())
+            && env.durable_object("HYBRID_OBJECT_GUARD").is_ok();
+        if let Err(error) = crate::runtime_gate::validate_worker_startup_mechanisms(
+            &crate::runtime_gate::WorkerMechanismWiring {
+                hybrid: true,
+                coordinator_publish_lease_wired: false,
+                worker_jobs_sql_wired: false,
+                hybrid_ingress_key_wired: ingress_key_wired,
+                storage_work_guard_wired,
+            },
+        ) {
+            worker::console_error!("hybrid startup mechanism manifest refused: {error:#}");
+            return Response::error("hybrid coordination mechanism manifest invalid", 503);
+        }
         return crate::hybrid::fetch(req, &env, &ctx).await;
     }
 

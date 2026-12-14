@@ -19,7 +19,8 @@
     then "arm64"
     else throw "containers.aos-hub: unsupported target '${validatedSystem}'";
   certificateRoots = [pkgs.ca-certificates];
-  serviceRoots = [pkgs.aos-hub];
+  servicePackage = pkgs.aos-hub.server or pkgs.aos-hub;
+  serviceRoots = [servicePackage];
 in {
   config = {
     name = "aos-hub";
@@ -40,7 +41,7 @@ in {
       facade = [
         {
           name = "aos-hub";
-          target = "${pkgs.aos-hub}/bin/aos-hub";
+          target = "${servicePackage}/bin/aos-hub";
         }
       ];
       directories = [
@@ -55,8 +56,7 @@ in {
       entrypoint = ["/usr/bin/aos-hub"];
       command = ["serve"];
       environment = {
-        HUB_ROOT = "/tmp/aos-hub";
-        HUB_LISTEN = "0.0.0.0:8080";
+        PORT = "8080";
         HUB_TOPOLOGY = "hybrid";
         SSL_CERT_FILE = "/etc/ssl/certs/ca-certificates.crt";
       };
@@ -71,11 +71,9 @@ in {
       aosSystem = validatedSystem;
     };
     budgets = {
-      # The full Native suite and shared libraries currently measure 141 MiB.
-      maxClosureMiB = 144;
-      # Current library outputs retain 17.1 MiB of headers and static archives.
-      maxDevelopmentPayloadMiB = 20;
-      maxLayers = 4;
+      maxClosureMiB = 72;
+      maxDevelopmentPayloadMiB = 1;
+      maxLayers = 5;
     };
     annotations = {
       "org.opencontainers.image.title" = "AOS Hub";
@@ -88,6 +86,8 @@ in {
     publication = {
       repository = "aos-hub";
       releaseIdentity = pkgs.aos-hub.version;
+      packageName = pkgs.aos-hub.pname;
+      packageVersion = pkgs.aos-hub.version;
     };
   };
 }

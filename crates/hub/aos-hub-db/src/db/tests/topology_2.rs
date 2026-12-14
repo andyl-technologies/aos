@@ -1065,6 +1065,84 @@ async fn topology_plan_apply_fences_in_flight_reentry_and_mismatched_completion_
 }
 
 #[tokio::test]
+async fn expired_topology_plan_refused_in_sql_begin_and_complete() {
+    let db = Database::open_in_memory().await.unwrap();
+    let now = unix_now();
+
+    // 1. An already-expired plan cannot be reserved via `begin_topology_plan_apply`.
+    db.create_topology_plan(&NewTopologyPlan {
+        plan_id: "plan-expired-begin".to_string(),
+        plan_kind: "update_registry".to_string(),
+        actor_kind: "system".to_string(),
+        actor_id: None,
+        actor_label: "tester".to_string(),
+        actor_incarnation: None,
+        scope: "instance".to_string(),
+        input_versions_json: "{}".to_string(),
+        effects_json: "[]".to_string(),
+        warnings_json: "[]".to_string(),
+        confirmation_hash: None,
+        request_idempotency_key: None,
+        expires_at: now + 60,
+    })
+    .await
+    .unwrap();
+    db.backend
+        .execute(
+            "UPDATE topology_plans SET created_at = ?1, expires_at = ?2 WHERE plan_id = 'plan-expired-begin'",
+            &vals![now - 10, now - 1],
+        )
+        .await
+        .unwrap();
+    let begin_err = db
+        .begin_topology_plan_apply("plan-expired-begin", "key-exp-1")
+        .await
+        .expect_err("begin_topology_plan_apply must reject expired plans in SQL");
+    assert!(format!("{begin_err:#}").contains("expired"));
+
+    // 2. A reserved plan cannot be completed at or after its `expires_at` deadline.
+    let deadline = now + 60;
+    db.create_topology_plan(&NewTopologyPlan {
+        plan_id: "plan-expired-complete".to_string(),
+        plan_kind: "update_registry".to_string(),
+        actor_kind: "system".to_string(),
+        actor_id: None,
+        actor_label: "tester".to_string(),
+        actor_incarnation: None,
+        scope: "instance".to_string(),
+        input_versions_json: "{}".to_string(),
+        effects_json: "[]".to_string(),
+        warnings_json: "[]".to_string(),
+        confirmation_hash: None,
+        request_idempotency_key: None,
+        expires_at: deadline,
+    })
+    .await
+    .unwrap();
+    db.begin_topology_plan_apply("plan-expired-complete", "key-exp-2")
+        .await
+        .unwrap();
+    let complete_err = db
+        .complete_topology_plan_apply(
+            "plan-expired-complete",
+            "key-exp-2",
+            "{\"ok\":true}",
+            deadline,
+        )
+        .await
+        .expect_err("complete_topology_plan_apply must reject plans at or after expiry in SQL");
+    assert!(format!("{complete_err:#}").contains("expired"));
+    assert!(
+        db.topology_plan("plan-expired-complete")
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_at
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn create_surface_placement_serializes_overlapping_prefixes_on_binding() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("placement-overlap.sqlite");
@@ -1180,4 +1258,819 @@ async fn create_surface_placement_serializes_overlapping_prefixes_on_binding() {
         missing_failure.kind,
         SurfacePlacementCreateFailureKind::InvalidArgument
     );
+}
+
+#[tokio::test]
+async fn failed_write_authority_recovers_via_cancel_with_ineligible_observed_or_retry() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("authority-failed-recovery", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/auth-failed-recovery"), None)
+        .await
+        .unwrap();
+    let mut spec = topology_placement(
+        SurfaceTarget::Registry(registry_id),
+        "primary",
+        "auth-failed-recovery",
+        1,
+    );
+    spec.binding_id = binding.id;
+    let placement = db.create_surface_placement(&spec).await.unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    let gen1 = create_valid_write_credential(&db, binding.id, "secret://auth-rec/write/v1").await;
+    let rev1 = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-rec-rev-1".into(),
+            capability_fingerprint: "auth-rec-cap".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev1.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let state = db.binding_write_state(binding.id).await.unwrap().unwrap();
+    let state = db
+        .set_current_binding_write_revision(binding.id, rev1.revision, state.resource_version)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev1.revision)
+        .await
+        .unwrap();
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "auth-rec-incarnation",
+            placement.id,
+            placement.resource_version,
+            placement.write_spec_version,
+            rev1.revision,
+        )
+        .await
+        .unwrap();
+
+    let gen2 = create_valid_write_credential(&db, binding.id, "secret://auth-rec/write/v2").await;
+    let rev2 = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen2,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-rec-rev-2".into(),
+            capability_fingerprint: "auth-rec-cap".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev2.revision, "valid", None, None)
+        .await
+        .unwrap();
+    db.set_current_binding_write_revision(binding.id, rev2.revision, state.resource_version)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev2.revision)
+        .await
+        .unwrap();
+
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            rev2.revision,
+        )
+        .await
+        .unwrap();
+    let failed = db
+        .fail_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+            "simulated controller fence failure",
+        )
+        .await
+        .unwrap();
+    assert_eq!(failed.reconciliation_state, "failed");
+
+    // Mark the previously observed binding revision invalid so the observed
+    // writer is no longer eligible.
+    db.observe_binding_write_revision(
+        binding.id,
+        rev1.revision,
+        "invalid",
+        Some("revoked"),
+        Some(1),
+    )
+    .await
+    .unwrap();
+
+    // PUB-A3: `cancel_surface_write_promotion` must still exit `failed` into
+    // `pending` at the next generation even when the observed writer became
+    // ineligible (confirmation still enforces eligibility).
+    let cancelled = db
+        .cancel_surface_write_promotion(failed.id, failed.resource_version)
+        .await
+        .unwrap();
+    assert_eq!(cancelled.reconciliation_state, "pending");
+    assert_eq!(cancelled.desired_generation, failed.desired_generation + 1);
+    assert!(
+        db.confirm_surface_write_authority(
+            cancelled.id,
+            cancelled.resource_version,
+            cancelled.desired_generation,
+        )
+        .await
+        .is_err(),
+        "confirming an ineligible cancelled writer must still fail closed"
+    );
+
+    // Failing again and retrying with `retry_surface_write_authority` also
+    // advances generation and re-enters `pending`.
+    let failed_again = db
+        .fail_surface_write_authority(
+            cancelled.id,
+            cancelled.resource_version,
+            cancelled.desired_generation,
+            "still ineligible",
+        )
+        .await
+        .unwrap();
+    let retried = db
+        .retry_surface_write_authority(failed_again.id, failed_again.resource_version)
+        .await
+        .unwrap();
+    assert_eq!(retried.reconciliation_state, "pending");
+    assert_eq!(
+        retried.desired_generation,
+        failed_again.desired_generation + 1
+    );
+}
+
+#[tokio::test]
+async fn write_authority_promotion_fences_old_writer_cancelled_candidate_and_leases() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("auth-fence-old-writer", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/var/lib/aos-hub/auth-fence-old"), None)
+        .await
+        .unwrap();
+    let gen1 = create_valid_write_credential(&db, binding.id, "secret://auth-fence/write/v1").await;
+    let rev = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "auth-fence-v1".into(),
+            capability_fingerprint: "writes+cond".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let first = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary-a".into(),
+            binding_id: binding.id,
+            prefix: "a".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let first = db
+        .observe_surface_placement(first.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(first.id, rev.revision)
+        .await
+        .unwrap();
+    let second = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary-b".into(),
+            binding_id: binding.id,
+            prefix: "b".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 1,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let second = db
+        .observe_surface_placement(second.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(second.id, rev.revision)
+        .await
+        .unwrap();
+
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "inc-auth-fence-1",
+            first.id,
+            first.resource_version,
+            first.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+
+    // PUB-A1: A live publish lease blocks promotion request and removal.
+    let future_now = unix_now();
+    assert_eq!(
+        db.acquire_publish_lease(registry_id, "live-writer-token", future_now)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        db.request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            first.id,
+            second.id,
+            second.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .is_err(),
+        "live publish lease must block write-authority promotion request"
+    );
+    assert!(
+        !db.remove_surface_write_authority(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            authority.observed_generation.unwrap(),
+        )
+        .await
+        .unwrap(),
+        "live publish lease must block write-authority removal"
+    );
+    db.release_publish_lease(registry_id, "live-writer-token")
+        .await
+        .unwrap();
+
+    // Request promotion from `first` -> `second`, then cancel (`PUB-A4`).
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            first.id,
+            second.id,
+            second.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.desired_placement_id, second.id);
+
+    // PUB-A4: Cancelling a promotion to a distinct candidate placement must
+    // increment the cancelled candidate's `resource_version` so stale writers
+    // pinned to `second` are durably fenced before `first` is confirmed back.
+    let second_before_cancel = db.surface_placement(second.id).await.unwrap().unwrap();
+    let cancelled = db
+        .cancel_surface_write_promotion(pending.id, pending.resource_version)
+        .await
+        .unwrap();
+    let second_after_cancel = db.surface_placement(second.id).await.unwrap().unwrap();
+    assert_eq!(
+        second_after_cancel.resource_version,
+        second_before_cancel.resource_version + 1
+    );
+
+    // PUB-A1: Explicit fence-floor API rejects confirmation below desired_generation.
+    assert!(
+        db.confirm_surface_write_authority_after_fence(
+            cancelled.id,
+            cancelled.resource_version,
+            cancelled.desired_generation,
+            cancelled.desired_generation - 1,
+            None,
+        )
+        .await
+        .is_err()
+    );
+    let restored = db
+        .confirm_surface_write_authority_after_fence(
+            cancelled.id,
+            cancelled.resource_version,
+            cancelled.desired_generation,
+            cancelled.desired_generation,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(restored.reconciliation_state, "ready");
+    assert_eq!(restored.observed_placement_id, Some(first.id));
+
+    // Promote `first` -> `second` and confirm; verify old writer `first`'s
+    // `resource_version` is bumped atomically (`PUB-A1`) and expired leases are purged.
+    let pending_move = db
+        .request_surface_write_promotion(
+            restored.id,
+            &restored.incarnation_id,
+            restored.resource_version,
+            first.id,
+            second.id,
+            second.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+    // Insert an already-expired lease row to verify confirmation cleans it up.
+    db.backend
+        .execute(
+            "INSERT INTO publish_leases (registry_id, holder_token_id, deadline)
+             VALUES (?1, 'expired-old-writer', 1)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    let first_before_confirm = db.surface_placement(first.id).await.unwrap().unwrap();
+    let moved = db
+        .confirm_surface_write_authority_after_fence(
+            pending_move.id,
+            pending_move.resource_version,
+            pending_move.desired_generation,
+            pending_move.desired_generation,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(moved.observed_placement_id, Some(second.id));
+    let first_after_confirm = db.surface_placement(first.id).await.unwrap().unwrap();
+    assert_eq!(
+        first_after_confirm.resource_version,
+        first_before_confirm.resource_version + 1,
+        "confirming a cross-placement move must bump the old placement's resource_version"
+    );
+    let leftover_lease = db
+        .backend
+        .query_opt(
+            "SELECT 1 FROM publish_leases WHERE registry_id = ?1",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        leftover_lease.is_none(),
+        "expired publish leases must be purged on write-authority confirmation"
+    );
+}
+
+#[tokio::test]
+async fn cache_write_authority_and_tickets_serialize_on_cache_gc_state() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db
+        .create_org("cache-auth-org", "Cache Auth Org")
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let cache_id = db
+        .create_binary_cache(
+            Some(org_id),
+            "cache-auth-org/cache-auth",
+            "Cache Auth",
+            "private",
+            40,
+            "zstd",
+            true,
+        )
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/var/lib/aos-hub/cache-auth"), None)
+        .await
+        .unwrap();
+    db.grant_consumer_scope(
+        GrantResource::Binding {
+            id: binding.id,
+            stable_id: &binding.stable_id,
+        },
+        &org.stable_id,
+        "explicit",
+        "test",
+        "request:cache-auth-binding",
+    )
+    .await
+    .unwrap();
+    let gen1 = create_valid_write_credential(&db, binding.id, "secret://cache-auth/write/v1").await;
+    let gen2 = create_valid_write_credential(&db, binding.id, "secret://cache-auth/write/v2").await;
+    let rev1 = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "cache-auth-v1".into(),
+            capability_fingerprint: "writes+cond".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev1.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let rev2 = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen2,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "cache-auth-v2".into(),
+            capability_fingerprint: "writes+cond".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev2.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::BinaryCache(cache_id),
+            name: "cache-primary".into(),
+            binding_id: binding.id,
+            prefix: "cache".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev1.revision)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(placement.id, rev2.revision)
+        .await
+        .unwrap();
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::BinaryCache(cache_id),
+            "inc-cache-auth-1",
+            placement.id,
+            placement.resource_version,
+            placement.write_spec_version,
+            rev1.revision,
+        )
+        .await
+        .unwrap();
+
+    // PUB-A2: An active cache write ticket blocks promotion request and removal.
+    let ticket = db
+        .begin_cache_write_ticket(
+            "tkt-cache-auth-1",
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            rev1.revision,
+            gen1,
+            "nar/test.nar.zst",
+            16,
+            "single",
+            Some(org_id),
+            0,
+            0,
+            500,
+            100,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            rev2.revision,
+        )
+        .await
+        .is_err(),
+        "active cache write ticket must block cache write-authority promotion"
+    );
+    assert!(
+        !db.remove_surface_write_authority(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            authority.observed_generation.unwrap(),
+        )
+        .await
+        .unwrap(),
+        "active cache write ticket must block cache write-authority removal"
+    );
+
+    // Abort the ticket so promotion can start.
+    db.abort_cache_write_ticket(&ticket.ticket_id, ticket.resource_version, "aborted", 101)
+        .await
+        .unwrap();
+    let state_before = db.cache_gc_topology_state(cache_id).await.unwrap().unwrap();
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            placement.id,
+            placement.id,
+            placement.write_spec_version,
+            rev2.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.reconciliation_state, "pending");
+
+    // PUB-A2: While cache write authority is pending, ALL ticket admission paths
+    // (single, proxy batch, and replication) must fail closed.
+    assert!(
+        db.begin_cache_write_ticket(
+            "tkt-blocked-single",
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            rev1.revision,
+            gen1,
+            "nar/blocked.nar.zst",
+            16,
+            "single",
+            Some(org_id),
+            0,
+            0,
+            500,
+            102,
+            None,
+            None,
+            None,
+            &[],
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.begin_cache_proxy_write_tickets(
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            rev1.revision,
+            gen1,
+            Some(org_id),
+            500,
+            102,
+            &[crate::db::UploadTicketRequest {
+                ticket_id: "tkt-blocked-proxy".into(),
+                object_key: "nar/blocked-proxy.nar.zst".into(),
+                declared_size: 16,
+            }],
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.begin_cache_replication_write_ticket(
+            "repl:blocked-repl",
+            cache_id,
+            placement.id,
+            placement.resource_version,
+            "nar/blocked-repl.nar.zst",
+            16,
+            Some(org_id),
+            16,
+            1,
+            500,
+            102,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .is_err()
+    );
+
+    // Confirming promotion advances `cache_gc_state.epoch` and `topology_generation`.
+    let confirmed = db
+        .confirm_surface_write_authority(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.reconciliation_state, "ready");
+    let state_after = db.cache_gc_topology_state(cache_id).await.unwrap().unwrap();
+    assert!(
+        state_after.epoch > state_before.epoch,
+        "confirming cache write authority must advance cache_gc_state.epoch"
+    );
+    assert!(
+        state_after.topology_generation > state_before.topology_generation,
+        "confirming cache write authority must advance cache_gc_state.topology_generation"
+    );
+}
+
+#[tokio::test]
+async fn write_authority_persists_fenced_generation_floor_and_rejects_superseded_writers() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db.register_registry("floor-reg", &[], false).await.unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/floor-reg"), None)
+        .await
+        .unwrap();
+    let gen1 = create_valid_write_credential(&db, binding.id, "secret://floor/write/v1").await;
+    let rev = db
+        .create_binding_write_revision(&NewBindingWriteRevision {
+            binding_id: binding.id,
+            write_credential_generation: gen1,
+            writes_supported: true,
+            conditional_writes_supported: true,
+            revision_fingerprint: "floor-v1".into(),
+            capability_fingerprint: "writes+cond".into(),
+        })
+        .await
+        .unwrap();
+    db.observe_binding_write_revision(binding.id, rev.revision, "valid", None, None)
+        .await
+        .unwrap();
+    let first = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "first".into(),
+            binding_id: binding.id,
+            prefix: "first".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let first = db
+        .observe_surface_placement(first.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(first.id, rev.revision)
+        .await
+        .unwrap();
+    let second = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "second".into(),
+            binding_id: binding.id,
+            prefix: "second".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 1,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let second = db
+        .observe_surface_placement(second.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+    db.bind_surface_placement_write_capability(second.id, rev.revision)
+        .await
+        .unwrap();
+
+    let authority = db
+        .create_surface_write_authority(
+            SurfaceTarget::Registry(registry_id),
+            "inc-floor-1",
+            first.id,
+            first.resource_version,
+            first.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(authority.desired_generation, 1);
+
+    // Generation 1 writer passes floor verification while authority is ready at 1.
+    db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 1)
+        .await
+        .unwrap();
+
+    // Promote from `first` -> `second` (desired_generation = 2).
+    let pending = db
+        .request_surface_write_promotion(
+            authority.id,
+            &authority.incarnation_id,
+            authority.resource_version,
+            first.id,
+            second.id,
+            second.write_spec_version,
+            rev.revision,
+        )
+        .await
+        .unwrap();
+    assert_eq!(pending.desired_generation, 2);
+
+    // While pending, generation-floor verification refuses writes.
+    assert!(
+        db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 1)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 2)
+            .await
+            .is_err()
+    );
+
+    // Fencing below desired_generation is refused; fencing at 2 persists floor = 2.
+    assert!(
+        db.record_surface_write_authority_fence(pending.id, 1, None)
+            .await
+            .is_err()
+    );
+    let fenced = db
+        .record_surface_write_authority_fence(pending.id, pending.desired_generation, None)
+        .await
+        .unwrap();
+    assert_eq!(fenced, 2);
+    assert_eq!(
+        db.surface_write_authority_fenced_generation(pending.id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+    // Floor cannot regress below 2.
+    assert!(
+        db.record_surface_write_authority_fence(pending.id, 1, None)
+            .await
+            .is_err()
+    );
+
+    // Confirm after fence succeeds and keeps persisted floor at 2.
+    let confirmed = db
+        .confirm_surface_write_authority_after_fence(
+            pending.id,
+            pending.resource_version,
+            pending.desired_generation,
+            fenced,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(confirmed.reconciliation_state, "ready");
+    assert_eq!(confirmed.observed_generation, Some(2));
+    assert_eq!(
+        db.surface_write_authority_fenced_generation(confirmed.id)
+            .await
+            .unwrap(),
+        Some(2)
+    );
+
+    // Superseded generation 1 writer is rejected, while generation 2 writer passes.
+    assert!(
+        db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 1)
+            .await
+            .is_err()
+    );
+    db.verify_surface_write_authority_generation_floor(SurfaceTarget::Registry(registry_id), 2)
+        .await
+        .unwrap();
 }

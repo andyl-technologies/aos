@@ -407,88 +407,10 @@ fn is_loose_git_object_path(path: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
-/// Whether a backend failure permits trying the next placement.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReadFailureClass {
-    /// A transport or backend availability failure may succeed elsewhere.
-    Retryable,
-    /// Authentication, authorization, or invalid configuration must stop.
-    Terminal,
-}
-
-/// A backend error carrying an explicit failover classification.
-#[derive(Debug)]
-pub struct ClassifiedReadError {
-    class: ReadFailureClass,
-    message: String,
-}
-
-impl ClassifiedReadError {
-    /// Creates a classified backend read error.
-    #[must_use]
-    pub fn new(class: ReadFailureClass, message: impl Into<String>) -> Self {
-        Self {
-            class,
-            message: message.into(),
-        }
-    }
-
-    /// Returns the failure's failover classification.
-    #[must_use]
-    pub fn class(&self) -> ReadFailureClass {
-        self.class
-    }
-}
-
-impl fmt::Display for ClassifiedReadError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.message)
-    }
-}
-
-impl StdError for ClassifiedReadError {}
-
-/// Wraps a retryable backend failure for placement failover.
-#[must_use]
-pub fn retryable_read_error(message: impl Into<String>) -> anyhow::Error {
-    ClassifiedReadError::new(ReadFailureClass::Retryable, message).into()
-}
-
-/// Wraps a terminal backend failure that must not be retried elsewhere.
-#[must_use]
-pub fn terminal_read_error(message: impl Into<String>) -> anyhow::Error {
-    ClassifiedReadError::new(ReadFailureClass::Terminal, message).into()
-}
-
-/// Classifies an HTTP backend status identically on native and Worker runtimes.
-///
-/// Only `429`, `502`, `503`, and `504` are retryable availability conditions.
-/// Every other non-success status is terminal; notably, authentication errors
-/// and unexpected origin failures can never fall through to another placement.
-/// Callers handle a true `404` as a definite miss before invoking this helper.
-#[must_use]
-pub fn http_status_read_error(operation: &str, status: u16) -> anyhow::Error {
-    let message = format!("{operation}: status {status}");
-    if matches!(status, 429 | 502 | 503 | 504) {
-        retryable_read_error(message)
-    } else {
-        terminal_read_error(message)
-    }
-}
-
-/// Classifies an error returned while opening or reading a placement.
-///
-/// Unclassified errors fail closed as terminal. Adapters must explicitly mark
-/// only known transport, throttling, or server-availability failures retryable;
-/// authentication, authorization, invalid paths, and invalid binding
-/// configuration therefore never fall through by accident.
-#[must_use]
-pub fn classify_read_error(error: &anyhow::Error) -> ReadFailureClass {
-    error
-        .chain()
-        .find_map(|cause| cause.downcast_ref::<ClassifiedReadError>())
-        .map_or(ReadFailureClass::Terminal, ClassifiedReadError::class)
-}
+pub use crate::hybrid_helpers::{
+    ClassifiedReadError, ReadFailureClass, classify_read_error, http_status_read_error,
+    retryable_read_error, terminal_read_error,
+};
 
 /// Internal diagnostic identity of the placement that served a response.
 #[derive(Debug, Clone, PartialEq, Eq)]

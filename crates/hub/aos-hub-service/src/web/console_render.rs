@@ -1619,6 +1619,7 @@ mod tests {
             label: Some("laptop".into()),
             created_at: 1_700_000_000,
             last_used_at: None,
+            owner_incarnation: "00000000-0000-4000-8000-000000000001".into(),
         };
         let html = passkeys_page(
             "dev@example.test",

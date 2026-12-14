@@ -46,6 +46,18 @@ async fn send_s3_request(
     range: Option<&str>,
     if_match: Option<&str>,
 ) -> Result<reqwest::Response> {
+    send_s3_request_conditional(http, method, raw_url, body, range, if_match, None).await
+}
+
+async fn send_s3_request_conditional(
+    http: &reqwest::Client,
+    method: reqwest::Method,
+    raw_url: &str,
+    body: Option<Vec<u8>>,
+    range: Option<&str>,
+    if_match: Option<&str>,
+    if_none_match: Option<&str>,
+) -> Result<reqwest::Response> {
     let mut current = url::Url::parse(raw_url).context("invalid presigned S3 URL")?;
     let authenticated_origin = url_origin(&current);
     let mut redirects = 0_usize;
@@ -57,6 +69,9 @@ async fn send_s3_request(
         }
         if let Some(value) = if_match {
             request = request.header(reqwest::header::IF_MATCH, value);
+        }
+        if let Some(value) = if_none_match {
+            request = request.header(reqwest::header::IF_NONE_MATCH, value);
         }
         if let Some(bytes) = body.as_ref() {
             request = request.body(bytes.clone());
@@ -378,6 +393,48 @@ impl core_sw::SurfaceWrite for S3Write {
             bail!("s3 PUT {path}: status {}", resp.status());
         }
         Ok(())
+    }
+
+    fn supports_conditional_write(&self) -> bool {
+        true
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &core_sw::ConditionalWritePrecondition,
+    ) -> Result<core_sw::ConditionalWriteOutcome> {
+        let url =
+            self.surface
+                .object_url(S3Method::Put, path, aos_hub_model::clock::now_unix_secs())?;
+        let (if_match, if_none_match) = match precondition {
+            core_sw::ConditionalWritePrecondition::IfAbsent => (None, Some("*")),
+            core_sw::ConditionalWritePrecondition::IfMatch(etag) => {
+                (Some(core_sw::strong_if_match_etag(etag)?), None)
+            }
+        };
+        let resp = send_s3_request_conditional(
+            &self.http,
+            reqwest::Method::PUT,
+            &url,
+            Some(bytes.to_vec()),
+            None,
+            if_match.as_deref(),
+            if_none_match,
+        )
+        .await
+        .with_context(|| format!("s3 conditional PUT {path}"))?;
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(core_sw::ConditionalWriteOutcome::Written);
+        }
+        if status == reqwest::StatusCode::PRECONDITION_FAILED
+            || status == reqwest::StatusCode::CONFLICT
+        {
+            return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+        }
+        bail!("s3 conditional PUT {path}: status {status}");
     }
 
     async fn delete(&self, path: &str) -> Result<()> {

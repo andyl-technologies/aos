@@ -293,7 +293,7 @@ theorem refresh_row_can_be_pruned {j : State} {mid : Nat}
         challenge := trivial,
         synchronized := by
           simp [sync, travels, paired, familyRule, sessionRule, deviceRule, artifactRule,
-            tokenRule, ownersRule, owed, passkeyRule, consumesChallenge, newFamily, newSession,
+            tokenRule, ownersRule, owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession,
             e] }
     refine .after ⟨e, allowed, rfl⟩ (.now ⟨?_, rfl⟩)
     have erased : (Refresh.apply tm j.refresh (.prune mid clock)).families mid = none := by
@@ -334,7 +334,7 @@ theorem device_row_can_be_pruned {j : State} {mid : Nat}
         challenge := trivial,
         synchronized := by
           simp [sync, travels, paired, familyRule, sessionRule, deviceRule, artifactRule,
-            tokenRule, ownersRule, owed, passkeyRule, consumesChallenge, newFamily, newSession,
+            tokenRule, ownersRule, owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession,
             e] }
     refine .after ⟨e, allowed, rfl⟩ (.now ⟨?_, rfl⟩)
     have erased : (Device.apply tm j.devices (.prune mid clock)).devices mid = none := by
@@ -375,7 +375,7 @@ theorem artifact_row_can_be_pruned {j : State} {mid : Nat}
         challenge := trivial,
         synchronized := by
           simp [sync, travels, paired, familyRule, sessionRule, deviceRule, artifactRule,
-            tokenRule, ownersRule, owed, passkeyRule, consumesChallenge, newFamily, newSession,
+            tokenRule, ownersRule, owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession,
             e] }
     refine .after ⟨e, allowed, rfl⟩ (.now ⟨?_, rfl⟩)
     have erased : (Artifacts.apply tm j.artifacts (.prune mid clock)).rows mid = none := by
@@ -416,7 +416,7 @@ theorem token_row_can_be_pruned {j : State} {mid : Nat}
         challenge := trivial,
         synchronized := by
           simp [sync, travels, paired, familyRule, sessionRule, deviceRule, artifactRule,
-            tokenRule, ownersRule, owed, passkeyRule, consumesChallenge, newFamily, newSession,
+            tokenRule, ownersRule, owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession,
             e] }
     refine .after ⟨e, allowed, rfl⟩ (.now ⟨?_, rfl⟩)
     have erased : (Tokens.apply tm j.tokens (.prune mid clock)).tokens mid = none := by
@@ -459,7 +459,7 @@ theorem family_exit {j : State} (run : Star (Step tm) State.initial j) {cid mid 
     have allowed : Allowed tm j { identity := some (.revokeFamily cid) } :=
       only_identity ok (by
         simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-          owed, passkeyRule, consumesChallenge, newFamily, newSession])
+          owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
     have step : Step tm j (apply tm j { identity := some (.revokeFamily cid) }) := ⟨_, allowed, rfl⟩
     have kept : (cid, mid) ∈ (apply tm j { identity := some (.revokeFamily cid) }).familyLinks := link
     exact .after step (pruned (run.tail step) kept (Identity.revokeFamily_ends tm j.identity cid))
@@ -490,7 +490,7 @@ theorem session_exit {j : State} (run : Star (Step tm) State.initial j) {cid mid
     have allowed : Allowed tm j { identity := some (.logout cid) } :=
       only_identity ok (by
         simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-          owed, passkeyRule, consumesChallenge, newFamily, newSession])
+          owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
     have step : Step tm j (apply tm j { identity := some (.logout cid) }) := ⟨_, allowed, rfl⟩
     have kept : (cid, mid) ∈ (apply tm j { identity := some (.logout cid) }).sessionLinks := link
     exact .after step (pruned (run.tail step) kept (Identity.logout_ends tm j.identity cid))
@@ -522,7 +522,7 @@ theorem device_exit {j : State} (run : Star (Step tm) State.initial j) {cid mid 
     have allowed : Allowed tm j { identity := some (.cancelDevice cid) } :=
       only_identity ok (by
         simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-          owed, passkeyRule, consumesChallenge, newFamily, newSession])
+          owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
     have step : Step tm j (apply tm j { identity := some (.cancelDevice cid) }) := ⟨_, allowed, rfl⟩
     have kept : (cid, mid) ∈ (apply tm j { identity := some (.cancelDevice cid) }).deviceLinks := link
     exact .after step (pruned (run.tail step) kept (Identity.cancelDevice_ends tm j.identity cid))
@@ -554,7 +554,7 @@ theorem artifact_exit {j : State} (run : Star (Step tm) State.initial j) {cid mi
     have allowed : Allowed tm j { identity := some (.dropArtifact cid) } :=
       only_identity ok (by
         simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-          owed, passkeyRule, consumesChallenge, newFamily, newSession])
+          owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
     have step : Step tm j (apply tm j { identity := some (.dropArtifact cid) }) := ⟨_, allowed, rfl⟩
     have kept : (cid, mid) ∈ (apply tm j { identity := some (.dropArtifact cid) }).artifactLinks := link
     exact .after step (pruned (run.tail step) kept (Identity.dropArtifact_ends tm j.identity cid))
@@ -585,7 +585,7 @@ theorem credential_exit {j : State} (run : Star (Step tm) State.initial j) {cid 
     have allowed : Allowed tm j { identity := some (.revokeToken cid) } :=
       only_identity ok (by
         simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-          owed, passkeyRule, consumesChallenge, newFamily, newSession])
+          owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
     have step : Step tm j (apply tm j { identity := some (.revokeToken cid) }) := ⟨_, allowed, rfl⟩
     have kept : (cid, mid) ∈ (apply tm j { identity := some (.revokeToken cid) }).tokenLinks := link
     exact .after step (pruned (run.tail step) kept (Identity.revokeToken_ends tm j.identity cid))
@@ -600,7 +600,7 @@ theorem credential_row_can_be_pruned (j : State) {id : Nat}
   have revoke : Allowed tm j { identity := some (.revokeToken id) } :=
     only_identity held (by
       simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-        owed, passkeyRule, consumesChallenge, newFamily, newSession])
+        owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
   refine .after ⟨_, revoke, rfl⟩ ?_
   have tokens : (apply tm j { identity := some (.revokeToken id) }).identity.core.tokens =
       j.identity.core.tokens.map fun token =>
@@ -616,7 +616,7 @@ theorem credential_row_can_be_pruned (j : State) {id : Nat}
       by_cases here : old.id = id <;> simp [here] at same ⊢
   have prune := only_identity (tm := tm) ok (by
     simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-      owed, passkeyRule, consumesChallenge, newFamily, newSession])
+      owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
   refine .after ⟨_, prune, rfl⟩ (.now fun token mem => ?_)
   change token ∈ List.filter _ _ at mem
   simpa using (List.mem_filter.mp mem).2
@@ -629,7 +629,7 @@ theorem family_row_can_be_pruned (j : State) {family : Nat}
   have revoke : Allowed tm j { identity := some (.revokeFamily family) } :=
     only_identity held (by
       simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-        owed, passkeyRule, consumesChallenge, newFamily, newSession])
+        owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
   refine .after ⟨_, revoke, rfl⟩ ?_
   have families : (apply tm j { identity := some (.revokeFamily family) }).identity.families =
       j.identity.families.map fun row =>
@@ -645,7 +645,7 @@ theorem family_row_can_be_pruned (j : State) {family : Nat}
       by_cases here : old.id = family <;> simp [here] at same ⊢
   have prune := only_identity (tm := tm) ok (by
     simp [paired, familyRule, sessionRule, deviceRule, artifactRule, tokenRule, ownersRule,
-      owed, passkeyRule, consumesChallenge, newFamily, newSession])
+      owed, passkeyRule, ceilingRule, consumesChallenge, newFamily, newSession])
   refine .after ⟨_, prune, rfl⟩ (.now ?_)
   change List.find? _ (List.filter _ _) = none
   simp [List.find?_eq_none]

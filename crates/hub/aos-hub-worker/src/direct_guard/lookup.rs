@@ -604,43 +604,9 @@ async fn read_physical(
             crate::direct_upload::config::guard_latest_now(env)?,
         )?;
         match &challenge.operation {
-            DirectAuthorityLookupOperation::Stage {
-                admission,
-                complete,
-                evidence,
-            } => {
-                let placement_id = addressed_source(env, state, admission, None).await?;
-                let placement = evidence
-                    .placements
-                    .iter()
-                    .find(|item| item.placement.placement_id == placement_id)
-                    .ok_or_else(|| anyhow::anyhow!("direct expected external source absent"))?;
-                crate::external_object::direct_source(
-                    env, &storage, admission, complete, placement,
-                )
-                .await?;
-                challenge.validate(
-                    &deployment,
-                    crate::direct_upload::config::guard_latest_now(env)?,
-                )?;
-                return sign_direct_authority_lookup_reply(
-                    &key,
-                    &DirectAuthorityLookupReply { request: challenge },
-                );
-            }
-            DirectAuthorityLookupOperation::Abort {
-                admission, abort, ..
-            } => {
-                let qualified = QualifiedConfig::load(env).await?;
-                let placement_id =
-                    addressed_source(env, state, admission, Some(&qualified)).await?;
-                crate::external_object::direct_abort(env, &storage, admission, abort, placement_id)
-                    .await?;
-                challenge.validate(&deployment, qualified.latest_now()?)?;
-                return sign_direct_authority_lookup_reply(
-                    &key,
-                    &DirectAuthorityLookupReply { request: challenge },
-                );
+            DirectAuthorityLookupOperation::Stage { .. }
+            | DirectAuthorityLookupOperation::Abort { .. } => {
+                anyhow::bail!("external direct upload storage is unavailable");
             }
             DirectAuthorityLookupOperation::Baseline { .. } => {}
         }
@@ -706,13 +672,7 @@ async fn read_physical(
             .ok_or_else(|| anyhow::anyhow!("direct fresh baseline witness absent"))?;
     ensure!(saved == *witness, "direct fresh baseline witness differs");
     if matches!(placement.physical, DirectPhysicalContext::External { .. }) {
-        crate::external_object::check_direct_available(
-            env,
-            &storage,
-            &owner.admission,
-            owner.binding.placement.placement_id,
-        )
-        .await?;
+        anyhow::bail!("external direct upload storage is unavailable");
     }
     challenge.validate(&deployment, qualified.latest_now()?)?;
     sign_direct_authority_lookup_reply(&key, &DirectAuthorityLookupReply { request: challenge })

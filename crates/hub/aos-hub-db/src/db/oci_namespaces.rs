@@ -25,7 +25,8 @@ use anyhow::{Context as _, Result, bail};
 
 use super::topology::{sha256_hex, validate_stable_id};
 use super::{
-    Database, InboundEndpointHost, NewTopologyEvent, SurfaceTarget, sanitize_log_text, unix_now,
+    AtomicPlanCommit, Database, InboundEndpointHost, NewAuditLogEntry, NewTopologyEvent,
+    SurfaceTarget, sanitize_log_text, unix_now,
 };
 use crate::backend::{CheckedStatement, Statement};
 
@@ -403,6 +404,53 @@ impl Database {
             .is_some())
     }
 
+    /// Returns whether an endpoint generation currently satisfies instance OCI
+    /// route readiness.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn endpoint_ready_for_instance_oci_route(
+        &self,
+        endpoint_id: &str,
+        endpoint_generation: i64,
+    ) -> Result<bool> {
+        let ready = self
+            .backend
+            .query_opt(
+                "SELECT CASE WHEN e.desired_generation = er.generation
+                          AND eo.observed_generation = er.generation
+                          AND eo.state = 'healthy'
+                          AND eo.listener_observed = 1
+                          AND (e.scheme = 'http' OR eo.tls_observed = 1)
+                          AND ebrl.state = 'active'
+                          AND ebo.state = 'verified'
+                          AND ebo.protected_transport_observed = ebr.protected_transport_required
+                          AND ebo.trusted_ingress_observed = ebr.trusted_ingress_kind
+                         THEN 1 ELSE 0 END
+                 FROM endpoints e
+                 JOIN endpoint_revisions er
+                   ON er.endpoint_id = e.id AND er.generation = ?2
+                 LEFT JOIN network_policy_revisions ebr
+                   ON ebr.boundary_id = er.network_policy_id
+                  AND ebr.revision = er.boundary_revision
+                 LEFT JOIN network_policy_revision_lifecycle ebrl
+                   ON ebrl.boundary_id = ebr.boundary_id
+                  AND ebrl.revision = ebr.revision
+                 LEFT JOIN network_policy_observations ebo
+                   ON ebo.boundary_id = ebr.boundary_id
+                  AND ebo.revision = ebr.revision
+                 LEFT JOIN endpoint_observations eo ON eo.endpoint_id = e.id
+                 WHERE e.id = ?1",
+                &vals![endpoint_id, endpoint_generation],
+            )
+            .await?
+            .map(|row| row.get::<bool>(0))
+            .transpose()?
+            .unwrap_or(false);
+        Ok(ready)
+    }
+
     /// Creates an instance OCI route bound to a new or existing URL reservation.
     ///
     /// The reservation collision check and the route insert are one
@@ -422,6 +470,59 @@ impl Database {
         canonical_url: &str,
         reservation: &InstanceOciRouteReservation<'_>,
     ) -> Result<InstanceOciRouteRecord> {
+        self.create_instance_oci_route_inner(
+            id,
+            spec,
+            canonical_url,
+            reservation,
+            unix_now(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Creates an instance OCI route, records its audit row, and atomically
+    /// commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::create_instance_oci_route`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_instance_oci_route_with_plan(
+        &self,
+        id: &str,
+        spec: &InstanceOciRouteSpec,
+        canonical_url: &str,
+        reservation: &InstanceOciRouteReservation<'_>,
+        now: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<InstanceOciRouteRecord> {
+        self.create_instance_oci_route_inner(
+            id,
+            spec,
+            canonical_url,
+            reservation,
+            now,
+            Some(audit),
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_instance_oci_route_inner(
+        &self,
+        id: &str,
+        spec: &InstanceOciRouteSpec,
+        canonical_url: &str,
+        reservation: &InstanceOciRouteReservation<'_>,
+        now: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<InstanceOciRouteRecord> {
         validate_stable_id(id, "instance OCI route id")?;
         validate_instance_route_spec(spec)?;
         validate_reservation(reservation)?;
@@ -431,7 +532,6 @@ impl Database {
             false,
         )
         .await?;
-        let now = unix_now();
         let reservation_id = format!("reservation:{}", uuid::Uuid::new_v4().simple());
 
         let mut reservation_params = vals![
@@ -490,6 +590,9 @@ impl Database {
             route_params,
         );
         let mut statements = Vec::new();
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if let Some(registry_id) = spec.default_registry_id {
             // Serialize default-registry assignment against concurrent
             // namespace enabling and repository creation.
@@ -507,6 +610,9 @@ impl Database {
             && let Some(registry_id) = spec.default_registry_id
         {
             statements.extend(guarded_oci_registry_state_bump(registry_id, now));
+        }
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
         }
         self.backend
             .checked_batch(&statements)
@@ -571,6 +677,47 @@ impl Database {
         spec: &InstanceOciRouteSpec,
         expected_version: i64,
     ) -> Result<bool> {
+        self.update_instance_oci_route_inner(id, spec, expected_version, unix_now(), None, None)
+            .await
+    }
+
+    /// Updates an instance OCI route, records its audit row, and atomically
+    /// commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::update_instance_oci_route`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_instance_oci_route_with_plan(
+        &self,
+        id: &str,
+        spec: &InstanceOciRouteSpec,
+        expected_version: i64,
+        now: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.update_instance_oci_route_inner(
+            id,
+            spec,
+            expected_version,
+            now,
+            Some(audit),
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn update_instance_oci_route_inner(
+        &self,
+        id: &str,
+        spec: &InstanceOciRouteSpec,
+        expected_version: i64,
+        now: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         validate_instance_route_spec(spec)?;
         self.ensure_endpoint_cleartext_safe_for_route(
             &spec.endpoint_id,
@@ -584,9 +731,11 @@ impl Database {
         if current.endpoint_id != spec.endpoint_id {
             bail!("an instance OCI route endpoint identity is immutable");
         }
-        let now = unix_now();
         let default_capture = oci_default_registry_capture_collision_sql("?8");
         let mut statements = Vec::new();
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if let Some(registry_id) = spec.default_registry_id {
             statements.push(
                 Statement::new(
@@ -627,9 +776,15 @@ impl Database {
         {
             statements.extend(guarded_oci_registry_state_bump(registry_id, now));
         }
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
         match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
             Err(error) => {
+                if plan_commit.is_some() {
+                    return Err(error);
+                }
                 let refreshed = self.instance_oci_route(id).await?;
                 if refreshed.is_none_or(|route| route.resource_version != expected_version) {
                     return Ok(false);
@@ -655,6 +810,36 @@ impl Database {
             )
             .await?;
         Ok(affected == 1)
+    }
+
+    /// Deletes a disabled instance OCI route, records its audit row, and
+    /// atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the route is missing, enabled, at another version,
+    /// when control-plan commit preconditions fail, or on database failure.
+    pub async fn delete_instance_oci_route_with_plan(
+        &self,
+        id: &str,
+        expected_version: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(plan_commit)?,
+                Statement::new(
+                    "DELETE FROM instance_oci_routes
+                     WHERE id = ?1 AND resource_version = ?2 AND enabled = 0",
+                    vals![id, expected_version],
+                )
+                .expecting(1),
+                Self::audit_log_statement(audit),
+            ])
+            .await
+            .context("deleting instance OCI route with plan")?;
+        Ok(())
     }
 
     /// Selects the enabled instance OCI route on one exact inbound endpoint.
@@ -881,7 +1066,53 @@ impl Database {
         enabled: bool,
         expected_version: i64,
     ) -> Result<bool> {
-        let now = unix_now();
+        self.set_registry_oci_namespace_inner(
+            registry_id,
+            enabled,
+            expected_version,
+            unix_now(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Sets one registry's OCI namespace exposure, records its audit row, and
+    /// atomically commits its reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_registry_oci_namespace`], plus
+    /// control-plan commit failures.
+    pub async fn set_registry_oci_namespace_with_plan(
+        &self,
+        registry_id: i64,
+        enabled: bool,
+        expected_version: i64,
+        now: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.set_registry_oci_namespace_inner(
+            registry_id,
+            enabled,
+            expected_version,
+            now,
+            Some(audit),
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn set_registry_oci_namespace_inner(
+        &self,
+        registry_id: i64,
+        enabled: bool,
+        expected_version: i64,
+        now: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         // Lock the target registry and any instance-route default registries in
         // one statement so enabling a namespace serializes against concurrent
         // default-registry assignment and repository creation.
@@ -922,12 +1153,21 @@ impl Database {
                 vals![registry_id, enabled, now, expected_version],
             )
         };
-        let mut statements = vec![lock_all, lock, write.expecting(1)];
+        let mut statements = Vec::with_capacity(7);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(lock_all);
+        statements.push(lock);
+        statements.push(write.expecting(1));
         if enabled {
             // Invalidates in-review retiring OCI GC plans that froze a disabled
             // exposure state before this namespace was enabled, while failing
             // closed if an active GC lock or collecting purge fence is held.
             statements.extend(guarded_oci_registry_state_bump(registry_id, now));
+        }
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
         }
         match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
@@ -940,9 +1180,11 @@ impl Database {
                 {
                     bail!("enabling OCI namespace would capture existing repositories: {detail}");
                 }
-                let current = self.registry_oci_namespace(registry_id).await?;
-                if current.resource_version != expected_version {
-                    return Ok(false);
+                if plan_commit.is_none() {
+                    let current = self.registry_oci_namespace(registry_id).await?;
+                    if current.resource_version != expected_version {
+                        return Ok(false);
+                    }
                 }
                 Err(error)
             }
@@ -972,6 +1214,68 @@ impl Database {
         actor_kind: &str,
         actor_id: Option<i64>,
         actor_label: &str,
+    ) -> Result<InstanceOciRouteRecord> {
+        self.convert_route_to_instance_oci_route_inner(
+            route_id,
+            expected_route_version,
+            instance_route_id,
+            actor_kind,
+            actor_id,
+            actor_label,
+            unix_now(),
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// Converts a registry-bound root OCI route into an instance OCI route,
+    /// records its audit row, and atomically commits its reviewing control plan
+    /// in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::convert_route_to_instance_oci_route`],
+    /// plus control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn convert_route_to_instance_oci_route_with_plan(
+        &self,
+        route_id: &str,
+        expected_route_version: i64,
+        instance_route_id: &str,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        now: i64,
+        audit: &NewAuditLogEntry<'_>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<InstanceOciRouteRecord> {
+        self.convert_route_to_instance_oci_route_inner(
+            route_id,
+            expected_route_version,
+            instance_route_id,
+            actor_kind,
+            actor_id,
+            actor_label,
+            now,
+            Some(audit),
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn convert_route_to_instance_oci_route_inner(
+        &self,
+        route_id: &str,
+        expected_route_version: i64,
+        instance_route_id: &str,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        now: i64,
+        audit: Option<&NewAuditLogEntry<'_>>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
     ) -> Result<InstanceOciRouteRecord> {
         validate_stable_id(instance_route_id, "instance OCI route id")?;
         let route = self
@@ -1022,7 +1326,6 @@ impl Database {
             .context("route endpoint does not exist")?
             .get(0)?;
 
-        let now = unix_now();
         let event_id = format!("topology-event:{}", uuid::Uuid::new_v4().simple());
         let payload = serde_json::to_string(&serde_json::json!({
             "type": "topology.route.converted",
@@ -1034,134 +1337,142 @@ impl Database {
         let route_scoped = |sql: &str| Statement::new(sql, vals![route_id]).unchecked();
         let default_capture = oci_default_registry_capture_collision_sql("r.registry_id");
         let [state_ensure, state_bump] = guarded_oci_registry_state_bump(registry_id, now);
-        self.backend
-            .checked_batch(&[
-                // Serialize against registry deletion, retirement, and
-                // concurrent namespace/default-registry changes.
-                Statement::new(
-                    "UPDATE registries SET updated_at = updated_at
-                     WHERE id = ?1
-                        OR id IN (
-                          SELECT default_registry_id FROM instance_oci_routes
-                          WHERE default_registry_id IS NOT NULL)",
-                    vals![registry_id],
-                )
-                .unchecked(),
-                Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                    vals![registry_id],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE topology_operations
-                     SET state = 'cancelled', started_at = COALESCE(started_at, ?3),
-                         finished_at = ?3, error = 'route converted',
-                         resource_version = resource_version + 1
-                     WHERE operation_kind = 'route_probe'
-                       AND primary_target_kind = 'route'
-                       AND primary_target_stable_id = ?1
-                       AND state IN ('pending', 'running')
-                       AND EXISTS (SELECT 1 FROM routes r
-                         WHERE r.id = ?1 AND r.resource_version = ?2)",
-                    vals![route_id, expected_route_version, now],
-                )
-                .unchecked(),
-                // Live pins and evidence must disappear before the
-                // configuration identities they reference.
-                route_scoped(
-                    "DELETE FROM network_policy_serving_pins
-                     WHERE target_kind = 'route' AND target_stable_id = ?1",
+        let mut statements = Vec::with_capacity(24);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            // Serialize against registry deletion, retirement, and
+            // concurrent namespace/default-registry changes.
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at
+                 WHERE id = ?1
+                    OR id IN (
+                      SELECT default_registry_id FROM instance_oci_routes
+                      WHERE default_registry_id IS NOT NULL)",
+                vals![registry_id],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                vals![registry_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE topology_operations
+                 SET state = 'cancelled', started_at = COALESCE(started_at, ?3),
+                     finished_at = ?3, error = 'route converted',
+                     resource_version = resource_version + 1
+                 WHERE operation_kind = 'route_probe'
+                   AND primary_target_kind = 'route'
+                   AND primary_target_stable_id = ?1
+                   AND state IN ('pending', 'running')
+                   AND EXISTS (SELECT 1 FROM routes r
+                     WHERE r.id = ?1 AND r.resource_version = ?2)",
+                vals![route_id, expected_route_version, now],
+            )
+            .unchecked(),
+            // Live pins and evidence must disappear before the
+            // configuration identities they reference.
+            route_scoped(
+                "DELETE FROM network_policy_serving_pins
+                 WHERE target_kind = 'route' AND target_stable_id = ?1",
+            ),
+            route_scoped(
+                "DELETE FROM endpoint_scope_grant_pins
+                 WHERE target_kind = 'route' AND target_stable_id = ?1",
+            ),
+            route_scoped(
+                "DELETE FROM gateway_scope_grant_pins
+                 WHERE target_kind = 'route' AND target_stable_id = ?1",
+            ),
+            route_scoped("DELETE FROM direct_route_evidence WHERE route_id = ?1"),
+            route_scoped("DELETE FROM route_access_observations WHERE route_id = ?1"),
+            route_scoped("DELETE FROM route_observations WHERE route_id = ?1"),
+            route_scoped("DELETE FROM route_heads WHERE route_id = ?1"),
+            route_scoped("DELETE FROM route_configurations WHERE route_id = ?1"),
+            route_scoped("DELETE FROM route_oci_capabilities WHERE route_id = ?1"),
+            // The instance route inherits the exact reservation, endpoint
+            // generation, access policy, and enabled posture of the route.
+            Statement::new(
+                format!(
+                    "INSERT INTO instance_oci_routes
+                     (id, url_reservation_id, resource_version, endpoint_id,
+                      endpoint_generation, endpoint_ingress_kind, canonical_rendered_url,
+                      access_policy_kind, access_policy_json, access_policy_digest,
+                      default_registry_id, enabled, created_at, updated_at)
+                     SELECT ?1, r.url_reservation_id, 1, r.endpoint_id, r.endpoint_generation,
+                            r.endpoint_ingress_kind, ?4, r.access_policy_kind,
+                            r.access_policy_json, r.access_policy_digest, r.registry_id,
+                            r.enabled, ?5, ?5
+                     FROM routes r
+                     WHERE r.id = ?2 AND r.resource_version = ?3
+                       AND NOT {default_capture}"
                 ),
-                route_scoped(
-                    "DELETE FROM endpoint_scope_grant_pins
-                     WHERE target_kind = 'route' AND target_stable_id = ?1",
+                vals![
+                    instance_route_id,
+                    route_id,
+                    expected_route_version,
+                    snapshot.canonical_url,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                format!(
+                    "INSERT INTO registry_oci_namespaces
+                     (registry_id, enabled, resource_version, created_at, updated_at)
+                     SELECT ?1, 1, 1, ?2, ?2
+                     WHERE NOT EXISTS (
+                       SELECT 1 FROM registry_oci_namespaces WHERE registry_id = ?1)
+                       AND NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL}"
                 ),
-                route_scoped(
-                    "DELETE FROM gateway_scope_grant_pins
-                     WHERE target_kind = 'route' AND target_stable_id = ?1",
-                ),
-                route_scoped("DELETE FROM direct_route_evidence WHERE route_id = ?1"),
-                route_scoped("DELETE FROM route_access_observations WHERE route_id = ?1"),
-                route_scoped("DELETE FROM route_observations WHERE route_id = ?1"),
-                route_scoped("DELETE FROM route_heads WHERE route_id = ?1"),
-                route_scoped("DELETE FROM route_configurations WHERE route_id = ?1"),
-                route_scoped("DELETE FROM route_oci_capabilities WHERE route_id = ?1"),
-                // The instance route inherits the exact reservation, endpoint
-                // generation, access policy, and enabled posture of the route.
-                Statement::new(
-                    format!(
-                        "INSERT INTO instance_oci_routes
-                         (id, url_reservation_id, resource_version, endpoint_id,
-                          endpoint_generation, endpoint_ingress_kind, canonical_rendered_url,
-                          access_policy_kind, access_policy_json, access_policy_digest,
-                          default_registry_id, enabled, created_at, updated_at)
-                         SELECT ?1, r.url_reservation_id, 1, r.endpoint_id, r.endpoint_generation,
-                                r.endpoint_ingress_kind, ?4, r.access_policy_kind,
-                                r.access_policy_json, r.access_policy_digest, r.registry_id,
-                                r.enabled, ?5, ?5
-                         FROM routes r
-                         WHERE r.id = ?2 AND r.resource_version = ?3
-                           AND NOT {default_capture}"
-                    ),
-                    vals![
-                        instance_route_id,
-                        route_id,
-                        expected_route_version,
-                        snapshot.canonical_url,
-                        now
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    format!(
-                        "INSERT INTO registry_oci_namespaces
-                         (registry_id, enabled, resource_version, created_at, updated_at)
-                         SELECT ?1, 1, 1, ?2, ?2
-                         WHERE NOT EXISTS (
-                           SELECT 1 FROM registry_oci_namespaces WHERE registry_id = ?1)
-                           AND NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL}"
-                    ),
-                    vals![registry_id, now],
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "UPDATE registry_oci_namespaces
-                         SET enabled = 1, resource_version = resource_version + 1, updated_at = ?2
-                         WHERE registry_id = ?1 AND enabled = 0
-                           AND NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL}"
-                    ),
-                    vals![registry_id, now],
-                )
-                .unchecked(),
-                Statement::new(
+                vals![registry_id, now],
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
                     "UPDATE registry_oci_namespaces
-                     SET updated_at = updated_at
-                     WHERE registry_id = ?1 AND enabled = 1",
-                    vals![registry_id],
-                )
-                .expecting(1),
-                state_ensure,
-                state_bump,
-                Statement::new(
-                    "DELETE FROM routes WHERE id = ?1 AND resource_version = ?2",
-                    vals![route_id, expected_route_version],
-                )
-                .expecting(1),
-                Database::topology_event_statement(&NewTopologyEvent {
-                    event_id: &event_id,
-                    event_name: "topology.route.deleted",
-                    owner_scope_key: &owner_scope_key,
-                    resource_kind: "route",
-                    resource_stable_id: route_id,
-                    resource_generation_key: 0,
-                    actor_kind,
-                    actor_id,
-                    actor_label: &sanitize_log_text(actor_label),
-                    payload_json: &payload,
-                    occurred_at: now,
-                }),
-            ])
+                     SET enabled = 1, resource_version = resource_version + 1, updated_at = ?2
+                     WHERE registry_id = ?1 AND enabled = 0
+                       AND NOT {OCI_NAMESPACE_CAPTURE_COLLISION_SQL}"
+                ),
+                vals![registry_id, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE registry_oci_namespaces
+                 SET updated_at = updated_at
+                 WHERE registry_id = ?1 AND enabled = 1",
+                vals![registry_id],
+            )
+            .expecting(1),
+            state_ensure,
+            state_bump,
+            Statement::new(
+                "DELETE FROM routes WHERE id = ?1 AND resource_version = ?2",
+                vals![route_id, expected_route_version],
+            )
+            .expecting(1),
+            Database::topology_event_statement(&NewTopologyEvent {
+                event_id: &event_id,
+                event_name: "topology.route.deleted",
+                owner_scope_key: &owner_scope_key,
+                resource_kind: "route",
+                resource_stable_id: route_id,
+                resource_generation_key: 0,
+                actor_kind,
+                actor_id,
+                actor_label: &sanitize_log_text(actor_label),
+                payload_json: &payload,
+                occurred_at: now,
+            }),
+        ]);
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
+        self.backend
+            .checked_batch(&statements)
             .await
             .context("converting route into instance OCI route")?;
         self.instance_oci_route(instance_route_id)

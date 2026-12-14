@@ -7,11 +7,11 @@
 
 use std::sync::Arc;
 
-use anyhow::{ensure, Result};
-use aos_hub_db::db::retention_prune::{
-    RetentionPrunePolicy, RetentionPruneReport, DEFAULT_PRUNE_BATCH_SIZE,
-};
+use anyhow::{Result, ensure};
 use aos_hub_db::db::Database;
+use aos_hub_db::db::retention_prune::{
+    DEFAULT_PRUNE_BATCH_SIZE, RetentionPrunePolicy, RetentionPruneReport,
+};
 use serde::{Deserialize, Serialize};
 
 /// Default maximum bounded passes executed in a single controller sweep call.
@@ -28,6 +28,9 @@ pub struct RetentionSweepOutcome {
     pub passes: usize,
     /// Expired `oidc_flows` rows pruned across all passes.
     pub oidc_flows: u64,
+    /// Abandoned incomplete `registry_publications` failed across all passes (`PUB-P5`).
+    #[serde(default)]
+    pub abandoned_publications: u64,
     /// Aggregated counts across all unified retention tables.
     pub tables: RetentionPruneReport,
     /// `true` when the final pass hit `batch_size` on at least one table,
@@ -102,6 +105,8 @@ impl RetentionPruneController {
             .unwrap_or(u64::try_from(DEFAULT_PRUNE_BATCH_SIZE).unwrap_or(500));
         let mut outcome = RetentionSweepOutcome::default();
 
+        let publication_cutoff =
+            now.saturating_sub(aos_hub_db::db::DEFAULT_ABANDONED_PUBLICATION_TTL_SECS);
         for _ in 0..max_passes {
             self.db
                 .prune_expired_invitation_secrets(now, self.policy.batch_size)
@@ -110,11 +115,24 @@ impl RetentionPruneController {
                 .db
                 .prune_expired_oidc_flows(now, self.policy.batch_size)
                 .await?;
+            let abandoned_publications = self
+                .db
+                .fail_abandoned_registry_publications_at(
+                    now,
+                    publication_cutoff,
+                    self.policy.batch_size,
+                )
+                .await?;
             let report = self.db.prune_retention_batch(now, &self.policy).await?;
-            let pass_has_more = oidc_deleted >= batch_u64 || report.has_more_work(batch_u64);
+            let pass_has_more = oidc_deleted >= batch_u64
+                || abandoned_publications >= batch_u64
+                || report.has_more_work(batch_u64);
 
             outcome.passes += 1;
             outcome.oidc_flows = outcome.oidc_flows.saturating_add(oidc_deleted);
+            outcome.abandoned_publications = outcome
+                .abandoned_publications
+                .saturating_add(abandoned_publications);
             outcome.tables.add_assign(&report);
             outcome.has_more = pass_has_more;
 
@@ -178,9 +196,46 @@ mod tests {
         let db = Arc::new(Database::open_in_memory().await.unwrap());
         let controller = RetentionPruneController::new(db);
         assert!(controller.run_bounded(1000, 0).await.is_err());
-        assert!(controller
-            .run_bounded(1000, MAX_SWEEP_PASSES + 1)
+        assert!(
+            controller
+                .run_bounded(1000, MAX_SWEEP_PASSES + 1)
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn controller_fails_abandoned_publications_past_ttl() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let registry_id = db
+            .register_registry("svc-abandoned-pub", &[], false)
             .await
-            .is_err());
+            .unwrap();
+        db.create_registry_publication(&aos_hub_db::db::NewRegistryPublication {
+            publication_id: "abandoned-pub-1".into(),
+            registry_id,
+            generation: "gen-abandoned-1".into(),
+            manifest_digest: "a".repeat(64),
+            refs_digest: "b".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        let now = aos_hub_model::clock::now_unix_secs()
+            + aos_hub_db::db::DEFAULT_ABANDONED_PUBLICATION_TTL_SECS
+            + 60;
+
+        let controller = RetentionPruneController::new(Arc::clone(&db));
+        let outcome = controller.run_pass(now).await.unwrap();
+        assert_eq!(outcome.abandoned_publications, 1);
+        assert_eq!(
+            db.registry_publication("abandoned-pub-1")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "failed"
+        );
     }
 }

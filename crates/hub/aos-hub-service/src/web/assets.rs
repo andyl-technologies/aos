@@ -1,9 +1,13 @@
 //! First-party static assets served under `/_assets/` — the stylesheet, the
 //! progressive-enhancement JS bundle, and the self-hosted fonts.
 //!
-//! These are embedded at build time and served by the shared router
-//! ([`crate::connect`]) so both runtimes expose the public browse assets and
-//! the hermetic browser-console JavaScript, WebAssembly, and CSS bundle.
+//! When the `embedded-assets` feature is enabled (native standalone builds and
+//! local workerd e2e fixtures), the bytes are stored in `static` slices and
+//! served directly by the shared router ([`crate::connect`]). When disabled
+//! (production Cloudflare Workers), Cloudflare's `[assets]` edge binding serves
+//! `$out/assets/_assets/` before invoking the Worker, so the Worker WASM carries
+//! only the compile-time content-version string (`AOS_HUB_ASSET_VERSION`) and
+//! zero embedded asset bytes.
 //!
 //! Every asset is first-party and same-origin: it loads under the strict
 //! `default-src 'self'` CSP with no third-party origin, and there are no font
@@ -15,45 +19,56 @@ use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 
 /// The single first-party stylesheet (`/_assets/style.css`).
-pub const STYLESHEET: &str = include_str!("static_assets/style.css");
+#[cfg(feature = "embedded-assets")]
+pub static STYLESHEET: &str = include_str!("static_assets/style.css");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static STYLESHEET: &str = "";
 
 /// The progressive-enhancement JS bundle (`/_assets/app.js`): live search and
 /// the TOML config editor, each an enhancement over a form/textarea that works
 /// without JS.
-pub const APP_JS: &str = include_str!("static_assets/app.js");
+#[cfg(feature = "embedded-assets")]
+pub static APP_JS: &str = include_str!("static_assets/app.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static APP_JS: &str = "";
 
 /// The appearance preference bootstrap, loaded before the stylesheet paints.
-pub const THEME_JS: &str = include_str!("static_assets/theme.js");
+#[cfg(feature = "embedded-assets")]
+pub static THEME_JS: &str = include_str!("static_assets/theme.js");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static THEME_JS: &str = "";
 
 /// The generated browser-console ES module.
-pub const CONSOLE_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.js"));
+#[cfg(feature = "embedded-assets")]
+pub static CONSOLE_JS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.js"));
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static CONSOLE_JS: &[u8] = &[];
 
 /// The generated browser-console WebAssembly module.
-pub const CONSOLE_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console_bg.wasm"));
+#[cfg(feature = "embedded-assets")]
+pub static CONSOLE_WASM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console_bg.wasm"));
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static CONSOLE_WASM: &[u8] = &[];
 
 /// The browser-console stylesheet.
-pub const CONSOLE_CSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.css"));
+#[cfg(feature = "embedded-assets")]
+pub static CONSOLE_CSS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hub-console.css"));
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static CONSOLE_CSS: &[u8] = &[];
 
-/// Version marker for the handwritten wasm-bindgen bootstrap contract.
-const CONSOLE_BOOTSTRAP_VERSION: &[u8] = b"bootstrap-api=object-v1\n";
+/// Compile-time 8-character content identity used in every console asset filename.
+static ASSET_VERSION: &str = env!("AOS_HUB_ASSET_VERSION");
 
 /// Returns the short content identity used in every console asset filename.
 #[must_use]
 pub fn asset_version() -> &'static str {
-    use sha2::{Digest, Sha256};
-    use std::sync::LazyLock;
-    static VERSION: LazyLock<String> = LazyLock::new(|| {
-        let mut hasher = Sha256::new();
-        hasher.update(STYLESHEET.as_bytes());
-        hasher.update(APP_JS.as_bytes());
-        hasher.update(THEME_JS.as_bytes());
-        hasher.update(CONSOLE_JS);
-        hasher.update(CONSOLE_WASM);
-        hasher.update(CONSOLE_CSS);
-        hasher.update(CONSOLE_BOOTSTRAP_VERSION);
-        hex::encode(hasher.finalize())[..8].to_string()
-    });
-    VERSION.as_str()
+    ASSET_VERSION
 }
 
 /// Returns the content-addressed console JavaScript filename.
@@ -81,17 +96,33 @@ pub fn console_bootstrap_name() -> String {
 }
 
 /// Geist Sans variable (OFL), self-hosted for prose and interface text.
-pub const FONT_SANS: &[u8] = include_bytes!("static_assets/Geist-Variable.woff2");
+#[cfg(feature = "embedded-assets")]
+pub static FONT_SANS: &[u8] = include_bytes!("static_assets/Geist-Variable.woff2");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static FONT_SANS: &[u8] = &[];
 
 /// Geist Mono variable (OFL), self-hosted for code and machine identifiers.
-pub const FONT_MONO: &[u8] = include_bytes!("static_assets/GeistMono-Variable.woff2");
+#[cfg(feature = "embedded-assets")]
+pub static FONT_MONO: &[u8] = include_bytes!("static_assets/GeistMono-Variable.woff2");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static FONT_MONO: &[u8] = &[];
 
 /// The SIL Open Font License text for the embedded fonts.
-pub const FONT_LICENSE: &str = include_str!("static_assets/OFL.txt");
+#[cfg(feature = "embedded-assets")]
+pub static FONT_LICENSE: &str = include_str!("static_assets/OFL.txt");
+/// Empty placeholder when static assets are served by the edge `[assets]` binding.
+#[cfg(not(feature = "embedded-assets"))]
+pub static FONT_LICENSE: &str = "";
 
 /// Serve the stylesheet (`text/css; charset=utf-8`, 1-hour cache).
 pub async fn stylesheet() -> Response {
-    let response = (
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
         [
             (header::CONTENT_TYPE, "text/css; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
@@ -99,13 +130,16 @@ pub async fn stylesheet() -> Response {
         ],
         STYLESHEET,
     )
-        .into_response();
-    observed_asset(response, STYLESHEET.as_bytes(), "embedded_static_asset")
+        .into_response()
 }
 
 /// Serve the JS bundle (`text/javascript; charset=utf-8`, 1-hour cache).
 pub async fn app_js() -> Response {
-    let response = (
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
@@ -113,13 +147,16 @@ pub async fn app_js() -> Response {
         ],
         APP_JS,
     )
-        .into_response();
-    observed_asset(response, APP_JS.as_bytes(), "embedded_static_asset")
+        .into_response()
 }
 
 /// Serves the appearance preference bootstrap with a one-hour cache.
 pub async fn theme_js() -> Response {
-    let response = (
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
         [
             (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=3600"),
@@ -127,8 +164,7 @@ pub async fn theme_js() -> Response {
         ],
         THEME_JS,
     )
-        .into_response();
-    observed_asset(response, THEME_JS.as_bytes(), "embedded_static_asset")
+        .into_response()
 }
 
 /// Serves one exact content-addressed browser-console asset.
@@ -136,57 +172,52 @@ pub async fn theme_js() -> Response {
 /// Unknown and stable legacy filenames return `404`; this keeps the immutable
 /// cache contract honest across both native and Worker deployments.
 pub async fn console_asset(Path(asset): Path<String>) -> Response {
-    if asset == console_js_name() {
-        return immutable_asset("text/javascript; charset=utf-8", CONSOLE_JS);
+    #[cfg(not(feature = "embedded-assets"))]
+    {
+        let _ = asset;
+        return StatusCode::NOT_FOUND.into_response();
     }
-    if asset == console_wasm_name() {
-        return immutable_asset("application/wasm", CONSOLE_WASM);
-    }
-    if asset == console_css_name() {
-        return immutable_asset("text/css; charset=utf-8", CONSOLE_CSS);
-    }
-    if asset == console_bootstrap_name() {
-        let source = format!(
-            "import init, {{ mount }} from './{}';\n\nawait init({{ module_or_path: new URL('./{}', import.meta.url) }});\nmount();\n",
-            console_js_name(),
-            console_wasm_name(),
-        );
-        let evidence = aos_hub_db::application_body_observation::produced_evidence(
-            source.as_bytes(),
-            "console_bootstrap",
-            include_bytes!("assets.rs"),
-            "exact_installed_console_asset_names_and_bytes",
-        );
-        let mut response = (
-            [
-                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
-                (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
-            ],
-            source,
-        )
-            .into_response();
-        if let Some(evidence) = evidence {
-            response.extensions_mut().insert(evidence);
+
+    #[cfg(feature = "embedded-assets")]
+    {
+        if asset == console_js_name() {
+            return immutable_asset("text/javascript; charset=utf-8", CONSOLE_JS);
         }
-        return response;
+        if asset == console_wasm_name() {
+            return immutable_asset("application/wasm", CONSOLE_WASM);
+        }
+        if asset == console_css_name() {
+            return immutable_asset("text/css; charset=utf-8", CONSOLE_CSS);
+        }
+        if asset == console_bootstrap_name() {
+            let source = format!(
+                "import init, {{ mount }} from './{}';\n\nawait init({{ module_or_path: new URL('./{}', import.meta.url) }});\nmount();\n",
+                console_js_name(),
+                console_wasm_name(),
+            );
+            return (
+                [
+                    (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                    (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+                ],
+                source,
+            )
+                .into_response();
+        }
+        StatusCode::NOT_FOUND.into_response()
     }
-    observed_asset(
-        StatusCode::NOT_FOUND.into_response(),
-        b"",
-        "unknown_console_asset_empty_reply",
-    )
 }
 
+#[cfg(feature = "embedded-assets")]
 fn immutable_asset(content_type: &'static str, bytes: &'static [u8]) -> Response {
-    let response = (
+    (
         [
             (header::CONTENT_TYPE, content_type),
             (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
         ],
         bytes,
     )
-        .into_response();
-    observed_asset(response, bytes, "embedded_static_asset")
+        .into_response()
 }
 
 /// Serves the variable sans-serif font.
@@ -201,7 +232,11 @@ pub async fn font_mono() -> Response {
 
 /// Serve the font license text.
 pub async fn font_license() -> Response {
-    let response = (
+    #[cfg(not(feature = "embedded-assets"))]
+    return StatusCode::NOT_FOUND.into_response();
+
+    #[cfg(feature = "embedded-assets")]
+    (
         [
             (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
             (header::CACHE_CONTROL, "public, max-age=86400"),
@@ -209,49 +244,45 @@ pub async fn font_license() -> Response {
         ],
         FONT_LICENSE,
     )
-        .into_response();
-    observed_asset(response, FONT_LICENSE.as_bytes(), "embedded_static_asset")
+        .into_response()
 }
 
 /// Build a `woff2` font response with a one-day cache (stable, non-hashed URLs,
 /// so not `immutable` — a hub upgrade that reships fonts must take effect).
 fn font_response(bytes: &'static [u8]) -> Response {
-    let response = (
+    #[cfg(not(feature = "embedded-assets"))]
+    {
+        let _ = bytes;
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    #[cfg(feature = "embedded-assets")]
+    (
         [
             (header::CONTENT_TYPE, "font/woff2"),
             (header::CACHE_CONTROL, "public, max-age=86400"),
         ],
         bytes,
     )
-        .into_response();
-    observed_asset(response, bytes, "embedded_static_asset")
+        .into_response()
 }
 
-fn observed_asset(mut response: Response, bytes: &[u8], constructor: &'static str) -> Response {
-    aos_hub_db::application_body_observation::produced(
-        &mut response,
-        bytes,
-        constructor,
-        include_bytes!("assets.rs"),
-        "exact_installed_console_asset_names_and_bytes",
-    );
-    response
-}
+#[cfg(all(test, feature = "embedded-assets"))]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod body_observation_tests {
-    use aos_hub_db::application_body_observation::{BodyEvidence, image, observe};
-    use axum::body::to_bytes;
-
-    #[tokio::test]
-    async fn actual_static_asset_constructor_matches_actual_offered_bytes() {
-        let response = observe(crate::web::assets::stylesheet()).await;
-        let evidence = response.extensions().get::<BodyEvidence>().unwrap().clone();
-        let bytes = to_bytes(response.into_body(), 128 * 1024).await.unwrap();
-        assert_eq!(evidence.constructor, "embedded_static_asset");
-        assert_eq!(evidence.reply.byte_size, bytes.len().to_string());
-        assert_eq!(evidence.reply.sha256, image(&bytes).sha256);
-        assert_eq!(&bytes[..], crate::web::assets::STYLESHEET.as_bytes());
-        assert!(evidence.request.is_none());
+    #[test]
+    fn compile_time_asset_version_matches_sha256_contract() {
+        let mut hasher = Sha256::new();
+        hasher.update(STYLESHEET.as_bytes());
+        hasher.update(APP_JS.as_bytes());
+        hasher.update(THEME_JS.as_bytes());
+        hasher.update(CONSOLE_JS);
+        hasher.update(CONSOLE_WASM);
+        hasher.update(CONSOLE_CSS);
+        hasher.update(b"bootstrap-api=object-v1\n");
+        let expected = &hex::encode(hasher.finalize())[..8];
+        assert_eq!(asset_version(), expected);
     }
 }

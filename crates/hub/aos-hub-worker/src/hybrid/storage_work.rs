@@ -9,7 +9,7 @@ use aos_hub_db::storage_work::{
     MAX_PLAN_BYTES, MAX_RESULT_BYTES, MAX_VERIFY_SOURCE_BYTES, STORAGE_BINDING_CONTROL_PATH,
     STORAGE_CAPABILITIES_CHALLENGE, STORAGE_CAPABILITIES_PATH,
     STORAGE_CREDENTIAL_PROBE_FAILURE_STAGES, STORAGE_WORK_SIGNATURE_HEADER, StorageBindingControl,
-    StorageCapabilities, StorageCredentialProbeRequest, StorageWorkKey,
+    StorageCapabilities, StorageCredentialProbeRequest,
 };
 use worker::{Env, Fetch, Headers, Request, RequestInit, RequestRedirect, Response, Result};
 
@@ -31,8 +31,7 @@ pub(super) async fn storage_capabilities(mut request: Request, env: &Env) -> Res
     else {
         return Response::error("storage capability challenge is invalid", 401);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     if body != STORAGE_CAPABILITIES_CHALLENGE {
         return crate::direct_upload::broker::capabilities(&request, env, &key, &signature, &body)
             .await;
@@ -48,14 +47,6 @@ pub(super) async fn storage_capabilities(mut request: Request, env: &Env) -> Res
         r2_gc_incarnation_v1: true,
         console_asset_version: Some(aos_hub_service::web::assets::asset_version().into()),
         operations: vec![
-            "inspect_mirror_pack_v1".into(),
-            "inspect_mirror_live_metadata_v1".into(),
-            aos_hub_db::storage_work::live_metadata_batch::OPERATION.into(),
-            "inspect_mirror_tree_inventory_v1".into(),
-            "mirror_transfer_batch_v1".into(),
-            "inspect_stored_git_pack_v1".into(),
-            "filter_stored_git_pack_tree_v1".into(),
-            "mirror_transfer".into(),
             "head".into(),
             "list_page".into(),
             "inspect_sha256".into(),
@@ -105,8 +96,7 @@ pub(super) async fn probe_storage_credential(mut request: Request, env: &Env) ->
     let Some(body) = read_bounded_body(&mut request, MAX_CREDENTIAL_PROBE_BYTES).await? else {
         return Response::error("credential probe body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     if key.verify_body(&signature, &body).is_err() {
         return Response::error("credential probe signature is invalid", 401);
     }
@@ -117,9 +107,6 @@ pub(super) async fn probe_storage_credential(mut request: Request, env: &Env) ->
     let now = aos_hub_model::clock::now_unix_secs();
     if probe.validate(&deployment_id, now).is_err() {
         return Response::error("credential probe is not authorized", 400);
-    }
-    if crate::external_object::deny_legacy(env, &probe.publication.snapshot).is_err() {
-        return Response::error("managed external credential probe unavailable", 409);
     }
     let credential = &probe.publication.snapshot.credentials[0];
     let selector = aos_hub_db::storage_work::StorageCredentialSelector {
@@ -180,8 +167,7 @@ pub(super) async fn control_storage_binding(mut request: Request, env: &Env) -> 
     let Some(body) = read_bounded_body(&mut request, MAX_BINDING_CONTROL_BYTES).await? else {
         return Response::error("binding control body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     if key.verify_body(&signature, &body).is_err() {
         return Response::error("binding control signature is invalid", 401);
     }
@@ -228,8 +214,7 @@ pub(super) async fn frozen_cleanup_head(mut request: Request, env: &Env) -> Resu
     let Some(body) = read_bounded_body(&mut request, MAX_FROZEN_CLEANUP_BYTES).await? else {
         return Response::error("frozen cleanup body is too large", 413);
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let grant = match crate::hybrid_frozen_cleanup::FrozenCleanupHead::authorize(
         &key,
@@ -242,9 +227,6 @@ pub(super) async fn frozen_cleanup_head(mut request: Request, env: &Env) -> Resu
         Err(_) => return Response::error("frozen cleanup HEAD is not authorized", 401),
     };
 
-    if crate::external_object::deny_legacy(env, grant.snapshot()).is_err() {
-        return Response::error("managed external cleanup HEAD unavailable", 409);
-    }
     // This retained credential must never enter monotonic binding publication.
     // HEAD cannot alter provider state or leave an ambiguous mutation receipt.
     // Redirects cannot establish absence for the exact claimed key.
@@ -300,8 +282,7 @@ pub(super) async fn execute_storage_work(
     } else {
         (wire_body.as_slice(), None)
     };
-    let key = StorageWorkKey::new(env.secret("HUB_STORAGE_WORK_KEY")?.to_string())
-        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let key = super::load_storage_work_key(env)?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     let plan = match key.verify_plan(
         &signature,
@@ -327,80 +308,9 @@ pub(super) async fn execute_storage_work(
     }
     let operation_kind = plan.operation.kind();
 
-    let guarded_pack = if plan.binding_kind != "deployment_r2"
-        && matches!(
-            plan.operation,
-            aos_hub_db::storage_work::StorageWorkOperation::InspectStoredGitPack { .. }
-                | aos_hub_db::storage_work::StorageWorkOperation::FilterStoredGitPackTree { .. }
-        ) {
-        let publication = match crate::hybrid_binding::resolve_for_plan(env, &plan).await {
-            Ok(publication) => publication,
-            Err(_) => return Response::error("binding snapshot is unavailable", 409),
-        };
-        match crate::external_object::execute_inspection(
-            env,
-            &plan,
-            &publication,
-            &request.inner().signal(),
-        )
-        .await
-        {
-            Ok(result) => result,
-            Err(_) => return Response::error("protected pair inspection refused", 409),
-        }
-    } else {
-        None
-    };
     let execution = if let Some(control) = control {
         crate::surface::prepared_control::execute(env, &plan, control, &request.inner().signal())
             .await
-    } else if let Some(result) = guarded_pack {
-        Ok(result)
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
-    ) {
-        crate::mirror_live::batch::inspect(env, &plan).await
-    } else if matches!(
-        &plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorLiveMetadata { .. }
-    ) {
-        crate::mirror_live::inspect_metadata(env, &plan).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorMembership { .. }
-    ) {
-        crate::mirror_import::membership::dispatch(env, &plan, body, &signature).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorTreeInventory { .. }
-    ) {
-        crate::mirror_import::inventory::dispatch(env, &plan, body, &signature).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::MirrorTransferBatch { .. }
-    ) {
-        crate::mirror_import::batch::execute(env, &plan, body, &signature, false).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::InspectMirrorPack { .. }
-            | aos_hub_db::storage_work::StorageWorkOperation::InspectStoredGitPack { .. }
-            | aos_hub_db::storage_work::StorageWorkOperation::FilterStoredGitPackTree { .. }
-    ) {
-        crate::mirror_import::inspection::execute(env, &plan).await
-    } else if matches!(
-        plan.operation,
-        aos_hub_db::storage_work::StorageWorkOperation::MirrorTransfer { .. }
-    ) {
-        crate::mirror_import::runtime::dispatch(env, &plan, body, &signature)
-            .await
-            .map(|(progress, source_bytes)| {
-                crate::surface::storage_work_result(
-                    &plan,
-                    aos_hub_db::storage_work::StorageWorkOutcome::MirrorProgress { progress },
-                    source_bytes,
-                )
-            })
     } else if plan.binding_kind == "deployment_r2" {
         crate::surface::execute_r2_storage_work(env, &plan, context).await
     } else {

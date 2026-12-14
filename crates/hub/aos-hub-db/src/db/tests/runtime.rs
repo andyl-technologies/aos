@@ -14,8 +14,8 @@ fn generated_relational_ids_are_positive_and_worker_exact() {
 fn fresh_schema_is_final_and_foreign_key_clean() {
     assert_eq!(
         MIGRATIONS.len(),
-        29,
-        "immutable Hybrid history plus Native projections, identity migrations, inline pointers and package assessments"
+        32,
+        "immutable Hybrid history plus Native projections, identity migrations, inline pointers, package assessments, passkey incarnation/plan expiry, cache GC leases/leaks/multipart, and direct upload reaper leases/promoting"
     );
     let connection = Connection::open_in_memory().unwrap();
     connection
@@ -283,11 +283,12 @@ async fn failed_forward_migration_rolls_back_schema_and_marker() {
         ),
     ];
 
-    assert!(db
-        .backend
-        .migration_batch(current, current + 1, &statements)
-        .await
-        .is_err());
+    assert!(
+        db.backend
+            .migration_batch(current, current + 1, &statements)
+            .await
+            .is_err()
+    );
 
     let version: i64 = db
         .backend
@@ -576,11 +577,12 @@ async fn closure_resolution_resolves_refs_and_reverse_deps() {
         vec![("curl".to_string(), "8.5.0".to_string())]
     );
     // Nothing references a hash that appears in no closure.
-    assert!(db
-        .reverse_dependencies(id, "nope")
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.reverse_dependencies(id, "nope")
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // primary_store_hash prefers the named platform and falls back.
     assert_eq!(
@@ -851,10 +853,11 @@ async fn device_flow_full_path_with_scope_clamping() {
     ));
 
     // Approve as the maintainer.
-    assert!(db
-        .approve_device(&user_code, Principal::user(approver), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(approver), &grants)
+            .await
+            .unwrap()
+    );
 
     // Simulate the client's advertised five-second polling interval.
     db.backend
@@ -883,11 +886,12 @@ async fn device_flow_full_path_with_scope_clamping() {
     // Refresh credentials rotate once. Reuse revokes the complete family and
     // its backing access token so existing access JWTs fail live provenance
     // checks immediately.
-    assert!(db
-        .revalidate_token(&grant.auth.token_id)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     let rotated = db.rotate_refresh_token(&grant.refresh_token).await.unwrap();
     let RefreshTokenResult::Rotated(next) = rotated else {
         panic!("expected refresh rotation, got {rotated:?}");
@@ -926,24 +930,27 @@ async fn explicit_refresh_revocation_revokes_backing_token() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
         panic!("expected approved device grant");
     };
-    assert!(db
-        .revalidate_token(&grant.auth.token_id)
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_some()
+    );
     assert!(db.revoke_refresh_token(&grant.refresh_token).await.unwrap());
-    assert!(db
-        .revalidate_token(&grant.auth.token_id)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.revalidate_token(&grant.auth.token_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -961,10 +968,11 @@ async fn device_flow_deny_and_unknown() {
     ));
 
     // An unknown user_code cannot be approved or denied.
-    assert!(!db
-        .approve_device("ZZZZ-9999", aos_hub_model::domain::Principal::user(1), &[])
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device("ZZZZ-9999", aos_hub_model::domain::Principal::user(1), &[])
+            .await
+            .unwrap()
+    );
     assert!(!db.deny_device("ZZZZ-9999").await.unwrap());
     // An unknown device_code is terminal rather than polling forever.
     assert!(matches!(
@@ -989,10 +997,11 @@ async fn device_flow_expiry_blocks_approval() {
         )
         .await
         .unwrap();
-    assert!(!db
-        .approve_device(&user_code, aos_hub_model::domain::Principal::user(1), &[])
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device(&user_code, aos_hub_model::domain::Principal::user(1), &[])
+            .await
+            .unwrap()
+    );
 }
 
 #[tokio::test]
@@ -1010,10 +1019,11 @@ async fn approve_device_after_deny_mints_nothing() {
         .await
         .unwrap();
     assert!(db.deny_device(&user_code).await.unwrap());
-    assert!(!db
-        .approve_device(&user_code, principal, &grants)
-        .await
-        .unwrap());
+    assert!(
+        !db.approve_device(&user_code, principal, &grants)
+            .await
+            .unwrap()
+    );
     assert!(
         db.list_tokens_for(principal).await.unwrap().is_empty(),
         "a denied grant mints no token"
@@ -1126,7 +1136,11 @@ async fn root_crawl_policy_and_overrides_round_trip() {
 #[tokio::test]
 async fn soft_delete_excludes_from_serving_then_restore() {
     let db = Database::open_in_memory().await.unwrap();
-    let org = db.create_org("acme", "Acme").await.unwrap();
+    let owner = db.create_user("owner@acme.com", None).await.unwrap();
+    let org = db
+        .create_org_with_owner("acme", "Acme", owner)
+        .await
+        .unwrap();
     db.register_owned(org, "acme/cdn").await;
     assert!(db.org_by_slug("acme").await.unwrap().is_some());
     assert_eq!(db.list_orgs().await.unwrap().len(), 1);
@@ -1139,11 +1153,12 @@ async fn soft_delete_excludes_from_serving_then_restore() {
     assert!(db.list_registries().await.unwrap().is_empty());
     assert!(!db.org_is_active(org).await.unwrap());
     // ...but still visible to the admin/restore path.
-    assert!(db
-        .org_by_slug_including_deleted("acme")
-        .await
-        .unwrap()
-        .is_some());
+    assert!(
+        db.org_by_slug_including_deleted("acme")
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     assert!(db.restore_org(org).await.unwrap());
     assert!(db.org_by_slug("acme").await.unwrap().is_some());
@@ -1168,24 +1183,28 @@ async fn mirror_creation_rejects_unsafe_targets() {
         .unwrap();
 
     // A file:// or loopback mirror upstream is rejected at creation.
-    assert!(db
-        .create_mirror_source(reg, "file:///srv/secret", "full", true, 3600)
-        .await
-        .is_err());
-    assert!(db
-        .create_mirror_source(reg, "http://127.0.0.1/", "full", true, 3600)
-        .await
-        .is_err());
-    assert!(db
-        .create_mirror_source(reg, "http://169.254.169.254/", "full", true, 3600)
-        .await
-        .is_err());
+    assert!(
+        db.create_mirror_source(reg, "file:///srv/secret", "full", true, 3600)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.create_mirror_source(reg, "http://127.0.0.1/", "full", true, 3600)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.create_mirror_source(reg, "http://169.254.169.254/", "full", true, 3600)
+            .await
+            .is_err()
+    );
 
     // A public literal mirror passes creation (no DNS needed).
-    assert!(db
-        .create_mirror_source(reg, "https://93.184.216.34/", "full", true, 3600)
-        .await
-        .is_ok());
+    assert!(
+        db.create_mirror_source(reg, "https://93.184.216.34/", "full", true, 3600)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]
@@ -1261,11 +1280,12 @@ async fn purge_only_after_grace_window() {
     let purgeable = db.list_purgeable_orgs(now + 200).await.unwrap();
     assert_eq!(purgeable.len(), 1);
     assert!(db.hard_purge_org(org, now + 200).await.unwrap());
-    assert!(db
-        .org_by_slug_including_deleted("acme")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.org_by_slug_including_deleted("acme")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let pin_count: i64 = db
         .backend
         .query_opt(
@@ -1308,11 +1328,12 @@ async fn purge_only_after_grace_window() {
         .unwrap();
     assert_eq!(revoke_events, 1);
     assert!(db.validate_token(&old_secret).await.unwrap().is_none());
-    assert!(db
-        .list_memberships_for("user", user)
-        .await
-        .unwrap()
-        .is_empty());
+    assert!(
+        db.list_memberships_for("user", user)
+            .await
+            .unwrap()
+            .is_empty()
+    );
     let recreated = db.create_org("acme", "Acme Recreated").await.unwrap();
     let recreated_scope = db.org_by_id(recreated).await.unwrap().unwrap().stable_id;
     assert_ne!(original_scope, recreated_scope);
@@ -1526,10 +1547,11 @@ async fn deny_device_withdraws_uncollected_approval_and_revokes_token() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let token_id: String = db
         .backend
         .query_opt(
@@ -1556,10 +1578,11 @@ async fn deny_device_withdraws_uncollected_approval_and_revokes_token() {
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code2, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code2, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     assert!(matches!(
         db.poll_device(&device_code2).await.unwrap(),
         DevicePollResult::Approved(_)
@@ -1572,7 +1595,10 @@ async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_fami
     use aos_hub_model::domain::{Permission, Principal, Role, Scope};
 
     let db = Database::open_in_memory().await.unwrap();
-    let user = db.create_user("revoked-order@acme.test", None).await.unwrap();
+    let user = db
+        .create_user("revoked-order@acme.test", None)
+        .await
+        .unwrap();
     db.grant_membership("user", user, Scope::root().as_str(), Role::Admin.as_str())
         .await
         .unwrap();
@@ -1581,19 +1607,18 @@ async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_fami
         .start_device_authorization("instance", &[Permission::Read])
         .await
         .unwrap();
-    assert!(db
-        .approve_device(&user_code, Principal::user(user), &grants)
-        .await
-        .unwrap());
+    assert!(
+        db.approve_device(&user_code, Principal::user(user), &grants)
+            .await
+            .unwrap()
+    );
     let DevicePollResult::Approved(grant) = db.poll_device(&device_code).await.unwrap() else {
         panic!("expected approved device grant");
     };
 
     // Consume generation 0 by rotating to generation 1, then explicitly revoke the family.
-    let RefreshTokenResult::Rotated(next) = db
-        .rotate_refresh_token(&grant.refresh_token)
-        .await
-        .unwrap()
+    let RefreshTokenResult::Rotated(next) =
+        db.rotate_refresh_token(&grant.refresh_token).await.unwrap()
     else {
         panic!("expected refresh rotation");
     };
@@ -1605,4 +1630,223 @@ async fn rotate_refresh_token_returns_invalid_for_consumed_token_in_revoked_fami
         db.rotate_refresh_token(&grant.refresh_token).await.unwrap(),
         RefreshTokenResult::Invalid
     ));
+}
+
+#[tokio::test]
+async fn topology_operation_owner_claim_fences_stale_owner_renews_and_lapses_on_max_claims() {
+    use aos_hub_model::domain::Permission;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("acme-co13", "Acme CO13").await.unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let domain = db
+        .create_delivery_domain(
+            &org.stable_id,
+            Some(org_id),
+            "co13-probe.example.test",
+            "plan-co13",
+        )
+        .await
+        .unwrap();
+    let op = db
+        .create_topology_operation(&NewTopologyOperation {
+            operation_id: "domain-probe:co13-owner-fence".into(),
+            operation_kind: "domain_probe".into(),
+            control_permission: Permission::DomainManage,
+            targets: vec![NewTopologyOperationTarget {
+                role: "primary".into(),
+                target: NewTopologyOperationTargetRef::Domain(domain.stable_id.clone()),
+                generation_key: domain.resource_version,
+                configuration_digest: String::new(),
+            }],
+            detail_json: "{}".into(),
+            progress_total: Some(1),
+        })
+        .await
+        .unwrap();
+
+    // First owner acquires durable owner token and can renew it.
+    let (claimed1, lease1) = db
+        .claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            op.resource_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .expect("initial owner claim");
+    assert_eq!(lease1.claim_count, 1);
+    assert!(
+        db.renew_topology_operation_claim(
+            &op.operation_id,
+            claimed1.resource_version,
+            &lease1.claim_token,
+            120,
+        )
+        .await
+        .unwrap()
+    );
+    // Competing worker cannot steal an unexpired claim.
+    assert!(
+        db.claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            claimed1.resource_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+
+    // Expire lease1 so a second owner can reclaim.
+    db.backend
+        .execute(
+            "UPDATE placement_scan_claims SET heartbeat_at = 1, lease_expires_at = 2 WHERE operation_id = ?1",
+            &vals![op.operation_id],
+        )
+        .await
+        .unwrap();
+    let (claimed2, lease2) = db
+        .claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            claimed1.resource_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .expect("second owner reclaim");
+    assert_eq!(lease2.claim_count, 2);
+
+    // Stale owner1 is refused on both renewal and fenced completion.
+    assert!(
+        !db.renew_topology_operation_claim(
+            &op.operation_id,
+            claimed1.resource_version,
+            &lease1.claim_token,
+            120,
+        )
+        .await
+        .unwrap()
+    );
+    assert!(
+        db.update_topology_operation_fenced(
+            &op.operation_id,
+            claimed1.resource_version,
+            &lease1.claim_token,
+            "succeeded",
+            1,
+            Some(1),
+            "{}",
+            None,
+            claimed1.started_at,
+            Some(unix_now()),
+        )
+        .await
+        .is_err()
+    );
+
+    // Exhaust remaining claims up to MAX_TOPOLOGY_OPERATION_CLAIMS, then verify
+    // the next reclaim lapses the operation to `failed` instead of looping forever.
+    let mut current_version = claimed2.resource_version;
+    for expected_count in 3..=MAX_TOPOLOGY_OPERATION_CLAIMS {
+        db.backend
+            .execute(
+                "UPDATE placement_scan_claims SET heartbeat_at = 1, lease_expires_at = 2 WHERE operation_id = ?1",
+                &vals![op.operation_id],
+            )
+            .await
+            .unwrap();
+        let (next_op, next_lease) = db
+            .claim_topology_operation_with_owner(
+                &op.operation_id,
+                "domain_probe",
+                current_version,
+                120,
+            )
+            .await
+            .unwrap()
+            .expect("reclaim before cap");
+        assert_eq!(next_lease.claim_count, expected_count);
+        current_version = next_op.resource_version;
+    }
+
+    // One more expiry after MAX_TOPOLOGY_OPERATION_CLAIMS triggers automatic lapse.
+    db.backend
+        .execute(
+            "UPDATE placement_scan_claims SET heartbeat_at = 1, lease_expires_at = 2 WHERE operation_id = ?1",
+            &vals![op.operation_id],
+        )
+        .await
+        .unwrap();
+    assert!(
+        db.claim_topology_operation_with_owner(
+            &op.operation_id,
+            "domain_probe",
+            current_version,
+            120,
+        )
+        .await
+        .unwrap()
+        .is_none()
+    );
+    let lapsed = db
+        .topology_operation(&op.operation_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(lapsed.state, "failed");
+    assert!(
+        lapsed
+            .error
+            .as_deref()
+            .is_some_and(|msg| msg.contains("claim limit exhausted"))
+    );
+    assert!(
+        db.topology_operation_claim(&op.operation_id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn webhook_delivery_lapses_to_failed_after_max_claims_crash_reclaims() {
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("acme-co15", "Acme CO15").await.unwrap();
+    let webhook_id = db
+        .seed_webhook_for_test(
+            org_id,
+            "https://hooks.example.test/co15",
+            "native://acme/co15/v1",
+            &"a".repeat(64),
+            &["index.completed".into()],
+        )
+        .await
+        .unwrap();
+    let _delivery_row_id = db
+        .seed_delivery_for_test(webhook_id, "index.completed", "{\"ok\":true}")
+        .await
+        .unwrap();
+
+    // Simulate workers crashing before calling `mark_delivery` on every claim.
+    let mut now = unix_now().saturating_add(10);
+    for expected_claim in 1..=MAX_WEBHOOK_DELIVERY_CLAIMS {
+        let claimed = db.claim_due_deliveries(now, 10, 30).await.unwrap();
+        assert_eq!(claimed.len(), 1, "expected claim #{expected_claim}");
+        assert_eq!(
+            parse_webhook_claim_count(Some(&claimed[0].claim_token)),
+            expected_claim
+        );
+        now = now.saturating_add(31);
+    }
+
+    // After MAX_WEBHOOK_DELIVERY_CLAIMS crashes, the next sweep lapses the
+    // delivery to `failed` instead of reclaiming it forever.
+    let after_cap = db.claim_due_deliveries(now, 10, 30).await.unwrap();
+    assert!(after_cap.is_empty());
+    let (pending, delivered, failed) = db.delivery_status_counts().await.unwrap();
+    assert_eq!((pending, delivered, failed), (0, 0, 1));
 }

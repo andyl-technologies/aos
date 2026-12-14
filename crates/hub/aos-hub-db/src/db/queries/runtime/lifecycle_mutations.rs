@@ -178,4 +178,14 @@ impl Database {
         );
         Ok(())
     }
+
+    /// Flushes dialect-local write-ahead logs (such as SQLite WAL) into the
+    /// primary database file and deterministically closes the connection pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if checkpointing or switching journal mode fails.
+    pub async fn close_and_checkpoint(self) -> Result<()> {
+        self.backend.close_and_checkpoint().await
+    }
 }

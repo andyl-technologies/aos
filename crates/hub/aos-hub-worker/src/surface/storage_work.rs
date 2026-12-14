@@ -40,45 +40,11 @@ pub(crate) async fn execute_external_storage_work(
     env: &Env,
     plan: &StorageWorkPlan,
     publication: &StorageBindingPublication,
-    signal: &worker::web_sys::AbortSignal,
+    _signal: &worker::web_sys::AbortSignal,
 ) -> Result<Option<StorageWorkResult>> {
     if matches!(plan.operation, StorageWorkOperation::DeleteIfMatches { .. }) {
-        return crate::external_object::execute_delete_plan(
-            env,
-            plan,
-            publication,
-            Some(signal.clone()),
-        )
-        .await
-        .map(Some);
+        return Ok(None);
     }
-    let probe = match &plan.operation {
-        StorageWorkOperation::PutProbe { path, .. }
-        | StorageWorkOperation::Head { path }
-        | StorageWorkOperation::InspectSha256 { path, .. } => {
-            aos_hub_db::storage_work::admitted_probe_path(path)
-        }
-        _ => false,
-    };
-    if probe {
-        if let Some(result) =
-            crate::external_object::execute_probe_plan(env, plan, publication, Some(signal.clone()))
-                .await?
-        {
-            return Ok(Some(result));
-        }
-    }
-    if let Some(result) =
-        crate::external_object::execute_inspection(env, plan, publication, signal).await?
-    {
-        return Ok(Some(result));
-    }
-    if let Some(result) =
-        crate::external_object::execute_scan_read(env, plan, publication, signal).await?
-    {
-        return Ok(Some(result));
-    }
-    crate::external_object::deny_legacy(env, &publication.snapshot)?;
     let now = aos_hub_model::clock::now_unix_secs();
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
     publication.snapshot.authorizes(plan, &deployment_id, now)?;
@@ -234,6 +200,7 @@ pub(crate) async fn execute_external_storage_work(
                 let etag = aos_hub_model::delivery_http::strong_if_match_etag(&etag)?;
                 StorageWorkOutcome::Head {
                     guarded_source: None,
+                    guard_incarnation: None,
                     object: StorageObjectIdentity {
                         key: plan.object_key(path)?,
                         size,
@@ -476,23 +443,7 @@ pub(crate) async fn execute_r2_storage_work(
         "deployment R2 executor requires its exact bound storage kind"
     );
     let bucket = env.bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
-    #[cfg(feature = "do-e2e")]
-    let sdk_trace = match &plan.operation {
-        StorageWorkOperation::HashOciRange { path, .. } => {
-            plan.object_key(path).ok().and_then(|key| {
-                crate::managed_gc_sdk_observer::from_env(
-                    env,
-                    crate::managed_gc_sdk_observer::Scope::ManagedInventoryRange,
-                    &key,
-                    &plan.plan_id,
-                )
-            })
-        }
-        _ => None,
-    };
     let fetcher = R2SurfaceFetch {
-        #[cfg(feature = "do-e2e")]
-        sdk_trace: sdk_trace.clone(),
         contract: R2Contract::new(WorkerR2BucketAdapter {
             bucket: bucket.as_ref().clone(),
         }),
@@ -509,10 +460,14 @@ pub(crate) async fn execute_r2_storage_work(
             // Frozen R2 GC uses this same metadata plan. Observe through the
             // physical-key guard so unknown writes/deletes cannot prove absence.
             let outcome = match crate::hybrid_object::head(env, &key).await? {
-                Some(head) => StorageWorkOutcome::Head {
-                    guarded_source: None,
-                    object: storage_object_identity(key, head),
-                },
+                Some(head) => {
+                    let guard_incarnation = head.guard_incarnation;
+                    StorageWorkOutcome::Head {
+                        guarded_source: None,
+                        guard_incarnation,
+                        object: storage_object_identity(key, head),
+                    }
+                }
                 None => StorageWorkOutcome::NotFound,
             };
             (outcome, 0)
@@ -806,6 +761,10 @@ pub(crate) async fn execute_r2_storage_work(
                 0,
             )
         }
+        StorageWorkOperation::CheckDirectUploadReapFence { admission } => {
+            let status = crate::direct_upload::inspect_reap_fence(env, admission).await?;
+            (StorageWorkOutcome::DirectUploadReapFence { status }, 0)
+        }
         StorageWorkOperation::DeleteIfMatches {
             path,
             claim_id,
@@ -813,6 +772,7 @@ pub(crate) async fn execute_r2_storage_work(
             expected_size,
             expected_hash,
             expected_provider_version,
+            expected_incarnation,
             ..
         } => {
             let object_key = plan.object_key(path)?;
@@ -822,6 +782,7 @@ pub(crate) async fn execute_r2_storage_work(
                 expected_size: *expected_size,
                 expected_hash: expected_hash.clone(),
                 expected_provider_version: expected_provider_version.clone(),
+                expected_incarnation: *expected_incarnation,
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &object_key, &claim).await?;
             let outcome = match outcome {
@@ -918,10 +879,6 @@ pub(crate) async fn execute_r2_storage_work(
             anyhow::bail!("mirror requires its exact signed control transport")
         }
     };
-    #[cfg(feature = "do-e2e")]
-    if let Some(trace) = &sdk_trace {
-        trace.finish();
-    }
     Ok(storage_work_result(plan, outcome, source_bytes))
 }
 
@@ -933,51 +890,12 @@ async fn compose_oci_blob(
     chunks: &[aos_hub_db::storage_work::StorageOciChunkSource],
     expected_size: u64,
     expected_sha256: &str,
-    managed_effect: Option<&aos_hub_db::hybrid_ingress::OciDocumentEffect>,
-    context: &worker::Context,
+    _managed_effect: Option<&aos_hub_db::hybrid_ingress::OciDocumentEffect>,
+    _context: &worker::Context,
 ) -> Result<StorageObjectIdentity> {
     const PART_BYTES: usize = 8 * 1024 * 1024;
 
-    if let Some(effect) = managed_effect {
-        anyhow::ensure!(
-            chunks.len() == 1
-                && expected_size > 0
-                && expected_size
-                    <= aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_MANIFEST_BYTES as u64,
-            "Managed OCI document composition must retain its one bounded original"
-        );
-        let accepted = crate::oci_sdk_emulation::OciProviderConfig::load(env).await?;
-        accepted.check_effect(env, effect)?;
-        accepted.verify_anchor(env, Some(effect.expires_at)).await?;
-        let memory = std::rc::Rc::new(
-            crate::mirror_import::buffers::acquire(false, || accepted.check_effect(env, effect))
-                .await?,
-        );
-        let chunk = &chunks[0];
-        let staging_key = aos_hub_model::keymap::r2_key(staging_prefix, &chunk.path);
-        let bytes = crate::oci_document_effect::read::staged_document(
-            env,
-            context,
-            &staging_key,
-            effect,
-            &accepted,
-            std::rc::Rc::clone(&memory),
-        )
-        .await?;
-        anyhow::ensure!(
-            bytes.len() as u64 == expected_size
-                && chunk.size == expected_size
-                && chunk.sha256 == expected_sha256
-                && hex::encode(Sha256::digest(&bytes)) == expected_sha256,
-            "staged OCI document differs from its retained byte identity"
-        );
-        // The same tested stage sequence rechecks after Create and Part awaits;
-        // the guard separately rechecks after its turn and journal awaits.
-        crate::hybrid_object::put_oci_document(
-            env, object_key, &bytes, &accepted, effect, context, memory,
-        )
-        .await?;
-    } else if expected_size == 0 {
+    if expected_size == 0 {
         anyhow::ensure!(
             expected_sha256 == hex::encode(Sha256::digest(b"")),
             "empty OCI blob digest differs from its signed plan"

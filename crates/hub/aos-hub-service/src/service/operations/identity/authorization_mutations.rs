@@ -111,9 +111,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("registry"));
-            }
+        {
+            return Err(RpcError::not_found("registry"));
+        }
         let claims = self.require_claims(auth)?;
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, Permission::Read, &scope)
@@ -140,9 +140,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("registry"));
-            }
+        {
+            return Err(RpcError::not_found("registry"));
+        }
         let claims = self.require_claims(auth)?;
         let scope = self.registry_scope(registry).await?;
         self.require_permission(&claims, Permission::Publish, &scope)
@@ -165,6 +165,18 @@ impl RpcService {
         perm: Permission,
         scope: &Scope,
     ) -> Result<(), RpcError> {
+        if !perm.is_read_only()
+            && self
+                .db
+                .is_restore_reconciliation_pending()
+                .await
+                .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "mutating operations are refused while post-restore reconciliation is pending"
+                    .into(),
+            ));
+        }
         if !self.claims_have_live_provenance(claims).await? {
             return Err(RpcError::Unauthenticated(
                 "bearer credential is no longer active".into(),
@@ -191,41 +203,8 @@ impl RpcService {
             // IAM awaits may observe a replacement in a recyclable numeric
             // slot. Recheck the exact signed owner and credential before success.
             self.current_principal(claims).await?;
-            let observed_kind = match perm {
-                Permission::Read => Some("permission_read"),
-                Permission::Publish => Some("permission_publish"),
-                _ => None,
-            };
-            if let Some(kind) = observed_kind {
-                aos_hub_db::hybrid_ingress::observation::record_existing_check(
-                    kind,
-                    &(
-                        claims,
-                        principal,
-                        scope.as_str(),
-                        aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
-                    ),
-                );
-            }
             Ok(())
         } else {
-            let observed_kind = match perm {
-                Permission::Read => Some("permission_read"),
-                Permission::Publish => Some("permission_publish"),
-                _ => None,
-            };
-            if let Some(kind) = observed_kind {
-                aos_hub_db::hybrid_ingress::observation::record_existing_outcome(
-                    kind,
-                    false,
-                    &(
-                        claims,
-                        principal,
-                        scope.as_str(),
-                        aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
-                    ),
-                );
-            }
             Err(denied())
         }
     }

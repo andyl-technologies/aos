@@ -56,10 +56,11 @@ async fn deployment_default_records_one_valid_write_revision() {
         .get(0)
         .unwrap();
     assert_eq!(count, 1);
-    assert!(db
-        .ensure_instance_default_binding("deployment_r2", None, Some("different"))
-        .await
-        .is_err());
+    assert!(
+        db.ensure_instance_default_binding("deployment_r2", None, Some("different"))
+            .await
+            .is_err()
+    );
 }
 
 #[tokio::test]
@@ -186,10 +187,11 @@ async fn mark_changeset_applied_commit_links_promoting_commit() {
 #[tokio::test]
 async fn audit_exists_for_commit_is_specific_to_action_and_commit() {
     let db = Database::open_in_memory().await.unwrap();
-    assert!(!db
-        .audit_exists_for_commit("index.external_commit", "oid-1")
-        .await
-        .unwrap());
+    assert!(
+        !db.audit_exists_for_commit("index.external_commit", "oid-1")
+            .await
+            .unwrap()
+    );
     db.record_audit(
         "key",
         None,
@@ -203,15 +205,17 @@ async fn audit_exists_for_commit_is_specific_to_action_and_commit() {
     )
     .await
     .unwrap();
-    assert!(db
-        .audit_exists_for_commit("index.external_commit", "oid-1")
-        .await
-        .unwrap());
+    assert!(
+        db.audit_exists_for_commit("index.external_commit", "oid-1")
+            .await
+            .unwrap()
+    );
     // A different commit, or a different action, does not match.
-    assert!(!db
-        .audit_exists_for_commit("index.external_commit", "oid-2")
-        .await
-        .unwrap());
+    assert!(
+        !db.audit_exists_for_commit("index.external_commit", "oid-2")
+            .await
+            .unwrap()
+    );
     assert!(!db.audit_exists_for_commit("index", "oid-1").await.unwrap());
 }
 
@@ -264,4 +268,118 @@ async fn list_audit_is_bounded_and_newest_first() {
     // Scope filtering still works over the bounded read.
     assert_eq!(db.list_audit(&org_scope).await.unwrap().len(), rows);
     assert!(db.list_audit(&other_scope).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn ctl5_ctl13_atomic_plan_commit_enforces_sql_rbac_and_rolls_back_audit_on_failure() {
+    use crate::db::{AtomicPlanCommit, NewAuditLogEntry, NewTopologyPlan};
+    use aos_hub_model::domain::{Permission, Principal};
+
+    let db = Database::open_in_memory().await.unwrap();
+    let org_id = db.create_org("ctl13-org", "CTL13 Org").await.unwrap();
+    let org_scope = db.org_by_id(org_id).await.unwrap().unwrap().stable_id;
+    let owner = db.create_user("owner@ctl13.test", None).await.unwrap();
+    let actor = db.create_user("admin@ctl13.test", None).await.unwrap();
+    db.grant_membership("user", owner, &org_scope, "owner")
+        .await
+        .unwrap();
+    db.grant_membership("user", actor, &org_scope, "admin")
+        .await
+        .unwrap();
+    let incarnation = db
+        .ensure_principal_incarnation(Principal::user(actor))
+        .await
+        .unwrap();
+
+    let now = aos_hub_model::clock::now_unix_secs();
+    let plan = db
+        .create_topology_plan(&NewTopologyPlan {
+            plan_id: "plan:ctl13-sql-rbac".to_string(),
+            plan_kind: "create_webhook".to_string(),
+            actor_kind: "user".to_string(),
+            actor_id: Some(actor),
+            actor_label: "admin@ctl13.test".to_string(),
+            actor_incarnation: Some(incarnation.clone()),
+            scope: org_scope.clone(),
+            input_versions_json: "{}".to_string(),
+            effects_json: "[]".to_string(),
+            warnings_json: "[]".to_string(),
+            confirmation_hash: Some("hash-1".to_string()),
+            request_idempotency_key: Some("req-ctl13-1".to_string()),
+            expires_at: now + 600,
+        })
+        .await
+        .unwrap();
+
+    // Revoke membership before apply: SQL-side RBAC predicate inside
+    // `atomic_commit_topology_plan_statement` must fail closed and roll back
+    // the accompanying audit_log insert (`CTL-5`, `CTL-13`).
+    db.revoke_membership("user", actor, &org_scope)
+        .await
+        .unwrap();
+
+    let commit = AtomicPlanCommit {
+        plan_id: &plan.plan_id,
+        plan_kind: &plan.plan_kind,
+        actor_kind: "user",
+        actor_id: Some(actor),
+        actor_incarnation: Some(&incarnation),
+        apply_idempotency_key: "apply-ctl13-1",
+        confirmation_hash: Some("hash-1"),
+        result_json: r#"{"ok":true}"#,
+        applied_at: now,
+        required_permission: Some((&org_scope, Permission::MembersManage)),
+    };
+    let audit = NewAuditLogEntry {
+        actor_kind: "user",
+        actor_id: Some(actor),
+        actor_label: "admin@ctl13.test",
+        action: "ctl13.test_mutation",
+        scope: &org_scope,
+        change_id: None,
+        result_commit: None,
+        result_tag: None,
+        detail: Some("should-rollback"),
+        created_at: now,
+    };
+
+    assert!(
+        db.commit_topology_plan_only(&commit, Some(&audit))
+            .await
+            .is_err(),
+        "SQL RBAC check must reject commit after membership revocation"
+    );
+    assert!(
+        db.topology_plan(&plan.plan_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_at
+            .is_none()
+    );
+    assert!(
+        db.list_audit(&org_scope).await.unwrap().is_empty(),
+        "failed atomic batch must roll back audit_log insert"
+    );
+
+    // Re-granting membership allows the exact same atomic batch to commit both
+    // the plan and its audit row together.
+    db.grant_membership("user", actor, &org_scope, "admin")
+        .await
+        .unwrap();
+    db.commit_topology_plan_only(&commit, Some(&audit))
+        .await
+        .unwrap();
+    assert!(
+        db.topology_plan(&plan.plan_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .applied_at
+            .is_some()
+    );
+    let audits = db.list_audit(&org_scope).await.unwrap();
+    assert_eq!(audits.len(), 1);
+    assert_eq!(audits[0].action, "ctl13.test_mutation");
+    assert_eq!(audits[0].detail.as_deref(), Some("should-rollback"));
 }

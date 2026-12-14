@@ -4,7 +4,7 @@
 //! storage; Native streams completed objects for verification. Completion work
 //! runs independently of short HTTP control requests and is polled with Status.
 
-mod completion;
+pub(crate) mod completion;
 
 use std::{
     collections::BTreeMap,
@@ -35,6 +35,223 @@ use super::{
     native_targets::{NativePlacementPin, NativeTargetOwner, NativeUploadTargets},
 };
 
+/// Terminal closure outcome recorded in standalone Native's per-key guard book (`UP-21`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NativeGuardClosureOutcome {
+    /// Upload session committed cleanly at the final key.
+    Committed,
+    /// Upload session aborted cleanly without publishing to the final key.
+    Aborted,
+    /// Orphaned session closed during post-restore reconciliation (`UP-17`).
+    Orphaned,
+}
+
+/// Durable closure record persisted in `instance_config` for standalone Native
+/// direct uploads so delayed or replayed requests for a closed session are
+/// deterministically rejected as closed rather than treated as fresh (`UP-21`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeGuardClosureRecord {
+    /// Closed upload session identifier.
+    pub(crate) session_id: String,
+    /// Storage binding identifier for the guarded final key.
+    pub(crate) binding_id: i64,
+    /// Surface placement identifier for the guarded final key.
+    pub(crate) placement_id: i64,
+    /// Final object path relative to the placement prefix.
+    pub(crate) final_path: String,
+    /// Terminal closure outcome.
+    pub(crate) outcome: NativeGuardClosureOutcome,
+    /// Observed final ETag when committed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) final_etag: Option<String>,
+    /// Verified final SHA-256 when committed, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) final_sha256: Option<String>,
+    /// Unix timestamp (seconds) when the closure record was persisted.
+    pub(crate) closed_at: i64,
+}
+
+/// Per-key serialization guard and durable monotonic attempt allocator for
+/// standalone Native final-key object writes (`UP-13` / `UP-27` / `UP-21`).
+///
+/// Concurrent uploads targeting the same `(binding_id, placement_id, final_path)`
+/// acquire the same key mutex so final-key reads, writes, and aborts cannot
+/// interleave, and each final-key write receives a strictly increasing attempt
+/// stamp persisted in `instance_config` so read-back settlement disambiguates
+/// identical-byte writes across retries and restarts.
+#[derive(Default)]
+pub(crate) struct NativeFinalKeyGuards {
+    locks: Mutex<BTreeMap<(i64, i64, String), Weak<Mutex<()>>>>,
+}
+
+impl NativeFinalKeyGuards {
+    /// Acquires the exclusive serialization lock for `(binding_id, placement_id, final_path)`.
+    pub(crate) async fn lock(
+        &self,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        let key = (binding_id, placement_id, final_path.to_owned());
+        let mutex = {
+            let mut locks = self.locks.lock().await;
+            locks.retain(|_, lock| lock.strong_count() > 0);
+            if let Some(existing) = locks.get(&key).and_then(Weak::upgrade) {
+                existing
+            } else {
+                let created = Arc::new(Mutex::new(()));
+                locks.insert(key, Arc::downgrade(&created));
+                created
+            }
+        };
+        mutex.lock_owned().await
+    }
+
+    /// Allocates and durably persists the next strictly monotonic attempt
+    /// counter (`>= 1`) for `(binding_id, placement_id, final_path)`.
+    ///
+    /// Callers must hold [`Self::lock`] for the same key so counter updates
+    /// serialize strictly.
+    pub(crate) async fn next_attempt(
+        db: &Database,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> Result<u64> {
+        let config_key = Self::attempt_config_key(binding_id, placement_id, final_path);
+        let current = match db.instance_config_get(&config_key).await? {
+            Some(raw) => raw
+                .trim()
+                .parse::<u64>()
+                .context("persisted native final-key attempt counter is malformed")?,
+            None => 0,
+        };
+        let next = current
+            .checked_add(1)
+            .context("native final-key attempt counter overflowed")?;
+        db.instance_config_set(&config_key, &next.to_string())
+            .await?;
+        Ok(next)
+    }
+
+    fn attempt_config_key(binding_id: i64, placement_id: i64, final_path: &str) -> String {
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"aos.native-direct-upload.final-key-attempt.v1\0");
+        hasher.update(binding_id.to_be_bytes());
+        hasher.update(placement_id.to_be_bytes());
+        hasher.update(final_path.as_bytes());
+        format!(
+            "native_final_key_attempt:{}",
+            hex::encode(hasher.finalize())
+        )
+    }
+
+    fn closure_config_key(
+        session_id: &str,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> String {
+        use sha2::{Digest as _, Sha256};
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"aos.native-direct-upload.guard-closure.v1\0");
+        hasher.update(session_id.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(binding_id.to_be_bytes());
+        hasher.update(placement_id.to_be_bytes());
+        hasher.update(final_path.as_bytes());
+        format!("native_guard_closure:{}", hex::encode(hasher.finalize()))
+    }
+
+    /// Reads the durable closure record for `(session_id, binding_id, placement_id, final_path)` (`UP-21`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed closure JSON.
+    pub(crate) async fn read_closure(
+        db: &Database,
+        session_id: &str,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> Result<Option<NativeGuardClosureRecord>> {
+        let key = Self::closure_config_key(session_id, binding_id, placement_id, final_path);
+        let Some(raw) = db.instance_config_get(&key).await? else {
+            return Ok(None);
+        };
+        let record: NativeGuardClosureRecord = serde_json::from_str(&raw)
+            .context("persisted native guard closure record is malformed")?;
+        Ok(Some(record))
+    }
+
+    /// Persists an immutable closure record in `instance_config` (`UP-21`).
+    ///
+    /// Idempotent for the exact same outcome; fails closed if a conflicting
+    /// outcome was previously recorded for the same session and key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a conflicting closure already exists or persistence fails.
+    pub(crate) async fn record_closure(
+        db: &Database,
+        record: &NativeGuardClosureRecord,
+    ) -> Result<()> {
+        let key = Self::closure_config_key(
+            &record.session_id,
+            record.binding_id,
+            record.placement_id,
+            &record.final_path,
+        );
+        if let Some(existing) = Self::read_closure(
+            db,
+            &record.session_id,
+            record.binding_id,
+            record.placement_id,
+            &record.final_path,
+        )
+        .await?
+        {
+            ensure!(
+                existing.outcome == record.outcome,
+                "native guard closure record conflicts with prior outcome"
+            );
+            return Ok(());
+        }
+        let encoded = serde_json::to_string(record)?;
+        db.instance_config_set(&key, &encoded).await
+    }
+
+    /// Refuses delayed or replayed final-key work for a session whose guard
+    /// book has already been closed (`UP-21`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a closure record exists for `(session_id, binding_id, placement_id, final_path)`.
+    pub(crate) async fn ensure_not_closed(
+        db: &Database,
+        session_id: &str,
+        binding_id: i64,
+        placement_id: i64,
+        final_path: &str,
+    ) -> Result<()> {
+        if let Some(closure) =
+            Self::read_closure(db, session_id, binding_id, placement_id, final_path).await?
+        {
+            anyhow::bail!(
+                "native guard session '{}' already closed ({:?})",
+                closure.session_id,
+                closure.outcome
+            );
+        }
+        Ok(())
+    }
+}
+
 /// Standalone public transport; no paired Worker or private logical signature.
 pub(crate) struct NativeDirectUpload {
     db: Arc<Database>,
@@ -48,6 +265,7 @@ pub(crate) struct NativeDirectUpload {
     verification: Arc<Semaphore>,
     jobs: Mutex<BTreeMap<String, tokio::task::JoinHandle<()>>>,
     controls: Mutex<BTreeMap<String, Weak<Mutex<()>>>>,
+    final_key_guards: NativeFinalKeyGuards,
 }
 
 impl NativeDirectUpload {
@@ -82,6 +300,7 @@ impl NativeDirectUpload {
             verification: Arc::new(Semaphore::new(maximum_parallel)),
             jobs: Mutex::new(BTreeMap::new()),
             controls: Mutex::new(BTreeMap::new()),
+            final_key_guards: NativeFinalKeyGuards::default(),
         }))
     }
 
@@ -636,6 +855,7 @@ impl NativeDirectUpload {
                 final_upload: None,
                 copied_parts: Vec::new(),
                 final_object: None,
+                final_attempt: None,
                 parts: BTreeMap::new(),
             });
         }
@@ -649,12 +869,14 @@ impl NativeDirectUpload {
             abort: None,
             pending: None,
             pending_dispatched_at: None,
+            pending_attempt: None,
             projection: None,
             verified_sha256: None,
             verified_size: None,
             baseline_checked: false,
             baseline: None,
             integrity_failed: false,
+            provider_refuses_late_parts: false,
         };
         let mut record = NativeDirectUploadRecord {
             session_id,
@@ -858,10 +1080,19 @@ impl NativeDirectUpload {
             .await;
         let (mut record, mut state) = self.load(claims, &item.session).await?;
         if let Some(original) = &state.complete {
-            ensure!(original == item, conflict());
+            ensure!(
+                original == item
+                    && state.abort.is_none()
+                    && !matches!(
+                        state.state,
+                        DirectSessionState::Aborting | DirectSessionState::Aborted
+                    ),
+                conflict()
+            );
         } else {
             ensure!(
-                state.state == DirectSessionState::Active
+                state.abort.is_none()
+                    && state.state == DirectSessionState::Active
                     && state.resource_version == item.expected_resource_version
                     && item.manifests.len() == state.destinations.len(),
                 conflict()

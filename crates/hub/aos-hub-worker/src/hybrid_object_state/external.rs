@@ -378,6 +378,12 @@ pub(crate) enum ExternalRejection {
 pub(crate) struct ExternalReceipt {
     mutation: ExternalMutation,
     outcome: ExternalOutcome,
+    /// Monotonic guard attempt number allocated for this mutation (`EFF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    attempt: Option<u64>,
+    /// Monotonic guard incarnation observed after committing this mutation (`EFF-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    incarnation: Option<u64>,
 }
 
 impl ExternalReceipt {
@@ -389,6 +395,16 @@ impl ExternalReceipt {
     /// Returns the exact terminal evidence retained for replay.
     pub(crate) fn outcome(&self) -> &ExternalOutcome {
         &self.outcome
+    }
+
+    /// Returns the monotonic guard attempt number recorded with this receipt, if any.
+    pub(crate) fn attempt(&self) -> Option<u64> {
+        self.attempt
+    }
+
+    /// Returns the monotonic guard incarnation recorded with this receipt, if any.
+    pub(crate) fn incarnation(&self) -> Option<u64> {
+        self.incarnation
     }
 }
 
@@ -465,6 +481,35 @@ pub(crate) trait ExternalJournal {
             .await?
             .map(|_| (super::DispatchStage::Dispatched, None)))
     }
+
+    /// Allocates the next strictly monotonic attempt number for a newly
+    /// admitted mutation (`EFF-3`). Journals that do not persist attempt
+    /// counters return `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns an error if durable counter persistence fails.
+    async fn allocate_attempt(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Returns the monotonic attempt number associated with the currently
+    /// pending intent, if recorded (`EFF-3`).
+    ///
+    /// # Errors
+    /// Returns an error for unavailable storage.
+    async fn pending_attempt(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
+
+    /// Advances and returns the guard's monotonic incarnation counter after a
+    /// committed visible provider mutation (`EFF-6`). Journals that do not
+    /// persist incarnation counters return `Ok(None)`.
+    ///
+    /// # Errors
+    /// Returns an error if durable counter persistence fails.
+    async fn advance_incarnation(&mut self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 /// Maximum read-back probes performed during one bounded settlement attempt.
@@ -484,11 +529,20 @@ pub(crate) enum ExternalDispatchFailure {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ExternalReadback {
     /// Full-object read-back verified exact PUT digest and size at the key.
-    VerifiedPut { sha256: String, size: u64 },
+    VerifiedPut {
+        sha256: String,
+        size: u64,
+        /// Monotonic guard attempt stamp observed on `x-amz-meta-aos-guard-attempt`
+        /// metadata (`EFF-3`).
+        guard_attempt: Option<u64>,
+    },
     /// Full-object read-back verified the completed multipart object and strong ETag.
     VerifiedMultipart {
         etag: String,
         matched_verified_content: bool,
+        /// Monotonic guard attempt stamp observed on `x-amz-meta-aos-guard-attempt`
+        /// metadata (`EFF-3`).
+        guard_attempt: Option<u64>,
     },
     /// Provider conclusively reported a terminal outcome compatible with the effect.
     ConclusiveOutcome(ExternalOutcome),
@@ -540,6 +594,28 @@ where
     Fut:
         std::future::Future<Output = std::result::Result<ExternalOutcome, ExternalDispatchFailure>>,
 {
+    mutate_with_attempt(journal, mutation, |_| effect()).await
+}
+
+/// Executes an external mutation with an explicit pre-dispatch boundary and
+/// supplies the allocated monotonic guard attempt number (`EFF-3`) to `effect`
+/// so external S3 PUT and multipart-create calls stamp
+/// `x-amz-meta-aos-guard-attempt`.
+///
+/// # Errors
+/// Returns an error for identity changes, unknown outcomes, disabled DELETE,
+/// incompatible provider evidence, or journal/provider failure.
+pub(crate) async fn mutate_with_attempt<J, F, Fut>(
+    journal: &mut J,
+    mutation: &ExternalMutation,
+    effect: F,
+) -> Result<ExternalOutcome>
+where
+    J: ExternalJournal,
+    F: FnOnce(Option<u64>) -> Fut,
+    Fut:
+        std::future::Future<Output = std::result::Result<ExternalOutcome, ExternalDispatchFailure>>,
+{
     pin(journal, &mutation.scope).await?;
     repair_pending(journal).await?;
     if let Some(receipt) = journal.receipt(&mutation.operation_id).await? {
@@ -562,8 +638,9 @@ where
         "external conditional DELETE dispatch is not qualified"
     );
 
+    let attempt = journal.allocate_attempt().await?;
     journal.write_pending(mutation).await?;
-    let outcome = match effect().await {
+    let outcome = match effect(attempt).await {
         Ok(outcome) => outcome,
         Err(ExternalDispatchFailure::PreDispatch(error)) => {
             journal.clear_undispatched_pending(mutation).await?;
@@ -572,14 +649,31 @@ where
         Err(ExternalDispatchFailure::Unknown(error)) => return Err(error),
     };
     validate_outcome(&mutation.effect, &outcome)?;
+    let incarnation = if outcome_mutates_provider(&outcome) {
+        journal.advance_incarnation().await?
+    } else {
+        None
+    };
     journal
         .write_receipt(&ExternalReceipt {
             mutation: mutation.clone(),
             outcome: outcome.clone(),
+            attempt,
+            incarnation,
         })
         .await?;
     journal.clear_pending(mutation).await?;
     Ok(outcome)
+}
+
+fn outcome_mutates_provider(outcome: &ExternalOutcome) -> bool {
+    matches!(
+        outcome,
+        ExternalOutcome::PutAcknowledged
+            | ExternalOutcome::MultipartCompleted { .. }
+            | ExternalOutcome::ProbeDeleted
+            | ExternalOutcome::ConditionalDeleteAcknowledged { .. }
+    )
 }
 
 /// Attempts bounded read-back settlement of an unknown pending external intent
@@ -659,12 +753,15 @@ where
     );
 
     let stage_info = journal.pending_stage().await?;
+    let pending_attempt = journal.pending_attempt().await?;
     if matches!(stage_info, Some((super::DispatchStage::Reserved, _))) {
         let outcome = ExternalOutcome::NotPerformed;
         journal
             .write_receipt(&ExternalReceipt {
                 mutation: mutation.clone(),
                 outcome: outcome.clone(),
+                attempt: pending_attempt,
+                incarnation: None,
             })
             .await?;
         journal.clear_pending(mutation).await?;
@@ -679,21 +776,29 @@ where
     for attempt in 0..max_attempts {
         let settled = match (readback(attempt).await?, &mutation.effect) {
             (
-                ExternalReadback::VerifiedPut { sha256, size },
+                ExternalReadback::VerifiedPut {
+                    sha256,
+                    size,
+                    guard_attempt,
+                },
                 ExternalEffect::Put {
                     sha256: expected_sha256,
                     size: expected_size,
                 },
-            ) if sha256 == *expected_sha256 && size == *expected_size => {
+            ) if sha256 == *expected_sha256
+                && size == *expected_size
+                && pending_attempt.is_none_or(|expected| guard_attempt == Some(expected)) =>
+            {
                 Some(ExternalOutcome::PutAcknowledged)
             }
             (
                 ExternalReadback::VerifiedMultipart {
                     etag,
                     matched_verified_content: true,
+                    guard_attempt,
                 },
                 ExternalEffect::CompleteMultipart { .. },
-            ) => {
+            ) if pending_attempt.is_none_or(|expected| guard_attempt == Some(expected)) => {
                 let strong = aos_hub_model::delivery_http::strong_if_match_etag(&etag)?;
                 Some(ExternalOutcome::MultipartCompleted { etag: strong })
             }
@@ -711,10 +816,17 @@ where
             _ => None,
         };
         if let Some(outcome) = settled {
+            let incarnation = if outcome_mutates_provider(&outcome) {
+                journal.advance_incarnation().await?
+            } else {
+                None
+            };
             journal
                 .write_receipt(&ExternalReceipt {
                     mutation: mutation.clone(),
                     outcome: outcome.clone(),
+                    attempt: pending_attempt,
+                    incarnation,
                 })
                 .await?;
             journal.clear_pending(mutation).await?;

@@ -21,7 +21,8 @@ impl Database {
             .backend
             .query_opt(
                 "SELECT t.owner_kind, t.owner_id, t.scope_key, t.permissions,
-                        t.expires_at, t.revoked_at, t.rotated_at, t.owner_incarnation
+                        t.expires_at, t.revoked_at, t.rotated_at, t.owner_incarnation,
+                        t.created_at
                  FROM tokens t
                  JOIN authorization_scopes a ON a.scope_key = t.scope_key
                  LEFT JOIN orgs o ON o.id = a.org_id
@@ -50,8 +51,23 @@ impl Database {
         let expires_at: Option<i64> = row.get(4)?;
         let revoked_at: Option<i64> = row.get(5)?;
         let rotated_at: Option<i64> = row.get(6)?;
+        let created_at: i64 = row.get(8)?;
         if let Some(exp) = expires_at
             && now >= exp
+        {
+            return Ok(None);
+        }
+        // LIFE-14 / LIFE-18: fail closed on pre-restore credentials while
+        // external revocation-log sync is pending, and refuse any token whose
+        // expiry falls at or before the monotonic revocation pruning horizon.
+        let restore_rev = self.restore_revocation_state().await?;
+        if restore_rev.sync_pending && restore_rev.floor_at.is_none_or(|floor| created_at <= floor)
+        {
+            return Ok(None);
+        }
+        if let Some(horizon) = restore_rev.horizon_at
+            && let Some(exp) = expires_at
+            && exp <= horizon
         {
             return Ok(None);
         }
@@ -185,6 +201,58 @@ impl Database {
         // decision: a failure here (e.g. a schema drift on the touch column)
         // must never turn a valid token into an authentication error. Log and
         // continue so the caller still receives the resolved `TokenAuth`.
+        if touch
+            && let Err(e) = self
+                .backend
+                .execute(
+                    "UPDATE tokens SET last_used_at = ?2 WHERE id = ?1",
+                    &vals![id, now],
+                )
+                .await
+        {
+            tracing::warn!(error = %e, token_id = %id, "failed to stamp token last_used_at");
+        }
+        let latest = unix_now();
+        if auth.expires_at.is_some_and(|expiry| latest >= expiry)
+            || rotated_at
+                .is_some_and(|rotated| latest.saturating_sub(rotated) >= ROTATION_GRACE_SECS)
+        {
+            return Ok(None);
+        }
+        Ok(Some(auth))
+    }
+
+    /// Loads live token authority filtered strictly against the owner's current
+    /// memberships at one exact `target_scope` (`IAM-3`).
+    ///
+    /// Unlike [`Self::live_token_auth_by_id`], which unions permissions across
+    /// the token's scope subtree for token-wide lifecycle checks (such as
+    /// refresh rotation), this evaluates `iam::allow` at `target_scope` alone
+    /// and verifies that `target_scope` lies within the token's bound scope.
+    pub(in crate::db) async fn live_token_auth_by_id_for_target(
+        &self,
+        id: &str,
+        target_scope: &str,
+        touch: bool,
+    ) -> Result<Option<TokenAuth>> {
+        let Some((mut auth, _token_context, rotated_at)) = self.live_token_stored_by_id(id).await?
+        else {
+            return Ok(None);
+        };
+        let Some(target_context) = self.authorization_context(target_scope).await? else {
+            return Ok(None);
+        };
+        if !target_context.is_covered_by(&auth.scope) {
+            return Ok(None);
+        }
+        let now = unix_now();
+        let grants = self.effective_scopes(auth.owner).await?;
+        auth.permissions.retain(|permission| {
+            aos_hub_model::domain::iam::allow(&grants, *permission, &target_context)
+        });
+        if auth.permissions.is_empty() {
+            return Ok(None);
+        }
         if touch
             && let Err(e) = self
                 .backend

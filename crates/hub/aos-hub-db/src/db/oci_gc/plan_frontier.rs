@@ -2,12 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::{MediaType, Sha256Digest};
 
 use super::plan_model::{
-    canonical_digest, oci_gc_grace_cutoff, EffectivePolicy, FrozenCandidate, FrozenRoot,
-    PlanBlocker,
+    EffectivePolicy, FrozenCandidate, FrozenRoot, PlanBlocker, canonical_digest,
+    oci_gc_grace_cutoff,
 };
 use super::{OCI_GC_MAX_CANDIDATES, OCI_GC_MAX_OBJECTS, OCI_GC_SCAN_PAGE_SIZE};
 use crate::db::Database;
@@ -130,6 +130,7 @@ impl Database {
     }
 
     /// Selects one bounded frontier whose members have no active inbound edge.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn collect_oci_gc_candidates(
         &self,
         registry_id: i64,
@@ -137,20 +138,29 @@ impl Database {
         now: i64,
         retire_registry: bool,
         live: &BTreeSet<String>,
+        newly_unreferenced: &BTreeSet<String>,
         blockers: &mut Vec<PlanBlocker>,
     ) -> Result<Vec<FrozenCandidate>> {
         let cutoff = oci_gc_grace_cutoff(policy, now, retire_registry)?;
         // Candidate eligibility is reported against the same cutoff the
         // frontier used, so a retiring run shows objects as eligible at once.
         let grace = now.saturating_sub(cutoff);
+        let include_inline_stamped = now <= cutoff && !newly_unreferenced.is_empty();
         const CANDIDATE_SCAN_PAGE: usize = 100;
         let mut candidates = Vec::new();
         let mut cursor: Option<String> = None;
         'pages: loop {
+            let unref_predicate = if include_inline_stamped {
+                "((stored_blob.unreferenced_since IS NOT NULL AND stored_blob.unreferenced_since <= ?2)
+                  OR stored_blob.unreferenced_since IS NULL)"
+            } else {
+                "(stored_blob.unreferenced_since IS NOT NULL AND stored_blob.unreferenced_since <= ?2)"
+            };
             let rows = self
                 .backend
                 .query(
-                    "SELECT stored_blob.digest, stored_blob.media_type,
+                    &format!(
+                        "SELECT stored_blob.digest, stored_blob.media_type,
                             stored_blob.byte_size, object.object_key,
                             object.id, object.resource_version,
                             stored_blob.unreferenced_since, object.content_hash, object.size
@@ -160,8 +170,7 @@ impl Database {
                      WHERE stored_blob.registry_id = ?1
                        AND stored_blob.lifecycle_state = 'active'
                        AND object.lifecycle_state = 'active'
-                       AND stored_blob.unreferenced_since IS NOT NULL
-                       AND stored_blob.unreferenced_since <= ?2
+                       AND {unref_predicate}
                        AND (CAST(?3 AS VARCHAR) IS NULL OR stored_blob.digest > ?3)
                        AND NOT EXISTS (SELECT 1 FROM oci_descriptor_edges inbound
                          JOIN oci_blobs source
@@ -178,7 +187,8 @@ impl Database {
                          WHERE inbound_manifest.registry_id = stored_blob.registry_id
                            AND (inbound_manifest.config_digest = stored_blob.digest
                              OR inbound_manifest.subject_digest = stored_blob.digest))
-                     ORDER BY stored_blob.digest LIMIT ?4",
+                     ORDER BY stored_blob.digest LIMIT ?4"
+                    ),
                     &vals![
                         registry_id,
                         cutoff,
@@ -193,6 +203,11 @@ impl Database {
             for row in &rows {
                 let digest = canonical_digest(row.get(0)?)?;
                 cursor = Some(digest.clone());
+                let unreferenced_since = match row.get::<Option<i64>>(6)? {
+                    Some(ts) => ts,
+                    None if include_inline_stamped && newly_unreferenced.contains(&digest) => now,
+                    None => continue,
+                };
                 if live.contains(&digest) {
                     continue;
                 }
@@ -251,7 +266,6 @@ impl Database {
                 }
                 let byte_size = u64::try_from(row.get::<i64>(2)?)
                     .context("persisted OCI candidate size is negative")?;
-                let unreferenced_since: i64 = row.get(6)?;
                 candidates.push(FrozenCandidate {
                     digest,
                     media_type: MediaType::parse(&row.get::<String>(1)?)?.as_str().into(),

@@ -27,24 +27,12 @@ filegroup(
     srcs = STATIC_ASSETS,
 )
 
-filegroup(
-    name = "observation_sources",
-    srcs = [
-        "src/connect.rs",
-        "src/connect/transport.rs",
-        "src/direct_upload.rs",
-        "src/service.rs",
-        "src/service/operations/registries/configuration_mutations.rs",
-        "src/service/operations/registries/configuration_reads.rs",
-    ],
-)
-
 cargo_build_script(
     name = "build_script",
     srcs = ["build.rs"],
     build_script_env = HUB_CONSOLE_BUILD_SCRIPT_ENV,
     crate_root = "build.rs",
-    data = HUB_CONSOLE_BUILD_SCRIPT_DATA,
+    data = HUB_CONSOLE_BUILD_SCRIPT_DATA + STATIC_ASSETS,
     edition = "2024",
     pkg_name = "aos-hub-service",
     tags = ["aos-license:apache-host"],
@@ -103,9 +91,49 @@ COMMON_DEPS = [
     ],
 })
 
+HYBRID_DEPS = [
+    ":build_script",
+    "//crates/artifacts/aos-oci-types:aos_oci_types",
+    "//crates/core/aos-core:aos_core",
+    "//crates/hub/aos-hub-db:aos_hub_db_hybrid",
+    "//crates/hub/aos-hub-model:aos_hub_model",
+    "//crates/modules/aos-module-docs:aos_module_docs",
+    "//crates/registry/aos-registry-format:aos_registry_format",
+] + aos_crates_deps([
+    "anyhow",
+    "axum",
+    "base64",
+    "futures-util",
+    "hex",
+    "hmac",
+    "md-5",
+    "serde",
+    "serde_json",
+    "sha2",
+    "thiserror",
+    "url",
+    "zeroize",
+])
+
+rust_library(
+    name = "aos_hub_service_hybrid",
+    crate_name = "aos_hub_service",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    proc_macro_deps = aos_crates_deps(["async-trait"]),
+    deps = HYBRID_DEPS,
+)
+
+EMBEDDED_ASSETS_FEATURES = select({
+    "@platforms//cpu:wasm32": [],
+    "//conditions:default": ["embedded-assets"],
+})
+
 rust_library(
     name = "aos_hub_service",
     crate_name = "aos_hub_service",
+    crate_features = ["full-service"] + EMBEDDED_ASSETS_FEATURES,
     srcs = glob(["src/**/*.rs"]),
     compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
@@ -120,7 +148,10 @@ rust_library(
 rust_library(
     name = "aos_hub_service_postgres",
     crate_name = "aos_hub_service",
-    crate_features = ["postgres"],
+    crate_features = [
+        "full-service",
+        "postgres",
+    ] + EMBEDDED_ASSETS_FEATURES,
     srcs = glob(["src/**/*.rs"]),
     compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
@@ -135,7 +166,11 @@ rust_library(
 rust_library(
     name = "aos_hub_service_do_e2e",
     crate_name = "aos_hub_service",
-    crate_features = ["do-e2e-test-support"],
+    crate_features = [
+        "full-service",
+        "do-e2e-test-support",
+        "embedded-assets",
+    ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
@@ -150,7 +185,10 @@ rust_library(
 rust_library(
     name = "aos_hub_service_query_timing",
     crate_name = "aos_hub_service",
-    crate_features = ["query-timing"],
+    crate_features = [
+        "full-service",
+        "query-timing",
+    ] + EMBEDDED_ASSETS_FEATURES,
     srcs = glob(["src/**/*.rs"]),
     compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
@@ -167,9 +205,11 @@ rust_library(
     testonly = True,
     crate_name = "aos_hub_service",
     crate_features = [
+        "full-service",
         "postgres",
         "mysql",
         "do-e2e-test-support",
+        "embedded-assets",
     ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = COMPILE_DATA,
@@ -186,7 +226,11 @@ rust_library(
     name = "aos_hub_service_test_fixtures",
     testonly = True,
     crate_name = "aos_hub_service",
-    crate_features = ["test-fixtures"],
+    crate_features = [
+        "full-service",
+        "test-fixtures",
+        "embedded-assets",
+    ],
     srcs = glob(["src/**/*.rs"]),
     compile_data = COMPILE_DATA,
     crate_root = "src/lib.rs",
@@ -207,7 +251,11 @@ rust_test(
     compile_data = STATIC_ASSETS + [
         "//api/proto:hub_protos",
     ],
-    crate_features = ["test-fixtures"],
+    crate_features = [
+        "full-service",
+        "test-fixtures",
+        "embedded-assets",
+    ],
     crate_root = "src/lib.rs",
     edition = "2024",
     env = {"PATH": TEST_TOOLS_PATH},

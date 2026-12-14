@@ -68,15 +68,13 @@ open Lean
 
 namespace Reference.Control
 
-open Reference.Coordination (outcomeJson stringsJson strings)
-
 namespace Webhook
 
 open Hub.Control.Webhook
 
 /-- The name of a refusal. -/
 def refusalName : Refusal → String
-  | .job why => Reference.Coordination.Job.refusalName why
+  | .job why => jobRefusalName why
   | .notWorkerStep => "notWorkerStep"
   | .webhookDeleted => "webhookDeleted"
   | .notGranted => "notGranted"
@@ -116,7 +114,7 @@ def phaseFields : Hub.Job.Phase String Unit → List (String × Json)
   | .retry after => [("state", "pending"), ("next_attempt_at", after)]
   | .succeeded _ => [("state", "delivered")]
   | .dead reason =>
-    [("state", "failed"), ("failure", Reference.Coordination.Job.deathName reason)]
+    [("state", "failed"), ("failure", jobDeathName reason)]
 
 /-- A delivery row as JSON. -/
 def rowJson (j : Row String String) : Json :=
@@ -180,7 +178,7 @@ def run (j : Json) : Except String Json := do
   let tmPost := parsePosting posting
   let mayPosts := (items posting "ask").map fun ask =>
     Json.bool (mayPost tmPost (nat ask "now") (nat ask "claimed" + tmPost.lease))
-  let tm := Reference.Coordination.Job.parseTiming j
+  let tm := parseJobTiming j
   let events ← (items j "steps").mapM parseStep
   let (outcomes, final) := trace tm State.initial events
   let posts := final.posts.reverse.map fun p =>

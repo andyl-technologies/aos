@@ -140,19 +140,20 @@ async fn refuses_unknown_legacy_before_admission(
     .await
     .unwrap();
     let now = current_time().unwrap() as i64;
-    db.begin_registry_publication_manifest_session(
-        publication,
-        registry,
-        &"8".repeat(64),
-        1,
-        "legacy-lease",
-        now,
-    )
-    .await
-    .unwrap();
+    let session = db
+        .begin_registry_publication_manifest_session(
+            publication,
+            registry,
+            &"8".repeat(64),
+            1,
+            "legacy-lease",
+            now,
+        )
+        .await
+        .unwrap();
     db.append_registry_publication_manifest_chunk(
         publication,
-        "legacy-lease",
+        &session.lease_token,
         0,
         &"a".repeat(64),
         &[RegistryPublicationManifestObject {
@@ -167,7 +168,7 @@ async fn refuses_unknown_legacy_before_admission(
     .unwrap();
     db.seal_registry_publication_manifest_session(
         publication,
-        "legacy-lease",
+        &session.lease_token,
         &[placement.id],
         now,
     )
@@ -213,11 +214,12 @@ async fn refuses_unknown_legacy_before_admission(
     .await;
     assert!(!refused.errors.is_empty());
     assert_eq!(discovery_calls.load(Ordering::SeqCst), before);
-    assert!(db
-        .direct_upload_session("deployment-1", &original)
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.direct_upload_session("deployment-1", &original)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(db.surface_object_usage(object.id).await.unwrap().is_none());
 }
 
@@ -702,17 +704,19 @@ async fn recovery_contract(postgres_url: Option<String>) {
         .await
         .unwrap()
         .unwrap();
-    assert!(service
-        .dispatch(
-            &claims,
-            &DirectLogicalRequestEnvelope {
-                context: expired_context,
-                request: authorize(&complete, DirectCompleteStep::Freeze),
-            },
-            current_time().unwrap() as i64
-        )
-        .await
-        .is_err());
+    assert!(
+        service
+            .dispatch(
+                &claims,
+                &DirectLogicalRequestEnvelope {
+                    context: expired_context,
+                    request: authorize(&complete, DirectCompleteStep::Freeze),
+                },
+                current_time().unwrap() as i64
+            )
+            .await
+            .is_err()
+    );
     let after_expired = db
         .direct_upload_session("deployment-1", &admission.session_id)
         .await
@@ -734,32 +738,38 @@ async fn recovery_contract(postgres_url: Option<String>) {
     )
     .await;
     assert!(!denied.errors.is_empty());
-    assert!(!dispatch(&service, &claims, &origin, promote.clone(), 15)
+    assert!(
+        !dispatch(&service, &claims, &origin, promote.clone(), 15)
+            .await
+            .errors
+            .is_empty()
+    );
+    positive.store(false, Ordering::SeqCst);
+    assert!(
+        !dispatch(
+            &service,
+            &claims,
+            &origin,
+            authorize(&complete, DirectCompleteStep::Freeze),
+            16
+        )
         .await
         .errors
-        .is_empty());
-    positive.store(false, Ordering::SeqCst);
-    assert!(!dispatch(
-        &service,
-        &claims,
-        &origin,
-        authorize(&complete, DirectCompleteStep::Freeze),
-        16
-    )
-    .await
-    .errors
-    .is_empty());
+        .is_empty()
+    );
     positive.store(true, Ordering::SeqCst);
-    assert!(dispatch(
-        &service,
-        &claims,
-        &origin,
-        authorize(&complete, DirectCompleteStep::Freeze),
-        17
-    )
-    .await
-    .errors
-    .is_empty());
+    assert!(
+        dispatch(
+            &service,
+            &claims,
+            &origin,
+            authorize(&complete, DirectCompleteStep::Freeze),
+            17
+        )
+        .await
+        .errors
+        .is_empty()
+    );
     let evidence = DirectCompletionEvidence {
         session_id: admission.session_id.clone(),
         logical_fingerprint: admission.logical_fingerprint.clone(),
@@ -806,10 +816,12 @@ async fn recovery_contract(postgres_url: Option<String>) {
         final_guard_refs: vec![DirectFinalGuardRef::from_record(&guard).unwrap()],
     };
     final_availability.store(false, Ordering::SeqCst);
-    assert!(!dispatch(&service, &claims, &origin, commit.clone(), 18)
-        .await
-        .errors
-        .is_empty());
+    assert!(
+        !dispatch(&service, &claims, &origin, commit.clone(), 18)
+            .await
+            .errors
+            .is_empty()
+    );
     final_availability.store(true, Ordering::SeqCst);
     let other = db
         .create_user("recovery-other-owner@example.test", None)
@@ -908,7 +920,9 @@ async fn recovery_contract(postgres_url: Option<String>) {
         // same exact original retry; a timeout itself proves neither outcome.
         assert!(matches!(
             observed.state,
-            DirectSessionState::StagedVerified | DirectSessionState::Committed
+            DirectSessionState::StagedVerified
+                | DirectSessionState::Promoting
+                | DirectSessionState::Committed
         ));
     }
     // Post-permit Commit settles cleanly even if the actor's IAM membership
@@ -934,10 +948,12 @@ async fn recovery_contract(postgres_url: Option<String>) {
         final_calls.load(Ordering::SeqCst),
     );
     positive.store(false, Ordering::SeqCst);
-    assert!(dispatch(&service, &claims, &origin, commit, 20)
-        .await
-        .errors
-        .is_empty());
+    assert!(
+        dispatch(&service, &claims, &origin, commit, 20)
+            .await
+            .errors
+            .is_empty()
+    );
     assert_eq!(
         (
             stage_calls.load(Ordering::SeqCst),

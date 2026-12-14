@@ -6,17 +6,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{ensure, Context, Result};
+use anyhow::{Context, Result, ensure};
 
-use super::{unix_now, Database};
-use crate::storage_authority::control::StorageAuthorityPublication;
-use crate::storage_authority::control::MAX_AUTHORITY_MEMBERS;
+use super::{Database, unix_now};
 use crate::storage_authority::ApproveStorageAuthorityAlias;
 use crate::storage_authority::AssociateStorageAuthorityBinding;
 use crate::storage_authority::PhysicalStorageAuthorityId;
 use crate::storage_authority::StorageAuthorityAdmissionState;
 use crate::storage_authority::StorageAuthorityHost;
 use crate::storage_authority::StorageAuthorityRemoteWatermark;
+use crate::storage_authority::control::MAX_AUTHORITY_MEMBERS;
+use crate::storage_authority::control::StorageAuthorityPublication;
 
 impl Database {
     /// Builds the current reviewed publication without reading credential secrets.
@@ -144,6 +144,36 @@ impl Database {
             "authority desired state changed while assembling publication"
         );
         Ok(publication)
+    }
+
+    /// Rechecks delivered facts, consumes the single-use watermark challenge
+    /// nonce (`AUTH-10`), and atomically acknowledges the exact desired head.
+    ///
+    /// # Errors
+    /// Returns an error if the watermark nonce is unknown, expired, already
+    /// consumed, or mismatched, if facts/desired state differ from the
+    /// publication, or if acknowledgement persistence fails.
+    pub async fn reconcile_storage_authority_publication_with_nonce(
+        &self,
+        publication: &StorageAuthorityPublication,
+        bound: &crate::storage_authority::control::NonceBoundStorageAuthorityWatermark,
+        nonces: &crate::storage_authority::control::WatermarkNonceTracker,
+        namespace: &str,
+        executor: &str,
+        now: i64,
+    ) -> Result<()> {
+        nonces.consume(
+            bound,
+            crate::storage_authority::control::WatermarkChallengePurpose::Acknowledge,
+            now,
+        )?;
+        self.reconcile_storage_authority_publication(
+            publication,
+            &bound.watermark,
+            namespace,
+            executor,
+        )
+        .await
     }
 
     /// Rechecks delivered facts and atomically acknowledges the exact desired head.

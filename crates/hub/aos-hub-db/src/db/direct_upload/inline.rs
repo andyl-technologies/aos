@@ -192,6 +192,7 @@ impl DirectInlineObjectRecord {
             stage_evidence: None,
             completion_evidence: None,
             final_guards: Vec::new(),
+            promotion_deadline: None,
         }
     }
 

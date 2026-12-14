@@ -420,4 +420,68 @@ mod multipart_tests {
             server.abort();
         }
     }
+
+    #[tokio::test]
+    async fn local_fs_write_conditional_enforces_if_absent_and_if_match() {
+        use core_sw::{ConditionalWriteOutcome, ConditionalWritePrecondition, SurfaceWrite as _};
+
+        let dir = tempfile::tempdir().unwrap();
+        let writer = LocalFsWrite::new(dir.path().to_path_buf());
+        let fetcher = crate::fetch::LocalFsFetch::new(dir.path());
+        assert!(writer.supports_conditional_write());
+
+        // PUB-P6: `IfAbsent` creates a new pointer and refuses a second creator.
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/v1\n",
+                    &ConditionalWritePrecondition::IfAbsent,
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::Written
+        );
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/stale\n",
+                    &ConditionalWritePrecondition::IfAbsent,
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::PreconditionFailed
+        );
+
+        // `IfMatch` succeeds with the current ETag and fails once a newer
+        // writer advances the file.
+        let etag_v1 = fetcher.strong_version("HEAD").await.unwrap().unwrap();
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/v2\n",
+                    &ConditionalWritePrecondition::IfMatch(etag_v1.clone()),
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::Written
+        );
+        assert_eq!(
+            writer
+                .write_conditional(
+                    "HEAD",
+                    b"ref: refs/heads/clobber\n",
+                    &ConditionalWritePrecondition::IfMatch(etag_v1),
+                )
+                .await
+                .unwrap(),
+            ConditionalWriteOutcome::PreconditionFailed
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("HEAD")).unwrap(),
+            b"ref: refs/heads/v2\n"
+        );
+    }
 }

@@ -4,11 +4,10 @@
 //! presence row. It never searches for an observationally equal receipt or
 //! initializes a live database, backfills originals or grants restored effects.
 
-use aos_hub_db::db::validate_direct_presence_provenance;
 use aos_hub_db::db::DirectPresenceProvenance;
 use aos_hub_db::db::DirectSqlOwner;
 use aos_hub_db::db::DirectUploadSessionRecord;
-use aos_hub_db::direct_upload::encode_direct_control;
+use aos_hub_db::db::validate_direct_presence_provenance;
 use aos_hub_db::direct_upload::DirectCompleteRequest;
 use aos_hub_db::direct_upload::DirectCompletionEvidence;
 use aos_hub_db::direct_upload::DirectDependencyPhase;
@@ -19,8 +18,9 @@ use aos_hub_db::direct_upload::DirectSessionState;
 use aos_hub_db::direct_upload::DirectUploadAdmission;
 use aos_hub_db::direct_upload::DirectVerifiedStageEvidence;
 use aos_hub_db::direct_upload::WireInteger;
+use aos_hub_db::direct_upload::encode_direct_control;
 use rusqlite::Connection;
-use serde::{de::DeserializeOwned, Serialize};
+use serde::{Serialize, de::DeserializeOwned};
 
 use super::{Failure, MemoryReplay, ScratchResult};
 
@@ -192,6 +192,7 @@ fn retained_record(
         stage_evidence: Some(stage),
         completion_evidence: Some(evidence),
         final_guards,
+        promotion_deadline: None,
     })
 }
 

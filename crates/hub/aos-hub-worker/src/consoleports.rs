@@ -31,36 +31,55 @@
 //! Worker's key *sourcing* (a Wrangler secret) is platform-specific.
 
 use anyhow::{Context, Result, bail};
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::Database;
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::RegistryRecord;
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::SurfacePlacementRecord;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::auth::seal::AesGcmSealer;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::auth::seal::SecretSealer;
 use aos_hub_model::auth::seal::parse_key;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::secret_version::SecretVersionResolver;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::secret_version::verify_secret_fingerprint;
 use aos_hub_model::url_guard;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::auth::magic::Mailer;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::email::EmailContent;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::fetch::SurfaceProvider as _;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::reindex::Reindexer;
 use aos_hub_service::s3surface::Method as S3Method;
 use aos_hub_service::s3surface::S3Surface;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::web::console::ports::HttpClient;
+#[cfg(feature = "worker-only")]
 use async_trait::async_trait;
 use base64::Engine as _;
 use futures_util::StreamExt;
 use rand::Rng as _;
+#[cfg(feature = "worker-only")]
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
-use wasm_bindgen::{JsCast, JsValue};
-use worker::{Bucket, Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
+#[cfg(feature = "worker-only")]
+use wasm_bindgen::JsCast;
+use wasm_bindgen::JsValue;
+#[cfg(feature = "worker-only")]
+use worker::Bucket;
+use worker::{Fetch, Headers, Method, Request, RequestInit, RequestRedirect};
 
 /// Maximum response-body size for an OIDC outbound call: 1 MiB.
 ///
 /// A token-endpoint response and a JWKS document are KB-scale by nature, so a
 /// 1 MiB cap leaves ample headroom while bounding a hostile IdP endpoint, matching
 /// the native hub's `MAX_OIDC_BODY_BYTES`.
+#[cfg(feature = "worker-only")]
 const MAX_OIDC_BODY_BYTES: usize = 1024 * 1024;
 
 /// Per-request timeout for an outbound Worker webhook delivery `POST`.
@@ -99,11 +118,13 @@ async fn fetch_with_timeout(
 }
 
 /// Worker storage-credential probe adapter over the selected egress transport.
+#[cfg(feature = "worker-only")]
 pub struct WorkerStorageCredentialProbeProvider {
     egress: Arc<WorkerEgressClient>,
     secrets: Arc<dyn SecretVersionResolver>,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerStorageCredentialProbeProvider {
     /// Creates a Worker probe adapter with controller-owned secret resolution.
     #[must_use]
@@ -112,6 +133,7 @@ impl WorkerStorageCredentialProbeProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl aos_hub_service::topology_probe::StorageCredentialProbeProvider
     for WorkerStorageCredentialProbeProvider
@@ -519,6 +541,7 @@ mod capped_response_tests {
 ///
 /// Returns an error only if [`AesGcmSealer::new`] rejects the derived key, which
 /// cannot happen here (both paths yield exactly 32 bytes).
+#[cfg(feature = "worker-only")]
 pub fn sealer_from_secret(secret: &str) -> Result<Arc<dyn SecretSealer>> {
     let key =
         parse_key(secret.as_bytes()).unwrap_or_else(|_| Sha256::digest(secret.as_bytes()).to_vec());
@@ -550,6 +573,7 @@ pub fn sealer_from_secret(secret: &str) -> Result<Arc<dyn SecretSealer>> {
 /// 3. **Log** — else it emits the subject + recipient via [`worker::console_log!`]
 ///    (the dev/unconfigured path), so a magic-link login still works from the
 ///    Worker's tail logs.
+#[cfg(feature = "worker-only")]
 pub struct WorkerMailer {
     /// The Cloudflare Email Service binding (`EMAIL`), as the raw JS object
     /// exposing a `send` method; `None` when the binding is absent.
@@ -565,6 +589,7 @@ pub struct WorkerMailer {
     egress: Arc<WorkerEgressClient>,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerMailer {
     /// Build a mailer from the Email Service binding, sender address, relay
     /// endpoint, and optional bearer token.
@@ -670,6 +695,7 @@ impl WorkerMailer {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl Mailer for WorkerMailer {
     async fn send_email(&self, to: &str, content: &EmailContent) -> Result<()> {
@@ -704,12 +730,14 @@ impl Mailer for WorkerMailer {
 /// Worker-direct mode relies on Cloudflare's mediated outbound network. The
 /// optional native router adds connect-time DNS pinning and signed peer evidence
 /// where an installation needs that stronger boundary.
+#[cfg(feature = "worker-only")]
 #[derive(Debug, Clone)]
 pub struct WorkerHttpClient {
     egress: Arc<WorkerEgressClient>,
 }
 
 /// Authenticated Cloudflare control-plane client exposed by Worker egress.
+#[cfg(feature = "worker-only")]
 #[derive(Debug, Clone)]
 pub struct WorkerCloudflareControlPlaneClient {
     egress: Arc<WorkerEgressClient>,
@@ -825,6 +853,8 @@ impl WorkerEgressClient {
         event: &str,
         signature: &str,
         delivery_id: &str,
+        timestamp: &str,
+        signature_v1: &str,
     ) -> Result<worker::Response> {
         self.send_with_webhook(
             target,
@@ -834,7 +864,7 @@ impl WorkerEgressClient {
             None,
             None,
             None,
-            Some((event, signature, delivery_id)),
+            Some((event, signature, delivery_id, timestamp, signature_v1)),
             Some(WEBHOOK_POST_TIMEOUT_SECS),
         )
         .await
@@ -894,7 +924,7 @@ impl WorkerEgressClient {
         range: Option<&str>,
         if_match: Option<&str>,
         authorization: Option<&str>,
-        webhook: Option<(&str, &str, &str)>,
+        webhook: Option<(&str, &str, &str, &str, &str)>,
         timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         url_guard::is_safe_remote_url(target)?;
@@ -949,7 +979,7 @@ impl WorkerEgressClient {
         if_match: Option<&str>,
         if_none_match: Option<&str>,
         authorization: Option<&str>,
-        webhook: Option<(&str, &str, &str)>,
+        webhook: Option<(&str, &str, &str, &str, &str)>,
         timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         let request_method = match method {
@@ -972,6 +1002,8 @@ impl WorkerEgressClient {
             ("x-aos-event", webhook.map(|value| value.0)),
             ("x-aos-signature", webhook.map(|value| value.1)),
             ("x-aos-delivery-id", webhook.map(|value| value.2)),
+            ("x-aos-timestamp", webhook.map(|value| value.3)),
+            ("x-aos-signature-v1", webhook.map(|value| value.4)),
         ] {
             if let Some(value) = value {
                 headers.set(name, value)?;
@@ -1041,7 +1073,7 @@ impl WorkerEgressClient {
         range: Option<&str>,
         if_match: Option<&str>,
         authorization: Option<&str>,
-        webhook: Option<(&str, &str, &str)>,
+        webhook: Option<(&str, &str, &str, &str, &str)>,
         timeout_secs: Option<u64>,
     ) -> Result<worker::Response> {
         let body = body.unwrap_or_default();
@@ -1063,6 +1095,8 @@ impl WorkerEgressClient {
             webhook_event: webhook.map(|value| value.0),
             webhook_signature: webhook.map(|value| value.1),
             webhook_delivery_id: webhook.map(|value| value.2),
+            webhook_timestamp: webhook.map(|value| value.3),
+            webhook_signature_v1: webhook.map(|value| value.4),
         };
         let signature = aos_hub_service::egress_protocol::sign_request(key, &evidence)?;
         let headers = Headers::new();
@@ -1097,6 +1131,14 @@ impl WorkerEgressClient {
             (
                 "x-aos-egress-upstream-webhook-delivery-id",
                 webhook.map(|value| value.2),
+            ),
+            (
+                "x-aos-egress-upstream-webhook-timestamp",
+                webhook.map(|value| value.3),
+            ),
+            (
+                "x-aos-egress-upstream-webhook-signature-v1",
+                webhook.map(|value| value.4),
             ),
         ] {
             if let Some(value) = value {
@@ -1282,6 +1324,8 @@ pub async fn e2e_assert_direct_egress() -> Result<()> {
             "release.published",
             "sha256=e2e",
             "delivery-e2e",
+            "1700000000",
+            "v1=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
         )
         .await?;
     anyhow::ensure!(
@@ -1303,6 +1347,7 @@ fn require_fresh_gateway_timestamp(timestamp: i64, now: i64) -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerCloudflareControlPlaneClient {
     /// Creates the client over the selected Worker egress transport.
     #[must_use]
@@ -1311,6 +1356,7 @@ impl WorkerCloudflareControlPlaneClient {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl aos_hub_service::topology_probe::CloudflareControlPlaneClient
     for WorkerCloudflareControlPlaneClient
@@ -1347,6 +1393,7 @@ impl aos_hub_service::topology_probe::CloudflareControlPlaneClient
     }
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerHttpClient {
     /// Creates a fail-closed client over the selected egress transport.
     #[must_use]
@@ -1419,6 +1466,7 @@ impl WorkerHttpClient {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl HttpClient for WorkerHttpClient {
     async fn post_form(&self, url: &str, form: &[(String, String)]) -> Result<Vec<u8>> {
@@ -1473,6 +1521,7 @@ impl HttpClient for WorkerHttpClient {
 /// The `*/15` Cron remains the **backstop** — it still re-walks every public
 /// registry, catching surface changes that did not flow through a hub publish
 /// (mirror syncs, `stale`/`failed` retries) and running cache GC.
+#[cfg(feature = "worker-only")]
 pub struct WorkerReindexer {
     bucket: Bucket,
     db: Arc<Database>,
@@ -1481,6 +1530,7 @@ pub struct WorkerReindexer {
     placement: SurfacePlacementRecord,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerReindexer {
     /// Build a reindexer over the hub R2 bucket, the shared HubDb [`Database`], and
     /// the [`SecretVersionResolver`] used to resolve a registry's external storage
@@ -1514,6 +1564,22 @@ impl WorkerReindexer {
         &self,
         registry: &RegistryRecord,
     ) -> Result<aos_hub_service::indexer::IndexOutcome> {
+        self.index_with_build_owner(registry, None).await
+    }
+
+    /// Indexes the captured placement under an active
+    /// `registry_index_build_heads` lease (`PUB-I1`) while preserving deferred
+    /// outcomes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when placement resolution, verification, build-owner
+    /// fencing, or persistence fails.
+    pub(crate) async fn index_with_build_owner(
+        &self,
+        registry: &RegistryRecord,
+        build_owner: Option<(&str, &str)>,
+    ) -> Result<aos_hub_service::indexer::IndexOutcome> {
         // Resolve the exact placement captured before the generation claim —
         // the hub R2 bucket by prefix, or its external S3/R2 binding — then run
         // the shared single-registry index.
@@ -1524,16 +1590,18 @@ impl WorkerReindexer {
             Arc::clone(&self.egress),
         );
         let fetch = provider.placement_fetcher(&self.placement).await?;
-        aos_hub_service::indexer::index_and_record_from_placement(
+        aos_hub_service::indexer::index_and_record_with_build_owner(
             &self.db,
             fetch.as_ref(),
             registry,
             Some(self.placement.id),
+            build_owner,
         )
         .await
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl Reindexer for WorkerReindexer {
     async fn reindex(&self, registry: &RegistryRecord) -> Result<Option<String>> {

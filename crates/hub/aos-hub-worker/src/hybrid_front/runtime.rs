@@ -2,7 +2,6 @@
 
 use std::cell::RefCell;
 
-use aos_hub_service::kv::KvStore as _;
 use http::{HeaderMap, HeaderName, HeaderValue, Method};
 use sha2::{Digest as _, Sha256};
 use worker::{Cache, Env, Request, Response, ResponseBody, Result};
@@ -11,12 +10,52 @@ use super::policy::{MAX_CACHE_AGE_SECS, MAX_CACHE_BODY_BYTES};
 use super::{FrontTransport, OriginShield, Refusal, ShieldLimits};
 
 const CACHE_EXPIRY_HEADER: &str = "x-aos-front-cache-expires";
+const KV_SESSIONS: &str = "SESSIONS";
+const BROWSE_INSTANCE_REVISION_KEY: &str = "__aos_browse_rev:instance";
 
-thread_local! {
-    static ORIGIN_SHIELD: RefCell<OriginShield> = RefCell::new(OriginShield::new(ShieldLimits::default()));
+fn browse_registry_revision_key(slug: &str) -> String {
+    format!("__aos_browse_rev:registry:{slug}")
 }
 
-pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> Result<Response> {
+async fn read_kv_revision(env: &Env, key: &str) -> Option<String> {
+    let kv = env.kv(KV_SESSIONS).ok()?;
+    kv.get(key)
+        .text()
+        .await
+        .ok()
+        .flatten()
+        .filter(|value| !value.is_empty())
+}
+
+thread_local! {
+    static ORIGIN_SHIELD: RefCell<Option<(usize, OriginShield)>> = const { RefCell::new(None) };
+}
+
+fn origin_shield(env: &Env) -> OriginShield {
+    let configured_active = env
+        .var("HUB_ORIGIN_SHIELD_MAX_ACTIVE")
+        .ok()
+        .and_then(|value| value.to_string().trim().parse::<usize>().ok());
+    let limits = ShieldLimits::from_max_active(configured_active);
+    ORIGIN_SHIELD.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        match slot.as_ref() {
+            Some((active, shield)) if *active == limits.active => shield.clone(),
+            _ => {
+                let shield = OriginShield::new(limits);
+                *slot = Some((limits.active, shield.clone()));
+                shield
+            }
+        }
+    })
+}
+
+pub(crate) async fn proxy(
+    request: Request,
+    env: &Env,
+    context: Option<&worker::Context>,
+    phase: Option<&str>,
+) -> Result<Response> {
     let url = request.url()?;
     let method = Method::from_bytes(request.method().as_ref().as_bytes())
         .map_err(|error| worker::Error::RustError(error.to_string()))?;
@@ -56,10 +95,11 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
         .get("cf-connecting-ip")?
         .unwrap_or_else(|| "0.0.0.0".to_owned());
     let client = hex::encode(Sha256::digest(client_ip.as_bytes()));
-    let shield = ORIGIN_SHIELD.with(|shield| shield.borrow().clone());
+    let shield = origin_shield(env);
     let mut transport = WorkerFront {
         request: Some(request),
         env,
+        context,
         phase,
     };
     let mut response = super::dispatch(
@@ -78,19 +118,18 @@ pub(crate) async fn proxy(request: Request, env: &Env, phase: Option<&str>) -> R
     response = response.with_headers(cleaned_headers);
     if invalidates_browse
         && (200..300).contains(&response.status_code())
-        && let Ok(kv_binding) = env.kv(crate::handlers::bindings::KV_SESSIONS)
+        && let Ok(kv_binding) = env.kv(KV_SESSIONS)
     {
-        let kv = crate::workerkv::WorkerKv::new(kv_binding);
         let next_rev = uuid::Uuid::new_v4().simple().to_string();
-        if let Err(error) = kv
-            .put(
-                crate::entry::BROWSE_INSTANCE_REVISION_KEY,
-                next_rev.as_bytes(),
-                None,
-            )
-            .await
-        {
-            worker::console_error!("hybrid_front_browse_revision_bump_failed: {error:#}");
+        match kv_binding.put(BROWSE_INSTANCE_REVISION_KEY, next_rev) {
+            Ok(builder) => {
+                if let Err(error) = builder.execute().await {
+                    worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
+                }
+            }
+            Err(error) => {
+                worker::console_error!("hybrid_front_browse_revision_bump_failed: {error}");
+            }
         }
     }
     Ok(response)
@@ -111,13 +150,11 @@ async fn read_trusted_browse_revision(
     ) else {
         return (None, None);
     };
-    let visibility =
-        crate::entry::read_kv_revision(env, crate::entry::BROWSE_INSTANCE_REVISION_KEY).await;
+    let visibility = read_kv_revision(env, BROWSE_INSTANCE_REVISION_KEY).await;
     let publication = match route {
         crate::requestshard::AnonymousBrowseRoute::Instance => None,
         crate::requestshard::AnonymousBrowseRoute::Registry(slug) => {
-            crate::entry::read_kv_revision(env, &crate::entry::browse_registry_revision_key(slug))
-                .await
+            read_kv_revision(env, &browse_registry_revision_key(slug)).await
         }
     };
     (publication, visibility)
@@ -126,6 +163,7 @@ async fn read_trusted_browse_revision(
 struct WorkerFront<'a> {
     request: Option<Request>,
     env: &'a Env,
+    context: Option<&'a worker::Context>,
     phase: Option<&'a str>,
 }
 
@@ -142,11 +180,11 @@ impl FrontTransport for WorkerFront<'_> {
         let request = self.request.take().ok_or_else(|| {
             worker::Error::RustError("hybrid origin request was already dispatched".into())
         })?;
-        crate::hybrid::proxy_origin(request, self.env, self.phase).await
+        crate::hybrid::proxy_origin(request, self.env, self.context, self.phase).await
     }
 
     async fn store(&mut self, key: &str, response: &mut Response) -> Result<()> {
-        store_response(key, response).await
+        store_response(key, response, self.context).await
     }
 
     fn refused(&self, refusal: Refusal) -> Result<Response> {
@@ -193,30 +231,39 @@ async fn read_cache(key: &str) -> Result<Option<Response>> {
         return Ok(None);
     }
     let status = response.status_code();
-    let Some(body) = crate::hybrid::read_bounded_response(response, MAX_CACHE_BODY_BYTES).await?
+    // Validate the cached representation's size from Content-Length so hits
+    // stream straight from the Cache API without buffering into Wasm memory.
+    let Some(content_length) = headers
+        .get("content-length")?
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|length| *length <= MAX_CACHE_BODY_BYTES)
     else {
         return Ok(None);
     };
-    if super::response_age(status, &header_map(&headers)?, body.len()).is_none() {
+    if super::response_age(status, &header_map(&headers)?, content_length).is_none() {
         return Ok(None);
     }
     headers.delete(CACHE_EXPIRY_HEADER)?;
     headers.set("x-aos-front-cache", "hit")?;
-    Ok(Some(
-        Response::from_bytes(body)?
-            .with_status(status)
-            .with_headers(headers),
-    ))
+    Ok(Some(response.with_headers(headers)))
 }
 
-pub(crate) async fn store_response(key: &str, response: &mut Response) -> Result<()> {
-    if let Err(error) = write_cache(key, response).await {
+pub(crate) async fn store_response(
+    key: &str,
+    response: &mut Response,
+    context: Option<&worker::Context>,
+) -> Result<()> {
+    if let Err(error) = write_cache(key, response, context).await {
         worker::console_error!("hybrid_public_cache_write_failed: {error}");
     }
     Ok(())
 }
 
-async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
+async fn write_cache(
+    key: &str,
+    response: &mut Response,
+    context: Option<&worker::Context>,
+) -> Result<()> {
     let body_size = match response.body() {
         ResponseBody::Empty => 0,
         ResponseBody::Body(bytes) => bytes.len(),
@@ -233,10 +280,14 @@ async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
     let Some(store_key) = super::cache_store_key(key, &response_headers) else {
         return Ok(());
     };
+    let store_key = store_key.to_owned();
     let cached = response.cloned()?;
     let headers = cached.headers().clone();
     headers.delete(super::PUBLICATION_REVISION_HEADER)?;
     headers.delete(super::VISIBILITY_REVISION_HEADER)?;
+    if headers.get("content-length")?.is_none() {
+        headers.set("content-length", &body_size.to_string())?;
+    }
     headers.set(
         CACHE_EXPIRY_HEADER,
         &aos_hub_model::clock::now_unix_secs()
@@ -244,8 +295,16 @@ async fn write_cache(key: &str, response: &mut Response) -> Result<()> {
             .to_string(),
     )?;
     let cached = cached.with_headers(headers);
-    if let Err(error) = Cache::default().put(store_key, cached).await {
-        worker::console_error!("hybrid_public_cache_write_failed: {error}");
+    let put_future = async move {
+        if let Err(error) = Cache::default().put(&store_key, cached).await {
+            worker::console_error!("hybrid_public_cache_write_failed: {error}");
+        }
+    };
+    if let Some(context) = context {
+        // Schedule Cache API writes off the response critical path.
+        context.wait_until(put_future);
+    } else {
+        put_future.await;
     }
     Ok(())
 }

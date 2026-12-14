@@ -354,6 +354,107 @@ impl Database {
             .collect()
     }
 
+    /// Returns the dialect-appropriate SQL expression extracting
+    /// `$.original.expires_at` as an integer from `native_direct_uploads.state_json`.
+    fn native_direct_upload_expires_at_sql(&self) -> &'static str {
+        match self.backend.dialect() {
+            crate::dialect::Dialect::Sqlite => {
+                "CAST(json_extract(state_json, '$.original.expires_at') AS INTEGER)"
+            }
+            crate::dialect::Dialect::Postgres => {
+                "CASE WHEN jsonb_typeof(state_json::jsonb->'original') = 'object' \
+                      AND (state_json::jsonb->'original'->>'expires_at') ~ '^-?[0-9]+$' \
+                 THEN (state_json::jsonb->'original'->>'expires_at')::bigint \
+                 ELSE NULL END"
+            }
+            crate::dialect::Dialect::Mysql => {
+                "CAST(JSON_UNQUOTE(JSON_EXTRACT(state_json, '$.original.expires_at')) AS SIGNED)"
+            }
+        }
+    }
+
+    /// Lists one bounded, expiry-ordered page of reap-eligible non-terminal
+    /// `native_direct_uploads` rows with `expires_at <= pass_horizon` after
+    /// `(after_expires_at, after_session_id)`.
+    ///
+    /// Orders strictly by `(expires_at ASC, session_id ASC)` so long-lived
+    /// uploads with earlier primary keys can never starve due expired uploads,
+    /// and freezes the candidate set to the current pass's `pass_horizon`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid pass horizon or page limit (`1..=256`),
+    /// database failure, or malformed persisted progress.
+    pub async fn list_expired_native_direct_uploads(
+        &self,
+        pass_horizon: i64,
+        after_expires_at: i64,
+        after_session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<NativeDirectUploadRecord>> {
+        ensure!(
+            pass_horizon > 0 && (1..=super::MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "Native direct upload expiry page bounds are invalid"
+        );
+        let expires_expr = self.native_direct_upload_expires_at_sql();
+        self.backend
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM native_direct_uploads \
+                     WHERE state NOT IN ('committed', 'aborted', 'blocked_unknown') \
+                       AND ({expires_expr}) IS NOT NULL \
+                       AND ({expires_expr}) <= ?1 \
+                       AND (({expires_expr}) > ?2 OR (({expires_expr}) = ?2 AND session_id > ?3)) \
+                     ORDER BY ({expires_expr}) ASC, session_id ASC \
+                     LIMIT ?4"
+                ),
+                &vals![
+                    pass_horizon,
+                    after_expires_at,
+                    after_session_id,
+                    i64::from(limit)
+                ],
+            )
+            .await?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
+    /// Lists one bounded, cursor-ordered page of `blocked_unknown`
+    /// `native_direct_uploads` rows after `after_session_id` for background
+    /// read-back settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid page limit (`1..=256`), database
+    /// failure, or malformed persisted progress.
+    pub async fn list_blocked_unknown_native_direct_uploads(
+        &self,
+        after_session_id: &str,
+        limit: u32,
+    ) -> Result<Vec<NativeDirectUploadRecord>> {
+        ensure!(
+            (1..=super::MAX_DIRECT_UPLOAD_REAP_PAGE).contains(&limit),
+            "Native direct upload blocked_unknown page limit must be between 1 and 256"
+        );
+        self.backend
+            .query(
+                &format!(
+                    "SELECT {COLUMNS} FROM native_direct_uploads \
+                     WHERE state = 'blocked_unknown' \
+                       AND session_id > ?1 \
+                     ORDER BY session_id ASC \
+                     LIMIT ?2"
+                ),
+                &vals![after_session_id, i64::from(limit)],
+            )
+            .await?
+            .iter()
+            .map(decode)
+            .collect()
+    }
+
     /// Atomically fences one expired non-terminal `native_direct_uploads` row
     /// into `'aborting'` and increments `resource_version` before any external
     /// provider cleanup hook executes.
@@ -375,6 +476,49 @@ impl Database {
     pub async fn claim_expired_native_direct_upload_for_abort(
         &self,
         record: &NativeDirectUploadRecord,
+    ) -> Result<Option<NativeDirectUploadRecord>> {
+        self.claim_expired_native_direct_upload_for_abort_inner(record, None)
+            .await
+    }
+
+    /// Atomically fences one expired non-terminal `native_direct_uploads` row
+    /// into `'aborting'`, acquires a durable owner-fenced claim lease
+    /// (`reaper_owner`, `reaper_lease_expires_at`), and increments
+    /// `resource_version` before external cleanup executes.
+    ///
+    /// A sibling reaper cannot steal the row while another owner's lease is
+    /// active (`reaper_lease_expires_at > now`); once the lease expires, a
+    /// healthy reaper can reclaim it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, invalid lease owner/duration,
+    /// malformed journal JSON, or an unrecoverable database failure.
+    pub async fn claim_expired_native_direct_upload_for_abort_leased(
+        &self,
+        record: &NativeDirectUploadRecord,
+        now: i64,
+        owner: &str,
+        lease_seconds: i64,
+    ) -> Result<Option<NativeDirectUploadRecord>> {
+        ensure!(
+            now > 0 && !owner.is_empty() && owner.len() <= 128 && lease_seconds > 0,
+            "Native direct upload reaper lease parameters are invalid"
+        );
+        let lease_expires_at = now
+            .checked_add(lease_seconds)
+            .context("Native direct upload reaper lease expiry overflowed")?;
+        self.claim_expired_native_direct_upload_for_abort_inner(
+            record,
+            Some((now, owner, lease_expires_at)),
+        )
+        .await
+    }
+
+    async fn claim_expired_native_direct_upload_for_abort_inner(
+        &self,
+        record: &NativeDirectUploadRecord,
+        lease: Option<(i64, &str, i64)>,
     ) -> Result<Option<NativeDirectUploadRecord>> {
         record.validate()?;
         ensure!(
@@ -405,21 +549,49 @@ impl Database {
             "Native direct upload claimed abort progress exceeds bound"
         );
 
-        let statements = [Statement::new(
-            "UPDATE native_direct_uploads
-             SET state = 'aborting', state_json = ?4, resource_version = ?5
-             WHERE deployment_id = ?1 AND session_id = ?2
-               AND resource_version = ?3
-               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
-            vals![
-                &record.deployment_id,
-                &record.session_id,
-                record.resource_version,
-                &next_state_json,
-                next_version
-            ],
-        )
-        .expecting(1)];
+        let statements = match lease {
+            Some((now, owner, lease_expires_at)) => [Statement::new(
+                "UPDATE native_direct_uploads
+                 SET state = 'aborting',
+                     state_json = ?4,
+                     resource_version = ?5,
+                     reaper_owner = ?7,
+                     reaper_lease_expires_at = ?8
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                   AND (reaper_lease_expires_at IS NULL
+                        OR reaper_lease_expires_at <= ?6
+                        OR reaper_owner = ?7)",
+                vals![
+                    &record.deployment_id,
+                    &record.session_id,
+                    record.resource_version,
+                    &next_state_json,
+                    next_version,
+                    now,
+                    owner,
+                    lease_expires_at
+                ],
+            )
+            .expecting(1)],
+            None => [Statement::new(
+                "UPDATE native_direct_uploads
+                 SET state = 'aborting', state_json = ?4, resource_version = ?5
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                   AND reaper_lease_expires_at IS NULL",
+                vals![
+                    &record.deployment_id,
+                    &record.session_id,
+                    record.resource_version,
+                    &next_state_json,
+                    next_version
+                ],
+            )
+            .expecting(1)],
+        };
 
         match self.backend.checked_batch(&statements).await {
             Ok(()) => {
@@ -430,21 +602,44 @@ impl Database {
                 Ok(Some(claimed))
             }
             Err(error) => {
-                let still_same = self
-                    .backend
-                    .query_opt(
-                        "SELECT 1 FROM native_direct_uploads
-                         WHERE deployment_id = ?1 AND session_id = ?2
-                           AND resource_version = ?3
-                           AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
-                        &vals![
-                            &record.deployment_id,
-                            &record.session_id,
-                            record.resource_version
-                        ],
-                    )
-                    .await?
-                    .is_some();
+                let still_same = match lease {
+                    Some((now, owner, _)) => self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM native_direct_uploads
+                             WHERE deployment_id = ?1 AND session_id = ?2
+                               AND resource_version = ?3
+                               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                               AND (reaper_lease_expires_at IS NULL
+                                    OR reaper_lease_expires_at <= ?4
+                                    OR reaper_owner = ?5)",
+                            &vals![
+                                &record.deployment_id,
+                                &record.session_id,
+                                record.resource_version,
+                                now,
+                                owner
+                            ],
+                        )
+                        .await?
+                        .is_some(),
+                    None => self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM native_direct_uploads
+                             WHERE deployment_id = ?1 AND session_id = ?2
+                               AND resource_version = ?3
+                               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                               AND reaper_lease_expires_at IS NULL",
+                            &vals![
+                                &record.deployment_id,
+                                &record.session_id,
+                                record.resource_version
+                            ],
+                        )
+                        .await?
+                        .is_some(),
+                };
                 if still_same {
                     Err(error).context("claiming expired Native direct upload for abort")
                 } else {
@@ -476,8 +671,35 @@ impl Database {
         cache_ticket_id: Option<&str>,
         now: i64,
     ) -> Result<bool> {
+        self.reap_expired_native_direct_upload_leased(record, cache_ticket_id, now, None)
+            .await
+    }
+
+    /// Atomically transitions one expired non-terminal `native_direct_uploads`
+    /// row to `aborted`, enforcing `expected_owner`'s durable lease when
+    /// supplied and clearing `reaper_owner` / `reaper_lease_expires_at` upon
+    /// terminal settlement.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid inputs, invalid owner, malformed journal
+    /// JSON, or an unrecoverable database failure when the row remains
+    /// non-terminal and owned by `expected_owner`.
+    pub async fn reap_expired_native_direct_upload_leased(
+        &self,
+        record: &NativeDirectUploadRecord,
+        cache_ticket_id: Option<&str>,
+        now: i64,
+        expected_owner: Option<&str>,
+    ) -> Result<bool> {
         record.validate()?;
         ensure!(now > 0, "Native direct upload reap time is invalid");
+        if let Some(owner) = expected_owner {
+            ensure!(
+                !owner.is_empty() && owner.len() <= 128,
+                "Native direct upload reaper lease owner is invalid"
+            );
+        }
         ensure!(
             !matches!(record.state.as_str(), "committed" | "aborted"),
             "Native direct upload is already terminal"
@@ -506,23 +728,53 @@ impl Database {
             "Native direct upload reaped progress exceeds bound"
         );
 
-        let mut statements = vec![
-            Statement::new(
+        let update_stmt = match expected_owner {
+            Some(owner) => Statement::new(
                 "UPDATE native_direct_uploads
-             SET state = 'aborted', state_json = ?4, resource_version = ?5
-             WHERE deployment_id = ?1 AND session_id = ?2
-               AND resource_version = ?3
-               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
+                 SET state = 'aborted',
+                     state_json = ?4,
+                     resource_version = ?5,
+                     reaper_owner = NULL,
+                     reaper_lease_expires_at = NULL
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                   AND reaper_owner = ?7
+                   AND (reaper_lease_expires_at IS NULL OR reaper_lease_expires_at >= ?6)",
                 vals![
                     &record.deployment_id,
                     &record.session_id,
                     record.resource_version,
                     &next_state_json,
-                    next_version
+                    next_version,
+                    now,
+                    owner
                 ],
             )
             .expecting(1),
-        ];
+            None => Statement::new(
+                "UPDATE native_direct_uploads
+                 SET state = 'aborted',
+                     state_json = ?4,
+                     resource_version = ?5,
+                     reaper_owner = NULL,
+                     reaper_lease_expires_at = NULL
+                 WHERE deployment_id = ?1 AND session_id = ?2
+                   AND resource_version = ?3
+                   AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                   AND (reaper_lease_expires_at IS NULL OR reaper_lease_expires_at <= ?6)",
+                vals![
+                    &record.deployment_id,
+                    &record.session_id,
+                    record.resource_version,
+                    &next_state_json,
+                    next_version,
+                    now
+                ],
+            )
+            .expecting(1),
+        };
+        let mut statements = vec![update_stmt];
 
         if let Some(ticket_id) = cache_ticket_id
             && let Some(ticket) = self.cache_write_ticket(ticket_id).await?
@@ -553,21 +805,44 @@ impl Database {
         match self.backend.checked_batch(&statements).await {
             Ok(()) => Ok(true),
             Err(error) => {
-                let still_same = self
-                    .backend
-                    .query_opt(
-                        "SELECT 1 FROM native_direct_uploads
-                         WHERE deployment_id = ?1 AND session_id = ?2
-                           AND resource_version = ?3
-                           AND state NOT IN ('committed', 'aborted', 'blocked_unknown')",
-                        &vals![
-                            &record.deployment_id,
-                            &record.session_id,
-                            record.resource_version
-                        ],
-                    )
-                    .await?
-                    .is_some();
+                let still_same = match expected_owner {
+                    Some(owner) => self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM native_direct_uploads
+                             WHERE deployment_id = ?1 AND session_id = ?2
+                               AND resource_version = ?3
+                               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                               AND reaper_owner = ?5
+                               AND (reaper_lease_expires_at IS NULL OR reaper_lease_expires_at >= ?4)",
+                            &vals![
+                                &record.deployment_id,
+                                &record.session_id,
+                                record.resource_version,
+                                now,
+                                owner
+                            ],
+                        )
+                        .await?
+                        .is_some(),
+                    None => self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM native_direct_uploads
+                             WHERE deployment_id = ?1 AND session_id = ?2
+                               AND resource_version = ?3
+                               AND state NOT IN ('committed', 'aborted', 'blocked_unknown')
+                               AND (reaper_lease_expires_at IS NULL OR reaper_lease_expires_at <= ?4)",
+                            &vals![
+                                &record.deployment_id,
+                                &record.session_id,
+                                record.resource_version,
+                                now
+                            ],
+                        )
+                        .await?
+                        .is_some(),
+                };
                 if still_same {
                     Err(error).context("reaping expired Native direct upload")
                 } else {

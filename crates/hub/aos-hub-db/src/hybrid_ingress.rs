@@ -6,7 +6,6 @@
 //! any route, authentication, or rate-limit middleware can use those facts.
 
 pub mod live;
-pub mod observation;
 mod oci_manifest;
 pub mod projection;
 
@@ -144,6 +143,13 @@ pub struct HybridIngressAssertion {
     pub version: u8,
     /// Deployment identity shared by the Worker and Native Hub.
     pub deployment_id: String,
+    /// Monotonic deployment incarnation minted on snapshot restore (`RUN-14`).
+    ///
+    /// Omitted (`None`) represents incarnation `0` for backward compatibility
+    /// before any restore; after a restore bumps `deployment_incarnation` above
+    /// `0`, envelopes lacking the matching incarnation are refused fail-closed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment_incarnation: Option<u64>,
     /// Unix time when the Worker signed the request.
     pub issued_at: i64,
     /// Unix time after which the origin rejects the request.
@@ -165,6 +171,18 @@ pub struct HybridIngressAssertion {
     pub upload_phase: Option<String>,
     /// Client IP verified by the Cloudflare ingress.
     pub client_ip: String,
+}
+
+impl HybridIngressAssertion {
+    /// Returns the effective deployment incarnation attested by this envelope
+    /// (`0` when omitted for pre-restore backward compatibility).
+    #[must_use]
+    pub const fn effective_incarnation(&self) -> u64 {
+        match self.deployment_incarnation {
+            Some(incarnation) => incarnation,
+            None => 0,
+        }
+    }
 }
 
 /// Exact object snapshot that Native authorizes the Worker to deliver.
@@ -210,6 +228,7 @@ pub struct HybridDeliveryBinding {
 /// # Errors
 ///
 /// Returns an error when the selected binding is missing or unsupported.
+#[cfg(feature = "database")]
 pub async fn delivery_binding(
     db: &crate::db::Database,
     binding_id: i64,
@@ -533,6 +552,9 @@ pub enum HybridIngressError {
     /// The assertion names a different deployment or HTTP request.
     #[error("hybrid ingress assertion does not match the request")]
     RequestMismatch,
+    /// The assertion carries a stale or mismatched deployment incarnation (`RUN-14`).
+    #[error("hybrid ingress assertion deployment incarnation does not match the origin")]
+    IncarnationMismatch,
 }
 
 /// Signs and verifies requests from one configured hybrid ingress trust domain.
@@ -571,6 +593,50 @@ impl HybridIngressKey {
             bytes: bytes.to_vec(),
             previous_keys: Vec::new(),
         })
+    }
+
+    /// Creates a signer and verifier from a UTF-8 secret, trimming accidental
+    /// trailing CR/LF line endings so Worker secrets and mounted secret files
+    /// agree consistently.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when the trimmed secret contains
+    /// fewer than 32 bytes.
+    pub fn from_utf8_secret(raw: &str) -> Result<Self, HybridIngressError> {
+        Self::new(raw.trim_end_matches(['\r', '\n']).as_bytes())
+    }
+
+    /// Adds a previous verification-only key for zero-downtime secret rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when the previous key contains
+    /// fewer than 32 bytes.
+    pub fn with_previous(mut self, previous: impl AsRef<[u8]>) -> Result<Self, HybridIngressError> {
+        let previous = previous.as_ref();
+        if previous.len() < 32 {
+            return Err(HybridIngressError::WeakKey);
+        }
+        if previous != self.bytes.as_slice()
+            && !self
+                .previous_keys
+                .iter()
+                .any(|existing| existing.as_slice() == previous)
+        {
+            self.previous_keys.push(previous.to_vec());
+        }
+        Ok(self)
+    }
+
+    /// Adds a previous UTF-8 verification-only key, trimming trailing CR/LF.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::WeakKey`] when the trimmed key contains
+    /// fewer than 32 bytes.
+    pub fn with_previous_utf8(self, raw: &str) -> Result<Self, HybridIngressError> {
+        self.with_previous(raw.trim_end_matches(['\r', '\n']).as_bytes())
     }
 
     /// Creates a multi-key signer and verifier that signs with `primary` and
@@ -779,6 +845,32 @@ impl HybridIngressKey {
             self.authenticate_request(compact, deployment_id, method, path_and_query, now)?;
         if assertion.body_sha256 != hex::encode(Sha256::digest(body)) {
             return Err(HybridIngressError::RequestMismatch);
+        }
+        Ok(assertion)
+    }
+
+    /// Verifies a signed assertion against both the received origin request and
+    /// the current durable `expected_incarnation` (`RUN-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HybridIngressError::IncarnationMismatch`] when the envelope's
+    /// effective incarnation differs from `expected_incarnation`, or any error
+    /// returned by [`Self::verify`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn verify_with_incarnation(
+        &self,
+        compact: &str,
+        deployment_id: &str,
+        expected_incarnation: u64,
+        method: &str,
+        path_and_query: &str,
+        body: &[u8],
+        now: i64,
+    ) -> Result<HybridIngressAssertion, HybridIngressError> {
+        let assertion = self.verify(compact, deployment_id, method, path_and_query, body, now)?;
+        if assertion.effective_incarnation() != expected_incarnation {
+            return Err(HybridIngressError::IncarnationMismatch);
         }
         Ok(assertion)
     }
@@ -1008,11 +1100,16 @@ fn validate_assertion(assertion: &HybridIngressAssertion) -> Result<(), HybridIn
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit())
         || assertion.client_ip.parse::<IpAddr>().is_err()
+        || assertion.authority.is_empty()
         || assertion.authority.contains('@')
-        || assertion
-            .authority
-            .parse::<axum::http::uri::Authority>()
-            .is_err()
+        || assertion.authority.contains('/')
+        || assertion.authority.contains('?')
+        || assertion.authority.contains('#')
+        || assertion.authority.bytes().any(|b| b.is_ascii_whitespace())
+        || url::Url::parse(&format!("https://{}", assertion.authority))
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_owned))
+            .is_none()
     {
         return Err(HybridIngressError::Malformed);
     }
@@ -1129,6 +1226,7 @@ mod tests {
         HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: 100,
             expires_at: 130,
             request_id: "request-1".into(),
@@ -1223,6 +1321,60 @@ mod tests {
                 131,
             ),
             Err(HybridIngressError::InvalidTime)
+        );
+    }
+
+    #[test]
+    fn dual_key_rotation_and_utf8_newline_trimming() {
+        let old_secret = "old-hybrid-ingress-secret-material-0001";
+        let new_secret = "new-hybrid-ingress-secret-material-0002";
+        let old_key = HybridIngressKey::from_utf8_secret(&format!("{old_secret}\r\n")).unwrap();
+        let new_key = HybridIngressKey::from_utf8_secret(&format!("{new_secret}\n"))
+            .unwrap()
+            .with_previous_utf8(&format!("{old_secret}\n"))
+            .unwrap();
+        let stranger = HybridIngressKey::new([9; 32]).unwrap();
+
+        let old_signed = old_key.sign(&assertion()).unwrap();
+        let new_signed = new_key.sign(&assertion()).unwrap();
+        let stranger_signed = stranger.sign(&assertion()).unwrap();
+
+        assert_eq!(
+            new_key
+                .verify(
+                    &old_signed,
+                    "deployment-1",
+                    "POST",
+                    "/aos.hub.v1.RegistryService/List?view=all",
+                    b"body",
+                    110,
+                )
+                .unwrap(),
+            assertion()
+        );
+        assert_eq!(
+            new_key
+                .verify(
+                    &new_signed,
+                    "deployment-1",
+                    "POST",
+                    "/aos.hub.v1.RegistryService/List?view=all",
+                    b"body",
+                    110,
+                )
+                .unwrap(),
+            assertion()
+        );
+        assert_eq!(
+            new_key.verify(
+                &stranger_signed,
+                "deployment-1",
+                "POST",
+                "/aos.hub.v1.RegistryService/List?view=all",
+                b"body",
+                110,
+            ),
+            Err(HybridIngressError::InvalidSignature)
         );
     }
 

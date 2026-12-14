@@ -31,12 +31,19 @@ use worker::{
 
 const BINDING: &str = "HYBRID_OBJECT_GUARD";
 const KEY_HEADER: &str = "x-aos-hybrid-object-key";
+const DELIVERY_DEADLINE_HEADER: &str = "x-aos-guard-delivery-deadline";
+const SESSION_ID_HEADER: &str = "x-aos-guard-session-id";
+const NEXT_ATTEMPT_KEY: &str = "guard-next-attempt";
+const INCARNATION_KEY: &str = "guard-incarnation";
 
 use crate::hybrid_object_state::{
-    DEFAULT_DISPATCH_LAG_SECS, DeleteReceipt, Mutation, MutationKind, MutationOutcome,
-    MutationReceipt, PendingIntent, ReadbackObservation, ReadbackSettlement, StoredPending,
+    DEFAULT_DELIVERY_DEADLINE_SECS, DEFAULT_DISPATCH_LAG_SECS, DeleteReceipt, Mutation,
+    MutationKind, MutationOutcome, MutationReceipt, PendingIntent, ReadbackObservation,
+    ReadbackSettlement, SessionClosureOutcome, SessionClosureRecord, StoredPending,
+    check_delete_incarnation, check_delivery_deadline, check_session_not_closed,
     matches_delete_observation, observe_when_ready, recover_delete, recover_mutation,
-    settle_unknown_pending_delete, settle_unknown_pending_mutation,
+    session_closure_storage_key, settle_unknown_pending_delete, settle_unknown_pending_mutation,
+    validate_session_closure_write,
 };
 pub(crate) use crate::hybrid_object_state::{DeleteClaim, DeleteOutcome};
 
@@ -46,8 +53,6 @@ struct CompleteRequest {
     operation_id: String,
     upload_id: String,
     parts: Vec<PartTag>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    managed_effect: Option<aos_hub_db::hybrid_ingress::OciDocumentEffect>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     expected_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,6 +74,21 @@ struct ReceiptCheckRequest {
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloseSessionRequest {
+    session_id: String,
+    outcome: SessionClosureOutcome,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReadClosureRequest {
+    session_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum GuardReply {
     Acknowledged,
@@ -80,9 +100,15 @@ enum GuardReply {
     },
     Head {
         object: Option<StorageObjectIdentity>,
+        /// Monotonic guard incarnation observed alongside this HEAD (`EFF-6`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_incarnation: Option<u64>,
     },
     Receipt {
         outcome: Option<MutationOutcome>,
+    },
+    Closure {
+        closure: Option<SessionClosureRecord>,
     },
 }
 
@@ -110,90 +136,20 @@ impl DurableObject for HybridObjectGuard {
         if !valid_key(&key) || !self.matches_key(&key)? {
             return Response::error("object key does not match its guard", 400);
         }
+        // EFF-13: enforce caller-to-guard delivery deadline on entry against
+        // the guard's own clock before touching guard storage or provider I/O.
+        if let Some(raw_deadline) = request.headers().get(DELIVERY_DEADLINE_HEADER)? {
+            let Ok(deadline) = raw_deadline.parse::<i64>() else {
+                return Response::error("invalid guard delivery deadline", 400);
+            };
+            let now = aos_hub_model::clock::now_unix_secs();
+            if check_delivery_deadline(Some(deadline), now).is_err() {
+                return Response::error("guard request delivery deadline expired", 408);
+            }
+        }
 
         let path = request.url()?.path().to_owned();
-        if path == crate::oci_cleanup::PHYSICAL_PATH {
-            return crate::oci_cleanup::physical_fetch(
-                self,
-                &key,
-                &mut request,
-                Arc::clone(&self.gate),
-            )
-            .await;
-        }
-        if path == crate::oci_sdk_emulation::anchor::PHYSICAL_PATH {
-            return crate::oci_sdk_emulation::anchor::physical_fetch(
-                self,
-                &key,
-                &mut request,
-                Arc::clone(&self.gate),
-            )
-            .await;
-        }
-        if path == crate::oci_projection::PHYSICAL_PATH {
-            return crate::oci_projection::physical_fetch(
-                self,
-                &key,
-                &mut request,
-                Arc::clone(&self.gate),
-            )
-            .await;
-        }
         let _permit = acquire_gate(Arc::clone(&self.gate)).await;
-        #[cfg(feature = "do-e2e")]
-        if path == "/_e2e/managed-gc-state" {
-            return crate::managed_gc_sdk_observer::inspect_guard(self, &key, &mut request).await;
-        }
-        if key.starts_with(crate::mirror_import::inventory::CACHE_PREFIX) {
-            if matches!(
-                path.as_str(),
-                crate::mirror_import::membership::PHYSICAL_PATH
-                    | crate::mirror_import::membership::CANDIDATE_PHYSICAL_PATH
-            ) {
-                return crate::mirror_import::membership::physical_fetch(self, &key, &mut request)
-                    .await;
-            }
-            if path == crate::mirror_import::inventory::PHYSICAL_PATH {
-                return crate::mirror_import::inventory::physical_fetch(self, &key, &mut request)
-                    .await;
-            }
-            return Response::error("semantic cache keys admit no provider operations", 403);
-        }
-        if matches!(
-            path.as_str(),
-            "/mirror-final-guard-batch" | "/mirror-candidate-final-guard-batch"
-        ) {
-            return crate::mirror_import::guard_proof::batch::physical_fetch(
-                self,
-                &key,
-                &mut request,
-                path == "/mirror-candidate-final-guard-batch",
-            )
-            .await;
-        }
-        if matches!(
-            path.as_str(),
-            "/mirror-final-guard" | "/mirror-candidate-final-guard"
-        ) {
-            return crate::mirror_import::guard_proof::physical_fetch(
-                self,
-                &key,
-                &mut request,
-                path == "/mirror-candidate-final-guard",
-            )
-            .await;
-        }
-        if matches!(
-            path.as_str(),
-            "/mirror-transfer"
-                | "/mirror-source"
-                | "/mirror-stage-ack"
-                | "/mirror-candidate-transfer"
-                | "/mirror-candidate-source"
-                | "/mirror-candidate-stage-ack"
-        ) {
-            return crate::mirror_import::runtime::fetch(self, &key, &mut request).await;
-        }
         #[cfg(feature = "do-e2e")]
         if path == "/_e2e/direct-guard" {
             return crate::direct_guard::conformance_physical_fetch(
@@ -225,12 +181,23 @@ impl DurableObject for HybridObjectGuard {
         crate::direct_guard::deny_legacy(&self.state.storage())
             .await
             .map_err(storage_error)?;
-        crate::mirror_import::runtime::deny_other_owner(&self.state.storage())
-            .await
-            .map_err(storage_error)?;
         let bucket = self
             .env
             .bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;
+        // UP-21: deterministically reject delayed or replayed mutations/reads
+        // carrying a session header whose book has already been closed.
+        if let Some(session_id) = request.headers().get(SESSION_ID_HEADER)?
+            && !matches!(path.as_str(), "/close-session" | "/read-closure")
+        {
+            let closure = self
+                .state
+                .storage()
+                .get::<SessionClosureRecord>(&session_closure_storage_key(&session_id))
+                .await?;
+            if check_session_not_closed(closure.as_ref()).is_err() {
+                return Response::error("guard session already closed", 409);
+            }
+        }
         // Automatically repair any stale pending fence whose receipt already
         // exists, and settle undispatched or post-lag unknown intents before
         // admitting any operation on this key.
@@ -277,6 +244,7 @@ impl DurableObject for HybridObjectGuard {
                 )
                 .await
                 .map_err(storage_error)?;
+                let guard_incarnation = Some(self.current_incarnation().await?);
                 GuardReply::Head {
                     object: object.map(|head| StorageObjectIdentity {
                         key,
@@ -284,6 +252,7 @@ impl DurableObject for HybridObjectGuard {
                         etag: head.etag,
                         provider_version: Some(head.version),
                     }),
+                    guard_incarnation,
                 }
             }
             "/put" if request.method() == Method::Put => {
@@ -302,10 +271,17 @@ impl DurableObject for HybridObjectGuard {
                         return Response::error("invalid empty put receipt", 500);
                     }
                     None => {
+                        let attempt = self.pending_mutation_attempt().await?;
                         self.mark_mutation_dispatched(&mutation).await?;
-                        crate::surface::hybrid_r2_put(bucket, &key, &[])
-                            .await
-                            .map_err(storage_error)?;
+                        if let Some(attempt) = attempt {
+                            crate::surface::hybrid_r2_put_with_attempt(bucket, &key, &[], attempt)
+                                .await
+                                .map_err(storage_error)?;
+                        } else {
+                            crate::surface::hybrid_r2_put(bucket, &key, &[])
+                                .await
+                                .map_err(storage_error)?;
+                        }
                         self.finish_mutation(mutation, MutationOutcome::Acknowledged)
                             .await?;
                     }
@@ -321,14 +297,7 @@ impl DurableObject for HybridObjectGuard {
                 {
                     return Response::error("invalid multipart completion", 400);
                 }
-                let mutation = if let Some(effect) = &completion.managed_effect {
-                    mutation(
-                        &key,
-                        &completion.operation_id,
-                        MutationKind::MultipartCompletion,
-                        &(&completion.upload_id, &completion.parts, effect),
-                    )?
-                } else if let (Some(sha256), Some(size)) = (
+                let mutation = if let (Some(sha256), Some(size)) = (
                     completion.expected_sha256.as_ref(),
                     completion.expected_size,
                 ) {
@@ -356,59 +325,17 @@ impl DurableObject for HybridObjectGuard {
                 {
                     Some(outcome) => outcome,
                     None => {
-                        let (etag, settled_owner) = if let Some(effect) = &completion.managed_effect
-                        {
-                            // The full-key turn and pending intent are already retained.
-                            // Failed permission leaves that unknown fence intact.
-                            crate::oci_document_effect::dispatch_after(
-                                crate::oci_sdk_emulation::OciProviderConfig::load(&self.env),
-                                |accepted| accepted.check_effect(&self.env, effect),
-                                |accepted| {
-                                    let key = &key;
-                                    let upload_id = &completion.upload_id;
-                                    let parts = &completion.parts;
-                                    let mutation = &mutation;
-                                    async move {
-                                        accepted
-                                            .verify_anchor(&self.env, Some(effect.expires_at))
-                                            .await?;
-                                        self.mark_mutation_dispatched(mutation)
-                                            .await
-                                            .map_err(|err| anyhow::anyhow!("{err}"))?;
-                                        complete_document_sdk(
-                                            &self.state,
-                                            _permit,
-                                            &self.env,
-                                            key,
-                                            upload_id,
-                                            parts,
-                                            effect,
-                                            &accepted,
-                                        )
-                                        .await
-                                    }
-                                },
-                            )
-                            .await
-                            .map(|(etag, owner)| (etag, Some(owner)))
-                            .map_err(storage_error)?
-                        } else {
-                            self.mark_mutation_dispatched(&mutation).await?;
-                            (
-                                crate::surface::hybrid_r2_complete(
-                                    bucket,
-                                    &key,
-                                    &completion.upload_id,
-                                    &completion.parts,
-                                )
-                                .await
-                                .map_err(storage_error)?,
-                                None,
-                            )
-                        };
+                        self.mark_mutation_dispatched(&mutation).await?;
+                        let etag = crate::surface::hybrid_r2_complete(
+                            bucket,
+                            &key,
+                            &completion.upload_id,
+                            &completion.parts,
+                        )
+                        .await
+                        .map_err(storage_error)?;
                         let outcome = MutationOutcome::MultipartCompleted { etag };
                         self.finish_mutation(mutation, outcome.clone()).await?;
-                        drop(settled_owner);
                         outcome
                     }
                 };
@@ -452,11 +379,48 @@ impl DurableObject for HybridObjectGuard {
                 }
                 GuardReply::Acknowledged
             }
+            "/close-session" if request.method() == Method::Post => {
+                let close: CloseSessionRequest = request.json().await?;
+                let ckey = session_closure_storage_key(&close.session_id);
+                let existing = self
+                    .state
+                    .storage()
+                    .get::<SessionClosureRecord>(&ckey)
+                    .await?;
+                let incarnation = Some(self.current_incarnation().await?);
+                let candidate = SessionClosureRecord {
+                    session_id: close.session_id,
+                    outcome: close.outcome,
+                    closed_at: aos_hub_model::clock::now_unix_secs(),
+                    incarnation,
+                    reason: close.reason,
+                };
+                validate_session_closure_write(existing.as_ref(), &candidate)
+                    .map_err(storage_error)?;
+                let persisted = match existing {
+                    Some(prior) => prior,
+                    None => {
+                        self.state.storage().put(&ckey, &candidate).await?;
+                        candidate
+                    }
+                };
+                GuardReply::Closure {
+                    closure: Some(persisted),
+                }
+            }
+            "/read-closure" if request.method() == Method::Post => {
+                let query: ReadClosureRequest = request.json().await?;
+                let closure = self
+                    .state
+                    .storage()
+                    .get::<SessionClosureRecord>(&session_closure_storage_key(&query.session_id))
+                    .await?;
+                GuardReply::Closure { closure }
+            }
             _ => return Response::error("not found", 404),
         };
         Response::from_json(&result)
     }
-
     async fn alarm(&self) -> worker::Result<Response> {
         let _permit = acquire_gate(Arc::clone(&self.gate)).await;
         if let Some(key) = self.state.storage().get::<String>("pending-key").await? {
@@ -474,16 +438,7 @@ impl DurableObject for HybridObjectGuard {
                 let _ = self.state.storage().delete("pending-key").await;
             }
         }
-        if self
-            .state
-            .storage()
-            .get::<bool>(crate::mirror_import::membership::MARKER)
-            .await?
-            == Some(true)
-        {
-            return crate::mirror_import::membership::expire(self).await;
-        }
-        crate::mirror_import::inventory::expire(self).await
+        Response::ok("ok")
     }
 }
 
@@ -510,6 +465,50 @@ impl HybridObjectGuard {
             .get::<StoredPending<Mutation>>("pending-mutation")
             .await?
             .map(StoredPending::into_pending_intent))
+    }
+
+    async fn pending_mutation_attempt(&self) -> worker::Result<Option<u64>> {
+        Ok(self
+            .pending_mutation()
+            .await?
+            .and_then(|pending| pending.attempt))
+    }
+
+    /// Allocates and durably persists the next strictly monotonic attempt
+    /// number (`1, 2, ...`); this counter is never pruned (`EFF-3`).
+    async fn allocate_next_attempt(&self) -> worker::Result<u64> {
+        let current = self
+            .state
+            .storage()
+            .get::<u64>(NEXT_ATTEMPT_KEY)
+            .await?
+            .unwrap_or(0);
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| worker::Error::RustError("guard attempt counter exhausted".into()))?;
+        self.state.storage().put(NEXT_ATTEMPT_KEY, next).await?;
+        Ok(next)
+    }
+
+    /// Reads the guard's current monotonic incarnation counter (`EFF-6`).
+    async fn current_incarnation(&self) -> worker::Result<u64> {
+        Ok(self
+            .state
+            .storage()
+            .get::<u64>(INCARNATION_KEY)
+            .await?
+            .unwrap_or(0))
+    }
+
+    /// Advances and durably persists the guard's monotonic incarnation counter
+    /// after a committed visible PUT/COMPLETE/DELETE (`EFF-6`).
+    async fn advance_incarnation(&self) -> worker::Result<u64> {
+        let current = self.current_incarnation().await?;
+        let next = current.checked_add(1).ok_or_else(|| {
+            worker::Error::RustError("guard incarnation counter exhausted".into())
+        })?;
+        self.state.storage().put(INCARNATION_KEY, next).await?;
+        Ok(next)
     }
 
     async fn schedule_recovery_alarm(&self) -> worker::Result<()> {
@@ -633,8 +632,10 @@ impl HybridObjectGuard {
                 self.state.storage().delete("pending-mutation").await?;
             }
         } else {
+            let attempt = self.allocate_next_attempt().await?;
             let intent = PendingIntent::reserved(mutation.clone())
-                .with_expected_content(expected_sha256, expected_size);
+                .with_expected_content(expected_sha256, expected_size)
+                .with_attempt(attempt);
             // Persist before dispatch: process eviction must not unlock a late effect.
             self.state
                 .storage()
@@ -671,20 +672,29 @@ impl HybridObjectGuard {
         mutation: Mutation,
         outcome: MutationOutcome,
     ) -> worker::Result<()> {
-        let receipt = MutationReceipt { mutation, outcome };
+        let pending = self.pending_mutation().await?;
+        let attempt = pending
+            .as_ref()
+            .filter(|item| item.intent == mutation)
+            .and_then(|item| item.attempt);
+        let incarnation = if !matches!(outcome, MutationOutcome::NotPerformed) {
+            Some(self.advance_incarnation().await?)
+        } else {
+            Some(self.current_incarnation().await?)
+        };
+        let receipt = MutationReceipt {
+            mutation,
+            outcome,
+            attempt,
+            incarnation,
+        };
         self.state
             .storage()
             .put(&receipt_key(&receipt.mutation), &receipt)
             .await?;
         // A crash between these writes is repaired automatically on the next
         // entry by `repair_pending_state`. Never clear another operation's fence.
-        if self
-            .pending_mutation()
-            .await?
-            .as_ref()
-            .map(|item| &item.intent)
-            == Some(&receipt.mutation)
-        {
+        if pending.as_ref().map(|item| &item.intent) == Some(&receipt.mutation) {
             self.state.storage().delete("pending-mutation").await?;
         }
         Ok(())
@@ -695,6 +705,16 @@ impl HybridObjectGuard {
         claim: DeleteClaim,
         outcome: DeleteOutcome,
     ) -> worker::Result<()> {
+        let pending = self.pending_delete().await?;
+        let attempt = pending
+            .as_ref()
+            .filter(|item| item.intent == claim)
+            .and_then(|item| item.attempt);
+        let incarnation = if matches!(outcome, DeleteOutcome::Deleted { .. }) {
+            Some(self.advance_incarnation().await?)
+        } else {
+            Some(self.current_incarnation().await?)
+        };
         let rkey = format!("delete-receipt:{}", claim.claim_id);
         self.state
             .storage()
@@ -703,16 +723,12 @@ impl HybridObjectGuard {
                 DeleteReceipt {
                     claim: claim.clone(),
                     outcome,
+                    attempt,
+                    incarnation,
                 },
             )
             .await?;
-        if self
-            .pending_delete()
-            .await?
-            .as_ref()
-            .map(|item| &item.intent)
-            == Some(&claim)
-        {
+        if pending.as_ref().map(|item| &item.intent) == Some(&claim) {
             self.state.storage().delete("pending-delete").await?;
         }
         Ok(())
@@ -727,14 +743,6 @@ impl HybridObjectGuard {
         if !valid_claim(&claim) {
             return Err(worker::Error::RustError("invalid delete claim".into()));
         }
-
-        #[cfg(feature = "do-e2e")]
-        let trace = crate::managed_gc_sdk_observer::from_env(
-            &self.env,
-            crate::managed_gc_sdk_observer::Scope::ManagedGcGuard,
-            key,
-            &claim.claim_id,
-        );
 
         // Keep receipts per claim so a frequently reused object key never
         // grows one storage value past Durable Object limits.
@@ -754,10 +762,15 @@ impl HybridObjectGuard {
             if pending.as_ref().map(|item| &item.intent) == Some(&claim) {
                 self.state.storage().delete("pending-delete").await?;
             }
-            #[cfg(feature = "do-e2e")]
-            if let Some(trace) = &trace {
-                trace.finish();
-            }
+            return Ok(outcome);
+        }
+
+        // EFF-6: when the caller supplies `expected_incarnation`, refuse stale
+        // deletions immediately if the guard's incarnation counter has moved past it.
+        let current_incarnation = self.current_incarnation().await?;
+        if !check_delete_incarnation(&claim, current_incarnation) {
+            let outcome = DeleteOutcome::PreconditionFailed;
+            self.finish_delete(claim, outcome.clone()).await?;
             return Ok(outcome);
         }
 
@@ -767,28 +780,7 @@ impl HybridObjectGuard {
         let head = observe_when_ready(
             mutation.as_ref().map(|item| &item.intent),
             pending.as_ref().map(|item| &item.intent),
-            || async {
-                #[cfg(feature = "do-e2e")]
-                let call = trace
-                    .as_ref()
-                    .and_then(|trace| trace.call(crate::managed_gc_sdk_observer::Method::Head));
-                let result = crate::surface::hybrid_r2_head(bucket.clone(), key).await;
-                #[cfg(feature = "do-e2e")]
-                if let Some(call) = call {
-                    use crate::managed_gc_sdk_observer::Outcome;
-                    let outcome = match &result {
-                        Ok(Some(head)) => Outcome::Object {
-                            size: head.size,
-                            etag: head.etag.clone(),
-                            version: head.version.clone(),
-                        },
-                        Ok(None) => Outcome::Absent,
-                        Err(_) => Outcome::Unknown,
-                    };
-                    call.finish(outcome);
-                }
-                result
-            },
+            || async { crate::surface::hybrid_r2_head(bucket.clone(), key).await },
         )
         .await
         .map_err(storage_error)?;
@@ -798,27 +790,16 @@ impl HybridObjectGuard {
                 DeleteOutcome::PreconditionFailed
             }
             Some(_) => {
-                let mut intent = PendingIntent::reserved(claim.clone());
+                let attempt = self.allocate_next_attempt().await?;
+                let mut intent = PendingIntent::reserved(claim.clone()).with_attempt(attempt);
                 self.state.storage().put("pending-key", &key).await?;
                 self.state.storage().put("pending-delete", &intent).await?;
                 self.schedule_recovery_alarm().await?;
                 intent.mark_dispatched_at(aos_hub_model::clock::now_unix_secs());
                 self.state.storage().put("pending-delete", &intent).await?;
-                #[cfg(feature = "do-e2e")]
-                let call = trace
-                    .as_ref()
-                    .and_then(|trace| trace.call(crate::managed_gc_sdk_observer::Method::Delete));
-                let result = crate::surface::hybrid_r2_delete(bucket, key).await;
-                #[cfg(feature = "do-e2e")]
-                if let Some(call) = call {
-                    use crate::managed_gc_sdk_observer::Outcome;
-                    call.finish(if result.is_ok() {
-                        Outcome::Resolved
-                    } else {
-                        Outcome::Unknown
-                    });
-                }
-                result.map_err(storage_error)?;
+                crate::surface::hybrid_r2_delete(bucket, key)
+                    .await
+                    .map_err(storage_error)?;
                 DeleteOutcome::Deleted {
                     etag: claim.expected_etag.clone(),
                 }
@@ -826,10 +807,6 @@ impl HybridObjectGuard {
         };
 
         self.finish_delete(claim, outcome.clone()).await?;
-        #[cfg(feature = "do-e2e")]
-        if let Some(trace) = &trace {
-            trace.finish();
-        }
         Ok(outcome)
     }
 }
@@ -869,6 +846,7 @@ async fn readback_observation(
         etag: head.etag,
         version: head.version,
         verified_sha256,
+        guard_attempt: head.guard_attempt,
     }))
 }
 
@@ -944,6 +922,9 @@ async fn call(
     let stub = namespace.id_from_name(&guard_name(env, key)?)?.get_stub()?;
     let headers = Headers::new();
     headers.set(KEY_HEADER, key)?;
+    let delivery_deadline =
+        aos_hub_model::clock::now_unix_secs().saturating_add(DEFAULT_DELIVERY_DEADLINE_SECS);
+    headers.set(DELIVERY_DEADLINE_HEADER, &delivery_deadline.to_string())?;
     let mut init = RequestInit::new();
     init.with_method(method)
         .with_headers(headers)
@@ -967,7 +948,10 @@ async fn call(
 pub(crate) async fn head(env: &Env, key: &str) -> Result<Option<crate::r2_adapter::R2HeadObject>> {
     let reply = call(env, key, "/head", Method::Post, JsValue::NULL).await?;
     match reply {
-        GuardReply::Head { object } => object
+        GuardReply::Head {
+            object,
+            guard_incarnation,
+        } => object
             .map(|object| {
                 anyhow::ensure!(
                     object.key == key,
@@ -979,6 +963,8 @@ pub(crate) async fn head(env: &Env, key: &str) -> Result<Option<crate::r2_adapte
                     version: object
                         .provider_version
                         .context("guard HEAD returned no upload version")?,
+                    guard_attempt: None,
+                    guard_incarnation,
                 })
             })
             .transpose(),
@@ -1055,7 +1041,6 @@ pub(crate) async fn put_with_operation(
                 part_number: 1,
                 etag,
             }],
-            None,
             Some(expected_sha256),
             Some(expected_size),
         )
@@ -1067,102 +1052,6 @@ pub(crate) async fn put_with_operation(
         let _ = crate::surface::hybrid_r2_abort_multipart(bucket, key, &upload_id).await;
     }
     result
-}
-
-/// Stages a document while retaining its original SDK permission through awaits.
-///
-/// Failed or expired effects retain their provider upload and guard journal.
-/// Cleanup needs independently current cleanup authority; this path never guesses
-/// that a failed SDK acknowledgement proves rollback.
-pub(crate) async fn put_oci_document(
-    env: &Env,
-    key: &str,
-    bytes: &[u8],
-    accepted: &crate::oci_sdk_emulation::OciProviderConfig,
-    effect: &aos_hub_db::hybrid_ingress::OciDocumentEffect,
-    context: &worker::Context,
-    memory: std::rc::Rc<crate::mirror_import::buffers::Permit>,
-) -> Result<()> {
-    anyhow::ensure!(
-        !bytes.is_empty()
-            && bytes.len() <= aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_MANIFEST_BYTES,
-        "OCI document size is invalid"
-    );
-    use crate::oci_document_effect::sdk::{self, Retainer};
-    let bucket = crate::direct_upload::managed::bucket(env)?;
-    let check = || accepted.check_effect(env, effect);
-    crate::oci_document_effect::stage(
-        &check,
-        || async {
-            let result = sdk::invoke(
-                Retainer::Request(context),
-                std::rc::Rc::clone(&memory),
-                &bucket,
-                "createMultipartUpload",
-                &[JsValue::from_str(key)],
-                effect,
-                &check,
-            )
-            .await?;
-            sdk::text(&result.value, "uploadId")
-        },
-        |upload| {
-            let bucket = &bucket;
-            let check = &check;
-            let memory = std::rc::Rc::clone(&memory);
-            async move {
-                let multipart = sdk::multipart(bucket, key, &upload)?;
-                let result = sdk::invoke(
-                    Retainer::Request(context),
-                    memory,
-                    &multipart,
-                    "uploadPart",
-                    &[JsValue::from(1), js_sys::Uint8Array::from(bytes).into()],
-                    effect,
-                    check,
-                )
-                .await?;
-                sdk::text(&result.value, "etag")
-            }
-        },
-        |upload, etag| async move {
-            complete_oci_document(
-                env,
-                key,
-                &upload,
-                &[PartTag {
-                    part_number: 1,
-                    etag,
-                }],
-                effect,
-            )
-            .await
-            .map(|_| ())
-        },
-    )
-    .await
-}
-
-/// Completes a Managed document with its immutable guarded effect original.
-pub(crate) async fn complete_oci_document(
-    env: &Env,
-    key: &str,
-    upload_id: &str,
-    parts: &[PartTag],
-    effect: &aos_hub_db::hybrid_ingress::OciDocumentEffect,
-) -> Result<String> {
-    let operation_id = format!("complete:{}", hex::encode(Sha256::digest(upload_id)));
-    complete_effect(
-        env,
-        key,
-        &operation_id,
-        upload_id,
-        parts,
-        Some(effect),
-        None,
-        None,
-    )
-    .await
 }
 
 /// Commits an empty object with a caller-retained replay identity.
@@ -1212,7 +1101,7 @@ pub(crate) async fn complete_with_operation(
     upload_id: &str,
     parts: &[PartTag],
 ) -> Result<String> {
-    complete_effect(env, key, operation_id, upload_id, parts, None, None, None).await
+    complete_effect(env, key, operation_id, upload_id, parts, None, None).await
 }
 
 async fn complete_effect(
@@ -1221,12 +1110,10 @@ async fn complete_effect(
     operation_id: &str,
     upload_id: &str,
     parts: &[PartTag],
-    managed_effect: Option<&aos_hub_db::hybrid_ingress::OciDocumentEffect>,
     expected_sha256: Option<String>,
     expected_size: Option<u64>,
 ) -> Result<String> {
     let body = serde_json::to_string(&CompleteRequest {
-        managed_effect: managed_effect.cloned(),
         operation_id: operation_id.into(),
         upload_id: upload_id.to_owned(),
         parts: parts.to_vec(),
@@ -1296,55 +1183,4 @@ pub(crate) async fn delete_if_matches(
         GuardReply::Delete { outcome } => Ok(outcome),
         _ => bail!("unexpected conditional deletion reply"),
     }
-}
-
-// The generic legacy completion remains unchanged. This SDK boundary retains
-// both its actual full-key turn and aggregate provider slot through settlement.
-async fn complete_document_sdk(
-    state: &State,
-    gate: OwnedMutexGuard<()>,
-    env: &Env,
-    key: &str,
-    upload_id: &str,
-    parts: &[PartTag],
-    effect: &aos_hub_db::hybrid_ingress::OciDocumentEffect,
-    accepted: &crate::oci_sdk_emulation::OciProviderConfig,
-) -> Result<(
-    String,
-    crate::oci_projection::lifetime::Scope<(
-        OwnedMutexGuard<()>,
-        crate::direct_upload::provider_capacity::Permit,
-    )>,
-)> {
-    use crate::oci_document_effect::sdk::{self, Retainer};
-    let bucket = crate::direct_upload::managed::bucket(env)?;
-    let multipart = sdk::multipart(&bucket, key, upload_id)?;
-    let array = js_sys::Array::new();
-    for part in parts {
-        let encoded = js_sys::Object::new();
-        js_sys::Reflect::set(
-            &encoded,
-            &JsValue::from_str("partNumber"),
-            &JsValue::from(part.part_number),
-        )
-        .map_err(|_| anyhow::anyhow!("OCI multipart part is unavailable"))?;
-        js_sys::Reflect::set(
-            &encoded,
-            &JsValue::from_str("etag"),
-            &JsValue::from_str(&part.etag),
-        )
-        .map_err(|_| anyhow::anyhow!("OCI multipart part is unavailable"))?;
-        array.push(&encoded);
-    }
-    let result = sdk::invoke(
-        Retainer::Guard(state),
-        gate,
-        &multipart,
-        "complete",
-        &[array.into()],
-        effect,
-        || accepted.check_effect(env, effect),
-    )
-    .await?;
-    Ok((sdk::text(&result.value, "etag")?, result.hold))
 }

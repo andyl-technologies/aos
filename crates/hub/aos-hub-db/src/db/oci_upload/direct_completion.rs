@@ -309,20 +309,43 @@ impl Database {
                 object_id,
             );
         }
-        Ok(vec![Statement::new(
-            "UPDATE surface_objects SET resource_version = resource_version
-             WHERE id = ?1 AND registry_id = ?2 AND object_key = ?3 AND object_kind = 'immutable'
-               AND lifecycle_state = 'active' AND content_hash = ?4 AND size = ?5
-               AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock WHERE registry_lock.registry_id = ?2)
-               AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge WHERE purge.registry_id = ?2 AND purge.state = 'collecting')
-               AND NOT EXISTS (SELECT 1 FROM oci_blobs blob WHERE blob.registry_id = ?2 AND blob.digest = ?8 AND blob.lifecycle_state <> 'active')
-               AND EXISTS (SELECT 1 FROM object_placements presence
-                 WHERE presence.surface_object_id = ?1 AND presence.registry_id = ?2
-                   AND presence.placement_id = ?6 AND presence.state = 'present'
-                   AND presence.observed_hash = ?4 AND presence.observed_size = ?5 AND presence.etag = ?7
-                   AND presence.catalog_object_resource_version = surface_objects.resource_version)",
-            vals![object_id, registry_id, oci_blob_object_key(digest), digest.encoded(), size, placement_id, etag, digest.to_string()],
-        ).expecting(1)])
+        Ok(vec![
+            Statement::new(
+                "INSERT INTO oci_registry_state
+                   (registry_id, mutation_epoch, charged_bytes,
+                    charged_objects, updated_at)
+                 SELECT id, 0, 0, 0, ?2 FROM registries WHERE id = ?1
+                 ON CONFLICT(registry_id) DO NOTHING",
+                vals![registry_id, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE oci_registry_state
+                 SET mutation_epoch = mutation_epoch + 1, updated_at = ?2
+                 WHERE registry_id = ?1
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                     WHERE registry_lock.registry_id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                     WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
+                vals![registry_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE surface_objects SET resource_version = resource_version
+                 WHERE id = ?1 AND registry_id = ?2 AND object_key = ?3 AND object_kind = 'immutable'
+                   AND lifecycle_state = 'active' AND content_hash = ?4 AND size = ?5
+                   AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock WHERE registry_lock.registry_id = ?2)
+                   AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence WHERE purge_fence.registry_id = ?2 AND purge_fence.state = 'collecting')
+                   AND NOT EXISTS (SELECT 1 FROM oci_blobs stored_blob WHERE stored_blob.registry_id = ?2 AND stored_blob.digest = ?8 AND stored_blob.lifecycle_state <> 'active')
+                   AND EXISTS (SELECT 1 FROM object_placements presence
+                     WHERE presence.surface_object_id = ?1 AND presence.registry_id = ?2
+                       AND presence.placement_id = ?6 AND presence.state = 'present'
+                       AND presence.observed_hash = ?4 AND presence.observed_size = ?5 AND presence.etag = ?7
+                       AND presence.catalog_object_resource_version = surface_objects.resource_version)",
+                vals![object_id, registry_id, oci_blob_object_key(digest), digest.encoded(), size, placement_id, etag, digest.to_string()],
+            )
+            .expecting(1),
+        ])
     }
 
     /// Builds source attestation, digest ownership and ordinary OCI final accounting.

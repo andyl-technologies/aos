@@ -69,7 +69,7 @@ privilege:
 ## Formal conformance loop
 
 `terrane-conformance` replays every checked-in vector pair under
-[`formal/terrane/vectors/`](../../../formal/terrane/vectors/BUILD.bazel) across
+[`formal/terrane/vectors/`](../../../formal/terrane/BUILD.bazel) across
 `pr3_vectors.rs` through `pr10_vectors.rs`, and `tests/completeness_gate.rs`
 fails closed if any of the 62 `modelCommands` in
 `formal/terrane/vectors/programs/table.expected.json` or any of the 597 model

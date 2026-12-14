@@ -171,8 +171,10 @@ impl EpochLeaseIssuerJournal {
     /// Initializes a freshly qualified, never-used issuer namespace.
     ///
     /// The live adapter must prove namespace novelty and a verified publication;
-    /// this pure constructor cannot do either. It deliberately refuses later
-    /// generations, rather than bootstrap an existing namespace from SQL.
+    /// this pure constructor cannot do either. Callers with a durable
+    /// namespace-used marker should call
+    /// [`Self::initialize_fresh_namespace_checked`]. It deliberately refuses
+    /// later generations, rather than bootstrap an existing namespace from SQL.
     ///
     /// # Errors
     /// Returns an error for malformed publication/profile/time or a noninitial
@@ -183,6 +185,30 @@ impl EpochLeaseIssuerJournal {
         policy: BoundedLeaseRevocationPolicy,
         clock: LeaseClock,
     ) -> Result<Self> {
+        Self::initialize_fresh_namespace_checked(publication, executor, policy, clock, false)
+    }
+
+    /// Initializes a freshly qualified issuer namespace while enforcing a
+    /// durable `namespace_used` guard (`AUTH-5`).
+    ///
+    /// Refuses installation whenever `namespace_used` is `true`, even when
+    /// `publication.generation == 1 && expected_generation == 0`, so a reused
+    /// authority namespace can never discard prior leases or cutoffs.
+    ///
+    /// # Errors
+    /// Returns an error if `namespace_used` is `true`, or for malformed
+    /// publication/profile/time or a noninitial generation.
+    pub fn initialize_fresh_namespace_checked(
+        publication: &StorageAuthorityPublication,
+        executor: &str,
+        policy: BoundedLeaseRevocationPolicy,
+        clock: LeaseClock,
+        namespace_used: bool,
+    ) -> Result<Self> {
+        ensure!(
+            !namespace_used,
+            "cannot install fresh issuer journal into an already-used namespace"
+        );
         publication.validate(&publication.authority.guard_namespace_id, executor)?;
         ensure!(
             publication.generation == 1 && publication.admission.expected_generation == 0,

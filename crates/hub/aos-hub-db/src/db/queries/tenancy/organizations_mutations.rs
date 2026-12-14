@@ -68,6 +68,120 @@ impl Database {
         Ok(org_id)
     }
 
+    /// Create an organization and install `owner_user_id` as its founder `owner`
+    /// in one atomic transaction.
+    ///
+    /// Locking the founder's `users` row before counting owned organizations
+    /// guarantees that the organization is never observable without a live
+    /// human owner and cannot exceed [`MAX_ORGS_PER_OWNER`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrgOwnerLimitExceeded`] when `owner_user_id` already owns
+    /// [`MAX_ORGS_PER_OWNER`] organizations, or an error for an invalid slug,
+    /// missing/deleted owner user, duplicate slug, or database failure.
+    pub async fn create_org_with_owner(
+        &self,
+        slug: &str,
+        name: &str,
+        owner_user_id: i64,
+    ) -> Result<i64> {
+        aos_hub_model::domain::iam::validate_org_slug(slug)
+            .map_err(|e| anyhow::anyhow!("invalid org slug '{slug}': {e}"))?;
+        let incarnation = uuid::Uuid::new_v4();
+        let org_id = portable_relational_id(incarnation);
+        let consumer_scope_key = format!("org:{}", incarnation.simple());
+        let membership_incarnation = uuid::Uuid::new_v4().simple().to_string();
+        let now = unix_now();
+        let statements = [
+            CheckedStatement::row_lock(
+                "users",
+                "created_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![owner_user_id],
+                1,
+            ),
+            Statement::new(
+                "INSERT INTO orgs (id, stable_id, slug, name, created_at, updated_at)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?5
+                   FROM users u
+                  WHERE u.id = ?6 AND u.deleted_at IS NULL
+                    AND (
+                      SELECT COUNT(*)
+                        FROM memberships m
+                        JOIN authorization_scopes s ON s.scope_key = m.scope_key
+                       WHERE m.principal_kind = 'user'
+                         AND m.principal_id = ?6
+                         AND m.role = 'owner'
+                         AND s.kind = 'organization'
+                    ) < ?7",
+                vals![
+                    org_id,
+                    consumer_scope_key,
+                    slug,
+                    name,
+                    now,
+                    owner_user_id,
+                    MAX_ORGS_PER_OWNER
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
+                 VALUES (?1, 0, 0, 0)",
+                vals![org_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'organization', ?2, 'instance', ?1, ?3)",
+                vals![consumer_scope_key, org_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 VALUES (?1, ?1, 0)",
+                vals![consumer_scope_key],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 SELECT ?1, ancestor_scope_key, depth + 1
+                   FROM authorization_scope_ancestors
+                  WHERE descendant_scope_key = 'instance'",
+                vals![consumer_scope_key],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO memberships
+                 (principal_kind, principal_id, scope_key, role, created_at, incarnation_id)
+                 SELECT 'user', u.id, ?2, 'owner', ?3, ?4
+                   FROM users u
+                  WHERE u.id = ?1 AND u.deleted_at IS NULL",
+                vals![
+                    owner_user_id,
+                    consumer_scope_key,
+                    now,
+                    membership_incarnation
+                ],
+            )
+            .expecting(1),
+        ];
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if self.count_user_owned_orgs(owner_user_id).await? >= MAX_ORGS_PER_OWNER {
+                return Err(OrgOwnerLimitExceeded {
+                    max_orgs: MAX_ORGS_PER_OWNER,
+                }
+                .into());
+            }
+            return Err(error);
+        }
+        Ok(org_id)
+    }
+
     /// Soft-delete an org, opening a `grace_secs` grace window.
     ///
     /// Stamps `deleted_at = now` and `purge_after = now + grace_secs`. The org
@@ -121,11 +235,7 @@ impl Database {
                     )
                     .await?
                     .is_some();
-                if eligible {
-                    Err(error)
-                } else {
-                    Ok(false)
-                }
+                if eligible { Err(error) } else { Ok(false) }
             }
         }
     }
@@ -134,7 +244,11 @@ impl Database {
     ///
     /// Clears `deleted_at`/`purge_after` and bumps `owner_guard_version` on the
     /// org's scopes in one transaction, returning the org to active serving.
-    /// Returns `Ok(false)` when the org is unknown or was not soft-deleted.
+    /// Requires at least one live (non-deleted) human `owner` membership on the
+    /// organization so restoring an org can never yield an ownerless active
+    /// organization (`Hub.Iam.Owners.restore_owner_check_passes`). Returns
+    /// `Ok(false)` when the org is unknown, was not soft-deleted, or has no
+    /// live human owner.
     ///
     /// # Errors
     ///
@@ -145,7 +259,15 @@ impl Database {
             .checked_batch(&[
                 Statement::new(
                     "UPDATE orgs SET deleted_at = NULL, purge_after = NULL
-                      WHERE id = ?1 AND deleted_at IS NOT NULL",
+                      WHERE id = ?1 AND deleted_at IS NOT NULL
+                        AND EXISTS (
+                          SELECT 1 FROM memberships m
+                          JOIN users u ON u.id = m.principal_id
+                           WHERE m.scope_key = orgs.stable_id
+                             AND m.principal_kind = 'user'
+                             AND m.role = 'owner'
+                             AND u.deleted_at IS NULL
+                        )",
                     vals![org_id],
                 )
                 .expecting(1),
@@ -164,16 +286,21 @@ impl Database {
                 let restorable = self
                     .backend
                     .query_opt(
-                        "SELECT 1 FROM orgs WHERE id = ?1 AND deleted_at IS NOT NULL",
+                        "SELECT 1 FROM orgs o
+                          WHERE o.id = ?1 AND o.deleted_at IS NOT NULL
+                            AND EXISTS (
+                              SELECT 1 FROM memberships m
+                              JOIN users u ON u.id = m.principal_id
+                               WHERE m.scope_key = o.stable_id
+                                 AND m.principal_kind = 'user'
+                                 AND m.role = 'owner'
+                                 AND u.deleted_at IS NULL
+                            )",
                         &vals![org_id],
                     )
                     .await?
                     .is_some();
-                if restorable {
-                    Err(error)
-                } else {
-                    Ok(false)
-                }
+                if restorable { Err(error) } else { Ok(false) }
             }
         }
     }
@@ -341,23 +468,165 @@ impl Database {
                 .expecting(1),
             );
         }
+        // Fence any surviving (external or instance) scopes where service
+        // accounts owned by this organization held memberships before removing
+        // those membership rows (`IAM-8`).
         statements.push(
             Statement::new(
-                "DELETE FROM memberships
-                  WHERE principal_kind = 'service_account'
-                    AND principal_id IN (
-                      SELECT id FROM service_accounts WHERE org_id = ?1)",
-                vals![org_id],
+                format!(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE {guard}
+                        AND scope_key IN (
+                          SELECT m.scope_key FROM memberships m
+                           WHERE m.principal_kind = 'service_account'
+                             AND m.principal_id IN (
+                               SELECT id FROM service_accounts WHERE org_id = ?1
+                             )
+                        )"
+                ),
+                vals![org_id, scope, now],
             )
             .unchecked(),
         );
         statements.push(
             Statement::new(
-                "DELETE FROM tokens
-                  WHERE owner_kind = 'service_account'
-                    AND owner_id IN (
-                      SELECT id FROM service_accounts WHERE org_id = ?1)",
-                vals![org_id],
+                format!(
+                    "DELETE FROM memberships
+                      WHERE {guard}
+                        AND principal_kind = 'service_account'
+                        AND principal_id IN (
+                          SELECT id FROM service_accounts WHERE org_id = ?1)"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        // Explicitly couple all identity and protocol rows tied to the purged
+        // organization's service accounts or scopes in the same committing
+        // batch (`IAM-33`): device grants (including any granted on an
+        // external/instance scope whose issued token belongs to a purged
+        // service account), refresh families, API tokens, OIDC flows, and
+        // invitations.
+        statements.push(
+            Statement::new(
+                format!(
+                    "UPDATE device_codes SET denied = 1
+                      WHERE {guard}
+                        AND delivered_at IS NULL AND denied = 0
+                        AND (scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             )
+                          OR issued_token_id IN (
+                               SELECT id FROM tokens
+                                WHERE (owner_kind = 'service_account'
+                                       AND owner_id IN (
+                                         SELECT id FROM service_accounts WHERE org_id = ?1
+                                       ))
+                                   OR scope_key IN (
+                                        SELECT scope_key FROM authorization_scopes
+                                         WHERE org_id = ?1
+                                      )
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM device_codes
+                      WHERE {guard}
+                        AND (scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             )
+                          OR issued_token_id IN (
+                               SELECT id FROM tokens
+                                WHERE (owner_kind = 'service_account'
+                                       AND owner_id IN (
+                                         SELECT id FROM service_accounts WHERE org_id = ?1
+                                       ))
+                                   OR scope_key IN (
+                                        SELECT scope_key FROM authorization_scopes
+                                         WHERE org_id = ?1
+                                      )
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM refresh_token_families
+                      WHERE {guard}
+                        AND token_id IN (
+                          SELECT id FROM tokens
+                           WHERE (owner_kind = 'service_account'
+                                  AND owner_id IN (
+                                    SELECT id FROM service_accounts WHERE org_id = ?1
+                                  ))
+                              OR scope_key IN (
+                                   SELECT scope_key FROM authorization_scopes
+                                    WHERE org_id = ?1
+                                 )
+                        )"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM tokens
+                      WHERE {guard}
+                        AND ((owner_kind = 'service_account'
+                              AND owner_id IN (
+                                SELECT id FROM service_accounts WHERE org_id = ?1
+                              ))
+                          OR scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!("DELETE FROM oidc_flows WHERE {guard} AND org_id = ?1"),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM live_invitations
+                      WHERE {guard}
+                        AND (org_id = ?1
+                          OR scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             ))"
+                ),
+                vals![org_id, scope, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
+                format!(
+                    "DELETE FROM invitations
+                      WHERE {guard}
+                        AND (org_id = ?1
+                          OR scope_key IN (
+                               SELECT scope_key FROM authorization_scopes WHERE org_id = ?1
+                             ))"
+                ),
+                vals![org_id, scope, now],
             )
             .unchecked(),
         );
@@ -637,57 +906,48 @@ impl Database {
         let consumer_scope_key = format!("org:{}", incarnation.simple());
         let now = unix_now();
 
+        let Some(user_id) = owner_user_id else {
+            bail!("creating an organization from a plan requires a human owner user");
+        };
         let mut statements = Vec::with_capacity(7);
-        if let Some(user_id) = owner_user_id {
-            // Serialize concurrent org creations for the same owner before the
-            // SQL count guard runs under READ COMMITTED.
-            statements.push(CheckedStatement::row_lock(
-                "users",
-                "created_at",
-                "id = ?1 AND deleted_at IS NULL",
-                vals![user_id],
-                1,
-            ));
-            statements.push(
-                Statement::new(
-                    "INSERT INTO orgs
-                     (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
-                     SELECT ?1, ?2, ?3, ?4, ?5, ?5, ?6
-                     FROM users u
-                     WHERE u.id = ?7 AND u.deleted_at IS NULL
-                       AND (CAST(?8 AS BIGINT) IS NULL OR (
-                         SELECT COUNT(*)
-                         FROM memberships m
-                         JOIN authorization_scopes s ON s.scope_key = m.scope_key
-                         WHERE m.principal_kind = 'user'
-                           AND m.principal_id = ?7
-                           AND m.role = 'owner'
-                           AND s.kind = 'organization'
-                       ) < ?8)",
-                    vals![
-                        org_id,
-                        consumer_scope_key,
-                        slug,
-                        name,
-                        now,
-                        plan_id,
-                        user_id,
-                        max_orgs_per_owner
-                    ],
-                )
-                .expecting(1),
-            );
-        } else {
-            statements.push(
-                Statement::new(
-                    "INSERT INTO orgs
-                     (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
-                    vals![org_id, consumer_scope_key, slug, name, now, plan_id],
-                )
-                .expecting(1),
-            );
-        }
+        // Serialize concurrent org creations for the same owner before the
+        // SQL count guard runs under READ COMMITTED.
+        statements.push(CheckedStatement::row_lock(
+            "users",
+            "created_at",
+            "id = ?1 AND deleted_at IS NULL",
+            vals![user_id],
+            1,
+        ));
+        statements.push(
+            Statement::new(
+                "INSERT INTO orgs
+                 (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?5, ?6
+                 FROM users u
+                 WHERE u.id = ?7 AND u.deleted_at IS NULL
+                   AND (CAST(?8 AS BIGINT) IS NULL OR (
+                     SELECT COUNT(*)
+                     FROM memberships m
+                     JOIN authorization_scopes s ON s.scope_key = m.scope_key
+                     WHERE m.principal_kind = 'user'
+                       AND m.principal_id = ?7
+                       AND m.role = 'owner'
+                       AND s.kind = 'organization'
+                   ) < ?8)",
+                vals![
+                    org_id,
+                    consumer_scope_key,
+                    slug,
+                    name,
+                    now,
+                    plan_id,
+                    user_id,
+                    max_orgs_per_owner
+                ],
+            )
+            .expecting(1),
+        );
         statements.extend([
             Statement::new(
                 "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
@@ -855,13 +1115,249 @@ impl Database {
                     )
                     .await?
                     .is_some();
-                if eligible {
-                    Err(error)
-                } else {
-                    Ok(false)
-                }
+                if eligible { Err(error) } else { Ok(false) }
             }
         }
+    }
+
+    /// Creates an organization with its founder human owner, appends the audit
+    /// record, and atomically commits its reviewed control plan in one checked
+    /// SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OrgOwnerLimitExceeded`] when `owner_user_id` already owns
+    /// `max_orgs_per_owner` organizations, or an error for invalid identity,
+    /// duplicate slug, expired/stale plan, inactive founder, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_create_organization_plan(
+        &self,
+        org: &OrgRecord,
+        owner_user_id: i64,
+        max_orgs_per_owner: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
+        actor_label: &str,
+        audit_event_id: &str,
+    ) -> Result<()> {
+        aos_hub_model::domain::iam::validate_org_slug(&org.slug)
+            .map_err(|error| anyhow::anyhow!("invalid org slug '{}': {error}", org.slug))?;
+        validate_key_bytes(audit_event_id, "audit event id", 64)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let membership_incarnation = uuid::Uuid::new_v4().simple().to_string();
+        let statements = [
+            CheckedStatement::row_lock(
+                "users",
+                "created_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![owner_user_id],
+                1,
+            ),
+            plan_commit,
+            Statement::new(
+                "INSERT INTO orgs
+                 (id, stable_id, slug, name, created_at, updated_at, creation_plan_id)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?5, ?6
+                 FROM users u
+                 WHERE u.id = ?7 AND u.deleted_at IS NULL
+                   AND (CAST(?8 AS BIGINT) IS NULL OR (
+                     SELECT COUNT(*)
+                     FROM memberships m
+                     JOIN authorization_scopes s ON s.scope_key = m.scope_key
+                     WHERE m.principal_kind = 'user'
+                       AND m.principal_id = ?7
+                       AND m.role = 'owner'
+                       AND s.kind = 'organization'
+                   ) < ?8)",
+                vals![
+                    org.id,
+                    org.stable_id,
+                    org.slug,
+                    org.name,
+                    org.created_at,
+                    commit.plan_id,
+                    owner_user_id,
+                    max_orgs_per_owner
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO org_usage (org_id, used_bytes, object_count, updated_at)
+                 VALUES (?1, 0, 0, 0)",
+                vals![org.id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'organization', ?2, 'instance', ?1, ?3)",
+                vals![org.stable_id, org.id, org.created_at],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 VALUES (?1, ?1, 0)",
+                vals![org.stable_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 SELECT ?1, ancestor_scope_key, depth + 1
+                   FROM authorization_scope_ancestors
+                  WHERE descendant_scope_key = 'instance'",
+                vals![org.stable_id],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO memberships
+                 (principal_kind, principal_id, scope_key, role, created_at, incarnation_id)
+                 SELECT 'user', u.id, ?2, 'owner', ?3, ?4
+                   FROM users u
+                  WHERE u.id = ?1 AND u.deleted_at IS NULL",
+                vals![
+                    owner_user_id,
+                    org.stable_id,
+                    org.created_at,
+                    membership_incarnation
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO audit_log
+                 (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                  action, scope, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'topology.organization.create', ?6, ?7, ?8)",
+                vals![
+                    audit_event_id,
+                    commit.plan_id,
+                    commit.actor_kind,
+                    commit.actor_id,
+                    sanitize_log_text(actor_label),
+                    sanitize_log_text(&org.stable_id),
+                    sanitize_log_text(&org.slug),
+                    commit.applied_at
+                ],
+            )
+            .expecting(1),
+        ];
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if let Some(max_orgs) = max_orgs_per_owner
+                && self.count_user_owned_orgs(owner_user_id).await? >= max_orgs
+            {
+                return Err(OrgOwnerLimitExceeded { max_orgs }.into());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Updates an organization's profile metadata under CAS and atomically
+    /// commits its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the resource version changed, the plan is
+    /// expired/consumed/invalid, or on database failure.
+    pub async fn apply_update_organization_plan(
+        &self,
+        org_id: i64,
+        display_name: &str,
+        expected_resource_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE orgs SET name = ?2, resource_version = resource_version + 1,
+                     updated_at = ?3, mutation_plan_id = ?5
+                     WHERE id = ?1 AND deleted_at IS NULL AND resource_version = ?4",
+                    vals![
+                        org_id,
+                        display_name,
+                        commit.applied_at,
+                        expected_resource_version,
+                        commit.plan_id
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
+    }
+
+    /// Soft-deletes an organization under CAS, bumps scope guard versions,
+    /// appends the audit record, and atomically commits its reviewed control
+    /// plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the organization version changed, active write
+    /// fences remain, the plan is expired/consumed/invalid, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_delete_organization_plan(
+        &self,
+        org_id: i64,
+        org_stable_id: &str,
+        org_slug: &str,
+        grace_secs: i64,
+        expected_resource_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+        actor_label: &str,
+        audit_event_id: &str,
+    ) -> Result<()> {
+        validate_key_bytes(audit_event_id, "audit event id", 64)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let now = commit.applied_at;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE orgs SET deleted_at = ?2, purge_after = ?3,
+                     resource_version = resource_version + 1, updated_at = ?2,
+                     mutation_plan_id = ?5 WHERE id = ?1 AND deleted_at IS NULL
+                     AND resource_version = ?4
+                     AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
+                       JOIN binary_caches cache ON cache.id = ticket.cache_id
+                       WHERE cache.org_id = ?1 AND (ticket.active_cache_slot = 1 OR
+                         (ticket.state = 'completed'
+                           AND ticket.covered_inventory_generation IS NULL)))",
+                    vals![
+                        org_id,
+                        now,
+                        now + grace_secs,
+                        expected_resource_version,
+                        commit.plan_id
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE authorization_scopes
+                        SET owner_guard_version = owner_guard_version + 1
+                      WHERE org_id = ?1",
+                    vals![org_id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO audit_log
+                     (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                      action, scope, detail, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'topology.organization.delete', ?6, ?7, ?8)",
+                    vals![
+                        audit_event_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
+                        sanitize_log_text(actor_label),
+                        sanitize_log_text(org_stable_id),
+                        sanitize_log_text(org_slug),
+                        now
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await
     }
 
     /// Returns whether the latest organization mutation used the exact plan.
@@ -1178,11 +1674,16 @@ impl Database {
     ///
     /// Grants `to_user` the `owner` role at `org.stable_id` and revokes `from_user`'s
     /// owner grant there, in one transaction. The recipient need not have been
-    /// a member previously. Returns an error when the org is unknown.
+    /// a member previously. Locks the recipient's `users` row and enforces
+    /// [`MAX_ORGS_PER_OWNER`] inside the committing transaction so transfers
+    /// cannot bypass the per-owner organization cap.
     ///
     /// # Errors
     ///
-    /// Returns an error when no org has `org_id`, or on database failure.
+    /// Returns [`OrgOwnerLimitExceeded`] when `to_user` already owns
+    /// [`MAX_ORGS_PER_OWNER`] other organizations, or an error when no org has
+    /// `org_id`, the source is not an owner, the recipient is not live, or on
+    /// database failure.
     pub async fn transfer_org_ownership(
         &self,
         org_id: i64,
@@ -1198,10 +1699,16 @@ impl Database {
             .with_context(|| format!("no org with id {org_id}"))?;
         let now = unix_now();
         let recipient_incarnation = uuid::Uuid::new_v4().simple().to_string();
-        // Two self-contained writes with all values known up front: a batch,
-        // so this commits atomically on both native SQL and Worker HubDb.
-        self.backend
+        let result = self
+            .backend
             .checked_batch(&[
+                CheckedStatement::row_lock(
+                    "users",
+                    "created_at",
+                    "id = ?1 AND deleted_at IS NULL",
+                    vals![to_user],
+                    1,
+                ),
                 Statement::new(
                     "UPDATE authorization_scopes
                         SET owner_guard_version = owner_guard_version + 1
@@ -1215,8 +1722,19 @@ impl Database {
                                      AND source_owner.principal_kind = 'user'
                                      AND source_owner.principal_id = ?1
                                      AND source_owner.role = 'owner'
-                                     AND source_user.deleted_at IS NULL)",
-                    vals![from_user, to_user, org.stable_id],
+                                     AND source_user.deleted_at IS NULL)
+                        AND (
+                          SELECT COUNT(*)
+                            FROM memberships owned_orgs
+                            JOIN authorization_scopes owned_scope
+                              ON owned_scope.scope_key = owned_orgs.scope_key
+                           WHERE owned_orgs.principal_kind = 'user'
+                             AND owned_orgs.principal_id = ?2
+                             AND owned_orgs.role = 'owner'
+                             AND owned_scope.kind = 'organization'
+                             AND owned_orgs.scope_key != ?3
+                        ) < ?4",
+                    vals![from_user, to_user, org.stable_id, MAX_ORGS_PER_OWNER],
                 )
                 .expecting(1),
                 Statement::new(
@@ -1235,7 +1753,26 @@ impl Database {
                 )
                 .expecting(1),
             ])
-            .await?;
+            .await;
+        if let Err(error) = result {
+            let already_owner = self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM memberships
+                      WHERE principal_kind = 'user' AND principal_id = ?1
+                        AND scope_key = ?2 AND role = 'owner'",
+                    &vals![to_user, org.stable_id],
+                )
+                .await?
+                .is_some();
+            if !already_owner && self.count_user_owned_orgs(to_user).await? >= MAX_ORGS_PER_OWNER {
+                return Err(OrgOwnerLimitExceeded {
+                    max_orgs: MAX_ORGS_PER_OWNER,
+                }
+                .into());
+            }
+            return Err(error);
+        }
         Ok(())
     }
 }

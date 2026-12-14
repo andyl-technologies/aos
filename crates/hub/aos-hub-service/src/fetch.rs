@@ -28,8 +28,20 @@ use anyhow::{Context as _, Result, bail};
 use futures_util::TryStreamExt as _;
 use sha2::{Digest as _, Sha256};
 
-use aos_hub_db::backend::BackendBounds;
+#[cfg(feature = "full-service")]
+pub use aos_hub_db::backend::BackendBounds;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::SurfacePlacementRecord;
+
+#[cfg(all(not(feature = "full-service"), not(target_arch = "wasm32")))]
+pub trait BackendBounds: Send + Sync {}
+#[cfg(all(not(feature = "full-service"), not(target_arch = "wasm32")))]
+impl<T: Send + Sync + ?Sized> BackendBounds for T {}
+
+#[cfg(all(not(feature = "full-service"), target_arch = "wasm32"))]
+pub trait BackendBounds {}
+#[cfg(all(not(feature = "full-service"), target_arch = "wasm32"))]
+impl<T: ?Sized> BackendBounds for T {}
 
 /// Identifies semantic failures when checking an index against its stored pack.
 #[derive(Debug, thiserror::Error)]
@@ -1124,6 +1136,7 @@ pub trait OriginFetch: BackendBounds {
 }
 
 /// Resolves a [`SurfaceFetch`] for one explicit physical placement.
+#[cfg(feature = "full-service")]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
 pub trait SurfaceProvider: BackendBounds {

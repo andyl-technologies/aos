@@ -1,26 +1,94 @@
 //! Cache write-ticket admission, multipart part tracking, recovery, and completion.
 
+use std::collections::BTreeSet;
+
 use anyhow::{Context, Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
 use crate::db::{Database, validate_key_bytes};
 use crate::value::Row;
 
+use super::deletion_jobs::CACHE_GC_CLOCK_SKEW_SECS;
 use super::types::{
+    CacheMultipartUploadRecord, CacheReplicationCopyContext, CacheReplicationCopyRecord,
     CacheWriteTicketRecord, WriteObjectIdentity, WriteTicketPartRecord,
+    cache_replication_copy_config_key, cache_ticket_completed_attempt_config_key,
     quota_reservation_statements, validate_stable_key,
 };
+
+/// `instance_config` key holding the monotone 20-digit zero-padded cache
+/// inventory attempt counter (`CACHE-3`).
+pub(super) const CACHE_INVENTORY_ATTEMPT_COUNTER_KEY: &str = "cache_inventory_attempt_counter";
+
+/// Initial zero value for the 20-digit zero-padded inventory attempt counter.
+pub(super) const CACHE_INVENTORY_ATTEMPT_ZERO: &str = "00000000000000000000";
+
+/// Returns a statement recording the active inventory attempt counter at the
+/// moment `ticket_id` transitioned to `completed` (`CACHE-3`).
+pub(super) fn record_ticket_completed_attempt_statement(ticket_id: &str) -> CheckedStatement {
+    Statement::new(
+        "INSERT INTO instance_config (config_key, value)
+         VALUES (
+           ?1,
+           COALESCE(
+             (SELECT value FROM instance_config WHERE config_key = ?2),
+             ?3
+           )
+         )
+         ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+        vals![
+            cache_ticket_completed_attempt_config_key(ticket_id),
+            CACHE_INVENTORY_ATTEMPT_COUNTER_KEY,
+            CACHE_INVENTORY_ATTEMPT_ZERO
+        ],
+    )
+    .unchecked()
+}
+
+/// Returns a statement deleting any coupled replication copy record when a
+/// ticket leaves the `active` state (`CACHE-31`, `CACHE-36`).
+pub(super) fn delete_replication_copy_record_statement(ticket_id: &str) -> CheckedStatement {
+    Statement::new(
+        "DELETE FROM instance_config WHERE config_key = ?1",
+        vals![cache_replication_copy_config_key(ticket_id)],
+    )
+    .unchecked()
+}
+
+/// Signed provider request lifetime for cache multipart create/complete calls
+/// (1 hour, matching `Hub.Cache.Multipart.Timing.standard.requestLifetime`).
+pub const CACHE_MULTIPART_REQUEST_TTL_SECS: i64 = 3_600;
+
+/// Reserved ticket-ID prefix identifying internal placement-replication writes.
+///
+/// Client upload endpoints must reject tickets carrying this prefix so no
+/// client capability can write arbitrary bytes under a replication copy fence.
+pub const CACHE_REPLICATION_WRITE_TICKET_PREFIX: &str = "repl:";
+
+/// Returns whether `ticket_id` belongs to an internal placement-replication
+/// write ticket rather than a client upload ticket.
+#[must_use]
+pub fn is_replication_cache_write_ticket_id(ticket_id: &str) -> bool {
+    ticket_id.starts_with(CACHE_REPLICATION_WRITE_TICKET_PREFIX)
+}
 
 impl Database {
     /// Creates one durable cache-write fence pinned to reconciled physical identity.
     ///
-    /// An in-progress inventory does not block admission. Its atomic publish
-    /// rejects active tickets, while a completed write advances the cache epoch.
+    /// An in-progress inventory does not block admission. Admitting a ticket
+    /// advances `cache_gc_state.epoch` atomically so any GC plan captured
+    /// before this writer began is invalidated. When `nar_object_key` or
+    /// `referenced_narinfo_keys` are supplied for a `.narinfo` upload, each
+    /// required dependency key (excluding self-references) must already be
+    /// stored on the target placement and must not have an active deletion job
+    /// or in-flight deletion attempt.
     ///
     /// # Errors
     ///
-    /// Returns an error for stale authority, invalid identity, another active
-    /// cache write, an unvalidated credential, or database failure.
+    /// Returns an error for stale authority, invalid identity, a reserved
+    /// replication ticket ID, missing or deleting `.narinfo` dependencies,
+    /// another active cache write, an unvalidated credential, or database
+    /// failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_cache_write_ticket(
         &self,
@@ -40,8 +108,13 @@ impl Database {
         now: i64,
         prior_object: Option<&WriteObjectIdentity>,
         intended_object_hash: Option<&str>,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache write ticket id")?;
+        if is_replication_cache_write_ticket_id(ticket_id) {
+            bail!("client cache write ticket cannot use the reserved replication prefix");
+        }
         if prior_object.is_some() || intended_object_hash.is_some() {
             bail!("observing cache ticket cannot carry baseline identity");
         }
@@ -60,14 +133,25 @@ impl Database {
         {
             bail!("cache write ticket input is invalid");
         }
-        let statements = vec![
-            CheckedStatement::exact(
-                "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-                vals![cache_id],
-                1,
-            ),
-            Statement::new(
-                "INSERT INTO cache_write_tickets
+
+        let mut required_keys = BTreeSet::<&str>::new();
+        if let Some(nar_key) = nar_object_key {
+            if nar_key.is_empty() {
+                bail!("cache write ticket NAR dependency key is empty");
+            }
+            required_keys.insert(nar_key);
+        }
+        for ref_key in referenced_narinfo_keys {
+            if ref_key.is_empty() {
+                bail!("cache write ticket referenced narinfo key is empty");
+            }
+            if ref_key.as_str() != object_key {
+                required_keys.insert(ref_key.as_str());
+            }
+        }
+
+        let mut insert_sql = String::from(
+            "INSERT INTO cache_write_tickets
                  (ticket_id, cache_id, object_key, declared_size, upload_kind, placement_id,
                   prior_object_size, prior_object_hash, prior_object_etag, intended_object_hash,
                   placement_resource_version, placement_write_spec_version,
@@ -107,39 +191,200 @@ impl Database {
                        AND (owner.org_id IS NULL OR org.deleted_at IS NULL)
                        AND (owner.org_id = ?6
                          OR (owner.org_id IS NULL AND CAST(?6 AS BIGINT) IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.cache_id = ?2
+                       AND auth.reconciliation_state <> 'ready')
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
                      JOIN surface_objects object
                        ON object.id = job.surface_object_id
                       AND object.cache_id = job.cache_id
                      WHERE job.cache_id = ?2 AND job.active_slot = 1
-                       AND object.object_key = ?4)",
-                vals![
-                    ticket_id,
-                    cache_id,
-                    placement_id,
-                    object_key,
-                    upload_kind,
-                    quota_org_id,
-                    quota_delta_bytes,
-                    quota_delta_objects,
-                    expires_at,
-                    now,
-                    declared_size,
-                    prior_object.map(|identity| identity.size),
-                    prior_object.map(|identity| identity.sha256.as_str()),
-                    prior_object.and_then(|identity| identity.strong_etag.as_deref()),
-                    intended_object_hash,
-                    expected_placement_resource_version,
-                    expected_binding_write_revision,
-                    expected_write_credential_generation
-                ],
-            )
-            .expecting(1),
+                       AND object.object_key = ?4)
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.cache_id = ?2
+                       AND receipt.object_key = ?4
+                       AND (receipt.state IN ('requested', 'responded')
+                         OR (receipt.settled_at IS NULL
+                           AND receipt.settlement_expires_at IS NOT NULL
+                           AND receipt.settlement_expires_at > ?10)))",
+        );
+        let mut insert_values = vals![
+            ticket_id,
+            cache_id,
+            placement_id,
+            object_key,
+            upload_kind,
+            quota_org_id,
+            quota_delta_bytes,
+            quota_delta_objects,
+            expires_at,
+            now,
+            declared_size,
+            prior_object.map(|identity| identity.size),
+            prior_object.map(|identity| identity.sha256.as_str()),
+            prior_object.and_then(|identity| identity.strong_etag.as_deref()),
+            intended_object_hash,
+            expected_placement_resource_version,
+            expected_binding_write_revision,
+            expected_write_credential_generation
         ];
+        for (offset, dep_key) in required_keys.into_iter().enumerate() {
+            let param = 19 + offset;
+            insert_sql.push_str(&format!(
+                " AND (
+                     EXISTS (SELECT 1 FROM object_placements presence
+                       JOIN surface_objects dep_object
+                         ON dep_object.id = presence.surface_object_id
+                        AND dep_object.cache_id = presence.cache_id
+                       WHERE presence.cache_id = ?2
+                         AND presence.placement_id = ?3
+                         AND dep_object.object_key = ?{param}
+                         AND presence.state = 'present')
+                     OR EXISTS (SELECT 1 FROM cache_write_tickets completed_ticket
+                       WHERE completed_ticket.cache_id = ?2
+                         AND completed_ticket.placement_id = ?3
+                         AND completed_ticket.object_key = ?{param}
+                         AND ((completed_ticket.state = 'completed'
+                               AND completed_ticket.covered_inventory_generation IS NULL)
+                           OR (completed_ticket.upload_kind = 'presigned'
+                               AND completed_ticket.state = 'active'
+                               AND completed_ticket.direct_upload_acknowledged_at IS NOT NULL)))
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs dep_job
+                     JOIN surface_objects dep_object
+                       ON dep_object.id = dep_job.surface_object_id
+                      AND dep_object.cache_id = dep_job.cache_id
+                     WHERE dep_job.cache_id = ?2 AND dep_job.active_slot = 1
+                       AND dep_object.object_key = ?{param})
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts dep_receipt
+                     WHERE dep_receipt.cache_id = ?2
+                       AND dep_receipt.object_key = ?{param}
+                       AND (dep_receipt.state IN ('requested', 'responded')
+                         OR (dep_receipt.settled_at IS NULL
+                           AND dep_receipt.settlement_expires_at IS NOT NULL
+                           AND dep_receipt.settlement_expires_at > ?10)))"
+            ));
+            insert_values.push(crate::value::Value::Text(dep_key.to_string()));
+        }
+
+        let mut statements = vec![
+            CheckedStatement::exact(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?2,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = ?1",
+                vals![cache_id, ticket_id],
+                1,
+            ),
+            Statement::new(insert_sql, insert_values).expecting(1),
+        ];
+        if upload_kind == "multipart" {
+            statements.push(
+                Statement::new(
+                    "INSERT INTO cache_multipart_uploads
+                       (ticket_id, cache_id, placement_id, object_key, state,
+                        declared_size, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'creating', ?5, ?6)",
+                    vals![
+                        ticket_id,
+                        cache_id,
+                        placement_id,
+                        object_key,
+                        declared_size,
+                        now
+                    ],
+                )
+                .expecting(1),
+            );
+        }
         self.backend.checked_batch(&statements).await?;
         self.cache_write_ticket(ticket_id)
             .await?
             .context("created cache write ticket disappeared")
+    }
+
+    /// Verifies that a `.narinfo` upload's declared NAR archive and referenced
+    /// store-path `.narinfo` keys are already stored on `placement_id` and are
+    /// not actively deleting.
+    ///
+    /// Used on pre-admitted upload paths whose write ticket was minted before
+    /// the `.narinfo` body arrived.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any declared dependency key is absent, only
+    /// uncompleted-ticketed, has an active deletion job, has an in-flight
+    /// deletion receipt, or on database failure.
+    pub async fn assert_cache_narinfo_dependencies_present(
+        &self,
+        cache_id: i64,
+        placement_id: i64,
+        object_key: &str,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
+    ) -> Result<()> {
+        let mut required_keys = BTreeSet::<&str>::new();
+        if let Some(nar_key) = nar_object_key {
+            if nar_key.is_empty() {
+                bail!("cache narinfo NAR dependency key is empty");
+            }
+            required_keys.insert(nar_key);
+        }
+        for ref_key in referenced_narinfo_keys {
+            if ref_key.is_empty() {
+                bail!("cache narinfo referenced dependency key is empty");
+            }
+            if ref_key.as_str() != object_key {
+                required_keys.insert(ref_key.as_str());
+            }
+        }
+        for dep_key in required_keys {
+            let satisfied = self
+                .backend
+                .query_opt(
+                    "SELECT 1 FROM cache_gc_state state
+                     WHERE state.cache_id = ?1
+                       AND (
+                         EXISTS (SELECT 1 FROM object_placements presence
+                           JOIN surface_objects dep_object
+                             ON dep_object.id = presence.surface_object_id
+                            AND dep_object.cache_id = presence.cache_id
+                           WHERE presence.cache_id = ?1
+                             AND presence.placement_id = ?2
+                             AND dep_object.object_key = ?3
+                             AND presence.state = 'present')
+                         OR EXISTS (SELECT 1 FROM cache_write_tickets completed_ticket
+                           WHERE completed_ticket.cache_id = ?1
+                             AND completed_ticket.placement_id = ?2
+                             AND completed_ticket.object_key = ?3
+                             AND ((completed_ticket.state = 'completed'
+                                   AND completed_ticket.covered_inventory_generation IS NULL)
+                               OR (completed_ticket.upload_kind = 'presigned'
+                                   AND completed_ticket.state = 'active'
+                                   AND completed_ticket.direct_upload_acknowledged_at IS NOT NULL)))
+                       )
+                       AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs dep_job
+                         JOIN surface_objects dep_object
+                           ON dep_object.id = dep_job.surface_object_id
+                          AND dep_object.cache_id = dep_job.cache_id
+                         WHERE dep_job.cache_id = ?1 AND dep_job.active_slot = 1
+                           AND dep_object.object_key = ?3)
+                       AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts dep_receipt
+                         WHERE dep_receipt.cache_id = ?1
+                           AND dep_receipt.object_key = ?3
+                           AND dep_receipt.state IN ('requested', 'responded'))",
+                    &vals![cache_id, placement_id, dep_key],
+                )
+                .await?
+                .is_some();
+            if !satisfied {
+                bail!(
+                    "narinfo dependency '{dep_key}' is missing or actively deleting on placement {placement_id}"
+                );
+            }
+        }
+        Ok(())
     }
 
     /// Activates an observing cache-write fence after capturing its baseline.
@@ -235,7 +480,7 @@ impl Database {
                      = cache_write_tickets.binding_resource_version
                    AND credential.validation_state = 'valid'
                    AND cache_state.inventory_generation
-                     = cache_write_tickets.starting_inventory_generation)",
+                     >= cache_write_tickets.starting_inventory_generation)",
                 vals![
                     ticket_id,
                     expected_version,
@@ -251,18 +496,34 @@ impl Database {
             )
             .expecting(1),
         );
+        statements.push(
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = 'active'
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_version],
+            )
+            .expecting(1),
+        );
         Ok(statements)
     }
 
     /// Creates a durable direct-origin PUT fence with exact write and presign pins.
     ///
     /// Inventory publication rejects an active ticket, so a scan can be
-    /// discarded without delaying a client upload.
+    /// discarded without delaying a client upload. Admitting a ticket advances
+    /// `cache_gc_state.epoch` atomically so any GC plan captured beforehand is
+    /// invalidated.
     ///
     /// # Errors
     ///
     /// Returns an error for stale authority, an invalid presign credential,
-    /// deletion overlap, another same-key write, or database failure.
+    /// a reserved replication ticket ID, deletion overlap, another same-key
+    /// write, or database failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_presigned_cache_write_ticket(
         &self,
@@ -283,6 +544,9 @@ impl Database {
         intended_object_hash: Option<&str>,
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache write ticket id")?;
+        if is_replication_cache_write_ticket_id(ticket_id) {
+            bail!("presigned cache write ticket cannot use the reserved replication prefix");
+        }
         if prior_object.is_some() || intended_object_hash.is_some() {
             bail!("observing presigned ticket cannot carry baseline identity");
         }
@@ -302,8 +566,12 @@ impl Database {
         }
         let statements = vec![
             CheckedStatement::exact(
-                "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-                vals![cache_id],
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?2,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = ?1",
+                vals![cache_id, ticket_id],
                 1,
             ),
             Statement::new(
@@ -360,7 +628,14 @@ impl Database {
                  JOIN surface_objects object ON object.id = job.surface_object_id
                    AND object.cache_id = job.cache_id
                  WHERE job.cache_id = ?2 AND job.active_slot = 1
-                   AND object.object_key = ?4)",
+                   AND object.object_key = ?4)
+               AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                 WHERE receipt.cache_id = ?2
+                   AND receipt.object_key = ?4
+                   AND (receipt.state IN ('requested', 'responded')
+                     OR (receipt.settled_at IS NULL
+                       AND receipt.settlement_expires_at IS NOT NULL
+                       AND receipt.settlement_expires_at > ?9)))",
                 vals![
                     ticket_id,
                     cache_id,
@@ -483,6 +758,7 @@ impl Database {
                   AND credential.generation = ticket.write_credential_generation
                  JOIN cache_gc_state cache_state ON cache_state.cache_id = ticket.cache_id
                  WHERE ticket.cache_id = ?1 AND ticket.object_key = ?2
+                   AND ticket.ticket_id NOT LIKE 'repl:%'
                    AND ticket.declared_size = ?3 AND ticket.upload_kind = ?4
                    AND ticket.state = ?5 AND ticket.active_cache_slot = 1
                    AND ticket.expires_at > ?6
@@ -503,7 +779,7 @@ impl Database {
                    AND binding.resource_version = ticket.binding_resource_version
                    AND credential.validation_state = 'valid'
                    AND cache_state.inventory_generation
-                     = ticket.starting_inventory_generation
+                     >= ticket.starting_inventory_generation
                    AND (?5 <> 'completing' OR ticket.backend_upload_id IS NOT NULL)",
                 &vals![
                     cache_id,
@@ -710,11 +986,14 @@ impl Database {
     ///
     /// The linked full inventory must cover the delta before GC may plan. The
     /// epoch advance and slot release are atomic, so an old reviewed plan can
-    /// never race the recovery scan.
+    /// never race the recovery scan. Multipart tickets with a dedicated
+    /// `cache_multipart_uploads` row are refused until that row is settled
+    /// (`CACHE-38`).
     ///
     /// # Errors
     ///
-    /// Returns an error for a stale/non-expired ticket or database failure.
+    /// Returns an error for a stale/non-expired ticket, an unsettled multipart
+    /// upload row, or database failure.
     pub async fn recover_expired_cache_write_ticket(
         &self,
         ticket_id: &str,
@@ -734,10 +1013,30 @@ impl Database {
                        AND expires_at <= ?3
                        AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
                          WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
-                           AND session.state NOT IN ('committed', 'aborted'))",
+                           AND session.state NOT IN ('committed', 'aborted'))
+                       AND (upload_kind <> 'multipart' OR NOT EXISTS (
+                         SELECT 1 FROM cache_multipart_uploads upload
+                         WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                           AND upload.state NOT IN ('completed', 'aborted', 'leaked')
+                       ))",
                     vals![ticket_id, expected_version, now],
                 )
                 .expecting(1),
+                Statement::new(
+                    "INSERT INTO cache_location_quota_charges
+                       (cache_id, placement_id, object_key, org_id, charged_bytes, updated_at)
+                     SELECT cache_id, placement_id, object_key, quota_org_id,
+                            COALESCE(observed_final_size, declared_size), ?2
+                     FROM cache_write_tickets
+                     WHERE ticket_id = ?1 AND state = 'completed' AND finished_at = ?2
+                       AND quota_org_id IS NOT NULL
+                     ON CONFLICT(cache_id, placement_id, object_key) DO UPDATE SET
+                       org_id = excluded.org_id,
+                       charged_bytes = excluded.charged_bytes,
+                       updated_at = excluded.updated_at",
+                    vals![ticket_id, now],
+                )
+                .unchecked(),
                 Statement::new(
                     "UPDATE cache_gc_state SET epoch = epoch + 1,
                        epoch_owner_token = ?1, resource_version = resource_version + 1
@@ -747,6 +1046,8 @@ impl Database {
                     vals![ticket_id, now],
                 )
                 .expecting(1),
+                record_ticket_completed_attempt_statement(ticket_id),
+                delete_replication_copy_record_statement(ticket_id),
             ])
             .await
     }
@@ -756,10 +1057,13 @@ impl Database {
     /// The declaration remains charged, the cache epoch advances, and a later
     /// complete inventory must cover the ticket before GC may plan. Negative or
     /// delayed backend evidence can therefore never release an attempted write.
+    /// Multipart tickets with a dedicated `cache_multipart_uploads` row are
+    /// refused until that row is settled (`CACHE-38`).
     ///
     /// # Errors
     ///
-    /// Returns an error for stale/non-attempted state or database failure.
+    /// Returns an error for stale/non-attempted state, an unsettled multipart
+    /// upload row, or database failure.
     pub async fn mark_cache_write_ticket_uncertain(
         &self,
         ticket_id: &str,
@@ -778,10 +1082,30 @@ impl Database {
                        AND state IN ('active', 'completing') AND active_cache_slot = 1
                        AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
                          WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
-                           AND session.state NOT IN ('committed', 'aborted'))",
+                           AND session.state NOT IN ('committed', 'aborted'))
+                       AND (upload_kind <> 'multipart' OR NOT EXISTS (
+                         SELECT 1 FROM cache_multipart_uploads upload
+                         WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                           AND upload.state NOT IN ('completed', 'aborted', 'leaked')
+                       ))",
                     vals![ticket_id, expected_version, now],
                 )
                 .expecting(1),
+                Statement::new(
+                    "INSERT INTO cache_location_quota_charges
+                       (cache_id, placement_id, object_key, org_id, charged_bytes, updated_at)
+                     SELECT cache_id, placement_id, object_key, quota_org_id,
+                            COALESCE(observed_final_size, declared_size), ?2
+                     FROM cache_write_tickets
+                     WHERE ticket_id = ?1 AND state = 'completed' AND finished_at = ?2
+                       AND quota_org_id IS NOT NULL
+                     ON CONFLICT(cache_id, placement_id, object_key) DO UPDATE SET
+                       org_id = excluded.org_id,
+                       charged_bytes = excluded.charged_bytes,
+                       updated_at = excluded.updated_at",
+                    vals![ticket_id, now],
+                )
+                .unchecked(),
                 Statement::new(
                     "UPDATE cache_gc_state SET epoch = epoch + 1,
                        epoch_owner_token = ?1, resource_version = resource_version + 1
@@ -791,6 +1115,8 @@ impl Database {
                     vals![ticket_id, now],
                 )
                 .expecting(1),
+                record_ticket_completed_attempt_statement(ticket_id),
+                delete_replication_copy_record_statement(ticket_id),
             ])
             .await
     }
@@ -967,25 +1293,44 @@ impl Database {
             bail!("cache backend creation lease is invalid");
         }
         self.backend
-            .checked_batch(&[Statement::new(
-                "UPDATE cache_write_tickets
-                 SET backend_create_token = ?3, backend_create_expires_at = ?4,
-                     resource_version = resource_version + 1
-                 WHERE ticket_id = ?1 AND resource_version = ?2
-                   AND upload_kind = 'multipart' AND state = 'active'
-                   AND active_cache_slot = 1 AND backend_upload_id IS NULL
-                   AND expires_at > ?5
-                   AND (backend_create_token IS NULL
-                     OR backend_create_expires_at <= ?5)",
-                vals![
-                    ticket_id,
-                    expected_version,
-                    create_token,
-                    lease_expires_at,
-                    now
-                ],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE cache_write_tickets
+                     SET backend_create_token = ?3, backend_create_expires_at = ?4,
+                         resource_version = resource_version + 1
+                     WHERE ticket_id = ?1 AND resource_version = ?2
+                       AND upload_kind = 'multipart' AND state = 'active'
+                       AND active_cache_slot = 1 AND backend_upload_id IS NULL
+                       AND expires_at > ?5
+                       AND (backend_create_token IS NULL
+                         OR backend_create_expires_at <= ?5)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_multipart_uploads upload
+                         WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                           AND upload.state <> 'creating'
+                       )",
+                    vals![
+                        ticket_id,
+                        expected_version,
+                        create_token,
+                        lease_expires_at,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE cache_multipart_uploads
+                     SET create_token = ?2,
+                         create_dispatched_at = ?4,
+                         create_expires_at = ?3,
+                         create_closed_at = NULL,
+                         resource_version = resource_version + 1
+                     WHERE ticket_id = ?1 AND state = 'creating'
+                       AND backend_upload_id IS NULL",
+                    vals![ticket_id, create_token, lease_expires_at, now],
+                )
+                .unchecked(),
+            ])
             .await?;
         self.cache_write_ticket(ticket_id)
             .await?
@@ -1010,24 +1355,43 @@ impl Database {
             bail!("backend multipart upload id is empty");
         }
         self.backend
-            .checked_batch(&[Statement::new(
-                "UPDATE cache_write_tickets
-                 SET backend_upload_id = ?4, backend_create_token = NULL,
-                     backend_create_expires_at = NULL,
-                     resource_version = resource_version + 1
-                 WHERE ticket_id = ?1 AND resource_version = ?2
-                   AND upload_kind = 'multipart' AND state = 'active'
-                   AND backend_upload_id IS NULL AND backend_create_token = ?3
-                   AND backend_create_expires_at > ?5 AND expires_at > ?5",
-                vals![
-                    ticket_id,
-                    expected_version,
-                    expected_create_token,
-                    backend_upload_id,
-                    now
-                ],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE cache_write_tickets
+                     SET backend_upload_id = ?4, backend_create_token = NULL,
+                         backend_create_expires_at = NULL,
+                         resource_version = resource_version + 1
+                     WHERE ticket_id = ?1 AND resource_version = ?2
+                       AND upload_kind = 'multipart' AND state = 'active'
+                       AND backend_upload_id IS NULL AND backend_create_token = ?3
+                       AND backend_create_expires_at > ?5 AND expires_at > ?5
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_multipart_uploads upload
+                         WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                           AND upload.state <> 'creating'
+                       )",
+                    vals![
+                        ticket_id,
+                        expected_version,
+                        expected_create_token,
+                        backend_upload_id,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE cache_multipart_uploads
+                     SET state = 'ready',
+                         backend_upload_id = ?3,
+                         create_token = NULL,
+                         create_closed_at = ?4,
+                         resource_version = resource_version + 1
+                     WHERE ticket_id = ?1 AND state = 'creating'
+                       AND create_token = ?2 AND backend_upload_id IS NULL",
+                    vals![ticket_id, expected_create_token, backend_upload_id, now],
+                )
+                .unchecked(),
+            ])
             .await?;
         self.cache_write_ticket(ticket_id)
             .await?
@@ -1102,6 +1466,16 @@ impl Database {
                     ],
                 )
                 .expecting(1),
+                Statement::new(
+                    "UPDATE cache_multipart_uploads
+                     SET declared_parts_count = declared_parts_count + 1,
+                         declared_parts_bytes = declared_parts_bytes + ?2,
+                         resource_version = resource_version + 1
+                     WHERE ticket_id = ?1 AND state = 'ready'
+                       AND declared_parts_bytes + ?2 <= declared_size",
+                    vals![ticket_id, part_size],
+                )
+                .unchecked(),
             ])
             .await;
         if let Err(error) = admission {
@@ -1272,31 +1646,49 @@ impl Database {
         expected_version: i64,
         now: i64,
     ) -> Result<CacheWriteTicketRecord> {
+        let complete_expires_at = now.saturating_add(CACHE_MULTIPART_REQUEST_TTL_SECS);
         self.backend
-            .checked_batch(&[Statement::new(
-                "UPDATE cache_write_tickets SET state = 'completing',
-               resource_version = resource_version + 1
-             WHERE ticket_id = ?1 AND resource_version = ?2
-               AND state = 'active' AND active_cache_slot = 1
-               AND upload_kind = 'multipart' AND expires_at > ?3
-               AND uploaded_size = declared_size
-               AND NOT EXISTS (SELECT 1 FROM cache_write_ticket_parts part
-                 WHERE part.ticket_id = cache_write_tickets.ticket_id
-                   AND part.state <> 'confirmed')
-               AND declared_size = (SELECT COALESCE(SUM(part.admitted_size), 0)
-                 FROM cache_write_ticket_parts part
-                 WHERE part.ticket_id = cache_write_tickets.ticket_id)
-               AND 1 = (SELECT COALESCE(MIN(part.part_number), 0)
-                 FROM cache_write_ticket_parts part
-                 WHERE part.ticket_id = cache_write_tickets.ticket_id)
-               AND (SELECT COUNT(*) FROM cache_write_ticket_parts part
-                 WHERE part.ticket_id = cache_write_tickets.ticket_id)
-                 = (SELECT COALESCE(MAX(part.part_number), 0)
-                 FROM cache_write_ticket_parts part
-                 WHERE part.ticket_id = cache_write_tickets.ticket_id)",
-                vals![ticket_id, expected_version, now],
-            )
-            .expecting(1)])
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE cache_write_tickets SET state = 'completing',
+                   resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND state = 'active' AND active_cache_slot = 1
+                   AND upload_kind = 'multipart' AND expires_at > ?3
+                   AND uploaded_size = declared_size
+                   AND NOT EXISTS (SELECT 1 FROM cache_multipart_uploads upload
+                     WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                       AND upload.state NOT IN ('ready', 'completing'))
+                   AND NOT EXISTS (SELECT 1 FROM cache_write_ticket_parts part
+                     WHERE part.ticket_id = cache_write_tickets.ticket_id
+                       AND part.state <> 'confirmed')
+                   AND declared_size = (SELECT COALESCE(SUM(part.admitted_size), 0)
+                     FROM cache_write_ticket_parts part
+                     WHERE part.ticket_id = cache_write_tickets.ticket_id)
+                   AND 1 = (SELECT COALESCE(MIN(part.part_number), 0)
+                     FROM cache_write_ticket_parts part
+                     WHERE part.ticket_id = cache_write_tickets.ticket_id)
+                   AND (SELECT COUNT(*) FROM cache_write_ticket_parts part
+                     WHERE part.ticket_id = cache_write_tickets.ticket_id)
+                     = (SELECT COALESCE(MAX(part.part_number), 0)
+                     FROM cache_write_ticket_parts part
+                     WHERE part.ticket_id = cache_write_tickets.ticket_id)",
+                    vals![ticket_id, expected_version, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE cache_multipart_uploads
+                     SET state = 'completing',
+                         complete_dispatched_at = COALESCE(complete_dispatched_at, ?2),
+                         complete_expires_at = COALESCE(complete_expires_at, ?3),
+                         complete_closed_at = NULL,
+                         resource_version = resource_version + 1
+                     WHERE ticket_id = ?1 AND state = 'ready'
+                       AND declared_parts_bytes = declared_size",
+                    vals![ticket_id, now, complete_expires_at],
+                )
+                .unchecked(),
+            ])
             .await?;
         self.cache_write_ticket(ticket_id)
             .await?
@@ -1321,6 +1713,9 @@ impl Database {
         now: i64,
         allow_completing_multipart: bool,
     ) -> Result<CacheWriteTicketRecord> {
+        if is_replication_cache_write_ticket_id(ticket_id) {
+            bail!("replication write ticket cannot be used for client uploads");
+        }
         let row = self
             .backend
             .query_opt(
@@ -1373,7 +1768,7 @@ impl Database {
                    AND (ticket.presign_credential_generation IS NULL
                      OR presign.validation_state = 'valid')
                    AND state.inventory_generation
-                     = ticket.starting_inventory_generation",
+                     >= ticket.starting_inventory_generation",
                 &vals![
                     ticket_id,
                     cache_id,
@@ -1443,8 +1838,11 @@ impl Database {
             bail!("direct cache settlement original owner differs");
         };
         anyhow::ensure!(
-            record.state == crate::direct_upload::DirectSessionState::StagedVerified
-                && record.stage_evidence.is_some()
+            matches!(
+                record.state,
+                crate::direct_upload::DirectSessionState::Promoting
+                    | crate::direct_upload::DirectSessionState::StagedVerified
+            ) && record.stage_evidence.is_some()
                 && record.complete_intent.is_some()
                 && record.baselines.len() == record.admission.placements.len(),
             "direct cache settlement positive originals absent"
@@ -1479,6 +1877,9 @@ impl Database {
                    AND (upload_kind = 'single' OR (upload_kind = 'multipart'
                      AND observed_final_size = declared_size
                      AND uploaded_size = declared_size
+                     AND NOT EXISTS (SELECT 1 FROM cache_multipart_uploads upload
+                       WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                         AND upload.state NOT IN ('completing', 'completed'))
                      AND NOT EXISTS (SELECT 1 FROM cache_write_ticket_parts part
                        WHERE part.ticket_id = cache_write_tickets.ticket_id
                          AND part.state <> 'confirmed')
@@ -1514,6 +1915,30 @@ impl Database {
             )
             .expecting(1),
             Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET state = 'completed',
+                     settled_at = COALESCE(settled_at, ?2),
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND state = 'completing'",
+                vals![ticket_id, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO cache_location_quota_charges
+                   (cache_id, placement_id, object_key, org_id, charged_bytes, updated_at)
+                 SELECT cache_id, placement_id, object_key, quota_org_id,
+                        COALESCE(observed_final_size, declared_size), ?2
+                 FROM cache_write_tickets
+                 WHERE ticket_id = ?1 AND state = 'completed' AND finished_at = ?2
+                   AND quota_org_id IS NOT NULL
+                 ON CONFLICT(cache_id, placement_id, object_key) DO UPDATE SET
+                   org_id = excluded.org_id,
+                   charged_bytes = excluded.charged_bytes,
+                   updated_at = excluded.updated_at",
+                vals![ticket_id, now],
+            )
+            .unchecked(),
+            Statement::new(
                 "UPDATE cache_gc_state SET epoch = epoch + 1,
                        epoch_owner_token = ?1, resource_version = resource_version + 1
                      WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
@@ -1522,14 +1947,23 @@ impl Database {
                 vals![ticket_id, now],
             )
             .expecting(1),
+            record_ticket_completed_attempt_statement(ticket_id),
+            delete_replication_copy_record_statement(ticket_id),
         ])
     }
 
     /// Releases a ticket after a backend-confirmed abort or pre-write failure.
     ///
+    /// For multipart tickets backed by `cache_multipart_uploads`, refuses while
+    /// a provider session or in-flight `create_multipart` request (within its
+    /// signed expiry plus [`CACHE_GC_CLOCK_SKEW_SECS`]) may still exist unless
+    /// the upload row is already settled (`CACHE-38`, `CACHE-39`).
+    ///
     /// # Errors
     ///
-    /// Returns an error for stale state or database failure.
+    /// Returns an error for stale state, an unsettled multipart upload row, an
+    /// in-flight create request within its expiry+skew window, or database
+    /// failure.
     pub async fn abort_cache_write_ticket(
         &self,
         ticket_id: &str,
@@ -1543,13 +1977,52 @@ impl Database {
             0,
             Statement::new(
                 "UPDATE cache_write_tickets SET resource_version = resource_version
-             WHERE ticket_id = ?1 AND resource_version = ?2
-               AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
-                 WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
-                   AND session.state NOT IN ('committed', 'aborted'))",
-                vals![ticket_id, expected_version],
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                     WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
+                       AND session.state NOT IN ('committed', 'aborted'))
+                   AND NOT (
+                     upload_kind = 'multipart'
+                     AND backend_upload_id IS NULL
+                     AND backend_create_expires_at IS NOT NULL
+                     AND backend_create_expires_at + ?4 > ?3
+                   )
+                   AND (upload_kind <> 'multipart' OR NOT EXISTS (
+                     SELECT 1 FROM cache_multipart_uploads upload
+                     WHERE upload.ticket_id = cache_write_tickets.ticket_id
+                       AND upload.state NOT IN ('aborted', 'completed', 'leaked')
+                       AND NOT (
+                         upload.backend_upload_id IS NULL
+                         AND upload.state IN ('creating', 'aborting')
+                         AND (upload.create_dispatched_at IS NULL
+                           OR upload.create_closed_at IS NOT NULL
+                           OR (upload.create_expires_at IS NOT NULL
+                             AND upload.create_expires_at + ?4 <= ?3))
+                       )
+                   ))",
+                vals![ticket_id, expected_version, now, CACHE_GC_CLOCK_SKEW_SECS],
             )
             .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET state = 'aborted',
+                     create_closed_at = CASE
+                       WHEN create_dispatched_at IS NOT NULL AND create_closed_at IS NULL
+                       THEN ?2 ELSE create_closed_at END,
+                     settled_at = ?2,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1
+                   AND backend_upload_id IS NULL
+                   AND state IN ('creating', 'aborting')
+                   AND (create_dispatched_at IS NULL
+                     OR create_closed_at IS NOT NULL
+                     OR (create_expires_at IS NOT NULL
+                       AND create_expires_at + ?3 <= ?2))",
+                vals![ticket_id, now, CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .unchecked(),
         );
         self.backend.checked_batch(&statements).await
     }
@@ -1601,6 +2074,18 @@ impl Database {
                 vals![ticket_id, expected_version, state, now],
             )
             .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = ?3
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_version, state],
+            )
+            .expecting(1),
+            delete_replication_copy_record_statement(ticket_id),
         ])
     }
 
@@ -1647,6 +2132,18 @@ impl Database {
                 vals![ticket_id, expected_version, now],
             )
             .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = 'aborted'
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_version],
+            )
+            .expecting(1),
+            delete_replication_copy_record_statement(ticket_id),
         ]
     }
 
@@ -1688,19 +2185,139 @@ impl Database {
         Ok(edges)
     }
 
-    /// Creates one active replication write ticket on a destination placement
-    /// while fencing against active deletion jobs and reserving org quota.
-    ///
-    /// Fails closed when the destination placement lacks a valid write revision,
-    /// valid credential, or GC state. When the destination placement already has
-    /// a `present` copy of `object_key`, only the positive byte delta above the
-    /// existing present size is reserved so overwrites are never double-charged.
+    /// Returns active catalogued `(nar_object_key, referenced_narinfo_keys)`
+    /// dependencies for `store_hash` in `cache_id`, when the store path is
+    /// already catalogued in `cache_objects`.
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid identity, an active deletion job overlapping
-    /// the key, missing destination write revision or GC state, quota
-    /// exhaustion, stale placement topology, or database failure.
+    /// Returns an error on database failure.
+    pub async fn cache_narinfo_dependencies(
+        &self,
+        cache_id: i64,
+        store_hash: &str,
+    ) -> Result<Option<(String, Vec<String>)>> {
+        let Some(nar_row) = self
+            .backend
+            .query_opt(
+                "SELECT object.id, nar.object_key
+                 FROM cache_objects object
+                 JOIN surface_objects nar
+                   ON nar.id = object.nar_surface_object_id
+                  AND nar.cache_id = object.cache_id
+                 WHERE object.cache_id = ?1
+                   AND object.store_hash = ?2
+                   AND object.lifecycle_state = 'active'",
+                &vals![cache_id, store_hash],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let cache_object_id: i64 = nar_row.get(0)?;
+        let nar_key: String = nar_row.get(1)?;
+        let ref_rows = self
+            .backend
+            .query(
+                "SELECT referenced_store_hash
+                 FROM cache_object_references
+                 WHERE cache_id = ?1 AND cache_object_id = ?2
+                 ORDER BY referenced_store_hash",
+                &vals![cache_id, cache_object_id],
+            )
+            .await?;
+        let mut refs = Vec::with_capacity(ref_rows.len());
+        for row in ref_rows {
+            let referenced_hash: String = row.get(0)?;
+            if referenced_hash != store_hash {
+                refs.push(format!("{referenced_hash}.narinfo"));
+            }
+        }
+        Ok(Some((nar_key, refs)))
+    }
+
+    /// Returns object keys already known present in SQL on `placement_id` for
+    /// `cache_id` (either `object_placements.state = 'present'` or an uncovered
+    /// completed write ticket on the same placement).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn cache_placement_known_present_keys(
+        &self,
+        cache_id: i64,
+        placement_id: i64,
+    ) -> Result<BTreeSet<String>> {
+        let rows = self
+            .backend
+            .query(
+                "SELECT object.object_key
+                 FROM object_placements presence
+                 JOIN surface_objects object
+                   ON object.id = presence.surface_object_id
+                  AND object.cache_id = presence.cache_id
+                 WHERE presence.cache_id = ?1
+                   AND presence.placement_id = ?2
+                   AND presence.state = 'present'
+                 UNION
+                 SELECT ticket.object_key
+                 FROM cache_write_tickets ticket
+                 WHERE ticket.cache_id = ?1
+                   AND ticket.placement_id = ?2
+                   AND ((ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL)
+                     OR (ticket.upload_kind = 'presigned'
+                         AND ticket.state = 'active'
+                         AND ticket.direct_upload_acknowledged_at IS NOT NULL))",
+                &vals![cache_id, placement_id],
+            )
+            .await?;
+        let mut keys = BTreeSet::new();
+        for row in rows {
+            keys.insert(row.get::<String>(0)?);
+        }
+        Ok(keys)
+    }
+
+    /// Reads the active replication-copy record coupled to `ticket_id`, if any
+    /// (`CACHE-31`, `CACHE-36`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure or malformed persisted JSON.
+    pub async fn cache_replication_copy_record(
+        &self,
+        ticket_id: &str,
+    ) -> Result<Option<CacheReplicationCopyRecord>> {
+        let key = cache_replication_copy_config_key(ticket_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(None);
+        };
+        let record: CacheReplicationCopyRecord =
+            serde_json::from_str(&raw).context("decoding cache replication copy record")?;
+        Ok(Some(record))
+    }
+
+    /// Creates one active replication write ticket on a destination placement
+    /// while fencing against active deletion jobs, enforcing `.narinfo`
+    /// destination dependency presence (`CACHE-32`), reserving org quota, and
+    /// optionally persisting a coupled active copy record (`CACHE-31`, `CACHE-36`).
+    ///
+    /// Fails closed when the destination placement lacks a valid write revision,
+    /// valid credential, or GC state, or when any required `.narinfo` NAR
+    /// archive or referenced `.narinfo` dependency is missing or actively
+    /// deleting on the destination placement. When the destination placement
+    /// already has a `present` copy of `object_key`, only the positive byte
+    /// delta above the existing present size is reserved so overwrites are
+    /// never double-charged.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identity, an active deletion job or
+    /// unsettled deletion receipt overlapping the key or its dependencies,
+    /// missing destination `.narinfo` dependencies, missing destination write
+    /// revision or GC state, quota exhaustion, stale placement topology, or
+    /// database failure.
     #[allow(clippy::too_many_arguments)]
     pub async fn begin_cache_replication_write_ticket(
         &self,
@@ -1715,8 +2332,18 @@ impl Database {
         quota_delta_objects: i64,
         expires_at: i64,
         now: i64,
+        intended_object_hash: Option<&str>,
+        nar_object_key: Option<&str>,
+        referenced_narinfo_keys: &[String],
+        copy_context: Option<&CacheReplicationCopyContext>,
     ) -> Result<CacheWriteTicketRecord> {
         validate_stable_key(ticket_id, "cache replication write ticket id")?;
+        if !is_replication_cache_write_ticket_id(ticket_id) {
+            bail!(
+                "cache replication write ticket id must use the '{CACHE_REPLICATION_WRITE_TICKET_PREFIX}' prefix"
+            );
+        }
+        validate_write_identities(None, intended_object_hash)?;
         if cache_id <= 0
             || placement_id <= 0
             || expected_placement_resource_version <= 0
@@ -1729,6 +2356,41 @@ impl Database {
         {
             bail!("cache replication write ticket input is invalid");
         }
+        if let Some(ctx) = copy_context
+            && (ctx.operation_id.trim().is_empty() || ctx.source_placement_id <= 0)
+        {
+            bail!("cache replication copy context is invalid");
+        }
+
+        let mut required_keys = BTreeSet::<String>::new();
+        if let Some(nar_key) = nar_object_key {
+            if nar_key.is_empty() {
+                bail!("cache replication write ticket NAR dependency key is empty");
+            }
+            required_keys.insert(nar_key.to_string());
+        }
+        for ref_key in referenced_narinfo_keys {
+            if ref_key.is_empty() {
+                bail!("cache replication write ticket referenced narinfo key is empty");
+            }
+            if ref_key.as_str() != object_key {
+                required_keys.insert(ref_key.clone());
+            }
+        }
+        if let Some(store_hash) = object_key.strip_suffix(".narinfo")
+            && !store_hash.contains('/')
+            && let Some((catalog_nar_key, catalog_refs)) = self
+                .cache_narinfo_dependencies(cache_id, store_hash)
+                .await?
+        {
+            required_keys.insert(catalog_nar_key);
+            for ref_key in catalog_refs {
+                if ref_key.as_str() != object_key {
+                    required_keys.insert(ref_key);
+                }
+            }
+        }
+
         let deletion_active = self
             .backend
             .query_opt(
@@ -1824,22 +2486,26 @@ impl Database {
             now,
         );
         statements.push(CheckedStatement::exact(
-            "UPDATE cache_gc_state SET epoch = epoch WHERE cache_id = ?1",
-            vals![cache_id],
+            "UPDATE cache_gc_state
+             SET epoch = epoch + 1,
+                 epoch_owner_token = ?2,
+                 resource_version = resource_version + 1
+             WHERE cache_id = ?1",
+            vals![cache_id, ticket_id],
             1,
         ));
-        statements.push(
-            Statement::new(
-                "INSERT INTO cache_write_tickets
+
+        let mut insert_sql = String::from(
+            "INSERT INTO cache_write_tickets
                  (ticket_id, cache_id, object_key, declared_size, upload_kind, placement_id,
-                  prior_object_size, prior_object_hash, prior_object_etag,
+                  prior_object_size, prior_object_hash, prior_object_etag, intended_object_hash,
                   placement_resource_version, placement_write_spec_version,
                   binding_id, binding_resource_version,
                   binding_write_revision, write_credential_purpose,
                   write_credential_generation, starting_inventory_generation,
                   quota_org_id, quota_delta_bytes, quota_delta_objects, quota_state,
                   state, active_cache_slot, expires_at, created_at)
-                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id, ?15, ?16, ?17,
+                 SELECT ?1, ?2, ?4, ?11, 'single', placement.id, ?15, ?16, ?17, ?18,
                         placement.resource_version, placement.write_spec_version,
                         binding.id, binding.resource_version, revision.revision,
                         revision.write_credential_purpose,
@@ -1868,34 +2534,110 @@ impl Database {
                        AND (owner.org_id IS NULL OR org.deleted_at IS NULL)
                        AND (owner.org_id = ?6
                          OR (owner.org_id IS NULL AND CAST(?6 AS BIGINT) IS NULL)))
+                   AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                     WHERE auth.cache_id = ?2
+                       AND auth.reconciliation_state <> 'ready')
                    AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs job
                      JOIN surface_objects object
                        ON object.id = job.surface_object_id
                       AND object.cache_id = job.cache_id
                      WHERE job.cache_id = ?2 AND job.active_slot = 1
-                       AND object.object_key = ?4)",
-                vals![
-                    ticket_id,
-                    cache_id,
-                    placement_id,
-                    object_key,
-                    "single",
-                    quota_org_id,
-                    net_quota_delta_bytes,
-                    quota_delta_objects,
-                    expires_at,
-                    now,
-                    declared_size,
-                    expected_placement_resource_version,
-                    binding_write_revision,
-                    write_credential_generation,
-                    prior_object_size,
-                    prior_object_hash,
-                    prior_object_etag
-                ],
-            )
-            .expecting(1),
+                       AND object.object_key = ?4)
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts receipt
+                     WHERE receipt.cache_id = ?2
+                       AND receipt.object_key = ?4
+                       AND (receipt.state IN ('requested', 'responded')
+                         OR (receipt.settled_at IS NULL
+                           AND receipt.settlement_expires_at IS NOT NULL
+                           AND receipt.settlement_expires_at > ?10)))",
         );
+        let mut insert_values = vals![
+            ticket_id,
+            cache_id,
+            placement_id,
+            object_key,
+            "single",
+            quota_org_id,
+            net_quota_delta_bytes,
+            quota_delta_objects,
+            expires_at,
+            now,
+            declared_size,
+            expected_placement_resource_version,
+            binding_write_revision,
+            write_credential_generation,
+            prior_object_size,
+            prior_object_hash,
+            prior_object_etag,
+            intended_object_hash
+        ];
+        // CACHE-32: enforce destination NAR archive and declared/catalogued
+        // `References` presence (and absence of active/unsettled deletions) in
+        // SQL before admitting a replicated `.narinfo` write ticket.
+        for (offset, dep_key) in required_keys.into_iter().enumerate() {
+            let param = 19 + offset;
+            insert_sql.push_str(&format!(
+                " AND (
+                     EXISTS (SELECT 1 FROM object_placements presence
+                       JOIN surface_objects dep_object
+                         ON dep_object.id = presence.surface_object_id
+                        AND dep_object.cache_id = presence.cache_id
+                       WHERE presence.cache_id = ?2
+                         AND presence.placement_id = ?3
+                         AND dep_object.object_key = ?{param}
+                         AND presence.state = 'present')
+                     OR EXISTS (SELECT 1 FROM cache_write_tickets completed_ticket
+                       WHERE completed_ticket.cache_id = ?2
+                         AND completed_ticket.placement_id = ?3
+                         AND completed_ticket.object_key = ?{param}
+                         AND ((completed_ticket.state = 'completed'
+                               AND completed_ticket.covered_inventory_generation IS NULL)
+                           OR (completed_ticket.upload_kind = 'presigned'
+                               AND completed_ticket.state = 'active'
+                               AND completed_ticket.direct_upload_acknowledged_at IS NOT NULL)))
+                   )
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_jobs dep_job
+                     JOIN surface_objects dep_object
+                       ON dep_object.id = dep_job.surface_object_id
+                      AND dep_object.cache_id = dep_job.cache_id
+                     WHERE dep_job.cache_id = ?2 AND dep_job.active_slot = 1
+                       AND dep_object.object_key = ?{param})
+                   AND NOT EXISTS (SELECT 1 FROM object_deletion_attempt_receipts dep_receipt
+                     WHERE dep_receipt.cache_id = ?2
+                       AND dep_receipt.object_key = ?{param}
+                       AND (dep_receipt.state IN ('requested', 'responded')
+                         OR (dep_receipt.settled_at IS NULL
+                           AND dep_receipt.settlement_expires_at IS NOT NULL
+                           AND dep_receipt.settlement_expires_at > ?10)))"
+            ));
+            insert_values.push(crate::value::Value::Text(dep_key));
+        }
+
+        statements.push(Statement::new(insert_sql, insert_values).expecting(1));
+        if let Some(ctx) = copy_context {
+            let copy_record = CacheReplicationCopyRecord {
+                ticket_id: ticket_id.to_string(),
+                cache_id,
+                source_placement_id: ctx.source_placement_id,
+                destination_placement_id: placement_id,
+                object_key: object_key.to_string(),
+                operation_id: ctx.operation_id.clone(),
+                declared_size,
+                intended_object_hash: intended_object_hash.map(ToString::to_string),
+                source_expected_etag: ctx.source_expected_etag.clone(),
+                started_at: now,
+            };
+            let encoded = serde_json::to_string(&copy_record)
+                .context("encoding cache replication copy record")?;
+            statements.push(
+                Statement::new(
+                    "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                     ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                    vals![cache_replication_copy_config_key(ticket_id), encoded],
+                )
+                .unchecked(),
+            );
+        }
         self.backend.checked_batch(&statements).await?;
         self.cache_write_ticket(ticket_id)
             .await?
@@ -1916,6 +2658,11 @@ impl Database {
         observed_size: i64,
         now: i64,
     ) -> Result<()> {
+        if !is_replication_cache_write_ticket_id(ticket_id) {
+            bail!(
+                "cache replication write ticket id must use the '{CACHE_REPLICATION_WRITE_TICKET_PREFIX}' prefix"
+            );
+        }
         if observed_size < 0 {
             bail!("replicated cache object size is negative");
         }
@@ -1976,6 +2723,23 @@ impl Database {
         );
         statements.push(
             Statement::new(
+                "INSERT INTO cache_location_quota_charges
+                   (cache_id, placement_id, object_key, org_id, charged_bytes, updated_at)
+                 SELECT cache_id, placement_id, object_key, quota_org_id,
+                        COALESCE(observed_final_size, declared_size), ?2
+                 FROM cache_write_tickets
+                 WHERE ticket_id = ?1 AND state = 'completed' AND finished_at = ?2
+                   AND quota_org_id IS NOT NULL
+                 ON CONFLICT(cache_id, placement_id, object_key) DO UPDATE SET
+                   org_id = excluded.org_id,
+                   charged_bytes = excluded.charged_bytes,
+                   updated_at = excluded.updated_at",
+                vals![ticket_id, now],
+            )
+            .unchecked(),
+        );
+        statements.push(
+            Statement::new(
                 "UPDATE cache_gc_state
                  SET epoch = epoch + 1,
                      epoch_owner_token = ?1,
@@ -1987,8 +2751,404 @@ impl Database {
             )
             .expecting(1),
         );
+        statements.push(record_ticket_completed_attempt_statement(ticket_id));
+        statements.push(delete_replication_copy_record_statement(ticket_id));
         self.backend.checked_batch(&statements).await
     }
+
+    /// Returns the dedicated cache multipart upload row for `ticket_id`, if one
+    /// exists (`CACHE-38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid identity, database failure, or malformed data.
+    pub async fn cache_multipart_upload(
+        &self,
+        ticket_id: &str,
+    ) -> Result<Option<CacheMultipartUploadRecord>> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        self.backend
+            .query_opt(
+                "SELECT ticket_id, cache_id, placement_id, object_key, state,
+                        backend_upload_id, create_token, create_dispatched_at,
+                        create_expires_at, create_closed_at, complete_token,
+                        complete_dispatched_at, complete_expires_at,
+                        complete_closed_at, declared_size, declared_parts_count,
+                        declared_parts_bytes, leaked_bytes, resource_version,
+                        created_at, settled_at
+                 FROM cache_multipart_uploads
+                 WHERE ticket_id = ?1",
+                &vals![ticket_id],
+            )
+            .await?
+            .map(|row| row_to_cache_multipart_upload(&row))
+            .transpose()
+    }
+
+    /// Transitions an unfinished cache multipart upload row into `aborting`
+    /// (`CACHE-38`/`CACHE-39`). Idempotent if already `aborting`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row is missing, already terminal, or on
+    /// database failure.
+    pub async fn begin_cache_multipart_abort(
+        &self,
+        ticket_id: &str,
+    ) -> Result<CacheMultipartUploadRecord> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        self.backend
+            .checked_batch(&[Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET state = 'aborting',
+                     resource_version = CASE WHEN state = 'aborting'
+                       THEN resource_version ELSE resource_version + 1 END
+                 WHERE ticket_id = ?1
+                   AND state IN ('creating', 'ready', 'completing', 'aborting')",
+                vals![ticket_id],
+            )
+            .expecting(1)])
+            .await?;
+        self.cache_multipart_upload(ticket_id)
+            .await?
+            .context("aborting cache multipart upload disappeared")
+    }
+
+    /// Closes an in-flight `create_multipart` request once its signed expiry
+    /// plus [`CACHE_GC_CLOCK_SKEW_SECS`] has elapsed (`CACHE-39`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no create request is open, the expiry+skew bound has
+    /// not yet passed, or on database failure.
+    pub async fn close_cache_multipart_create_request(
+        &self,
+        ticket_id: &str,
+        now: i64,
+    ) -> Result<CacheMultipartUploadRecord> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        self.backend
+            .checked_batch(&[Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET create_closed_at = ?2,
+                     create_token = NULL,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1
+                   AND create_dispatched_at IS NOT NULL
+                   AND create_closed_at IS NULL
+                   AND create_expires_at IS NOT NULL
+                   AND create_expires_at + ?3 <= ?2",
+                vals![ticket_id, now, CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .expecting(1)])
+            .await?;
+        self.cache_multipart_upload(ticket_id)
+            .await?
+            .context("closed-create cache multipart upload disappeared")
+    }
+
+    /// Closes an in-flight `complete_multipart` request once its signed expiry
+    /// plus [`CACHE_GC_CLOCK_SKEW_SECS`] has elapsed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if no complete request is open, the expiry+skew bound
+    /// has not yet passed, or on database failure.
+    pub async fn close_cache_multipart_complete_request(
+        &self,
+        ticket_id: &str,
+        now: i64,
+    ) -> Result<CacheMultipartUploadRecord> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        self.backend
+            .checked_batch(&[Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET complete_closed_at = ?2,
+                     complete_token = NULL,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1
+                   AND complete_dispatched_at IS NOT NULL
+                   AND complete_closed_at IS NULL
+                   AND complete_expires_at IS NOT NULL
+                   AND complete_expires_at + ?3 <= ?2",
+                vals![ticket_id, now, CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .expecting(1)])
+            .await?;
+        self.cache_multipart_upload(ticket_id)
+            .await?
+            .context("closed-complete cache multipart upload disappeared")
+    }
+
+    /// Marks a cache multipart upload row as `completed` after observing the
+    /// assembled object on storage (`CACHE-38`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the row is missing or cannot settle as completed.
+    pub async fn settle_cache_multipart_completed(
+        &self,
+        ticket_id: &str,
+        now: i64,
+    ) -> Result<CacheMultipartUploadRecord> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        self.backend
+            .checked_batch(&[Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET state = 'completed',
+                     settled_at = COALESCE(settled_at, ?2),
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1
+                   AND state IN ('ready', 'completing', 'aborting', 'completed')",
+                vals![ticket_id, now],
+            )
+            .expecting(1)])
+            .await?;
+        self.cache_multipart_upload(ticket_id)
+            .await?
+            .context("completed cache multipart upload disappeared")
+    }
+
+    /// Confirms a cache multipart abort and atomically releases its write
+    /// ticket and quota reservation (`CACHE-38`/`CACHE-39`).
+    ///
+    /// When a `create_multipart` request was dispatched without attaching a
+    /// provider session, confirmation is refused until `create_closed_at` is
+    /// stamped or `create_expires_at + CACHE_GC_CLOCK_SKEW_SECS <= now`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the create request is still in flight within its
+    /// expiry+skew window, the ticket version is stale, or persistence fails.
+    pub async fn confirm_cache_multipart_abort(
+        &self,
+        ticket_id: &str,
+        expected_ticket_version: i64,
+        ticket_terminal_state: &str,
+        now: i64,
+    ) -> Result<()> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        if !matches!(ticket_terminal_state, "aborted" | "failed") {
+            bail!("cache multipart abort terminal ticket state is invalid");
+        }
+        let statements = vec![
+            Statement::new(
+                "UPDATE org_usage
+                 SET used_bytes = CASE
+                       WHEN used_bytes - (SELECT quota_delta_bytes
+                         FROM cache_write_tickets WHERE ticket_id = ?1) < 0
+                       THEN 0 ELSE used_bytes - (SELECT quota_delta_bytes
+                         FROM cache_write_tickets WHERE ticket_id = ?1) END,
+                     object_count = CASE
+                       WHEN object_count - (SELECT quota_delta_objects
+                         FROM cache_write_tickets WHERE ticket_id = ?1) < 0
+                       THEN 0 ELSE object_count - (SELECT quota_delta_objects
+                         FROM cache_write_tickets WHERE ticket_id = ?1) END,
+                     updated_at = ?3
+                 WHERE org_id = (SELECT quota_org_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND resource_version = ?2
+                     AND state IN ('observing', 'active', 'completing')
+                     AND quota_state = 'reserved')",
+                vals![ticket_id, expected_ticket_version, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET state = 'aborted',
+                     create_token = NULL,
+                     create_closed_at = CASE
+                       WHEN create_dispatched_at IS NOT NULL AND create_closed_at IS NULL
+                       THEN ?2 ELSE create_closed_at END,
+                     settled_at = ?2,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1
+                   AND state IN ('creating', 'ready', 'completing', 'aborting')
+                   AND (
+                     create_dispatched_at IS NULL
+                     OR create_closed_at IS NOT NULL
+                     OR (create_expires_at IS NOT NULL
+                       AND create_expires_at + ?3 <= ?2)
+                   )",
+                vals![ticket_id, now, CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_write_tickets
+                 SET state = ?3,
+                     quota_state = CASE WHEN quota_state IN ('pending', 'reserved')
+                       THEN 'released' ELSE quota_state END,
+                     active_cache_slot = NULL,
+                     finished_at = ?4,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND upload_kind = 'multipart'
+                   AND state IN ('observing', 'active', 'completing')
+                   AND active_cache_slot = 1
+                   AND NOT EXISTS (SELECT 1 FROM direct_upload_sessions session
+                     WHERE session.cache_ticket_id = cache_write_tickets.ticket_id
+                       AND session.state NOT IN ('committed', 'aborted'))",
+                vals![
+                    ticket_id,
+                    expected_ticket_version,
+                    ticket_terminal_state,
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = ?3
+                     AND resource_version = ?2 + 1)",
+                vals![ticket_id, expected_ticket_version, ticket_terminal_state],
+            )
+            .expecting(1),
+        ];
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Gives up an expired cache multipart upload whose provider abort could
+    /// not be confirmed, recording a durable leak entry (`cache_gc_leaks`) and
+    /// keeping the declared bytes charged while releasing the ticket
+    /// (`CACHE-38`/`CACHE-18`).
+    ///
+    /// Refused unless the ticket has expired (`expires_at <= now`) and any
+    /// dispatched create or complete requests are closed or past their
+    /// `expires_at + CACHE_GC_CLOCK_SKEW_SECS` deadline.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the ticket has not expired, a create/complete
+    /// request is still open within its skew window, or persistence fails.
+    pub async fn give_up_cache_multipart_upload(
+        &self,
+        ticket_id: &str,
+        expected_ticket_version: i64,
+        now: i64,
+    ) -> Result<CacheMultipartUploadRecord> {
+        validate_stable_key(ticket_id, "cache write ticket id")?;
+        let statements = vec![
+            Statement::new(
+                "UPDATE cache_multipart_uploads
+                 SET state = 'leaked',
+                     leaked_bytes = declared_size,
+                     create_token = NULL,
+                     create_closed_at = CASE
+                       WHEN create_dispatched_at IS NOT NULL AND create_closed_at IS NULL
+                       THEN ?2 ELSE create_closed_at END,
+                     complete_token = NULL,
+                     complete_closed_at = CASE
+                       WHEN complete_dispatched_at IS NOT NULL AND complete_closed_at IS NULL
+                       THEN ?2 ELSE complete_closed_at END,
+                     settled_at = ?2,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1
+                   AND state IN ('creating', 'ready', 'completing', 'aborting')
+                   AND (create_dispatched_at IS NULL
+                     OR create_closed_at IS NOT NULL
+                     OR (create_expires_at IS NOT NULL AND create_expires_at + ?3 <= ?2))
+                   AND (complete_dispatched_at IS NULL
+                     OR complete_closed_at IS NOT NULL
+                     OR (complete_expires_at IS NOT NULL AND complete_expires_at + ?3 <= ?2))",
+                vals![ticket_id, now, CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_leaks
+                   (cache_id, placement_id, object_key, org_id, job_id,
+                    leaked_bytes, reason, recorded_at)
+                 SELECT ticket.cache_id, ticket.placement_id, ticket.object_key,
+                        ticket.quota_org_id, ticket.ticket_id,
+                        ticket.declared_size, 'multipart_abort_unconfirmed', ?2
+                 FROM cache_write_tickets ticket
+                 WHERE ticket.ticket_id = ?1
+                 ON CONFLICT(cache_id, placement_id, object_key) DO UPDATE SET
+                   org_id = excluded.org_id,
+                   job_id = excluded.job_id,
+                   leaked_bytes = excluded.leaked_bytes,
+                   reason = excluded.reason,
+                   recorded_at = excluded.recorded_at",
+                vals![ticket_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_write_tickets
+                 SET state = 'completed',
+                     quota_state = CASE WHEN quota_state = 'reserved'
+                       THEN 'committed' ELSE quota_state END,
+                     active_cache_slot = NULL,
+                     finished_at = ?3,
+                     resource_version = resource_version + 1
+                 WHERE ticket_id = ?1 AND resource_version = ?2
+                   AND upload_kind = 'multipart'
+                   AND state IN ('active', 'completing')
+                   AND active_cache_slot = 1
+                   AND expires_at <= ?3",
+                vals![ticket_id, expected_ticket_version, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_location_quota_charges
+                   (cache_id, placement_id, object_key, org_id, charged_bytes, updated_at)
+                 SELECT cache_id, placement_id, object_key, quota_org_id,
+                        declared_size, ?2
+                 FROM cache_write_tickets
+                 WHERE ticket_id = ?1 AND state = 'completed' AND finished_at = ?2
+                   AND quota_org_id IS NOT NULL
+                 ON CONFLICT(cache_id, placement_id, object_key) DO UPDATE SET
+                   org_id = excluded.org_id,
+                   charged_bytes = excluded.charged_bytes,
+                   updated_at = excluded.updated_at",
+                vals![ticket_id, now],
+            )
+            .unchecked(),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1,
+                     epoch_owner_token = ?1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = (SELECT cache_id FROM cache_write_tickets
+                   WHERE ticket_id = ?1 AND state = 'completed'
+                     AND finished_at = ?2)",
+                vals![ticket_id, now],
+            )
+            .expecting(1),
+            record_ticket_completed_attempt_statement(ticket_id),
+        ];
+        self.backend.checked_batch(&statements).await?;
+        self.cache_multipart_upload(ticket_id)
+            .await?
+            .context("leaked cache multipart upload disappeared")
+    }
+}
+
+fn row_to_cache_multipart_upload(row: &Row) -> Result<CacheMultipartUploadRecord> {
+    Ok(CacheMultipartUploadRecord {
+        ticket_id: row.get(0)?,
+        cache_id: row.get(1)?,
+        placement_id: row.get(2)?,
+        object_key: row.get(3)?,
+        state: row.get(4)?,
+        backend_upload_id: row.get(5)?,
+        create_token: row.get(6)?,
+        create_dispatched_at: row.get(7)?,
+        create_expires_at: row.get(8)?,
+        create_closed_at: row.get(9)?,
+        complete_token: row.get(10)?,
+        complete_dispatched_at: row.get(11)?,
+        complete_expires_at: row.get(12)?,
+        complete_closed_at: row.get(13)?,
+        declared_size: row.get(14)?,
+        declared_parts_count: row.get(15)?,
+        declared_parts_bytes: row.get(16)?,
+        leaked_bytes: row.get(17)?,
+        resource_version: row.get(18)?,
+        created_at: row.get(19)?,
+        settled_at: row.get(20)?,
+    })
 }
 
 pub(in crate::db) fn row_to_cache_write_ticket(row: &Row) -> Result<CacheWriteTicketRecord> {

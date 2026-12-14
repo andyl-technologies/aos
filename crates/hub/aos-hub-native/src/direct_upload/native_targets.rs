@@ -507,6 +507,8 @@ impl NativeUploadTargets {
                                 now,
                                 None,
                                 None,
+                                None,
+                                &[],
                             )
                             .await?
                     }

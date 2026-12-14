@@ -35,7 +35,8 @@ impl Database {
             .get(0)
     }
 
-    /// List a user's registered WebAuthn credentials, newest first.
+    /// List a user's active registered WebAuthn credentials for their current
+    /// incarnation, newest first.
     ///
     /// # Errors
     ///
@@ -46,10 +47,17 @@ impl Database {
     ) -> Result<Vec<WebauthnCredentialRecord>> {
         self.backend
             .query(
-                "SELECT id, user_id, credential_id, public_key, sign_count, transports,
-                        label, created_at, last_used_at
-                 FROM webauthn_credentials WHERE user_id = ?1
-                 ORDER BY created_at DESC, id DESC",
+                "SELECT c.id, c.user_id, c.credential_id, c.public_key, c.sign_count,
+                        c.transports, c.label, c.created_at, c.last_used_at,
+                        c.owner_incarnation
+                  FROM webauthn_credentials c
+                  JOIN users u ON u.id = c.user_id
+                 WHERE c.user_id = ?1
+                   AND c.deleted_at IS NULL
+                   AND u.deleted_at IS NULL
+                   AND c.owner_incarnation IS NOT NULL
+                   AND c.owner_incarnation = u.principal_incarnation
+                 ORDER BY c.created_at DESC, c.id DESC",
                 &vals![user_id],
             )
             .await

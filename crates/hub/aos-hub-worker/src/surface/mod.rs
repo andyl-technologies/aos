@@ -21,16 +21,16 @@ mod storage_work;
 
 #[cfg(feature = "do-e2e")]
 pub(crate) use e2e::e2e_assert_r2_js_shape;
-pub(crate) use inspect::{
-    inspect_documentation, inspect_guarded_git_object, inspect_guarded_git_objects,
-    read_bounded_source,
-};
+pub(crate) use inspect::read_bounded_source;
+#[cfg(feature = "worker-only")]
 pub use r2::{R2SurfaceProvider, R2SurfaceWriteProvider};
 pub(crate) use r2::{
     hybrid_delivery_head, hybrid_delivery_read, hybrid_publication_companion_pack,
     hybrid_r2_abort_multipart, hybrid_r2_complete, hybrid_r2_create_multipart, hybrid_r2_delete,
-    hybrid_r2_head, hybrid_r2_put, hybrid_r2_upload_part, resume_r2_multipart,
+    hybrid_r2_head, hybrid_r2_put, hybrid_r2_put_with_attempt, hybrid_r2_upload_part,
+    resume_r2_multipart,
 };
+#[cfg(feature = "worker-only")]
 pub use s3::WorkerOriginFetch;
 pub(crate) use s3::{hybrid_s3_delivery_head, hybrid_s3_delivery_read};
 pub(crate) use storage_work::{

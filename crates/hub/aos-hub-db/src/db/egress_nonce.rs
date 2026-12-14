@@ -31,12 +31,11 @@ pub const EGRESS_NONCE_MAX_LIFETIME_SECS: i64 = 90;
 impl Database {
     /// Atomically admits one authenticated egress request exactly once.
     ///
-    /// Rows that have passed their expiry by more than
-    /// [`EGRESS_NONCE_SKEW_GRACE_SECS`] are reclaimed before the guarded
-    /// insert. The insert itself is one database statement whose primary-key
-    /// conflict is reported as `Ok(false)`, so two replicas cannot both observe
+    /// The insert itself is one database statement whose primary-key conflict
+    /// is reported as `Ok(false)`, so two replicas cannot both observe
     /// admission. Callers must not start an upstream request unless this method
-    /// returns `Ok(true)`.
+    /// returns `Ok(true)`. Expired rows are reclaimed out-of-band by
+    /// [`Self::prune_expired_egress_nonces`] rather than on every hot request.
     ///
     /// # Errors
     ///
@@ -73,16 +72,6 @@ impl Database {
             );
         }
 
-        // Only prune nonces whose expiry plus the replica skew bound has
-        // strictly passed, so a fast replica never forgets a nonce a slower
-        // replica would still honour.
-        let prune_before = accepted_at.saturating_sub(EGRESS_NONCE_SKEW_GRACE_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM egress_request_nonces WHERE expires_at < ?1",
-                &vals![prune_before],
-            )
-            .await?;
         let changed = self
             .backend
             .execute(
@@ -94,6 +83,28 @@ impl Database {
             )
             .await?;
         Ok(changed == 1)
+    }
+
+    /// Reclaims expired rows from `egress_request_nonces` strictly past the
+    /// replica clock-skew grace window ([`EGRESS_NONCE_SKEW_GRACE_SECS`]).
+    ///
+    /// Intended for periodic background housekeeping so hot mutating requests
+    /// never incur a table-wide `DELETE` lock or scan on every `POST`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the database deletion fails.
+    pub async fn prune_expired_egress_nonces(&self, now: i64) -> Result<u64> {
+        // Only prune nonces whose expiry plus the replica skew bound has
+        // strictly passed, so a fast replica never forgets a nonce a slower
+        // replica would still honour.
+        let prune_before = now.saturating_sub(EGRESS_NONCE_SKEW_GRACE_SECS);
+        self.backend
+            .execute(
+                "DELETE FROM egress_request_nonces WHERE expires_at < ?1",
+                &vals![prune_before],
+            )
+            .await
     }
 
     /// Atomically admits one authenticated mutating hybrid ingress envelope
@@ -119,9 +130,20 @@ impl Database {
         if assertion.expires_at < accepted_at {
             bail!("hybrid ingress assertion is already expired");
         }
+        // RUN-14 / LIFE-13: refuse mutating hybrid ingress envelopes while
+        // post-restore reconciliation is pending, and reject any envelope whose
+        // deployment incarnation does not match the current durable incarnation.
+        self.require_not_restore_quarantined().await?;
+        let current_incarnation = self.deployment_incarnation().await?;
+        if assertion.effective_incarnation() != current_incarnation {
+            return Ok(false);
+        }
+
+        let incarnation_bytes = current_incarnation.to_be_bytes();
         let mut nonce_hasher = Sha256::new();
         for part in [
             assertion.deployment_id.as_bytes(),
+            incarnation_bytes.as_slice(),
             assertion.request_id.as_bytes(),
         ] {
             nonce_hasher.update((part.len() as u64).to_be_bytes());
@@ -135,6 +157,7 @@ impl Database {
         let mut digest_hasher = Sha256::new();
         for part in [
             assertion.deployment_id.as_bytes(),
+            incarnation_bytes.as_slice(),
             assertion.method.as_bytes(),
             assertion.path_and_query.as_bytes(),
             assertion.body_sha256.as_bytes(),
@@ -253,9 +276,16 @@ mod tests {
                 .unwrap()
         );
 
-        // A fast-clock replica admitting nonce_two within the skew grace window
-        // after nonce_one's expiry must not prune nonce_one.
+        // Periodic pruning within the skew grace window must not reclaim
+        // nonce_one while a slower replica still considers it unexpired.
         let within_grace = 1_700_000_060 + EGRESS_NONCE_SKEW_GRACE_SECS;
+        assert_eq!(
+            database
+                .prune_expired_egress_nonces(within_grace)
+                .await
+                .unwrap(),
+            0
+        );
         assert!(
             database
                 .admit_egress_request(nonce_two, &digest, within_grace, within_grace + 60)
@@ -272,14 +302,32 @@ mod tests {
                 .unwrap()
         );
 
-        // Once the expiry plus skew grace has strictly passed, pruning reclaims
-        // nonce_one cleanly.
+        // Admission on the hot path does not prune expired rows inline.
         let past_grace = 1_700_000_060 + EGRESS_NONCE_SKEW_GRACE_SECS + 1;
         assert!(
             database
                 .admit_egress_request(nonce_three, &digest, past_grace, past_grace + 60)
                 .await
                 .unwrap()
+        );
+        let still_present = database
+            .backend
+            .query_opt(
+                "SELECT 1 FROM egress_request_nonces WHERE nonce = ?1",
+                &vals![nonce_one],
+            )
+            .await
+            .unwrap();
+        assert!(still_present.is_some());
+
+        // Once the expiry plus skew grace has strictly passed, background
+        // pruning reclaims nonce_one cleanly while leaving newer nonces intact.
+        assert_eq!(
+            database
+                .prune_expired_egress_nonces(past_grace)
+                .await
+                .unwrap(),
+            1
         );
         let retained = database
             .backend
@@ -300,6 +348,7 @@ mod tests {
         let assertion = crate::hybrid_ingress::HybridIngressAssertion {
             version: 1,
             deployment_id: "deploy-1".into(),
+            deployment_incarnation: None,
             issued_at: 1_700_000_000,
             expires_at: 1_700_000_030,
             request_id: "req-mutating-1".into(),

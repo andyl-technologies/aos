@@ -18,6 +18,24 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         req.name = normalize_service_account_name(&req.name)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<ServiceAccountCreatePlanInput>(
+                &claims,
+                "create_service_account",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.org_slug != req.org_slug
+                || stored.name != req.name
+                || !is_absent_resource_version(&req.expected_resource_version)
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -79,6 +97,25 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         let new_name = normalize_service_account_name(&req.new_name)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<ServiceAccountUpdatePlanInput>(
+                &claims,
+                "update_service_account",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.org_slug != req.org_slug
+                || stored.current_name != req.name
+                || stored.new_name != new_name
+                || stored.baseline_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -149,6 +186,24 @@ impl RpcService {
         req: pb::PlanDeleteServiceAccountRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<ServiceAccountDeletePlanInput>(
+                &claims,
+                "delete_service_account",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.org_slug != req.org_slug
+                || stored.name != req.name
+                || stored.baseline_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self
             .db
             .org_by_slug(&req.org_slug)
@@ -200,6 +255,27 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         require_absent_resource_version(&req.expected_resource_version)?;
         let claims = self.require_claims(auth)?;
+        req.path = req.path.trim_matches('/').to_string();
+        req.name = req.name.trim().to_string();
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<ProjectCreatePlanInput>(
+                &claims,
+                "create_project",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.request.org_slug != req.org_slug
+                || stored.request.path != req.path
+                || stored.request.name != req.name
+                || stored.request.expected_resource_version != req.expected_resource_version
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let org = self.org_or_not_found(&req.org_slug).await?;
         self.require_permission(
             &claims,
@@ -207,8 +283,6 @@ impl RpcService {
             &Scope::parse(&org.stable_id),
         )
         .await?;
-        req.path = req.path.trim_matches('/').to_string();
-        req.name = req.name.trim().to_string();
         if req.name.is_empty() {
             return Err(RpcError::invalid("project name is required"));
         }
@@ -252,8 +326,27 @@ impl RpcService {
         mut req: pb::PlanDeleteProjectRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
-        let org = self.org_or_not_found(&req.org_slug).await?;
         req.path = req.path.trim_matches('/').to_string();
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<ProjectDeletePlanInput>(
+                &claims,
+                "delete_project",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.org_slug != req.org_slug
+                || stored.path != req.path
+                || req.expected_resource_version.parse::<i64>().ok()
+                    != Some(stored.expected_resource_version)
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let org = self.org_or_not_found(&req.org_slug).await?;
         let project = self
             .db
             .project_by_path(org.id, &req.path)

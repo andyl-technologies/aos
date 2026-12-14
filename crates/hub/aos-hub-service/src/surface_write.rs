@@ -39,10 +39,17 @@ use md5::{Digest as _, Md5};
 
 use crate::fetch::SurfaceListedEvidence;
 use crate::fetch::SurfaceObjectEvidence;
+#[cfg(feature = "full-service")]
 use aos_hub_db::backend::BackendBounds;
+#[cfg(not(feature = "full-service"))]
+use crate::fetch::BackendBounds;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::BindingWriteRevisionRecord;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::OciUploadChunkRecord;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::SurfacePlacementRecord;
+#[cfg(feature = "full-service")]
 use aos_hub_db::db::TopologyOperationRecord;
 
 /// Immutable backend identity required by a physical deletion request.
@@ -56,6 +63,32 @@ pub struct SurfaceDeletePrecondition {
     pub size: Option<i64>,
     /// Upload incarnation frozen by inventory; never substituted from live HEAD.
     pub expected_provider_version: Option<String>,
+    /// Monotonic guard incarnation observed when reviewing this deletion (`EFF-6`).
+    ///
+    /// When supplied, guarded backends refuse deletion if the key's guard
+    /// incarnation counter has moved past it.
+    pub expected_incarnation: Option<u64>,
+}
+
+/// Storage-side precondition enforced atomically on a conditional object write
+/// (`PUB-P6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalWritePrecondition {
+    /// Succeed only when no object currently exists at the target path
+    /// (`If-None-Match: *`).
+    IfAbsent,
+    /// Succeed only when the current object's strong ETag matches
+    /// (`If-Match: <etag>`).
+    IfMatch(String),
+}
+
+/// Outcome of a conditional object write (`PUB-P6`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalWriteOutcome {
+    /// The precondition matched and the new bytes were written atomically.
+    Written,
+    /// Another writer created or modified the object; no bytes were overwritten.
+    PreconditionFailed,
 }
 
 /// Verified result of an identity-checked backend deletion.
@@ -205,6 +238,34 @@ pub trait SurfaceWrite: BackendBounds {
     /// `path` is rejected as unsafe (traversal/symlink escape), or on any IO or
     /// transport failure.
     async fn write(&self, path: &str, bytes: &[u8]) -> Result<()>;
+
+    /// Reports whether this writer enforces storage-side conditional writes
+    /// ([`write_conditional`](Self::write_conditional), `PUB-P6`).
+    fn supports_conditional_write(&self) -> bool {
+        false
+    }
+
+    /// Atomically writes `bytes` to `path` only if `precondition` holds
+    /// (`PUB-P6`).
+    ///
+    /// Implementations must enforce the precondition atomically against
+    /// concurrent writers or return an error without writing. A mismatch
+    /// returns `Ok(ConditionalWriteOutcome::PreconditionFailed)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the backend does not support conditional writes,
+    /// `path` is unsafe, the precondition ETag is malformed, or the transport
+    /// fails.
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &ConditionalWritePrecondition,
+    ) -> Result<ConditionalWriteOutcome> {
+        let _ = (path, bytes, precondition);
+        anyhow::bail!("this backend does not support conditional writes")
+    }
 
     /// Idempotently delete the surface object at the logical `path`.
     ///
@@ -361,6 +422,7 @@ pub struct PlacementCopyPolicy {
 }
 
 /// Resolves the [`SurfaceWrite`] for one explicit physical placement.
+#[cfg(feature = "full-service")]
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
@@ -692,7 +754,7 @@ pub trait SurfaceWriteProvider: BackendBounds {
 
 #[cfg(test)]
 mod tests {
-    use super::{md5_multipart_etag, strong_if_match_etag, FrozenSurfaceAccess, PartTag};
+    use super::{FrozenSurfaceAccess, PartTag, md5_multipart_etag, strong_if_match_etag};
 
     fn frozen_access() -> FrozenSurfaceAccess {
         FrozenSurfaceAccess {

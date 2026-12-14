@@ -61,9 +61,10 @@ impl Database {
         family_id: &str,
         now: i64,
     ) -> Result<()> {
-        // Atomically revoke both the refresh-token family and its backing
-        // access-token row so previously minted access JWTs fail live
-        // provenance checks immediately on reuse or explicit revocation.
+        // Atomically revoke the refresh-token family, its backing access-token
+        // row, and any uncollected device grant pointing to that token so
+        // previously minted access JWTs fail live provenance checks immediately
+        // on reuse or explicit revocation (`IAM-33`).
         self.backend
             .checked_batch(&[
                 Statement::new(
@@ -77,6 +78,15 @@ impl Database {
                      WHERE revoked_at IS NULL
                        AND id IN (SELECT token_id FROM refresh_token_families WHERE id = ?1)",
                     vals![family_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "UPDATE device_codes SET denied = 1
+                     WHERE delivered_at IS NULL AND denied = 0
+                       AND issued_token_id IN (
+                         SELECT token_id FROM refresh_token_families WHERE id = ?1
+                       )",
+                    vals![family_id],
                 )
                 .unchecked(),
             ])
@@ -94,7 +104,7 @@ impl Database {
             .backend
             .query_opt(
                 "SELECT d.id, d.delivery_id, d.webhook_id, d.event, d.payload, d.attempts, w.url,
-                        w.secret_version_ref, w.credential_fingerprint
+                        w.secret_version_ref, w.credential_fingerprint, d.claim_expires_at
                    FROM webhook_deliveries d
                    JOIN webhooks w ON w.id = d.webhook_id
                   WHERE d.id = ?1 AND d.claim_token = ?2",
@@ -107,10 +117,12 @@ impl Database {
                 payload.len() <= 1024 * 1024,
                 "webhook delivery payload exceeds limit"
             );
+            let claim_expires_at: Option<i64> = row.get(9)?;
             Ok(DueDelivery {
                 id: row.get(0)?,
                 delivery_id: row.get(1)?,
                 claim_token: claim_token.to_string(),
+                claim_expires_at: claim_expires_at.unwrap_or(0),
                 webhook_id: row.get(2)?,
                 event: row.get(3)?,
                 payload,

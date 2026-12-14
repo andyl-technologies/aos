@@ -10,6 +10,7 @@
   buildPackages,
 }: let
   version = "0.1.0";
+  buildBinaryen = buildPackages.callPackage ./workerd/_binaryen.nix {};
   buildNukeReferences = buildPackages.nuke-references;
   buildWasmBindgen = buildPackages.wasm-bindgen-cli;
   wasmBuild = buildPackages.mkAosBazelBuild {
@@ -21,6 +22,11 @@
       "-c"
       "opt"
       "--platforms=//tools/bazel/toolchains:wasm32"
+      "--@rules_rust//rust/settings:lto=fat"
+      "--@rules_rust//rust/settings:codegen_units=1"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort"
+      "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
     ];
   };
   wasmPackage = buildPackages.mkAosBazelPackage {
@@ -57,7 +63,7 @@ in
     inherit version;
     src = null;
     sharedBuildCache = false;
-    buildDeps = [buildWasmBindgen buildNukeReferences];
+    buildDeps = [buildBinaryen buildWasmBindgen buildNukeReferences];
 
     phases = [
       {
@@ -67,6 +73,16 @@ in
           wasm-bindgen --target web --no-typescript --out-dir generated \
             --out-name hub-console \
             ${wasmPackage}/aos_hub_console.wasm
+          # Use -O1 rather than -Os/-Oz: LLVM already optimized for -Copt-level=z
+          # with fat LTO, and -O1 shrinks both raw and gzipped transfer size
+          # whereas binaryen's -Os/-Oz local/function reordering hurts deflate.
+          wasm-opt -O1 --strip-debug --strip-producers \
+            --enable-bulk-memory --enable-mutable-globals \
+            --enable-nontrapping-float-to-int --enable-sign-ext \
+            --enable-reference-types --enable-multivalue \
+            -o generated/hub-console_bg.opt.wasm \
+            generated/hub-console_bg.wasm
+          mv generated/hub-console_bg.opt.wasm generated/hub-console_bg.wasm
         '';
       }
       {

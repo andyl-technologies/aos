@@ -227,6 +227,82 @@ impl Database {
         desired_role: Option<&str>,
         actor: aos_hub_model::domain::Principal,
     ) -> Result<()> {
+        self.replace_membership_if_current_with_statements(
+            target,
+            scope,
+            expected,
+            desired_role,
+            actor,
+            Vec::new(),
+        )
+        .await
+    }
+
+    /// Replaces one direct membership under optimistic concurrency, appends its
+    /// audit record, and atomically commits its reviewed control plan in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`MembershipMutationConflictError`] when the membership or
+    /// actor authority changed, a [`LastOwnerError`] when the replacement would
+    /// remove the final live human owner, an [`OrgOwnerLimitExceeded`] error
+    /// when the per-owner organization cap is reached, or an error on plan
+    /// fencing, validation, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_set_membership_plan(
+        &self,
+        target: aos_hub_model::domain::Principal,
+        scope: &str,
+        expected: Option<&MembershipSnapshot>,
+        desired_role: Option<&str>,
+        actor: aos_hub_model::domain::Principal,
+        commit: &AtomicPlanCommit<'_>,
+        actor_label: &str,
+        audit_event_id: &str,
+        audit_action: &str,
+        audit_detail: &str,
+    ) -> Result<()> {
+        validate_key_bytes(audit_event_id, "audit event id", 64)?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let audit_stmt = Statement::new(
+            "INSERT INTO audit_log
+             (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+              action, scope, detail, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            vals![
+                audit_event_id,
+                commit.plan_id,
+                commit.actor_kind,
+                commit.actor_id,
+                sanitize_log_text(actor_label),
+                sanitize_log_text(audit_action),
+                sanitize_log_text(scope),
+                sanitize_log_text(audit_detail),
+                commit.applied_at
+            ],
+        )
+        .expecting(1);
+        self.replace_membership_if_current_with_statements(
+            target,
+            scope,
+            expected,
+            desired_role,
+            actor,
+            vec![plan_commit, audit_stmt],
+        )
+        .await
+    }
+
+    async fn replace_membership_if_current_with_statements(
+        &self,
+        target: aos_hub_model::domain::Principal,
+        scope: &str,
+        expected: Option<&MembershipSnapshot>,
+        desired_role: Option<&str>,
+        actor: aos_hub_model::domain::Principal,
+        extra_statements: Vec<CheckedStatement>,
+    ) -> Result<()> {
         use aos_hub_model::domain::Role;
 
         if !aos_hub_model::domain::Scope::is_canonical(scope) {
@@ -254,6 +330,8 @@ impl Database {
         let expected_role_name = expected.map(|snapshot| snapshot.role.as_str());
         let target_kind = target.kind.as_str();
         let actor_kind = actor.kind.as_str();
+        let enforce_owner_cap = target.kind == aos_hub_model::domain::PrincipalKind::User
+            && desired_role == Some(Role::Owner);
 
         // PostgreSQL needs nullable baseline parameters typed at their first
         // use, even when a later comparison would establish the same type.
@@ -268,6 +346,17 @@ impl Database {
                        SELECT 1 FROM service_accounts target_account
                        JOIN orgs target_org ON target_org.id = target_account.org_id
                         WHERE target_account.id = ?2 AND target_org.deleted_at IS NULL)))
+                AND (?12 = 0 OR kind != 'organization' OR (
+                      SELECT COUNT(*)
+                        FROM memberships owned_orgs
+                        JOIN authorization_scopes owned_scope
+                          ON owned_scope.scope_key = owned_orgs.scope_key
+                       WHERE owned_orgs.principal_kind = 'user'
+                         AND owned_orgs.principal_id = ?2
+                         AND owned_orgs.role = 'owner'
+                         AND owned_scope.kind = 'organization'
+                         AND owned_orgs.scope_key != ?3
+                    ) < ?13)
                 AND ((CAST(?4 AS BIGINT) IS NULL AND NOT EXISTS (
                        SELECT 1 FROM memberships target
                         WHERE target.principal_kind = ?1
@@ -343,10 +432,22 @@ impl Database {
                 desired_role.map(Role::as_str),
                 expected.and_then(|snapshot| snapshot.incarnation_id.as_deref()),
                 requires_maintainer,
+                i64::from(enforce_owner_cap),
+                MAX_ORGS_PER_OWNER,
             ],
         )
         .expecting(1);
-        let mut statements = vec![guard];
+        let mut statements = Vec::with_capacity(3);
+        if enforce_owner_cap {
+            statements.push(CheckedStatement::row_lock(
+                "users",
+                "created_at",
+                "id = ?1 AND deleted_at IS NULL",
+                vals![target.id],
+                1,
+            ));
+        }
+        statements.push(guard);
 
         match (expected, desired_role) {
             (Some(snapshot), Some(role)) => statements.push(
@@ -404,6 +505,7 @@ impl Database {
             ),
             (None, None) => {}
         }
+        statements.extend(extra_statements);
 
         let result = self.backend.checked_batch(&statements).await;
         if let Err(error) = result {
@@ -425,6 +527,16 @@ impl Database {
                 .await?
             {
                 return Err(anyhow::Error::new(MembershipMutationConflictError));
+            }
+            if enforce_owner_cap
+                && self.scope_is_organization(scope).await?
+                && !self.user_already_owns_scope(target.id, scope).await?
+                && self.count_user_owned_orgs(target.id).await? >= MAX_ORGS_PER_OWNER
+            {
+                return Err(OrgOwnerLimitExceeded {
+                    max_orgs: MAX_ORGS_PER_OWNER,
+                }
+                .into());
             }
 
             return Err(error);
@@ -626,21 +738,17 @@ impl Database {
         record: &InvitationRecord,
         token_hash: &str,
         sealed_secret: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
         validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
-        let now = unix_now();
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let now = commit.applied_at;
         let detail = format!("invitation_id={}", record.id);
         self.backend
             .checked_batch(&[
+                plan_commit,
                 Statement::new(
                     "UPDATE invitations SET secret_enc = NULL
                        WHERE id IN (
@@ -691,21 +799,14 @@ impl Database {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'invitation.create', ?6, ?7, ?8)",
                     vals![
                         audit_event_id,
-                        plan_id,
-                        actor_kind,
-                        actor_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
                         sanitize_log_text(actor_label),
                         sanitize_log_text(&record.scope),
                         detail,
                         now
                     ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE topology_plans SET applied_at = ?4, apply_result_json = ?3
-                       WHERE plan_id = ?1 AND apply_idempotency_key = ?2
-                         AND applied_at IS NULL",
-                    vals![plan_id, apply_idempotency_key, result_json, now],
                 )
                 .expecting(1),
             ])
@@ -758,11 +859,7 @@ impl Database {
                     )
                     .await?
                     .is_some();
-                if still_matches {
-                    Err(error)
-                } else {
-                    Ok(false)
-                }
+                if still_matches { Err(error) } else { Ok(false) }
             }
         }
     }
@@ -780,20 +877,16 @@ impl Database {
         expected_created_at: i64,
         cancelled_at: i64,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
         validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
         let detail = format!("invitation_id={invitation_id}");
         self.backend
             .checked_batch(&[
+                plan_commit,
                 Statement::new(
                     "UPDATE invitations SET cancelled_at = ?3, secret_enc = NULL
                       WHERE id = ?1 AND created_at = ?2
@@ -814,21 +907,14 @@ impl Database {
                      VALUES (?1, ?2, ?3, ?4, ?5, 'invitation.cancel', ?6, ?7, ?8)",
                     vals![
                         audit_event_id,
-                        plan_id,
-                        actor_kind,
-                        actor_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
                         sanitize_log_text(actor_label),
                         sanitize_log_text(scope),
                         detail,
                         cancelled_at
                     ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "UPDATE topology_plans SET applied_at = ?4, apply_result_json = ?3
-                       WHERE plan_id = ?1 AND apply_idempotency_key = ?2
-                         AND applied_at IS NULL",
-                    vals![plan_id, apply_idempotency_key, result_json, cancelled_at],
                 )
                 .expecting(1),
             ])

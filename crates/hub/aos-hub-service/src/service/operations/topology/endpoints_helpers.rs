@@ -269,6 +269,24 @@ impl RpcService {
         update: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if !update
+            && let Some((plan, existing)) = self
+                .try_replayed_control_plan_input::<EndpointMutationPlanInput>(
+                    &claims,
+                    "create_endpoint",
+                    &req.idempotency_key,
+                )
+                .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let host = Self::endpoint_host(req.host.clone())?;
         let port = u16::try_from(req.effective_port)
             .map_err(|_| RpcError::invalid("effectivePort exceeds 65535"))?;
@@ -597,14 +615,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, EndpointMutationPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -642,9 +652,20 @@ impl RpcService {
             )));
         }
         let host = Self::endpoint_host(input.request.host)?;
+        let now = clock::now_unix_secs();
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+            &input.request.owner_scope_key,
+            Permission::EndpointManage,
+        )?;
         let record = self
             .db
-            .create_endpoint(
+            .create_endpoint_with_plan(
                 &input.request.stable_id,
                 &input.request.owner_scope_key,
                 input.org_id,
@@ -654,16 +675,17 @@ impl RpcService {
                     .map_err(|_| RpcError::invalid("effectivePort exceeds 65535"))?,
                 &input.request.network_policy_id,
                 &revision,
-                (input.request.scheme == "http").then_some(clock::now_unix_secs()),
+                (input.request.scheme == "http").then_some(now),
                 &claims.sub,
                 &req.idempotency_key,
+                &pending_commit,
             )
             .await
             .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
         let response = pb::EndpointResponse {
             endpoint: Some(self.endpoint_message(record).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -675,6 +697,33 @@ impl RpcService {
         revoke: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if revoke {
+            "revoke_endpoint_scope"
+        } else {
+            "grant_endpoint_scope"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<EndpointScopeGrantPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let matches = existing.request.resource_kind == req.resource_kind
+                && existing.request.resource_stable_id == req.resource_stable_id
+                && existing.request.consumer_scope_key == req.consumer_scope_key
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && existing.request.pin_resolutions == req.pin_resolutions
+                && (req.resource_generation == 0
+                    || req.resource_generation == existing.request.resource_generation);
+            if matches {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         if req.resource_kind != "endpoint" || req.consumer_scope_key.is_empty() {
             return Err(RpcError::invalid(
                 "resourceKind must be endpoint and consumerScopeKey is required",
@@ -798,14 +847,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, EndpointScopeGrantPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -834,6 +875,16 @@ impl RpcService {
             &parse_authorization_scope(&input.request.consumer_scope_key)?,
         )
         .await?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &endpoint.owner_scope_key,
+            Permission::EndpointGrant,
+        )?;
         if revoke && !input.pin_resolutions.is_empty() {
             let record = self
                 .db
@@ -842,7 +893,7 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::not_found("endpoint consumer grant"))?;
             let coordination_operation = self
-                .schedule_grant_revocation(
+                .schedule_grant_revocation_with_plan(
                     &plan.plan_id,
                     "endpoint",
                     &endpoint.id,
@@ -855,19 +906,20 @@ impl RpcService {
                     &claims.sub,
                     &req.idempotency_key,
                     Permission::EndpointGrant,
+                    &pending_commit,
                 )
                 .await?;
             let response = pb::ConsumerScopeGrantResponse {
                 grant: Some(self.topology_grant_message(record, resource).await?),
                 coordination_operation: Some(coordination_operation),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+            self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
                 .await?;
             return Ok(response);
         }
         let record = if revoke {
             self.db
-                .revoke_consumer_scope(
+                .revoke_consumer_scope_with_plan(
                     resource,
                     &input.request.consumer_scope_key,
                     input.baseline_grant_resource_version.ok_or_else(|| {
@@ -875,16 +927,18 @@ impl RpcService {
                     })?,
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         } else {
             self.db
-                .grant_consumer_scope(
+                .grant_consumer_scope_with_plan(
                     resource,
                     &input.request.consumer_scope_key,
                     "explicit",
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         }
@@ -893,7 +947,7 @@ impl RpcService {
             grant: Some(self.topology_grant_message(record, resource).await?),
             coordination_operation: None,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }

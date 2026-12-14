@@ -318,6 +318,29 @@ impl RpcService {
         revoke: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if revoke {
+            "revoke_binding_scope"
+        } else {
+            "grant_binding_scope"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<BindingGrantPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         if req.resource_kind != "binding" || req.consumer_scope_key.is_empty() {
             return Err(RpcError::invalid(
                 "resourceKind must be binding and consumerScopeKey is required",
@@ -456,14 +479,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, BindingGrantPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -481,6 +496,15 @@ impl RpcService {
             ));
         }
         let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
+        let pending_commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            now,
+        )?;
         if revoke && !input.pin_resolutions.is_empty() {
             let resource = aos_hub_db::db::GrantResource::Binding {
                 id: binding.id,
@@ -493,7 +517,7 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::not_found("binding consumer grant"))?;
             let coordination_operation = self
-                .schedule_grant_revocation(
+                .schedule_grant_revocation_with_plan(
                     &plan.plan_id,
                     "binding",
                     &input.request.resource_stable_id,
@@ -506,6 +530,7 @@ impl RpcService {
                     &claims.sub,
                     &req.idempotency_key,
                     Permission::BindingGrant,
+                    &pending_commit,
                 )
                 .await?;
             let response = pb::ConsumerScopeGrantResponse {
@@ -522,7 +547,7 @@ impl RpcService {
                 )),
                 coordination_operation: Some(coordination_operation),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+            self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
                 .await?;
             return Ok(response);
         }
@@ -538,27 +563,38 @@ impl RpcService {
                 .into_iter()
                 .find(|grant| grant.consumer_scope_key == input.request.consumer_scope_key)
                 .map(|grant| (grant, Vec::new()))
-                && record.state == "revoked"
-                    && Some(record.resource_version)
-                        == input
-                            .baseline_grant_resource_version
-                            .map(|version| version + 1)
-                {
-                    let response = pb::ConsumerScopeGrantResponse {
-                        grant: Some(Self::binding_grant_message(
-                            &input.request.resource_stable_id,
-                            record,
-                            pins,
-                        )),
-                        coordination_operation: None,
-                    };
-                    self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                        .await?;
-                    return Ok(response);
-                }
+            && record.state == "revoked"
+            && Some(record.resource_version)
+                == input
+                    .baseline_grant_resource_version
+                    .map(|version| version + 1)
+        {
+            let response = pb::ConsumerScopeGrantResponse {
+                grant: Some(Self::binding_grant_message(
+                    &input.request.resource_stable_id,
+                    record,
+                    pins,
+                )),
+                coordination_operation: None,
+            };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+            )?;
+            self.db
+                .commit_topology_plan_only(&commit, None)
+                .await
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
+            return Ok(response);
+        }
         let record = if revoke {
             self.db
-                .revoke_consumer_scope(
+                .revoke_consumer_scope_with_plan(
                     aos_hub_db::db::GrantResource::Binding {
                         id: binding.id,
                         stable_id: &input.request.resource_stable_id,
@@ -569,11 +605,12 @@ impl RpcService {
                     })?,
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         } else {
             self.db
-                .grant_consumer_scope(
+                .grant_consumer_scope_with_plan(
                     aos_hub_db::db::GrantResource::Binding {
                         id: binding.id,
                         stable_id: &input.request.resource_stable_id,
@@ -582,6 +619,7 @@ impl RpcService {
                     "explicit",
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         }
@@ -605,7 +643,7 @@ impl RpcService {
             )),
             coordination_operation: None,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }

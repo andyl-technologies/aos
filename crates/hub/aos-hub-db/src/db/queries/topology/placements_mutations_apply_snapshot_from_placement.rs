@@ -67,6 +67,7 @@ const SOLE_LIVE_COPY_DRAIN_GUARD: &str = "NOT EXISTS (
         WHERE other_op.surface_object_id = op.surface_object_id
           AND other_op.placement_id <> ?1
           AND other_op.state = 'present'
+          AND other_op.observed_at >= ?4
           AND other_p.desired_state = 'active'
       )
   )";
@@ -198,12 +199,40 @@ impl Database {
         indexed_placement_id: Option<i64>,
         expected_generation: Option<i64>,
     ) -> Result<()> {
+        let fence = RegistryIndexInstallFence {
+            expected_generation: Some(expected_generation),
+            ..Default::default()
+        };
+        self.apply_snapshot_from_placement_fenced(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            &fence,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot guarded by generation CAS,
+    /// publication-head pinning, and build-owner lease fencing (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, superseded publication
+    /// head, lost or missing build-owner lease, non-authoritative source,
+    /// malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_from_placement_fenced(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: Option<i64>,
+        fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.apply_snapshot_transaction_with_options(
             registry_id,
             snapshot,
             indexed_placement_id,
             None,
-            Some(expected_generation),
+            fence,
             snapshot.roster_version,
         )
         .await
@@ -225,12 +254,45 @@ impl Database {
         observed_at: i64,
         expected_generation: Option<i64>,
     ) -> Result<()> {
+        let fence = RegistryIndexInstallFence {
+            expected_generation: Some(expected_generation),
+            ..Default::default()
+        };
+        self.apply_snapshot_with_image_presence_fenced(
+            registry_id,
+            snapshot,
+            indexed_placement_id,
+            image_presence,
+            observed_at,
+            &fence,
+        )
+        .await
+    }
+
+    /// Atomically applies an index snapshot with verified image presence,
+    /// guarded by generation CAS, publication-head pinning, and build-owner
+    /// lease fencing (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale index generation, superseded publication
+    /// head, lost or missing build-owner lease, non-authoritative source,
+    /// malformed snapshot, roster rollback, or database failure.
+    pub async fn apply_snapshot_with_image_presence_fenced(
+        &self,
+        registry_id: i64,
+        snapshot: &IndexSnapshot,
+        indexed_placement_id: i64,
+        image_presence: &[VerifiedRegistryImageObject],
+        observed_at: i64,
+        fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.apply_snapshot_transaction_with_options(
             registry_id,
             snapshot,
             Some(indexed_placement_id),
             Some((image_presence, observed_at)),
-            Some(expected_generation),
+            fence,
             snapshot.roster_version,
         )
         .await
@@ -257,7 +319,7 @@ impl Database {
             snapshot,
             indexed_placement_id,
             None,
-            None,
+            &RegistryIndexInstallFence::default(),
             Some(roster_version),
         )
         .await
@@ -302,6 +364,29 @@ impl Database {
         placement_id: i64,
         expected_generation: Option<i64>,
     ) -> Result<()> {
+        let fence = RegistryIndexInstallFence {
+            expected_generation: expected_generation.map(Some),
+            ..Default::default()
+        };
+        self.mark_index_empty_from_placement_fenced(registry_id, placement_id, &fence)
+            .await
+    }
+
+    /// Mark a registry's index `empty`, guarded by generation CAS,
+    /// publication-head pinning, and build-owner lease fencing (`PUB-I1`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `placement_id` is not the authoritative reconciled
+    /// reader for the registry, when the generation CAS, build-owner lease, or
+    /// publication-head pin fails, when a key-roster floor or revoked key is
+    /// recorded, or on database failure.
+    pub async fn mark_index_empty_from_placement_fenced(
+        &self,
+        registry_id: i64,
+        placement_id: i64,
+        fence: &RegistryIndexInstallFence,
+    ) -> Result<()> {
         self.assert_registry_index_mutation_source(registry_id, Some(placement_id))
             .await?;
         if let Some(floor) = self.key_roster_version_floor(registry_id).await? {
@@ -321,21 +406,29 @@ impl Database {
             !has_revoked_key,
             "cannot clear registry key roster to empty while revoked keys are recorded"
         );
-        let generation = match expected_generation {
-            Some(expected) => {
+        let generation = match fence.expected_generation {
+            Some(Some(expected)) => {
                 anyhow::ensure!(
                     expected >= 0,
                     "expected registry index generation cannot be negative"
                 );
                 expected
             }
-            None => {
+            Some(None) | None => {
                 self.index_status(registry_id)
                     .await?
                     .context("empty registry has no index state")?
                     .generation
             }
         };
+        let (install_pre_guards, _) = Self::registry_index_install_fence_statements(
+            registry_id,
+            Some(generation),
+            fence,
+            None,
+            None,
+            false,
+        )?;
         let next_generation = generation
             .checked_add(1)
             .context("registry index generation overflowed")?;
@@ -416,6 +509,11 @@ impl Database {
                 Vec::new(),
             ),
             Statement::new(
+                "DELETE FROM registry_index_publication_state
+                     WHERE registry_id = ?1",
+                vals![registry_id].to_vec(),
+            ),
+            Statement::new(
                 "DELETE FROM registry_index
                      WHERE registry_id = ?1 AND generation = ?2",
                 vals![registry_id, generation].to_vec(),
@@ -431,16 +529,18 @@ impl Database {
             ),
         ];
         let statement_count = statements.len();
-        let mut checked = vec![
-            Self::registry_index_mutation_guard(registry_id, Some(placement_id)),
-            CheckedStatement::row_lock(
-                "registry_index",
-                "generation",
-                "registry_id = ?1 AND generation = ?2",
-                vals![registry_id, generation],
-                1,
-            ),
-        ];
+        let mut checked = vec![Self::registry_index_mutation_guard(
+            registry_id,
+            Some(placement_id),
+        )];
+        checked.extend(install_pre_guards);
+        checked.push(CheckedStatement::row_lock(
+            "registry_index",
+            "generation",
+            "registry_id = ?1 AND generation = ?2",
+            vals![registry_id, generation],
+            1,
+        ));
         checked.extend(
             statements
                 .into_iter()
@@ -761,6 +861,7 @@ impl Database {
     ) -> Result<SurfacePlacementRecord> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         let now = unix_now();
         self.backend
             .checked_batch(&[
@@ -771,6 +872,11 @@ impl Database {
                      WHERE placement_id = ?1 AND observation_version = ?3
                        AND EXISTS (SELECT 1 FROM surface_placements placement
                          WHERE placement.id = ?1 AND placement.resource_version = ?2)
+                       AND COALESCE(
+                         (SELECT value FROM instance_config
+                           WHERE config_key = 'deployment_incarnation'),
+                         '0'
+                       ) = ?8
                        AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                          JOIN topology_operations operation
                            ON operation.operation_id = claim.operation_id
@@ -786,7 +892,8 @@ impl Database {
                         now,
                         operation_id,
                         claim_token,
-                        operation_resource_version
+                        operation_resource_version,
+                        claim_incarnation
                     ],
                 )
                 .expecting(1),
@@ -831,6 +938,7 @@ impl Database {
     ) -> Result<()> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if presences.len() > MAX_PLACEMENT_SCAN_PRESENCE_BATCH {
             bail!(
                 "placement scan presence batch exceeds {} objects",
@@ -933,6 +1041,11 @@ impl Database {
                        AND object.lifecycle_state = 'active'
                        AND observation.state = 'syncing'
                        AND observation.completeness = 'unknown'
+                       AND COALESCE(
+                         (SELECT value FROM instance_config
+                           WHERE config_key = 'deployment_incarnation'),
+                         '0'
+                       ) = ?16
                        AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                          JOIN topology_operations operation
                            ON operation.operation_id = claim.operation_id
@@ -956,7 +1069,8 @@ impl Database {
                         operation_resource_version,
                         observed_at,
                         claim_checked_at,
-                        presence.provider_version
+                        presence.provider_version,
+                        claim_incarnation
                     ],
                 )
                 .expecting(1),
@@ -986,6 +1100,7 @@ impl Database {
     ) -> Result<SurfacePlacementRecord> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if !matches!(
             (state, completeness),
             ("ready", "complete") | ("degraded", "partial")
@@ -1002,6 +1117,11 @@ impl Database {
                    AND state = 'syncing' AND completeness = 'unknown'
                    AND EXISTS (SELECT 1 FROM surface_placements placement
                      WHERE placement.id = ?1 AND placement.resource_version = ?2)
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?10
                    AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                      JOIN topology_operations operation
                        ON operation.operation_id = claim.operation_id
@@ -1042,7 +1162,8 @@ impl Database {
                     operation_resource_version,
                     state,
                     completeness,
-                    unix_now()
+                    unix_now(),
+                    claim_incarnation
                 ],
             )
             .await?;
@@ -1065,6 +1186,30 @@ impl Database {
         &self,
         input: &NewSurfacePlacementSpec,
     ) -> Result<SurfacePlacementRecord> {
+        self.create_surface_placement_inner(input, None).await
+    }
+
+    /// Creates a surface placement and atomically commits its reviewed
+    /// topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns a typed [`SurfacePlacementCreateFailure`] or database error if
+    /// placement validation, uniqueness, or plan commit checks fail.
+    pub async fn create_surface_placement_with_plan(
+        &self,
+        input: &NewSurfacePlacementSpec,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfacePlacementRecord> {
+        self.create_surface_placement_inner(input, Some(plan_commit))
+            .await
+    }
+
+    async fn create_surface_placement_inner(
+        &self,
+        input: &NewSurfacePlacementSpec,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfacePlacementRecord> {
         let invalid = |error: anyhow::Error| {
             SurfacePlacementCreateFailure::new(
                 SurfacePlacementCreateFailureKind::InvalidArgument,
@@ -1085,7 +1230,10 @@ impl Database {
             .map_or((None, None), |range| (Some(range.start), Some(range.end)));
         let (registry_id, cache_id) = input.surface.ids();
         let now = unix_now();
-        let mut create_statements = Vec::with_capacity(6);
+        let mut create_statements = Vec::with_capacity(7);
+        if let Some(commit) = plan_commit {
+            create_statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if let Some(reg_id) = registry_id {
             // Lock any existing `oci_registry_state` row before checking
             // `oci_gc_registry_locks` so placement creation serializes against
@@ -1446,6 +1594,131 @@ impl Database {
         id: i64,
         input: &UpdateSurfacePlacementSpec,
     ) -> Result<SurfacePlacementRecord> {
+        self.update_surface_placement_inner(id, input, None).await
+    }
+
+    /// Updates mutable placement selection fields and atomically commits its
+    /// reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid fields, a stale version, an authority or
+    /// route pin, a missing placement, plan commit failure, or database
+    /// failure.
+    pub async fn update_surface_placement_with_plan(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<SurfacePlacementRecord> {
+        self.update_surface_placement_inner(id, input, Some(plan_commit))
+            .await
+    }
+
+    /// Transitions a placement to draining, schedules its durable drain
+    /// operation, and atomically commits its reviewed topology plan in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid fields, a stale version, a pin or
+    /// authority blocker, plan commit failure, or database failure.
+    pub async fn drain_surface_placement_with_plan(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        operation: &NewTopologyOperation,
+        now: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<TopologyOperationRecord> {
+        let mut statements = vec![Self::atomic_commit_topology_plan_statement(plan_commit)?];
+        statements.extend(
+            self.build_update_surface_placement_statements(id, input, now)
+                .await?,
+        );
+        statements.extend(
+            self.build_create_topology_operation_statements(operation, now, None)
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        self.topology_operation(&operation.operation_id)
+            .await?
+            .context("created drain topology operation disappeared")
+    }
+
+    /// Transitions a binary-cache placement to draining, optionally advances
+    /// cache GC topology generation, schedules its eviction operation, and
+    /// atomically commits its reviewed topology plan in one checked SQL batch
+    /// (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid fields, stale placement or cache epoch,
+    /// plan commit failure, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn evict_cache_placement_with_plan(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        cache_gc_advance: Option<(i64, i64, &str)>,
+        operation: &NewTopologyOperation,
+        now: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<TopologyOperationRecord> {
+        let mut statements = vec![Self::atomic_commit_topology_plan_statement(plan_commit)?];
+        statements.extend(
+            self.build_update_surface_placement_statements(id, input, now)
+                .await?,
+        );
+        if let Some((cache_id, expected_epoch, mutation_id)) = cache_gc_advance {
+            statements.extend(Self::advance_cache_gc_topology_generation_statements(
+                cache_id,
+                expected_epoch,
+                mutation_id,
+                now,
+            )?);
+        }
+        statements.extend(
+            self.build_create_topology_operation_statements(operation, now, None)
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        self.topology_operation(&operation.operation_id)
+            .await?
+            .context("created placement eviction topology operation disappeared")
+    }
+
+    async fn update_surface_placement_inner(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<SurfacePlacementRecord> {
+        let mut statements = Vec::with_capacity(3);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend(
+            self.build_update_surface_placement_statements(id, input, unix_now())
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        let updated = self.surface_placement(id).await?;
+        if !updated
+            .as_ref()
+            .is_some_and(|placement| placement.resource_version == input.expected_version + 1)
+        {
+            bail!("placement is missing or its resource version is stale");
+        }
+        updated.context("updated placement disappeared")
+    }
+
+    async fn build_update_surface_placement_statements(
+        &self,
+        id: i64,
+        input: &UpdateSurfacePlacementSpec,
+        now: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         let existing = self
             .surface_placement(id)
             .await?
@@ -1497,43 +1770,33 @@ impl Database {
             input.desired_state,
             input.desired_read_enabled,
             input.read_order,
-            unix_now()
+            now
         ]
         .to_vec();
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    format!(
-                        "DELETE FROM surface_placement_write_capabilities
-                         WHERE placement_id = ?1 AND EXISTS (
-                           SELECT 1 FROM surface_placements
-                           WHERE {guard} AND desired_state <> ?3)"
-                    ),
-                    vals![id, input.expected_version, input.desired_state].to_vec(),
-                )
-                .unchecked(),
-                Statement::new(
-                    format!(
-                        "UPDATE surface_placements SET desired_state = ?3,
+        Ok(vec![
+            Statement::new(
+                format!(
+                    "DELETE FROM surface_placement_write_capabilities
+                     WHERE placement_id = ?1 AND EXISTS (
+                       SELECT 1 FROM surface_placements
+                       WHERE {guard} AND desired_state <> ?3)"
+                ),
+                vals![id, input.expected_version, input.desired_state].to_vec(),
+            )
+            .unchecked(),
+            Statement::new(
+                format!(
+                    "UPDATE surface_placements SET desired_state = ?3,
                 desired_read_enabled = ?4, read_order = ?5,
                 write_spec_version = CASE WHEN desired_state = ?3
                   THEN write_spec_version ELSE write_spec_version + 1 END,
                 resource_version = resource_version + 1, updated_at = ?6
              WHERE {guard}"
-                    ),
-                    values,
-                )
-                .expecting(1),
-            ])
-            .await?;
-        let updated = self.surface_placement(id).await?;
-        if !updated
-            .as_ref()
-            .is_some_and(|placement| placement.resource_version == input.expected_version + 1)
-        {
-            bail!("placement is missing or its resource version is stale");
-        }
-        updated.context("updated placement disappeared")
+                ),
+                values,
+            )
+            .expecting(1),
+        ])
     }
 
     /// Deletes a placement at an expected version, retiring terminal direct
@@ -1545,13 +1808,40 @@ impl Database {
     ///
     /// Returns an error on database failure or when routes/policies still reference it.
     pub async fn delete_surface_placement(&self, id: i64, expected_version: i64) -> Result<bool> {
+        self.delete_surface_placement_inner(id, expected_version, None)
+            .await
+    }
+
+    /// Deletes a surface placement at an expected version and atomically
+    /// commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure, when routes/policies/active work
+    /// still reference it, or when plan commit preconditions fail.
+    pub async fn delete_surface_placement_with_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_surface_placement_inner(id, expected_version, Some(plan_commit))
+            .await
+    }
+
+    async fn delete_surface_placement_inner(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         use crate::db::direct_upload::cleanup;
 
         let placement_target_id = self.surface_placement_operation_target_id(id).await?;
         let no_active_direct =
             cleanup::no_active_direct_sessions_guard(cleanup::PLACEMENT_SESSION_FILTER);
         let guard = format!(
-            "id = ?1 AND resource_version = ?2
+            "id = ?1 AND resource_version = ?2 AND desired_state <> 'active'
                AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
                  WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
                AND {SOLE_LIVE_COPY_DRAIN_GUARD}
@@ -1587,7 +1877,9 @@ impl Database {
                  WHERE n.materialization_placement_id = ?1
                    AND n.state NOT IN ('committed', 'aborted'))"
         );
-        let values = vals![id, expected_version, placement_target_id].to_vec();
+        let freshness_cutoff =
+            aos_hub_model::clock::now_unix_secs().saturating_sub(MAX_COPY_VERIFICATION_AGE_SECS);
+        let values = vals![id, expected_version, placement_target_id, freshness_cutoff].to_vec();
 
         let Some(owner_row) = self
             .backend
@@ -1634,14 +1926,18 @@ impl Database {
         // Lock the owning surface row first so concurrent deletes of the last
         // two placements on the same cache or registry serialize before
         // evaluating `SOLE_LIVE_COPY_DRAIN_GUARD` under READ COMMITTED.
-        let mut statements = vec![
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             surface_lock,
             Statement::new(
                 format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
                 values.clone(),
             )
             .expecting(1),
-        ];
+        ]);
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
@@ -1713,6 +2009,33 @@ impl Database {
         id: i64,
         expected_version: i64,
     ) -> Result<bool> {
+        self.delete_registry_surface_placement_inner(id, expected_version, None)
+            .await
+    }
+
+    /// Deletes a registry placement and its terminal placement-scoped history
+    /// while atomically committing its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure, when active work still refers to
+    /// the placement, or when plan commit preconditions fail.
+    pub async fn delete_registry_surface_placement_with_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_registry_surface_placement_inner(id, expected_version, Some(plan_commit))
+            .await
+    }
+
+    async fn delete_registry_surface_placement_inner(
+        &self,
+        id: i64,
+        expected_version: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         use crate::db::direct_upload::cleanup;
 
         let placement_target_id = self.surface_placement_operation_target_id(id).await?;
@@ -1720,6 +2043,7 @@ impl Database {
             cleanup::no_active_direct_sessions_guard(cleanup::PLACEMENT_SESSION_FILTER);
         let guard = format!(
             "id = ?1 AND resource_version = ?2 AND registry_id IS NOT NULL
+          AND desired_state <> 'active'
           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities a
             WHERE a.desired_placement_id = ?1 OR a.observed_placement_id = ?1)
           AND {SOLE_LIVE_COPY_DRAIN_GUARD}
@@ -1749,7 +2073,9 @@ impl Database {
             WHERE n.materialization_placement_id = ?1
               AND n.state NOT IN ('committed', 'aborted'))"
         );
-        let values = vals![id, expected_version, placement_target_id].to_vec();
+        let freshness_cutoff =
+            aos_hub_model::clock::now_unix_secs().saturating_sub(MAX_COPY_VERIFICATION_AGE_SECS);
+        let values = vals![id, expected_version, placement_target_id, freshness_cutoff].to_vec();
 
         let Some(owner_row) = self
             .backend
@@ -1796,14 +2122,18 @@ impl Database {
         // Lock the owning surface row first so concurrent deletes of the last
         // two placements on the same cache or registry serialize before
         // evaluating `SOLE_LIVE_COPY_DRAIN_GUARD` under READ COMMITTED.
-        let mut statements = vec![
+        let mut statements = Vec::with_capacity(8);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             surface_lock,
             Statement::new(
                 format!("UPDATE surface_placements SET updated_at = updated_at WHERE {guard}"),
                 values.clone(),
             )
             .expecting(1),
-        ];
+        ]);
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::PLACEMENT_SESSION_FILTER,
             None,
@@ -1896,6 +2226,304 @@ impl Database {
         ]);
         self.backend.checked_batch(&statements).await?;
         Ok(true)
+    }
+
+    /// Lists up to `limit` placements currently marked `desired_state = 'draining'`
+    /// in deterministic `id ASC` order for background drain execution (`RUN-9`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn list_draining_surface_placements(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<SurfacePlacementRecord>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .backend
+            .query(
+                &format!(
+                    "SELECT {PLACEMENT_COLUMNS} FROM surface_placement_effective
+                     WHERE desired_state = 'draining'
+                     ORDER BY id ASC
+                     LIMIT ?1"
+                ),
+                &vals![i64::try_from(limit)?],
+            )
+            .await?;
+        rows.iter().map(row_to_surface_placement).collect()
+    }
+
+    /// Lists up to `limit` live objects present on `placement_id` that do not
+    /// yet have a fresh verified `present` copy (`observed_at >= freshness_cutoff`)
+    /// on any other active placement of the same surface (`RUN-9`, `RUN-17`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn list_unreplicated_live_objects_on_placement(
+        &self,
+        placement_id: i64,
+        freshness_cutoff: i64,
+        limit: usize,
+    ) -> Result<Vec<UnreplicatedPlacementObject>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .backend
+            .query(
+                "SELECT so.id, so.object_key, so.content_hash, so.size, so.resource_version
+                 FROM object_placements op
+                 JOIN surface_objects so ON so.id = op.surface_object_id
+                 WHERE op.placement_id = ?1
+                   AND op.state = 'present'
+                   AND so.lifecycle_state = 'active'
+                   AND (
+                     so.cache_id IS NOT NULL
+                     OR EXISTS (
+                       SELECT 1 FROM oci_blobs blob
+                       WHERE blob.surface_object_id = so.id
+                         AND blob.lifecycle_state = 'active'
+                     )
+                     OR EXISTS (
+                       SELECT 1 FROM registry_publication_objects rpo
+                       JOIN registry_publications pub
+                         ON pub.publication_id = rpo.publication_id
+                       WHERE rpo.surface_object_id = so.id
+                         AND (
+                           pub.state NOT IN ('failed', 'retired')
+                           OR (pub.state = 'retired' AND (
+                             EXISTS (
+                               SELECT 1 FROM registry_publication_state rps
+                               WHERE rps.current_publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM release_bundle_publications rbp
+                               WHERE rbp.publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM release_timestamp_publications rtp
+                               WHERE rtp.publication_id = pub.publication_id
+                             )
+                             OR EXISTS (
+                               SELECT 1 FROM staged_releases sr
+                               WHERE sr.publication_id = pub.publication_id
+                                 AND sr.state IN ('ready', 'releasing', 'released')
+                             )
+                           ))
+                         )
+                     )
+                     OR NOT EXISTS (
+                       SELECT 1 FROM registry_publication_objects rpo
+                       WHERE rpo.surface_object_id = so.id
+                     )
+                   )
+                   AND NOT EXISTS (
+                     SELECT 1
+                     FROM object_placements other_op
+                     JOIN surface_placements other_p
+                       ON other_p.id = other_op.placement_id
+                     WHERE other_op.surface_object_id = op.surface_object_id
+                       AND other_op.placement_id <> ?1
+                       AND other_op.state = 'present'
+                       AND other_op.observed_at >= ?2
+                       AND other_p.desired_state = 'active'
+                   )
+                 ORDER BY so.object_key ASC
+                 LIMIT ?3",
+                &vals![placement_id, freshness_cutoff, i64::try_from(limit)?],
+            )
+            .await?;
+
+        rows.iter()
+            .map(|row| {
+                Ok(UnreplicatedPlacementObject {
+                    surface_object_id: row.get(0)?,
+                    object_key: row.get(1)?,
+                    content_hash: row.get(2)?,
+                    size: row.get(3)?,
+                    catalog_object_resource_version: row.get(4)?,
+                })
+            })
+            .collect()
+    }
+
+    /// Upserts a fresh verified `present` `object_placements` row on an active
+    /// destination sibling placement after verified drain replication (`RUN-9`).
+    ///
+    /// Fences the commit atomically in SQL against concurrent changes to the
+    /// destination placement's `desired_state` or `resource_version`, and the
+    /// catalogued object's `lifecycle_state` or `resource_version`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the destination placement is not active, changed
+    /// concurrently, or on database failure.
+    pub async fn record_verified_drain_copy_presence(
+        &self,
+        surface: SurfaceTarget,
+        destination_placement_id: i64,
+        object: &UnreplicatedPlacementObject,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        let placement = self
+            .surface_placement(destination_placement_id)
+            .await?
+            .context("drain destination placement disappeared")?;
+        anyhow::ensure!(
+            placement.desired_state == "active",
+            "drain destination placement is no longer active"
+        );
+        self.record_verified_drain_copy_presence_with_fences(
+            surface,
+            None,
+            destination_placement_id,
+            placement.resource_version,
+            placement.observation_version.unwrap_or(1).max(1),
+            object,
+            observed_hash,
+            observed_size,
+            observed_at,
+        )
+        .await
+    }
+
+    /// Atomically commits a verified drain-copy `object_placements` row fenced
+    /// on both the draining source placement `(id, resource_version, 'draining')`
+    /// and the active destination placement `(id, resource_version, 'active')`
+    /// (`RUN-9`, `RUN-17`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if either placement changed state or `resource_version`
+    /// concurrently, if the catalogued object changed, if post-restore
+    /// quarantine is active, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn record_verified_drain_copy_presence_fenced(
+        &self,
+        surface: SurfaceTarget,
+        source_placement_id: i64,
+        expected_source_version: i64,
+        destination_placement_id: i64,
+        expected_destination_version: i64,
+        object: &UnreplicatedPlacementObject,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        let placement = self
+            .surface_placement(destination_placement_id)
+            .await?
+            .context("drain destination placement disappeared")?;
+        anyhow::ensure!(
+            placement.desired_state == "active"
+                && placement.resource_version == expected_destination_version,
+            "drain destination placement state or resource_version changed before commit"
+        );
+        let inventory_generation = placement.observation_version.unwrap_or(1).max(1);
+        self.record_verified_drain_copy_presence_with_fences(
+            surface,
+            Some((source_placement_id, expected_source_version)),
+            destination_placement_id,
+            expected_destination_version,
+            inventory_generation,
+            object,
+            observed_hash,
+            observed_size,
+            observed_at,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn record_verified_drain_copy_presence_with_fences(
+        &self,
+        surface: SurfaceTarget,
+        source_fence: Option<(i64, i64)>,
+        destination_placement_id: i64,
+        expected_destination_version: i64,
+        inventory_generation: i64,
+        object: &UnreplicatedPlacementObject,
+        observed_hash: &str,
+        observed_size: i64,
+        observed_at: i64,
+    ) -> Result<()> {
+        self.require_not_restore_quarantined().await?;
+        let (registry_id, cache_id) = surface.ids();
+        let mut statements = Vec::with_capacity(3);
+        if let Some((source_id, source_version)) = source_fence {
+            statements.push(
+                Statement::new(
+                    "UPDATE surface_placements
+                        SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND resource_version = ?2
+                        AND desired_state = 'draining'",
+                    vals![source_id, source_version],
+                )
+                .expecting(1),
+            );
+        }
+        statements.push(
+            Statement::new(
+                "UPDATE surface_placements
+                    SET updated_at = updated_at
+                  WHERE id = ?1
+                    AND resource_version = ?2
+                    AND desired_state = 'active'",
+                vals![destination_placement_id, expected_destination_version],
+            )
+            .expecting(1),
+        );
+        statements.push(
+            Statement::new(
+                "INSERT INTO object_placements
+                   (surface_object_id, cache_id, registry_id, placement_id, state,
+                    observed_hash, observed_size, etag, observed_inventory_generation,
+                    observed_at, catalog_object_resource_version)
+                 SELECT so.id, ?2, ?3, dest.id, 'present', ?5, ?6, NULL, ?7, ?8, so.resource_version
+                 FROM surface_objects so
+                 JOIN surface_placements dest
+                   ON dest.id = ?4
+                  AND (so.registry_id = dest.registry_id OR so.cache_id = dest.cache_id)
+                 WHERE so.id = ?1
+                   AND so.lifecycle_state = 'active'
+                   AND so.resource_version = ?9
+                   AND dest.resource_version = ?10
+                   AND dest.desired_state = 'active'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
+                 ON CONFLICT (surface_object_id, placement_id) DO UPDATE SET
+                   state = 'present',
+                   observed_hash = excluded.observed_hash,
+                   observed_size = excluded.observed_size,
+                   observed_inventory_generation = excluded.observed_inventory_generation,
+                   observed_at = excluded.observed_at,
+                   catalog_object_resource_version = excluded.catalog_object_resource_version",
+                vals![
+                    object.surface_object_id,
+                    cache_id,
+                    registry_id,
+                    destination_placement_id,
+                    observed_hash,
+                    observed_size,
+                    inventory_generation,
+                    observed_at,
+                    object.catalog_object_resource_version,
+                    expected_destination_version
+                ],
+            )
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await
     }
 
     /// Resolves the stable placement identity captured by a topology operation.

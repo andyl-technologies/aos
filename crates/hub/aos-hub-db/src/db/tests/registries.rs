@@ -634,12 +634,15 @@ async fn snapshot_materializes_only_the_exact_signed_container_root() {
     let epoch_after_revert = mutation_epoch(&db, registry_id).await;
     assert_eq!(epoch_after_revert, epoch_after_shared_root + 1);
 
-    // The periodic re-index rewrites an unchanged projection. Keeping the
-    // epoch keeps provider inventories and GC plans of the registry current.
+    // Every container-release projection rewrite is a catalog-affecting OCI
+    // writer and unconditionally advances mutation_epoch (OCI-2).
     db.apply_snapshot_from_placement(registry_id, &snapshot, Some(placement.id))
         .await
         .unwrap();
-    assert_eq!(mutation_epoch(&db, registry_id).await, epoch_after_revert);
+    assert_eq!(
+        mutation_epoch(&db, registry_id).await,
+        epoch_after_revert + 1
+    );
     assert!(db.has_container_release_catalog(registry_id).await.unwrap());
 
     db.backend
@@ -1405,5 +1408,969 @@ async fn advance_registry_publication_fences_concurrent_pointer_writers_unsealed
             .await
             .unwrap(),
         "sibling releasing staged release must block preparing->writing_pointers"
+    );
+}
+
+#[tokio::test]
+async fn set_current_registry_publication_retires_superseded_ready_heads_atomically() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("fallback-retire", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/fallback-retire"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "fallback-retire".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    for (pub_id, parent, ch, at) in [
+        ("pub-head-1", None, '1', 100),
+        ("pub-head-2", Some("pub-head-1"), '2', 200),
+    ] {
+        let hash = ch.to_string().repeat(64);
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: hash.clone(),
+            refs_digest: "f".repeat(64),
+            default_commit: None,
+            parent_publication_id: parent.map(str::to_owned),
+        })
+        .await
+        .unwrap();
+        db.admit_registry_publication_manifest_objects(
+            registry_id,
+            pub_id,
+            &[RegistryPublicationManifestObject {
+                object_key: "HEAD".into(),
+                expected_hash: hash.clone(),
+                expected_size: 16,
+                object_kind: "mutable_pointer".into(),
+            }],
+        )
+        .await
+        .unwrap();
+        db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+            publication_id: pub_id.into(),
+            placement_id: placement.id,
+            required: true,
+            state: "preparing".into(),
+            observed_at: at,
+        })
+        .await
+        .unwrap();
+        let head_obj = db
+            .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+            .await
+            .unwrap()
+            .unwrap();
+        db.record_registry_publication_object_presence(
+            pub_id,
+            head_obj.id,
+            placement.id,
+            &hash,
+            16,
+            Some("\"etag-head\""),
+            at,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.advance_registry_publication(pub_id, "preparing", "writing_pointers", at)
+                .await
+                .unwrap()
+        );
+        let current_placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+        let current_placement = db
+            .begin_registry_pointer_advance(
+                pub_id,
+                current_placement.id,
+                current_placement.resource_version,
+                current_placement.watermark_resource_version.unwrap(),
+                at + 1,
+            )
+            .await
+            .unwrap();
+        db.finalize_registry_pointer_advance(
+            pub_id,
+            current_placement.id,
+            current_placement.resource_version,
+            current_placement.watermark_resource_version.unwrap(),
+            at + 2,
+        )
+        .await
+        .unwrap();
+        assert!(
+            db.advance_registry_publication(pub_id, "writing_pointers", "ready", at + 3)
+                .await
+                .unwrap()
+        );
+        let state = db
+            .registry_publication_state(registry_id)
+            .await
+            .unwrap()
+            .unwrap();
+        db.set_current_registry_publication(registry_id, pub_id, Some(state.resource_version))
+            .await
+            .unwrap();
+    }
+
+    // PUB-P4: Fallback `set_current_registry_publication` must have atomically
+    // retired `pub-head-1` when promoting `pub-head-2`.
+    let first = db
+        .registry_publication("pub-head-1")
+        .await
+        .unwrap()
+        .unwrap();
+    let second = db
+        .registry_publication("pub-head-2")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.state, "retired");
+    assert!(first.retired_at.is_some());
+    assert_eq!(second.state, "ready");
+}
+
+#[tokio::test]
+async fn fail_abandoned_registry_publications_recovers_stale_rows_and_spares_live_or_releasing() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("abandoned-pubs", &[], false)
+        .await
+        .unwrap();
+
+    for (pub_id, ch, created_at) in [
+        ("pub-old-prep", '1', 100_i64),
+        ("pub-fresh-prep", '2', 9_500_i64),
+        ("pub-old-leased", '3', 100_i64),
+        ("pub-old-releasing", '4', 100_i64),
+    ] {
+        db.create_registry_publication(&NewRegistryPublication {
+            publication_id: pub_id.into(),
+            registry_id,
+            generation: format!("gen-{pub_id}"),
+            manifest_digest: ch.to_string().repeat(64),
+            refs_digest: "e".repeat(64),
+            default_commit: None,
+            parent_publication_id: None,
+        })
+        .await
+        .unwrap();
+        db.backend
+            .execute(
+                "UPDATE registry_publications SET created_at = ?2 WHERE publication_id = ?1",
+                &vals![pub_id, created_at],
+            )
+            .await
+            .unwrap();
+    }
+
+    // Attach a manifest session to the abandoned publication so PUB-M4 cleanup
+    // is verified as part of PUB-P5 recovery.
+    db.begin_registry_publication_manifest_session(
+        "pub-old-prep",
+        registry_id,
+        &"1".repeat(64),
+        1,
+        "stale-session-token",
+        100,
+    )
+    .await
+    .unwrap();
+
+    // Protect `pub-old-leased` with an unexpired publish lease at `now = 10_000`.
+    assert_eq!(
+        db.acquire_publish_lease(registry_id, "pub-old-leased", 9_900)
+            .await
+            .unwrap(),
+        None
+    );
+
+    // Protect `pub-old-releasing` with a `releasing` staged release.
+    db.backend
+        .execute(
+            "INSERT INTO staged_releases
+               (registry_id, stage_id, current_revision, release_id, source_branch,
+                source_commit, inventory_digest, object_count, total_bytes,
+                state, publication_id, created_at, updated_at)
+             VALUES (?1, 'releasing-protect', 1, '1.0.0', 'main', 'c1', 'inv-1',
+                     1, 10, 'releasing', 'pub-old-releasing', 100, 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+
+    let failed = db
+        .fail_abandoned_registry_publications_at(10_000, 1_000, 100)
+        .await
+        .unwrap();
+    assert_eq!(failed, 1);
+
+    assert_eq!(
+        db.registry_publication("pub-old-prep")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+    assert!(
+        db.registry_publication_manifest_session("pub-old-prep")
+            .await
+            .unwrap()
+            .is_none(),
+        "abandoned publication recovery must delete its manifest session"
+    );
+    assert_eq!(
+        db.registry_publication("pub-fresh-prep")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "preparing"
+    );
+    assert_eq!(
+        db.registry_publication("pub-old-leased")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "preparing"
+    );
+    assert_eq!(
+        db.registry_publication("pub-old-releasing")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "preparing"
+    );
+}
+
+#[tokio::test]
+async fn prune_abandoned_staged_releases_fails_bound_preparing_publication_and_drops_session() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("prune-stage-pub", &[], false)
+        .await
+        .unwrap();
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-draft-abandoned".into(),
+        registry_id,
+        generation: "gen-draft-abandoned".into(),
+        manifest_digest: "7".repeat(64),
+        refs_digest: "8".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.begin_registry_publication_manifest_session(
+        "pub-draft-abandoned",
+        registry_id,
+        &"7".repeat(64),
+        1,
+        "draft-session-token",
+        100,
+    )
+    .await
+    .unwrap();
+    db.backend
+        .execute(
+            "INSERT INTO staged_releases
+               (registry_id, stage_id, current_revision, release_id, source_branch,
+                source_commit, inventory_digest, object_count, total_bytes,
+                state, publication_id, created_at, updated_at)
+             VALUES (?1, 'abandoned-draft', 1, '1.0.0', 'main', 'c1', 'inv-1',
+                     1, 10, 'draft', 'pub-draft-abandoned', 100, 100)",
+            &vals![registry_id],
+        )
+        .await
+        .unwrap();
+
+    let pruned = db.prune_abandoned_staged_releases(500, 10).await.unwrap();
+    assert_eq!(pruned, 1);
+    assert_eq!(
+        db.registry_publication("pub-draft-abandoned")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "failed"
+    );
+    assert!(
+        db.registry_publication_manifest_session("pub-draft-abandoned")
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn pointer_fence_and_watermark_restore_enforce_head_lease_and_verified_presence() {
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("pointer-fence-restore", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/var/lib/aos-hub/pointer-fence"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "primary".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Commit pub-1 with mutable pointer `HEAD`.
+    let hash1 = "1".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-1".into(),
+        registry_id,
+        generation: "gen-1".into(),
+        manifest_digest: hash1.clone(),
+        refs_digest: "a".repeat(64),
+        default_commit: None,
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-1",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash1.clone(),
+            expected_size: 10,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-1".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 10,
+    })
+    .await
+    .unwrap();
+    let head_obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_registry_publication_object_presence(
+        "pub-1",
+        head_obj.id,
+        placement.id,
+        &hash1,
+        10,
+        Some("\"etag-1\""),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.advance_registry_publication("pub-1", "preparing", "writing_pointers", 11)
+            .await
+            .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let p = db
+        .begin_registry_pointer_advance(
+            "pub-1",
+            p.id,
+            p.resource_version,
+            p.watermark_resource_version.unwrap(),
+            12,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        "pub-1",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        13,
+    )
+    .await
+    .unwrap();
+    let st = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, "pub-1", st.resource_version, 14)
+        .await
+        .unwrap();
+
+    // Start pub-2 on parent pub-1 and enter `writing_pointers` under a live lease.
+    let hash2 = "2".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-2".into(),
+        registry_id,
+        generation: "gen-2".into(),
+        manifest_digest: hash2.clone(),
+        refs_digest: "b".repeat(64),
+        default_commit: None,
+        parent_publication_id: Some("pub-1".into()),
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-2",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash2.clone(),
+            expected_size: 12,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-2".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 20,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        db.acquire_publish_lease(registry_id, "pub-2", 20)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        db.advance_registry_publication_fenced(
+            "pub-2",
+            "preparing",
+            "writing_pointers",
+            21,
+            Some("pub-2"),
+        )
+        .await
+        .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    db.begin_registry_pointer_advance(
+        "pub-2",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        22,
+    )
+    .await
+    .unwrap();
+
+    // PUB-P6: Fence succeeds for active holder and refuses wrong/expired lease.
+    db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("pub-2"), 23)
+        .await
+        .unwrap();
+    assert!(
+        db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("other"), 23)
+            .await
+            .is_err()
+    );
+    assert!(
+        db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("pub-2"), 1000)
+            .await
+            .is_err()
+    );
+
+    // Record overwritten pointer presence for pub-2, then fail pub-2.
+    db.record_registry_publication_object_presence(
+        "pub-2",
+        head_obj.id,
+        placement.id,
+        &hash2,
+        12,
+        Some("\"etag-2\""),
+        24,
+    )
+    .await
+    .unwrap();
+    db.fail_registry_publication("pub-2", 25).await.unwrap();
+    // Fence must now fail closed because pub-2 is no longer in `writing_pointers`.
+    assert!(
+        db.verify_registry_publication_pointer_fence("pub-2", registry_id, Some("pub-2"), 26)
+            .await
+            .is_err()
+    );
+
+    // PUB-P2: Watermark restoration refuses while `object_placements` still has pub-2's hash.
+    assert!(
+        !db.restore_registry_placement_watermark(registry_id, placement.id, "pub-2", "pub-1", 27)
+            .await
+            .unwrap(),
+        "watermark cannot be reinstated until pub-1 pointer presence is verified"
+    );
+
+    // Record verified restored presence of pub-1's pointer, then reinstate watermark.
+    db.record_restored_publication_pointer_presence(
+        "pub-1",
+        head_obj.id,
+        placement.id,
+        &hash1,
+        10,
+        Some("\"etag-1-restored\""),
+        28,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.restore_registry_placement_watermark(registry_id, placement.id, "pub-2", "pub-1", 29)
+            .await
+            .unwrap()
+    );
+    let restored_placement = db.surface_placement(placement.id).await.unwrap().unwrap();
+    assert_eq!(
+        restored_placement.mutable_publication_id.as_deref(),
+        Some("pub-1")
+    );
+    assert!(
+        restored_placement
+            .watermark_pending_publication_id
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn index_install_fences_build_owner_and_pins_current_publication_head() {
+    use crate::db::{
+        NewRegistryPublication, NewSurfacePlacementSpec, RegistryIndexBuildClaim,
+        RegistryIndexBuildOwnerFence, RegistryIndexInstallFence, RegistryPublicationManifestObject,
+        SetRegistryPublicationPlacement, SurfaceTarget,
+    };
+
+    let db = Database::open_in_memory().await.unwrap();
+    let registry_id = db
+        .register_registry("index-head-pin", &[], false)
+        .await
+        .unwrap();
+    let binding = db
+        .ensure_instance_default_binding("local_fs", Some("/tmp/index-head-pin"), None)
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id: binding.id,
+            prefix: "index-head-pin".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let placement = db
+        .observe_surface_placement(placement.id, "ready", "complete", 1)
+        .await
+        .unwrap();
+
+    // Commit pub-1 as authoritative head.
+    let commit1 = "1".repeat(40);
+    let refs1 = "a".repeat(64);
+    let hash1 = "b".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-1".into(),
+        registry_id,
+        generation: "gen-1".into(),
+        manifest_digest: "c".repeat(64),
+        refs_digest: refs1.clone(),
+        default_commit: Some(commit1.clone()),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-1",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash1.clone(),
+            expected_size: 10,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let head_obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+        .await
+        .unwrap()
+        .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-1".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 10,
+    })
+    .await
+    .unwrap();
+    db.record_registry_publication_object_presence(
+        "pub-1",
+        head_obj.id,
+        placement.id,
+        &hash1,
+        10,
+        Some("\"etag-1\""),
+        10,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.advance_registry_publication("pub-1", "preparing", "writing_pointers", 11)
+            .await
+            .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let p = db
+        .begin_registry_pointer_advance(
+            "pub-1",
+            p.id,
+            p.resource_version,
+            p.watermark_resource_version.unwrap(),
+            11,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        "pub-1",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        12,
+    )
+    .await
+    .unwrap();
+    let state = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, "pub-1", state.resource_version, 13)
+        .await
+        .unwrap();
+
+    // Claim a build lease on `registry_index_build_heads`.
+    let build_id = "1".repeat(32);
+    let now = aos_hub_model::clock::now_unix_secs();
+    let RegistryIndexBuildClaim::Acquired {
+        owner_token,
+        base_generation,
+        ..
+    } = db
+        .claim_registry_index_build(registry_id, &build_id, now, 300)
+        .await
+        .unwrap()
+    else {
+        panic!("expected index build claim");
+    };
+
+    let snap_pub1 = IndexSnapshot {
+        commit: commit1.clone(),
+        name: "Indexed pub-1".into(),
+        refs_digest: Some(refs1.clone()),
+        ..Default::default()
+    };
+
+    // Unowned install while an active build lease exists is refused.
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: None,
+            },
+        )
+        .await
+        .is_err(),
+        "unowned install must be refused while a live build lease holds the registry"
+    );
+
+    // Wrong owner token or expired build lease is refused.
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: "f".repeat(32),
+                    now,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: owner_token.clone(),
+                    now: now + 600,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Snapshot with mismatched refs_digest or mismatched publication head is refused.
+    let wrong_refs_snap = IndexSnapshot {
+        commit: commit1.clone(),
+        name: "Wrong refs".into(),
+        refs_digest: Some("9".repeat(64)),
+        ..Default::default()
+    };
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &wrong_refs_snap,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: owner_token.clone(),
+                    now,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Marking empty while a committed publication head exists is refused.
+    assert!(
+        db.mark_index_empty_from_placement_fenced(
+            registry_id,
+            placement.id,
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base_generation)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build_id.clone(),
+                    owner_token: owner_token.clone(),
+                    now,
+                }),
+            },
+        )
+        .await
+        .is_err()
+    );
+
+    // Exact build owner + head pin succeeds and records `registry_index_publication_state`.
+    db.apply_snapshot_from_placement_fenced(
+        registry_id,
+        &snap_pub1,
+        Some(placement.id),
+        &RegistryIndexInstallFence {
+            expected_generation: Some(Some(base_generation)),
+            expected_publication_id: Some(Some("pub-1".into())),
+            build_owner: Some(RegistryIndexBuildOwnerFence {
+                build_id: build_id.clone(),
+                owner_token: owner_token.clone(),
+                now,
+            }),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.registry_index_publication_id(registry_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("pub-1")
+    );
+
+    // Commit pub-2 as the newer head, then confirm an index build pinned to
+    // stale pub-1 is refused even with a valid build lease!
+    let status1 = db.index_status(registry_id).await.unwrap().unwrap();
+    db.complete_registry_index_build(
+        registry_id,
+        &build_id,
+        &owner_token,
+        base_generation,
+        base_generation + 1,
+        status1.generation,
+        status1.content_digest.as_deref(),
+        now + 1,
+    )
+    .await
+    .unwrap();
+
+    let commit2 = "2".repeat(40);
+    let refs2 = "e".repeat(64);
+    let hash2 = "d".repeat(64);
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: "pub-2".into(),
+        registry_id,
+        generation: "gen-2".into(),
+        manifest_digest: "f".repeat(64),
+        refs_digest: refs2.clone(),
+        default_commit: Some(commit2.clone()),
+        parent_publication_id: Some("pub-1".into()),
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        "pub-2",
+        &[RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: hash2.clone(),
+            expected_size: 12,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: "pub-2".into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: 20,
+    })
+    .await
+    .unwrap();
+    db.record_registry_publication_object_presence(
+        "pub-2",
+        head_obj.id,
+        placement.id,
+        &hash2,
+        12,
+        Some("\"etag-2\""),
+        20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        db.advance_registry_publication("pub-2", "preparing", "writing_pointers", 21)
+            .await
+            .unwrap()
+    );
+    let p = db.surface_placement(placement.id).await.unwrap().unwrap();
+    let p = db
+        .begin_registry_pointer_advance(
+            "pub-2",
+            p.id,
+            p.resource_version,
+            p.watermark_resource_version.unwrap(),
+            21,
+        )
+        .await
+        .unwrap();
+    db.finalize_registry_pointer_advance(
+        "pub-2",
+        p.id,
+        p.resource_version,
+        p.watermark_resource_version.unwrap(),
+        22,
+    )
+    .await
+    .unwrap();
+    let state = db
+        .registry_publication_state(registry_id)
+        .await
+        .unwrap()
+        .unwrap();
+    db.commit_ready_registry_publication(registry_id, "pub-2", state.resource_version, 23)
+        .await
+        .unwrap();
+
+    let build2 = "2".repeat(32);
+    let RegistryIndexBuildClaim::Acquired {
+        owner_token: owner2,
+        base_generation: base2,
+        ..
+    } = db
+        .claim_registry_index_build(registry_id, &build2, now + 2, 300)
+        .await
+        .unwrap()
+    else {
+        panic!("expected second build claim");
+    };
+    assert!(
+        db.apply_snapshot_from_placement_fenced(
+            registry_id,
+            &snap_pub1,
+            Some(placement.id),
+            &RegistryIndexInstallFence {
+                expected_generation: Some(Some(base2)),
+                expected_publication_id: Some(Some("pub-1".into())),
+                build_owner: Some(RegistryIndexBuildOwnerFence {
+                    build_id: build2.clone(),
+                    owner_token: owner2.clone(),
+                    now: now + 2,
+                }),
+            },
+        )
+        .await
+        .is_err(),
+        "stale index install built against superseded pub-1 must be refused after pub-2 committed"
     );
 }
