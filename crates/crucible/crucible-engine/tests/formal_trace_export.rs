@@ -207,6 +207,9 @@ fn formal_trace_export_does_not_add_runtime_formal_evaluator() {
         include_str!("../src/trigger/assertions/evaluator.rs"),
         include_str!("../src/trigger/assertions/state_machine.rs"),
         include_str!("../src/trigger/evidence.rs"),
+        include_str!("../src/trigger/evidence/formal_trace_events.rs"),
+        include_str!("../src/trigger/evidence/formal_trace_labels.rs"),
+        include_str!("../src/trigger/evidence/guest_markers.rs"),
     );
     let exporter_block = trigger
         .split("pub struct ExternalFormalTraceExporter")

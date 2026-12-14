@@ -4,6 +4,7 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase9.spatialNetworkWorkloadVm",
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
@@ -104,6 +105,8 @@
     export CRUCIBLE_SPATIAL_WORKLOAD_CGROUP=${cgroupRoot}
     export CRUCIBLE_SPATIAL_WORKLOAD_STORAGE=/tmp/attempts/run
     export CRUCIBLE_SPATIAL_WORKLOAD_RUN_STATE=/tmp/run-state
+    export CRUCIBLE_SPATIAL_WORKLOAD_FORMAL_TRACE=/tmp/live-spatial-pacing.ndjson
+    export CRUCIBLE_SPATIAL_WORKLOAD_GUEST_TAPE=/tmp/live-spatial-workload.guest-tape.v1.json
     export CRUCIBLE_SPATIAL_WORKLOAD_UID=65534
     export CRUCIBLE_SPATIAL_WORKLOAD_GID=65534
 
@@ -163,6 +166,191 @@
       require_case_marker "$workload_case" "$evidence"
     done
 
+    # Validate the live spatial-network workload pacing & 2-class priority
+    # NDJSON trace captured directly from the live degraded QEMU run against
+    # the proven Lean 4 `spatial-pacing-oracle` (plus fail-closed negative
+    # controls mutated from copies of that live trace).
+    ${pkgs.python3}/bin/python3 - \
+      /tmp/live-spatial-pacing.ndjson \
+      ${crucibleModel}/bin/spatial-pacing-oracle <<'PY'
+    import copy
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    trace_path = Path(sys.argv[1])
+    oracle_bin = sys.argv[2]
+
+    def run_check_trace(events):
+        ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+        return subprocess.run(
+            [oracle_bin, "check-trace"],
+            input=ndjson,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    # 1. Positive trace captured directly from the live degraded spatial-fade QEMU run.
+    live_ndjson = trace_path.read_text()
+    live_events = [json.loads(line) for line in live_ndjson.splitlines() if line.strip()]
+    kinds = {ev.get("kind") for ev in live_events}
+    for required_kind in (
+        "node_lifecycle_observed",
+        "link_state_changed",
+        "applied_fault_observed",
+        "guest_marker_observed",
+        "net_frame_observed",
+    ):
+        assert required_kind in kinds, f"missing {required_kind} in live spatial trace: {kinds}"
+
+    pos_proc = run_check_trace(live_events)
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+    assert pos_verdict["state"]["class0_delivered"] > 0, pos_verdict
+    assert pos_verdict["state"]["dropped_frames"] > 0, pos_verdict
+
+    # 2. Fail-closed negative control: mutate a live faded emit frame to exceed the 720 B BDP ceiling.
+    bdp_violation = copy.deepcopy(live_events)
+    first_emit_idx = next(
+        idx
+        for idx, ev in enumerate(bdp_violation)
+        if ev.get("kind") == "net_frame_observed" and ev.get("action") == "emit"
+    )
+    bdp_violation[first_emit_idx]["bytes"] = 1024
+    bdp_proc = run_check_trace(bdp_violation)
+    assert bdp_proc.returncode != 0, "BDP ceiling violation must fail closed"
+    bdp_verdict = json.loads(bdp_proc.stdout)
+    assert bdp_verdict["ok"] is False, bdp_verdict
+    assert bdp_verdict["failures"][0]["actual_reason"] == "bdp_ceiling_exceeded", bdp_verdict
+
+    # 3. Fail-closed negative control: inject a queued Class 0 marker ahead of a live Class 1 bulk emit.
+    priority_violation = copy.deepcopy(live_events)
+    first_bulk_emit_idx = next(
+        idx
+        for idx, ev in enumerate(priority_violation)
+        if ev.get("kind") == "net_frame_observed"
+        and ev.get("action") == "emit"
+        and ev.get("priority") == 1
+    )
+    bulk_tick = priority_violation[first_bulk_emit_idx]["virtual_time_ticks"]
+    priority_violation.insert(
+        first_bulk_emit_idx,
+        {
+            "kind": "guest_marker_observed",
+            "virtual_time_ticks": bulk_tick,
+            "node_id": "sat-tx",
+            "tag": "enqueue_high",
+            "value": 9999,
+        },
+    )
+    prio_proc = run_check_trace(priority_violation)
+    assert prio_proc.returncode != 0, "Class 0 priority inversion must fail closed"
+    prio_verdict = json.loads(prio_proc.stdout)
+    assert prio_verdict["ok"] is False, prio_verdict
+    assert prio_verdict["failures"][0]["actual_reason"] == "priority_inversion", prio_verdict
+    PY
+
+    # verify-formal-diff-run: validate the live Rust-computed crucible.guest-tape.v1
+    # tape captured directly from GuestTapeRecorder on the live two-node spatial
+    # workload via `crucible-model diff-run --verify-every-quantum --bisect`
+    # (0-byte Rust-vs-Lean check + fail-closed mutated negative controls).
+    ${pkgs.python3}/bin/python3 - \
+      /tmp/live-spatial-workload.guest-tape.v1.json \
+      ${crucibleModel}/bin/crucible-model <<'PY'
+    import copy
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    live_tape_path = Path(sys.argv[1])
+    model_bin = sys.argv[2]
+
+    live_tape = json.loads(live_tape_path.read_text())
+    assert live_tape.get("schema") == "crucible.guest-tape.v1", live_tape.get("schema")
+    steps = live_tape.get("steps", [])
+    assert len(steps) >= 2, f"expected >= 2 live QEMU quanta on tape, got {len(steps)}"
+    for step in steps:
+        ckpt = step.get("expected_checkpoint")
+        assert ckpt is not None, f"missing Rust-computed expected_checkpoint on step {step}"
+        assert ckpt.get("offset_prefix_hex"), ckpt
+        assert ckpt.get("entry_prefix_digest_hex"), ckpt
+        assert ckpt.get("causal_prefix_digest_hex"), ckpt
+    assert live_tape.get("expected_final"), "missing Rust-computed expected_final"
+
+    def flip_last_hex_nibble(digest_hex):
+        replacement = "0" if digest_hex[-1] != "0" else "1"
+        return digest_hex[:-1] + replacement
+
+    def run_diff(flags, tape_path):
+        return subprocess.run(
+            [model_bin, "diff-run", *flags, str(tape_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    # 1. Positive 0-byte Rust-vs-Lean differential verification across every live quantum.
+    pos_proc = run_diff(["--verify-every-quantum", "--bisect"], live_tape_path)
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+    assert pos_verdict["checkpoints_verified"] == len(steps) + 1, pos_verdict
+
+    # 2. Fail-closed negative control: corrupt 1 nibble of a live Rust digest and bisect.
+    target_idx = min(1, len(steps) - 1)
+    corrupted_digest_tape = copy.deepcopy(live_tape)
+    corrupted_digest_tape["steps"][target_idx]["expected_checkpoint"][
+        "offset_prefix_hex"
+    ] = flip_last_hex_nibble(
+        corrupted_digest_tape["steps"][target_idx]["expected_checkpoint"][
+            "offset_prefix_hex"
+        ]
+    )
+    bad_digest_path = Path("/tmp/spatial-network-bad-digest.guest-tape.v1.json")
+    bad_digest_path.write_text(json.dumps(corrupted_digest_tape, indent=2) + "\n")
+    bad_digest_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_digest_path)
+    assert bad_digest_proc.returncode == 1, (
+        bad_digest_proc.returncode,
+        bad_digest_proc.stdout,
+        bad_digest_proc.stderr,
+    )
+    bad_digest_verdict = json.loads(bad_digest_proc.stdout)
+    assert bad_digest_verdict["ok"] is False, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["bisected"] is True, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["quantum_index"] == target_idx, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["field"] == "offset_prefix_hex", bad_digest_verdict
+
+    # 3. Fail-closed negative control: append unknown EventKind to a copy of the live tape.
+    unknown_event_tape = copy.deepcopy(live_tape)
+    node_id = unknown_event_tape["header"]["nodes"][0]["node_id"]
+    unknown_event_tape["steps"][-1]["events"].append(
+        {
+            "kind": "spatial_unknown_event_kind",
+            "class": "causal",
+            "node": node_id,
+            "virtual_time": unknown_event_tape["steps"][-1]["reached_icount"] * 50,
+            "body_kind": "diagnostic",
+            "detail": "negative-control",
+        }
+    )
+    bad_event_path = Path("/tmp/spatial-network-bad-event.guest-tape.v1.json")
+    bad_event_path.write_text(json.dumps(unknown_event_tape, indent=2) + "\n")
+    bad_event_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_event_path)
+    assert bad_event_proc.returncode == 1, (
+        bad_event_proc.returncode,
+        bad_event_proc.stdout,
+        bad_event_proc.stderr,
+    )
+    bad_event_verdict = json.loads(bad_event_proc.stdout)
+    assert bad_event_verdict["ok"] is False, bad_event_verdict
+    assert bad_event_verdict["divergence"]["subsystem"] == "event_catalog", bad_event_verdict
+    assert bad_event_verdict["divergence"]["field"] == "event_kind", bad_event_verdict
+    PY
+
     printf '%s\n' \
       'PASS' \
       'gate=gate:spatial-network-workload' \
@@ -173,6 +361,10 @@
       'spatial_network_qos_priority_preserved=true' \
       'spatial_network_hot_fork_identical=true' \
       'spatial_network_cold_reference_identical=true' \
+      'spatial_pacing_oracle_verified=true' \
+      'spatial_pacing_oracle_negative_controls_failed_closed=true' \
+      'formal_diff_run_verified=true' \
+      'formal_diff_run_negative_controls_failed_closed=true' \
       'check=${attrPath}' \
       > ${resultPath}
     cat ${resultPath}
@@ -185,6 +377,7 @@ in
     memory = 8192;
     headlessVcpuCount = 6;
     rootfsDeps = [
+      crucibleModel
       flight
       guest
       pkgs.qemu-crucible
@@ -194,6 +387,7 @@ in
       pkgs.coreutils
       pkgs.util-linux
       pkgs.grep
+      pkgs.python3
     ];
     testScript = runtimeScript;
   }

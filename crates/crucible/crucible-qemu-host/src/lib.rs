@@ -386,8 +386,9 @@ pub use supervision::{
     QemuRuntimeDeterminismTimerScope, QemuRuntimeDeterminismTraceError,
     QemuRuntimeDeterminismTraceRecord, QemuRuntimeDeterminismTraceValidator, QemuSharedBlockDevice,
     launch_qemu_production_fresh_node, parse_qemu_rr_control_boundary_trace,
-    parse_qemu_runtime_determinism_trace, run_qemu_live_hot_fork_child_gate,
-    run_qemu_live_hot_fork_child_stress_gate,
+    parse_qemu_runtime_determinism_trace, qemu_rr_control_boundary_to_formal_events,
+    qemu_rr_control_boundary_to_formal_ndjson, qemu_rr_exec_state_name,
+    run_qemu_live_hot_fork_child_gate, run_qemu_live_hot_fork_child_stress_gate,
 };
 
 /// World-derived device producer identity retained by live I/O queues.

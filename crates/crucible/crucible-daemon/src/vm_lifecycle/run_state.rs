@@ -26,7 +26,7 @@ use crucible_engine::{
     BackendQuantumLoop, BlackBoxHostOracle, CheckpointTerminalCause, Configuration, ContentHash,
     EventGraph, EventGraphState, GdbAttachInfo, HostAssertionEvaluator,
     HostAssertionEvaluatorCheckpoint, NodeId, QuantumTerminalVerdict, ScenarioDef, ScenarioDefForm,
-    SchedulerError, SingleScheduler, SingleSchedulerCheckpoint, World,
+    SchedulerError, SingleScheduler, SingleSchedulerCheckpoint, VirtualTime, World,
 };
 use crucible_qemu_host::{
     ProductionFaultRuntime, ProductionFaultRuntimeCheckpoint, QemuHostIoCheckpoint,
@@ -51,7 +51,7 @@ use super::{
 };
 
 /// Domain separator for the non-gating StateRoot v0 verification digest.
-const STATE_ROOT_V0_DOMAIN: &[u8] = b"crucible.state-root.v0\0";
+pub const STATE_ROOT_V0_DOMAIN: &[u8] = b"crucible.state-root.v0\0";
 
 /// Class 1: modeled host-side simulation state that evolves with the run.
 ///
@@ -459,9 +459,347 @@ impl fmt::Display for StateRootV0 {
     }
 }
 
-fn update_len_prefixed(hasher: &mut blake3::Hasher, bytes: &[u8]) {
-    hasher.update(&(bytes.len() as u64).to_be_bytes());
-    hasher.update(bytes);
+trait PreimageSink {
+    fn update(&mut self, bytes: &[u8]);
+}
+
+impl PreimageSink for blake3::Hasher {
+    fn update(&mut self, bytes: &[u8]) {
+        blake3::Hasher::update(self, bytes);
+    }
+}
+
+impl PreimageSink for Vec<u8> {
+    fn update(&mut self, bytes: &[u8]) {
+        self.extend_from_slice(bytes);
+    }
+}
+
+fn update_len_prefixed(sink: &mut impl PreimageSink, bytes: &[u8]) {
+    sink.update(&(bytes.len() as u64).to_be_bytes());
+    sink.update(bytes);
+}
+
+/// One sealed Run Journal segment reference contributing to Part 3 of [`StateRootV0`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateRootV0SealedSegment {
+    /// Raw 32-byte digest of the sealed segment identifier.
+    pub id_digest: [u8; 32],
+    /// First dense sequence number covered by the sealed segment.
+    pub first_sequence: u64,
+    /// Number of dense entries recorded in the sealed segment.
+    pub entry_count: u64,
+    /// Exact encoded byte length of the sealed segment payload.
+    pub encoded_bytes: u64,
+}
+
+/// One unsealed open-tail entry contributing to Part 3 of [`StateRootV0`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateRootV0OpenTailEntry {
+    /// Dense event-log sequence number of the open-tail entry.
+    pub sequence: u64,
+    /// Canonical 32-byte content hash of the open-tail entry.
+    pub content_hash: ContentHash,
+}
+
+/// Pre-encoded Run Journal position contributing to Part 3 of [`StateRootV0`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateRootV0JournalPosition {
+    /// First dense sequence number retained in this journal position.
+    pub base_sequence: u64,
+    /// Total dense entry count covered by `entry_prefix_digest`.
+    pub entry_count: u64,
+    /// Rolling O(1) `EntryPrefixDigest` over all dense entries.
+    pub entry_prefix_digest: ContentHash,
+    /// Total causal entry count covered by `causal_prefix_digest`.
+    pub causal_count: u64,
+    /// Rolling O(1) `CausalPrefixDigest` over causal entries.
+    pub causal_prefix_digest: ContentHash,
+    /// Rolling `SegmentChainDigest` across sealed segments.
+    pub segment_chain_digest: ContentHash,
+    /// Total event count recorded in the `EventLogOffset`.
+    pub offset_events: u64,
+    /// Total encoded byte length recorded in the `EventLogOffset`.
+    pub offset_bytes: u64,
+    /// Rolling `EventLogOffset` prefix digest.
+    pub offset_prefix: ContentHash,
+    /// Ordered sealed segment references.
+    pub sealed_segments: Vec<StateRootV0SealedSegment>,
+    /// Ordered unsealed open-tail entries.
+    pub open_tail: Vec<StateRootV0OpenTailEntry>,
+}
+
+impl StateRootV0JournalPosition {
+    /// Projects a live [`JournalPosition`] into its canonical [`StateRootV0`] representation.
+    #[must_use]
+    pub fn from_journal_position(jp: &JournalPosition) -> Self {
+        Self {
+            base_sequence: jp.base_sequence,
+            entry_count: jp.entry_prefix.entry_count(),
+            entry_prefix_digest: jp.entry_prefix.digest(),
+            causal_count: jp.causal_prefix.causal_count(),
+            causal_prefix_digest: jp.causal_prefix.digest(),
+            segment_chain_digest: jp.segment_chain.digest(),
+            offset_events: jp.offset.events,
+            offset_bytes: jp.offset.bytes,
+            offset_prefix: jp.offset.prefix,
+            sealed_segments: jp
+                .sealed_segments
+                .iter()
+                .map(|segment| StateRootV0SealedSegment {
+                    id_digest: segment.id.digest(),
+                    first_sequence: segment.first_sequence,
+                    entry_count: segment.entry_count,
+                    encoded_bytes: segment.encoded_bytes,
+                })
+                .collect(),
+            open_tail: jp
+                .open_tail
+                .iter()
+                .map(|entry| StateRootV0OpenTailEntry {
+                    sequence: entry.sequence(),
+                    content_hash: entry.content_hash(),
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Modeled node service state contributing to Part 6 of [`StateRootV0`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum StateRootV0NodeServiceState {
+    /// Node is running (wire tag `1`).
+    Running,
+    /// Node is powered off (wire tag `2`).
+    PoweredOff,
+    /// Node has permanently failed (wire tag `3`).
+    PermanentlyFailed,
+}
+
+impl StateRootV0NodeServiceState {
+    /// Returns the canonical 1-byte wire tag hashed into [`StateRootV0`].
+    #[must_use]
+    pub const fn wire_tag(self) -> u8 {
+        match self {
+            Self::Running => 1,
+            Self::PoweredOff => 2,
+            Self::PermanentlyFailed => 3,
+        }
+    }
+}
+
+impl From<ProductionNodeServiceState> for StateRootV0NodeServiceState {
+    fn from(state: ProductionNodeServiceState) -> Self {
+        match state {
+            ProductionNodeServiceState::Running => Self::Running,
+            ProductionNodeServiceState::PoweredOff => Self::PoweredOff,
+            ProductionNodeServiceState::PermanentlyFailed => Self::PermanentlyFailed,
+        }
+    }
+}
+
+/// Pre-encoded failed host-I/O continuation contributing to Part 7 of [`StateRootV0`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StateRootV0FailedHostIo {
+    /// Canonical 32-byte host-I/O continuation identity.
+    pub host_io_canonical_id: ContentHash,
+    /// Virtual-time tick at which the failed-node fingerprint was captured.
+    pub fingerprint_at_ticks: u64,
+    /// Canonical 32-byte execution fingerprint hash.
+    pub fingerprint_hash: ContentHash,
+}
+
+/// Pre-encoded recorded boundary control contributing to Part 10 of [`StateRootV0`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StateRootV0RecordedControl {
+    /// Canonical 32-byte configuration identity at the boundary.
+    pub configuration_id: ContentHash,
+    /// Per-node virtual times in canonical `BTreeMap` order.
+    pub node_times: BTreeMap<NodeId, VirtualTime>,
+    /// Canonical JSON encoding of the boundary control batch.
+    pub control_json_bytes: Vec<u8>,
+}
+
+/// Pre-encoded 10-part canonical inputs for [`compute_state_root_v0_from_encoded`].
+///
+/// Mirrors the exact 10-section BLAKE3 preimage layout verified by the formal
+/// Lean 4 model (`Crucible.Engine.StateRootV0`).
+#[derive(Clone, Debug)]
+pub struct StateRootV0EncodedInputs<'a> {
+    /// Part 1: modeled configuration identity (`configuration.id()`).
+    pub configuration_id: ContentHash,
+    /// Part 2: canonical scheduler continuation bytes (`scheduler.canonical_bytes()`).
+    pub scheduler_bytes: &'a [u8],
+    /// Part 3: exact Run Journal position.
+    pub journal_position: &'a StateRootV0JournalPosition,
+    /// Part 4a: compact binary trigger state (`trigger_state.to_compact_binary()`).
+    pub trigger_state_bytes: &'a [u8],
+    /// Part 4b: canonical assertion evaluator bytes (`assertion_state.canonical_bytes()`).
+    pub assertion_bytes: &'a [u8],
+    /// Part 5a: optional terminal scenario verdict.
+    pub terminal_verdict: Option<&'a QuantumTerminalVerdict>,
+    /// Part 5b: optional engine-owned terminal cause.
+    pub terminal_cause: Option<&'a CheckpointTerminalCause>,
+    /// Part 5c: whether initial lifecycle observations are still pending.
+    pub initial_lifecycle_observations_pending: bool,
+    /// Part 6: modeled node service states in canonical [`NodeId`] order.
+    pub node_service_states: &'a BTreeMap<NodeId, StateRootV0NodeServiceState>,
+    /// Part 7: failed host-I/O continuations in canonical [`NodeId`] order.
+    pub failed_host_io: &'a BTreeMap<NodeId, StateRootV0FailedHostIo>,
+    /// Part 8: encoded selectable catalog plans in canonical [`NodeId`] order.
+    pub selectable_catalog_plans: &'a BTreeMap<NodeId, Vec<u8>>,
+    /// Part 9: optional modeled fault runtime checkpoint identity.
+    pub fault_checkpoint_id: Option<ContentHash>,
+    /// Part 10: ordered recorded boundary controls.
+    pub recorded_controls: &'a [StateRootV0RecordedControl],
+}
+
+fn encode_state_root_v0_preimage_into(
+    inputs: &StateRootV0EncodedInputs<'_>,
+    sink: &mut impl PreimageSink,
+) {
+    sink.update(STATE_ROOT_V0_DOMAIN);
+
+    // 1. Modeled configuration identity.
+    sink.update(&inputs.configuration_id.bytes);
+
+    // 2. Canonical scheduler continuation bytes.
+    update_len_prefixed(sink, inputs.scheduler_bytes);
+
+    // 3. Run Journal position (digests + sealed segment identities + open-tail hashes).
+    let jp = inputs.journal_position;
+    sink.update(&jp.base_sequence.to_be_bytes());
+    sink.update(&jp.entry_count.to_be_bytes());
+    sink.update(&jp.entry_prefix_digest.bytes);
+    sink.update(&jp.causal_count.to_be_bytes());
+    sink.update(&jp.causal_prefix_digest.bytes);
+    sink.update(&jp.segment_chain_digest.bytes);
+    sink.update(&jp.offset_events.to_be_bytes());
+    sink.update(&jp.offset_bytes.to_be_bytes());
+    sink.update(&jp.offset_prefix.bytes);
+    sink.update(&(jp.sealed_segments.len() as u64).to_be_bytes());
+    for segment in &jp.sealed_segments {
+        sink.update(&segment.id_digest);
+        sink.update(&segment.first_sequence.to_be_bytes());
+        sink.update(&segment.entry_count.to_be_bytes());
+        sink.update(&segment.encoded_bytes.to_be_bytes());
+    }
+    sink.update(&(jp.open_tail.len() as u64).to_be_bytes());
+    for entry in &jp.open_tail {
+        sink.update(&entry.sequence.to_be_bytes());
+        sink.update(&entry.content_hash.bytes);
+    }
+
+    // 4. Trigger and assertion evaluator folds.
+    update_len_prefixed(sink, inputs.trigger_state_bytes);
+    update_len_prefixed(sink, inputs.assertion_bytes);
+
+    // 5. Terminal verdict and cause.
+    match inputs.terminal_verdict {
+        None => {
+            sink.update(&[0]);
+        }
+        Some(QuantumTerminalVerdict::Passed) => {
+            sink.update(&[1]);
+        }
+        Some(QuantumTerminalVerdict::Failed(reasons)) => {
+            sink.update(&[2]);
+            sink.update(&(reasons.len() as u64).to_be_bytes());
+            for reason in reasons {
+                update_len_prefixed(sink, reason.as_bytes());
+            }
+        }
+    }
+    match inputs.terminal_cause {
+        None => {
+            sink.update(&[0]);
+        }
+        Some(CheckpointTerminalCause::Passed) => {
+            sink.update(&[1]);
+        }
+        Some(CheckpointTerminalCause::Failed(reasons)) => {
+            sink.update(&[2]);
+            sink.update(&(reasons.len() as u64).to_be_bytes());
+            for reason in reasons {
+                update_len_prefixed(sink, reason.as_bytes());
+            }
+        }
+        Some(CheckpointTerminalCause::BudgetExhausted) => {
+            sink.update(&[3]);
+        }
+        Some(CheckpointTerminalCause::BackendCrash(detail)) => {
+            sink.update(&[4]);
+            update_len_prefixed(sink, detail.as_bytes());
+        }
+        Some(CheckpointTerminalCause::OperatorStop) => {
+            sink.update(&[5]);
+        }
+    }
+    sink.update(&[u8::from(inputs.initial_lifecycle_observations_pending)]);
+
+    // 6. Node service states (process generations are explicitly excluded).
+    sink.update(&(inputs.node_service_states.len() as u64).to_be_bytes());
+    for (node, state) in inputs.node_service_states {
+        update_len_prefixed(sink, node.name.as_bytes());
+        sink.update(&[state.wire_tag()]);
+    }
+
+    // 7. Failed host-I/O continuations (canonical identity + fingerprint).
+    sink.update(&(inputs.failed_host_io.len() as u64).to_be_bytes());
+    for (node, failed) in inputs.failed_host_io {
+        update_len_prefixed(sink, node.name.as_bytes());
+        sink.update(&failed.host_io_canonical_id.bytes);
+        sink.update(&failed.fingerprint_at_ticks.to_be_bytes());
+        sink.update(&failed.fingerprint_hash.bytes);
+    }
+
+    // 8. Selectable catalog plans.
+    sink.update(&(inputs.selectable_catalog_plans.len() as u64).to_be_bytes());
+    for (node, plan_bytes) in inputs.selectable_catalog_plans {
+        update_len_prefixed(sink, node.name.as_bytes());
+        update_len_prefixed(sink, plan_bytes);
+    }
+
+    // 9. Modeled fault runtime checkpoint identity.
+    match inputs.fault_checkpoint_id {
+        Some(id) => {
+            sink.update(&[1]);
+            sink.update(&id.bytes);
+        }
+        None => {
+            sink.update(&[0]);
+        }
+    }
+
+    // 10. Recorded boundary controls.
+    sink.update(&(inputs.recorded_controls.len() as u64).to_be_bytes());
+    for record in inputs.recorded_controls {
+        sink.update(&record.configuration_id.bytes);
+        sink.update(&(record.node_times.len() as u64).to_be_bytes());
+        for (node, at) in &record.node_times {
+            update_len_prefixed(sink, node.name.as_bytes());
+            sink.update(&at.ticks.to_be_bytes());
+        }
+        update_len_prefixed(sink, &record.control_json_bytes);
+    }
+}
+
+/// Assembles the exact canonical BLAKE3 preimage bytes for [`StateRootV0`].
+#[must_use]
+pub fn state_root_v0_preimage_from_encoded(inputs: &StateRootV0EncodedInputs<'_>) -> Vec<u8> {
+    let mut preimage = Vec::new();
+    encode_state_root_v0_preimage_into(inputs, &mut preimage);
+    preimage
+}
+
+/// Computes the canonical 32-byte BLAKE3 [`StateRootV0`] from pre-encoded 10-part inputs.
+#[must_use]
+pub fn compute_state_root_v0_from_encoded(inputs: &StateRootV0EncodedInputs<'_>) -> StateRootV0 {
+    let mut hasher = blake3::Hasher::new();
+    encode_state_root_v0_preimage_into(inputs, &mut hasher);
+    StateRootV0::from_hash(ContentHash {
+        bytes: *hasher.finalize().as_bytes(),
+    })
 }
 
 /// Inputs required to compute the non-gating StateRoot v0 verification digest.
@@ -493,13 +831,6 @@ pub(super) struct StateRootV0Inputs<'a> {
 pub(super) fn compute_state_root_v0(
     inputs: &StateRootV0Inputs<'_>,
 ) -> Result<StateRootV0, SchedulerError> {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(STATE_ROOT_V0_DOMAIN);
-
-    // 1. Modeled configuration identity.
-    hasher.update(&inputs.configuration.id().bytes);
-
-    // 2. Canonical scheduler continuation bytes.
     let scheduler_bytes =
         inputs
             .scheduler
@@ -507,153 +838,75 @@ pub(super) fn compute_state_root_v0(
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("state-root v0 scheduler encoding failed: {error}"),
             })?;
-    update_len_prefixed(&mut hasher, &scheduler_bytes);
-
-    // 3. Run Journal position (digests + sealed segment identities + open-tail hashes).
-    let jp = inputs.journal_position;
-    hasher.update(&jp.base_sequence.to_be_bytes());
-    hasher.update(&jp.entry_prefix.entry_count().to_be_bytes());
-    hasher.update(&jp.entry_prefix.digest().bytes);
-    hasher.update(&jp.causal_prefix.causal_count().to_be_bytes());
-    hasher.update(&jp.causal_prefix.digest().bytes);
-    hasher.update(&jp.segment_chain.digest().bytes);
-    hasher.update(&jp.offset.events.to_be_bytes());
-    hasher.update(&jp.offset.bytes.to_be_bytes());
-    hasher.update(&jp.offset.prefix.bytes);
-    hasher.update(&(jp.sealed_segments.len() as u64).to_be_bytes());
-    for segment in &jp.sealed_segments {
-        hasher.update(&segment.id.digest());
-        hasher.update(&segment.first_sequence.to_be_bytes());
-        hasher.update(&segment.entry_count.to_be_bytes());
-        hasher.update(&segment.encoded_bytes.to_be_bytes());
-    }
-    hasher.update(&(jp.open_tail.len() as u64).to_be_bytes());
-    for entry in &jp.open_tail {
-        hasher.update(&entry.sequence().to_be_bytes());
-        hasher.update(&entry.content_hash().bytes);
-    }
-
-    // 4. Trigger and assertion evaluator folds.
-    update_len_prefixed(&mut hasher, &inputs.trigger_state.to_compact_binary());
+    let journal_position =
+        StateRootV0JournalPosition::from_journal_position(inputs.journal_position);
+    let trigger_state_bytes = inputs.trigger_state.to_compact_binary();
     let assertion_bytes = inputs.assertion_state.canonical_bytes().map_err(|error| {
         SchedulerError::BoundaryViolation {
             message: format!("state-root v0 assertion encoding failed: {error}"),
         }
     })?;
-    update_len_prefixed(&mut hasher, &assertion_bytes);
-
-    // 5. Terminal verdict and cause.
-    match inputs.terminal_verdict {
-        None => {
-            hasher.update(&[0]);
-        }
-        Some(QuantumTerminalVerdict::Passed) => {
-            hasher.update(&[1]);
-        }
-        Some(QuantumTerminalVerdict::Failed(reasons)) => {
-            hasher.update(&[2]);
-            hasher.update(&(reasons.len() as u64).to_be_bytes());
-            for reason in reasons {
-                update_len_prefixed(&mut hasher, reason.as_bytes());
-            }
-        }
-    }
-    match inputs.terminal_cause {
-        None => {
-            hasher.update(&[0]);
-        }
-        Some(CheckpointTerminalCause::Passed) => {
-            hasher.update(&[1]);
-        }
-        Some(CheckpointTerminalCause::Failed(reasons)) => {
-            hasher.update(&[2]);
-            hasher.update(&(reasons.len() as u64).to_be_bytes());
-            for reason in reasons {
-                update_len_prefixed(&mut hasher, reason.as_bytes());
-            }
-        }
-        Some(CheckpointTerminalCause::BudgetExhausted) => {
-            hasher.update(&[3]);
-        }
-        Some(CheckpointTerminalCause::BackendCrash(detail)) => {
-            hasher.update(&[4]);
-            update_len_prefixed(&mut hasher, detail.as_bytes());
-        }
-        Some(CheckpointTerminalCause::OperatorStop) => {
-            hasher.update(&[5]);
-        }
-    }
-    hasher.update(&[u8::from(inputs.initial_lifecycle_observations_pending)]);
-
-    // 6. Node service states (process generations are explicitly excluded).
-    hasher.update(&(inputs.node_service_states.len() as u64).to_be_bytes());
-    for (node, state) in inputs.node_service_states {
-        update_len_prefixed(&mut hasher, node.name.as_bytes());
-        let tag: u8 = match state {
-            ProductionNodeServiceState::Running => 1,
-            ProductionNodeServiceState::PoweredOff => 2,
-            ProductionNodeServiceState::PermanentlyFailed => 3,
-        };
-        hasher.update(&[tag]);
-    }
-
-    // 7. Failed host-I/O continuations (canonical identity + fingerprint).
-    hasher.update(&(inputs.failed_host_io.len() as u64).to_be_bytes());
+    let node_service_states = inputs
+        .node_service_states
+        .iter()
+        .map(|(node, state)| (node.clone(), StateRootV0NodeServiceState::from(*state)))
+        .collect::<BTreeMap<_, _>>();
+    let mut failed_host_io = BTreeMap::new();
     for (node, failed) in inputs.failed_host_io {
-        update_len_prefixed(&mut hasher, node.name.as_bytes());
-        let io_id = failed.host_io.canonical_identity().map_err(|error| {
+        let host_io_canonical_id = failed.host_io.canonical_identity().map_err(|error| {
             SchedulerError::BoundaryViolation {
                 message: format!("state-root v0 failed host-I/O encoding failed: {error}"),
             }
         })?;
-        hasher.update(&io_id.bytes);
-        hasher.update(&failed.fingerprint.at.ticks.to_be_bytes());
-        hasher.update(&failed.fingerprint.fingerprint.hash.bytes);
+        failed_host_io.insert(
+            node.clone(),
+            StateRootV0FailedHostIo {
+                host_io_canonical_id,
+                fingerprint_at_ticks: failed.fingerprint.at.ticks,
+                fingerprint_hash: failed.fingerprint.fingerprint.hash,
+            },
+        );
     }
-
-    // 8. Selectable catalog plans.
-    hasher.update(&(inputs.selectable_catalog_plans.len() as u64).to_be_bytes());
+    let mut selectable_catalog_plans = BTreeMap::new();
     for (node, plan) in inputs.selectable_catalog_plans {
-        update_len_prefixed(&mut hasher, node.name.as_bytes());
         let plan_bytes = plan
             .encode()
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("state-root v0 selectable catalog encoding failed: {error}"),
             })?;
-        update_len_prefixed(&mut hasher, &plan_bytes);
+        selectable_catalog_plans.insert(node.clone(), plan_bytes);
     }
-
-    // 9. Modeled fault runtime checkpoint identity.
-    match inputs.fault_checkpoint_id {
-        Some(id) => {
-            hasher.update(&[1]);
-            hasher.update(&id.bytes);
-        }
-        None => {
-            hasher.update(&[0]);
-        }
-    }
-
-    // 10. Recorded boundary controls.
-    hasher.update(&(inputs.recorded_controls.len() as u64).to_be_bytes());
+    let mut recorded_controls = Vec::with_capacity(inputs.recorded_controls.len());
     for record in inputs.recorded_controls {
-        hasher.update(&record.configuration.id().bytes);
-        hasher.update(&(record.node_times.len() as u64).to_be_bytes());
-        for (node, at) in &record.node_times {
-            update_len_prefixed(&mut hasher, node.name.as_bytes());
-            hasher.update(&at.ticks.to_be_bytes());
-        }
-        let control_bytes = serde_json::to_vec(&record.control).map_err(|error| {
+        let control_json_bytes = serde_json::to_vec(&record.control).map_err(|error| {
             SchedulerError::BoundaryViolation {
                 message: format!("state-root v0 recorded control encoding failed: {error}"),
             }
         })?;
-        update_len_prefixed(&mut hasher, &control_bytes);
+        recorded_controls.push(StateRootV0RecordedControl {
+            configuration_id: record.configuration.id(),
+            node_times: record.node_times.clone(),
+            control_json_bytes,
+        });
     }
 
-    Ok(StateRootV0::from_hash(ContentHash {
-        bytes: *hasher.finalize().as_bytes(),
-    }))
+    Ok(compute_state_root_v0_from_encoded(
+        &StateRootV0EncodedInputs {
+            configuration_id: inputs.configuration.id(),
+            scheduler_bytes: &scheduler_bytes,
+            journal_position: &journal_position,
+            trigger_state_bytes: &trigger_state_bytes,
+            assertion_bytes: &assertion_bytes,
+            terminal_verdict: inputs.terminal_verdict,
+            terminal_cause: inputs.terminal_cause,
+            initial_lifecycle_observations_pending: inputs.initial_lifecycle_observations_pending,
+            node_service_states: &node_service_states,
+            failed_host_io: &failed_host_io,
+            selectable_catalog_plans: &selectable_catalog_plans,
+            fault_checkpoint_id: inputs.fault_checkpoint_id,
+            recorded_controls: &recorded_controls,
+        },
+    ))
 }
 
 pub(crate) fn compute_state_root_v0_from_arena(

@@ -151,7 +151,7 @@ pub struct State {
 }
 
 /// A temporal graph handle used by the `instantiate` signature.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct TemporalGraph {
     /// The temporal graph content address.
     pub id: ContentHash,
@@ -161,6 +161,37 @@ pub struct TemporalGraph {
     pub(in crate::model) baked_genesis: BTreeMap<ContentHash, GenesisCheckpoint>,
     pub(in crate::model) non_canonical_debug_branches:
         BTreeMap<ContentHash, DebugNonCanonicalBranch>,
+    pub(in crate::model) formal_sink: crate::formal_trace::FormalSinkSlot,
+}
+
+impl PartialEq for TemporalGraph {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+            && self.recorded_configurations == other.recorded_configurations
+            && self.checkpoint_nodes == other.checkpoint_nodes
+            && self.cached_snapshots == other.cached_snapshots
+            && self.baked_genesis == other.baked_genesis
+            && self.non_canonical_debug_branches == other.non_canonical_debug_branches
+    }
+}
+
+impl Eq for TemporalGraph {}
+
+impl std::hash::Hash for TemporalGraph {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+        self.recorded_configurations.hash(state);
+        self.checkpoint_nodes.hash(state);
+        self.cached_snapshots.hash(state);
+        self.baked_genesis.hash(state);
+        self.non_canonical_debug_branches.hash(state);
+    }
+}
+
+pub(in crate::model) fn search_graph_node_id(hash: ContentHash) -> u64 {
+    let mut prefix = [0_u8; 8];
+    prefix.copy_from_slice(&hash.bytes[..8]);
+    u64::from_le_bytes(prefix)
 }
 
 impl TemporalGraph {
@@ -174,7 +205,48 @@ impl TemporalGraph {
             cached_snapshots: BTreeMap::new(),
             baked_genesis: BTreeMap::new(),
             non_canonical_debug_branches: BTreeMap::new(),
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         }
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// to this temporal graph for zero-perturbation `SEARCH_GRAPH` frontier tracing.
+    #[must_use]
+    pub fn with_formal_sink(
+        mut self,
+        sink: std::sync::Arc<dyn crate::formal_trace::FormalEventSink>,
+    ) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this temporal graph.
+    pub fn set_formal_sink(
+        &mut self,
+        sink: Option<std::sync::Arc<dyn crate::formal_trace::FormalEventSink>>,
+    ) {
+        self.formal_sink.set(sink);
+    }
+
+    /// Emits a channel-gated `SEARCH_GRAPH` frontier event without perturbing graph state.
+    #[inline]
+    pub(in crate::model) fn emit_search_graph_frontier_event(
+        &self,
+        node: ContentHash,
+        parent: Option<ContentHash>,
+        reduction_kind: &'static str,
+        pruned: bool,
+    ) {
+        self.formal_sink
+            .emit(crate::formal_trace::TraceChannel::SEARCH_GRAPH, || {
+                crate::formal_trace::FormalTraceEvent::SearchGraphFrontierEvent {
+                    node_id: search_graph_node_id(node),
+                    parent_id: parent.map(search_graph_node_id),
+                    reduction_kind: reduction_kind.to_owned(),
+                    pruned,
+                }
+            });
     }
 
     /// Builds an empty temporal graph cache with the default test identity.

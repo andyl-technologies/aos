@@ -21,13 +21,16 @@ use crucible_engine::{
     SchedulerEventLogClass, SchedulerEventLogEntry, event_kind_catalog, event_kind_catalog_entry,
 };
 use crucible_session::{
-    BreakpointDisposition, BreakpointPolicy, BreakpointSpec, SessionCommandKind,
+    BreakpointDisposition, BreakpointPolicy, BreakpointSpec, EventLogCursor, FormalOracleViolation,
+    SessionCommandKind,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::session_mapping::{
     API_COMMAND_MAPPINGS, api_command_for_session_command, session_command_for_api_command,
 };
+use crate::streaming::StreamingEventFrame;
 
 /// Dotted namespace prefix for API command payload kinds.
 pub const OPEN_SET_COMMAND_KIND_PREFIX: &str = "crucible.cmd.";
@@ -35,6 +38,13 @@ pub const OPEN_SET_COMMAND_KIND_PREFIX: &str = "crucible.cmd.";
 pub const OPEN_SET_BREAKPOINT_KIND_PREFIX: &str = "crucible.bp.";
 /// Dotted namespace prefix for API event payload kinds.
 pub const OPEN_SET_EVENT_KIND_PREFIX: &str = "crucible.event.";
+/// Open-set streaming event kind emitted when a formal oracle detects an
+/// invariant violation.
+///
+/// Carried inside the closed [`StreamingEventFrame`] envelope so RPC ABI v8
+/// clients that do not understand formal-oracle events continue to handle the
+/// stream opaquely without breaking wire compatibility.
+pub const FORMAL_VIOLATION_EVENT_KIND: &str = "crucible.event/formal-violation.v1";
 
 /// Category names advertised by `Hello` for open-set payload discovery.
 pub const OPEN_SET_CAPABILITY_CATEGORIES: &[&str] =
@@ -721,5 +731,354 @@ fn breakpoint_disposition_label(disposition: &BreakpointDisposition) -> &'static
         BreakpointDisposition::Suspend => "suspend",
         BreakpointDisposition::Trace => "trace",
         BreakpointDisposition::Action(_) => "action",
+    }
+}
+
+/// Typed open-set event payload for [`FORMAL_VIOLATION_EVENT_KIND`].
+///
+/// Mirrors [`FormalOracleViolation`] into the open-set attribute map carried by
+/// [`StreamingEventFrame`] while preserving RPC ABI v8 backward compatibility.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FormalViolationEventPayload {
+    /// Stable identifier of the formal oracle that detected the violation.
+    pub oracle_id: String,
+    /// Content digest of the formal oracle binary or specification revision.
+    pub oracle_digest: String,
+    /// Zero-slip scheduler quantum index at which the violation fired.
+    pub quantum_index: u64,
+    /// Oracle trace step index at which the violation fired.
+    pub step_index: u64,
+    /// Formal model or state machine name reporting the violation.
+    pub machine: String,
+    /// Name of the violated invariant.
+    pub invariant: String,
+    /// Name of the failed guard or refusal reason tag.
+    pub failed_guard: String,
+    /// Human- or machine-readable explanation returned by the oracle.
+    pub reason: String,
+    /// Causal event sequence numbers implicated by the violation.
+    #[serde(default)]
+    pub causal_event_seqs: Vec<u64>,
+    /// Post-step oracle state snapshot reported alongside the refusal.
+    #[serde(default)]
+    pub state: serde_json::Value,
+}
+
+impl From<&FormalOracleViolation> for FormalViolationEventPayload {
+    fn from(value: &FormalOracleViolation) -> Self {
+        Self {
+            oracle_id: value.oracle_id.clone(),
+            oracle_digest: value.oracle_digest.clone(),
+            quantum_index: value.quantum_index,
+            step_index: value.step_index,
+            machine: value.machine.clone(),
+            invariant: value.invariant.clone(),
+            failed_guard: value.failed_guard.clone(),
+            reason: value.reason.clone(),
+            causal_event_seqs: value.causal_event_seqs.clone(),
+            state: value.state.clone(),
+        }
+    }
+}
+
+impl From<FormalOracleViolation> for FormalViolationEventPayload {
+    fn from(value: FormalOracleViolation) -> Self {
+        Self {
+            oracle_id: value.oracle_id,
+            oracle_digest: value.oracle_digest,
+            quantum_index: value.quantum_index,
+            step_index: value.step_index,
+            machine: value.machine,
+            invariant: value.invariant,
+            failed_guard: value.failed_guard,
+            reason: value.reason,
+            causal_event_seqs: value.causal_event_seqs,
+            state: value.state,
+        }
+    }
+}
+
+impl FormalViolationEventPayload {
+    /// Encodes this formal violation into a wire-facing [`OpenSetPayload`]
+    /// tagged with [`FORMAL_VIOLATION_EVENT_KIND`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`serde_json::Error`] if serializing `causal_event_seqs` or
+    /// `state` to compact JSON fails.
+    pub fn to_open_set_payload(&self) -> Result<OpenSetPayload, serde_json::Error> {
+        let mut attributes = BTreeMap::new();
+        attributes.insert(
+            String::from("oracle_id"),
+            OpenSetAttributeValue::String(self.oracle_id.clone()),
+        );
+        attributes.insert(
+            String::from("oracle_digest"),
+            OpenSetAttributeValue::String(self.oracle_digest.clone()),
+        );
+        attributes.insert(
+            String::from("quantum_index"),
+            OpenSetAttributeValue::Uint(self.quantum_index),
+        );
+        attributes.insert(
+            String::from("step_index"),
+            OpenSetAttributeValue::Uint(self.step_index),
+        );
+        attributes.insert(
+            String::from("machine"),
+            OpenSetAttributeValue::String(self.machine.clone()),
+        );
+        attributes.insert(
+            String::from("invariant"),
+            OpenSetAttributeValue::String(self.invariant.clone()),
+        );
+        attributes.insert(
+            String::from("failed_guard"),
+            OpenSetAttributeValue::String(self.failed_guard.clone()),
+        );
+        attributes.insert(
+            String::from("reason"),
+            OpenSetAttributeValue::String(self.reason.clone()),
+        );
+        attributes.insert(
+            String::from("causal_event_seqs_json"),
+            OpenSetAttributeValue::String(serde_json::to_string(&self.causal_event_seqs)?),
+        );
+        attributes.insert(
+            String::from("state_json"),
+            OpenSetAttributeValue::String(serde_json::to_string(&self.state)?),
+        );
+        Ok(OpenSetPayload::new(FORMAL_VIOLATION_EVENT_KIND, attributes))
+    }
+
+    /// Decodes a [`FormalViolationEventPayload`] from an [`OpenSetPayload`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OpenSetPayloadError::UnsupportedKind`] if `payload.kind` is
+    /// not [`FORMAL_VIOLATION_EVENT_KIND`], or
+    /// [`OpenSetPayloadError::InvalidArgument`] if any required attribute is
+    /// missing or has the wrong scalar type/JSON format.
+    pub fn from_open_set_payload(payload: &OpenSetPayload) -> Result<Self, OpenSetPayloadError> {
+        if payload.kind != FORMAL_VIOLATION_EVENT_KIND {
+            return Err(OpenSetPayloadError::UnsupportedKind {
+                category: OpenSetPayloadCategory::Event,
+                kind: payload.kind.clone(),
+            });
+        }
+
+        let oracle_id = required_string_attribute(payload, "oracle_id")?;
+        let oracle_digest = required_string_attribute(payload, "oracle_digest")?;
+        let quantum_index = required_u64_attribute(payload, "quantum_index")?;
+        let step_index = required_u64_attribute(payload, "step_index")?;
+        let machine = required_string_attribute(payload, "machine")?;
+        let invariant = required_string_attribute(payload, "invariant")?;
+        let failed_guard = required_string_attribute(payload, "failed_guard")?;
+        let reason = required_string_attribute(payload, "reason")?;
+
+        let causal_event_seqs = match payload.attribute("causal_event_seqs_json") {
+            Some(OpenSetAttributeValue::String(raw)) => serde_json::from_str::<Vec<u64>>(raw)
+                .map_err(|error| invalid_formal_violation_arg("causal_event_seqs_json", error))?,
+            Some(_) => {
+                return Err(invalid_formal_violation_arg(
+                    "causal_event_seqs_json",
+                    "expected UTF-8 string attribute",
+                ));
+            }
+            None => Vec::new(),
+        };
+
+        let state = match payload.attribute("state_json") {
+            Some(OpenSetAttributeValue::String(raw)) => {
+                serde_json::from_str::<serde_json::Value>(raw)
+                    .map_err(|error| invalid_formal_violation_arg("state_json", error))?
+            }
+            Some(_) => {
+                return Err(invalid_formal_violation_arg(
+                    "state_json",
+                    "expected UTF-8 string attribute",
+                ));
+            }
+            None => serde_json::Value::Null,
+        };
+
+        Ok(Self {
+            oracle_id,
+            oracle_digest,
+            quantum_index,
+            step_index,
+            machine,
+            invariant,
+            failed_guard,
+            reason,
+            causal_event_seqs,
+            state,
+        })
+    }
+}
+
+/// Constructs an open-set [`StreamingEventFrame`] carrying a
+/// [`FormalViolationEventPayload`] under [`FORMAL_VIOLATION_EVENT_KIND`].
+///
+/// The emitted frame is marked observational so formal-oracle checks never
+/// perturb canonical replay logs and remain compatible with RPC ABI v8 clients.
+///
+/// # Errors
+///
+/// Returns [`serde_json::Error`] if serializing embedded JSON fields fails.
+pub fn formal_violation_streaming_event_frame(
+    generation: u64,
+    cursor: EventLogCursor,
+    next_cursor: EventLogCursor,
+    sequence: u64,
+    at: OpenSetEventTime,
+    violation: &FormalViolationEventPayload,
+) -> Result<StreamingEventFrame, serde_json::Error> {
+    let payload = violation.to_open_set_payload()?;
+    Ok(StreamingEventFrame {
+        generation,
+        cursor,
+        next_cursor,
+        event: OpenSetEventEnvelope {
+            sequence,
+            at,
+            source: OpenSetEventSource::Engine,
+            level: EventLevel::Error,
+            observational: true,
+            payload,
+        },
+    })
+}
+
+/// Parses a [`StreamingEventFrame`] as a [`FormalViolationEventPayload`] when
+/// its open-set kind equals [`FORMAL_VIOLATION_EVENT_KIND`].
+///
+/// Returns `Ok(None)` for frames of any other open-set kind.
+///
+/// # Errors
+///
+/// Returns [`OpenSetPayloadError::InvalidArgument`] if the frame's kind is
+/// [`FORMAL_VIOLATION_EVENT_KIND`] but its attributes are incomplete or malformed.
+pub fn parse_formal_violation_streaming_event_frame(
+    frame: &StreamingEventFrame,
+) -> Result<Option<FormalViolationEventPayload>, OpenSetPayloadError> {
+    if frame.event.payload.kind != FORMAL_VIOLATION_EVENT_KIND {
+        return Ok(None);
+    }
+    FormalViolationEventPayload::from_open_set_payload(&frame.event.payload).map(Some)
+}
+
+fn required_string_attribute(
+    payload: &OpenSetPayload,
+    name: &str,
+) -> Result<String, OpenSetPayloadError> {
+    match payload.attribute(name) {
+        Some(OpenSetAttributeValue::String(value)) => Ok(value.clone()),
+        Some(_) => Err(invalid_formal_violation_arg(
+            name,
+            "expected UTF-8 string attribute",
+        )),
+        None => Err(invalid_formal_violation_arg(
+            name,
+            "missing required attribute",
+        )),
+    }
+}
+
+fn required_u64_attribute(
+    payload: &OpenSetPayload,
+    name: &str,
+) -> Result<u64, OpenSetPayloadError> {
+    match payload.attribute(name) {
+        Some(OpenSetAttributeValue::Uint(value)) => Ok(*value),
+        Some(_) => Err(invalid_formal_violation_arg(
+            name,
+            "expected unsigned integer attribute",
+        )),
+        None => Err(invalid_formal_violation_arg(
+            name,
+            "missing required attribute",
+        )),
+    }
+}
+
+fn invalid_formal_violation_arg(argument: &str, reason: impl fmt::Display) -> OpenSetPayloadError {
+    OpenSetPayloadError::InvalidArgument {
+        category: OpenSetPayloadCategory::Event,
+        kind: String::from(FORMAL_VIOLATION_EVENT_KIND),
+        argument: argument.to_owned(),
+        reason: reason.to_string(),
+    }
+}
+
+#[cfg(test)]
+mod formal_violation_tests {
+    use std::error::Error;
+
+    use super::*;
+
+    #[test]
+    fn formal_violation_streaming_event_frame_roundtrips_and_stays_rpc_v8_opaque()
+    -> Result<(), Box<dyn Error>> {
+        let violation = FormalViolationEventPayload {
+            oracle_id: String::from("crucible-workload/spatial-pacing"),
+            oracle_digest: String::from("blake3:0123456789abcdef"),
+            quantum_index: 9,
+            step_index: 42,
+            machine: String::from("spatial-pacing"),
+            invariant: String::from("bdp_pacing_bound"),
+            failed_guard: String::from("in_flight_exceeds_bdp"),
+            reason: String::from("in_flight_exceeds_bdp"),
+            causal_event_seqs: vec![39, 40, 42],
+            state: serde_json::json!({ "in_flight_bytes": 4096, "bdp_bytes": 1024 }),
+        };
+
+        let frame = formal_violation_streaming_event_frame(
+            1,
+            EventLogCursor::new(10),
+            EventLogCursor::new(11),
+            10,
+            OpenSetEventTime {
+                virtual_time_ticks: 90_000,
+                stamp_tick: 90_000,
+                stamp_retired: Some(1800),
+                stamp_node: Some(String::from("sat-tx")),
+            },
+            &violation,
+        )?;
+
+        assert_eq!(frame.event.payload.kind, FORMAL_VIOLATION_EVENT_KIND);
+        assert!(frame.event.observational);
+        assert_eq!(frame.event.level, EventLevel::Error);
+
+        // Older RPC ABI v8 clients classify the open-set event opaquely without failing.
+        let received = receive_open_set_event_payload(frame.event.payload.clone());
+        assert!(received.is_opaque());
+
+        let parsed = parse_formal_violation_streaming_event_frame(&frame)?;
+        assert_eq!(parsed, Some(violation));
+
+        // Non-formal frames return Ok(None).
+        let other_frame = StreamingEventFrame {
+            event: OpenSetEventEnvelope {
+                payload: OpenSetPayload::empty("crucible.event.rng_draw"),
+                ..frame.event.clone()
+            },
+            ..frame.clone()
+        };
+        assert_eq!(
+            parse_formal_violation_streaming_event_frame(&other_frame)?,
+            None
+        );
+
+        // Missing required fields fail closed.
+        let mut corrupt = frame;
+        corrupt.event.payload.attributes.remove("failed_guard");
+        assert!(matches!(
+            parse_formal_violation_streaming_event_frame(&corrupt),
+            Err(OpenSetPayloadError::InvalidArgument { argument, .. })
+                if argument == "failed_guard"
+        ));
+        Ok(())
     }
 }

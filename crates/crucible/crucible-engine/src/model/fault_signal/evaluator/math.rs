@@ -31,5 +31,5 @@ pub(super) use spatial_and_stateful::{evaluate_stateful_node, state_output};
 pub(in crate::model::fault_signal) use waveforms::{
     PeriodicWaveform, RampParameters, choice_applies, evaluate_boundary, evaluate_event_sequence,
     evaluate_ramp, evaluate_sawtooth, evaluate_step, evaluate_triangle, keyed_transition_u64,
-    keyed_u64, uniform_i64,
+    keyed_u64, operation_matches_signal_id, uniform_i64,
 };

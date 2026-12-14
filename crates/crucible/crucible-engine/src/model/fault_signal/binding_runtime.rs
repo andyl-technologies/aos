@@ -22,7 +22,7 @@ use replay::{
     finalize_resolved_replay_work_item, stage_resolved_replay_work_item,
     verify_replay_action_shapes, verify_replay_results,
 };
-use transaction::{commit_prepared_actions, prepare_actions, prepare_and_commit};
+use transaction::{commit_prepared_actions, prepare_actions};
 
 /// One mutation requested of the owning production adapter.
 #[derive(
@@ -352,6 +352,7 @@ pub struct FaultBindingRuntime<'a> {
     scheduler_cursor: Option<FaultSchedulerCursor>,
     boundary_completed_cursor: Option<FaultSchedulerCursor>,
     poisoned: bool,
+    formal_sink: crate::formal_trace::FormalSinkSlot,
 }
 
 #[path = "binding_runtime/application.rs"]

@@ -247,6 +247,31 @@ impl ProductionVmLifecycleLoop {
         Ok(())
     }
 
+    /// Builds a [`crucible_engine::GuestTapeHeader`] capturing this lifecycle's
+    /// current scheduler seed, nodes, lookahead edges, and modeled links.
+    #[must_use]
+    pub fn guest_tape_header(
+        &self,
+        scenario_name: impl Into<String>,
+    ) -> crucible_engine::GuestTapeHeader {
+        self.authority
+            .inner
+            .loop_impl()
+            .guest_tape_header(scenario_name)
+    }
+
+    /// Snapshots the lifecycle's current canonical `EventLog` and `RunJournal`
+    /// digests as a final [`crucible_engine::GuestTapeExpectedCheckpoint`].
+    ///
+    /// `state_root_v0_hex` is left as `None` because serialized `GuestTape`
+    /// documents do not embed `StateRootWorldConfig`; callers comparing against
+    /// `crucible-model diff-run` verify every cryptographic `EventLog` and
+    /// `RunJournal` digest field byte-for-byte.
+    #[must_use]
+    pub fn guest_tape_expected_final(&mut self) -> crucible_engine::GuestTapeExpectedCheckpoint {
+        self.authority.inner.loop_impl().guest_tape_expected_final()
+    }
+
     /// Computes the non-gating StateRoot v0 verification digest at a settled boundary.
     ///
     /// Covers modeled `RunArena` state, scheduler continuation, and `JournalPosition`

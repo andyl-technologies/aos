@@ -14,6 +14,7 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 crucible-control-server = { path = "../crucible-control-server" }
+serde_json = { workspace = true }
 tempfile = { workspace = true }
 
 [[bin]]

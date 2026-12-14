@@ -234,7 +234,7 @@ in
             | tr '\n' ' ' \
             | sed 's/[[:space:]][[:space:]]*/ /g' \
             > "$TMPDIR/crucible-suite-runtime-deps"
-          if ! grep -Fq 'runtimeDeps = [controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures gdb openssh coreutils grep sed util-linux bash]; propagatedDeps = [];' \
+          if ! grep -Fq 'runtimeDeps = [controller debugGateway qemu-crucible crucible-qemu-plugin qemu-crucible-source linux-crucible crucible-fixtures crucible-model gdb openssh coreutils grep sed util-linux bash]; propagatedDeps = [];' \
             "$TMPDIR/crucible-suite-runtime-deps"; then
             echo "Crucible suite runtime dependencies must retain the matching QEMU source and Bash wrapper" >&2
             exit 1

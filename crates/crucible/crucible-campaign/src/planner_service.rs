@@ -344,6 +344,33 @@ impl PlannerRequest {
         Ok(rankings)
     }
 
+    /// Recomputes this request's eligible PUCT candidates and ranks them
+    /// deterministically through [`crate::GuidedBranchRanker`] using formal
+    /// oracle guidance, semantic coverage, and adversarial seeds.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] when the request does not declare the
+    /// canonical PUCT capability or when any candidate offer or guidance record
+    /// fails validation.
+    pub fn ranked_candidates_with_formal_guidance(
+        &self,
+        ranker: &crate::GuidedBranchRanker,
+        tracker: &crate::SemanticCoverageTracker,
+        guidance_by_edge: &BTreeMap<crate::BranchEdgeId, crate::OracleGuidance>,
+        adversarial_seeds: &[crate::AdversarialSeed],
+    ) -> Result<crate::GuidedRankingReport, CampaignCodecError> {
+        let base_rankings = self.ranked_candidates()?;
+        let candidates: Vec<crate::GuidedBranchCandidate> = base_rankings
+            .iter()
+            .map(|ranking| {
+                let oracle_guidance = guidance_by_edge.get(&ranking.guidance().edge());
+                ranking.to_guided_candidate(oracle_guidance, tracker, None)
+            })
+            .collect();
+        Ok(ranker.rank(self.input_view, &candidates, adversarial_seeds))
+    }
+
     /// Returns the domain-separated digest of every canonical request byte.
     #[must_use]
     pub fn request_digest(&self) -> CampaignHash {

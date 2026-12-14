@@ -781,6 +781,7 @@ fn qemu_fuzz_iteration_plan(
             (BackendCommandStatus::Crashed, 3),
         ],
         invalid_scenario_exit_code: 4,
+        formal_oracle: FormalOracleArgs::default(),
     }
 }
 

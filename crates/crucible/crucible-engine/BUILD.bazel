@@ -1,6 +1,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_integration_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -82,5 +83,71 @@ rust_test(
     ],
     deps = [
         "//crates/crucible/crucible-test-support:crucible_test_support",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "formal_conformance_vectors",
+    srcs = ["tests/formal_conformance_vectors.rs"],
+    data = ["//formal/crucible/vectors:vectors"],
+    env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
+    timeout = "long",
+    deps = [
+        ":crucible_engine_test_double_support",
+        "//crates/crucible/crucible-determinism:crucible_determinism",
+        "//crates/crucible/crucible-node-format:crucible_node_format",
+        "//crates/crucible/crucible-store:crucible_store",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "formal_fault_adapters_conformance",
+    srcs = ["tests/formal_fault_adapters_conformance.rs"],
+    data = ["//formal/crucible/vectors:vectors"],
+    env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
+    deps = [
+        ":crucible_engine_test_double_support",
+        "//crates/crucible/crucible-device:crucible_device",
+        "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem",
+        "@aos_crates//:blake3",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "formal_signal_eval_conformance",
+    srcs = ["tests/formal_signal_eval_conformance.rs"],
+    data = ["//formal/crucible/vectors:vectors"],
+    env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
+    deps = [
+        ":crucible_engine_test_double_support",
+        "//crates/crucible/crucible-determinism:crucible_determinism",
+        "@aos_crates//:blake3",
+        "@aos_crates//:serde",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "formal_world_reducer_conformance",
+    srcs = ["tests/formal_world_reducer_conformance.rs"],
+    data = ["//formal/crucible/vectors:vectors"],
+    env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
+    timeout = "long",
+    deps = [
+        ":crucible_engine_test_double_support",
+        "//crates/crucible/crucible-device:crucible_device",
+        "@aos_crates//:serde_json",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "formal_trace_export",
+    srcs = ["tests/formal_trace_export.rs"],
+    compile_data = ["Cargo.toml"] + ENGINE_SRCS,
+    deps = [
+        ":crucible_engine_test_double_support",
     ],
 )

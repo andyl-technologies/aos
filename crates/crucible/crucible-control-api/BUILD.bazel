@@ -16,6 +16,8 @@ API_SRCS = glob(["src/**/*.rs"])
 
 COMMON_DEPS = [
     "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
     "@aos_crates//:thiserror",
 ]
 

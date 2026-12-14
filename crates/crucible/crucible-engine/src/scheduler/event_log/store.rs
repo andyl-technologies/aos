@@ -196,6 +196,18 @@ impl EventLog {
         self.run_journal.causal_prefix()
     }
 
+    /// Returns the running sealed-segment chain digest maintained by the Run Journal.
+    #[must_use]
+    pub const fn segment_chain_digest(&self) -> SegmentChainDigest {
+        self.run_journal.segment_chain()
+    }
+
+    /// Returns the current rolling `EventLogOffset` prefix hash after all committed appends.
+    #[must_use]
+    pub const fn offset_prefix(&self) -> ContentHash {
+        self.prefix
+    }
+
     /// Captures the current [`JournalPosition`] without forcing a segment seal.
     #[must_use]
     pub fn journal_position(&self) -> JournalPosition {
@@ -222,6 +234,12 @@ impl EventLog {
             .map_err(|error| SchedulerError::BoundaryViolation {
                 message: format!("seal run journal at modeled stop: {error}"),
             })
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to the underlying [`RunJournal`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>) {
+        self.run_journal.set_formal_sink(sink);
     }
 
     /// Returns the current shared-prefix offset.

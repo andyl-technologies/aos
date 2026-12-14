@@ -1,12 +1,19 @@
 //! Atomic mirroring into canonical adapter state and a live backend.
 
+use std::sync::Arc;
+
 use super::*;
+
+const DEFAULT_MIRRORED_SINK_ID: &str = "mirrored_fault_action_sink";
 
 /// One transaction mirrored into canonical adapter state and a live backend.
 pub(in crate::model::fault_signal) struct MirroredFaultActionSink<'a, B> {
     state: &'a mut TransactionalFaultAdapters,
     backend: &'a mut B,
     prepared: Option<PreparedMirroredBatch>,
+    sink_id: Option<String>,
+    action_seq: u64,
+    formal_sink: crate::formal_trace::FormalSinkSlot,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -31,7 +38,68 @@ where
             state,
             backend,
             prepared: None,
+            sink_id: None,
+            action_seq: 0,
+            formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         }
+    }
+
+    /// Attaches an observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// for zero-perturbation `FAULT_SIGNAL` mirror-sync tracing.
+    #[must_use]
+    pub(in crate::model::fault_signal) fn with_formal_sink(
+        mut self,
+        sink: Arc<dyn crate::formal_trace::FormalEventSink>,
+    ) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`](crate::formal_trace::FormalEventSink)
+    /// attached to this mirrored sink.
+    pub(in crate::model::fault_signal) fn set_formal_sink(
+        &mut self,
+        sink: Option<Arc<dyn crate::formal_trace::FormalEventSink>>,
+    ) {
+        self.formal_sink.set(sink);
+    }
+
+    /// Sets the stable sink identifier reported in `FaultMirrorActionSynced` events.
+    #[cfg(test)]
+    #[must_use]
+    pub(in crate::model::fault_signal) fn with_sink_id(
+        mut self,
+        sink_id: impl Into<String>,
+    ) -> Self {
+        self.sink_id = Some(sink_id.into());
+        self
+    }
+
+    /// Sets the starting monotonic action sequence number reported to formal trace sinks.
+    #[must_use]
+    pub(in crate::model::fault_signal) const fn with_action_seq(mut self, action_seq: u64) -> Self {
+        self.action_seq = action_seq;
+        self
+    }
+
+    /// Returns the next monotonic action sequence number after any mirrored sync attempts.
+    #[must_use]
+    pub(in crate::model::fault_signal) const fn next_action_seq(&self) -> u64 {
+        self.action_seq
+    }
+
+    fn emit_mirror_sync(&mut self, mirrored: bool) {
+        let action_seq = self.action_seq;
+        self.action_seq = self.action_seq.saturating_add(1);
+        let sink_id = self.sink_id.as_deref().unwrap_or(DEFAULT_MIRRORED_SINK_ID);
+        self.formal_sink
+            .emit(crate::formal_trace::TraceChannel::FAULT_SIGNAL, || {
+                crate::formal_trace::FormalTraceEvent::FaultMirrorActionSynced {
+                    sink_id: sink_id.to_owned(),
+                    action_seq,
+                    mirrored,
+                }
+            });
     }
 
     fn abort_prepared(
@@ -68,7 +136,9 @@ where
         let state_batch = match self.state.prepare_batch(actions) {
             Ok(batch) => batch,
             Err(error) => {
-                if self.backend.abort_batch(backend_batch.transaction).is_err() {
+                let backend_aborted = self.backend.abort_batch(backend_batch.transaction).is_ok();
+                self.emit_mirror_sync(false);
+                if !backend_aborted {
                     return Err(Box::new(RejectedActionBatch {
                         error: FaultRuntimeError::AdapterTransactionRollback,
                         observations: error.observations,
@@ -104,6 +174,7 @@ where
             } else {
                 FaultRuntimeError::AdapterTransactionRollback
             };
+            self.emit_mirror_sync(false);
             return Err(Box::new(RejectedActionBatch {
                 error,
                 observations: Vec::new(),
@@ -136,7 +207,9 @@ where
             self.prepared = Some(prepared);
             return Err(FaultRuntimeError::UnknownAdapterTransaction);
         }
-        self.abort_prepared(&prepared)
+        let outcome = self.abort_prepared(&prepared);
+        self.emit_mirror_sync(false);
+        outcome
     }
 
     fn commit_batch(
@@ -165,6 +238,7 @@ where
             Err(FaultActionCommitError::Rejected(error)) => {
                 let state_abort = self.state.abort_batch(prepared.state_transaction);
                 *self.state = prepared.state_before;
+                self.emit_mirror_sync(false);
                 if state_abort.is_err() {
                     return Err(FaultActionCommitError::Fatal(
                         FaultRuntimeError::AdapterTransactionRollback,
@@ -174,15 +248,18 @@ where
             }
             Err(FaultActionCommitError::Fatal(error)) => {
                 *self.state = prepared.state_before;
+                self.emit_mirror_sync(false);
                 return Err(FaultActionCommitError::Fatal(error));
             }
         };
         if self.state.commit_batch(prepared.state_transaction).is_err() {
             *self.state = prepared.state_before;
+            self.emit_mirror_sync(false);
             return Err(FaultActionCommitError::Fatal(
                 FaultRuntimeError::AdapterTransactionRollback,
             ));
         }
+        self.emit_mirror_sync(true);
         Ok(PreparedActionBatch {
             transaction,
             results: backend.results,

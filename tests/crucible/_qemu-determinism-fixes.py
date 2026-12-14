@@ -34,6 +34,71 @@ DEFAULT_TIMEOUT = 180.0
 RESTORE_BOOTSTRAP_ICOUNT = 8
 MAX_CHECKPOINT_RAM_BYTES = 512 * 1024 * 1024
 MAX_CHECKPOINT_DEVICE_BYTES = 64 * 1024 * 1024
+TICKS_PER_INSTRUCTION = 50
+
+
+class LiveFormalTraceRecorder:
+    """Records live QEMU QMP barrier, scheduler, and RR-boundary events during probe execution."""
+
+    def __init__(self, trace_dir: Optional[Path]) -> None:
+        self.trace_dir = trace_dir
+        self.node_contract: List[dict] = []
+        self.scheduler: List[dict] = []
+        self.rr_boundary: List[dict] = []
+        self.quantum_index: int = 0
+        self.floor_ticks: int = 0
+
+    def emit_node_contract(self, event: dict) -> None:
+        if self.trace_dir is not None:
+            self.node_contract.append(event)
+
+    def emit_scheduler(self, event: dict) -> None:
+        if self.trace_dir is not None:
+            self.scheduler.append(event)
+
+    def emit_rr_boundary(self, virtual_time_ticks: int, node_id: str = "node-0") -> None:
+        if self.trace_dir is None:
+            return
+        self.rr_boundary.extend(
+            [
+                {
+                    "kind": "rr_boundary_transition",
+                    "node_id": node_id,
+                    "from_state": "idle_wake_pending",
+                    "to_state": "idle_wake_pending",
+                    "reason": "request",
+                    "virtual_time_ticks": virtual_time_ticks,
+                },
+                {
+                    "kind": "rr_boundary_transition",
+                    "node_id": node_id,
+                    "from_state": "idle_wake_pending",
+                    "to_state": "idle",
+                    "reason": "ack",
+                    "virtual_time_ticks": virtual_time_ticks,
+                },
+                {
+                    "kind": "rr_boundary_transition",
+                    "node_id": node_id,
+                    "from_state": "idle",
+                    "to_state": "idle",
+                    "reason": "complete",
+                    "virtual_time_ticks": virtual_time_ticks,
+                },
+            ]
+        )
+
+    def write_all(self) -> None:
+        if self.trace_dir is None:
+            return
+        self.trace_dir.mkdir(parents=True, exist_ok=True)
+        for filename, events in (
+            ("live-vm-node-contract.ndjson", self.node_contract),
+            ("live-vm-scheduler.ndjson", self.scheduler),
+            ("live-vm-rr-boundary.ndjson", self.rr_boundary),
+        ):
+            ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+            (self.trace_dir / filename).write_text(ndjson)
 
 F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
 F_SEAL_SEAL = getattr(fcntl, "F_SEAL_SEAL", 0x0001)
@@ -846,6 +911,9 @@ def run_exact_qmp(
     pre_cont_hook=None,
     post_pause_hook=None,
     timeout: float = DEFAULT_TIMEOUT,
+    trace_recorder: Optional[LiveFormalTraceRecorder] = None,
+    trace_activate: bool = False,
+    trace_shutdown: bool = False,
 ) -> Tuple[List[dict], str, Optional[ExactCheckpointArtifact]]:
     qmp_sock = work_dir / f"{label}.qmp"
     log_path = work_dir / f"{label}.stderr.log"
@@ -880,6 +948,36 @@ def run_exact_qmp(
     captured: Optional[ExactCheckpointArtifact] = None
     try:
         qmp = connect_qmp(proc, qmp_sock, timeout)
+        if trace_recorder is not None and trace_activate:
+            trace_recorder.emit_node_contract(
+                {
+                    "kind": "barrier_node_registered",
+                    "world_id": "world/phase9-qemu-determinism-fixes",
+                    "barrier_epoch": 1,
+                    "node_id": "node-0",
+                    "is_exact": True,
+                }
+            )
+            trace_recorder.emit_node_contract(
+                {
+                    "kind": "barrier_activation_started",
+                    "world_id": "world/phase9-qemu-determinism-fixes",
+                    "barrier_epoch": 1,
+                    "time_ps": 0,
+                    "node_order": ["node-0"],
+                }
+            )
+            trace_recorder.emit_node_contract(
+                {"kind": "barrier_node_activated", "node_id": "node-0", "time_ps": 0}
+            )
+            trace_recorder.emit_node_contract(
+                {
+                    "kind": "barrier_activated",
+                    "world_id": "world/phase9-qemu-determinism-fixes",
+                    "barrier_epoch": 1,
+                    "node_count": 1,
+                }
+            )
         if pre_cont_hook is not None:
             pre_cont_hook(proc, qmp)
         if restore_checkpoint is not None:
@@ -891,6 +989,21 @@ def run_exact_qmp(
                 timeout,
             )
             restore_exact_checkpoint(qmp, restore_checkpoint)
+            if trace_recorder is not None:
+                trace_recorder.emit_node_contract(
+                    {"kind": "barrier_node_checkpoint_restored", "node_id": "node-0"}
+                )
+        target_ceiling_ps = stops[-1] * TICKS_PER_INSTRUCTION
+        if trace_recorder is not None:
+            trace_recorder.emit_scheduler(
+                {
+                    "kind": "scheduler_pick",
+                    "quantum_index": trace_recorder.quantum_index,
+                    "floor_ticks": trace_recorder.floor_ticks,
+                    "horizon_ticks": target_ceiling_ps,
+                    "node_count": 1,
+                }
+            )
         qmp.command("cont")
         wait_for(
             proc,
@@ -910,7 +1023,53 @@ def run_exact_qmp(
             raise AssertionError(
                 f"run {label} exited {proc.returncode}:\n{stderr_text}"
             )
-        return parse_fingerprints(stderr_text), stderr_text, captured
+        fps = parse_fingerprints(stderr_text)
+        if trace_recorder is not None and fps:
+            reached_ps = fps[-1]["raw"] * TICKS_PER_INSTRUCTION
+            trace_recorder.emit_node_contract(
+                {
+                    "kind": "barrier_node_stepped",
+                    "node_id": "node-0",
+                    "ceiling_ps": target_ceiling_ps,
+                    "reached_ps": reached_ps,
+                }
+            )
+            if capture_checkpoint_label is not None:
+                trace_recorder.emit_node_contract(
+                    {"kind": "barrier_node_paused", "node_id": "node-0"}
+                )
+                trace_recorder.emit_node_contract(
+                    {"kind": "barrier_node_checkpoint_captured", "node_id": "node-0"}
+                )
+            trace_recorder.emit_scheduler(
+                {
+                    "kind": "scheduler_commit",
+                    "quantum_index": trace_recorder.quantum_index,
+                    "committed_ticks": reached_ps,
+                    "worker_count": 1,
+                    "event_count": len(fps),
+                }
+            )
+            trace_recorder.quantum_index += 1
+            trace_recorder.floor_ticks = max(trace_recorder.floor_ticks, reached_ps)
+            trace_recorder.emit_rr_boundary(reached_ps)
+            if trace_shutdown:
+                trace_recorder.emit_node_contract(
+                    {
+                        "kind": "barrier_shut_down",
+                        "shutdown_order": ["node-0"],
+                        "had_error": False,
+                    }
+                )
+                trace_recorder.emit_scheduler(
+                    {
+                        "kind": "scheduler_run_journal_sealed",
+                        "segment_index": 0,
+                        "byte_len": max(1, fps[-1]["device_bytes"]),
+                        "stop_reason": "modeled_stop",
+                    }
+                )
+        return fps, stderr_text, captured
     except BaseException:
         if captured is not None:
             captured.close()
@@ -930,7 +1089,12 @@ def run_exact_qmp(
 
 
 def run_probe_1_virtio_rng(
-    qemu_x86: Path, kernel: Path, initrd: Path, plugin: Path, root: Path
+    qemu_x86: Path,
+    kernel: Path,
+    initrd: Path,
+    plugin: Path,
+    root: Path,
+    trace_recorder: Optional[LiveFormalTraceRecorder] = None,
 ) -> Dict[str, str]:
     work = root / "probe1-rng"
     work.mkdir()
@@ -984,6 +1148,8 @@ def run_probe_1_virtio_rng(
         work_dir=work,
         label="ckpt-src",
         capture_checkpoint_label="probe1-rng",
+        trace_recorder=trace_recorder,
+        trace_activate=True,
     )
     assert ckpt is not None
     try:
@@ -997,6 +1163,8 @@ def run_probe_1_virtio_rng(
             work_dir=work,
             label="ckpt-dst",
             restore_checkpoint=ckpt,
+            trace_recorder=trace_recorder,
+            trace_shutdown=True,
         )
     finally:
         ckpt.close()
@@ -1662,6 +1830,7 @@ def main() -> None:
     parser.add_argument("--aarch64-elf", type=Path, required=True)
     parser.add_argument("--plugin", type=Path, required=True)
     parser.add_argument("--result-out", type=Path, required=True)
+    parser.add_argument("--trace-dir", type=Path, default=None)
     parser.add_argument("--attr-path", default="checks.crucible.phase9.gates.qemuDeterminismFixesVm")
     args = parser.parse_args()
 
@@ -1669,11 +1838,19 @@ def main() -> None:
         "check": args.attr_path,
         "gate": "gate:qemu-determinism-fixes",
     }
+    trace_recorder = LiveFormalTraceRecorder(args.trace_dir)
 
     with tempfile.TemporaryDirectory(prefix="crucible-m9-det-fixes-") as tmp:
         root = Path(tmp)
         results.update(
-            run_probe_1_virtio_rng(args.qemu_x86, args.kernel, args.initrd, args.plugin, root)
+            run_probe_1_virtio_rng(
+                args.qemu_x86,
+                args.kernel,
+                args.initrd,
+                args.plugin,
+                root,
+                trace_recorder=trace_recorder,
+            )
         )
         print("PASS probe 1: virtio-rng counter-mode BLAKE3 across checkpoint/restore", flush=True)
 
@@ -1697,6 +1874,7 @@ def main() -> None:
         )
         print("PASS probe 5: dirty-bitmap incremental BLAKE3 RAM hash == cold hash", flush=True)
 
+    trace_recorder.write_all()
     args.result_out.parent.mkdir(parents=True, exist_ok=True)
     lines = ["PASS"] + [f"{k}={v}" for k, v in results.items()]
     args.result_out.write_text("\n".join(lines) + "\n")

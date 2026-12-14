@@ -128,6 +128,14 @@ pub type LifecycleLoopFactory<L> = Box<
         + Sync,
 >;
 
+/// Fail-closed hook invoked on each newly created session [`crucible_session::Engine`]
+/// before its actor starts (for example, attaching formal trace sinks and oracles).
+pub type LifecycleEngineInitializer<L> = Box<
+    dyn Fn(&mut crucible_session::Engine<L>) -> Result<(), crucible_session::FormalOracleError>
+        + Send
+        + Sync,
+>;
+
 /// In-process lifecycle control plane for unary API methods.
 pub struct LifecycleControlPlane<L, F> {
     server_name: String,
@@ -137,6 +145,7 @@ pub struct LifecycleControlPlane<L, F> {
     next_epoch: u64,
     loop_factory: Arc<F>,
     retained_loop_factory: Option<RetainedLifecycleLoopFactory<L>>,
+    engine_initializer: Option<LifecycleEngineInitializer<L>>,
     active_create_session_preparations: Arc<AtomicU64>,
     resume_replay_closure_validator: Option<ResumeReplayClosureValidator>,
     resume_observation_loop_factory: Option<ResumeObservationLoopFactory<L>>,

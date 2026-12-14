@@ -19,16 +19,54 @@
       "//crates/crucible/crucible-device:crucible_device_test"
       "//crates/crucible/crucible-engine:crucible_engine_test"
       "//crates/crucible/crucible-guest:crucible_guest_test"
+      "//crates/crucible/crucible-node-format:crucible_node_format_test"
+      "//crates/crucible/crucible-node-transport:crucible_node_transport_test"
       "//crates/crucible/crucible-qemu-debug-gateway:crucible_debug_gateway_bin_test"
       "//crates/crucible/crucible-qemu-debug-gateway:crucible_qemu_debug_gateway_test"
       "//crates/crucible/crucible-qemu-host:crucible_qemu_host_test"
       "//crates/crucible/crucible-qemu-plugin:crucible_qemu_plugin_test"
       "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol_test"
       "//crates/crucible/crucible-qemu-shmem:crucible_qemu_shmem_test"
+      "//crates/crucible/crucible-ram:crucible_ram_test"
       "//crates/crucible/crucible-session:crucible_session_test"
+      "//crates/crucible/crucible-sqlite-heap:crucible_sqlite_heap_test"
       "//crates/crucible/crucible-store:crucible_store_test"
       "//crates/crucible/crucible-store-s3:crucible_store_s3_test"
       "//crates/crucible/crucible-test-support:crucible_test_support_test"
+    ];
+  };
+
+  crucible-formal-conformance = pkgs.mkAosBazelCheck {
+    pname = "aos-bazel-crucible-formal-conformance";
+    workspace = crucibleWorkspace;
+    bazelFlags = [
+      "-c"
+      "opt"
+      "--test_env=CRUCIBLE_MODEL=${pkgs.crucible-model}/bin/crucible-model"
+      "--test_env=SPATIAL_PACING_ORACLE=${pkgs.crucible-model}/bin/spatial-pacing-oracle"
+      "--test_env=CRUCIBLE_FORMAL_REQUIRE_MODEL=1"
+    ];
+    targets = [
+      "//crates/crucible/crucible-campaign:formal_conformance_vectors"
+      "//crates/crucible/crucible-control-server:formal_conformance_vectors"
+      "//crates/crucible/crucible-daemon:formal_conformance_vectors"
+      "//crates/crucible/crucible-determinism:formal_conformance_vectors"
+      "//crates/crucible/crucible-device:formal_conformance_vectors"
+      "//crates/crucible/crucible-engine:formal_conformance_vectors"
+      "//crates/crucible/crucible-engine:formal_fault_adapters_conformance"
+      "//crates/crucible/crucible-engine:formal_signal_eval_conformance"
+      "//crates/crucible/crucible-engine:formal_trace_export"
+      "//crates/crucible/crucible-engine:formal_world_reducer_conformance"
+      "//crates/crucible/crucible-node-format:formal_conformance_vectors"
+      "//crates/crucible/crucible-node-transport:formal_conformance_vectors"
+      "//crates/crucible/crucible-qemu-debug-gateway:formal_conformance_vectors"
+      "//crates/crucible/crucible-qemu-host:formal_conformance_vectors"
+      "//crates/crucible/crucible-qemu-protocol:formal_conformance_vectors"
+      "//crates/crucible/crucible-qemu-shmem:formal_conformance_vectors"
+      "//crates/crucible/crucible-ram:formal_conformance_vectors"
+      "//crates/crucible/crucible-session:formal_conformance_vectors"
+      "//crates/crucible/crucible-session:formal_oracle_debugger"
+      "//crates/crucible/crucible-store:formal_conformance_vectors"
     ];
   };
 
@@ -174,6 +212,7 @@
       buildDeps = [
         pkgs.python3
         crucible-tests
+        crucible-formal-conformance
         crucible-cli-package
         crucible-guest-package
         crucible-fleet-store-package

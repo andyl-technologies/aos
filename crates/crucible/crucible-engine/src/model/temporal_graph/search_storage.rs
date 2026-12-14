@@ -261,7 +261,11 @@ impl TemporalGraph {
     where
         I: IntoIterator<Item = Decision>,
     {
-        self.record_checkpoint_closure(frontier)?;
+        let frontier_id = frontier.id();
+        let newly_recorded = self.record_checkpoint_closure(frontier)?;
+        if frontier.is_genesis() && (newly_recorded || self.checkpoint_nodes.len() == 1) {
+            self.emit_search_graph_frontier_event(frontier_id, None, "none", false);
+        }
         let mut children = BTreeMap::new();
         for decision in decisions {
             let configuration = try_step(frontier, decision.clone())?;
@@ -274,7 +278,11 @@ impl TemporalGraph {
 
         let mut result = Vec::new();
         for mut child in children.into_values() {
+            let child_id = child.configuration.id();
             child.already_recorded = !self.record_checkpoint_closure(&child.configuration)?;
+            if !child.already_recorded {
+                self.emit_search_graph_frontier_event(child_id, Some(frontier_id), "none", false);
+            }
             result.push(child);
         }
         Ok(result)
@@ -308,7 +316,11 @@ impl TemporalGraph {
     where
         I: IntoIterator<Item = Decision>,
     {
-        self.record_checkpoint_closure(frontier)?;
+        let frontier_id = frontier.id();
+        let newly_recorded = self.record_checkpoint_closure(frontier)?;
+        if frontier.is_genesis() && (newly_recorded || self.checkpoint_nodes.len() == 1) {
+            self.emit_search_graph_frontier_event(frontier_id, None, "none", false);
+        }
         let mut children = BTreeMap::new();
         let mut covered = Vec::new();
         for decision in decisions {
@@ -316,6 +328,12 @@ impl TemporalGraph {
             if let Some(cover) =
                 partial_order_cover(self, decision.clone(), configuration.clone(), &policy)?
             {
+                self.emit_search_graph_frontier_event(
+                    cover.configuration.id(),
+                    Some(frontier_id),
+                    "partial_order",
+                    true,
+                );
                 covered.push(cover);
                 continue;
             }
@@ -330,6 +348,7 @@ impl TemporalGraph {
         let mut symmetry_representatives = BTreeMap::new();
         let candidate_ids = children.keys().copied().collect::<BTreeSet<_>>();
         for mut child in children.into_values() {
+            let child_id = child.configuration.id();
             if let Some(key) =
                 self.symmetry_reduction_key(&child.configuration, &policy.symmetry_classes)
             {
@@ -338,6 +357,12 @@ impl TemporalGraph {
                     &candidate_ids,
                     &policy.symmetry_classes,
                 ) {
+                    self.emit_search_graph_frontier_event(
+                        child_id,
+                        Some(frontier_id),
+                        "symmetry",
+                        true,
+                    );
                     covered.push(FrontierCoveredChild {
                         decision: child.decision,
                         configuration: child.configuration,
@@ -349,9 +374,15 @@ impl TemporalGraph {
                 }
                 match symmetry_representatives.entry(key) {
                     Entry::Vacant(entry) => {
-                        entry.insert(child.configuration.id());
+                        entry.insert(child_id);
                     }
                     Entry::Occupied(entry) => {
+                        self.emit_search_graph_frontier_event(
+                            child_id,
+                            Some(frontier_id),
+                            "symmetry",
+                            true,
+                        );
                         covered.push(FrontierCoveredChild {
                             decision: child.decision,
                             configuration: child.configuration,
@@ -364,6 +395,9 @@ impl TemporalGraph {
                 }
             }
             child.already_recorded = !self.record_checkpoint_closure(&child.configuration)?;
+            if !child.already_recorded {
+                self.emit_search_graph_frontier_event(child_id, Some(frontier_id), "none", false);
+            }
             explored.push(child);
         }
 
@@ -379,7 +413,11 @@ impl TemporalGraph {
     where
         I: IntoIterator<Item = SearchFrontierChoice>,
     {
-        self.record_checkpoint_closure(frontier)?;
+        let frontier_id = frontier.id();
+        let newly_recorded = self.record_checkpoint_closure(frontier)?;
+        if frontier.is_genesis() && (newly_recorded || self.checkpoint_nodes.len() == 1) {
+            self.emit_search_graph_frontier_event(frontier_id, None, "none", false);
+        }
         let mut children = BTreeMap::new();
         let mut covered = Vec::new();
         for choice in choices {
@@ -391,6 +429,12 @@ impl TemporalGraph {
             if let Some(cover) =
                 partial_order_cover(self, decision.clone(), configuration.clone(), &policy)?
             {
+                self.emit_search_graph_frontier_event(
+                    cover.configuration.id(),
+                    Some(frontier_id),
+                    "partial_order",
+                    true,
+                );
                 covered.push(cover);
                 continue;
             }
@@ -405,6 +449,7 @@ impl TemporalGraph {
         let mut symmetry_representatives = BTreeMap::new();
         let candidate_ids = children.keys().copied().collect::<BTreeSet<_>>();
         for mut child in children.into_values() {
+            let child_id = child.configuration.id();
             if let Some(key) =
                 self.symmetry_reduction_key(&child.configuration, &policy.symmetry_classes)
             {
@@ -413,6 +458,12 @@ impl TemporalGraph {
                     &candidate_ids,
                     &policy.symmetry_classes,
                 ) {
+                    self.emit_search_graph_frontier_event(
+                        child_id,
+                        Some(frontier_id),
+                        "symmetry",
+                        true,
+                    );
                     covered.push(FrontierCoveredChild {
                         decision: child.decision,
                         configuration: child.configuration,
@@ -424,9 +475,15 @@ impl TemporalGraph {
                 }
                 match symmetry_representatives.entry(key) {
                     Entry::Vacant(entry) => {
-                        entry.insert(child.configuration.id());
+                        entry.insert(child_id);
                     }
                     Entry::Occupied(entry) => {
+                        self.emit_search_graph_frontier_event(
+                            child_id,
+                            Some(frontier_id),
+                            "symmetry",
+                            true,
+                        );
                         covered.push(FrontierCoveredChild {
                             decision: child.decision,
                             configuration: child.configuration,
@@ -439,6 +496,9 @@ impl TemporalGraph {
                 }
             }
             child.already_recorded = !self.record_checkpoint_closure(&child.configuration)?;
+            if !child.already_recorded {
+                self.emit_search_graph_frontier_event(child_id, Some(frontier_id), "none", false);
+            }
             explored.push(child);
         }
 

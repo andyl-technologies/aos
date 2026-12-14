@@ -119,6 +119,9 @@ impl BackendCommandRunner for LocalBackendCommandRunner {
                 "--campaign-deployment selects local guarded execution and cannot be combined with --daemon",
             ));
         }
+        if let Some(plan) = run_plan {
+            plan.formal_oracle.reject_for_remote_daemon("run")?;
+        }
         let outcome = if let Some(save_plan) = save_plan {
             run_remote_save_workflow(daemon, thin_plan, backend_plan, ergonomics_plan, save_plan)?
         } else if let Some(run_plan) = run_plan {

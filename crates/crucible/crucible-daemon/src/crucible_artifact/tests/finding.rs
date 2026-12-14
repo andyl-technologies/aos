@@ -50,7 +50,7 @@ fn verifier_backed_store_replays_finding_before_reproduction_publication() {
         finding.artifact.schedule(),
     );
     let run = finding
-        .minimize(minimization_config, |_| {
+        .minimize(minimization_config.clone(), |_| {
             Ok(Some(finding.finding_fingerprint))
         })
         .expect("verify deterministic minimization");

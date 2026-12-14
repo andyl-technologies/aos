@@ -2,9 +2,10 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
 }: let
   flight = import ./phase4-packaged-campaign-vm.nix {
-    inherit pkgs lib;
+    inherit pkgs lib crucibleModel;
     m5M6Workflows = true;
   };
 in
@@ -12,7 +13,12 @@ in
     pname = "crucible-phase9-cli-and-authority-workflows-vm";
     version = "0";
 
-    buildDeps = [pkgs.coreutils pkgs.grep flight];
+    buildDeps = [
+      pkgs.coreutils
+      pkgs.grep
+      crucibleModel
+      flight
+    ];
 
     phases = [
       {
@@ -35,7 +41,10 @@ in
             m5_save_resume_checkpoint_store=true \
             m5_campaign_replay_live_qemu=true \
             m5_local_debug_reverse_step=true \
-            m6_graceful_drain_paused_raw_recovery=true
+            m6_graceful_drain_paused_raw_recovery=true \
+            formal_authority_trace_verified=true \
+            formal_control_session_trace_verified=true \
+            formal_negative_controls_failed_closed=true
           do
             require_serial_line "$claim"
           done
@@ -45,6 +54,19 @@ in
           cp "$serial" "$out/evidence/cli-and-authority-workflows-vm.output"
           sha256sum "$out/evidence/cli-and-authority-workflows-vm.output" \
             > "$out/evidence.sha256"
+        '';
+      }
+      {
+        name = "verify-formal-vectors";
+        script = ''
+          set -eu
+          unset LD_LIBRARY_PATH || true
+
+          ${crucibleModel}/bin/crucible-model replay \
+            ${crucibleModel}/share/crucible/formal/vectors \
+            > "$out/formal-vectors.log"
+          grep -Fq "0 failures" "$out/formal-vectors.log"
+
           cat > "$out/result" <<RESULT
           PASS
           gate=gate:cli-and-authority-workflows
@@ -54,6 +76,9 @@ in
           m5_campaign_replay_live_qemu=true
           m5_local_debug_reverse_step=true
           m6_graceful_drain_paused_raw_recovery=true
+          formal_authority_trace_verified=true
+          formal_control_session_trace_verified=true
+          formal_negative_controls_failed_closed=true
           evidence_retained=true
           RESULT
         '';

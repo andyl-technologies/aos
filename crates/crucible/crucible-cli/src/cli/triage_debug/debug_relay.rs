@@ -17,6 +17,7 @@ pub(crate) fn plan_debug_invocation(
         ));
     }
 
+    args.formal_oracle.validate_static()?;
     let target = debug_target(args)?;
     if let DebugPlanTarget::Session(session) = &target {
         parse_debug_session_ref(session)?;
@@ -146,6 +147,7 @@ pub(crate) fn plan_debug_invocation(
         raw_gdb_single_step_allowed: false,
         non_canonical_branch_label: (explicit_fork || guest_shell)
             .then(|| "NON-CANONICAL debug branch".to_string()),
+        formal_oracle: args.formal_oracle.clone(),
     };
     Ok(plan)
 }
@@ -154,6 +156,7 @@ pub(crate) fn run_remote_debug_relay(
     cli: &Cli,
     plan: &DebugInvocationPlan,
 ) -> Result<(), CliError> {
+    plan.formal_oracle.reject_for_remote_daemon("debug")?;
     let daemon = cli
         .daemon
         .as_deref()

@@ -53,6 +53,7 @@ where
             next_epoch: 1,
             loop_factory: Arc::new(Box::new(loop_factory)),
             retained_loop_factory: None,
+            engine_initializer: None,
             active_create_session_preparations: Arc::new(AtomicU64::new(0)),
             resume_replay_closure_validator: None,
             resume_observation_loop_factory: None,

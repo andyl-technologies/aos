@@ -545,6 +545,56 @@ fn store_executor_rejection(error: &StoreError) -> ExecutorRejection {
     }
 }
 
+/// Observation record emitted when a campaign snapshot durably commits a causal fact.
+///
+/// Serializes to the `crucible.formal-oracle.v1` `"campaign_fact_committed"` JSON
+/// wire format via [`Self::to_formal_trace_json`].
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CampaignFactCommitObservation {
+    /// Stable identifier of the campaign lineage.
+    pub campaign_id: String,
+    /// Canonical `snake_case` fact kind label from [`CampaignFact::formal_kind_label`].
+    pub fact_kind: String,
+    /// Monotonic snapshot ancestry sequence number for this campaign.
+    pub sequence: u64,
+    /// Cumulative unique-attempt budget units spent after committing this fact.
+    pub budget_spent: u64,
+    /// Cumulative unique-attempt budget ceiling after committing this fact.
+    pub budget_limit: u64,
+}
+
+impl CampaignFactCommitObservation {
+    /// Encodes this observation as one `crucible.formal-oracle.v1` JSON object
+    /// tagged with `"kind": "campaign_fact_committed"`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`serde_json::Error`] if JSON serialization fails.
+    pub fn to_formal_trace_json(&self) -> Result<String, serde_json::Error> {
+        #[derive(serde::Serialize)]
+        struct Wire<'a> {
+            kind: &'static str,
+            campaign_id: &'a str,
+            fact_kind: &'a str,
+            sequence: u64,
+            budget_spent: u64,
+            budget_limit: u64,
+        }
+
+        serde_json::to_string(&Wire {
+            kind: "campaign_fact_committed",
+            campaign_id: &self.campaign_id,
+            fact_kind: &self.fact_kind,
+            sequence: self.sequence,
+            budget_spent: self.budget_spent,
+            budget_limit: self.budget_limit,
+        })
+    }
+}
+
+/// Optional panic-isolated observer notified after a campaign fact commits.
+pub type CampaignFactCommitObserver = Arc<dyn Fn(CampaignFactCommitObservation) + Send + Sync>;
+
 /// Repository and sole-writer transaction boundary for local campaigns.
 pub struct CampaignRepository {
     blobs: Arc<dyn ImmutableBlobBackend>,
@@ -559,6 +609,7 @@ pub struct CampaignRepository {
     // Retaining only the latest entry bounds memory while allowing planner
     // pages and response preflight to share the expensive root scans.
     beam_projection_cache: Mutex<Option<projection::BeamProjectionCacheEntry>>,
+    fact_observer: Option<CampaignFactCommitObserver>,
 }
 
 struct RepositoryMutationGuard<'a> {

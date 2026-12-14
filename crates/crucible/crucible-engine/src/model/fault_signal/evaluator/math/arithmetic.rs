@@ -496,15 +496,35 @@ pub(in crate::model::fault_signal) fn round_signed(
         .ok_or(SignalEvaluationError::ArithmeticOverflow)
 }
 
+fn gcd_u128(mut left: u128, mut right: u128) -> u128 {
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
 pub(in crate::model::fault_signal) fn ratio_from_i128(
     numerator: i128,
     denominator: u64,
     overflow: SignalOverflow,
 ) -> Result<ExactRatio, SignalEvaluationError> {
-    let numerator = match i64::try_from(numerator) {
-        Ok(value) => value,
-        Err(_) if overflow == SignalOverflow::Saturate && numerator < 0 => i64::MIN,
-        Err(_) if overflow == SignalOverflow::Saturate => i64::MAX,
+    if denominator == 0 {
+        return Err(SignalEvaluationError::DivisionByZero);
+    }
+    // Reduce to lowest terms before `ExactRatio::new` so exact rational arithmetic
+    // never rejects valid unreduced sums/products (e.g., 3/2 + 1/4 = 14/8 -> 7/4).
+    let divisor = gcd_u128(numerator.unsigned_abs(), u128::from(denominator));
+    let divisor_i128 =
+        i128::try_from(divisor).map_err(|_| SignalEvaluationError::ArithmeticOverflow)?;
+    let reduced_num = numerator / divisor_i128;
+    let reduced_den = u64::try_from(u128::from(denominator) / divisor)
+        .map_err(|_| SignalEvaluationError::ArithmeticOverflow)?;
+    let (numerator, denominator) = match i64::try_from(reduced_num) {
+        Ok(value) => (value, reduced_den),
+        Err(_) if overflow == SignalOverflow::Saturate && reduced_num < 0 => (i64::MIN, 1),
+        Err(_) if overflow == SignalOverflow::Saturate => (i64::MAX, 1),
         Err(_) => return Err(SignalEvaluationError::ArithmeticOverflow),
     };
     ExactRatio::new(numerator, denominator).map_err(SignalEvaluationError::Program)

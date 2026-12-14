@@ -3343,6 +3343,8 @@ dependencies = [
  "crucible-engine",
  "crucible-qemu-protocol",
  "crucible-session",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -3388,6 +3390,7 @@ dependencies = [
  "rustls",
  "rustls-pemfile",
  "rustls-pki-types",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "tokio",
@@ -3434,6 +3437,7 @@ name = "crucible-determinism"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "serde_json",
 ]
 
 [[package]]
@@ -3445,6 +3449,7 @@ dependencies = [
  "crucible-determinism",
  "crucible-qemu-shmem",
  "serde",
+ "serde_json",
  "thiserror 2.0.18",
 ]
 
@@ -3512,6 +3517,7 @@ version = "0.1.0"
 dependencies = [
  "crucible-control-server",
  "crucible-qemu-protocol",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
 ]
@@ -3562,6 +3568,7 @@ dependencies = [
  "blake3",
  "crucible-test-support",
  "libc",
+ "serde_json",
  "sha2 0.10.9",
  "thiserror 2.0.18",
  "unicode-normalization",
@@ -3596,6 +3603,8 @@ version = "0.1.0"
 dependencies = [
  "crucible-engine",
  "crucible-qemu-protocol",
+ "serde",
+ "serde_json",
  "thiserror 2.0.18",
  "tokio",
 ]
@@ -3616,10 +3625,12 @@ dependencies = [
  "aos-crypto",
  "aos-fs",
  "blake3",
+ "ciborium",
  "crucible-ram",
  "crucible-sqlite-heap",
  "rusqlite",
  "rustix",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.18",
  "zeroize",

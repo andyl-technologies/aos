@@ -125,8 +125,19 @@ pub(super) fn run_local_qemu_interactive_workflow(
             .with_world_artifacts(Arc::clone(&artifacts))
             .with_signal_artifacts(artifacts);
     }
+    let resolved_oracles = if run_plan.formal_oracle.is_active() {
+        let resolved = Arc::new(run_plan.formal_oracle.spawn_and_resolve()?);
+        let shared_sink = resolved.new_shared_sink();
+        lifecycle =
+            lifecycle.with_formal_sink(
+                Arc::clone(&shared_sink) as Arc<dyn crucible_engine::FormalEventSink>
+            );
+        Some((resolved, shared_sink))
+    } else {
+        None
+    };
     let host = deployment.host;
-    let control_plane = LifecycleControlPlane::new_with_fallible_source_factory(
+    let mut control_plane = LifecycleControlPlane::new_with_fallible_source_factory(
         "crucible-cli-interactive-qemu",
         Vec::new(),
         move |scenario, source, _seed| {
@@ -151,6 +162,11 @@ pub(super) fn run_local_qemu_interactive_workflow(
         },
     )
     .with_terminal_session_retention(true);
+    if let Some((resolved, shared_sink)) = resolved_oracles {
+        control_plane = control_plane.with_engine_initializer(move |engine| {
+            resolved.attach_to_engine(engine, Some(Arc::clone(&shared_sink)))
+        });
+    }
     let client = InProcessLifecycleClient::new(control_plane);
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()

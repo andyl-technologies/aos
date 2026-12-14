@@ -250,6 +250,10 @@ pub(super) fn pause_reason_wire(reason: &PauseReason) -> String {
         PauseReason::UserRequested => String::from("user-requested"),
         PauseReason::Breakpoint { id } => format!("breakpoint:{id}"),
         PauseReason::StepComplete { mode } => format!("step:{}", step_mode_wire(*mode)),
+        PauseReason::OracleViolation(violation) => {
+            let encoded = violation.to_json_bytes().unwrap_or_default();
+            format!("oracle-violation:{}", hex_encode(&encoded))
+        }
     }
 }
 

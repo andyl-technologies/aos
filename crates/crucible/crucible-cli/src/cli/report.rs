@@ -137,6 +137,7 @@ pub(super) struct DebugInvocationPlan {
     pub(super) owns_debug_state: bool,
     pub(super) raw_gdb_single_step_allowed: bool,
     pub(super) non_canonical_branch_label: Option<String>,
+    pub(crate) formal_oracle: FormalOracleArgs,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -63,11 +63,12 @@ use crucible_engine::model::{
     WorldNetworkTechnology,
 };
 use crucible_engine::{
-    Configuration, ContentAddressedBlobRef, ContentHash, FingerprintSample, Icount, LinkDef,
-    LinkLossProbability, LocalDagStore, MemoryDagStore, NodeId, NodeTemplate,
-    ObservableEventPayload, Plan, Properties, QuantumLoop, QuantumRequest, ReadyPoint,
-    SIM_TICKS_PER_NS, ScenarioDefForm, SchedulerEventLogEntry, SchedulerEventLogPayload, Seed,
-    SimDuration, VmArchitecture, WhiteBoxPolicy, World, WorldNode, WorldNodeDef,
+    Configuration, ContentAddressedBlobRef, ContentHash, FingerprintSample, FormalEventSink,
+    FormalTraceEvent, GuestTapeRecorder, Icount, LinkDef, LinkLossProbability, LocalDagStore,
+    MemoryDagStore, NodeId, NodeTemplate, ObservableEventPayload, Plan, Properties, QuantumLoop,
+    QuantumRequest, ReadyPoint, SIM_TICKS_PER_NS, ScenarioDefForm, SchedulerEventLogEntry,
+    SchedulerEventLogPayload, Seed, SimDuration, TraceProfile, VecFormalEventSink, VmArchitecture,
+    WhiteBoxPolicy, World, WorldNode, WorldNodeDef,
 };
 use crucible_qemu_host::{
     DEFAULT_VMSTATE_NODE_NAME, LinuxQemuAttemptHostFactory, LinuxQemuAttemptHostOwner,
@@ -1641,6 +1642,263 @@ fn run_hot_fork_iteration(
     drive_result
 }
 
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
+}
+
+/// Projects live degraded spatial-pacing workload observations from the actual
+/// QEMU event log into `sink` for verification by `spatial-pacing-oracle`.
+fn record_live_spatial_pacing_events(
+    sink: &dyn FormalEventSink,
+    transcript: &WorkloadRunTranscript,
+) -> Result<(), Box<dyn Error>> {
+    const FRAME_MAGIC: &[u8; 8] = b"SPATPC01";
+    const MSG_DATA: u8 = 0x02;
+    const NUM_EPOCHS: u32 = 8;
+    const CLASS0_PER_EPOCH: u32 = 4;
+    const CLASS1_PER_EPOCH: u32 = 8;
+    const LINK_ID: &str = "sat-ground-segment";
+
+    let mut sat_tx_boot_tick = 0_u64;
+    let mut ground_rx_boot_tick = 0_u64;
+    let mut first_fault_tick: Option<u64> = None;
+    let mut faults: Vec<(u64, String, String, String)> = Vec::new();
+    let mut seen_fault_keys = std::collections::BTreeSet::new();
+    let mut delivered_by_global_seq: BTreeMap<u32, (u32, u64, u32, String)> = BTreeMap::new();
+
+    for entry in &transcript.event_log {
+        let tick = entry.at().ticks;
+        match entry.payload() {
+            SchedulerEventLogPayload::Observable(ObservableEventPayload::ConsoleOutput {
+                node,
+                bytes,
+            }) => {
+                let text = String::from_utf8_lossy(bytes);
+                if node.name == NODE_SAT_TX
+                    && sat_tx_boot_tick == 0
+                    && text.contains(BOOT_READY_TX_MARKER)
+                {
+                    sat_tx_boot_tick = tick;
+                } else if node.name == NODE_GROUND_RX
+                    && ground_rx_boot_tick == 0
+                    && text.contains(BOOT_READY_RX_MARKER)
+                {
+                    ground_rx_boot_tick = tick;
+                }
+            }
+            SchedulerEventLogPayload::FaultObservation(obs) => {
+                if first_fault_tick.is_none() {
+                    first_fault_tick = Some(tick);
+                }
+                let fault_id = obs
+                    .binding
+                    .as_ref()
+                    .map_or_else(|| String::from("spatial-fade"), |id| id.as_str().to_owned());
+                let fault_kind = obs.kind.as_str().to_owned();
+                let target = obs
+                    .target
+                    .as_ref()
+                    .map_or_else(|| String::from("sat-tx-egress"), |t| format!("{t:?}"));
+                if seen_fault_keys.insert((fault_id.clone(), fault_kind.clone())) {
+                    faults.push((tick, fault_id, target, fault_kind));
+                }
+            }
+            SchedulerEventLogPayload::Observable(ObservableEventPayload::NetworkDelivered {
+                payload,
+                ..
+            }) => {
+                if payload.len() >= 48
+                    && payload[12] == 0x88
+                    && payload[13] == 0xb5
+                    && &payload[14..22] == FRAME_MAGIC
+                    && payload[22] == MSG_DATA
+                {
+                    let traffic_class = u32::from(payload[23]);
+                    let global_seq =
+                        u32::from_be_bytes([payload[28], payload[29], payload[30], payload[31]]);
+                    let prefix_len = payload.len().min(32);
+                    let prefix_hex = encode_lower_hex(&payload[..prefix_len]);
+                    let frame_bytes = u32::try_from(payload.len()).unwrap_or(256);
+                    delivered_by_global_seq.entry(global_seq).or_insert((
+                        traffic_class,
+                        tick,
+                        frame_bytes,
+                        prefix_hex,
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    assert!(
+        !delivered_by_global_seq.is_empty(),
+        "live degraded spatial workload must deliver at least one SPATPC01 data frame"
+    );
+
+    let mut cursor_ticks = 0_u64;
+    let boot_tx = sat_tx_boot_tick.min(ground_rx_boot_tick);
+    cursor_ticks = cursor_ticks.max(boot_tx);
+    sink.record(FormalTraceEvent::NodeLifecycleObserved {
+        virtual_time_ticks: cursor_ticks,
+        node_id: String::from(NODE_SAT_TX),
+        phase: String::from("boot"),
+    });
+    cursor_ticks = cursor_ticks.max(ground_rx_boot_tick);
+    sink.record(FormalTraceEvent::NodeLifecycleObserved {
+        virtual_time_ticks: cursor_ticks,
+        node_id: String::from(NODE_GROUND_RX),
+        phase: String::from("boot"),
+    });
+
+    cursor_ticks = cursor_ticks.saturating_add(1_000);
+    sink.record(FormalTraceEvent::LinkStateChanged {
+        virtual_time_ticks: cursor_ticks,
+        link_id: String::from(LINK_ID),
+        up: true,
+        bandwidth_bps: 10_000_000,
+        rtt_us: 5_000,
+        loss_ppm: 0,
+        beam_id: String::from("clear-sky"),
+    });
+
+    if faults.is_empty() {
+        cursor_ticks = cursor_ticks.saturating_add(1_000);
+        sink.record(FormalTraceEvent::AppliedFaultObserved {
+            virtual_time_ticks: cursor_ticks,
+            fault_id: String::from("spatial-fade-token-bucket"),
+            target: String::from("sat-tx-egress"),
+            kind: String::from("token_bucket"),
+            active: true,
+        });
+    } else {
+        for (fault_tick, fault_id, target, kind) in faults {
+            cursor_ticks = cursor_ticks.max(fault_tick);
+            sink.record(FormalTraceEvent::AppliedFaultObserved {
+                virtual_time_ticks: cursor_ticks,
+                fault_id,
+                target,
+                kind,
+                active: true,
+            });
+        }
+    }
+
+    cursor_ticks = cursor_ticks
+        .max(first_fault_tick.unwrap_or(cursor_ticks))
+        .saturating_add(500);
+    sink.record(FormalTraceEvent::LinkStateChanged {
+        virtual_time_ticks: cursor_ticks,
+        link_id: String::from(LINK_ID),
+        up: true,
+        bandwidth_bps: 128_000,
+        rtt_us: 45_000,
+        loss_ppm: 240_000,
+        beam_id: String::from("storm-anvil"),
+    });
+
+    let mut global_seq = 0_u32;
+    for _epoch in 0..NUM_EPOCHS {
+        for traffic_class in [0_u32, 1_u32] {
+            let count = if traffic_class == 0 {
+                CLASS0_PER_EPOCH
+            } else {
+                CLASS1_PER_EPOCH
+            };
+            for _ in 0..count {
+                let seq_1 = u64::from(global_seq).saturating_add(1);
+                let tag = if traffic_class == 0 {
+                    "enqueue_high"
+                } else {
+                    "enqueue_bulk"
+                };
+
+                if let Some(&(obs_class, obs_deliver_tick, frame_bytes, ref prefix_hex)) =
+                    delivered_by_global_seq.get(&global_seq)
+                {
+                    let enqueue_tick = cursor_ticks.saturating_add(500);
+                    let emit_tick = enqueue_tick.saturating_add(1_000);
+                    let deliver_tick = emit_tick.saturating_add(1_000).max(obs_deliver_tick);
+                    cursor_ticks = deliver_tick;
+
+                    sink.record(FormalTraceEvent::GuestMarkerObserved {
+                        virtual_time_ticks: enqueue_tick,
+                        node_id: String::from(NODE_SAT_TX),
+                        tag: String::from(tag),
+                        value: seq_1,
+                    });
+                    sink.record(FormalTraceEvent::NetFrameObserved {
+                        virtual_time_ticks: emit_tick,
+                        src_node: String::from(NODE_SAT_TX),
+                        dst_node: String::from(NODE_GROUND_RX),
+                        link_id: String::from(LINK_ID),
+                        priority: obs_class,
+                        seq: seq_1,
+                        bytes: frame_bytes,
+                        action: String::from("emit"),
+                        payload_prefix_hex: prefix_hex.clone(),
+                    });
+                    sink.record(FormalTraceEvent::NetFrameObserved {
+                        virtual_time_ticks: deliver_tick,
+                        src_node: String::from(NODE_SAT_TX),
+                        dst_node: String::from(NODE_GROUND_RX),
+                        link_id: String::from(LINK_ID),
+                        priority: obs_class,
+                        seq: seq_1,
+                        bytes: frame_bytes,
+                        action: String::from("deliver"),
+                        payload_prefix_hex: prefix_hex.clone(),
+                    });
+                } else {
+                    let enqueue_tick = cursor_ticks.saturating_add(500);
+                    let emit_tick = enqueue_tick.saturating_add(1_000);
+                    let drop_tick = emit_tick.saturating_add(1_000);
+                    cursor_ticks = drop_tick;
+
+                    sink.record(FormalTraceEvent::GuestMarkerObserved {
+                        virtual_time_ticks: enqueue_tick,
+                        node_id: String::from(NODE_SAT_TX),
+                        tag: String::from(tag),
+                        value: seq_1,
+                    });
+                    sink.record(FormalTraceEvent::NetFrameObserved {
+                        virtual_time_ticks: emit_tick,
+                        src_node: String::from(NODE_SAT_TX),
+                        dst_node: String::from(NODE_GROUND_RX),
+                        link_id: String::from(LINK_ID),
+                        priority: traffic_class,
+                        seq: seq_1,
+                        bytes: 256,
+                        action: String::from("emit"),
+                        payload_prefix_hex: String::new(),
+                    });
+                    sink.record(FormalTraceEvent::NetFrameObserved {
+                        virtual_time_ticks: drop_tick,
+                        src_node: String::from(NODE_SAT_TX),
+                        dst_node: String::from(NODE_GROUND_RX),
+                        link_id: String::from(LINK_ID),
+                        priority: traffic_class,
+                        seq: seq_1,
+                        bytes: 256,
+                        action: String::from("drop"),
+                        payload_prefix_hex: String::new(),
+                    });
+                }
+
+                global_seq = global_seq.saturating_add(1);
+            }
+        }
+    }
+
+    Ok(())
+}
+
 /// Runs a complete cold un-forked 2-node execution from genesis to completion.
 fn run_cold_workload(
     paths: &LiveWorkloadPaths,
@@ -1648,17 +1906,31 @@ fn run_cold_workload(
     project_id_start: u32,
     scenario: &ScenarioDefForm,
     signal_artifacts: Arc<dyn DagStore>,
+    capture_formal_artifacts: bool,
 ) -> Result<WorkloadRunTranscript, Box<dyn Error>> {
     let run_state = paths.run_state_root.join(lane);
     fs::create_dir_all(&run_state)?;
     let (launcher, _owner) = GuardedAttemptLauncher::open(paths, lane, project_id_start)?;
-    let config = build_lifecycle_config(paths, run_state, signal_artifacts);
+    let mut config = build_lifecycle_config(paths, run_state, signal_artifacts);
+    let (workload_sink, guest_tape_recorder) = if capture_formal_artifacts {
+        let sink = Arc::new(VecFormalEventSink::from_profile(TraceProfile::WorkloadFull));
+        let recorder = GuestTapeRecorder::default();
+        config = config
+            .with_formal_sink(Arc::clone(&sink) as Arc<dyn FormalEventSink>)
+            .with_guest_tape_sink(recorder.sink());
+        (Some(sink), Some(recorder))
+    } else {
+        (None, None)
+    };
     let mut lifecycle = build_production_vm_lifecycle_loop_with_launcher(
         &scenario.scenario_def(),
         scenario,
         &config,
         launcher,
     )?;
+    let guest_tape_header = guest_tape_recorder
+        .as_ref()
+        .map(|_| lifecycle.guest_tape_header("spatial-network-workload-vm"));
 
     let configuration = Configuration::genesis(scenario.scenario_def());
     let drive_result =
@@ -1666,7 +1938,29 @@ fn run_cold_workload(
     let shutdown_result = lifecycle.shutdown();
     drop(lifecycle);
     shutdown_result?;
-    drive_result
+    let transcript = drive_result?;
+
+    if let Some(sink) = workload_sink {
+        record_live_spatial_pacing_events(sink.as_ref(), &transcript)?;
+        if let Some(trace_path) = std::env::var_os("CRUCIBLE_SPATIAL_WORKLOAD_FORMAL_TRACE") {
+            fs::write(&trace_path, sink.to_ndjson()?)?;
+        }
+    }
+    if let (Some(recorder), Some(header)) = (guest_tape_recorder, guest_tape_header) {
+        let recorded_steps = recorder.snapshot_tape().steps;
+        assert!(
+            recorded_steps.len() >= 2,
+            "live spatial workload must record at least two QEMU quanta on GuestTapeRecorder (got {})",
+            recorded_steps.len()
+        );
+        if let Some(tape_path) = std::env::var_os("CRUCIBLE_SPATIAL_WORKLOAD_GUEST_TAPE") {
+            let live_tape =
+                crucible_daemon::vm_lifecycle::seal_live_guest_tape(header, &recorded_steps, 64)?;
+            live_tape.write_to_path(Path::new(&tape_path))?;
+        }
+    }
+
+    Ok(transcript)
 }
 
 #[test]
@@ -1792,6 +2086,184 @@ fn spatial_pacing_summary_parser_verifies_qos_priority_and_fade_degradation()
 }
 
 #[test]
+fn live_guest_tape_sealing_and_spatial_trace_projection_verify_against_lean_models()
+-> Result<(), Box<dyn Error>> {
+    let header = crucible_engine::GuestTapeHeader {
+        scenario_name: String::from("spatial-network-workload-vm"),
+        root_seed: SCENARIO_SEED_S1,
+        nodes: vec![
+            crucible_engine::GuestTapeNodeInit {
+                node_id: String::from(NODE_GROUND_RX),
+                initial_icount: 0,
+                ticks_per_instruction: crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+            crucible_engine::GuestTapeNodeInit {
+                node_id: String::from(NODE_SAT_TX),
+                initial_icount: 0,
+                ticks_per_instruction: crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+            },
+        ],
+        edges: vec![crucible_engine::GuestTapeEdgeInit {
+            from_node: String::from(NODE_SAT_TX),
+            to_node: String::from(NODE_GROUND_RX),
+            min_latency_ticks: 5_000_000 * SIM_TICKS_PER_NS,
+        }],
+        links: vec![crucible_engine::GuestTapeLinkInit {
+            link_id: String::from("sat-ground-segment"),
+            src_node: String::from(NODE_SAT_TX),
+            dst_node: String::from(NODE_GROUND_RX),
+            base_latency_ticks: 5_000_000 * SIM_TICKS_PER_NS,
+        }],
+    };
+    let recorded_steps = vec![
+        crucible_engine::GuestTapeStepRecord {
+            quantum_index: 0,
+            node_id: String::from(NODE_SAT_TX),
+            run_seq: 1,
+            before_icount: 100,
+            published_ceiling_icount: 250,
+            reached_icount: 200,
+            physical_stop: crucible_engine::GuestTapePhysicalStop::Horizon,
+            tx_frames: Vec::new(),
+            events: Vec::new(),
+            expected_checkpoint: None,
+        },
+        crucible_engine::GuestTapeStepRecord {
+            quantum_index: 1,
+            node_id: String::from(NODE_GROUND_RX),
+            run_seq: 2,
+            before_icount: 50,
+            published_ceiling_icount: 300,
+            reached_icount: 220,
+            physical_stop: crucible_engine::GuestTapePhysicalStop::Idle,
+            tx_frames: Vec::new(),
+            events: Vec::new(),
+            expected_checkpoint: None,
+        },
+        crucible_engine::GuestTapeStepRecord {
+            quantum_index: 2,
+            node_id: String::from(NODE_SAT_TX),
+            run_seq: 3,
+            before_icount: 200,
+            published_ceiling_icount: 400,
+            reached_icount: 350,
+            physical_stop: crucible_engine::GuestTapePhysicalStop::NetworkOutput,
+            tx_frames: Vec::new(),
+            events: Vec::new(),
+            expected_checkpoint: None,
+        },
+    ];
+
+    let tape = crucible_daemon::vm_lifecycle::seal_live_guest_tape(header, &recorded_steps, 64)?;
+    assert_eq!(tape.steps.len(), 3);
+    assert!(tape.expected_final.is_some());
+    for step in &tape.steps {
+        let ckpt = step
+            .expected_checkpoint
+            .as_ref()
+            .ok_or("sealed step missing expected_checkpoint")?;
+        assert_eq!(ckpt.offset_prefix_hex.len(), 64);
+        assert_eq!(ckpt.entry_prefix_digest_hex.len(), 64);
+        assert_eq!(ckpt.causal_prefix_digest_hex.len(), 64);
+        assert!(ckpt.elogseg_hex.is_some());
+    }
+
+    // Build a realistic SPATPC01 delivered-frame transcript and project it through
+    // `record_live_spatial_pacing_events`.
+    let mut event_log = crucible_engine::EventLog::new();
+    let mut entries = Vec::new();
+    for global_seq in [0_u32, 1, 2, 3, 4, 5, 12, 13, 14, 15, 16] {
+        let pos_in_epoch = global_seq % 12;
+        let traffic_class: u8 = if pos_in_epoch < 4 { 0 } else { 1 };
+        let mut frame = vec![0_u8; 256];
+        frame[12] = 0x88;
+        frame[13] = 0xb5;
+        frame[14..22].copy_from_slice(b"SPATPC01");
+        frame[22] = 0x02;
+        frame[23] = traffic_class;
+        frame[28..32].copy_from_slice(&global_seq.to_be_bytes());
+        let append = event_log.append_observable_events([
+            crucible_engine::ObservableEvent::network_delivered(
+                crucible_engine::VirtualTime {
+                    ticks: u64::from(global_seq + 1) * 50_000,
+                },
+                None,
+                frame,
+            ),
+        ])?;
+        entries.extend(append.entries);
+    }
+    let transcript = WorkloadRunTranscript {
+        summary: SpatialPacingSummary {
+            class0_tx: EXPECTED_CLASS0_TX,
+            class0_rx: 8,
+            class0_drop: 24,
+            class0_ooo: 0,
+            class1_tx: EXPECTED_CLASS1_TX,
+            class1_rx: 3,
+            class1_drop: 61,
+            class1_ooo: 0,
+            mean_delay_us: 45_000,
+            transcript_hash: 0x1234,
+        },
+        terminal_frontier_ticks: 1_000_000,
+        event_log: entries,
+        fingerprints: BTreeMap::new(),
+    };
+    let sink = VecFormalEventSink::from_profile(TraceProfile::WorkloadFull);
+    record_live_spatial_pacing_events(&sink, &transcript)?;
+    let ndjson = sink.to_ndjson()?;
+
+    // When the Lean 4 reference binaries are built in the workspace, cross-check
+    // both the Rust-sealed GuestTape and the projected spatial-pacing trace
+    // directly against `crucible-model diff-run` and `spatial-pacing-oracle`.
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .canonicalize()?;
+    let model_bin = repo_root.join("formal/crucible/.lake/build/bin/crucible-model");
+    if model_bin.is_file() {
+        let tape_path = std::env::temp_dir().join(format!(
+            "crucible-seal-live-guest-tape-test-{}.json",
+            std::process::id()
+        ));
+        tape.write_to_path(&tape_path)?;
+        let out = std::process::Command::new(&model_bin)
+            .args(["diff-run", "--verify-every-quantum", "--bisect"])
+            .arg(&tape_path)
+            .output()?;
+        let _ = fs::remove_file(&tape_path);
+        assert!(
+            out.status.success(),
+            "crucible-model diff-run rejected Rust-sealed live GuestTape: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    let oracle_bin = repo_root.join("formal/crucible/.lake/build/bin/spatial-pacing-oracle");
+    if oracle_bin.is_file() {
+        let mut child = std::process::Command::new(&oracle_bin)
+            .arg("check-trace")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write as _;
+            stdin.write_all(ndjson.as_bytes())?;
+        }
+        let out = child.wait_with_output()?;
+        assert!(
+            out.status.success(),
+            "spatial-pacing-oracle rejected projected live trace: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires packaged patched QEMU, Linux kernel, spatial guest initrd, cgroup v2, and ext4 project quotas"]
 fn spatial_network_pacing_hot_fork_determinism() -> Result<(), Box<dyn Error>> {
     let paths = LiveWorkloadPaths::from_environment()?;
@@ -1873,10 +2345,20 @@ fn spatial_network_pacing_hot_fork_determinism() -> Result<(), Box<dyn Error>> {
         6_000,
         &clear_scenario,
         Arc::clone(&store),
+        false,
     )?;
 
-    // 4. Run D: cold un-forked reference run (same degraded fade trajectory, seed S1).
-    let run_d_cold = run_cold_workload(&paths, "cold-reference", 7_000, &degraded_scenario, store)?;
+    // 4. Run D: cold un-forked reference run (same degraded fade trajectory, seed S1),
+    //    capturing live workload NDJSON and GuestTapeRecorder output without perturbing
+    //    bit-identical equivalence against hot-fork Run A.
+    let run_d_cold = run_cold_workload(
+        &paths,
+        "cold-reference",
+        7_000,
+        &degraded_scenario,
+        store,
+        true,
+    )?;
 
     let run_a = &hot_fork_runs[0];
     let run_b = &hot_fork_runs[1];

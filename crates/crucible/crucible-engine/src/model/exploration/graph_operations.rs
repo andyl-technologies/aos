@@ -647,7 +647,7 @@ pub(in crate::model) fn configuration_from_minimization_run(
 
     let minimized = configuration_from_validated_finding(&run.minimized)?;
     let candidates = minimization_candidates(
-        run.config(),
+        &run.config(),
         run.original.artifact.id(),
         run.original.artifact.schedule(),
         minimization_candidate_limit(&run.original.artifact),

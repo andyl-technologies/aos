@@ -1,6 +1,7 @@
 load("@rules_rust//rust:defs.bzl", "rust_test")
 load("//tools/bazel/rules:compile.bzl", "rust_library")
 load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+load("//tools/bazel/rules:test.bzl", "aos_rust_integration_test")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -20,6 +21,7 @@ CAMPAIGN_DEPS = [
     "@aos_crates//:num-integer",
     "@aos_crates//:num-traits",
     "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
     "@aos_crates//:thiserror",
     "@aos_crates//:unicode-normalization",
 ]
@@ -50,6 +52,19 @@ rust_test(
     crate = ":crucible_campaign",
     deps = [
         "//crates/crucible/crucible-test-support:crucible_test_support",
+        "@aos_crates//:tempfile",
+    ],
+)
+
+aos_rust_integration_test(
+    name = "formal_conformance_vectors",
+    srcs = ["tests/formal_conformance_vectors.rs"],
+    data = ["//formal/crucible/vectors:vectors"],
+    env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
+    timeout = "long",
+    deps = [
+        ":crucible_campaign",
+        "//crates/crucible/crucible-store:crucible_store",
         "@aos_crates//:serde_json",
         "@aos_crates//:tempfile",
     ],

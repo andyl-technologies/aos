@@ -269,6 +269,22 @@ impl CoverageProjection {
         &self.evidence
     }
 
+    /// Returns a new [`CoverageProjection`] combining this projection's
+    /// coverage identities with all protocol-level semantic coverage identities
+    /// observed in `tracker`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] if the combined coverage projection
+    /// exceeds the static identity or encoded-byte bounds of
+    /// [`CoverageProjection`].
+    pub fn with_semantic_coverage(
+        &self,
+        tracker: &crate::SemanticCoverageTracker,
+    ) -> Result<Self, CampaignCodecError> {
+        tracker.merge_into_coverage_projection(self)
+    }
+
     /// Returns strict canonical bytes.
     #[must_use]
     pub fn canonical_bytes(&self) -> Vec<u8> {

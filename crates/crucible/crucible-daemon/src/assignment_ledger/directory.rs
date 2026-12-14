@@ -2,9 +2,14 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crucible_campaign::{AssignmentId, CampaignCodecError, ExactCheckpointId};
+use crucible_campaign::{
+    AssignmentId, AttemptExecutionScope, CampaignCodecError, ExactCheckpointId,
+};
+use crucible_engine::formal_trace::FileFormalEventSink;
+use crucible_engine::{FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel};
 
 use crate::owned_advisory_lock::OwnedAdvisoryLock;
 
@@ -44,6 +49,8 @@ pub struct DirectoryAssignmentLedger {
     authority: crate::anchored_fs::AnchoredDirectory,
     pub(super) writer_lock: OwnedAdvisoryLock,
     retention_state: AssignmentRetentionState,
+    formal_sink: FormalSinkSlot,
+    env_scoped_formal_sink: bool,
 }
 
 impl DirectoryAssignmentLedger {
@@ -72,14 +79,82 @@ impl DirectoryAssignmentLedger {
             .sync()
             .map_err(|source| anchored_ledger_error(source, "sync-ledger-root"))?;
         let retention_state = load_or_create_retention_state(&authority, &root)?;
+        let mut formal_sink = FormalSinkSlot::none();
+        let mut env_scoped_formal_sink = false;
+        if let Some(sink) = FileFormalEventSink::from_env_path(
+            "CRUCIBLE_AUTHORITY_FORMAL_TRACE",
+            TraceChannel::LIFECYCLE.mask(),
+        ) {
+            formal_sink.set(Some(sink));
+            env_scoped_formal_sink = true;
+        }
         let ledger = Self {
             root,
             authority,
             writer_lock,
             retention_state,
+            formal_sink,
+            env_scoped_formal_sink,
         };
         ledger.verify_authority()?;
         Ok(ledger)
+    }
+
+    /// Attaches an observation-only [`FormalEventSink`] for attempt CAS tracing.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.formal_sink.set(Some(sink));
+        self.env_scoped_formal_sink = false;
+        self
+    }
+
+    /// Replaces or clears the optional observation-only [`FormalEventSink`].
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+        self.env_scoped_formal_sink = false;
+    }
+
+    fn emit_cas_trace(
+        &self,
+        key: AttemptExecutionKey,
+        expected: Option<AttemptRuntimeState>,
+        next: Option<AttemptRuntimeState>,
+        accepted: bool,
+    ) {
+        if !self.env_scoped_formal_sink {
+            emit_attempt_cas_event(&self.formal_sink, key, expected, next, accepted);
+            return;
+        }
+
+        let expected_label = expected.map_or("absent", AttemptRuntimeState::formal_state_label);
+        let next_label = next.map_or("absent", AttemptRuntimeState::formal_state_label);
+        // Same-phase metadata updates (such as acknowledging a finding candidate
+        // on an already-completed attempt) and terminal failure/cancel states are
+        // outside the 9-state authority lifecycle oracle transition graph.
+        if (accepted && expected_label == next_label)
+            || matches!(expected_label, "canceled" | "terminal_failure")
+            || matches!(next_label, "canceled" | "terminal_failure")
+        {
+            return;
+        }
+
+        let instance_prefix = encode_hex(&self.retention_state.instance[..8]);
+        let run_id = format!("ledger-{instance_prefix}:{}", key.lineage().to_text());
+        let attempt_id = match key.scope() {
+            AttemptExecutionScope::Semantic => key.attempt().to_text(),
+            AttemptExecutionScope::SavepointCapture { request } => {
+                format!("{}:capture:{}", key.attempt().to_text(), request.to_text())
+            }
+        };
+        self.formal_sink.emit(TraceChannel::LIFECYCLE, || {
+            FormalTraceEvent::AuthorityAttemptCas {
+                run_id,
+                attempt_id,
+                expected_state: expected_label.to_owned(),
+                next_state: next_label.to_owned(),
+                accepted,
+            }
+        });
     }
 
     /// Returns the physical ledger root.
@@ -395,10 +470,12 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
     ) -> Result<AttemptStateCas, Self::Error> {
         self.verify_authority()?;
         if next.is_some_and(|state| !state.validates_for_key(key)) {
+            self.emit_cas_trace(key, expected, next, false);
             return Err(corrupt("attempt-state-does-not-match-execution-scope"));
         }
         let current = self.load_attempt(key)?;
         if current != expected {
+            self.emit_cas_trace(key, expected, next, false);
             return Ok(AttemptStateCas::Conflict {
                 current: current.map(Box::new),
             });
@@ -412,6 +489,7 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
             None => remove_mutable(&self.authority, &path)?,
         }
         self.verify_authority()?;
+        self.emit_cas_trace(key, expected, next, true);
         Ok(AttemptStateCas::Advanced)
     }
 

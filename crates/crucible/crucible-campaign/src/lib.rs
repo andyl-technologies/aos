@@ -28,6 +28,7 @@ mod exploration;
 mod finding;
 mod finding_candidate;
 mod finding_triage_evidence;
+pub mod formal_guidance;
 mod identity;
 mod merkle;
 mod model;
@@ -172,6 +173,16 @@ pub use finding_triage_evidence::{
     FindingTriageReplayStorageObject, FindingTriageReplayStorageObjectRole,
     MAX_FINDING_TRIAGE_REPLAY_PAYLOAD_BYTES, MAX_FINDING_TRIAGE_REPLAY_STORAGE_RANGE_BYTES,
 };
+pub use formal_guidance::{
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, DEDUP_PENALTY_BPS_SCALE,
+    DEFAULT_SOFT_DEDUP_BASE_PENALTY_BPS, DEFAULT_SOFT_DEDUP_MAX_PENALTY_BPS, ForkInterest,
+    FormalOracleLineageMismatch, FormalOracleLineagePin, GuidedBranchCandidate, GuidedBranchRanker,
+    GuidedRankingConfig, GuidedRankingReport, HotForkAnchorScore, MARGIN_URGENCY_UNIT_MICROS,
+    OracleGuidance, ParseTraceNameError, RankedGuidedBranch, SemanticCoverageObservation,
+    SemanticCoverageTracker, SemanticDedupDecision, SemanticDedupPolicy, TraceChannel,
+    TraceChannelMask, margin_urgency_objective_value, margin_urgency_score,
+    semantic_coverage_identity, semantic_coverage_key, single_margin_urgency,
+};
 pub use identity::{
     AlternativeId, AttemptAdmissionId, AttemptId, BranchEdgeId, BranchPathId, BranchPointId,
     BranchRequestId, CampaignArchiveInventoryPageId, CampaignArchiveManifestId,
@@ -220,12 +231,12 @@ pub use planner_service::{
     CANONICAL_FRONTIER_SEARCH_ORDER_CAPABILITY, CampaignPlanningBundle, CanonicalBeamPlanner,
     CanonicalBeamPlannerBasis, CanonicalFrontierPlanner, CanonicalFrontierPlannerBasis,
     CanonicalPuctPlanner, CanonicalPuctPlannerBasis, CanonicalSearchPlanner,
-    CanonicalSearchPlannerBasis, CanonicalSearchStrategy, MAX_PLANNER_COMPONENT_MESSAGE_BYTES,
-    MAX_RETAINED_PLANNER_REQUEST_BUNDLE_OBJECTS, MAX_RETAINED_PLANNER_REQUEST_BYTES,
-    PlannerCandidateRanking, PlannerClient, PlannerClientError, PlannerEngineOutput,
-    PlannerExecutionSupervisor, PlannerRequest, PlannerResponse, PlannerSearchCandidate,
-    PlannerService, PurePlannerEngine, SmcRequestBasis, StatisticalRequestBasis,
-    SupervisedPlannerExecution,
+    CanonicalSearchPlannerBasis, CanonicalSearchStrategy, FormalGuidedPuctPlanner,
+    MAX_PLANNER_COMPONENT_MESSAGE_BYTES, MAX_RETAINED_PLANNER_REQUEST_BUNDLE_OBJECTS,
+    MAX_RETAINED_PLANNER_REQUEST_BYTES, PlannerCandidateRanking, PlannerClient, PlannerClientError,
+    PlannerEngineOutput, PlannerExecutionSupervisor, PlannerRequest, PlannerResponse,
+    PlannerSearchCandidate, PlannerService, PurePlannerEngine, SmcRequestBasis,
+    StatisticalRequestBasis, SupervisedPlannerExecution,
 };
 pub use policy::{
     BOUNDARY_INTEGER_GENERATOR_IMPLEMENTATION_VERSION, BOUNDARY_INTEGER_GENERATOR_MAX_LANDMARKS,
@@ -261,14 +272,15 @@ pub use repository::{
     CampaignDiscoveryResult, CampaignExecutorCancelOutcome, CampaignExecutorCheckpointOutcome,
     CampaignExecutorDriver, CampaignExecutorDriverConfigError, CampaignExecutorDriverError,
     CampaignExecutorPublicationGuard, CampaignExecutorStepOutcome, CampaignExecutorStore,
-    CampaignHead, CampaignHeadPage, CampaignLifecycle, CampaignPinRetentionRecord,
-    CampaignPinRetentionSummary, CampaignPlannerDriver, CampaignPlannerDriverConfigError,
-    CampaignPlannerDriverError, CampaignPlannerStepOutcome, CampaignRepository,
-    CampaignRepositoryError, CampaignRepositoryGcExclusionGuard, CampaignSupervisor,
-    CampaignSupervisorConfigError, CampaignSupervisorError, CampaignSupervisorStepOutcome,
-    ChoiceDiscovery, ChoiceDiscoveryResult, ClaimableAttemptPage,
-    FindingExactCheckpointAuthenticationError, FindingExactCheckpointAuthenticator,
-    FindingPublicationResult, MAX_ATTEMPT_QUEUE_SCAN_PAGE_ITEMS, MAX_CAMPAIGN_CLOSURE_OBJECTS,
+    CampaignFactCommitObservation, CampaignFactCommitObserver, CampaignHead, CampaignHeadPage,
+    CampaignLifecycle, CampaignPinRetentionRecord, CampaignPinRetentionSummary,
+    CampaignPlannerDriver, CampaignPlannerDriverConfigError, CampaignPlannerDriverError,
+    CampaignPlannerStepOutcome, CampaignRepository, CampaignRepositoryError,
+    CampaignRepositoryGcExclusionGuard, CampaignSupervisor, CampaignSupervisorConfigError,
+    CampaignSupervisorError, CampaignSupervisorStepOutcome, ChoiceDiscovery, ChoiceDiscoveryResult,
+    ClaimableAttemptPage, FindingExactCheckpointAuthenticationError,
+    FindingExactCheckpointAuthenticator, FindingPublicationResult,
+    MAX_ATTEMPT_QUEUE_SCAN_PAGE_ITEMS, MAX_CAMPAIGN_CLOSURE_OBJECTS,
     MAX_CAMPAIGN_SNAPSHOT_ANCESTRY, MAX_CAMPAIGN_SUPERVISOR_WORKER_SLOTS,
     MAX_OBJECTIVE_EVALUATION_SCAN_PAGE_ITEMS, MAX_OBSERVATION_CHOICE_DISCOVERIES,
     MAX_OBSERVATION_CHOICE_DISCOVERY_BYTES, MAX_PLANNER_SCAN_PAGE_ITEMS,

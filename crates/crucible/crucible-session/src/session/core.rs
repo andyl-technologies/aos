@@ -158,6 +158,45 @@ pub enum LifecycleStateKind {
 impl LifecycleStateKind {
     /// The closed lifecycle state set.
     pub const ALL: [Self; 4] = [Self::Loaded, Self::Running, Self::Paused, Self::Stopped];
+
+    /// Returns the canonical `snake_case` formal-trace label for this state.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Loaded => "loaded",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// Evaluates [`lifecycle_transition`] and, when an accepted transition occurs,
+/// observes it on `formal_sink` under [`crucible_engine::TraceChannel::LIFECYCLE`].
+///
+/// This wrapper is strictly observation-only: the returned [`LifecycleTransition`]
+/// is identical whether `formal_sink` is empty, disables `LIFECYCLE`, records
+/// events, or panics inside the observer.
+#[must_use]
+pub fn observe_lifecycle_transition(
+    formal_sink: &crucible_engine::FormalSinkSlot,
+    session_id: &str,
+    state: LifecycleStateKind,
+    command: SessionCommandKind,
+    read_only: bool,
+) -> LifecycleTransition {
+    let transition = lifecycle_transition(state, command);
+    if let LifecycleTransition::Accepted { to } = transition {
+        formal_sink.emit(crucible_engine::TraceChannel::LIFECYCLE, || {
+            crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+                session_id: session_id.to_owned(),
+                from_state: state.as_str().to_owned(),
+                to_state: to.as_str().to_owned(),
+                read_only,
+            }
+        });
+    }
+    transition
 }
 
 impl From<&EngineState> for LifecycleStateKind {
@@ -188,6 +227,9 @@ pub enum PauseReason {
         /// The completed step mode.
         mode: StepMode,
     },
+    /// A formal oracle reported an invariant violation at the current quantum
+    /// boundary in [`FormalOracleMode::Break`] mode (zero quantum slip).
+    OracleViolation(Box<FormalOracleViolation>),
 }
 
 /// Closed pause-reason kind set used by lifecycle model checks.
@@ -201,15 +243,18 @@ pub enum PauseReasonKind {
     Breakpoint,
     /// Bounded step completed.
     StepComplete,
+    /// Formal oracle suspended the run on an invariant violation.
+    OracleViolation,
 }
 
 impl PauseReasonKind {
     /// The closed pause-reason vocabulary.
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::Instantiated,
         Self::UserRequested,
         Self::Breakpoint,
         Self::StepComplete,
+        Self::OracleViolation,
     ];
 }
 
@@ -220,6 +265,7 @@ impl From<&PauseReason> for PauseReasonKind {
             PauseReason::UserRequested => Self::UserRequested,
             PauseReason::Breakpoint { .. } => Self::Breakpoint,
             PauseReason::StepComplete { .. } => Self::StepComplete,
+            PauseReason::OracleViolation(_) => Self::OracleViolation,
         }
     }
 }

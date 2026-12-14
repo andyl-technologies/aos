@@ -1,7 +1,10 @@
 //! Asynchronous session actor, mailbox scheduling, and live state mirrors.
 
 use super::*;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+
+static FORMAL_SESSION_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[path = "actor/recoverability.rs"]
 mod recoverability;
@@ -38,6 +41,8 @@ pub struct SessionActor<L> {
     pub(super) terminal_command_keepalive: bool,
     pub(super) terminal_shutdown_requested: bool,
     pub(super) gdb_run_control_stop: Option<Vec<u8>>,
+    pub(super) formal_sink: crucible_engine::FormalSinkSlot,
+    pub(super) formal_session_id: String,
 }
 
 impl<L> SessionActor<L> {
@@ -73,6 +78,18 @@ impl<L> SessionActor<L> {
         let debug_history_floor = u64::try_from(engine.event_log_len()).unwrap_or(u64::MAX);
         let debug_index_configuration = engine.snapshot().configuration;
         let live = Arc::new(LiveSnapshot::new(&engine.snapshot()));
+        let mut formal_sink = crucible_engine::FormalSinkSlot::none();
+        if let Some(sink) = crucible_engine::formal_trace::FileFormalEventSink::from_env_path(
+            "CRUCIBLE_CONTROL_SESSION_FORMAL_TRACE",
+            crucible_engine::TraceChannel::LIFECYCLE.mask(),
+        ) {
+            formal_sink.set(Some(sink));
+        }
+        let formal_session_id = format!(
+            "session-{}-{}",
+            std::process::id(),
+            FORMAL_SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
         Self {
             engine,
             mailbox,
@@ -93,7 +110,26 @@ impl<L> SessionActor<L> {
             terminal_command_keepalive: false,
             terminal_shutdown_requested: false,
             gdb_run_control_stop: None,
+            formal_sink,
+            formal_session_id,
         }
+    }
+
+    /// Attaches an observation-only [`crucible_engine::FormalEventSink`] for
+    /// session lifecycle trace emission.
+    ///
+    /// When no sink is attached or [`crucible_engine::TraceChannel::LIFECYCLE`]
+    /// is disabled in the sink mask, actor execution incurs zero event
+    /// allocations and zero behavioral perturbation.
+    #[must_use]
+    pub fn with_formal_sink(
+        mut self,
+        session_id: impl Into<String>,
+        sink: Arc<dyn crucible_engine::FormalEventSink>,
+    ) -> Self {
+        self.formal_session_id = session_id.into();
+        self.formal_sink.set(Some(sink));
+        self
     }
 
     /// Keeps a terminal actor alive to accept terminal observation commands.
@@ -264,6 +300,18 @@ impl<L> SessionActor<L> {
         let after = self.live.read();
         if state_changed {
             self.state_transition_sequence = state_transition_sequence;
+            let from_kind = LifecycleStateKind::from(&before_state);
+            let to_kind = LifecycleStateKind::from(&after_state);
+            let read_only = from_kind == to_kind && self.engine.debug_branch_required();
+            self.formal_sink
+                .emit(crucible_engine::TraceChannel::LIFECYCLE, || {
+                    crucible_engine::FormalTraceEvent::SessionLifecycleTransition {
+                        session_id: self.formal_session_id.clone(),
+                        from_state: from_kind.as_str().to_owned(),
+                        to_state: to_kind.as_str().to_owned(),
+                        read_only,
+                    }
+                });
             self.state_transitions.publish(SessionStateTransitionFrame {
                 sequence: self.state_transition_sequence,
                 from_state: before_state,
@@ -529,6 +577,7 @@ where
                 self.append_event_log_entries(&entries)?;
                 self.engine
                     .evaluate_breakpoints(&self.condition_event_log, emitted_event_log_entries)?;
+                self.engine.evaluate_formal_oracles()?;
                 self.sync_reproduction_log();
                 let breakpoint_entries = self.engine.drain_event_log_entries();
                 self.append_event_log_entries(&breakpoint_entries)?;
@@ -596,6 +645,7 @@ where
                 self.append_event_log_entries(&entries)?;
                 self.engine
                     .evaluate_breakpoints(&self.condition_event_log, emitted_event_log_entries)?;
+                self.engine.evaluate_formal_oracles()?;
                 self.sync_reproduction_log();
                 let breakpoint_entries = self.engine.drain_event_log_entries();
                 self.append_event_log_entries(&breakpoint_entries)?;

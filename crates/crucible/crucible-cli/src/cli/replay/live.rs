@@ -10,6 +10,7 @@ pub(crate) fn replay_reproduction_artifact(
     cli: &Cli,
     args: &ReplayArgs,
 ) -> Result<ReplayArtifactReport, CliError> {
+    args.formal_oracle.validate_static()?;
     let bytes = read_cli_regular_bytes(&args.artifact, CLI_ARTIFACT_MAX_BYTES)?;
     let artifact = validate_replayable_reproduction_artifact(cli, &bytes)?;
     let seed = artifact.seed;
@@ -21,15 +22,21 @@ pub(crate) fn replay_reproduction_artifact(
                 "live-QEMU replay requires an embedded pure model reproduction proof",
             ));
         }
-        Some(replay_live_qemu_evidence(
+        Some(replay_live_qemu_evidence_with_oracles(
             cli,
             &artifact,
             args.bounded_scheduler_preemption,
+            &args.formal_oracle,
         )?)
     } else {
         if args.bounded_scheduler_preemption {
             return Err(backend_error(
                 "replay --bounded-scheduler-preemption requires the local QEMU backend",
+            ));
+        }
+        if args.formal_oracle.has_attached_oracles() {
+            return Err(backend_error(
+                "replay --formal-model and --workload-oracle require the local QEMU backend",
             ));
         }
         None
@@ -103,6 +110,20 @@ pub(crate) fn replay_live_qemu_evidence(
     cli: &Cli,
     artifact: &CliReproductionArtifact,
     bounded_scheduler_preemption: bool,
+) -> Result<ReplayLiveQemuProof, CliError> {
+    replay_live_qemu_evidence_with_oracles(
+        cli,
+        artifact,
+        bounded_scheduler_preemption,
+        &FormalOracleArgs::default(),
+    )
+}
+
+pub(crate) fn replay_live_qemu_evidence_with_oracles(
+    cli: &Cli,
+    artifact: &CliReproductionArtifact,
+    bounded_scheduler_preemption: bool,
+    formal_oracle: &FormalOracleArgs,
 ) -> Result<ReplayLiveQemuProof, CliError> {
     let contract_bytes = required_single_component_payload(
         artifact,
@@ -274,6 +295,7 @@ pub(crate) fn replay_live_qemu_evidence(
             effect_trace: resolved_effect_trace,
             lifecycle_artifacts,
             bounded_scheduler_preemption: preemption_evidence.clone(),
+            formal_oracle: formal_oracle.clone(),
         },
     )?;
     let host_scheduler_preemption = preemption_evidence
@@ -532,9 +554,15 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
     observation: Option<&crucible_campaign::Observation>,
     cli_artifact: Option<&CliReproductionArtifact>,
     bounded_scheduler_preemption: bool,
+    formal_oracle: &FormalOracleArgs,
 ) -> Result<CampaignLiveQemuReplayProof, CliError> {
     if let Some(artifact) = cli_artifact {
-        let proof = replay_live_qemu_evidence(cli, artifact, bounded_scheduler_preemption)?;
+        let proof = replay_live_qemu_evidence_with_oracles(
+            cli,
+            artifact,
+            bounded_scheduler_preemption,
+            formal_oracle,
+        )?;
         let execution_owner = match proof.execution_owner {
             RunExecutionOwner::Session => String::from("session"),
             RunExecutionOwner::Campaign => String::from("campaign"),
@@ -573,6 +601,14 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         }
     };
 
+    let formal_oracles = if formal_oracle.is_active() {
+        let resolved = formal_oracle.spawn_and_resolve()?;
+        let shared_sink = resolved.new_shared_sink();
+        Some((resolved, shared_sink))
+    } else {
+        None
+    };
+
     let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
         cli.campaign_deployment.as_deref(),
     )?;
@@ -584,6 +620,10 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
     let mut lifecycle = production_qemu_lifecycle_config(backend)?
         .with_world_artifacts(artifacts.clone())
         .with_signal_artifacts(artifacts);
+    if let Some((_, shared_sink)) = &formal_oracles {
+        lifecycle = lifecycle
+            .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
+    }
     let preemption_evidence = bounded_scheduler_preemption
         .then(crucible_daemon::BoundedSchedulerPreemptionEvidence::default);
     if let Some(evidence) = preemption_evidence.clone() {
@@ -640,6 +680,10 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         .map_err(|error| {
             backend_error(format!("campaign finding live-QEMU replay failed: {error}"))
         })?;
+    if let Some((resolved, shared_sink)) = formal_oracles {
+        let _evaluation =
+            resolved.drain_and_evaluate(&shared_sink, campaign.evidence().quanta())?;
+    }
     let host_scheduler_preemption = preemption_evidence
         .as_ref()
         .map(|evidence| {

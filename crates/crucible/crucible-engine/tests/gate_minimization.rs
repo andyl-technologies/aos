@@ -33,8 +33,12 @@ fn gate_minimization_shrinks_schedule_and_rng_decisions_deterministically()
     let original = finding_artifact(&scenario, original_schedule, target)?;
     let config = MinimizationConfig::new(Seed::from_u64(0x5151));
 
-    let first = original.minimize(config, |candidate| failure_oracle(target, candidate))?;
-    let second = original.minimize(config, |candidate| failure_oracle(target, candidate))?;
+    let first = original.minimize(config.clone(), |candidate| {
+        failure_oracle(target, candidate)
+    })?;
+    let second = original.minimize(config.clone(), |candidate| {
+        failure_oracle(target, candidate)
+    })?;
 
     assert_eq!(first, second);
     assert!(first.shrank());
@@ -272,14 +276,14 @@ fn automatic_minimization_selects_and_authenticates_the_latest_interesting_windo
     expected_decisions.push(branch);
     let expected_minimized = Schedule::from_decisions(expected_decisions);
 
-    let first = original.minimize(config, |candidate| {
+    let first = original.minimize(config.clone(), |candidate| {
         let schedule = candidate.artifact.schedule();
         Ok(
             ((schedule == &original_schedule) || (schedule == &expected_minimized))
                 .then_some(target),
         )
     })?;
-    let second = original.minimize(config, |candidate| {
+    let second = original.minimize(config.clone(), |candidate| {
         let schedule = candidate.artifact.schedule();
         Ok(
             ((schedule == &original_schedule) || (schedule == &expected_minimized))
@@ -704,5 +708,109 @@ fn gate_minimization_interleaved_controllable_preserves_prefix_before_removed_ov
     })?;
     assert!(run.shrank());
     assert_eq!(run.minimized.artifact.schedule().len(), 2);
+    Ok(())
+}
+
+#[test]
+fn gate_minimization_causal_relevance_hint_sheds_irrelevant_faults_in_strictly_fewer_probes()
+-> Result<(), Box<dyn Error>> {
+    use std::collections::BTreeSet;
+
+    use crucible_engine::order_drop_candidates_by_causal_relevance;
+
+    // 1. Direct helper ordering places all irrelevant indices strictly ahead of
+    // causally relevant indices while preserving deterministic relative order.
+    let relevant_set = BTreeSet::from([2_u64, 6_u64]);
+    let ordered =
+        order_drop_candidates_by_causal_relevance(&[0, 1, 2, 3, 4, 5, 6, 7], &relevant_set);
+    assert_eq!(ordered, vec![0, 1, 3, 4, 5, 7, 2, 6]);
+
+    // 2. End-to-end schedule minimization: 8-step schedule where only steps 2
+    // ("beam-fade") and 6 ("unpaced-burst") are needed to trigger the violation.
+    let scenario = scenario_form()?;
+    let original_schedule = Schedule::from_decisions([
+        override_decision("irrelevant-0", "noop"),
+        override_decision("irrelevant-1", "noop"),
+        override_decision("beam-fade", "active"),
+        override_decision("irrelevant-3", "noop"),
+        override_decision("irrelevant-4", "noop"),
+        override_decision("irrelevant-5", "noop"),
+        override_decision("unpaced-burst", "active"),
+        override_decision("irrelevant-7", "noop"),
+    ]);
+    let target = finding_fingerprint("spatial-bdp-causal-minimization");
+    let original = finding_artifact(&scenario, original_schedule, target)?;
+
+    let requires_fade_and_burst = |candidate: &FindingReproductionArtifact| {
+        let decisions = candidate.artifact.schedule().decisions();
+        let has_fade = decisions.iter().any(
+            |decision| matches!(decision, Decision::Override(ov) if ov.point.key == "beam-fade"),
+        );
+        let has_burst = decisions.iter().any(|decision| {
+            matches!(decision, Decision::Override(ov) if ov.point.key == "unpaced-burst")
+        });
+        Ok((has_fade && has_burst).then_some(target))
+    };
+
+    let seed = Seed::from_u64(0xca5a_1001);
+    let mut unguided_probes = 0_usize;
+    let unguided = original.minimize(MinimizationConfig::new(seed), |candidate| {
+        unguided_probes += 1;
+        requires_fade_and_burst(candidate)
+    })?;
+
+    let mut guided_probes = 0_usize;
+    let guided_config = MinimizationConfig::new(seed).with_causally_relevant_seqs([2, 6]);
+    let guided = original.minimize(guided_config.clone(), |candidate| {
+        guided_probes += 1;
+        requires_fade_and_burst(candidate)
+    })?;
+
+    // Exact same minimized schedule, discovered in strictly fewer probe steps.
+    assert_eq!(
+        guided.minimized.artifact.schedule(),
+        unguided.minimized.artifact.schedule()
+    );
+    assert_eq!(guided.minimized.artifact.schedule().len(), 2);
+    assert_eq!(guided.config(), guided_config);
+    assert!(
+        guided.attempts[0].accepted,
+        "first causal minimization probe should immediately shed all 6 irrelevant steps"
+    );
+    assert_eq!(guided.attempts[0].removed_indices, vec![0, 1, 3, 4, 5, 7]);
+    eprintln!(
+        "[causal-minimization-benchmark] guided_probes={guided_probes} unguided_probes={unguided_probes}"
+    );
+    assert!(
+        guided_probes < unguided_probes,
+        "causal relevance hint must reduce oracle probes (guided={guided_probes}, unguided={unguided_probes})"
+    );
+
+    // 3. Over-approximate causal hint ({2, 4, 6}) still reaches the exact
+    // 2-step minimal schedule in strictly fewer probes than unguided search.
+    let mut over_approx_probes = 0_usize;
+    let over_approx = original.minimize(
+        MinimizationConfig::new(seed).with_causally_relevant_seqs([2, 4, 6]),
+        |candidate| {
+            over_approx_probes += 1;
+            requires_fade_and_burst(candidate)
+        },
+    )?;
+    assert_eq!(
+        over_approx.minimized.artifact.schedule(),
+        unguided.minimized.artifact.schedule()
+    );
+    assert!(over_approx_probes < unguided_probes);
+
+    // 4. Under-approximate causal hint ({2}, missing step 6) safely falls back
+    // and still returns the exact 2-step minimal schedule.
+    let under_approx = original.minimize(
+        MinimizationConfig::new(seed).with_causally_relevant_seqs([2]),
+        requires_fade_and_burst,
+    )?;
+    assert_eq!(
+        under_approx.minimized.artifact.schedule(),
+        unguided.minimized.artifact.schedule()
+    );
     Ok(())
 }

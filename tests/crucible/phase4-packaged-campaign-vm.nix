@@ -2,6 +2,7 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
   guestChoice ? false,
   campaignLifecycle ? false,
   envoyNetwork ? false,
@@ -266,6 +267,7 @@
       ++ (lib.optionals storageRecovery [storageRecoveryRunner pkgs.garage pkgs.bash pkgs.gawk pkgs.iproute2 pkgs.openssl pkgs.socat])
       ++ (lib.optional (m5M6Workflows || campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) pkgs.iproute2)
       ++ (lib.optional (campaignMidpoint || findingExactBundle || findingSignalBundle || findingForkWrite || envoyKnownFinding) pkgs.crucible)
+      ++ (lib.optionals (m5M6Workflows || findingSignalBundle) [crucibleModel pkgs.python3])
       ++ (
         if guestChoice || hotForkFlight || storageRecovery || maintenanceTransfer
         then [networkChoiceInitramfs]
@@ -408,6 +410,9 @@
         ''
         else if m5M6Workflows
         then ''
+          export CRUCIBLE_AUTHORITY_FORMAL_TRACE=/tmp/live-authority.ndjson
+          export CRUCIBLE_CONTROL_SESSION_FORMAL_TRACE=/tmp/live-control-session.ndjson
+          rm -f "$CRUCIBLE_AUTHORITY_FORMAL_TRACE" "$CRUCIBLE_CONTROL_SESSION_FORMAL_TRACE"
           workflow_selector=packaged::m5_m6_workflows::public_m5_m6_cli_and_authority_workflows
           workflow_log=/tmp/cli-and-authority-workflows.log
           ${flight}/bin/campaign-store-process-flight --ignored --list \
@@ -442,7 +447,156 @@
           done
           ${pkgs.grep}/bin/grep -Fq \
             'test result: ok. 1 passed; 0 failed; 0 ignored;' "$workflow_log"
+
+          # Validate the real live authority and control-session NDJSON traces
+          # captured during M5/M6 workflows directly against `crucible-model`,
+          # plus fail-closed negative controls mutated from copies of those live traces.
+          ${pkgs.python3}/bin/python3 - \
+            "$CRUCIBLE_AUTHORITY_FORMAL_TRACE" \
+            "$CRUCIBLE_CONTROL_SESSION_FORMAL_TRACE" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          authority_path = Path(sys.argv[1])
+          control_path = Path(sys.argv[2])
+          model_bin = sys.argv[3]
+
+          def run_check_trace(model_name, events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", model_name],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          # 1. Live authority trace captured from DirectoryAssignmentLedger.
+          assert authority_path.is_file(), f"missing live authority trace: {authority_path}"
+          authority_events = [
+              json.loads(line)
+              for line in authority_path.read_text().splitlines()
+              if line.strip()
+          ]
+          assert authority_events, "live authority trace must not be empty"
+          next_states = {ev.get("next_state") for ev in authority_events if ev.get("accepted")}
+          for required_state in ("running", "paused_raw", "checkpoint_promoting", "paused_promoted", "completed"):
+              assert required_state in next_states, (
+                  f"live authority trace missing accepted transition into {required_state}: {next_states}"
+              )
+
+          auth_proc = run_check_trace("authority", authority_events)
+          assert auth_proc.returncode == 0, (auth_proc.returncode, auth_proc.stdout, auth_proc.stderr)
+          auth_verdict = json.loads(auth_proc.stdout)
+          assert auth_verdict["ok"] is True, auth_verdict
+
+          # 2. Mutated authority negative control: unpromoted paused_raw -> running resume.
+          paused_raw_idx = next(
+              idx
+              for idx, ev in enumerate(authority_events)
+              if ev.get("accepted") and ev.get("next_state") == "paused_raw"
+          )
+          paused_raw_ev = authority_events[paused_raw_idx]
+          bad_unpromoted_resume = copy.deepcopy(authority_events[: paused_raw_idx + 1]) + [
+              {
+                  "kind": "authority_attempt_cas",
+                  "run_id": paused_raw_ev["run_id"],
+                  "attempt_id": paused_raw_ev["attempt_id"],
+                  "expected_state": "paused_raw",
+                  "next_state": "running",
+                  "accepted": True,
+              },
+          ]
+          bad_resume_proc = run_check_trace("authority", bad_unpromoted_resume)
+          assert bad_resume_proc.returncode != 0, "unpromoted raw checkpoint resume must fail closed"
+          assert json.loads(bad_resume_proc.stdout)["ok"] is False
+
+          # 3. Mutated authority negative control: illegal absent -> completed CAS jump.
+          bad_illegal_cas = copy.deepcopy(authority_events[:1])
+          bad_illegal_cas[0]["expected_state"] = "absent"
+          bad_illegal_cas[0]["next_state"] = "completed"
+          bad_illegal_cas[0]["accepted"] = True
+          bad_cas_proc = run_check_trace("authority", bad_illegal_cas)
+          assert bad_cas_proc.returncode != 0, "illegal CAS edge absent -> completed must fail closed"
+          assert json.loads(bad_cas_proc.stdout)["ok"] is False
+
+          # 4. Live control-session trace captured from SessionActor (and DebugGateway when active).
+          assert control_path.is_file(), f"missing live control-session trace: {control_path}"
+          control_events = [
+              json.loads(line)
+              for line in control_path.read_text().splitlines()
+              if line.strip()
+          ]
+          assert control_events, "live control-session trace must not be empty"
+          assert any(
+              ev.get("kind") == "session_lifecycle_transition" for ev in control_events
+          ), f"missing session_lifecycle_transition in live control trace: {control_events[:3]}"
+
+          ctrl_proc = run_check_trace("control-session", control_events)
+          assert ctrl_proc.returncode == 0, (ctrl_proc.returncode, ctrl_proc.stdout, ctrl_proc.stderr)
+          ctrl_verdict = json.loads(ctrl_proc.stdout)
+          assert ctrl_verdict["ok"] is True, ctrl_verdict
+
+          # 5. Mutated control-session negative control: illegal loaded -> running transition.
+          first_session_ev = next(
+              ev for ev in control_events if ev.get("kind") == "session_lifecycle_transition"
+          )
+          bad_loaded_running = [
+              {
+                  "kind": "session_lifecycle_transition",
+                  "session_id": first_session_ev["session_id"],
+                  "from_state": "loaded",
+                  "to_state": "running",
+                  "read_only": False,
+              },
+          ]
+          bad_lc_proc = run_check_trace("control-session", bad_loaded_running)
+          assert bad_lc_proc.returncode != 0, "illegal loaded -> running transition must fail closed"
+          assert json.loads(bad_lc_proc.stdout)["ok"] is False
+
+          # 6. Mutated control-session negative control: resurrecting a stopped live session.
+          stopped_idx = next(
+              idx
+              for idx, ev in enumerate(control_events)
+              if ev.get("kind") == "session_lifecycle_transition"
+              and ev.get("to_state") == "stopped"
+          )
+          stopped_ev = control_events[stopped_idx]
+          bad_resurrect = copy.deepcopy(control_events[: stopped_idx + 1]) + [
+              {
+                  "kind": "session_lifecycle_transition",
+                  "session_id": stopped_ev["session_id"],
+                  "from_state": "stopped",
+                  "to_state": "running",
+                  "read_only": False,
+              },
+          ]
+          bad_res_proc = run_check_trace("control-session", bad_resurrect)
+          assert bad_res_proc.returncode != 0, "stopped -> running resurrection must fail closed"
+          assert json.loads(bad_res_proc.stdout)["ok"] is False
+
+          # 7. Mutated control-session negative control: read-only observer mutating live state.
+          mutating_idx = next(
+              idx
+              for idx, ev in enumerate(control_events)
+              if ev.get("kind") == "session_lifecycle_transition"
+              and ev.get("from_state") != ev.get("to_state")
+          )
+          bad_readonly = copy.deepcopy(control_events[: mutating_idx + 1])
+          bad_readonly[mutating_idx]["read_only"] = True
+          bad_ro_proc = run_check_trace("control-session", bad_readonly)
+          assert bad_ro_proc.returncode != 0, "read-only observer state mutation must fail closed"
+          assert json.loads(bad_ro_proc.stdout)["ok"] is False
+          PY
+
           printf '%s\n' \
+            'formal_authority_trace_verified=true' \
+            'formal_control_session_trace_verified=true' \
+            'formal_negative_controls_failed_closed=true' \
             'gate=gate:cli-and-authority-workflows' \
             'tier=real-packaged-qemu'
         ''
@@ -820,6 +974,8 @@
         ''
         else if findingSignalBundle
         then ''
+          export CRUCIBLE_FINDING_GUEST_TAPE_OUT=/tmp/live-finding-signal.guest-tape.v1.json
+          rm -f "$CRUCIBLE_FINDING_GUEST_TAPE_OUT"
           signal_selector=finding_exact_vm::packaged_finding_bundle_retains_selected_fault_and_guest_response
           signal_log=/tmp/campaign-finding-signal-bundle.log
           if ! ${pkgs.coreutils}/bin/timeout -k 5 4800 \
@@ -832,7 +988,113 @@
           ${pkgs.grep}/bin/grep -Fxq 'finding_bundle_selected_fault_and_guest_response=true' "$signal_log"
           ${pkgs.grep}/bin/grep -Fxq 'finding_bundle_signal_archive_unchanged=true' "$signal_log"
           ${pkgs.grep}/bin/grep -Fq 'test result: ok. 1 passed; 0 failed; 0 ignored;' "$signal_log"
-          printf '%s\n' 'gate=gate:campaign-finding-signal-bundle'
+
+          # Validate the live Rust-computed crucible.guest-tape.v1 tape captured
+          # from GuestTapeRecorder during exact finding replay directly against
+          # `crucible-model diff-run --verify-every-quantum --bisect`.
+          ${pkgs.python3}/bin/python3 - \
+            "$CRUCIBLE_FINDING_GUEST_TAPE_OUT" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          live_tape_path = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+
+          assert live_tape_path.is_file(), f"missing live finding guest tape: {live_tape_path}"
+          live_tape = json.loads(live_tape_path.read_text())
+          assert live_tape.get("schema") == "crucible.guest-tape.v1", live_tape.get("schema")
+          steps = live_tape.get("steps", [])
+          assert len(steps) >= 2, f"expected >= 2 live QEMU quanta on tape, got {len(steps)}"
+          for step in steps:
+              ckpt = step.get("expected_checkpoint")
+              assert ckpt is not None, f"missing Rust-computed expected_checkpoint on step {step}"
+              assert ckpt.get("offset_prefix_hex"), ckpt
+              assert ckpt.get("entry_prefix_digest_hex"), ckpt
+              assert ckpt.get("causal_prefix_digest_hex"), ckpt
+          assert live_tape.get("expected_final"), "missing Rust-computed expected_final"
+
+          def flip_last_hex_nibble(digest_hex):
+              replacement = "0" if digest_hex[-1] != "0" else "1"
+              return digest_hex[:-1] + replacement
+
+          def run_diff(flags, tape_path):
+              return subprocess.run(
+                  [model_bin, "diff-run", *flags, str(tape_path)],
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          # 1. Positive 0-byte Rust-vs-Lean differential check across every live quantum.
+          pos_proc = run_diff(["--verify-every-quantum", "--bisect"], live_tape_path)
+          assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+          pos_verdict = json.loads(pos_proc.stdout)
+          assert pos_verdict["ok"] is True, pos_verdict
+          assert pos_verdict["checkpoints_verified"] == len(steps) + 1, pos_verdict
+
+          # 2. Fail-closed negative control: corrupt 1 nibble of a live Rust digest and bisect.
+          target_idx = min(1, len(steps) - 1)
+          corrupted_digest_tape = copy.deepcopy(live_tape)
+          corrupted_digest_tape["steps"][target_idx]["expected_checkpoint"][
+              "offset_prefix_hex"
+          ] = flip_last_hex_nibble(
+              corrupted_digest_tape["steps"][target_idx]["expected_checkpoint"][
+                  "offset_prefix_hex"
+              ]
+          )
+          bad_digest_path = Path("/tmp/finding-signal-bad-digest.guest-tape.v1.json")
+          bad_digest_path.write_text(json.dumps(corrupted_digest_tape, indent=2) + "\n")
+          bad_digest_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_digest_path)
+          assert bad_digest_proc.returncode == 1, (
+              bad_digest_proc.returncode,
+              bad_digest_proc.stdout,
+              bad_digest_proc.stderr,
+          )
+          bad_digest_verdict = json.loads(bad_digest_proc.stdout)
+          assert bad_digest_verdict["ok"] is False, bad_digest_verdict
+          assert bad_digest_verdict["divergence"]["bisected"] is True, bad_digest_verdict
+          assert bad_digest_verdict["divergence"]["quantum_index"] == target_idx, bad_digest_verdict
+          assert bad_digest_verdict["divergence"]["field"] == "offset_prefix_hex", (
+              bad_digest_verdict
+          )
+
+          # 3. Fail-closed negative control: append unknown EventKind to a copy of the live tape.
+          unknown_event_tape = copy.deepcopy(live_tape)
+          node_id = unknown_event_tape["header"]["nodes"][0]["node_id"]
+          unknown_event_tape["steps"][-1]["events"].append(
+              {
+                  "kind": "finding_signal_unknown_event_kind",
+                  "class": "causal",
+                  "node": node_id,
+                  "virtual_time": unknown_event_tape["steps"][-1]["reached_icount"] * 50,
+                  "body_kind": "diagnostic",
+                  "detail": "negative-control",
+              }
+          )
+          bad_event_path = Path("/tmp/finding-signal-bad-event.guest-tape.v1.json")
+          bad_event_path.write_text(json.dumps(unknown_event_tape, indent=2) + "\n")
+          bad_event_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_event_path)
+          assert bad_event_proc.returncode == 1, (
+              bad_event_proc.returncode,
+              bad_event_proc.stdout,
+              bad_event_proc.stderr,
+          )
+          bad_event_verdict = json.loads(bad_event_proc.stdout)
+          assert bad_event_verdict["ok"] is False, bad_event_verdict
+          assert bad_event_verdict["divergence"]["subsystem"] == "event_catalog", (
+              bad_event_verdict
+          )
+          assert bad_event_verdict["divergence"]["field"] == "event_kind", bad_event_verdict
+          PY
+
+          printf '%s\n' \
+            'formal_diff_run_verified=true' \
+            'formal_diff_run_negative_controls_failed_closed=true' \
+            'gate=gate:campaign-finding-signal-bundle'
         ''
         else if campaignMidpoint
         then ''

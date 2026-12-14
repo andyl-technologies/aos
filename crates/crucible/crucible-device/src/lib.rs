@@ -95,7 +95,7 @@ pub use harness::{
     BUSY_POLL_SPIKE, BlockHarness, BusyPollSpike, DeliveryLog, DeliveryRecord, DivergedField,
     Divergence, HarnessDevice, IdleBusyPoll, LinkRequest, LogComparison, NetLinkHarness,
     NinepHarness, Script, Step, compare_logs, idle_busy_poll_equivalence, localize_divergence,
-    run_script, run_twice,
+    run_script, run_script_observed, run_twice,
 };
 pub use inflight::{InflightQueue, PendingResponse};
 pub use netlink::{

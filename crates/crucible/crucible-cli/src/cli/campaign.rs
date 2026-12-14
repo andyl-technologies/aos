@@ -490,6 +490,10 @@ fn run_campaign_debug_command(
     principal: CampaignPrincipal,
     debug: &CampaignDebugArgs,
 ) -> Result<(), CliError> {
+    debug.formal_oracle.validate_static()?;
+    debug
+        .formal_oracle
+        .reject_for_remote_daemon("campaign debug")?;
     let campaign = CampaignName::new(&debug.name)
         .map_err(|error| usage_error(format!("invalid campaign name: {error}")))?;
     let snapshot = CampaignSnapshotId::parse(&debug.snapshot)
@@ -538,6 +542,7 @@ fn run_campaign_debug_command(
             checkpoint_stride: None,
             record_transcript: None,
             guest_idle_timeout: None,
+            formal_oracle: debug.formal_oracle.clone(),
             verb: Some(DebugVerbArgs::ForkDebug),
         };
         let fork_plan = plan_debug_invocation(cli, &fork_args)?;
@@ -571,6 +576,7 @@ fn run_campaign_debug_command(
         checkpoint_stride: None,
         record_transcript: None,
         guest_idle_timeout: None,
+        formal_oracle: debug.formal_oracle.clone(),
         verb: Some(DebugVerbArgs::AttachGdb),
     };
     let plan = plan_debug_invocation(cli, &relay_args)?;

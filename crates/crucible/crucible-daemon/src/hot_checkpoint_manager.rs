@@ -96,10 +96,13 @@ impl HotCheckpointManager {
 
     /// Builds a read-only admission and demotion plan.
     ///
-    /// Existing unpinned sources are considered in ascending `(score, exact
-    /// pool coordinate)` order. An unpinned candidate displaces only strictly
-    /// colder sources; existing sources win ties. A hard-pinned candidate may
-    /// displace any unpinned source but can never exceed an individual limit.
+    /// Existing unpinned sources are considered in ascending `(score,
+    /// anchor_priority, exact pool coordinate)` order. An unpinned candidate
+    /// displaces only strictly colder sources (comparing `(score,
+    /// anchor_priority)`); existing sources win ties. When `anchor_priority`
+    /// is `0`, behavior is identical to pure `(score, slot)` ordering. A
+    /// hard-pinned candidate may displace any unpinned source but can never
+    /// exceed an individual limit.
     ///
     /// # Errors
     ///
@@ -131,10 +134,21 @@ impl HotCheckpointManager {
             .copied()
             .filter(|status| !status.signals.pinned())
             .filter(|status| {
-                candidate.signals.pinned() || status.score() < candidate.signals.score()
+                candidate.signals.pinned()
+                    || (status.score(), status.signals.anchor_priority())
+                        < (
+                            candidate.signals.score(),
+                            candidate.signals.anchor_priority(),
+                        )
             })
             .collect::<Vec<_>>();
-        candidates.sort_by_key(|status| (status.score(), status.slot));
+        candidates.sort_by_key(|status| {
+            (
+                status.score(),
+                status.signals.anchor_priority(),
+                status.slot,
+            )
+        });
 
         if projected
             .add(candidate.resources)

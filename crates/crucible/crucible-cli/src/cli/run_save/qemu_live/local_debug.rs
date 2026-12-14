@@ -189,6 +189,17 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     if let Some(stride) = plan.checkpoint_stride {
         lifecycle = lifecycle.with_checkpoint_stride(stride);
     }
+    let formal_oracles = if plan.formal_oracle.is_active() {
+        let resolved = Arc::new(plan.formal_oracle.spawn_and_resolve()?);
+        let shared_sink = resolved.new_shared_sink();
+        lifecycle =
+            lifecycle.with_formal_sink(
+                Arc::clone(&shared_sink) as Arc<dyn crucible_engine::FormalEventSink>
+            );
+        Some((resolved, shared_sink))
+    } else {
+        None
+    };
     let host = deployment.host;
     let resources = deployment.resources;
 
@@ -209,6 +220,7 @@ pub(super) fn run_ephemeral_local_qemu_debug(
             gdb_listen,
             debug_authorization,
             lifecycle,
+            formal_oracles,
             host,
             resources,
         },
@@ -223,6 +235,10 @@ struct EphemeralLocalDebugRequest<'a> {
     gdb_listen: std::net::SocketAddr,
     debug_authorization: DebugAuthorizationPolicy,
     lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
+    formal_oracles: Option<(
+        Arc<ResolvedFormalOracles>,
+        Arc<crucible_session::SessionFormalTraceSink>,
+    )>,
     host: crucible_daemon::LinuxQemuAttemptHostConfig,
     resources: crucible_campaign::AttemptResourceLimits,
 }
@@ -253,6 +269,7 @@ where
         gdb_listen,
         debug_authorization,
         lifecycle,
+        formal_oracles,
         host,
         resources,
     } = request;
@@ -260,7 +277,7 @@ where
     // `goto`, `reverse-step`, `debug-attach`); `plan.read_only` is enforced by
     // `debug_authorization` (`Observe` + `Control` only, no `Mutate` / `Shell`).
     let mode = LifecycleServerMode::read_write();
-    let control_plane = LifecycleControlPlane::new_with_retained_source_factory(
+    let mut control_plane = LifecycleControlPlane::new_with_retained_source_factory(
         "crucible-cli-local-debug",
         Vec::new(),
         move |scenario, source, _seed| {
@@ -302,6 +319,11 @@ where
         },
     )
     .with_terminal_session_retention(true);
+    if let Some((resolved, shared_sink)) = formal_oracles {
+        control_plane = control_plane.with_engine_initializer(move |engine| {
+            resolved.attach_to_engine(engine, Some(Arc::clone(&shared_sink)))
+        });
+    }
     let control_plane = Arc::new(tokio::sync::Mutex::new(control_plane));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

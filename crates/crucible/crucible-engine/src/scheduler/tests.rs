@@ -22,6 +22,8 @@ mod cap_boundary;
 mod concurrent;
 #[path = "tests/event_log_contracts.rs"]
 mod event_log_contracts;
+#[path = "tests/formal_trace.rs"]
+mod formal_trace;
 #[path = "tests/input_replan.rs"]
 mod input_replan;
 #[path = "tests/io_origin.rs"]

@@ -4,8 +4,12 @@
 ##! proof is one), and runs the model's axiom audit. Each model's executable
 ##! then replays its conformance vectors, which the implementation of each
 ##! part must reproduce. See `docs/engineering/sandbox/formal-model.md`,
-##! `docs/engineering/hub/formal-model.md`, and `formal/terrane/Terrane.lean`.
-{pkgs}: let
+##! `docs/engineering/hub/formal-model.md`, `docs/engineering/crucible/formal-model.md`,
+##! and `formal/terrane/Terrane.lean`.
+{
+  pkgs,
+  crucibleConformance ? null,
+}: let
   # Lake's build directory is local state, never model source.
   modelSource = name:
     builtins.path {
@@ -113,47 +117,74 @@
     jq -r '.commands[]' "$table" | sort > table-commands
     ls vectors | sort > tree-commands
   '';
-in {
-  sandbox = mkModelCheck {
-    name = "sandbox";
-    library = "Sandbox";
-
-    # One directory per command holds an input and an expected file per case.
-    replay = mkDirectoryReplay {
+in
+  {
+    sandbox = mkModelCheck {
       name = "sandbox";
-      executable = "sandbox-model";
+      library = "Sandbox";
+
+      # One directory per command holds an input and an expected file per case.
+      replay = mkDirectoryReplay {
+        name = "sandbox";
+        executable = "sandbox-model";
+      };
     };
-  };
 
-  hub = mkModelCheck {
-    name = "hub";
-    library = "Hub";
+    hub = mkModelCheck {
+      name = "hub";
+      library = "Hub";
 
-    # One file per command holds its cases. The executable replays them all
-    # and fails on a differing answer, a file with no command, or a command
-    # with no file.
-    replay = ''
-      if ! .lake/build/bin/hub-model replay vectors > "$out/vectors"; then
-        cat "$out/vectors" >&2
-        exit 1
-      fi
-      cat "$out/vectors"
+      # One file per command holds its cases. The executable replays them all
+      # and fails on a differing answer, a file with no command, or a command
+      # with no file.
+      replay = ''
+        if ! .lake/build/bin/hub-model replay vectors > "$out/vectors"; then
+          cat "$out/vectors" >&2
+          exit 1
+        fi
+        cat "$out/vectors"
 
-      table=vectors/programs.json
-      jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
-      jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
-      for f in vectors/*.json; do basename "$f" .json; done | sort > tree-commands
-    '';
-  };
+        table=vectors/programs.json
+        jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
+        jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
+        for f in vectors/*.json; do basename "$f" .json; done | sort > tree-commands
+      '';
+    };
 
-  terrane = mkModelCheck {
-    name = "terrane";
-    library = "Terrane";
-
-    # One directory per command holds an input and an expected file per case.
-    replay = mkDirectoryReplay {
+    terrane = mkModelCheck {
       name = "terrane";
-      executable = "terrane-model";
+      library = "Terrane";
+
+      # One directory per command holds an input and an expected file per case.
+      replay = mkDirectoryReplay {
+        name = "terrane";
+        executable = "terrane-model";
+      };
     };
-  };
-}
+
+    crucible = mkModelCheck {
+      name = "crucible";
+      library = "Crucible";
+
+      # One file per command holds its cases. The executable replays them all
+      # in a single process and fails on a differing answer, a file with no
+      # command, or a command with no file.
+      replay = ''
+        if ! .lake/build/bin/crucible-model replay vectors > "$out/vectors"; then
+          cat "$out/vectors" >&2
+          exit 1
+        fi
+        cat "$out/vectors"
+
+        table=vectors/programs.json
+        jq -r '.[0].expected.modules[]' "$table" | sort > table-modules
+        jq -r '.[0].expected.commands[]' "$table" | sort > table-commands
+        for f in vectors/*.json; do basename "$f" .json; done | sort > tree-commands
+      '';
+    };
+  }
+  // (
+    if crucibleConformance != null
+    then {crucible-conformance = crucibleConformance;}
+    else {}
+  )

@@ -191,6 +191,10 @@ pub enum SessionError {
     /// The runtime reported success for a different debug target than requested.
     #[error("debug runtime reposition evidence mismatch: {0}")]
     DebugRuntimeRepositionMismatch(Box<DebugRuntimeRepositionEvidenceMismatch>),
+    /// An attached formal oracle failed closed due to an infrastructure,
+    /// protocol, capability, or timeout error.
+    #[error("formal oracle infrastructure failure: {0}")]
+    FormalOracle(#[from] FormalOracleError),
 }
 
 /// Expected and actual identities from a mismatched runtime replacement report.

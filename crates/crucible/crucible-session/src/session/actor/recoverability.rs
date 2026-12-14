@@ -53,7 +53,8 @@ pub(in super::super) fn is_recoverable_command_rejection(
         | SessionError::ControlReplayInitialConfigurationMismatch { .. }
         | SessionError::ControlReplayRecordInvalid { .. }
         | SessionError::ControlReplayTerminalSamplingCleanup { .. }
-        | SessionError::DebugRuntimeRepositionMismatch(_) => false,
+        | SessionError::DebugRuntimeRepositionMismatch(_)
+        | SessionError::FormalOracle(_) => false,
     }
 }
 

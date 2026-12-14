@@ -1447,6 +1447,7 @@ fn campaign_debug_preflight_reaches_the_non_control_owner() {
         node: "choice-node".to_owned(),
         gdb_listen: "127.0.0.1:0".to_owned(),
         writable: false,
+        formal_oracle: FormalOracleArgs::default(),
     };
 
     let mut command = CampaignCommand::Debug(debug);

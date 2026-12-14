@@ -1,0 +1,4341 @@
+[
+  {
+    "name": "catalog_manifest_closed_world",
+    "input": {
+      "mode": "catalog_manifest"
+    },
+    "expected": {
+      "abi_layout": {
+        "abi_major": 1,
+        "abi_minor": 3,
+        "capability_row_v1_bytes": 60,
+        "capability_row_v1_offsets": [
+          {
+            "field": "command_kind",
+            "offset": 0,
+            "size": 2
+          },
+          {
+            "field": "scope",
+            "offset": 2,
+            "size": 2
+          },
+          {
+            "field": "semantic_version",
+            "offset": 4,
+            "size": 4
+          },
+          {
+            "field": "phase_mask",
+            "offset": 8,
+            "size": 4
+          },
+          {
+            "field": "maximum_payload_bytes",
+            "offset": 12,
+            "size": 4
+          },
+          {
+            "field": "maximum_pending_commands",
+            "offset": 16,
+            "size": 4
+          },
+          {
+            "field": "required_feature_bits",
+            "offset": 20,
+            "size": 8
+          },
+          {
+            "field": "capability_hash",
+            "offset": 28,
+            "size": 32
+          }
+        ],
+        "command_header_v1_bytes": 216,
+        "command_header_v1_offsets": [
+          {
+            "field": "abi_major",
+            "offset": 0,
+            "size": 2
+          },
+          {
+            "field": "abi_minor",
+            "offset": 2,
+            "size": 2
+          },
+          {
+            "field": "command_kind",
+            "offset": 4,
+            "size": 2
+          },
+          {
+            "field": "command_flags",
+            "offset": 6,
+            "size": 2
+          },
+          {
+            "field": "phase",
+            "offset": 8,
+            "size": 2
+          },
+          {
+            "field": "reserved0",
+            "offset": 10,
+            "size": 2
+          },
+          {
+            "field": "semantic_version",
+            "offset": 12,
+            "size": 4
+          },
+          {
+            "field": "command_sequence",
+            "offset": 16,
+            "size": 8
+          },
+          {
+            "field": "target_node_hash",
+            "offset": 24,
+            "size": 32
+          },
+          {
+            "field": "target_icount",
+            "offset": 56,
+            "size": 8
+          },
+          {
+            "field": "authorization_ceiling_icount",
+            "offset": 64,
+            "size": 8
+          },
+          {
+            "field": "binding_hash",
+            "offset": 72,
+            "size": 32
+          },
+          {
+            "field": "opportunity_hash",
+            "offset": 104,
+            "size": 32
+          },
+          {
+            "field": "expected_precondition_hash",
+            "offset": 136,
+            "size": 32
+          },
+          {
+            "field": "payload_hash",
+            "offset": 168,
+            "size": 32
+          },
+          {
+            "field": "payload_offset",
+            "offset": 200,
+            "size": 8
+          },
+          {
+            "field": "payload_length",
+            "offset": 208,
+            "size": 4
+          },
+          {
+            "field": "reserved1",
+            "offset": 212,
+            "size": 4
+          }
+        ],
+        "command_slot_v1_bytes": 256,
+        "command_slot_v1_offsets": [
+          {
+            "field": "reservation_start",
+            "offset": 0,
+            "size": 8
+          },
+          {
+            "field": "payload_start",
+            "offset": 8,
+            "size": 8
+          },
+          {
+            "field": "reservation_end",
+            "offset": 16,
+            "size": 8
+          },
+          {
+            "field": "header",
+            "offset": 24,
+            "size": 216
+          },
+          {
+            "field": "_reserved",
+            "offset": 240,
+            "size": 16
+          }
+        ],
+        "default_payload_bytes": 2106448,
+        "hard_payload_bytes": 33563728,
+        "payload_arena_header_bytes": 128,
+        "result_header_v2_bytes": 196,
+        "result_header_v2_offsets": [
+          {
+            "field": "abi_major",
+            "offset": 0,
+            "size": 2
+          },
+          {
+            "field": "abi_minor",
+            "offset": 2,
+            "size": 2
+          },
+          {
+            "field": "command_kind",
+            "offset": 4,
+            "size": 2
+          },
+          {
+            "field": "status",
+            "offset": 6,
+            "size": 2
+          },
+          {
+            "field": "semantic_version",
+            "offset": 8,
+            "size": 4
+          },
+          {
+            "field": "command_sequence",
+            "offset": 12,
+            "size": 8
+          },
+          {
+            "field": "observed_icount",
+            "offset": 20,
+            "size": 8
+          },
+          {
+            "field": "applied_icount",
+            "offset": 28,
+            "size": 8
+          },
+          {
+            "field": "emitted_tick",
+            "offset": 36,
+            "size": 8
+          },
+          {
+            "field": "capability_version",
+            "offset": 44,
+            "size": 4
+          },
+          {
+            "field": "phase",
+            "offset": 48,
+            "size": 2
+          },
+          {
+            "field": "reserved0",
+            "offset": 50,
+            "size": 2
+          },
+          {
+            "field": "before_hash",
+            "offset": 52,
+            "size": 32
+          },
+          {
+            "field": "after_hash",
+            "offset": 84,
+            "size": 32
+          },
+          {
+            "field": "evidence_hash",
+            "offset": 116,
+            "size": 32
+          },
+          {
+            "field": "result_payload_hash",
+            "offset": 148,
+            "size": 32
+          },
+          {
+            "field": "result_offset",
+            "offset": 180,
+            "size": 8
+          },
+          {
+            "field": "result_length",
+            "offset": 188,
+            "size": 4
+          },
+          {
+            "field": "reserved1",
+            "offset": 192,
+            "size": 4
+          }
+        ],
+        "result_slot_v2_bytes": 256,
+        "result_slot_v2_offsets": [
+          {
+            "field": "reservation_start",
+            "offset": 0,
+            "size": 8
+          },
+          {
+            "field": "payload_start",
+            "offset": 8,
+            "size": 8
+          },
+          {
+            "field": "reservation_end",
+            "offset": 16,
+            "size": 8
+          },
+          {
+            "field": "header",
+            "offset": 24,
+            "size": 196
+          },
+          {
+            "field": "_reserved",
+            "offset": 220,
+            "size": 36
+          }
+        ],
+        "semantic_version": 1
+      },
+      "boundary_phase_count": 7,
+      "boundary_phases": [
+        {
+          "bit": 1,
+          "name": "node_boundary",
+          "tag": 1
+        },
+        {
+          "bit": 2,
+          "name": "before_instruction",
+          "tag": 2
+        },
+        {
+          "bit": 4,
+          "name": "after_instruction",
+          "tag": 3
+        },
+        {
+          "bit": 8,
+          "name": "before_memory_access",
+          "tag": 4
+        },
+        {
+          "bit": 16,
+          "name": "after_memory_access",
+          "tag": 5
+        },
+        {
+          "bit": 32,
+          "name": "interrupt",
+          "tag": 6
+        },
+        {
+          "bit": 64,
+          "name": "device",
+          "tag": 7
+        }
+      ],
+      "capability_scopes": [
+        {
+          "name": "all",
+          "tag": 1
+        },
+        {
+          "name": "x86_64",
+          "tag": 2
+        },
+        {
+          "name": "aarch64",
+          "tag": 3
+        },
+        {
+          "name": "virtio",
+          "tag": 4
+        },
+        {
+          "name": "device",
+          "tag": 5
+        },
+        {
+          "name": "accelerator",
+          "tag": 6
+        }
+      ],
+      "command_kind_count": 23,
+      "command_kinds": [
+        {
+          "name": "query_capabilities",
+          "node_effect_key": null,
+          "tag": 1
+        },
+        {
+          "name": "boundary_probe",
+          "node_effect_key": null,
+          "tag": 2
+        },
+        {
+          "name": "query_target_manifest",
+          "node_effect_key": null,
+          "tag": 3
+        },
+        {
+          "name": "node_lifecycle",
+          "node_effect_key": "node.lifecycle",
+          "tag": 16
+        },
+        {
+          "name": "node_hang",
+          "node_effect_key": "node.hang",
+          "tag": 17
+        },
+        {
+          "name": "cpu_service",
+          "node_effect_key": "cpu.service",
+          "tag": 18
+        },
+        {
+          "name": "cpu_vcpu_state",
+          "node_effect_key": "cpu.vcpu_state",
+          "tag": 19
+        },
+        {
+          "name": "cpu_register_transform",
+          "node_effect_key": "cpu.register_transform",
+          "tag": 20
+        },
+        {
+          "name": "cpu_instruction_transform",
+          "node_effect_key": "cpu.instruction_transform",
+          "tag": 21
+        },
+        {
+          "name": "cpu_exception",
+          "node_effect_key": "cpu.exception",
+          "tag": 22
+        },
+        {
+          "name": "interrupt_disposition",
+          "node_effect_key": "interrupt.disposition",
+          "tag": 23
+        },
+        {
+          "name": "interrupt_storm",
+          "node_effect_key": "interrupt.storm",
+          "tag": 24
+        },
+        {
+          "name": "memory_mutation",
+          "node_effect_key": "memory.mutation",
+          "tag": 25
+        },
+        {
+          "name": "memory_access_transform",
+          "node_effect_key": "memory.access_transform",
+          "tag": 26
+        },
+        {
+          "name": "memory_ecc_event",
+          "node_effect_key": "memory.ecc_event",
+          "tag": 27
+        },
+        {
+          "name": "memory_region_state",
+          "node_effect_key": "memory.region_state",
+          "tag": 28
+        },
+        {
+          "name": "memory_service",
+          "node_effect_key": "memory.service",
+          "tag": 29
+        },
+        {
+          "name": "clock_transform",
+          "node_effect_key": "clock.transform",
+          "tag": 30
+        },
+        {
+          "name": "clock_source_state",
+          "node_effect_key": "clock.source_state",
+          "tag": 31
+        },
+        {
+          "name": "accelerator_lifecycle",
+          "node_effect_key": "accelerator.lifecycle",
+          "tag": 32
+        },
+        {
+          "name": "accelerator_result_transform",
+          "node_effect_key": "accelerator.result_transform",
+          "tag": 33
+        },
+        {
+          "name": "accelerator_memory_event",
+          "node_effect_key": "accelerator.memory_event",
+          "tag": 34
+        },
+        {
+          "name": "accelerator_service",
+          "node_effect_key": "accelerator.service",
+          "tag": 35
+        }
+      ],
+      "directions": [
+        "a_to_b",
+        "b_to_a",
+        "ingress",
+        "egress",
+        "read",
+        "write"
+      ],
+      "effect_count": 71,
+      "effects": [
+        {
+          "adapter": "network",
+          "capability": "network.availability.v1",
+          "command_kind_tag": null,
+          "composition": "outage_or",
+          "key": "network.availability",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "admit",
+            "resolve"
+          ],
+          "replay_evidence": [
+            "old_state",
+            "new_state",
+            "direction",
+            "queued_policy",
+            "in_flight_policy"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.flap.v1",
+          "command_kind_tag": null,
+          "composition": "state_machine",
+          "key": "network.flap",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "transition_sequence",
+            "timer_state"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.negotiation.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "network.negotiated_mode",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "old_mode",
+            "new_mode",
+            "training_outcome"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.profile.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "network.profile_delta",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "input_profile",
+            "contributors",
+            "resolved_profile_digest"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.propagation.v1",
+          "command_kind_tag": null,
+          "composition": "checked_sum",
+          "key": "network.propagation_delay",
+          "lifetimes": [
+            "persistent",
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "range_input",
+            "delay_nanos"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.access-delay.v1",
+          "command_kind_tag": null,
+          "composition": "checked_sum",
+          "key": "network.access_delay",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "delay_nanos",
+            "cause"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.jitter.v1",
+          "command_kind_tag": null,
+          "composition": "checked_sum",
+          "key": "network.jitter",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "draw_key",
+            "draw_value"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.service-curve.v1",
+          "command_kind_tag": null,
+          "composition": "minimum",
+          "key": "network.service_curve",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "queue"
+          ],
+          "replay_evidence": [
+            "service_intervals",
+            "integration_ledger"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.token-bucket.v1",
+          "command_kind_tag": null,
+          "composition": "minimum",
+          "key": "network.token_bucket",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "queue"
+          ],
+          "replay_evidence": [
+            "tokens_before",
+            "tokens_after",
+            "refill_coordinate"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.queue.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "network.queue_policy",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "admit",
+            "queue"
+          ],
+          "replay_evidence": [
+            "occupancy",
+            "selected_class",
+            "overflow_decision"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.frame-loss.v1",
+          "command_kind_tag": null,
+          "composition": "independent_hazards",
+          "key": "network.frame_loss",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve",
+            "deliver"
+          ],
+          "replay_evidence": [
+            "frame_id",
+            "decisions",
+            "loss_cause"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.burst-errors.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "network.burst_error_state",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "prior_state",
+            "new_state",
+            "decision_keys"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.duplicate.v1",
+          "command_kind_tag": null,
+          "composition": "checked_sum",
+          "key": "network.duplicate",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "deliver"
+          ],
+          "replay_evidence": [
+            "copy_ids",
+            "delivery_coordinates"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.reorder.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "network.reorder",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "deliver"
+          ],
+          "replay_evidence": [
+            "original_order",
+            "resolved_order",
+            "shifts"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.payload-transform.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "network.payload_transform",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "selectors",
+            "before_digest",
+            "after_digest"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.detected-error.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "network.detected_frame_error",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "syndrome",
+            "error_class",
+            "receiver_action"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.mtu.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "network.mtu",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "admit"
+          ],
+          "replay_evidence": [
+            "original_size",
+            "disposition"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.backpressure.v1",
+          "command_kind_tag": null,
+          "composition": "state_machine",
+          "key": "network.pause_backpressure",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "queue"
+          ],
+          "replay_evidence": [
+            "queue",
+            "service_suspension_ledger"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.recipient-subset.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "network.recipient_subset",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "deliver"
+          ],
+          "replay_evidence": [
+            "candidate_ids",
+            "delivered_ids"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.forwarder-lifecycle.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "network.forwarder_lifecycle",
+          "lifetimes": [
+            "impulse",
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "old_state",
+            "new_state",
+            "lost_data",
+            "preserved_data"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.forwarding-mutation.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "network.forwarding_mutation",
+          "lifetimes": [
+            "persistent",
+            "impulse"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "lookup_inputs",
+            "entry_before",
+            "entry_after",
+            "chosen_hop"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.route-transition.v1",
+          "command_kind_tag": null,
+          "composition": "state_machine",
+          "key": "network.route_transition",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary",
+            "resolve"
+          ],
+          "replay_evidence": [
+            "old_path",
+            "new_path",
+            "cause",
+            "convergence",
+            "traffic_treatment"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.control-plane.v1",
+          "command_kind_tag": null,
+          "composition": "minimum",
+          "key": "network.control_plane_service",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "queued_events",
+            "applied_transitions"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.firewall.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "network.firewall_disposition",
+          "lifetimes": [
+            "opportunity",
+            "state_machine"
+          ],
+          "phases": [
+            "admit"
+          ],
+          "replay_evidence": [
+            "rule_trace",
+            "state_transition"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.connection-state.v1",
+          "command_kind_tag": null,
+          "composition": "state_machine",
+          "key": "network.connection_state",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "entry_before",
+            "entry_after",
+            "resolved_result"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.shared-medium.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "network.shared_medium",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "admit",
+            "queue",
+            "resolve"
+          ],
+          "replay_evidence": [
+            "contenders",
+            "allocation",
+            "collision",
+            "capture",
+            "service"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_medium"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.rf-channel.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "network.rf_channel",
+          "lifetimes": [
+            "persistent",
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "geometry",
+            "fields",
+            "power",
+            "resolved_profile"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.association.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "network.association",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "candidates",
+            "timers",
+            "old_attachment",
+            "new_attachment",
+            "traffic_policy"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_attachment"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.control-result-transform.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "network.control_result_transform",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "request",
+            "result_before",
+            "result_after"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.contact.v1",
+          "command_kind_tag": null,
+          "composition": "outage_or",
+          "key": "network.contact",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary",
+            "resolve"
+          ],
+          "replay_evidence": [
+            "contact_interval",
+            "range",
+            "beam",
+            "gateway"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "network",
+          "capability": "network.custody.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "network.custody_queue",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "queue"
+          ],
+          "replay_evidence": [
+            "bundle_id",
+            "custody_transitions",
+            "drops",
+            "next_contact"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "network_interface",
+            "network_segment",
+            "network_medium",
+            "network_queue",
+            "network_forwarder",
+            "network_path",
+            "network_attachment",
+            "network_contact"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.availability.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "storage.availability",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "admit"
+          ],
+          "replay_evidence": [
+            "old_state",
+            "new_state",
+            "rejected_operation"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.capacity.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "storage.reported_capacity",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "produce",
+            "admit"
+          ],
+          "replay_evidence": [
+            "old_length",
+            "new_length",
+            "affected_ranges"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.latency.v1",
+          "command_kind_tag": null,
+          "composition": "checked_sum",
+          "key": "storage.latency",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve",
+            "deliver"
+          ],
+          "replay_evidence": [
+            "component_delays",
+            "jitter_draw"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.service.v1",
+          "command_kind_tag": null,
+          "composition": "minimum",
+          "key": "storage.service",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "queue"
+          ],
+          "replay_evidence": [
+            "service_ledger",
+            "queue_ledger"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.failure.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "storage.operation_failure",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve",
+            "persist"
+          ],
+          "replay_evidence": [
+            "decision",
+            "status"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.stall.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "storage.stall_timeout",
+          "lifetimes": [
+            "opportunity",
+            "state_machine"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "wait_coordinate",
+            "recovery_coordinate",
+            "timeout_coordinate"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.reorder.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "storage.completion_reorder",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "deliver"
+          ],
+          "replay_evidence": [
+            "original_order",
+            "resolved_order"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.duplicate.v1",
+          "command_kind_tag": null,
+          "composition": "checked_sum",
+          "key": "storage.duplicate_completion",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "deliver"
+          ],
+          "replay_evidence": [
+            "duplicate_ids",
+            "guest_disposition"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.read-transform.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "storage.read_transform",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "source_version",
+            "source_range",
+            "before_digest",
+            "after_digest"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.write-disposition.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "storage.write_disposition",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "persist"
+          ],
+          "replay_evidence": [
+            "intended_range",
+            "applied_range",
+            "bytes",
+            "durability"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.persistence-order.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "storage.persistence_order",
+          "lifetimes": [
+            "persistent",
+            "opportunity"
+          ],
+          "phases": [
+            "persist"
+          ],
+          "replay_evidence": [
+            "volatile_sequence",
+            "durable_sequence"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.volatile-cache.v1",
+          "command_kind_tag": null,
+          "composition": "conflict",
+          "key": "storage.volatile_cache",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "persist"
+          ],
+          "replay_evidence": [
+            "cache_entries",
+            "evicted_entries",
+            "durable_frontier_before",
+            "durable_frontier_after"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.volatile-cache-loss.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "storage.volatile_cache_loss",
+          "lifetimes": [
+            "impulse"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "entry_set_digest",
+            "eligible_entries",
+            "selected_entries",
+            "protected_entries",
+            "durable_frontier_before",
+            "durable_frontier_after"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.flush.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "storage.flush_disposition",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "persist"
+          ],
+          "replay_evidence": [
+            "requested_barrier",
+            "reported_status",
+            "actual_durable_frontier"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.media-range.v1",
+          "command_kind_tag": null,
+          "composition": "ordered_transform",
+          "key": "storage.media_range",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "resolve",
+            "persist"
+          ],
+          "replay_evidence": [
+            "resolved_range",
+            "range_state",
+            "thresholds"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.flash.v1",
+          "command_kind_tag": null,
+          "composition": "state_machine",
+          "key": "storage.flash_state",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "persist"
+          ],
+          "replay_evidence": [
+            "counters",
+            "environment_inputs",
+            "changed_cells"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.controller.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "storage.controller_lifecycle",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "old_controller",
+            "new_controller",
+            "queues",
+            "namespaces",
+            "paths"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "storage.array.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "storage.array_state",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "resolve",
+            "persist"
+          ],
+          "replay_evidence": [
+            "selected_members",
+            "degraded_state",
+            "rebuild_state",
+            "durability"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "block_device",
+            "block_range",
+            "storage_controller",
+            "storage_array"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "ninep.result.v1",
+          "command_kind_tag": null,
+          "composition": "severity",
+          "key": "ninep.result",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "resolve"
+          ],
+          "replay_evidence": [
+            "request",
+            "response",
+            "error"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "ninep_device"
+          ]
+        },
+        {
+          "adapter": "storage",
+          "capability": "ninep.visibility.v1",
+          "command_kind_tag": null,
+          "composition": "composite",
+          "key": "ninep.visibility",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "persist",
+            "visibility",
+            "deliver"
+          ],
+          "replay_evidence": [
+            "committed_frontier",
+            "visible_frontier",
+            "lookup_result"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "ninep_device"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.node.lifecycle.v1",
+          "command_kind_tag": 16,
+          "composition": "severity",
+          "key": "node.lifecycle",
+          "lifetimes": [
+            "impulse",
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "backend_acknowledgement",
+            "old_run_state",
+            "new_run_state",
+            "state_loss"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "node"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.node.hang.v1",
+          "command_kind_tag": 17,
+          "composition": "outage_or",
+          "key": "node.hang",
+          "lifetimes": [
+            "persistent"
+          ],
+          "phases": [
+            "boundary",
+            "run"
+          ],
+          "replay_evidence": [
+            "progress_counters",
+            "recovery"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "node",
+            "vcpu",
+            "accelerator"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.cpu.service.v1",
+          "command_kind_tag": 18,
+          "composition": "minimum",
+          "key": "cpu.service",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "run"
+          ],
+          "replay_evidence": [
+            "retired_budget",
+            "service_ledger",
+            "vcpu_schedule"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "node",
+            "vcpu"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.cpu.vcpu-state.v1",
+          "command_kind_tag": 19,
+          "composition": "severity",
+          "key": "cpu.vcpu_state",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "round_robin_cursor",
+            "topology",
+            "run_state"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "vcpu"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.register.mutate.v1",
+          "command_kind_tag": 20,
+          "composition": "ordered_transform",
+          "key": "cpu.register_transform",
+          "lifetimes": [
+            "persistent",
+            "opportunity",
+            "impulse"
+          ],
+          "phases": [
+            "before_instruction",
+            "after_instruction",
+            "boundary"
+          ],
+          "replay_evidence": [
+            "manifest_digest",
+            "cpu_model_digest",
+            "resolved_register",
+            "vcpu_rr_cursor",
+            "before_value",
+            "after_value",
+            "performed_side_effects",
+            "execution_fingerprint",
+            "icount"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "register"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.cpu.instruction-transform.v1",
+          "command_kind_tag": 21,
+          "composition": "conflict",
+          "key": "cpu.instruction_transform",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "before_instruction",
+            "after_instruction"
+          ],
+          "replay_evidence": [
+            "instruction",
+            "operands",
+            "results",
+            "pc",
+            "state_digest"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "vcpu"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.cpu.exception.v1",
+          "command_kind_tag": 22,
+          "composition": "severity",
+          "key": "cpu.exception",
+          "lifetimes": [
+            "impulse"
+          ],
+          "phases": [
+            "before_instruction",
+            "after_instruction",
+            "boundary"
+          ],
+          "replay_evidence": [
+            "exception",
+            "architecture_acknowledgement"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "vcpu"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.interrupt.control.v1",
+          "command_kind_tag": 23,
+          "composition": "ordered_transform",
+          "key": "interrupt.disposition",
+          "lifetimes": [
+            "opportunity",
+            "state_machine"
+          ],
+          "phases": [
+            "raise",
+            "route",
+            "interrupt_deliver"
+          ],
+          "replay_evidence": [
+            "source",
+            "target",
+            "vector",
+            "original_deliveries",
+            "final_deliveries"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "interrupt"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.interrupt.storm.v1",
+          "command_kind_tag": 24,
+          "composition": "composite",
+          "key": "interrupt.storm",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "raise"
+          ],
+          "replay_evidence": [
+            "event_sequence",
+            "acknowledgements"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "interrupt"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.memory.mutate.v1",
+          "command_kind_tag": 25,
+          "composition": "ordered_transform",
+          "key": "memory.mutation",
+          "lifetimes": [
+            "impulse"
+          ],
+          "phases": [
+            "boundary"
+          ],
+          "replay_evidence": [
+            "translation",
+            "before_bytes",
+            "after_bytes",
+            "dirty_tracking",
+            "icount"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "memory_range"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.memory.access-transform.v1",
+          "command_kind_tag": 26,
+          "composition": "ordered_transform",
+          "key": "memory.access_transform",
+          "lifetimes": [
+            "persistent",
+            "opportunity"
+          ],
+          "phases": [
+            "fetch",
+            "load",
+            "store",
+            "dma_read",
+            "dma_write",
+            "page_table_walk"
+          ],
+          "replay_evidence": [
+            "access",
+            "before_bytes",
+            "after_bytes",
+            "outcome",
+            "range_state",
+            "page_table_walk"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "memory_range"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.memory.ecc-event.v1",
+          "command_kind_tag": 27,
+          "composition": "severity",
+          "key": "memory.ecc_event",
+          "lifetimes": [
+            "impulse",
+            "opportunity"
+          ],
+          "phases": [
+            "fetch",
+            "load",
+            "store",
+            "dma_read",
+            "dma_write",
+            "page_table_walk",
+            "boundary"
+          ],
+          "replay_evidence": [
+            "platform_record",
+            "exception",
+            "acknowledgement"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "memory_range"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.memory.region-state.v1",
+          "command_kind_tag": 28,
+          "composition": "ordered_transform",
+          "key": "memory.region_state",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "fetch",
+            "load",
+            "store",
+            "dma_read",
+            "dma_write",
+            "page_table_walk",
+            "refresh"
+          ],
+          "replay_evidence": [
+            "counters",
+            "aggressor_rows",
+            "victim_rows",
+            "changed_bits",
+            "outcomes"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "memory_range"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.memory.service.v3",
+          "command_kind_tag": 29,
+          "composition": "composite",
+          "key": "memory.service",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "fetch",
+            "load",
+            "store",
+            "dma_read",
+            "dma_write",
+            "page_table_walk",
+            "queue"
+          ],
+          "replay_evidence": [
+            "access_service_ledger",
+            "page_table_walk"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "memory_range"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.clock.transform.v1",
+          "command_kind_tag": 30,
+          "composition": "composite",
+          "key": "clock.transform",
+          "lifetimes": [
+            "persistent",
+            "impulse"
+          ],
+          "phases": [
+            "clock_read",
+            "arm",
+            "fire"
+          ],
+          "replay_evidence": [
+            "raw_value",
+            "transformed_value",
+            "timer_consequences",
+            "state"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "clock_source"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.clock.source-state.v1",
+          "command_kind_tag": 31,
+          "composition": "conflict",
+          "key": "clock.source_state",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "source_switch",
+            "synchronize"
+          ],
+          "replay_evidence": [
+            "old_source",
+            "new_source",
+            "offset",
+            "rate",
+            "timer_rearm"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "clock_source"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.accelerator.lifecycle.v1",
+          "command_kind_tag": 32,
+          "composition": "severity",
+          "key": "accelerator.lifecycle",
+          "lifetimes": [
+            "state_machine"
+          ],
+          "phases": [
+            "boundary",
+            "submit"
+          ],
+          "replay_evidence": [
+            "enumeration_state",
+            "run_state",
+            "queue_treatment"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "accelerator"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.accelerator.result-transform.v1",
+          "command_kind_tag": 33,
+          "composition": "ordered_transform",
+          "key": "accelerator.result_transform",
+          "lifetimes": [
+            "opportunity"
+          ],
+          "phases": [
+            "execute",
+            "complete"
+          ],
+          "replay_evidence": [
+            "job_id",
+            "before_digest",
+            "after_digest"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "accelerator"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.accelerator.memory-event.v1",
+          "command_kind_tag": 34,
+          "composition": "severity",
+          "key": "accelerator.memory_event",
+          "lifetimes": [
+            "opportunity",
+            "impulse"
+          ],
+          "phases": [
+            "accelerator_memory_access",
+            "boundary"
+          ],
+          "replay_evidence": [
+            "device_memory",
+            "guest_driver_outcome"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "accelerator"
+          ]
+        },
+        {
+          "adapter": "node",
+          "capability": "qemu.accelerator.service.v1",
+          "command_kind_tag": 35,
+          "composition": "minimum",
+          "key": "accelerator.service",
+          "lifetimes": [
+            "persistent",
+            "state_machine"
+          ],
+          "phases": [
+            "execute",
+            "queue"
+          ],
+          "replay_evidence": [
+            "queue_ledger",
+            "job_service_ledger"
+          ],
+          "semantic_version": 1,
+          "targets": [
+            "accelerator"
+          ]
+        }
+      ],
+      "network_effect_count": 31,
+      "node_effect_count": 20,
+      "operation_count": 67,
+      "operations": [
+        {
+          "adapter": "network",
+          "key": "network_transmit"
+        },
+        {
+          "adapter": "network",
+          "key": "network_receive"
+        },
+        {
+          "adapter": "network",
+          "key": "network_contend"
+        },
+        {
+          "adapter": "network",
+          "key": "network_allocate"
+        },
+        {
+          "adapter": "network",
+          "key": "network_enqueue"
+        },
+        {
+          "adapter": "network",
+          "key": "network_serve"
+        },
+        {
+          "adapter": "network",
+          "key": "network_dequeue"
+        },
+        {
+          "adapter": "network",
+          "key": "network_learn"
+        },
+        {
+          "adapter": "network",
+          "key": "network_lookup"
+        },
+        {
+          "adapter": "network",
+          "key": "network_route"
+        },
+        {
+          "adapter": "network",
+          "key": "network_translate"
+        },
+        {
+          "adapter": "network",
+          "key": "network_encapsulate"
+        },
+        {
+          "adapter": "network",
+          "key": "network_select"
+        },
+        {
+          "adapter": "network",
+          "key": "network_traverse"
+        },
+        {
+          "adapter": "network",
+          "key": "network_change"
+        },
+        {
+          "adapter": "network",
+          "key": "network_discover"
+        },
+        {
+          "adapter": "network",
+          "key": "network_authenticate"
+        },
+        {
+          "adapter": "network",
+          "key": "network_associate"
+        },
+        {
+          "adapter": "network",
+          "key": "network_handoff"
+        },
+        {
+          "adapter": "network",
+          "key": "network_acquire"
+        },
+        {
+          "adapter": "network",
+          "key": "network_custody"
+        },
+        {
+          "adapter": "network",
+          "key": "network_teardown"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_read"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_write"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_flush"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_discard"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_get_length"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_reset"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_erase"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_refresh"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_admit"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_submit"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_complete"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_enumerate"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_rebuild"
+        },
+        {
+          "adapter": "node",
+          "key": "node_boot"
+        },
+        {
+          "adapter": "node",
+          "key": "node_run"
+        },
+        {
+          "adapter": "node",
+          "key": "node_pause"
+        },
+        {
+          "adapter": "node",
+          "key": "node_reset"
+        },
+        {
+          "adapter": "node",
+          "key": "node_stop"
+        },
+        {
+          "adapter": "node",
+          "key": "node_resume"
+        },
+        {
+          "adapter": "node",
+          "key": "cpu_instruction"
+        },
+        {
+          "adapter": "node",
+          "key": "cpu_exception"
+        },
+        {
+          "adapter": "node",
+          "key": "cpu_halt"
+        },
+        {
+          "adapter": "node",
+          "key": "register_access"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_fetch"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_load"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_store"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_dma_read"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_dma_write"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_page_table_walk"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_refresh"
+        },
+        {
+          "adapter": "node",
+          "key": "interrupt_raise"
+        },
+        {
+          "adapter": "node",
+          "key": "interrupt_route"
+        },
+        {
+          "adapter": "node",
+          "key": "interrupt_acknowledge"
+        },
+        {
+          "adapter": "node",
+          "key": "interrupt_deliver"
+        },
+        {
+          "adapter": "node",
+          "key": "interrupt_return"
+        },
+        {
+          "adapter": "node",
+          "key": "clock_read"
+        },
+        {
+          "adapter": "node",
+          "key": "clock_arm"
+        },
+        {
+          "adapter": "node",
+          "key": "clock_fire"
+        },
+        {
+          "adapter": "node",
+          "key": "clock_synchronize"
+        },
+        {
+          "adapter": "node",
+          "key": "clock_source_switch"
+        },
+        {
+          "adapter": "node",
+          "key": "accelerator_submit"
+        },
+        {
+          "adapter": "node",
+          "key": "accelerator_execute"
+        },
+        {
+          "adapter": "node",
+          "key": "accelerator_complete"
+        },
+        {
+          "adapter": "node",
+          "key": "accelerator_memory_access"
+        },
+        {
+          "adapter": "node",
+          "key": "accelerator_reset"
+        }
+      ],
+      "phase_count": 37,
+      "phases": [
+        {
+          "key": "produce",
+          "model_phase_bit": 1,
+          "ordinal": 0
+        },
+        {
+          "key": "admit",
+          "model_phase_bit": 2,
+          "ordinal": 1
+        },
+        {
+          "key": "queue",
+          "model_phase_bit": 4,
+          "ordinal": 2
+        },
+        {
+          "key": "resolve",
+          "model_phase_bit": 8,
+          "ordinal": 3
+        },
+        {
+          "key": "persist",
+          "model_phase_bit": 16,
+          "ordinal": 4
+        },
+        {
+          "key": "visibility",
+          "model_phase_bit": 32,
+          "ordinal": 5
+        },
+        {
+          "key": "deliver",
+          "model_phase_bit": 64,
+          "ordinal": 6
+        },
+        {
+          "key": "transition",
+          "model_phase_bit": 128,
+          "ordinal": 7
+        },
+        {
+          "key": "boundary",
+          "model_phase_bit": 256,
+          "ordinal": 8
+        },
+        {
+          "key": "run",
+          "model_phase_bit": 512,
+          "ordinal": 9
+        },
+        {
+          "key": "before_instruction",
+          "model_phase_bit": 1024,
+          "ordinal": 10
+        },
+        {
+          "key": "after_instruction",
+          "model_phase_bit": 2048,
+          "ordinal": 11
+        },
+        {
+          "key": "before_read",
+          "model_phase_bit": 4096,
+          "ordinal": 12
+        },
+        {
+          "key": "after_read",
+          "model_phase_bit": 8192,
+          "ordinal": 13
+        },
+        {
+          "key": "before_write",
+          "model_phase_bit": 16384,
+          "ordinal": 14
+        },
+        {
+          "key": "after_write",
+          "model_phase_bit": 32768,
+          "ordinal": 15
+        },
+        {
+          "key": "fetch",
+          "model_phase_bit": 65536,
+          "ordinal": 16
+        },
+        {
+          "key": "load",
+          "model_phase_bit": 131072,
+          "ordinal": 17
+        },
+        {
+          "key": "store",
+          "model_phase_bit": 262144,
+          "ordinal": 18
+        },
+        {
+          "key": "dma_read",
+          "model_phase_bit": 524288,
+          "ordinal": 19
+        },
+        {
+          "key": "dma_write",
+          "model_phase_bit": 1048576,
+          "ordinal": 20
+        },
+        {
+          "key": "page_table_walk",
+          "model_phase_bit": 2097152,
+          "ordinal": 21
+        },
+        {
+          "key": "refresh",
+          "model_phase_bit": 4194304,
+          "ordinal": 22
+        },
+        {
+          "key": "raise",
+          "model_phase_bit": 8388608,
+          "ordinal": 23
+        },
+        {
+          "key": "route",
+          "model_phase_bit": 16777216,
+          "ordinal": 24
+        },
+        {
+          "key": "acknowledge",
+          "model_phase_bit": 33554432,
+          "ordinal": 25
+        },
+        {
+          "key": "interrupt_deliver",
+          "model_phase_bit": 67108864,
+          "ordinal": 26
+        },
+        {
+          "key": "return",
+          "model_phase_bit": 134217728,
+          "ordinal": 27
+        },
+        {
+          "key": "clock_read",
+          "model_phase_bit": 268435456,
+          "ordinal": 28
+        },
+        {
+          "key": "arm",
+          "model_phase_bit": 536870912,
+          "ordinal": 29
+        },
+        {
+          "key": "fire",
+          "model_phase_bit": 1073741824,
+          "ordinal": 30
+        },
+        {
+          "key": "synchronize",
+          "model_phase_bit": 2147483648,
+          "ordinal": 31
+        },
+        {
+          "key": "source_switch",
+          "model_phase_bit": 4294967296,
+          "ordinal": 32
+        },
+        {
+          "key": "submit",
+          "model_phase_bit": 8589934592,
+          "ordinal": 33
+        },
+        {
+          "key": "execute",
+          "model_phase_bit": 17179869184,
+          "ordinal": 34
+        },
+        {
+          "key": "complete",
+          "model_phase_bit": 34359738368,
+          "ordinal": 35
+        },
+        {
+          "key": "accelerator_memory_access",
+          "model_phase_bit": 68719476736,
+          "ordinal": 36
+        }
+      ],
+      "result_status_count": 14,
+      "result_statuses": [
+        {
+          "name": "applied",
+          "tag": 1
+        },
+        {
+          "name": "not_applicable",
+          "tag": 2
+        },
+        {
+          "name": "precondition_mismatch",
+          "tag": 3
+        },
+        {
+          "name": "invalid_target",
+          "tag": 4
+        },
+        {
+          "name": "invalid_phase",
+          "tag": 5
+        },
+        {
+          "name": "unsupported_capability",
+          "tag": 6
+        },
+        {
+          "name": "past_boundary",
+          "tag": 7
+        },
+        {
+          "name": "resource_limit",
+          "tag": 8
+        },
+        {
+          "name": "guest_rejected",
+          "tag": 9
+        },
+        {
+          "name": "internal_error",
+          "tag": 10
+        },
+        {
+          "name": "malformed_command",
+          "tag": 11
+        },
+        {
+          "name": "duplicate_sequence",
+          "tag": 12
+        },
+        {
+          "name": "authentication_failed",
+          "tag": 13
+        },
+        {
+          "name": "prepared",
+          "tag": 14
+        }
+      ],
+      "storage_effect_count": 20,
+      "target_kind_count": 20,
+      "target_kinds": [
+        {
+          "adapter": "network",
+          "key": "network_interface"
+        },
+        {
+          "adapter": "network",
+          "key": "network_segment"
+        },
+        {
+          "adapter": "network",
+          "key": "network_medium"
+        },
+        {
+          "adapter": "network",
+          "key": "network_queue"
+        },
+        {
+          "adapter": "network",
+          "key": "network_forwarder"
+        },
+        {
+          "adapter": "network",
+          "key": "network_path"
+        },
+        {
+          "adapter": "network",
+          "key": "network_attachment"
+        },
+        {
+          "adapter": "network",
+          "key": "network_contact"
+        },
+        {
+          "adapter": "storage",
+          "key": "block_device"
+        },
+        {
+          "adapter": "storage",
+          "key": "block_range"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_controller"
+        },
+        {
+          "adapter": "storage",
+          "key": "storage_array"
+        },
+        {
+          "adapter": "storage",
+          "key": "ninep_device"
+        },
+        {
+          "adapter": "node",
+          "key": "node"
+        },
+        {
+          "adapter": "node",
+          "key": "vcpu"
+        },
+        {
+          "adapter": "node",
+          "key": "register"
+        },
+        {
+          "adapter": "node",
+          "key": "memory_range"
+        },
+        {
+          "adapter": "node",
+          "key": "interrupt"
+        },
+        {
+          "adapter": "node",
+          "key": "clock_source"
+        },
+        {
+          "adapter": "node",
+          "key": "accelerator"
+        }
+      ],
+      "target_manifest_vocabularies": {
+        "hardware_error_classes": [
+          {
+            "name": "corrected",
+            "tag": 1
+          },
+          {
+            "name": "recoverable",
+            "tag": 2
+          },
+          {
+            "name": "fatal",
+            "tag": 3
+          },
+          {
+            "name": "synchronous",
+            "tag": 4
+          },
+          {
+            "name": "asynchronous",
+            "tag": 5
+          }
+        ],
+        "hardware_error_mechanisms": [
+          {
+            "architecture": "x86_64",
+            "name": "x86_mca",
+            "tag": 1
+          },
+          {
+            "architecture": "aarch64",
+            "name": "acpi_ghes",
+            "tag": 2
+          },
+          {
+            "architecture": "aarch64",
+            "name": "aarch64_ras",
+            "tag": 3
+          }
+        ],
+        "hardware_error_record_kinds": [
+          {
+            "name": "x86_machine_check",
+            "tag": 1
+          },
+          {
+            "name": "aarch64_ras",
+            "tag": 2
+          },
+          {
+            "name": "memory_ecc",
+            "tag": 3
+          }
+        ],
+        "instruction_mutation_kinds": [
+          {
+            "name": "result_corrupt",
+            "tag": 1
+          },
+          {
+            "name": "skip",
+            "tag": 2
+          },
+          {
+            "name": "replay",
+            "tag": 3
+          }
+        ],
+        "instruction_outcomes": [
+          {
+            "name": "applied",
+            "tag": 1
+          },
+          {
+            "name": "suppressed",
+            "tag": 2
+          },
+          {
+            "name": "error",
+            "tag": 4
+          }
+        ],
+        "interrupt_families": [
+          {
+            "architecture": "x86_64",
+            "name": "x86_local_apic_fixed",
+            "tag": 1
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_ipi",
+            "tag": 2
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_io_apic",
+            "tag": 3
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_pic",
+            "tag": 4
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_msi",
+            "tag": 5
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_msi_x",
+            "tag": 6
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_nmi",
+            "tag": 7
+          },
+          {
+            "architecture": "x86_64",
+            "name": "x86_timer",
+            "tag": 8
+          },
+          {
+            "architecture": "aarch64",
+            "name": "arm_gic_sgi",
+            "tag": 9
+          },
+          {
+            "architecture": "aarch64",
+            "name": "arm_gic_ppi",
+            "tag": 10
+          },
+          {
+            "architecture": "aarch64",
+            "name": "arm_gic_spi",
+            "tag": 11
+          },
+          {
+            "architecture": "aarch64",
+            "name": "arm_gic_lpi",
+            "tag": 12
+          },
+          {
+            "architecture": "aarch64",
+            "name": "arm_timer",
+            "tag": 13
+          }
+        ],
+        "manifest_kinds": [
+          {
+            "name": "register",
+            "tag": 1
+          },
+          {
+            "name": "interrupt",
+            "tag": 2
+          },
+          {
+            "name": "hardware_error",
+            "tag": 3
+          },
+          {
+            "name": "clock",
+            "tag": 4
+          },
+          {
+            "name": "accelerator",
+            "tag": 5
+          },
+          {
+            "name": "system",
+            "tag": 6
+          }
+        ],
+        "port_io_directions": [
+          {
+            "name": "read",
+            "tag": 0
+          },
+          {
+            "name": "write",
+            "tag": 1
+          }
+        ],
+        "register_groups": [
+          {
+            "name": "general_purpose",
+            "tag": 1
+          },
+          {
+            "name": "control_flow",
+            "tag": 2
+          },
+          {
+            "name": "flags",
+            "tag": 3
+          },
+          {
+            "name": "segment",
+            "tag": 4
+          },
+          {
+            "name": "control",
+            "tag": 5
+          },
+          {
+            "name": "system",
+            "tag": 6
+          },
+          {
+            "name": "debug",
+            "tag": 7
+          },
+          {
+            "name": "floating_point",
+            "tag": 8
+          },
+          {
+            "name": "vector",
+            "tag": 9
+          },
+          {
+            "name": "error",
+            "tag": 10
+          }
+        ],
+        "register_mutation_kinds": [
+          {
+            "name": "bit_flip",
+            "tag": 1
+          },
+          {
+            "name": "stuck",
+            "tag": 2
+          },
+          {
+            "name": "replace",
+            "tag": 3
+          }
+        ]
+      }
+    }
+  },
+  {
+    "name": "opportunity_id_network_frame",
+    "input": {
+      "direction": "a_to_b",
+      "mode": "opportunity_id",
+      "operation": "network_traverse",
+      "payload": {
+        "destination": "node-b",
+        "forwarding_mutation_path": [],
+        "generated_response_depth": 0,
+        "kind": "network_frame",
+        "length_bytes": 128,
+        "payload_digest": "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+        "producer": "node-a",
+        "producer_sequence": 42,
+        "protocol_expansion_path": [
+          1,
+          2
+        ]
+      },
+      "phase": "resolve",
+      "sequence": 7,
+      "target": {
+        "direction": "a_to_b",
+        "kind": "network_segment",
+        "segment": "seg-a-b"
+      },
+      "virtual_ticks": 100000
+    },
+    "expected": {
+      "adapter": "network",
+      "network_frame_key": "39fed2c17b7d26ae7812d0392c33590b660abb4bc74277603a3aec3214795864",
+      "network_producer_direction_key": "c80e0a923b6aaa61bcadfd0fb10d2c3f6c865ccb3ea0bd2ea7bd531652354993",
+      "ok": true,
+      "opportunity_id": "82a386bea03197842feb9ce9e6f121e46b249aac91244432ed7a1b77a59f7fba",
+      "target_canonical_material": "network_segment:7:seg-a-b;6:a_to_b;"
+    }
+  },
+  {
+    "name": "opportunity_id_storage_block_range",
+    "input": {
+      "direction": "write",
+      "mode": "opportunity_id",
+      "operation": "storage_write",
+      "payload": {
+        "kind": "storage_request",
+        "length_bytes": 512,
+        "request_digest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "request_sequence": 3,
+        "start_byte": 4096
+      },
+      "phase": "persist",
+      "sequence": 3,
+      "target": {
+        "device": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "kind": "block_range",
+        "length_bytes": 512,
+        "start_byte": 4096
+      },
+      "virtual_ticks": 250000
+    },
+    "expected": {
+      "adapter": "storage",
+      "network_frame_key": null,
+      "network_producer_direction_key": null,
+      "ok": true,
+      "opportunity_id": "260cc5dab6521ba52a6d6db8c30039515b35a64520cda06d6986d9c121b1b1fe",
+      "target_canonical_material": "block_range:64:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa;4096;512;"
+    }
+  },
+  {
+    "name": "opportunity_id_node_register_x86_64",
+    "input": {
+      "mode": "opportunity_id",
+      "operation": "register_access",
+      "payload": {
+        "instruction_digest": "2222222222222222222222222222222222222222222222222222222222222222",
+        "kind": "instruction",
+        "program_counter": 4096,
+        "translated_block": "1111111111111111111111111111111111111111111111111111111111111111"
+      },
+      "phase": "before_instruction",
+      "retired_instructions": 10000,
+      "sequence": 1,
+      "target": {
+        "architecture": "x86-64",
+        "bit_count": 64,
+        "first_bit": 0,
+        "kind": "register",
+        "node": "node-0",
+        "register": "rax",
+        "vcpu": 0
+      },
+      "virtual_ticks": 500000
+    },
+    "expected": {
+      "adapter": "node",
+      "network_frame_key": null,
+      "network_producer_direction_key": null,
+      "ok": true,
+      "opportunity_id": "f56ed7c6d8b7d4da6caf9ccf25333d3eb39bea79c32b729b83cd314e91214632",
+      "target_canonical_material": "register:6:node-0;6:x86-64;3:rax;0;0;64;"
+    }
+  },
+  {
+    "name": "opportunity_id_node_memory_gva_aarch64",
+    "input": {
+      "mode": "opportunity_id",
+      "operation": "memory_load",
+      "payload": {
+        "guest_physical_address": 131072,
+        "kind": "memory_access",
+        "width_bytes": 8
+      },
+      "phase": "load",
+      "sequence": 9,
+      "target": {
+        "address_space": "gva",
+        "guest_address": 65536,
+        "kind": "memory_range",
+        "length_bytes": 4096,
+        "node": "arm-node-0",
+        "vcpu": 1
+      },
+      "virtual_ticks": 750000
+    },
+    "expected": {
+      "adapter": "node",
+      "network_frame_key": null,
+      "network_producer_direction_key": null,
+      "ok": true,
+      "opportunity_id": "87a4c04bf948e52c11a180df4f421ac3f990fac91edec88cbb3fe6ed6db66d24",
+      "target_canonical_material": "memory_range:10:arm-node-0;3:gva;65536;1;4096;"
+    }
+  },
+  {
+    "name": "opportunity_id_rejects_adapter_mismatch",
+    "input": {
+      "mode": "opportunity_id",
+      "operation": "storage_read",
+      "phase": "resolve",
+      "sequence": 1,
+      "target": {
+        "endpoint": "node-a",
+        "interface": "eth0",
+        "kind": "network_interface"
+      },
+      "virtual_ticks": 1000
+    },
+    "expected": {
+      "error": "adapter_mismatch",
+      "ok": false
+    }
+  },
+  {
+    "name": "opportunity_id_rejects_invalid_gpa_with_vcpu",
+    "input": {
+      "mode": "opportunity_id",
+      "operation": "memory_load",
+      "phase": "load",
+      "sequence": 1,
+      "target": {
+        "address_space": "gpa",
+        "guest_address": 4096,
+        "kind": "memory_range",
+        "length_bytes": 64,
+        "node": "node-0",
+        "vcpu": 0
+      },
+      "virtual_ticks": 1000
+    },
+    "expected": {
+      "error": "invalid_target",
+      "ok": false
+    }
+  },
+  {
+    "name": "network_adapter_delay_rate_duplicate_transform",
+    "input": {
+      "actions": [
+        {
+          "delay_nanos": 500,
+          "effect": "network.propagation_delay",
+          "phase": "resolve",
+          "target_kind": "network_segment"
+        },
+        {
+          "cause": "csma",
+          "delay_nanos": 100,
+          "effect": "network.access_delay",
+          "phase": "resolve",
+          "target_kind": "network_segment"
+        },
+        {
+          "draw": 17,
+          "effect": "network.jitter",
+          "maximum_nanos": 50,
+          "phase": "resolve",
+          "target_kind": "network_segment"
+        },
+        {
+          "effect": "network.negotiated_mode",
+          "in_training": false,
+          "lanes": 1,
+          "phase": "boundary",
+          "rate_bps": 10000000,
+          "target_kind": "network_interface"
+        },
+        {
+          "effect": "network.service_curve",
+          "elapsed_nanos": 150,
+          "phase": "queue",
+          "segments": [
+            {
+              "at_nanos": 0,
+              "rate_bps": 5000000
+            },
+            {
+              "at_nanos": 100,
+              "rate_bps": 2000000
+            }
+          ],
+          "target_kind": "network_queue"
+        },
+        {
+          "copies": 2,
+          "draw": 0,
+          "effect": "network.duplicate",
+          "gap_nanos": 25,
+          "phase": "deliver",
+          "probability_millionths": 1000000,
+          "target_kind": "network_segment"
+        },
+        {
+          "effect": "network.payload_transform",
+          "length_bytes": 2,
+          "mask": 255,
+          "mutation": "bit_flip",
+          "offset_bytes": 1,
+          "phase": "resolve",
+          "target_kind": "network_segment"
+        },
+        {
+          "drop_members": [
+            "node-c"
+          ],
+          "effect": "network.recipient_subset",
+          "phase": "deliver",
+          "target_kind": "network_segment"
+        }
+      ],
+      "mode": "network_adapter",
+      "now_ticks": 1000000,
+      "payload_hex": "deadbeef",
+      "recipients": [
+        "node-b",
+        "node-c"
+      ]
+    },
+    "expected": {
+      "defer_until_ticks": null,
+      "frame_effects": {
+        "additional_delay_ticks": 617000,
+        "drop": false,
+        "duplicate_gaps_ticks": [
+          25000,
+          50000
+        ],
+        "latency_delta_ticks": 0,
+        "serialization_rate_cap_bps": 2000000
+      },
+      "handled_effects": [
+        "network.propagation_delay",
+        "network.access_delay",
+        "network.jitter",
+        "network.negotiated_mode",
+        "network.service_curve",
+        "network.duplicate",
+        "network.payload_transform",
+        "network.recipient_subset"
+      ],
+      "link_faults": {
+        "added_latency_ticks": 500000,
+        "jitter_window_ticks": 50000,
+        "partitioned": false,
+        "reorder_window_ticks": 0
+      },
+      "next_bad_state": null,
+      "ok": true,
+      "selected_recipients": [
+        "node-b"
+      ],
+      "transformed_payload_hex": "de5241ef",
+      "typed_error": null
+    }
+  },
+  {
+    "name": "network_adapter_availability_firewall_mtu_drop",
+    "input": {
+      "actions": [
+        {
+          "effect": "network.availability",
+          "in_flight_policy": "drop",
+          "is_transmit": true,
+          "phase": "admit",
+          "state": "down",
+          "target_kind": "network_interface"
+        },
+        {
+          "action": "reject",
+          "effect": "network.firewall_disposition",
+          "phase": "admit",
+          "target_kind": "network_forwarder",
+          "typed_reject": "icmp-admin-prohibited"
+        },
+        {
+          "effect": "network.mtu",
+          "mtu_bytes": 4,
+          "oversize": "drop",
+          "phase": "admit",
+          "target_kind": "network_interface"
+        }
+      ],
+      "mode": "network_adapter",
+      "now_ticks": 2000000,
+      "payload_hex": "00112233445566778899",
+      "recipients": [
+        "node-b"
+      ]
+    },
+    "expected": {
+      "defer_until_ticks": null,
+      "frame_effects": {
+        "additional_delay_ticks": 0,
+        "drop": true,
+        "duplicate_gaps_ticks": [],
+        "latency_delta_ticks": 0,
+        "serialization_rate_cap_bps": null
+      },
+      "handled_effects": [
+        "network.availability",
+        "network.firewall_disposition",
+        "network.mtu"
+      ],
+      "link_faults": {
+        "added_latency_ticks": 0,
+        "jitter_window_ticks": 0,
+        "partitioned": true,
+        "reorder_window_ticks": 0
+      },
+      "next_bad_state": null,
+      "ok": true,
+      "selected_recipients": [
+        "node-b"
+      ],
+      "transformed_payload_hex": "00112233445566778899",
+      "typed_error": "icmp-admin-prohibited"
+    }
+  },
+  {
+    "name": "network_adapter_remaining_effects_coverage",
+    "input": {
+      "actions": [
+        {
+          "down_nanos": 100,
+          "effect": "network.flap",
+          "elapsed_nanos": 250,
+          "recovery_nanos": 100,
+          "training_nanos": 100
+        },
+        {
+          "effect": "network.profile_delta",
+          "latency_nanos": -10,
+          "rate_cap_bps": 4000000
+        },
+        {
+          "available_bits": 1024,
+          "burst_bits": 1024,
+          "effect": "network.token_bucket",
+          "rate_bps": 8000000
+        },
+        {
+          "capacity_bytes": 4096,
+          "capacity_frames": 16,
+          "effect": "network.queue_policy",
+          "occupied_bytes": 0,
+          "occupied_frames": 0,
+          "overflow": "tail_drop"
+        },
+        {
+          "draw": 0,
+          "effect": "network.frame_loss",
+          "probability_millionths": 0
+        },
+        {
+          "bad_loss": 0,
+          "bad_to_good": 0,
+          "effect": "network.burst_error_state",
+          "good_to_bad": 1000000,
+          "in_bad_state": false,
+          "loss_draw": 0,
+          "transition_draw": 0
+        },
+        {
+          "draw": 15,
+          "effect": "network.reorder",
+          "window_nanos": 40
+        },
+        {
+          "effect": "network.detected_frame_error",
+          "receiver_action": "retry",
+          "retry_attempts": 2,
+          "retry_delay_nanos": 20,
+          "retry_succeeds": true
+        },
+        {
+          "active": true,
+          "class": "bulk",
+          "effect": "network.pause_backpressure",
+          "pause_nanos": 500
+        },
+        {
+          "downtime_nanos": 100,
+          "effect": "network.forwarder_lifecycle",
+          "elapsed_nanos": 200
+        },
+        {
+          "effect": "network.forwarding_mutation",
+          "mutation": "wrong_port",
+          "recipient": "node-d"
+        },
+        {
+          "converged": true,
+          "effect": "network.route_transition",
+          "in_flight_policy": "preserve",
+          "new_route": "p2",
+          "old_route": "p1"
+        },
+        {
+          "effect": "network.control_plane_service",
+          "event_work_bits": 100,
+          "queue_bound": 8,
+          "queued_events": 0,
+          "rate_bps": 1000000000
+        },
+        {
+          "effect": "network.connection_state",
+          "flow_present": true,
+          "overflow": "drop_newest",
+          "table_bound": 32,
+          "table_size": 1
+        },
+        {
+          "backoff_nanos": 30,
+          "captured": false,
+          "collision": true,
+          "contenders": 2,
+          "duty_cycle_exceeded": false,
+          "effect": "network.shared_medium"
+        },
+        {
+          "bandwidth_hz": 20000000,
+          "carrier_hz": 2400000000,
+          "draw": 0,
+          "effect": "network.rf_channel",
+          "noise_power_fw": 1000,
+          "resolved_delay_nanos": 12,
+          "resolved_loss_millionths": 0,
+          "resolved_rate_bps": 3000000,
+          "tx_power_fw": 1000000
+        },
+        {
+          "associated": true,
+          "drop_unassociated": true,
+          "effect": "network.association",
+          "handoff_pending": false
+        },
+        {
+          "bias_nanos": 5,
+          "effect": "network.control_result_transform",
+          "kind": "bias"
+        },
+        {
+          "beam": "beam-a",
+          "effect": "network.contact",
+          "gateway": "gw-a",
+          "in_contact_window": true,
+          "range_delay_nanos": 100
+        },
+        {
+          "capacity_bundles": 16,
+          "capacity_bytes": 65536,
+          "effect": "network.custody_queue",
+          "expired": false,
+          "max_visited_hops": 8,
+          "occupied_bundles": 0,
+          "occupied_bytes": 0,
+          "visited_hops": 1
+        }
+      ],
+      "mode": "network_adapter",
+      "now_ticks": 3000000,
+      "payload_hex": "aabbccdd",
+      "recipients": [
+        "node-b",
+        "node-c"
+      ]
+    },
+    "expected": {
+      "defer_until_ticks": 3500000,
+      "frame_effects": {
+        "additional_delay_ticks": 347000,
+        "drop": false,
+        "duplicate_gaps_ticks": [],
+        "latency_delta_ticks": -5000,
+        "serialization_rate_cap_bps": 3000000
+      },
+      "handled_effects": [
+        "network.flap",
+        "network.profile_delta",
+        "network.token_bucket",
+        "network.queue_policy",
+        "network.frame_loss",
+        "network.burst_error_state",
+        "network.reorder",
+        "network.detected_frame_error",
+        "network.pause_backpressure",
+        "network.forwarder_lifecycle",
+        "network.forwarding_mutation",
+        "network.route_transition",
+        "network.control_plane_service",
+        "network.connection_state",
+        "network.shared_medium",
+        "network.rf_channel",
+        "network.association",
+        "network.control_result_transform",
+        "network.contact",
+        "network.custody_queue"
+      ],
+      "link_faults": {
+        "added_latency_ticks": 0,
+        "jitter_window_ticks": 0,
+        "partitioned": false,
+        "reorder_window_ticks": 40000
+      },
+      "next_bad_state": true,
+      "ok": true,
+      "selected_recipients": [
+        "node-d"
+      ],
+      "transformed_payload_hex": "aabbccdd",
+      "typed_error": null
+    }
+  },
+  {
+    "name": "network_adapter_rejects_storage_effect",
+    "input": {
+      "actions": [
+        {
+          "effect": "storage.availability",
+          "state": "offline"
+        }
+      ],
+      "mode": "network_adapter"
+    },
+    "expected": {
+      "error": "non_network_effect",
+      "ok": false
+    }
+  },
+  {
+    "name": "storage_adapter_block_read_composition",
+    "input": {
+      "actions": [
+        {
+          "effect": "storage.availability",
+          "phase": "admit",
+          "state": "degraded",
+          "target_kind": "block_device"
+        },
+        {
+          "effect": "storage.availability",
+          "phase": "admit",
+          "state": "read_only",
+          "target_kind": "block_device"
+        },
+        {
+          "effect": "storage.reported_capacity",
+          "length_bytes": 32768,
+          "phase": "produce",
+          "target_kind": "block_device"
+        },
+        {
+          "draw": 12,
+          "effect": "storage.latency",
+          "extra_nanos": 250,
+          "jitter_nanos": 50,
+          "operations": [
+            "storage_read"
+          ],
+          "phase": "resolve",
+          "target_kind": "block_device"
+        },
+        {
+          "bytes_per_second": 50000000,
+          "effect": "storage.service",
+          "phase": "queue",
+          "queue_depth": 16,
+          "target_kind": "block_device"
+        },
+        {
+          "effect": "storage.completion_reorder",
+          "phase": "deliver",
+          "selection": "canonical_last",
+          "target_kind": "block_device",
+          "window_nanos": 40
+        },
+        {
+          "copies": 2,
+          "effect": "storage.duplicate_completion",
+          "gap_nanos": 15,
+          "phase": "deliver",
+          "target_kind": "block_device"
+        },
+        {
+          "effect": "storage.read_transform",
+          "kind": "xor",
+          "mask_hex": "ff00",
+          "offset": 0,
+          "phase": "resolve",
+          "target_kind": "block_range"
+        },
+        {
+          "effect": "storage.media_range",
+          "length": 1024,
+          "operations": [
+            "read"
+          ],
+          "phase": "resolve",
+          "start": 0,
+          "state": "poisoned",
+          "target_kind": "block_range"
+        },
+        {
+          "effect": "storage.flash_state",
+          "endurance_cycles": 1000,
+          "erase_block_bytes": 4096,
+          "phase": "persist",
+          "program_page_bytes": 512,
+          "target_kind": "block_device"
+        }
+      ],
+      "block_op": "read",
+      "capacity_bytes": 65536,
+      "count": 512,
+      "mode": "storage_adapter",
+      "now_ticks": 1000000,
+      "offset": 0,
+      "request_id": 7
+    },
+    "expected": {
+      "block_directive": {
+        "additional_latency_nanos": 302,
+        "availability": "read_only",
+        "duplicate_completion_count": 2,
+        "error_result": null,
+        "flash_rule_count": 1,
+        "has_cache_policy": false,
+        "media_rule_count": 1,
+        "read_transform_count": 1,
+        "reported_capacity_bytes": 32768
+      },
+      "handled_effects": [
+        "storage.availability",
+        "storage.availability",
+        "storage.reported_capacity",
+        "storage.latency",
+        "storage.service",
+        "storage.completion_reorder",
+        "storage.duplicate_completion",
+        "storage.read_transform",
+        "storage.media_range",
+        "storage.flash_state"
+      ],
+      "ninep_directive": {
+        "kind": "normal"
+      },
+      "ok": true,
+      "retain_completion": false,
+      "retention_timeout_ticks": null,
+      "service_rule_count": 1
+    }
+  },
+  {
+    "name": "storage_adapter_write_persist_controller_array",
+    "input": {
+      "actions": [
+        {
+          "disposition": "lost",
+          "effect": "storage.write_disposition"
+        },
+        {
+          "delay_nanos": 100,
+          "effect": "storage.persistence_order",
+          "ordering_group": "wal-group",
+          "preserve_barriers": true
+        },
+        {
+          "capacity_bytes": 8192,
+          "effect": "storage.volatile_cache",
+          "power_loss_protected": false
+        },
+        {
+          "effect": "storage.volatile_cache_loss",
+          "loss_kind": "power_loss"
+        },
+        {
+          "effect": "storage.controller_lifecycle",
+          "failure_result": "busy",
+          "namespaces": [
+            "ns-0"
+          ],
+          "paths": [
+            "path-0"
+          ],
+          "recovery_nanos": 500
+        },
+        {
+          "effect": "storage.array_state",
+          "failure_result": "io_error",
+          "healthy_members": 1,
+          "rebuilding": false,
+          "required_quorum": 2
+        },
+        {
+          "draw": 0,
+          "effect": "storage.operation_failure",
+          "error_code": "io_error",
+          "operations": [
+            "storage_write"
+          ],
+          "probability_millionths": 0
+        },
+        {
+          "effect": "storage.stall_timeout",
+          "recovery_event": "disk-ready",
+          "stall_nanos": 1000,
+          "timeout_error": "timeout"
+        }
+      ],
+      "block_op": "write",
+      "capacity_bytes": 65536,
+      "count": 512,
+      "mode": "storage_adapter",
+      "now_ticks": 2000000,
+      "offset": 4096,
+      "request_id": 8
+    },
+    "expected": {
+      "block_directive": {
+        "additional_latency_nanos": 0,
+        "availability": "offline",
+        "duplicate_completion_count": 0,
+        "error_result": "io_error",
+        "flash_rule_count": 0,
+        "has_cache_policy": true,
+        "media_rule_count": 0,
+        "read_transform_count": 0,
+        "reported_capacity_bytes": 65536
+      },
+      "handled_effects": [
+        "storage.write_disposition",
+        "storage.persistence_order",
+        "storage.volatile_cache",
+        "storage.volatile_cache_loss",
+        "storage.controller_lifecycle",
+        "storage.array_state",
+        "storage.operation_failure",
+        "storage.stall_timeout"
+      ],
+      "ninep_directive": {
+        "kind": "normal"
+      },
+      "ok": true,
+      "retain_completion": true,
+      "retention_timeout_ticks": 3000000,
+      "service_rule_count": 0
+    }
+  },
+  {
+    "name": "storage_adapter_flush_stall_and_ninep",
+    "input": {
+      "actions": [
+        {
+          "effect": "storage.flush_disposition",
+          "kind": "stall",
+          "recovery_event": "flush-unblock",
+          "stall_nanos": 2000,
+          "timeout_error": "timeout"
+        },
+        {
+          "effect": "ninep.result",
+          "errno": 5,
+          "kind": "errno",
+          "operations": [
+            "storage_flush"
+          ]
+        },
+        {
+          "delay_nanos": 500,
+          "effect": "ninep.visibility",
+          "update_path": "/etc/config"
+        }
+      ],
+      "block_op": "flush",
+      "capacity_bytes": 65536,
+      "fault_operation": "storage_flush",
+      "mode": "storage_adapter",
+      "now_ticks": 3000000,
+      "request_id": 9
+    },
+    "expected": {
+      "block_directive": {
+        "additional_latency_nanos": 0,
+        "availability": "online",
+        "duplicate_completion_count": 0,
+        "error_result": null,
+        "flash_rule_count": 0,
+        "has_cache_policy": false,
+        "media_rule_count": 0,
+        "read_transform_count": 0,
+        "reported_capacity_bytes": 65536
+      },
+      "handled_effects": [
+        "storage.flush_disposition",
+        "ninep.result",
+        "ninep.visibility"
+      ],
+      "ninep_directive": {
+        "errno": 5,
+        "kind": "errno"
+      },
+      "ok": true,
+      "retain_completion": true,
+      "retention_timeout_ticks": 5000000,
+      "service_rule_count": 0
+    }
+  },
+  {
+    "name": "storage_adapter_rejects_node_effect",
+    "input": {
+      "actions": [
+        {
+          "effect": "node.lifecycle"
+        }
+      ],
+      "mode": "storage_adapter"
+    },
+    "expected": {
+      "error": "non_storage_effect",
+      "ok": false
+    }
+  },
+  {
+    "name": "storage_adapter_rejects_conflicting_volatile_cache",
+    "input": {
+      "actions": [
+        {
+          "capacity_bytes": 4096,
+          "effect": "storage.volatile_cache"
+        },
+        {
+          "capacity_bytes": 8192,
+          "effect": "storage.volatile_cache"
+        }
+      ],
+      "block_op": "write",
+      "mode": "storage_adapter"
+    },
+    "expected": {
+      "error": "policy_conflict",
+      "ok": false
+    }
+  },
+  {
+    "name": "fault_command_abi_encode_216b_header_256b_slot",
+    "input": {
+      "authorization_ceiling_icount": 60000,
+      "binding_hash_hex": "0202020202020202020202020202020202020202020202020202020202020202",
+      "command_flags": 1,
+      "command_kind": 20,
+      "command_sequence": 7,
+      "expected_precondition_hash_hex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "mode": "fault_command_abi",
+      "op": "encode_command",
+      "opportunity_hash_hex": "0303030303030303030303030303030303030303030303030303030303030303",
+      "payload_hex": "6372756369626c652d636d64",
+      "payload_offset": 0,
+      "payload_start": 0,
+      "phase": 2,
+      "reservation_end": 12,
+      "reservation_start": 0,
+      "target_icount": 50000,
+      "target_node_hash_hex": "0101010101010101010101010101010101010101010101010101010101010101"
+    },
+    "expected": {
+      "header_hex": "010003001400010002000000010000000700000000000000010101010101010101010101010101010101010101010101010101010101010150c300000000000060ea0000000000000202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030300000000000000000000000000000000000000000000000000000000000000006ca73bec383a2af17318e90ec77a20fdddd18f1a383600bc28a5e0de2db83fc700000000000000000c00000000000000",
+      "header_len": 216,
+      "ok": true,
+      "payload_hash_hex": "6ca73bec383a2af17318e90ec77a20fdddd18f1a383600bc28a5e0de2db83fc7",
+      "roundtrip_ok": true,
+      "slot_hex": "000000000000000000000000000000000c00000000000000010003001400010002000000010000000700000000000000010101010101010101010101010101010101010101010101010101010101010150c300000000000060ea0000000000000202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030300000000000000000000000000000000000000000000000000000000000000006ca73bec383a2af17318e90ec77a20fdddd18f1a383600bc28a5e0de2db83fc700000000000000000c0000000000000000000000000000000000000000000000",
+      "slot_len": 256
+    }
+  },
+  {
+    "name": "fault_command_abi_decode_command_bad_digest_rejected",
+    "input": {
+      "header_hex": "010003001400010002000000010000000700000000000000010101010101010101010101010101010101010101010101010101010101010150c300000000000060ea000000000000020202020202020202020202020202020202020202020202020202020202020203030303030303030303030303030303030303030303030303030303030303030000000000000000000000000000000000000000000000000000000000000000ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff00000000000000000c00000000000000",
+      "mode": "fault_command_abi",
+      "op": "decode_command",
+      "payload_region_hex": "6372756369626c652d636d64"
+    },
+    "expected": {
+      "error": "payload_digest",
+      "ok": false
+    }
+  },
+  {
+    "name": "fault_command_abi_encode_196b_result_256b_slot",
+    "input": {
+      "after_hash_hex": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "applied_icount": 50000,
+      "before_hash_hex": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "capability_version": 1,
+      "command_kind": 25,
+      "command_sequence": 7,
+      "emitted_tick": 2500000,
+      "evidence_hash_hex": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+      "mode": "fault_command_abi",
+      "observed_icount": 50000,
+      "op": "encode_result",
+      "payload_hex": "65766964656e6365",
+      "payload_start": 0,
+      "phase": 1,
+      "reservation_end": 8,
+      "reservation_start": 0,
+      "result_offset": 0,
+      "status": 1
+    },
+    "expected": {
+      "header_hex": "010003001900010001000000070000000000000050c300000000000050c3000000000000a0252600000000000100000001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccb26fcc302645d25e8327ec86f8ec1f0e4f989bfdeca51e17a314a5b29ba8f14600000000000000000800000000000000",
+      "header_len": 196,
+      "ok": true,
+      "result_payload_hash_hex": "b26fcc302645d25e8327ec86f8ec1f0e4f989bfdeca51e17a314a5b29ba8f146",
+      "roundtrip_ok": true,
+      "slot_hex": "000000000000000000000000000000000800000000000000010003001900010001000000070000000000000050c300000000000050c3000000000000a0252600000000000100000001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccb26fcc302645d25e8327ec86f8ec1f0e4f989bfdeca51e17a314a5b29ba8f14600000000000000000800000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+      "slot_len": 256
+    }
+  },
+  {
+    "name": "fault_command_abi_decode_result_non_applied_mutation_rejected",
+    "input": {
+      "header_hex": "010003001900030001000000070000000000000050c300000000000050c3000000000000a0252600000000000100000001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccaf1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f326200000000000000000000000000000000",
+      "mode": "fault_command_abi",
+      "op": "decode_result",
+      "payload_region_hex": ""
+    },
+    "expected": {
+      "error": "result_invariant",
+      "ok": false
+    }
+  },
+  {
+    "name": "fault_command_abi_capability_manifest_x86_64_and_aarch64",
+    "input": {
+      "mode": "fault_command_abi",
+      "op": "capability_manifest",
+      "rows": [
+        {
+          "capability_hash_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+          "command_kind": 20,
+          "phase_mask": 7,
+          "required_feature_bits": 4,
+          "scope": 2
+        },
+        {
+          "capability_hash_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+          "command_kind": 20,
+          "phase_mask": 7,
+          "required_feature_bits": 4,
+          "scope": 3
+        },
+        {
+          "capability_hash_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+          "command_kind": 25,
+          "phase_mask": 1,
+          "required_feature_bits": 1,
+          "scope": 1
+        }
+      ]
+    },
+    "expected": {
+      "manifest_digest_hex": "2f56e13e4d6768d86b546ab22faf8cfa8360533bc45fb0f87ded0238ef73b23b",
+      "ok": true,
+      "row_bytes": 60,
+      "row_count": 3
+    }
+  },
+  {
+    "name": "fault_command_abi_identity_hashes_x86_64",
+    "input": {
+      "architecture_tag": 2,
+      "cpu_model": "qemu64-x86_64-cpu",
+      "mode": "fault_command_abi",
+      "object_name": "node-x86-0",
+      "op": "identity_hashes"
+    },
+    "expected": {
+      "architecture": "x86_64",
+      "cpu_model_digest_hex": "320a26f7042bbc5e976435e72244f878e37e3b796a9627c5ad423edcc6cadb17",
+      "object_id_hash_hex": "0e2661793d901f0bce3070499c2270209f18cd713bd5467460502b7388001dfe",
+      "ok": true
+    }
+  },
+  {
+    "name": "fault_command_abi_identity_hashes_aarch64",
+    "input": {
+      "architecture_tag": 3,
+      "cpu_model": "cortex-a72-arm-cpu",
+      "mode": "fault_command_abi",
+      "object_name": "node-arm-0",
+      "op": "identity_hashes"
+    },
+    "expected": {
+      "architecture": "aarch64",
+      "cpu_model_digest_hex": "61f50bec37f28851b99ae6a3e8ff69b6355add72dfc5914f4a4a4104fb7247ac",
+      "object_id_hash_hex": "3911bdee63a10bc7522ed9a8a99b046c18cbc5dbeba1dea3a8d2fd81e36ff581",
+      "ok": true
+    }
+  },
+  {
+    "name": "fault_command_abi_decode_command_valid",
+    "input": {
+      "mode": "fault_command_abi",
+      "op": "decode_command",
+      "header_hex": "010003001400010002000000010000000700000000000000010101010101010101010101010101010101010101010101010101010101010150c300000000000060ea0000000000000202020202020202020202020202020202020202020202020202020202020202030303030303030303030303030303030303030303030303030303030303030300000000000000000000000000000000000000000000000000000000000000006ca73bec383a2af17318e90ec77a20fdddd18f1a383600bc28a5e0de2db83fc700000000000000000c00000000000000",
+      "payload_region_hex": "6372756369626c652d636d64"
+    },
+    "expected": {
+      "authorization_ceiling_icount": 60000,
+      "command_kind": 20,
+      "command_kind_name": "cpu_register_transform",
+      "command_sequence": 7,
+      "ok": true,
+      "payload_hash_hex": "6ca73bec383a2af17318e90ec77a20fdddd18f1a383600bc28a5e0de2db83fc7",
+      "payload_hex": "6372756369626c652d636d64",
+      "phase": 2,
+      "target_icount": 50000
+    }
+  },
+  {
+    "name": "fault_command_abi_decode_result_valid",
+    "input": {
+      "mode": "fault_command_abi",
+      "op": "decode_result",
+      "header_hex": "010003001900010001000000070000000000000050c300000000000050c3000000000000a0252600000000000100000001000000aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccb26fcc302645d25e8327ec86f8ec1f0e4f989bfdeca51e17a314a5b29ba8f14600000000000000000800000000000000",
+      "payload_region_hex": "65766964656e6365"
+    },
+    "expected": {
+      "applied_icount": 50000,
+      "command_kind": 25,
+      "command_sequence": 7,
+      "emitted_tick": 2500000,
+      "observed_icount": 50000,
+      "ok": true,
+      "payload_hex": "65766964656e6365",
+      "phase": 1,
+      "result_payload_hash_hex": "b26fcc302645d25e8327ec86f8ec1f0e4f989bfdeca51e17a314a5b29ba8f146",
+      "status": 1,
+      "status_name": "applied"
+    }
+  }
+]

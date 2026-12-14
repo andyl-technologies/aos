@@ -540,4 +540,6 @@ pub struct SingleScheduler {
     pub(super) lock_held: bool,
     pub(super) last_advance: Option<NodeAdvance>,
     pub(super) last_topology_recompute: bool,
+    pub(super) formal_sink: crate::formal_trace::FormalSinkSlot,
+    pub(super) guest_tape_slot: crate::guest_tape::GuestTapeSlot,
 }

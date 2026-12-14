@@ -455,6 +455,33 @@ impl PlannerCandidateRanking {
         other.selection_cmp(self)
     }
 
+    /// Projects this validated PUCT candidate into a [`crate::GuidedBranchCandidate`]
+    /// enriched with optional formal-oracle guidance and semantic coverage state.
+    #[must_use]
+    pub fn to_guided_candidate(
+        &self,
+        oracle_guidance: Option<&crate::OracleGuidance>,
+        tracker: &crate::SemanticCoverageTracker,
+        explicit_seed_id: Option<String>,
+    ) -> crate::GuidedBranchCandidate {
+        let (prior_abstract_visits, is_novel_semantic_transition) = match oracle_guidance {
+            Some(guidance) => (
+                tracker.state_visits(&guidance.abstract_state_key),
+                tracker.is_novel_transition(guidance),
+            ),
+            None => (0, false),
+        };
+        crate::GuidedBranchCandidate {
+            configuration_id: ConfigurationId::from_hash(self.guidance.edge().as_hash()),
+            branch_label: guided_candidate_label(&self.guidance),
+            puct: self.score,
+            guidance: oracle_guidance.cloned(),
+            prior_abstract_visits,
+            is_novel_semantic_transition,
+            explicit_seed_id,
+        }
+    }
+
     pub(super) fn selection_cmp(&self, other: &Self) -> Ordering {
         compare_puct_selection_basis(
             self.score,
@@ -465,6 +492,15 @@ impl PlannerCandidateRanking {
             other.guidance.position(),
         )
     }
+}
+
+pub(super) fn guided_candidate_label(guidance: &crate::PlannerCandidateGuidance) -> String {
+    format!(
+        "{}:{}:{}",
+        guidance.position().branch_point(),
+        guidance.position().source(),
+        guidance.ordinal(),
+    )
 }
 
 pub(crate) fn compare_puct_selection_basis(

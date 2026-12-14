@@ -232,6 +232,12 @@ fn plan_backend_selection_unconditional_with_discovery(
         if daemon.is_empty() {
             return Err(usage_error("--daemon must not be empty"));
         }
+        match &cli.command {
+            Commands::Run(args) => args.formal_oracle.reject_for_remote_daemon("run")?,
+            Commands::Debug(args) => args.formal_oracle.reject_for_remote_daemon("debug")?,
+            Commands::Replay(args) => args.formal_oracle.reject_for_remote_daemon("replay")?,
+            _ => {}
+        }
         let daemon_security = daemon_mutual_tls_paths(cli)?;
         if daemon_security.is_some() && cli.trusted_unauthenticated_daemon {
             return Err(usage_error(

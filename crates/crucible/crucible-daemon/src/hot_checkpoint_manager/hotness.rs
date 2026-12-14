@@ -17,6 +17,7 @@ pub struct HotCheckpointHotnessSignals {
     pub(super) descriptor_pressure: u64,
     pub(super) restore_or_replay_cost_paid_elsewhere: u64,
     pub(super) pinned: bool,
+    pub(super) anchor_priority: u32,
 }
 
 impl HotCheckpointHotnessSignals {
@@ -32,6 +33,7 @@ impl HotCheckpointHotnessSignals {
             descriptor_pressure: 0,
             restore_or_replay_cost_paid_elsewhere: 0,
             pinned: false,
+            anchor_priority: 0,
         }
     }
 
@@ -144,6 +146,24 @@ impl HotCheckpointHotnessSignals {
     pub const fn with_pin(mut self, pinned: bool) -> Self {
         self.pinned = pinned;
         self
+    }
+
+    /// Sets the optional formal-guidance hot-fork anchor retention priority
+    /// tiebreaker (`0` by default).
+    ///
+    /// When `0` on all sources, eviction behavior is unchanged. Under bounded
+    /// pool capacity pressure, higher `anchor_priority` anchors are retained
+    /// ahead of equal-score lower-priority idle anchors.
+    #[must_use]
+    pub const fn with_anchor_priority(mut self, anchor_priority: u32) -> Self {
+        self.anchor_priority = anchor_priority;
+        self
+    }
+
+    /// Returns the optional formal-guidance anchor retention priority (`0` by default).
+    #[must_use]
+    pub const fn anchor_priority(self) -> u32 {
+        self.anchor_priority
     }
 
     /// Returns the complete signed operational score.

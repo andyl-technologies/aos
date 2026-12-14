@@ -4,6 +4,7 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase9.boundedRamPagingVm",
   testing ? import ../../lib/testing {inherit pkgs lib;},
 }: let
@@ -110,6 +111,8 @@
     export CRUCIBLE_BOUNDED_RAM_STORAGE=/tmp/attempts/run
     export CRUCIBLE_BOUNDED_RAM_RUN_STATE=/tmp/run-state
     export CRUCIBLE_BOUNDED_RAM_PAGE_STORE=/tmp/ram-page-store
+    export CRUCIBLE_BOUNDED_RAM_FORMAL_TRACE=/tmp/live-ram-paging.ndjson
+    export CRUCIBLE_BOUNDED_RAM_GUEST_TAPE=/tmp/live-ram-paging.guest-tape.v1.json
     export CRUCIBLE_BOUNDED_RAM_UID=65534
     export CRUCIBLE_BOUNDED_RAM_GID=65534
 
@@ -169,6 +172,178 @@
       require_case_marker "$case_name" "$evidence"
     done
 
+    # verify-formal-ram-paging: validate the live 2-node bounded-RAM-paging
+    # NDJSON trace against the proven Lean 4 `ram-paging` oracle (plus
+    # fail-closed negative controls for unbacked eviction, eviction while
+    # running, and shared MemoryBudget permit overshoot).
+    ${pkgs.python3}/bin/python3 - \
+      /tmp/live-ram-paging.ndjson \
+      ${crucibleModel}/bin/crucible-model <<'PY'
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    trace_path = Path(sys.argv[1])
+    model_bin = sys.argv[2]
+
+    def run_check_trace(ndjson_text):
+        return subprocess.run(
+            [model_bin, "check-trace", "ram-paging"],
+            input=ndjson_text,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    def encode_ndjson(events):
+        return "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+
+    # 1. Positive trace captured directly from the live 2-node paged QEMU run.
+    live_ndjson = trace_path.read_text()
+    live_events = [json.loads(line) for line in live_ndjson.splitlines() if line.strip()]
+    kinds = {ev.get("kind") for ev in live_events}
+    assert "ram_paging_pass" in kinds, f"missing ram_paging_pass in live trace: {kinds}"
+    assert "memory_budget_delta" in kinds, f"missing memory_budget_delta in live trace: {kinds}"
+
+    pos_proc = run_check_trace(live_ndjson)
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+
+    # 2. Fail-closed negative controls mutated directly from the live trace.
+    first_pass_idx = next(
+        idx for idx, ev in enumerate(live_events) if ev.get("kind") == "ram_paging_pass"
+    )
+    first_budget_idx = next(
+        idx for idx, ev in enumerate(live_events) if ev.get("kind") == "memory_budget_delta"
+    )
+
+    unbacked_eviction = [dict(ev) for ev in live_events]
+    unbacked_eviction[first_pass_idx]["backing_written"] = False
+    unbacked_eviction[first_pass_idx]["evicted_pages"] = max(
+        1, unbacked_eviction[first_pass_idx].get("evicted_pages", 0)
+    )
+    unbacked_proc = run_check_trace(encode_ndjson(unbacked_eviction))
+    assert unbacked_proc.returncode != 0, "unbacked eviction must fail closed"
+    assert json.loads(unbacked_proc.stdout)["ok"] is False
+
+    running_eviction = [dict(ev) for ev in live_events]
+    running_eviction[first_pass_idx]["paused"] = False
+    running_eviction[first_pass_idx]["evicted_pages"] = max(
+        1, running_eviction[first_pass_idx].get("evicted_pages", 0)
+    )
+    running_proc = run_check_trace(encode_ndjson(running_eviction))
+    assert running_proc.returncode != 0, "eviction while running must fail closed"
+    assert json.loads(running_proc.stdout)["ok"] is False
+
+    permit_overshoot = [dict(ev) for ev in live_events]
+    permit_overshoot[first_budget_idx]["used_permits"] = (
+        permit_overshoot[first_budget_idx]["max_permits"] + 1
+    )
+    overshoot_proc = run_check_trace(encode_ndjson(permit_overshoot))
+    assert overshoot_proc.returncode != 0, "permit overshoot must fail closed"
+    assert json.loads(overshoot_proc.stdout)["ok"] is False
+    PY
+
+    # verify-formal-diff-run: validate the live Rust-computed crucible.guest-tape.v1
+    # tape captured directly from GuestTapeRecorder on the live 2-node QEMU run
+    # via `crucible-model diff-run --verify-every-quantum --bisect` (0-byte
+    # Rust-vs-Lean differential check + fail-closed mutated negative controls).
+    ${pkgs.python3}/bin/python3 - \
+      /tmp/live-ram-paging.guest-tape.v1.json \
+      ${crucibleModel}/bin/crucible-model <<'PY'
+    import copy
+    import json
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    live_tape_path = Path(sys.argv[1])
+    model_bin = sys.argv[2]
+
+    live_tape = json.loads(live_tape_path.read_text())
+    assert live_tape.get("schema") == "crucible.guest-tape.v1", live_tape.get("schema")
+    steps = live_tape.get("steps", [])
+    assert len(steps) >= 2, f"expected >= 2 live QEMU quanta on tape, got {len(steps)}"
+    for step in steps:
+        ckpt = step.get("expected_checkpoint")
+        assert ckpt is not None, f"missing Rust-computed expected_checkpoint on step {step}"
+        assert ckpt.get("offset_prefix_hex"), ckpt
+        assert ckpt.get("entry_prefix_digest_hex"), ckpt
+        assert ckpt.get("causal_prefix_digest_hex"), ckpt
+    assert live_tape.get("expected_final"), "missing Rust-computed expected_final"
+
+    def flip_last_hex_nibble(digest_hex):
+        replacement = "0" if digest_hex[-1] != "0" else "1"
+        return digest_hex[:-1] + replacement
+
+    def run_diff(flags, tape_path):
+        return subprocess.run(
+            [model_bin, "diff-run", *flags, str(tape_path)],
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    # 1. Positive 0-byte Rust-vs-Lean differential verification across every live quantum.
+    pos_proc = run_diff(["--verify-every-quantum", "--bisect"], live_tape_path)
+    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+    pos_verdict = json.loads(pos_proc.stdout)
+    assert pos_verdict["ok"] is True, pos_verdict
+    assert pos_verdict["checkpoints_verified"] == len(steps) + 1, pos_verdict
+
+    # 2. Fail-closed negative control: corrupt 1 nibble of a live Rust digest and bisect.
+    target_idx = min(1, len(steps) - 1)
+    corrupted_digest_tape = copy.deepcopy(live_tape)
+    corrupted_digest_tape["steps"][target_idx]["expected_checkpoint"][
+        "offset_prefix_hex"
+    ] = flip_last_hex_nibble(
+        corrupted_digest_tape["steps"][target_idx]["expected_checkpoint"][
+            "offset_prefix_hex"
+        ]
+    )
+    bad_digest_path = Path("/tmp/bounded-ram-paging-bad-digest.guest-tape.v1.json")
+    bad_digest_path.write_text(json.dumps(corrupted_digest_tape, indent=2) + "\n")
+    bad_digest_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_digest_path)
+    assert bad_digest_proc.returncode == 1, (
+        bad_digest_proc.returncode,
+        bad_digest_proc.stdout,
+        bad_digest_proc.stderr,
+    )
+    bad_digest_verdict = json.loads(bad_digest_proc.stdout)
+    assert bad_digest_verdict["ok"] is False, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["bisected"] is True, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["quantum_index"] == target_idx, bad_digest_verdict
+    assert bad_digest_verdict["divergence"]["field"] == "offset_prefix_hex", bad_digest_verdict
+
+    # 3. Fail-closed negative control: append unknown EventKind to a copy of the live tape.
+    unknown_event_tape = copy.deepcopy(live_tape)
+    node_id = unknown_event_tape["header"]["nodes"][0]["node_id"]
+    unknown_event_tape["steps"][-1]["events"].append(
+        {
+            "kind": "ram_paging_unknown_event_kind",
+            "class": "causal",
+            "node": node_id,
+            "virtual_time": unknown_event_tape["steps"][-1]["reached_icount"] * 50,
+            "body_kind": "diagnostic",
+            "detail": "negative-control",
+        }
+    )
+    bad_event_path = Path("/tmp/bounded-ram-paging-bad-event.guest-tape.v1.json")
+    bad_event_path.write_text(json.dumps(unknown_event_tape, indent=2) + "\n")
+    bad_event_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_event_path)
+    assert bad_event_proc.returncode == 1, (
+        bad_event_proc.returncode,
+        bad_event_proc.stdout,
+        bad_event_proc.stderr,
+    )
+    bad_event_verdict = json.loads(bad_event_proc.stdout)
+    assert bad_event_verdict["ok"] is False, bad_event_verdict
+    assert bad_event_verdict["divergence"]["subsystem"] == "event_catalog", bad_event_verdict
+    assert bad_event_verdict["divergence"]["field"] == "event_kind", bad_event_verdict
+    PY
+
     printf '%s\n' \
       'PASS' \
       'gate=gate:bounded-ram-paging' \
@@ -176,6 +351,10 @@
       'bounded_ram_eviction_and_restore_exercised=true' \
       'bounded_ram_store_dedup_verified=true' \
       'bounded_ram_bit_identical_to_unpaged=true' \
+      'formal_ram_paging_trace_verified=true' \
+      'formal_ram_paging_negative_controls_failed_closed=true' \
+      'formal_diff_run_verified=true' \
+      'formal_diff_run_negative_controls_failed_closed=true' \
       'check=${attrPath}' \
       > ${resultPath}
     cat ${resultPath}
@@ -189,6 +368,7 @@ in
     headlessVcpuCount = 4;
     extraWritableMiB = 4096;
     rootfsDeps = [
+      crucibleModel
       flight
       guest
       pkgs.qemu-crucible
@@ -198,6 +378,7 @@ in
       pkgs.coreutils
       pkgs.util-linux
       pkgs.grep
+      pkgs.python3
     ];
     testScript = runtimeScript;
   }

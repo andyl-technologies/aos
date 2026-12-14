@@ -88,6 +88,7 @@ impl PackedBlobBackend {
         self.validate_root_packs(&root)?;
         let before = self.accounting_for(&root)?;
         let index_digest = root_digest(&root, self.configuration);
+        self.emit_compaction_observation("staging", root.generation, true);
         Ok(new_repack_plan(
             self.configuration,
             root.instance,
@@ -188,7 +189,9 @@ impl PackedBlobBackend {
             next_file_generation,
             candidates.iter().flat_map(PackCandidate::entries_with_pack),
         )?;
+        self.emit_compaction_observation("pages_synced", next.generation, true);
         self.publish_root_reconciled(&next)?;
+        self.emit_compaction_observation("swapped", next.generation, true);
         cleanup_stale_page_files(&self.admin, next.btree_file_generation)?;
 
         let retained = self.pack_ids_for(&next)?;

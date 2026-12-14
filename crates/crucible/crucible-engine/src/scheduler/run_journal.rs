@@ -20,6 +20,7 @@ use std::sync::Arc;
 
 use crucible_store::content_store::ContentId;
 
+use crate::formal_trace::{FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel};
 use crate::scheduler::SchedulerEventLogEntry;
 use crate::scheduler::event_codec::{
     scheduler_event_log_empty_prefix, scheduler_event_log_prefix_after_append,
@@ -160,6 +161,7 @@ pub struct RunJournal {
     sealed_segments: Arc<Vec<RunJournalSegmentRef>>,
     open_tail: crate::chunked_vec::ChunkedVec<SchedulerEventLogEntry, 64>,
     open_tail_encoded_bytes: usize,
+    formal_sink: FormalSinkSlot,
 }
 
 // Canonical `SegmentWire` framing overhead for a 1-entry segment excluding the
@@ -235,7 +237,21 @@ impl RunJournal {
             sealed_segments: Arc::new(Vec::new()),
             open_tail: crate::chunked_vec::ChunkedVec::new(),
             open_tail_encoded_bytes: 0,
+            formal_sink: FormalSinkSlot::none(),
         }
+    }
+
+    /// Attaches an observational [`FormalEventSink`] to this journal.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.formal_sink.set(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the observational [`FormalEventSink`] attached to
+    /// this journal.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
     }
 
     /// Creates an offset-resumed journal starting at `offset` (used when
@@ -259,6 +275,7 @@ impl RunJournal {
             sealed_segments: Arc::new(Vec::new()),
             open_tail: crate::chunked_vec::ChunkedVec::new(),
             open_tail_encoded_bytes: 0,
+            formal_sink: FormalSinkSlot::none(),
         }
     }
 
@@ -368,6 +385,7 @@ impl RunJournal {
             sealed_segments: Arc::new(position.sealed_segments),
             open_tail: crate::chunked_vec::ChunkedVec::from_vec(position.open_tail),
             open_tail_encoded_bytes,
+            formal_sink: FormalSinkSlot::none(),
         })
     }
 
@@ -453,7 +471,7 @@ impl RunJournal {
                 probe.push(entry.clone());
                 let exact_size = encode_segment(&probe)?.len();
                 if exact_size > self.seal_target_bytes {
-                    let sealed = self.seal_open_tail_inner()?;
+                    let sealed = self.seal_open_tail_inner("size_threshold")?;
                     newly_sealed.push(sealed);
                 } else {
                     self.open_tail_encoded_bytes = exact_size;
@@ -545,10 +563,13 @@ impl RunJournal {
         if self.open_tail.is_empty() {
             return Ok(None);
         }
-        self.seal_open_tail_inner().map(Some)
+        self.seal_open_tail_inner("modeled_stop").map(Some)
     }
 
-    fn seal_open_tail_inner(&mut self) -> Result<RunJournalSegmentRef, RunJournalError> {
+    fn seal_open_tail_inner(
+        &mut self,
+        stop_reason: &str,
+    ) -> Result<RunJournalSegmentRef, RunJournalError> {
         if self.sealed_segments.len() >= MAX_RUN_JOURNAL_SEALED_SEGMENTS {
             return Err(RunJournalError::SegmentManifestLimitExceeded {
                 maximum: MAX_RUN_JOURNAL_SEALED_SEGMENTS,
@@ -576,8 +597,16 @@ impl RunJournal {
             seg_ref.encoded_bytes,
         );
         Arc::make_mut(&mut self.sealed_segments).push(seg_ref);
+        let segment_index = self.sealed_segments.len().saturating_sub(1) as u64;
         self.open_tail.clear();
         self.open_tail_encoded_bytes = 0;
+        self.formal_sink.emit(TraceChannel::SCHEDULER, || {
+            FormalTraceEvent::SchedulerRunJournalSealed {
+                segment_index,
+                byte_len: seg_ref.encoded_bytes,
+                stop_reason: stop_reason.to_owned(),
+            }
+        });
         Ok(seg_ref)
     }
 

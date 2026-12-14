@@ -13,6 +13,10 @@
 //! of `MaterializedState`, [`device_subnode`] holds the L1 I/O devices as
 //! scheduling sub-nodes that drive the scheduler horizon and RESOLVE delivery,
 //! [`example_corpus`] owns the built-in worked-example scenario corpus,
+//! [`formal_trace`] owns pure formal-trace channels, capability negotiation,
+//! and zero-perturbation observer sinks,
+//! [`guest_tape`] owns pure, panic-isolated `crucible.guest-tape.v1`
+//! recording for differential formal verification,
 //! [`node_time`] owns backend-counter to scheduler-time rebasing,
 //! [`backend`] owns the VM backend boundary, [`event_catalog`] owns the versioned
 //! event-kind catalog, [`scheduler`] owns the quantum-loop boundary, [`trigger`]
@@ -33,6 +37,8 @@ pub mod device_subnode;
 pub mod event_catalog;
 pub mod exact_checkpoint;
 pub mod example_corpus;
+pub mod formal_trace;
+pub mod guest_tape;
 mod local_backend;
 pub mod model;
 pub mod node_contract;
@@ -96,6 +102,20 @@ pub use example_corpus::{
     verify_example_scenario_runs, verify_happy_path_default_runs,
     verify_partition_recovery_default_runs,
 };
+pub use formal_trace::{
+    AbstractDedupMode, AdversarialSeed, ChannelRequirement, DEFAULT_DISK_PAYLOAD_PREFIX_BYTES,
+    DEFAULT_NET_PAYLOAD_PREFIX_BYTES, FORMAL_ORACLE_SCHEMA_VERSION,
+    FULL_DEBUG_PAYLOAD_PREFIX_BYTES, ForkInterest, FormalEventSink, FormalOracleLineagePin,
+    FormalSinkSlot, FormalTraceCapabilityError, FormalTraceEvent, NoopFormalEventSink,
+    OracleEncoding, OracleGuidance, OracleHelloCapabilities, ParseTraceNameError, TraceChannel,
+    TraceChannelMask, TraceConfig, TraceProfile, VecFormalEventSink,
+};
+pub use guest_tape::{
+    GUEST_TAPE_SCHEMA_VERSION, GuestTape, GuestTapeEdgeInit, GuestTapeError, GuestTapeEventRecord,
+    GuestTapeExpectedCheckpoint, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNodeInit,
+    GuestTapePhysicalStop, GuestTapeRecorder, GuestTapeSink, GuestTapeSlot, GuestTapeStepRecord,
+    GuestTapeTxFrame, NoopGuestTapeSink, VecGuestTapeSink,
+};
 pub use local_backend::{SimBackend, SimBackendState};
 pub use model::FAILURE_TRIAGE_REPLAY_EVIDENCE_SCHEMA_VERSION;
 pub use model::{
@@ -152,18 +172,18 @@ pub use model::{
     GuidanceRarityTable, GuidanceScore, GuidanceSearchConfig, GuidanceSearchState, GuidanceSignal,
     GuidanceSignalComposition, GuidanceSignalInput, GuidanceSignalKind, GuidanceSignalWeight,
     Icount, InterestingScheduleWindow, InterestingScheduleWindowBasis, IoEventKind, IrqVector,
-    LinkDef, LinkId, LinkLossProbability, LocalDagStore, MAX_APP_RANDOM_SAMPLES_PER_DRAW,
-    MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS, MAX_FAILURE_TRIAGE_REPLAY_EVIDENCE_BYTES,
-    MAX_MINIMIZATION_CANDIDATE_WORK_BYTES, MAX_MINIMIZATION_CANDIDATES, MIN_LINK_LATENCY, MarkerId,
-    MaterializationPolicy, MaterializationTrigger, MaterializedSearchMutation,
-    MaterializedSearchPlan, MaterializedState, MemPlace, MemoryCmp, MemoryDagStore, MemoryWidth,
-    MinimizationAttempt, MinimizationConfig, MinimizationRun, NetworkLinkPendingFrame,
-    NetworkLinkRuntimeCursor, NodeBlobRef, NodeCounter, NodeId, NodeLifecycle, NodeTemplate,
-    NoveltyRarityGuidanceSignal, OverrideDecision, PROPERTY_QUANTIFIER_COUNT,
-    PROPERTY_SCHEMA_DOMAIN, PROPERTY_SCHEMA_VERSION, PartialOrderIndependenceProof,
-    PartialOrderReductionKey, PartialOrderReductionPolicy, PendingFrame, PinnedConfiguration,
-    PinnedScenario, Plan, Predicate, PreemptionBranchConfig, PreemptionBranchRun,
-    PreemptionDecision, PreemptionKind, Properties, Property, PropertyKind,
+    LeanWorkloadViolation, LinkDef, LinkId, LinkLossProbability, LocalDagStore,
+    MAX_APP_RANDOM_SAMPLES_PER_DRAW, MAX_AUTOMATIC_INTERESTING_WINDOW_DECISIONS,
+    MAX_FAILURE_TRIAGE_REPLAY_EVIDENCE_BYTES, MAX_MINIMIZATION_CANDIDATE_WORK_BYTES,
+    MAX_MINIMIZATION_CANDIDATES, MIN_LINK_LATENCY, MarkerId, MaterializationPolicy,
+    MaterializationTrigger, MaterializedSearchMutation, MaterializedSearchPlan, MaterializedState,
+    MemPlace, MemoryCmp, MemoryDagStore, MemoryWidth, MinimizationAttempt, MinimizationConfig,
+    MinimizationRun, NetworkLinkPendingFrame, NetworkLinkRuntimeCursor, NodeBlobRef, NodeCounter,
+    NodeId, NodeLifecycle, NodeTemplate, NoveltyRarityGuidanceSignal, OverrideDecision,
+    PROPERTY_QUANTIFIER_COUNT, PROPERTY_SCHEMA_DOMAIN, PROPERTY_SCHEMA_VERSION,
+    PartialOrderIndependenceProof, PartialOrderReductionKey, PartialOrderReductionPolicy,
+    PendingFrame, PinnedConfiguration, PinnedScenario, Plan, Predicate, PreemptionBranchConfig,
+    PreemptionBranchRun, PreemptionDecision, PreemptionKind, Properties, Property, PropertyKind,
     ReachabilityExpectation, ReachableDisposition, ReadyPoint, RegexProgram, ReplayOracleCheck,
     ReproductionArtifact, ReproductionEventLogArtifact, ReproductionEventLogReplay,
     ReproductionReplay, ResolvedFaultTarget, RngDecision, RngDrawAddress, RngStreamId,
@@ -198,8 +218,8 @@ pub use model::{
     WorldIoCoreConfig, WorldIoNode, WorldIoNodeKind, WorldLookaheadEdge, WorldNinePLatency,
     WorldNode, WorldNodeDef, WorldStaticTopology, WorldVmNodes, WorldWorkloadConfigTree,
     app_random_branch_decisions, bake, instantiate, lint_guidance_determinism_source,
-    materialize_search_plans, preemption_branch_choices, reduce, try_step,
-    validate_preemption_branch_schedule,
+    materialize_search_plans, order_drop_candidates_by_causal_relevance, preemption_branch_choices,
+    reduce, try_step, validate_preemption_branch_schedule,
 };
 pub use node_contract::{
     BarrierState, NodeCapabilities, NodeCheckpoint, NodeContractError, NodeStepOutcome,
@@ -525,6 +545,72 @@ pub mod test_support {
             SchedulerEvaluationBoundaryKind::Quantum,
         ));
         ConditionEventLogPrefix::from_scheduler_event_log_entries(entries)
+    }
+
+    /// Builds a scheduler event-log entry with explicit time, source, level, class, and payload.
+    #[must_use]
+    pub fn scheduler_event_log_entry_with_material_for_test(
+        sequence: u64,
+        at: crate::EventLogTime,
+        source: crate::EventSource,
+        level: crate::EventLevel,
+        class: SchedulerEventLogClass,
+        event_payload: EventPayload,
+        payload: SchedulerEventLogPayload,
+    ) -> SchedulerEventLogEntry {
+        crate::scheduler::scheduler_event_log_entry_with_material(
+            sequence,
+            at,
+            source,
+            level,
+            class,
+            event_payload,
+            payload,
+        )
+    }
+
+    /// Returns the canonical empty `EventLogOffset` rolling prefix hash.
+    #[must_use]
+    pub fn scheduler_event_log_empty_prefix_for_test() -> ContentHash {
+        crate::scheduler::scheduler_event_log_empty_prefix()
+    }
+
+    /// Computes the rolling `EventLogOffset` prefix hash after applying `offset`.
+    #[must_use]
+    pub fn scheduler_event_log_prefix_for_resume_for_test(
+        offset: crate::EventLogOffset,
+    ) -> ContentHash {
+        crate::scheduler::scheduler_event_log_prefix_for_resume(offset)
+    }
+
+    /// Decodes a `CRUCIBLE-ELOGSEG` v6 binary segment through the real Rust codec.
+    ///
+    /// # Errors
+    ///
+    /// Returns a canonical decode-error tag string when the segment fails
+    /// validation (invalid magic, unsupported version, unknown event kind,
+    /// class/catalog mismatch, truncation, or trailing bytes).
+    pub fn decode_scheduler_event_log_segment_for_test(
+        bytes: &[u8],
+    ) -> Result<
+        (
+            ContentHash,
+            Vec<(u64, String, SchedulerEventLogClass, ContentHash)>,
+        ),
+        String,
+    > {
+        crate::scheduler::decode_scheduler_event_log_segment_summary_for_test(bytes)
+    }
+
+    /// Computes proximity distance to satisfaction for `condition` using the real Rust evaluator.
+    pub fn condition_distance_to_satisfaction_for_test<O>(
+        pass: &mut crate::ConditionEvaluationPass<O>,
+        condition: &crate::Condition,
+    ) -> u128
+    where
+        O: crate::ConditionLeafOracle,
+    {
+        pass.distance_to_satisfaction(condition)
     }
 }
 
