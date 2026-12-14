@@ -265,8 +265,11 @@ pub struct SurfaceRegistry {
 
     /// REAPI v2 instance configuration.
     pub reapi_config: ReapiConfig,
-    /// Unified REAPI WAL/L1 catalog state.
+    /// Unified REAPI WAL/L1 catalog state backing the default REAPI v2 instance.
     pub reapi_state: ReapiCatalogState,
+    /// Per-disclosure-domain isolated REAPI v2 catalog states (`"private/<name>"`)
+    /// so multi-tenant sandboxes never share CAS or ActionCache entries across domains.
+    pub reapi_domain_states: BTreeMap<String, ReapiCatalogState>,
     /// Active REAPI ByteStream uploads keyed by `resource_name`.
     pub reapi_uploads: BTreeMap<String, ReapiUploadSession>,
     /// Authorization policy for the REAPI surface.
@@ -316,6 +319,7 @@ impl SurfaceRegistry {
             nix_policy: SurfaceExposurePolicy::default(),
             reapi_config: ReapiConfig::default(),
             reapi_state: ReapiCatalogState::default(),
+            reapi_domain_states: BTreeMap::new(),
             reapi_uploads: BTreeMap::new(),
             reapi_policy: SurfaceExposurePolicy::default(),
             oci_state: OciCatalogState::empty(),

@@ -12,9 +12,11 @@ use axum::http::{HeaderMap, HeaderName, Method, Response, StatusCode};
 use prost::Message as _;
 use serde_json::json;
 use terrane_authz::Verb;
+use terrane_format::domain::Domain;
 use terrane_surfaces::reapi::{
-    self, BlobDigest, Call as ReapiCall, Capabilities, Compressor, DigestAlg,
-    Request as ReapiRequest, Response as ReapiResponse, extract_action_result_outputs_bytes,
+    self, BlobDigest, Call as ReapiCall, Capabilities, CatalogState as ReapiCatalogState,
+    Compressor, DigestAlg, Request as ReapiRequest, Response as ReapiResponse,
+    extract_action_result_outputs_bytes,
 };
 use terrane_surfaces::reapi_proto::{
     BatchReadBlobsRequest, BatchReadBlobsResponse, BatchReadBlobsResponseEntry,
@@ -194,21 +196,54 @@ impl SurfaceRegistry {
         }
     }
 
+    fn resolve_reapi_instance(&self, instance_name: &str) -> Option<Option<String>> {
+        if instance_name.as_bytes() == self.reapi_config.instance_name.as_slice()
+            || instance_name == "public"
+        {
+            return Some(None);
+        }
+        if let Some(priv_name) = instance_name.strip_prefix("private/")
+            && Domain::private_from_str(priv_name).is_ok()
+        {
+            return Some(Some(instance_name.to_string()));
+        }
+        None
+    }
+
+    fn reapi_state_ref(&self, domain_key: Option<&str>) -> Option<&ReapiCatalogState> {
+        match domain_key {
+            None => Some(&self.reapi_state),
+            Some(dom) => self.reapi_domain_states.get(dom),
+        }
+    }
+
+    fn reapi_state_mut(&mut self, domain_key: Option<&str>) -> &mut ReapiCatalogState {
+        match domain_key {
+            None => &mut self.reapi_state,
+            Some(dom) => self.reapi_domain_states.entry(dom.to_string()).or_default(),
+        }
+    }
+
     fn handle_get_capabilities(&self, frame: &[u8]) -> Response<Body> {
         let Ok(req) = GetCapabilitiesRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid GetCapabilitiesRequest");
         };
-        if req.instance_name.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        if self.resolve_reapi_instance(&req.instance_name).is_none() {
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
         }
-        let caps = reapi::capabilities(&self.reapi_config);
+        let mut cfg = self.reapi_config.clone();
+        cfg.instance_name = req.instance_name.into_bytes();
+        let caps = reapi::capabilities(&cfg);
         let msg = ServerCapabilities::from_domain(&caps, REAPI_MAX_BATCH_BYTES);
         grpc_ok(&msg)
     }
 
-    fn handle_find_missing_blobs(&mut self, frame: &[u8]) -> Response<Body> {
+    fn handle_find_missing_blobs(&self, frame: &[u8]) -> Response<Body> {
         let Ok(req) = FindMissingBlobsRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid FindMissingBlobsRequest");
+        };
+        let Some(domain_key) = self.resolve_reapi_instance(&req.instance_name) else {
+            return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
         };
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
@@ -220,18 +255,21 @@ impl SurfaceRegistry {
             };
             digests.push(blob);
         }
+        let mut cfg = self.reapi_config.clone();
+        cfg.instance_name = req.instance_name.as_bytes().to_vec();
         let call = ReapiRequest {
             instance_name: req.instance_name.into_bytes(),
             call: ReapiCall::FindMissing(digests),
         };
-        let (resp, _) = reapi::serve(
-            &self.reapi_config,
-            &|_| None,
-            &|_| None,
-            0,
-            &call,
-            &self.reapi_state,
-        );
+        let empty_state;
+        let state = match self.reapi_state_ref(domain_key.as_deref()) {
+            Some(st) => st,
+            None => {
+                empty_state = ReapiCatalogState::default();
+                &empty_state
+            }
+        };
+        let (resp, _) = reapi::serve(&cfg, &|_| None, &|_| None, 0, &call, state);
         match resp {
             ReapiResponse::Missing(missing) => {
                 let msg = FindMissingBlobsResponse {
@@ -248,14 +286,17 @@ impl SurfaceRegistry {
         let Ok(req) = BatchReadBlobsRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid BatchReadBlobsRequest");
         };
-        if req.instance_name.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        let Some(domain_key) = self.resolve_reapi_instance(&req.instance_name) else {
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
-        }
+        };
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
         };
         let prefer_zstd = req.acceptable_compressors.contains(&COMPRESSOR_ZSTD);
-        let store = self.reapi_state.to_store();
+        let store = self
+            .reapi_state_ref(domain_key.as_deref())
+            .map(ReapiCatalogState::to_store)
+            .unwrap_or_default();
         let mut responses = Vec::with_capacity(req.digests.len());
         for proto_d in req.digests {
             let Some(blob) = proto_d.clone().into_blob(alg) else {
@@ -302,12 +343,14 @@ impl SurfaceRegistry {
         let Ok(req) = BatchUpdateBlobsRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid BatchUpdateBlobsRequest");
         };
-        if req.instance_name.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        let Some(domain_key) = self.resolve_reapi_instance(&req.instance_name) else {
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
-        }
+        };
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
         };
+        let max_pack = self.max_pack;
+        let max_pack_u64 = max_pack as u64;
         let mut responses = Vec::with_capacity(req.requests.len());
         for entry in req.requests {
             let proto_d = entry.digest.clone();
@@ -321,7 +364,6 @@ impl SurfaceRegistry {
                 });
                 continue;
             };
-            let max_pack_u64 = self.max_pack as u64;
             if blob_digest.size > max_pack_u64 {
                 responses.push(BatchUpdateBlobsResponseEntry {
                     digest: proto_d,
@@ -351,7 +393,7 @@ impl SurfaceRegistry {
                     let mut out = Vec::new();
                     if decoder.take(limit).read_to_end(&mut out).is_err()
                         || out.len() as u64 != blob_digest.size
-                        || out.len() > self.max_pack
+                        || out.len() > max_pack
                     {
                         responses.push(BatchUpdateBlobsResponseEntry {
                             digest: proto_d,
@@ -375,9 +417,10 @@ impl SurfaceRegistry {
                     continue;
                 }
             };
-            match reapi::write_blob(&self.reapi_state, &blob_digest, &raw) {
+            let state = self.reapi_state_mut(domain_key.as_deref());
+            match reapi::write_blob(state, &blob_digest, &raw) {
                 Ok(next_state) => {
-                    self.reapi_state = next_state;
+                    *state = next_state;
                     responses.push(BatchUpdateBlobsResponseEntry {
                         digest: proto_d,
                         status: Some(ProtoStatus::ok()),
@@ -401,17 +444,20 @@ impl SurfaceRegistry {
         let Ok(req) = GetActionResultRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid GetActionResultRequest");
         };
-        if req.instance_name.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        let Some(domain_key) = self.resolve_reapi_instance(&req.instance_name) else {
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
-        }
+        };
         let Some(alg) = digest_alg_from_proto(req.digest_function) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "unsupported digest_function");
         };
         let Some(action) = req.action_digest.and_then(|d| d.into_blob(alg)) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "missing or invalid action_digest");
         };
-        let store = self.reapi_state.to_store();
-        let raw = self.reapi_state.get_action_result_exact(
+        let Some(state) = self.reapi_state_ref(domain_key.as_deref()) else {
+            return grpc_error(GRPC_NOT_FOUND, "action result not found");
+        };
+        let store = state.to_store();
+        let raw = state.get_action_result_exact(
             &|raw_ar| extract_action_result_outputs_bytes(alg, raw_ar, &store),
             &action,
         );
@@ -425,9 +471,9 @@ impl SurfaceRegistry {
         let Ok(req) = UpdateActionResultRequest::decode(frame) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid UpdateActionResultRequest");
         };
-        if req.instance_name.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        let Some(domain_key) = self.resolve_reapi_instance(&req.instance_name) else {
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
-        }
+        };
         if !self.reapi_config.action_cache_update_enabled {
             return grpc_error(GRPC_PERMISSION_DENIED, "action cache updates are disabled");
         }
@@ -439,9 +485,10 @@ impl SurfaceRegistry {
         };
         let action_result = req.action_result.unwrap_or_default();
         let encoded_ar = action_result.encode_to_vec();
-        let store = self.reapi_state.to_store();
+        let state = self.reapi_state_mut(domain_key.as_deref());
+        let store = state.to_store();
         match reapi::update_action_result_checked(
-            &self.reapi_state,
+            state,
             &|raw_ar| {
                 extract_action_result_outputs_bytes(alg, raw_ar, &store).map(|direct_blobs| {
                     terrane_surfaces::reapi::ActionOutputs {
@@ -456,7 +503,7 @@ impl SurfaceRegistry {
             &encoded_ar,
         ) {
             Ok(next_state) => {
-                self.reapi_state = next_state;
+                *state = next_state;
                 grpc_ok(&action_result)
             }
             Err(err) => grpc_from_reapi_err(err),
@@ -472,16 +519,19 @@ impl SurfaceRegistry {
         else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid ByteStream resource_name");
         };
-        if instance.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        let Some(domain_key) = self.resolve_reapi_instance(&instance) else {
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
-        }
+        };
         let Ok(offset) = usize::try_from(req.read_offset) else {
             return grpc_error(GRPC_INVALID_ARGUMENT, "negative read_offset");
         };
         if req.read_limit < 0 {
             return grpc_error(GRPC_INVALID_ARGUMENT, "negative read_limit");
         }
-        let store = self.reapi_state.to_store();
+        let store = self
+            .reapi_state_ref(domain_key.as_deref())
+            .map(ReapiCatalogState::to_store)
+            .unwrap_or_default();
         let Some(raw) = reapi::read_blob(&store, &digest) else {
             return grpc_error(GRPC_NOT_FOUND, "blob not found");
         };
@@ -604,10 +654,10 @@ impl SurfaceRegistry {
             self.reapi_uploads.remove(&resource_name);
             return grpc_error(GRPC_INVALID_ARGUMENT, "invalid write resource_name");
         };
-        if instance.as_bytes() != self.reapi_config.instance_name.as_slice() {
+        let Some(domain_key) = self.resolve_reapi_instance(&instance) else {
             self.reapi_uploads.remove(&resource_name);
             return grpc_error(GRPC_NOT_FOUND, "unknown instance_name");
-        }
+        };
         let max_pack_u64 = self.max_pack as u64;
         if digest.size > max_pack_u64 {
             self.reapi_uploads.remove(&resource_name);
@@ -640,9 +690,14 @@ impl SurfaceRegistry {
         };
 
         let committed_size = i64::try_from(raw.len()).unwrap_or(i64::MAX);
-        match reapi::write_blob(&self.reapi_state, &digest, &raw) {
-            Ok(next_state) => {
-                self.reapi_state = next_state;
+        let write_result = {
+            let state = self.reapi_state_mut(domain_key.as_deref());
+            reapi::write_blob(state, &digest, &raw).map(|next_state| {
+                *state = next_state;
+            })
+        };
+        match write_result {
+            Ok(()) => {
                 if let Some(sess) = self.reapi_uploads.remove(&resource_name) {
                     *restored_upload_out = Some((resource_name, sess));
                 }
@@ -662,10 +717,10 @@ impl SurfaceRegistry {
                 complete: false,
             });
         }
-        let store = self.reapi_state.to_store();
         if let Some((instance, digest, _)) = parse_bytestream_write_resource(&req.resource_name)
-            && instance.as_bytes() == self.reapi_config.instance_name.as_slice()
-            && reapi::read_blob(&store, &digest).is_some()
+            && let Some(domain_key) = self.resolve_reapi_instance(&instance)
+            && let Some(state) = self.reapi_state_ref(domain_key.as_deref())
+            && reapi::read_blob(&state.to_store(), &digest).is_some()
         {
             return grpc_ok(&QueryWriteStatusResponse {
                 committed_size: i64::try_from(digest.size).unwrap_or(i64::MAX),

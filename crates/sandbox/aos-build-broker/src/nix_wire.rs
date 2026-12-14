@@ -695,8 +695,9 @@ pub trait StorePublisher: Send + Sync {
 
 /// Shared state bound immutably to one listening Nix worker Unix socket.
 pub struct NixWorkerState {
-    /// Mutable session view wrapped around the immutable scope envelope.
-    pub scope: RwLock<BuildScope>,
+    /// Mutable session view wrapped around the immutable scope envelope
+    /// (shareable with [`crate::reapi_grpc::ReapiGrpcState`]).
+    pub scope: Arc<RwLock<BuildScope>>,
     /// Base root tree used when planning ephemeral build children.
     pub base_image: String,
     /// Optional derivation ATerm store populated via `AddTextToStore` for `.drv`
@@ -729,12 +730,24 @@ impl NixWorkerState {
     #[must_use]
     pub fn new(scope: BuildScope, base_image: String, executor: Arc<dyn BuildExecutor>) -> Self {
         let permits = usize::try_from(scope.max_active_builds.max(1)).unwrap_or(1);
+        Self::new_shared(Arc::new(RwLock::new(scope)), permits, base_image, executor)
+    }
+
+    /// Creates a [`NixWorkerState`] sharing an `Arc<RwLock<BuildScope>>` with
+    /// another broker protocol surface (such as [`crate::reapi_grpc::ReapiGrpcState`]).
+    #[must_use]
+    pub fn new_shared(
+        scope: Arc<RwLock<BuildScope>>,
+        max_active_builds: usize,
+        base_image: String,
+        executor: Arc<dyn BuildExecutor>,
+    ) -> Self {
         Self {
-            scope: RwLock::new(scope),
+            scope,
             base_image,
             drv_store: RwLock::new(BTreeMap::new()),
             catalog_cache: RwLock::new(BTreeMap::new()),
-            build_semaphore: Semaphore::new(permits),
+            build_semaphore: Semaphore::new(max_active_builds.max(1)),
             executor,
             publisher: None,
             fetch_proxy: None,

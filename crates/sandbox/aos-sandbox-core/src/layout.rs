@@ -129,6 +129,9 @@ pub enum Runtime<'a> {
     /// Per-sandbox `aos-build-broker` Nix worker socket bind-mounted at
     /// `/run/host/build.sock` when `spec.nesting.build_broker` is enabled.
     BuildSocket,
+    /// Per-sandbox `aos-build-broker` REAPI v2 + RemoteAsset gRPC socket
+    /// bind-mounted at `/run/host/reapi.sock` when `spec.nesting.build_broker` is enabled.
+    ReapiSocket,
 }
 
 impl Runtime<'_> {
@@ -149,6 +152,7 @@ impl Runtime<'_> {
             Self::ResolvConf => "resolv.conf".to_string(),
             Self::ChildSocket => "child.sock".to_string(),
             Self::BuildSocket => "build.sock".to_string(),
+            Self::ReapiSocket => "reapi.sock".to_string(),
         }
     }
 

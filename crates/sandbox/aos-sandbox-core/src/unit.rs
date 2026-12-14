@@ -127,6 +127,10 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
             "--bind={}:/run/host/build.sock",
             Runtime::BuildSocket.path(host.id)
         ));
+        args.push(format!(
+            "--bind={}:/run/host/reapi.sock",
+            Runtime::ReapiSocket.path(host.id)
+        ));
     }
 
     for secret in &spec.secrets {
