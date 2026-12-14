@@ -166,8 +166,7 @@ fn production_hub_url() -> String {
 // Match the Nix profile's HTTPS origin grammar without accepting credentials,
 // paths, or query components as part of a deployment identity.
 fn require_https_origin(origin: &str) -> Result<()> {
-    let authority = origin
-        .strip_prefix("https://")
+    let authority = aos_core::net::strip_scheme_ascii_case(origin, "https")
         .context("release deployment origins require HTTPS")?;
     let (host, port) = authority
         .split_once(':')

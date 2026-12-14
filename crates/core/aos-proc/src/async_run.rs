@@ -46,11 +46,14 @@ impl AsyncProcessGroupGuard {
     pub fn spawn(command: &mut Command) -> Result<Self, ProcError> {
         command.process_group(0);
         command.kill_on_drop(true);
-        let program = command.as_std().get_program().to_string_lossy().into_owned();
-        let child = command.spawn().map_err(|source| ProcError::Spawn {
-            program,
-            source,
-        })?;
+        let program = command
+            .as_std()
+            .get_program()
+            .to_string_lossy()
+            .into_owned();
+        let child = command
+            .spawn()
+            .map_err(|source| ProcError::Spawn { program, source })?;
         Ok(Self::from_child(child))
     }
 
@@ -237,7 +240,39 @@ where
 /// [`CapturePolicy::Reject`], [`ProcError::Spawn`] if spawning fails, or
 /// [`ProcError::Io`] on pipe or wait failures.
 pub async fn run_bounded_async(
+    command: Command,
+    limits: &CommandLimits<'_>,
+) -> Result<CommandOutput, ProcError> {
+    let stdin = if limits.stdin.is_some() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    };
+    run_bounded_async_inner(command, stdin, limits.stdin, limits).await
+}
+
+/// Runs a Tokio [`Command`] in an isolated Unix process group with a caller-provided
+/// [`Stdio`] handle on stdin and live bounded stdout/stderr capture.
+///
+/// Unlike [`run_bounded_async`], this binds `stdin` directly (for example a
+/// large regular file opened without buffering it in memory) and ignores
+/// [`CommandLimits::stdin`].
+///
+/// # Errors
+///
+/// Returns the same errors as [`run_bounded_async`].
+pub async fn run_bounded_async_with_stdin(
+    command: Command,
+    stdin: Stdio,
+    limits: &CommandLimits<'_>,
+) -> Result<CommandOutput, ProcError> {
+    run_bounded_async_inner(command, stdin, None, limits).await
+}
+
+async fn run_bounded_async_inner(
     mut command: Command,
+    stdin: Stdio,
+    stdin_bytes: Option<&[u8]>,
     limits: &CommandLimits<'_>,
 ) -> Result<CommandOutput, ProcError> {
     if let Some(timeout) = limits.timeout
@@ -247,11 +282,7 @@ pub async fn run_bounded_async(
     }
 
     command
-        .stdin(if limits.stdin.is_some() {
-            Stdio::piped()
-        } else {
-            Stdio::null()
-        })
+        .stdin(stdin)
         .stdout(Stdio::piped())
         .stderr(if limits.inherit_stderr {
             Stdio::inherit()
@@ -262,7 +293,7 @@ pub async fn run_bounded_async(
     let mut guard = AsyncProcessGroupGuard::spawn(&mut command)?;
     let pgid = guard.id();
 
-    let stdin_pipe = if limits.stdin.is_some() {
+    let stdin_pipe = if stdin_bytes.is_some() {
         Some(
             guard
                 .take_stdin()
@@ -287,7 +318,7 @@ pub async fn run_bounded_async(
     let overflow_notify = Arc::new(Notify::new());
     let run_future = async {
         let write_stdin = async {
-            let (Some(mut pipe), Some(bytes)) = (stdin_pipe, limits.stdin) else {
+            let (Some(mut pipe), Some(bytes)) = (stdin_pipe, stdin_bytes) else {
                 return Ok::<(), ProcError>(());
             };
             match pipe.write_all(bytes).await {

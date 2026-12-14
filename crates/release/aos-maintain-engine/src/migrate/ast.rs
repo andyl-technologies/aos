@@ -138,7 +138,7 @@ pub(super) fn parse_nix_url_template(
     let Some(RawToken::Lit(first)) = tokens.first_mut() else {
         return Err("URL must begin with a fixed `https://` origin".to_string());
     };
-    let Some(after_scheme) = first.strip_prefix("https://") else {
+    let Some(after_scheme) = aos_core::net::strip_scheme_ascii_case(first, "https") else {
         return Err(
             "non-HTTPS source URL cannot be represented by mkUpstream (requires `https://`)"
                 .to_string(),

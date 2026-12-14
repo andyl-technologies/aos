@@ -107,7 +107,7 @@ pub(super) fn extract_references(items: Option<&Vec<Value>>) -> Vec<String> {
         for entry in list {
             if let Some(url) = entry.get("url").and_then(Value::as_str) {
                 let trimmed = url.trim();
-                if trimmed.starts_with("https://") && trimmed.len() <= 2048 {
+                if aos_core::net::has_scheme_ascii_case(trimmed, "https") && trimmed.len() <= 2048 {
                     refs.insert(trimmed.to_owned());
                     if refs.len() >= MAX_REFERENCES {
                         break;

@@ -95,7 +95,7 @@ impl PinnedTool {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        self.run_with_stdio(arguments, Stdio::null(), maximum_stdout_bytes)
+        self.run_with_stdio(arguments, None, maximum_stdout_bytes)
             .await
     }
 
@@ -116,37 +116,59 @@ impl PinnedTool {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let input = open_regular_nofollow(input)?;
-        self.run_with_stdio(arguments, Stdio::from(input), maximum_stdout_bytes)
+        let input_path = input.to_path_buf();
+        let input = tokio::task::spawn_blocking(move || open_regular_nofollow(&input_path))
+            .await
+            .context("joining exact-tool input open worker")??;
+        self.run_with_stdio(arguments, Some(Stdio::from(input)), maximum_stdout_bytes)
             .await
     }
 
     async fn run_with_stdio<I, S>(
         &self,
         arguments: I,
-        stdin: Stdio,
+        stdin: Option<Stdio>,
         maximum_stdout_bytes: u64,
     ) -> Result<ToolOutput>
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut stdout = tempfile::tempfile()?;
-        let mut stderr = tempfile::tempfile()?;
-        let status = self.execute(arguments, stdin, &stdout, &stderr).await?;
-        let stdout = read_captured_file(&mut stdout, maximum_stdout_bytes, "exact-tool stdout")?;
-        let stderr = read_captured_file(&mut stderr, MAX_DIAGNOSTIC_BYTES, "exact-tool stderr")?;
-        if !status.success() {
+        let command = self.base_command(arguments);
+        let max_stdout_bytes = usize::try_from(maximum_stdout_bytes).unwrap_or(usize::MAX);
+        let max_stderr_bytes = usize::try_from(MAX_DIAGNOSTIC_BYTES).unwrap_or(usize::MAX);
+        let limits = aos_proc::CommandLimits::new()
+            .timeout(self.timeout)
+            .max_stdout_bytes(max_stdout_bytes)
+            .max_stderr_bytes(max_stderr_bytes)
+            .reject_on_overflow();
+
+        let output = match stdin {
+            Some(stdio) => aos_proc::run_bounded_async_with_stdin(command, stdio, &limits).await,
+            None => aos_proc::run_bounded_async(command, &limits).await,
+        }
+        .map_err(|error| match error {
+            aos_proc::ProcError::Timeout { .. } => {
+                anyhow::anyhow!("exact tool {} timed out", self.executable.display())
+            }
+            aos_proc::ProcError::OutputLimitExceeded { stream, .. } => {
+                anyhow::anyhow!("exact-tool {stream} exceeds its byte limit")
+            }
+            other => anyhow::Error::new(other),
+        })?;
+
+        if !output.status.success() {
             bail!(
-                "exact tool {} failed with {status}: {}",
+                "exact tool {} failed with {}: {}",
                 self.executable.display(),
-                String::from_utf8_lossy(&stderr).trim()
+                output.status,
+                String::from_utf8_lossy(&output.stderr).trim()
             );
         }
         Ok(ToolOutput {
-            stdout,
-            stderr,
-            status,
+            stdout: output.stdout,
+            stderr: output.stderr,
+            status: output.status,
         })
     }
 
@@ -253,13 +275,7 @@ impl PinnedTool {
         }
     }
 
-    fn command<I, S>(
-        &self,
-        arguments: I,
-        stdin: Stdio,
-        stdout: &File,
-        stderr: &File,
-    ) -> Result<Command>
+    fn base_command<I, S>(&self, arguments: I) -> Command
     where
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
@@ -274,7 +290,23 @@ impl PinnedTool {
             .env("SOURCE_DATE_EPOCH", "0")
             .env("TZ", "UTC")
             .envs(&self.environment)
-            .kill_on_drop(true)
+            .kill_on_drop(true);
+        command
+    }
+
+    fn command<I, S>(
+        &self,
+        arguments: I,
+        stdin: Stdio,
+        stdout: &File,
+        stderr: &File,
+    ) -> Result<Command>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<OsStr>,
+    {
+        let mut command = self.base_command(arguments);
+        command
             .stdin(stdin)
             .stdout(Stdio::from(stdout.try_clone()?))
             .stderr(Stdio::from(stderr.try_clone()?));
