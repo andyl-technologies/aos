@@ -34,54 +34,20 @@
       phases = [
         {
           name = "convert";
-          script = ''
-            mkdir -p $out
-            zstd -d --no-progress \
-              ${rawImage}/${plan.rawDiskFilename} \
-              -o image.raw
-            # VHD defaults to CHS rounding, which would change GPT geometry.
-            qemu-img convert -f raw -O ${formatFlag} ${lib.optionalString (formatFlag == "vpc") "-o force_size=on"} \
-              image.raw \
-              $out/aos-${systemName}.${format}
-
-            filename="$IMAGE_FILENAME"
-            byte_size=$(stat -c %s "$out/$filename")
-            max_download_mib=${toString maxConvertedDownloadMiB}
-            if [ "$byte_size" -gt $(( max_download_mib * 1048576 )) ]; then
-              echo "$IMAGE_FORMAT image is $byte_size bytes and exceeds its $max_download_mib MiB download contract" >&2
-              exit 1
-            fi
-            sha256=$(sha256sum "$out/$filename" | cut -d ' ' -f1)
-            virtual_size=$(${buildPackages.qemu}/bin/qemu-img info --output=json "$out/$filename" \
-              | ${buildPackages.jq}/bin/jq -er '.["virtual-size"]')
-            expected_virtual_size=$(${buildPackages.jq}/bin/jq -er '.virtualSizeBytes' ${rawImage}/${plan.rawDeliveryFilename})
-            if [ "$virtual_size" -ne "$expected_virtual_size" ]; then
-              echo "converted image virtual size does not match the raw logical disk" >&2
-              exit 1
-            fi
-            ${buildPackages.jq}/bin/jq -S \
-              --arg format "$IMAGE_FORMAT" \
-              --arg filename "$filename" \
-              --arg mediaType "$IMAGE_MEDIA_TYPE" \
-              --arg sha256 "$sha256" \
-              --argjson byteSize "$byte_size" \
-              --argjson maxDownloadMiB "$max_download_mib" \
-              --argjson expectedVirtualSize "$expected_virtual_size" \
-              --argjson compatibleTargets "$IMAGE_TARGETS_JSON" \
-              '.format = $format
-               | .filename = $filename
-               | .schemaVersion = 2
-               | .mediaType = $mediaType
-               | .compression = "none"
-               | .byteSize = $byteSize
-               | .artifactBudgetsMiB.download = $maxDownloadMiB
-               | .sha256 = $sha256
-               | .compatibleTargets = $compatibleTargets
-               | .virtualSizeBytes = $expectedVirtualSize' \
-              ${rawImage}/${plan.rawDeliveryFilename} > $out/${convertedDeliveryFilename}
-            cp ${rawImage}/${plan.rawMetadataFilename} $out/${convertedMetadataFilename}
-
-          '';
+          script =
+            ''
+              RAW_IMAGE=${lib.escapeShellArg "${rawImage}"}
+              RAW_DISK_FILENAME=${lib.escapeShellArg plan.rawDiskFilename}
+              RAW_DELIVERY_FILENAME=${lib.escapeShellArg plan.rawDeliveryFilename}
+              RAW_METADATA_FILENAME=${lib.escapeShellArg plan.rawMetadataFilename}
+              CONVERTED_DELIVERY_FILENAME=${lib.escapeShellArg convertedDeliveryFilename}
+              CONVERTED_METADATA_FILENAME=${lib.escapeShellArg convertedMetadataFilename}
+              FORMAT_FLAG=${lib.escapeShellArg formatFlag}
+              MAX_DOWNLOAD_MIB=${lib.escapeShellArg (toString maxConvertedDownloadMiB)}
+              QEMU_IMG=${lib.escapeShellArg "${buildPackages.qemu}/bin/qemu-img"}
+              JQ=${lib.escapeShellArg "${buildPackages.jq}/bin/jq"}
+            ''
+            + builtins.readFile ./_convert-format.sh;
         }
       ];
       meta = {

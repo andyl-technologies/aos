@@ -1,9 +1,8 @@
-#!/usr/bin/env python3
 """Cargo workspace inheritance resolver.
 
 Port of nixpkgs's replace-workspace-values.py, adapted for AOS to use only
-the Python standard library — `tomllib` for reading, an inline TOML writer
-matching the one in fetch-cargo-vendor-util.py for writing.
+the Python standard library — `tomllib` for reading and the shared
+`toml_writer` module for writing.
 
 Implements the dependency-merging logic from
 https://doc.rust-lang.org/cargo/reference/workspaces.html#the-package-table —
@@ -14,23 +13,11 @@ inline it.
 Usage: replace-workspace-values.py <crate_manifest> <workspace_root_manifest>
 """
 
-import importlib.util
 import sys
 import tomllib
-from pathlib import Path
 from typing import Any
 
-# fetch-cargo-vendor-util.py lives alongside us but its hyphenated filename
-# can't be `import`-ed by name. Load it via spec_from_file_location to reuse
-# the TOML writer.
-_HERE = Path(__file__).resolve().parent
-_util_spec = importlib.util.spec_from_file_location(
-    "_fetch_cargo_vendor_util", _HERE / "fetch-cargo-vendor-util.py"
-)
-assert _util_spec is not None and _util_spec.loader is not None
-_util = importlib.util.module_from_spec(_util_spec)
-_util_spec.loader.exec_module(_util)
-toml_dump = _util.toml_dump
+from toml_writer import toml_dump
 
 
 def load_file(path: str) -> dict[str, Any]:

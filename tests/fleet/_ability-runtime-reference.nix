@@ -145,6 +145,8 @@ in {
       PYTHON = ${builtins.toJSON "${pkgs.python3}/bin/python3"}
       REFERENCE_BUNDLE = ${builtins.toJSON "${runtimeSystem.config.system.build.hostDeploymentBundle}"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_ability-runtime-reference.py
     + "\n";
 }

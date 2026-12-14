@@ -199,5 +199,9 @@ in {
       SFDISK = ${builtins.toJSON "${pkgs.util-linux}/sbin/sfdisk"}
       SYSTEMD_REPART = ${builtins.toJSON "${pkgs.systemd}/bin/systemd-repart"}
     ''
-    + builtins.readFile ./_provisioning-boot.py;
+    + builtins.readFile ./_provisioning_boot/_common.py
+    + "\n"
+    + builtins.readFile ./_provisioning_boot/_layouts.py
+    + "\n"
+    + builtins.readFile ./_provisioning_boot/_rejection.py;
 }

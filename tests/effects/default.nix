@@ -94,7 +94,7 @@ in
         ${pkgs.python3}/bin/python3 ${../services/native-flight-oracle.py} ${../fleet/native-reference-service-flights.py} ${../fleet/_native_reference_flights_common.py} ${../fleet/_native_service_oracle.py}
         ${pkgs.python3}/bin/python3 ${../fleet/native-filesystem-firewall-oracles-self-test.py} ${../fleet/native-filesystem-firewall-oracles.py}
         ${pkgs.python3}/bin/python3 ${../fleet/native-reference-filesystem-flights-self-test.py} ${../fleet/native-reference-filesystem-flights.py} ${../fleet/_native_reference_flights_common.py}
-        ${pkgs.python3}/bin/python3 ${../fleet/native-activation-evidence-self-test.py} ${../fleet/native-activation-evidence.py}
+        ${pkgs.python3}/bin/python3 ${../fleet/native-activation-evidence-self-test.py} ${../fleet/native-activation-evidence.py} ${../fleet/_native_activation_evidence_model.py}
         ${pkgs.python3}/bin/python3 ${../fleet/native-kubernetes-oracle-self-test.py} ${../fleet/native-kubernetes-oracle.py}
         ${pkgs.python3}/bin/python3 ${./native-document-transport-test.py} ${../fleet/native-document-transport.py} ${../fleet/native-activation-flight.py} ${pkgs.bash}/bin/bash ${pkgs.coreutils}/bin
         ${pkgs.python3}/bin/python3 ${./managed-paths-test.py} ${../../pkgs/system/_aos-host-policy/managed-paths.py}
@@ -104,7 +104,7 @@ in
         ${pkgs.python3}/bin/python3 ${./mount-transaction-storage-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-storage/mount-transaction-storage.sh.in}
         ${pkgs.python3}/bin/python3 ${./seal-transaction-storage-test.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-storage/seal-transaction-storage.sh.in}
         ${pkgs.python3}/bin/python3 ${./seed-profile-reconciliation.py} ${pkgs.bash}/bin/bash ${../../pkgs/boot/_aos-boot-preparations/aos-seed-profiles.sh} ${pkgs.coreutils}/bin ${pkgs.jq}/bin
-        ${pkgs.python3}/bin/python3 ${./network-handler-test.py} ${../../pkgs/system/_systemd-abilities/network-handler.py} ${pkgs.systemd}/lib/tmpfiles.d/systemd-resolve.conf
+        PYTHONPATH=${./network_handler} ${pkgs.python3}/bin/python3 ${./network-handler-test.py} ${../../pkgs/system/_systemd-abilities/network-handler.py} ${pkgs.systemd}/lib/tmpfiles.d/systemd-resolve.conf
         ${pkgs.python3}/bin/python3 ${../abilities/reference-nginx}/test-binding-handler.py
         ${pkgs.python3}/bin/python3 ${../abilities/native-handler-interception}/self-test.py ${../abilities/native-handler-interception}/native-handler-interception.py
         ${pkgs.python3}/bin/python3 ${../abilities/native-dependency-barrier}/self-test.py ${../abilities/native-dependency-barrier}/native-dependency-barrier.py

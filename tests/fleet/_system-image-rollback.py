@@ -7,6 +7,22 @@ import types
 
 runtime = target
 
+NATIVE_IMAGE_COMMON = types.ModuleType("_native_image_common")
+sys.modules[NATIVE_IMAGE_COMMON.__name__] = NATIVE_IMAGE_COMMON
+exec(
+    compile(NATIVE_IMAGE_COMMON_SRC, "_native_image_common.py", "exec"),
+    NATIVE_IMAGE_COMMON.__dict__,
+)
+NATIVE_IMAGE_CHECKS = types.ModuleType("_native_image_acceptance_checks")
+sys.modules[NATIVE_IMAGE_CHECKS.__name__] = NATIVE_IMAGE_CHECKS
+exec(
+    compile(
+        NATIVE_IMAGE_ACCEPTANCE_CHECKS_SRC,
+        "_native_image_acceptance_checks.py",
+        "exec",
+    ),
+    NATIVE_IMAGE_CHECKS.__dict__,
+)
 IMAGE_ACCEPTANCE = types.ModuleType("native_image_acceptance")
 IMAGE_ACCEPTANCE.__dict__.update(globals())
 exec(

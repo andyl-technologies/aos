@@ -57,6 +57,7 @@ in {
       SYSTEMD_RUN = ${builtins.toJSON "${pkgs.systemd}/bin/systemd-run"}
       OBSERVER_CONTROLLER = ${builtins.toJSON "${observer.controller}/bin/aos-ability-boundary-controller"}
       OBSERVER_HOST_MODULE = ${builtins.toJSON (observer.hostModule + extraHostModule)}
+      NATIVE_ACTIVATION_EVIDENCE_MODEL_SRC = ${builtins.toJSON (builtins.readFile ./_native_activation_evidence_model.py)}
       NATIVE_ACTIVATION_EVIDENCE_SRC = ${builtins.toJSON (builtins.readFile ./native-activation-evidence.py)}
       NATIVE_ACTIVATION_FLIGHT_SRC = ${builtins.toJSON (builtins.readFile ./native-activation-flight.py)}
     ''

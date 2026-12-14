@@ -229,5 +229,7 @@ in {
       SOURCE_DERIVATION_RECORD = ${builtins.toJSON "${sourceDerivationRecord}/derivation.b64"}
       TOOLS = ${builtins.toJSON "${maintainerToolBundle}"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_maintainer-update-e2e.py;
 }
