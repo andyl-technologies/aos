@@ -1,0 +1,66 @@
+load("@rules_rust//rust:defs.bzl", "rust_test")
+load("//tools/bazel/rules:compile.bzl", "rust_binary", "rust_library")
+load("//tools/bazel/rules:rust_package.bzl", "aos_rust_package")
+
+package(default_visibility = ["//visibility:public"])
+
+PACKAGE = aos_rust_package(
+    name = "aos-net-proxy",
+    version = "0.1.0",
+    license_expression = "Apache-2.0",
+    license_domain = "apache-host",
+    description = "Shared multi-tenant host network trust boundary (SO_MARK CONNECT + content-addressed fetch proxy) for AOS sandboxes",
+)
+
+DEPS = [
+    "//crates/core/aos-http:aos_http",
+    "//crates/linux/aos-linux-seccomp:aos_linux_seccomp",
+    "//crates/sandbox/aos-sandbox-core:aos_sandbox_core",
+    "@aos_crates//:base64",
+    "@aos_crates//:blake3",
+    "@aos_crates//:bytes",
+    "@aos_crates//:clap",
+    "@aos_crates//:hex",
+    "@aos_crates//:http",
+    "@aos_crates//:http-body",
+    "@aos_crates//:http-body-util",
+    "@aos_crates//:hyper",
+    "@aos_crates//:hyper-util",
+    "@aos_crates//:libc",
+    "@aos_crates//:lru",
+    "@aos_crates//:rustls",
+    "@aos_crates//:rustls-pemfile",
+    "@aos_crates//:rustls-pki-types",
+    "@aos_crates//:serde",
+    "@aos_crates//:serde_json",
+    "@aos_crates//:sha2",
+    "@aos_crates//:thiserror",
+    "@aos_crates//:tokio",
+    "@aos_crates//:tokio-rustls",
+    "@aos_crates//:tracing",
+    "@aos_crates//:tracing-subscriber",
+    "@aos_crates//:url",
+]
+
+rust_library(
+    name = "aos_net_proxy",
+    crate_name = "aos_net_proxy",
+    srcs = glob(["src/**/*.rs"], exclude = ["src/main.rs"]),
+    crate_root = "src/lib.rs",
+    package = PACKAGE,
+    deps = DEPS,
+)
+
+rust_binary(
+    name = "aos-net-proxy",
+    srcs = ["src/main.rs"],
+    crate_name = "aos_net_proxy_bin",
+    package = PACKAGE,
+    deps = [":aos_net_proxy"] + DEPS,
+)
+
+rust_test(
+    name = "aos_net_proxy_test",
+    crate = ":aos_net_proxy",
+    deps = ["@aos_crates//:tempfile"],
+)

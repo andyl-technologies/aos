@@ -179,6 +179,37 @@ pub fn terrane_compact_profile() -> SeccompAllowlist {
         .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
 }
 
+/// Builds the default-deny (`EPERM`) seccomp allowlist for `aos-net-proxy`.
+///
+/// Installed **after** `aos-net-proxy` has bound its TCP `:3128`, `fetch.sock`,
+/// and `admin.sock` listeners and loaded host CA certificates, so `bind` and
+/// `listen` are omitted from the runtime allowlist. Permits `accept4`,
+/// outbound `connect`, `getsockopt` (for `SO_MARK`/`SO_PEERCRED`/`SO_PEERPIDFD`),
+/// `sendmsg`/`recvmsg` (for `SCM_RIGHTS` FD handoff), DNS `sendmmsg`/`recvmmsg`,
+/// and non-blocking socket `ioctl`s (`FIONBIO`, `FIOCLEX`).
+#[must_use]
+pub fn net_proxy_profile() -> SeccompAllowlist {
+    base_runtime_allowlist()
+        .allow_syscalls([
+            libc::SYS_socket as u32,
+            libc::SYS_accept4 as u32,
+            libc::SYS_connect as u32,
+            libc::SYS_sendto as u32,
+            libc::SYS_recvfrom as u32,
+            libc::SYS_sendmsg as u32,
+            libc::SYS_recvmsg as u32,
+            libc::SYS_sendmmsg as u32,
+            libc::SYS_recvmmsg as u32,
+            libc::SYS_getsockname as u32,
+            libc::SYS_getpeername as u32,
+            libc::SYS_getsockopt as u32,
+            libc::SYS_setsockopt as u32,
+            libc::SYS_shutdown as u32,
+            libc::SYS_socketpair as u32,
+        ])
+        .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
+}
+
 fn base_runtime_allowlist() -> SeccompAllowlist {
     let allowlist = SeccompAllowlist::new().allow_syscalls([
         // File and directory operations.

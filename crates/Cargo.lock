@@ -426,6 +426,7 @@ dependencies = [
 name = "aos-build-broker"
 version = "0.1.0"
 dependencies = [
+ "aos-net-proxy",
  "aos-sandbox-core",
  "base64 0.22.1",
  "blake3",
@@ -1225,6 +1226,40 @@ dependencies = [
  "thiserror 2.0.18",
  "zeroize",
  "zstd",
+]
+
+[[package]]
+name = "aos-net-proxy"
+version = "0.1.0"
+dependencies = [
+ "aos-http",
+ "aos-linux-seccomp",
+ "aos-sandbox-core",
+ "base64 0.22.1",
+ "blake3",
+ "bytes",
+ "clap",
+ "hex",
+ "http",
+ "http-body",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "lru",
+ "rustls",
+ "rustls-pemfile",
+ "rustls-pki-types",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "url",
 ]
 
 [[package]]

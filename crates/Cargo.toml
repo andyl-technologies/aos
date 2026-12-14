@@ -115,6 +115,7 @@ members = [
     "release/aos-release-signer",
 
     "sandbox/aos-build-broker",
+    "sandbox/aos-net-proxy",
     "sandbox/aos-sandbox",
     "sandbox/aos-sandbox-core",
     "sandbox/aos-sbx-init",
@@ -201,9 +202,12 @@ alejandra = "3.1.0"
 
 # HTTP / networking
 bytes = "1"
+h2 = "0.4"
 http-body-util = "0.1"
 http-body = "1"
 http = "1"
+hyper = { version = "1", features = ["client", "http1", "http2"] }
+lru = "0.18"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json", "stream"] }
 url = "2"
 unicode-normalization = "0.1"
@@ -390,6 +394,7 @@ crucible-node-format = { path = "crucible/crucible-node-format" }
 crucible-node-transport = { path = "crucible/crucible-node-transport" }
 crucible-ram = { path = "crucible/crucible-ram" }
 aos-build-broker = { path = "sandbox/aos-build-broker" }
+aos-net-proxy = { path = "sandbox/aos-net-proxy" }
 aos-sandbox-core = { path = "sandbox/aos-sandbox-core" }
 aos-sbx-init = { path = "sandbox/aos-sbx-init" }
 aos-sandbox = { path = "sandbox/aos-sandbox" }

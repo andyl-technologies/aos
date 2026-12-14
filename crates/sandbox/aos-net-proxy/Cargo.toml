@@ -1,0 +1,49 @@
+[package]
+name = "aos-net-proxy"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Shared multi-tenant host network trust boundary (SO_MARK CONNECT + content-addressed fetch proxy) for AOS sandboxes"
+
+[lints]
+workspace = true
+
+[lib]
+name = "aos_net_proxy"
+path = "src/lib.rs"
+
+[[bin]]
+name = "aos-net-proxy"
+path = "src/main.rs"
+
+[dependencies]
+aos-http = { workspace = true }
+aos-linux-seccomp = { workspace = true }
+aos-sandbox-core = { workspace = true }
+base64 = { workspace = true }
+blake3 = { workspace = true }
+bytes = { workspace = true }
+clap = { workspace = true }
+hex = { workspace = true }
+http = { workspace = true }
+http-body = { workspace = true }
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+libc = { workspace = true }
+lru = { workspace = true }
+rustls = { workspace = true }
+rustls-pemfile = { workspace = true }
+rustls-pki-types = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+url = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

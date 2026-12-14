@@ -189,13 +189,84 @@ impl StorePublisher for HostBrokerStorePublisher {
     }
 }
 
+/// Captured execution result from an ephemeral build worker.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerExecOutput {
+    /// Process exit code (`0` = success).
+    pub exit_code: u8,
+    /// Captured standard output bytes.
+    pub stdout: Vec<u8>,
+    /// Captured standard error bytes.
+    pub stderr: Vec<u8>,
+}
+
+/// Pluggable transport between `aos-build-broker` and `aos-sandboxd`.
+///
+/// Enables deterministic in-memory mocking of ephemeral child sandbox
+/// create/start/exec/stop/remove workflows without requiring root or real
+/// systemd-nspawn units in unit tests.
+pub trait SandboxDaemonTransport: Send + Sync {
+    /// Sends one JSON control RPC (`create`, `start`, `stop`, `remove`, etc.).
+    ///
+    /// # Errors
+    /// Returns an error string if transport or framing fails.
+    fn rpc(&self, request: &Value) -> Result<Value, String>;
+
+    /// Executes `argv` inside running ephemeral worker `child_id` with `env_pairs`.
+    ///
+    /// # Errors
+    /// Returns an error string if execution handoff fails.
+    fn exec_worker(
+        &self,
+        child_id: u64,
+        argv: &[String],
+        env_pairs: &BTreeMap<String, String>,
+    ) -> Result<WorkerExecOutput, String>;
+
+    /// Returns the host-side `/work` directory path for `child_id`.
+    fn work_dir(&self, child_id: u64) -> PathBuf {
+        PathBuf::from(Item::Work.path(child_id))
+    }
+}
+
+/// Production [`SandboxDaemonTransport`] talking to `aos-sandboxd` over its
+/// Unix domain control socket (`/run/aos-sandbox/daemon.sock`).
+#[derive(Debug, Clone)]
+pub struct UnixSandboxDaemonTransport {
+    /// Path to `aos-sandboxd`'s Unix control socket.
+    pub daemon_socket: PathBuf,
+}
+
+impl UnixSandboxDaemonTransport {
+    /// Creates a new Unix socket transport targeting `daemon_socket`.
+    #[must_use]
+    pub fn new(daemon_socket: PathBuf) -> Self {
+        Self { daemon_socket }
+    }
+}
+
+impl SandboxDaemonTransport for UnixSandboxDaemonTransport {
+    fn rpc(&self, request: &Value) -> Result<Value, String> {
+        daemon_rpc(&self.daemon_socket, request)
+    }
+
+    fn exec_worker(
+        &self,
+        child_id: u64,
+        argv: &[String],
+        env_pairs: &BTreeMap<String, String>,
+    ) -> Result<WorkerExecOutput, String> {
+        daemon_exec_worker(&self.daemon_socket, child_id, argv, env_pairs)
+    }
+}
+
 /// Real [`BuildExecutor`] that realizes Nix derivations by creating, starting,
 /// executing, promoting, and tearing down flat ephemeral direct-PID-1 child
 /// sandboxes through `aos-sandboxd`.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SandboxDaemonBuildExecutor {
-    /// Path to `aos-sandboxd`'s Unix domain socket (`/run/aos-sandbox/daemon.sock`).
-    pub daemon_socket: PathBuf,
+    /// Pluggable transport to `aos-sandboxd`.
+    pub transport: Arc<dyn SandboxDaemonTransport>,
     /// Host broker store publisher for verified outputs.
     pub publisher: Arc<HostBrokerStorePublisher>,
 }
@@ -204,8 +275,20 @@ impl SandboxDaemonBuildExecutor {
     /// Creates a new executor targeting `daemon_socket` and `publisher`.
     #[must_use]
     pub fn new(daemon_socket: PathBuf, publisher: Arc<HostBrokerStorePublisher>) -> Self {
+        Self::with_transport(
+            Arc::new(UnixSandboxDaemonTransport::new(daemon_socket)),
+            publisher,
+        )
+    }
+
+    /// Creates a new executor using an explicit [`SandboxDaemonTransport`].
+    #[must_use]
+    pub fn with_transport(
+        transport: Arc<dyn SandboxDaemonTransport>,
+        publisher: Arc<HostBrokerStorePublisher>,
+    ) -> Self {
         Self {
-            daemon_socket,
+            transport,
             publisher,
         }
     }
@@ -239,17 +322,16 @@ impl SandboxDaemonBuildExecutor {
             .filter(|p| !p.ends_with(".drv") && valid_store_path(p))
             .collect();
 
-        let create_reply = daemon_rpc(
-            &self.daemon_socket,
-            &json!({
+        let create_reply = self
+            .transport
+            .rpc(&json!({
                 "version": 1,
                 "do": "create",
                 "spec": spec.to_json(),
                 "grants": [],
                 "seed": false,
-            }),
-        )
-        .map_err(NixWireError::Build)?;
+            }))
+            .map_err(NixWireError::Build)?;
 
         if create_reply.get("result").and_then(Value::as_str) != Some("ok") {
             return Ok(BuildExecutionOutcome {
@@ -266,22 +348,16 @@ impl SandboxDaemonBuildExecutor {
         let result = self.run_worker_and_promote(child_id, &req).await;
 
         // Always stop and remove the ephemeral build worker regardless of outcome.
-        let _ = daemon_rpc(
-            &self.daemon_socket,
-            &json!({
-                "version": 1,
-                "do": "stop",
-                "sandbox": child_id,
-            }),
-        );
-        let _ = daemon_rpc(
-            &self.daemon_socket,
-            &json!({
-                "version": 1,
-                "do": "remove",
-                "sandbox": child_id,
-            }),
-        );
+        let _ = self.transport.rpc(&json!({
+            "version": 1,
+            "do": "stop",
+            "sandbox": child_id,
+        }));
+        let _ = self.transport.rpc(&json!({
+            "version": 1,
+            "do": "remove",
+            "sandbox": child_id,
+        }));
 
         result
     }
@@ -291,15 +367,14 @@ impl SandboxDaemonBuildExecutor {
         child_id: u64,
         req: &BuildExecutionRequest,
     ) -> Result<BuildExecutionOutcome, NixWireError> {
-        let start_reply = daemon_rpc(
-            &self.daemon_socket,
-            &json!({
+        let start_reply = self
+            .transport
+            .rpc(&json!({
                 "version": 1,
                 "do": "start",
                 "sandbox": child_id,
-            }),
-        )
-        .map_err(NixWireError::Build)?;
+            }))
+            .map_err(NixWireError::Build)?;
         if start_reply.get("result").and_then(Value::as_str) != Some("ok") {
             return Ok(BuildExecutionOutcome {
                 status: BuildStatus::PermanentFailure,
@@ -311,7 +386,7 @@ impl SandboxDaemonBuildExecutor {
         // Prepare output staging directory inside the worker's `/work` matching its
         // shifted UID/GID ownership (`--private-users-ownership=off`) so guest UID 0
         // can create `$out` inside `/work/.aos-out`.
-        let host_work = PathBuf::from(Item::Work.path(child_id));
+        let host_work = self.transport.work_dir(child_id);
         let work_meta = fs::metadata(&host_work)
             .map_err(|e| NixWireError::Build(format!("stat {}: {e}", host_work.display())))?;
         let host_out_dir = host_work.join(".aos-out");
@@ -338,13 +413,12 @@ impl SandboxDaemonBuildExecutor {
         argv.push(req.drv.builder.clone());
         argv.extend(req.drv.args.iter().cloned());
 
-        let socket_path = self.daemon_socket.clone();
-        let exec_res = tokio::task::spawn_blocking(move || {
-            daemon_exec_worker(&socket_path, child_id, &argv, &env_pairs)
-        })
-        .await
-        .map_err(|e| NixWireError::Build(format!("join worker exec task: {e}")))?
-        .map_err(NixWireError::Build)?;
+        let transport = Arc::clone(&self.transport);
+        let exec_res =
+            tokio::task::spawn_blocking(move || transport.exec_worker(child_id, &argv, &env_pairs))
+                .await
+                .map_err(|e| NixWireError::Build(format!("join worker exec task: {e}")))?
+                .map_err(NixWireError::Build)?;
 
         if exec_res.exit_code != 0 {
             let stderr = String::from_utf8_lossy(&exec_res.stderr);
@@ -435,12 +509,6 @@ impl BuildExecutor for SandboxDaemonBuildExecutor {
     fn execute<'a>(&'a self, req: BuildExecutionRequest) -> BuildExecuteFuture<'a> {
         Box::pin(async move { self.execute_inner(req).await })
     }
-}
-
-struct WorkerExecOutput {
-    exit_code: u8,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
 }
 
 fn daemon_exec_worker(

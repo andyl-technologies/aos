@@ -37,6 +37,6 @@ pub use bpf::{
     X32_SYSCALL_BIT, current_audit_arch, seccomp_ret_errno,
 };
 pub use profiles::{
-    terrane_cached_profile, terrane_compact_profile, terrane_quota_escape_denylist,
-    terrane_seal_profile,
+    net_proxy_profile, terrane_cached_profile, terrane_compact_profile,
+    terrane_quota_escape_denylist, terrane_seal_profile,
 };
