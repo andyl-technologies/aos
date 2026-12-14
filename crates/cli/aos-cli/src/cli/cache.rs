@@ -184,7 +184,6 @@ pub struct CacheAuthArgs {
     #[command(flatten)]
     pub direct_upload: super::DirectUploadArgs,
 
-    // --- HTTP ---
     /// AOS provisioning token (AOS_CACHE_TOKEN or AOS_TOKEN env)
     #[arg(long, env = "AOS_CACHE_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
@@ -201,7 +200,6 @@ pub struct CacheAuthArgs {
     #[arg(long)]
     pub header: Vec<String>,
 
-    // --- S3 ---
     /// AWS region
     #[arg(long, env = "AWS_REGION")]
     pub s3_region: Option<String>,
@@ -212,7 +210,6 @@ pub struct CacheAuthArgs {
     #[arg(long, env = "S3_ENDPOINT")]
     pub s3_endpoint: Option<String>,
 
-    // --- SFTP ---
     /// Path to SSH private key
     #[arg(long)]
     pub ssh_key: Option<String>,

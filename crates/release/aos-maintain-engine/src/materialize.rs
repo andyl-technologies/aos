@@ -359,8 +359,9 @@ fn reconcile_interrupted_materialization(
     if head != plan.base_commit.value || branch != run.branch {
         bail!("interrupted materialization no longer has its planned base and branch");
     }
-    let changed = patch::git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
-    let untracked = patch::git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let changed = crate::git::run_git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
+    let untracked =
+        crate::git::run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if !changed.status.success() || !untracked.status.success() || !untracked.stdout.is_empty() {
         bail!("interrupted materialization contains state requiring human reconciliation");
     }

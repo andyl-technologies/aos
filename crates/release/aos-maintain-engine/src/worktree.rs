@@ -2,7 +2,6 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::Output;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
@@ -13,7 +12,7 @@ use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::run::{PackageUpdateRunV1, validate_branch_prefix};
 use aos_package_maintenance::workflow::{ActorClass, RunState};
 
-use crate::git::git_text;
+use crate::git::{git_text, run_git};
 
 use super::state::{self, StateStore};
 
@@ -182,7 +181,7 @@ fn verify_worktree(root: &Path, plan: &PackageUpdatePlanV1, branch: &str) -> Res
     let head = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let tree = git_text(root, &["rev-parse", "--verify", "HEAD^{tree}"])?;
     let current_branch = git_text(root, &["branch", "--show-current"])?;
-    let status = git(root, &["status", "--porcelain=v2", "-z"])?;
+    let status = run_git(root, &["status", "--porcelain=v2", "-z"])?;
     if head != plan.base_commit.value
         || tree != plan.base_tree.value
         || current_branch != branch
@@ -297,7 +296,7 @@ fn slug(value: &str, maximum: usize) -> String {
 }
 
 fn branch_exists(root: &Path, branch: &str) -> Result<bool> {
-    let output = git(
+    let output = run_git(
         root,
         &[
             "show-ref",
@@ -311,10 +310,6 @@ fn branch_exists(root: &Path, branch: &str) -> Result<bool> {
         Some(1) => Ok(false),
         _ => bail!("Git could not inspect the proposed maintenance branch"),
     }
-}
-
-fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
-    crate::git::run_git(root, arguments)
 }
 
 #[cfg(test)]

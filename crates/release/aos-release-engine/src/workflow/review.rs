@@ -369,6 +369,81 @@ async fn approve_completion(
     let config = &session.config;
     let plan = &session.plan;
     let key = evidence::reviewer_key(config)?;
+    let decision = build_completion_decision(session, observation, destination)?;
+
+    if args.dry_run {
+        let payload = completion_porcelain_json(
+            &plan.release_id,
+            destination,
+            &key.key_id,
+            &decision,
+            true,
+            None,
+        );
+        if printer.json_if_active(&payload) {
+            return Ok(());
+        }
+        print_completion_summary(printer, destination, &decision, false);
+        printer.info(&format!(
+            "Dry run: would approve completion of {destination} as {}; nothing was signed",
+            key.key_id
+        ));
+        return Ok(());
+    }
+
+    print_completion_summary(printer, destination, &decision, true);
+    confirm_action(
+        &format!(
+            "Sign completion approval for {destination} as {}?",
+            key.key_id
+        ),
+        args.yes,
+        "sign completion approval",
+    )?;
+
+    let provider_revision = keys::provider_revision(plan, SignerRole::ReleaseEvidence)?;
+    let signed = evidence::sign(
+        config,
+        &key,
+        &EvidenceScope {
+            registry: &plan.registry,
+            release_id: &plan.release_id,
+            plan_digest: decision.plan_digest,
+            manifest_digest: Some(decision.manifest_digest),
+            provider_revision: &provider_revision,
+            approval_policy_digest: plan.restricted_operator_policy_digest,
+            artifact_kind: "completion-receipt",
+        },
+        &decision,
+    )
+    .await?;
+    let output = session.work.completion_approval(destination, &key.key_id);
+    workdir::write_new_file(&output, &signed)?;
+    let relative_output = session.work.relative(&output);
+    let payload = completion_porcelain_json(
+        &plan.release_id,
+        destination,
+        &key.key_id,
+        &decision,
+        false,
+        Some(&relative_output),
+    );
+    if printer.json_if_active(&payload) {
+        return Ok(());
+    }
+    printer.success(&format!(
+        "Approved completion of {destination} as {}; wrote {relative_output}",
+        key.key_id,
+    ));
+    Ok(())
+}
+
+fn build_completion_decision(
+    session: &Session,
+    observation: &Observation,
+    destination: &str,
+) -> Result<CompletionReceipt> {
+    let plan = &session.plan;
     let (_, journal) = observation.require_journal()?;
     let head = journal.entries.last().context("release journal is empty")?;
     let head_digest = head.digest()?;
@@ -426,43 +501,15 @@ async fn approve_completion(
         None => expected,
     };
     decision.validate()?;
+    Ok(decision)
+}
 
-    if args.dry_run {
-        if printer.json_if_active(&serde_json::json!({
-            "schema_version": "aos.release.porcelain-review/v1",
-            "kind": "completion-approval",
-            "release_id": plan.release_id,
-            "destination": destination,
-            "reviewer_key_id": key.key_id,
-            "publication_receipt_digest": decision.production_receipt_digest,
-            "channel_receipt_digests": decision.channel_receipt_digests,
-            "retention_policy_id": decision.retention_policy_id,
-            "retention_policy_digest": decision.retention_policy_digest,
-            "dry_run": true,
-            "signed": false,
-            "output": serde_json::Value::Null,
-        })) {
-            return Ok(());
-        }
-        printer.plain(&format!("Destination: {destination}"));
-        printer.plain(&format!(
-            "Publication receipt: {}",
-            decision.production_receipt_digest
-        ));
-        for digest in &decision.channel_receipt_digests {
-            printer.plain(&format!("Channel receipt: {digest}"));
-        }
-        printer.plain(&format!(
-            "Retention policy: {} {}",
-            decision.retention_policy_id, decision.retention_policy_digest
-        ));
-        printer.info(&format!(
-            "Dry run: would approve completion of {destination} as {}; nothing was signed",
-            key.key_id
-        ));
-        return Ok(());
-    }
-
+fn print_completion_summary(
+    printer: &Printer,
+    destination: &str,
+    decision: &CompletionReceipt,
+    include_affirmation: bool,
+) {
     printer.plain(&format!("Destination: {destination}"));
     printer.plain(&format!(
         "Publication receipt: {}",
@@ -475,57 +522,33 @@ async fn approve_completion(
         "Retention policy: {} {}",
         decision.retention_policy_id, decision.retention_policy_digest
     ));
-    printer.plain("Approving affirms corresponding-source retention and operational handoff.");
+    if include_affirmation {
+        printer.plain("Approving affirms corresponding-source retention and operational handoff.");
+    }
+}
 
-    confirm_action(
-        &format!(
-            "Sign completion approval for {destination} as {}?",
-            key.key_id
-        ),
-        args.yes,
-        "sign completion approval",
-    )?;
-
-    let provider_revision = keys::provider_revision(plan, SignerRole::ReleaseEvidence)?;
-    let signed = evidence::sign(
-        config,
-        &key,
-        &EvidenceScope {
-            registry: &plan.registry,
-            release_id: &plan.release_id,
-            plan_digest: decision.plan_digest,
-            manifest_digest: Some(decision.manifest_digest),
-            provider_revision: &provider_revision,
-            approval_policy_digest: plan.restricted_operator_policy_digest,
-            artifact_kind: "completion-receipt",
-        },
-        &decision,
-    )
-    .await?;
-    let output = session.work.completion_approval(destination, &key.key_id);
-    workdir::write_new_file(&output, &signed)?;
-    let relative_output = session.work.relative(&output);
-    if printer.json_if_active(&serde_json::json!({
+fn completion_porcelain_json(
+    release_id: &str,
+    destination: &str,
+    key_id: &str,
+    decision: &CompletionReceipt,
+    dry_run: bool,
+    output: Option<&str>,
+) -> serde_json::Value {
+    serde_json::json!({
         "schema_version": "aos.release.porcelain-review/v1",
         "kind": "completion-approval",
-        "release_id": plan.release_id,
+        "release_id": release_id,
         "destination": destination,
-        "reviewer_key_id": key.key_id,
+        "reviewer_key_id": key_id,
         "publication_receipt_digest": decision.production_receipt_digest,
         "channel_receipt_digests": decision.channel_receipt_digests,
         "retention_policy_id": decision.retention_policy_id,
         "retention_policy_digest": decision.retention_policy_digest,
-        "dry_run": false,
-        "signed": true,
-        "output": relative_output,
-    })) {
-        return Ok(());
-    }
-    printer.success(&format!(
-        "Approved completion of {destination} as {}; wrote {relative_output}",
-        key.key_id,
-    ));
-    Ok(())
+        "dry_run": dry_run,
+        "signed": !dry_run,
+        "output": output,
+    })
 }
 
 #[cfg(test)]
@@ -534,10 +557,10 @@ mod tests {
     use std::time::UNIX_EPOCH;
 
     use aos_release_format::plan::SurfaceRole;
+    use aos_release_format::qualification::QualificationPhase;
     use aos_release_format::qualification::claims::{
         AssuranceLevel, ClaimDisposition, ClaimOutcome,
     };
-    use aos_release_format::qualification::QualificationPhase;
 
     use super::super::planner::{AdvancedRing, PhaseFacts};
     use super::*;
@@ -651,8 +674,16 @@ mod tests {
             report_digest,
             &base_report,
         );
-        assert!(empty_lines.iter().any(|l| l == "Destination: production/stable"));
-        assert!(empty_lines.iter().any(|l| l == "Cases: none selected at this hold point"));
+        assert!(
+            empty_lines
+                .iter()
+                .any(|l| l == "Destination: production/stable")
+        );
+        assert!(
+            empty_lines
+                .iter()
+                .any(|l| l == "Cases: none selected at this hold point")
+        );
 
         let mut with_claims = base_report;
         with_claims.claims = vec![

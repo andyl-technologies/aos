@@ -8,7 +8,7 @@ use aos_core::Sha256Digest;
 use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::run::{MaterializationRecordV1, PackageUpdateRunV1};
 
-use crate::git::git_text;
+use crate::git::{git_text, run_git};
 
 use super::super::state::StateStore;
 
@@ -21,7 +21,7 @@ const MAX_PATCH_BYTES: usize = 32 * 1024 * 1024;
 /// Returns an error when Git cannot produce the patch or it exceeds the
 /// maintenance evidence limit.
 pub(in super::super) fn worktree_patch(root: &Path) -> Result<Vec<u8>> {
-    let patch = git(root, &["diff", "--no-ext-diff", "--full-index", "--"])?;
+    let patch = run_git(root, &["diff", "--no-ext-diff", "--full-index", "--"])?;
     if !patch.status.success() || patch.stdout.len() > MAX_PATCH_BYTES {
         bail!("worktree patch is unavailable or oversized");
     }
@@ -32,7 +32,7 @@ pub(super) fn checked_patch(
     root: &Path,
     plan: &PackageUpdatePlanV1,
 ) -> Result<(Vec<u8>, Vec<String>)> {
-    let names = git(root, &["diff", "--name-only", "-z", "--"])?;
+    let names = run_git(root, &["diff", "--name-only", "-z", "--"])?;
     if !names.status.success() {
         bail!("Git could not enumerate the materialized diff");
     }
@@ -46,15 +46,15 @@ pub(super) fn checked_patch(
     if changed_paths.iter().cloned().collect::<BTreeSet<_>>() != owners {
         bail!("deterministic materialization changed a path outside the plan");
     }
-    let summary = git(root, &["diff", "--summary", "--"])?;
+    let summary = run_git(root, &["diff", "--summary", "--"])?;
     if !summary.status.success() || !summary.stdout.is_empty() {
         bail!("deterministic materialization changed a file mode, kind, or path identity");
     }
-    let numstat = git(root, &["diff", "--numstat", "--"])?;
+    let numstat = run_git(root, &["diff", "--numstat", "--"])?;
     if !numstat.status.success() || numstat.stdout.windows(2).any(|pair| pair == b"-\t") {
         bail!("binary materialization diffs are forbidden");
     }
-    let patch = git(root, &["diff", "--no-ext-diff", "--full-index", "--"])?;
+    let patch = run_git(root, &["diff", "--no-ext-diff", "--full-index", "--"])?;
     if !patch.status.success() || patch.stdout.len() > MAX_PATCH_BYTES {
         bail!("materialization patch is unavailable or oversized");
     }
@@ -68,7 +68,7 @@ pub(super) fn checked_adopted_patch(
     let owners = planned_owners(plan);
     let owner_dirs = planned_owner_dirs(&owners);
 
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if !untracked.status.success() {
         bail!("Git could not enumerate untracked worktree files");
     }
@@ -106,7 +106,7 @@ pub(super) fn checked_adopted_patch(
         }
     }
 
-    let names = git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
+    let names = run_git(root, &["diff", "--name-only", "-z", "HEAD", "--"])?;
     if !names.status.success() {
         bail!("Git could not enumerate the adopted worktree diff");
     }
@@ -125,17 +125,17 @@ pub(super) fn checked_adopted_patch(
         }
     }
 
-    let summary = git(root, &["diff", "--summary", "HEAD", "--"])?;
+    let summary = run_git(root, &["diff", "--summary", "HEAD", "--"])?;
     if !summary.status.success() {
         bail!("Git could not summarize the adopted worktree diff");
     }
     validate_adopted_summary(&summary.stdout, &owners, &owner_dirs)?;
 
-    let numstat = git(root, &["diff", "--numstat", "HEAD", "--"])?;
+    let numstat = run_git(root, &["diff", "--numstat", "HEAD", "--"])?;
     if !numstat.status.success() || numstat.stdout.windows(2).any(|pair| pair == b"-\t") {
         bail!("binary worktree diffs are forbidden");
     }
-    let patch = git(
+    let patch = run_git(
         root,
         &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
     )?;
@@ -233,7 +233,7 @@ pub(super) fn ensure_clean_base(
     plan: &PackageUpdatePlanV1,
     branch: &str,
 ) -> Result<()> {
-    let status = git(root, &["status", "--porcelain=v2", "-z"])?;
+    let status = run_git(root, &["status", "--porcelain=v2", "-z"])?;
     let head = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
     let current_branch = git_text(root, &["branch", "--show-current"])?;
     if !status.status.success()
@@ -258,7 +258,7 @@ pub(super) fn verified_record(
 }
 
 pub(super) fn verify_recorded_patch(root: &Path, record: &MaterializationRecordV1) -> Result<()> {
-    let patch = git(root, &["diff", "--no-ext-diff", "--full-index", "--"])?;
+    let patch = run_git(root, &["diff", "--no-ext-diff", "--full-index", "--"])?;
     if !patch.status.success()
         || Sha256Digest::separated("aos.package-update-patch/v1", &patch.stdout)
             != record.patch_digest
@@ -266,8 +266,4 @@ pub(super) fn verify_recorded_patch(root: &Path, record: &MaterializationRecordV
         bail!("worktree diff no longer matches the recorded deterministic attempt");
     }
     Ok(())
-}
-
-pub(super) fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    crate::git::run_git(root, arguments)
 }

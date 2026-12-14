@@ -27,11 +27,11 @@ pub(super) fn candidate_digest(
         .ok_or_else(|| anyhow::anyhow!("run has no retained candidate"))?;
     let retained_digest = Sha256Digest::separated("aos.package-update-patch/v1", &retained);
     let root = Path::new(&run.worktree);
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if !untracked.status.success() || !untracked.stdout.is_empty() {
         bail!("worktree contains untracked files not present in the retained candidate patch");
     }
-    let diff = git(
+    let diff = run_git(
         root,
         &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
     )?;
@@ -88,7 +88,7 @@ pub(super) fn commit_candidate(
     {
         bail!("QEMU-side changes require a human-created legal-name DCO commit");
     }
-    let index = git(root, &["diff", "--cached", "--quiet", "--exit-code", "--"])?;
+    let index = run_git(root, &["diff", "--cached", "--quiet", "--exit-code", "--"])?;
     if !index.status.success() {
         bail!("candidate index is not clean before the commit effect");
     }
@@ -179,9 +179,9 @@ fn reconcile_created_commit(
 ) -> Result<GitObjectId> {
     let root = Path::new(&run.worktree);
     let branch = git_text(root, &["branch", "--show-current"])?;
-    let status = git(root, &["status", "--porcelain=v2", "-z"])?;
+    let status = run_git(root, &["status", "--porcelain=v2", "-z"])?;
     let head = git_text(root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
-    let diff = git(
+    let diff = run_git(
         root,
         &[
             "diff",
@@ -245,7 +245,7 @@ fn verified_commit(plan: &PackageUpdatePlanV1, run: &PackageUpdateRunV1) -> Resu
 ///
 /// Returns an error if Git fails to spawn, exits non-zero, or emits non-UTF-8 stdout.
 pub(crate) fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
+    let output = run_git(root, arguments)?;
     if !output.status.success() {
         bail!(
             "Git command failed: git {}: {}",
@@ -301,8 +301,4 @@ pub(crate) fn run_git(root: &Path, arguments: &[&str]) -> Result<Output> {
     aos_proc::run_noninteractive_git_bounded(root, arguments, &aos_proc::CommandLimits::new())
         .map(aos_proc::CommandOutput::into_std_output)
         .with_context(|| format!("running git {}", arguments.join(" ")))
-}
-
-fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
-    run_git(root, arguments)
 }

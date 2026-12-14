@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use crate::assembly::UnsignedImageAssemblyV1;
 use crate::filesystem::normalize_tree_times;
 use crate::finalize::PreparedFilesystemsV1;
-use crate::io_util::{path_text, write_new};
+use crate::io_util::{copy_new, path_text, write_new};
 use crate::tools::PinnedTool;
 use crate::uki::SignedEfiArtifactsV1;
 
@@ -99,7 +99,28 @@ pub async fn build_logical_disk(
     tokio::fs::create_dir(&output).await?;
     tokio::fs::create_dir(&esp_tree).await?;
 
-    let esp_tree_for_stage = esp_tree.clone();
+    stage_esp_tree(assembly, efi, &esp_tree).await?;
+
+    let layout = FinalDiskLayoutV1::derive(assembly)?;
+    let esp = build_esp_image(assembly, &layout, &esp_tree, &output, mkfs_vfat, mcopy).await?;
+    let (disk, disk_bytes) = initialize_gpt_disk(assembly, &layout, &output, sfdisk).await?;
+    populate_and_verify_partitions(&disk, &esp, prepared, &layout).await?;
+
+    verify_partition_table(sfdisk, &disk, assembly, &layout).await?;
+    require_exact_size(&disk, disk_bytes, "logical disk").await?;
+    Ok(LogicalDiskV1 {
+        path: disk,
+        layout,
+        esp,
+    })
+}
+
+async fn stage_esp_tree(
+    assembly: &UnsignedImageAssemblyV1,
+    efi: &SignedEfiArtifactsV1,
+    esp_tree: &Path,
+) -> Result<()> {
+    let esp_tree_for_stage = esp_tree.to_path_buf();
     let esp_stage_inputs = EspStageInputs {
         version: assembly.version.clone(),
         fallback_filename: assembly.layout.efi_filenames.fallback.clone(),
@@ -117,9 +138,17 @@ pub async fn build_logical_disk(
         normalize_tree_times(&esp_tree_for_stage, FAT_EPOCH_SECONDS)
     })
     .await
-    .context("joining ESP staging worker")??;
+    .context("joining ESP staging worker")?
+}
 
-    let layout = FinalDiskLayoutV1::derive(assembly)?;
+async fn build_esp_image(
+    assembly: &UnsignedImageAssemblyV1,
+    layout: &FinalDiskLayoutV1,
+    esp_tree: &Path,
+    output: &Path,
+    mkfs_vfat: &PinnedTool,
+    mcopy: &PinnedTool,
+) -> Result<PathBuf> {
     let esp = output.join("esp.fat");
     let esp_bytes = sectors_to_bytes(layout.esp_sectors, assembly.layout.sector_size)?;
     let esp_file = tokio::fs::OpenOptions::new()
@@ -130,6 +159,7 @@ pub async fn build_logical_disk(
     esp_file.set_len(esp_bytes).await?;
     esp_file.sync_all().await?;
     drop(esp_file);
+
     let _ = mkfs_vfat
         .run(
             [
@@ -145,34 +175,31 @@ pub async fn build_logical_disk(
             MAX_SFDISK_OUTPUT_BYTES,
         )
         .await?;
-    let _ = mcopy
-        .run(
-            [
-                "-m",
-                "-s",
-                "-i",
-                path_text(&esp)?,
-                path_text(&esp_tree.join("EFI"))?,
-                "::",
-            ],
-            MAX_SFDISK_OUTPUT_BYTES,
-        )
-        .await?;
-    let _ = mcopy
-        .run(
-            [
-                "-m",
-                "-s",
-                "-i",
-                path_text(&esp)?,
-                path_text(&esp_tree.join("loader"))?,
-                "::",
-            ],
-            MAX_SFDISK_OUTPUT_BYTES,
-        )
-        .await?;
+    for directory in ["EFI", "loader"] {
+        let _ = mcopy
+            .run(
+                [
+                    "-m",
+                    "-s",
+                    "-i",
+                    path_text(&esp)?,
+                    path_text(&esp_tree.join(directory))?,
+                    "::",
+                ],
+                MAX_SFDISK_OUTPUT_BYTES,
+            )
+            .await?;
+    }
     require_exact_size(&esp, esp_bytes, "ESP").await?;
+    Ok(esp)
+}
 
+async fn initialize_gpt_disk(
+    assembly: &UnsignedImageAssemblyV1,
+    layout: &FinalDiskLayoutV1,
+    output: &Path,
+    sfdisk: &PinnedTool,
+) -> Result<(PathBuf, u64)> {
     let disk = output.join("image.logical.raw");
     let disk_bytes = sectors_to_bytes(layout.disk_sectors, assembly.layout.sector_size)?;
     let table = output.join("partition-table.sfdisk");
@@ -192,6 +219,7 @@ pub async fn build_logical_disk(
     })
     .await
     .context("joining logical disk initialization worker")??;
+
     let _ = sfdisk
         .run_with_input(
             ["--no-reread", "--no-tell-kernel", path_text(&disk)?],
@@ -199,9 +227,17 @@ pub async fn build_logical_disk(
             MAX_SFDISK_OUTPUT_BYTES,
         )
         .await?;
+    Ok((disk, disk_bytes))
+}
 
-    let disk_for_write = disk.clone();
-    let esp_for_write = esp.clone();
+async fn populate_and_verify_partitions(
+    disk: &Path,
+    esp: &Path,
+    prepared: &PreparedFilesystemsV1,
+    layout: &FinalDiskLayoutV1,
+) -> Result<()> {
+    let disk_for_write = disk.to_path_buf();
+    let esp_for_write = esp.to_path_buf();
     let root_for_write = prepared.root_filesystem.clone();
     let verity_for_write = prepared.verity.hash_tree.clone();
     let layout_for_write = layout.clone();
@@ -241,14 +277,7 @@ pub async fn build_logical_disk(
         )
     })
     .await
-    .context("joining logical disk partition population worker")??;
-    verify_partition_table(sfdisk, &disk, assembly, &layout).await?;
-    require_exact_size(&disk, disk_bytes, "logical disk").await?;
-    Ok(LogicalDiskV1 {
-        path: disk,
-        layout,
-        esp,
-    })
+    .context("joining logical disk partition population worker")?
 }
 
 impl FinalDiskLayoutV1 {
@@ -542,17 +571,6 @@ fn sectors_to_bytes(sectors: u64, sector_size: u64) -> Result<u64> {
     sectors
         .checked_mul(sector_size)
         .context("disk byte offset overflow")
-}
-
-fn copy_new(source: &Path, destination: &Path) -> Result<()> {
-    let mut input = fs::File::open(source)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    Ok(())
 }
 
 async fn require_exact_size(path: &Path, expected: u64, label: &str) -> Result<()> {

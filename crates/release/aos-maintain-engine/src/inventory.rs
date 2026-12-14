@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Component, Path};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::{Sha256Digest, json};
@@ -20,7 +20,7 @@ use aos_package_maintenance::inventory::{Classification, UpdateUnit};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
-use crate::git::git_text;
+use crate::git::{git_text, run_git};
 
 const MAX_DIRTY_CONTENT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_DERIVATION_JSON_BYTES: usize = 64 * 1024 * 1024;
@@ -82,7 +82,7 @@ pub(super) fn bind_evaluated(
         )?
         .as_str(),
     )?;
-    let status = git(&repository_root, &["status", "--porcelain=v2", "-z"])?;
+    let status = run_git(&repository_root, &["status", "--porcelain=v2", "-z"])?;
     if !status.status.success() {
         bail!("Git failed while inspecting working-tree state");
     }
@@ -386,11 +386,11 @@ fn github_remote(path: &str) -> Result<String> {
 }
 
 fn dirty_content_digest(root: &Path, status: &[u8]) -> Result<Sha256Digest> {
-    let diff = git(root, &["diff", "--binary", "--full-index", "HEAD", "--"])?;
+    let diff = run_git(root, &["diff", "--binary", "--full-index", "HEAD", "--"])?;
     if !diff.status.success() {
         bail!("Git failed while capturing tracked dirty content");
     }
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if !untracked.status.success() {
         bail!("Git failed while enumerating untracked content");
     }
@@ -483,10 +483,6 @@ fn path_text(path: &Path, label: &str) -> Result<String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("{label} is not UTF-8"))
-}
-
-fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
-    crate::git::run_git(root, arguments)
 }
 
 #[cfg(test)]

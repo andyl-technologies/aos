@@ -1,9 +1,9 @@
 //! Resumable Distribution pull into a verified single-platform OCI layout.
 
+mod destination;
+
 use std::collections::VecDeque;
-use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::SeekFrom;
 
 use anyhow::{Context, Result, bail, ensure};
 use aos_oci_types::limits::MAX_JSON_BYTES;
@@ -13,9 +13,11 @@ use aos_oci_types::{
 };
 use futures_util::StreamExt as _;
 use reqwest::header::{CONTENT_RANGE, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE};
-use reqwest::{Method, StatusCode};
+use reqwest::{Method, Response, StatusCode};
 use serde_json::Value;
+use tokio::io::{AsyncSeekExt as _, AsyncWriteExt as _};
 
+use self::destination::{PullDestination, verify_regular_file_blocking};
 use super::{
     PullOptions, RegistryClient, TransferEvent, build_headers, check_response, emit,
     ensure_not_cancelled, header, repository_path,
@@ -24,7 +26,6 @@ use crate::layout::{MAX_INDEX_DEPTH, selector_platform, verify_layout};
 use crate::reference::RegistryReference;
 
 const ACCEPT_MANIFESTS: &str = "application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json";
-const PULL_STATE_SCHEMA: &str = "aos.oci.pull-state/v1";
 
 pub(super) async fn run(
     client: &RegistryClient,
@@ -294,6 +295,11 @@ async fn resolve_remote_manifest(
         .context("selected remote manifest disappeared")
 }
 
+enum PreparedPartial {
+    AlreadyComplete,
+    Resume { file: tokio::fs::File, offset: u64 },
+}
+
 async fn download_blob(
     client: &RegistryClient,
     reference: &RegistryReference,
@@ -309,37 +315,87 @@ async fn download_blob(
             digest: descriptor.digest.to_string(),
         },
     );
+
     let final_name = descriptor.digest.encoded();
-    if let Some(final_file) = destination.open_blob(&final_name, false)? {
-        let (_final_file, verified) = verify_regular_file_blocking(final_file, descriptor.clone()).await?;
-        if verified.is_ok() {
-            emit(
-                &options.events,
-                TransferEvent::Complete {
-                    digest: descriptor.digest.to_string(),
-                    size: descriptor.size,
-                },
-            );
-            return Ok(());
-        }
-        destination.remove_blob(&final_name)?;
+    if check_existing_final_blob(destination, descriptor, &final_name, options).await? {
+        return Ok(());
     }
 
     let partial_name = format!("{final_name}.partial");
-    let mut file = destination
-        .open_blob(&partial_name, true)?
+    let PreparedPartial::Resume {
+        mut file,
+        mut offset,
+    } = prepare_partial_blob(destination, descriptor, &partial_name, &final_name, options).await?
+    else {
+        return Ok(());
+    };
+
+    let response =
+        request_blob_response(client, reference, descriptor, scope, &mut offset, options).await?;
+    stream_blob_to_file(&mut file, response, descriptor, &mut offset, options).await?;
+    verify_and_promote_partial(
+        destination,
+        file,
+        descriptor,
+        &partial_name,
+        &final_name,
+        options,
+    )
+    .await
+}
+
+async fn check_existing_final_blob(
+    destination: &PullDestination,
+    descriptor: &Descriptor,
+    final_name: &str,
+    options: &PullOptions,
+) -> Result<bool> {
+    let Some(final_file) = destination.open_blob(final_name.to_owned(), false).await? else {
+        return Ok(false);
+    };
+    let (_final_file, verified) =
+        verify_regular_file_blocking(final_file, descriptor.clone()).await?;
+    if verified.is_ok() {
+        emit(
+            &options.events,
+            TransferEvent::Complete {
+                digest: descriptor.digest.to_string(),
+                size: descriptor.size,
+            },
+        );
+        return Ok(true);
+    }
+    destination.remove_blob(final_name.to_owned()).await?;
+    Ok(false)
+}
+
+async fn prepare_partial_blob(
+    destination: &PullDestination,
+    descriptor: &Descriptor,
+    partial_name: &str,
+    final_name: &str,
+    options: &PullOptions,
+) -> Result<PreparedPartial> {
+    let std_file = destination
+        .open_blob(partial_name.to_owned(), true)
+        .await?
         .context("creating partial OCI blob")?;
-    let mut offset = file.metadata()?.len();
+    let mut file = tokio::fs::File::from_std(std_file);
+    let mut offset = file.metadata().await?.len();
     ensure!(
         offset <= descriptor.size,
         "partial OCI blob exceeds descriptor size"
     );
+
     if offset == descriptor.size {
-        let (returned_file, verified) = verify_regular_file_blocking(file, descriptor.clone()).await?;
-        file = returned_file;
+        let std_file = file.into_std().await;
+        let (std_file, verified) =
+            verify_regular_file_blocking(std_file, descriptor.clone()).await?;
         if verified.is_ok() {
-            drop(file);
-            destination.promote_blob(&partial_name, &final_name)?;
+            drop(std_file);
+            destination
+                .promote_blob(partial_name.to_owned(), final_name.to_owned())
+                .await?;
             emit(
                 &options.events,
                 TransferEvent::Complete {
@@ -347,26 +403,40 @@ async fn download_blob(
                     size: descriptor.size,
                 },
             );
-            return Ok(());
+            return Ok(PreparedPartial::AlreadyComplete);
         }
+        file = tokio::fs::File::from_std(std_file);
         file.set_len(0)
+            .await
             .context("clearing invalid complete partial OCI blob")?;
         offset = 0;
     }
 
+    Ok(PreparedPartial::Resume { file, offset })
+}
+
+async fn request_blob_response(
+    client: &RegistryClient,
+    reference: &RegistryReference,
+    descriptor: &Descriptor,
+    scope: &str,
+    offset: &mut u64,
+    options: &PullOptions,
+) -> Result<Response> {
     let repository = repository_path(reference);
     let path = format!("v2/{repository}/blobs/{}", descriptor.digest);
     let url = client.url(&path)?;
     let mut headers = HeaderMap::new();
-    if offset > 0 {
+    if *offset > 0 {
         headers.insert(RANGE, HeaderValue::from_str(&format!("bytes={offset}-"))?);
     }
+
     let response = client
         .get_blob(url, scope, &headers, &options.cancellation)
         .await?;
-    if offset > 0 && response.status() == StatusCode::OK {
-        offset = 0;
-    } else if offset > 0 {
+    if *offset > 0 && response.status() == StatusCode::OK {
+        *offset = 0;
+    } else if *offset > 0 {
         check_response(
             &response,
             &[StatusCode::PARTIAL_CONTENT],
@@ -374,21 +444,35 @@ async fn download_blob(
         )?;
         validate_content_range(
             response.headers().get(CONTENT_RANGE),
-            offset,
+            *offset,
             descriptor.size,
         )?;
     } else {
         check_response(&response, &[StatusCode::OK], "blob download")?;
     }
+    Ok(response)
+}
 
-    if offset == 0 {
-        file.set_len(0).context("truncating partial OCI blob")?;
+async fn stream_blob_to_file(
+    file: &mut tokio::fs::File,
+    response: Response,
+    descriptor: &Descriptor,
+    offset: &mut u64,
+    options: &PullOptions,
+) -> Result<()> {
+    if *offset == 0 {
+        file.set_len(0)
+            .await
+            .context("truncating partial OCI blob")?;
         file.seek(SeekFrom::Start(0))
+            .await
             .context("rewinding partial OCI blob")?;
     } else {
         file.seek(SeekFrom::End(0))
+            .await
             .context("seeking to partial OCI blob end")?;
     }
+
     let mut stream = response.bytes_stream();
     loop {
         let next = tokio::select! {
@@ -397,44 +481,59 @@ async fn download_blob(
         };
         let Some(chunk) = next else { break };
         let chunk = chunk.context("reading OCI blob response")?;
-        offset = offset
+        *offset = offset
             .checked_add(u64::try_from(chunk.len()).context("blob chunk size conversion")?)
             .context("downloaded blob size overflow")?;
         ensure!(
-            offset <= descriptor.size,
+            *offset <= descriptor.size,
             "registry sent more bytes than the blob descriptor declares"
         );
-        file.write_all(&chunk).context("writing partial OCI blob")?;
+        file.write_all(&chunk)
+            .await
+            .context("writing partial OCI blob")?;
         emit(
             &options.events,
             TransferEvent::Downloading {
                 digest: descriptor.digest.to_string(),
-                offset,
+                offset: *offset,
                 total: descriptor.size,
             },
         );
     }
-    file = tokio::task::spawn_blocking(move || -> Result<File> {
-        file.sync_all().context("syncing partial OCI blob")?;
-        Ok(file)
-    })
-    .await
-    .context("blob sync task panicked")??;
+
+    file.sync_all().await.context("syncing partial OCI blob")?;
     ensure!(
-        offset == descriptor.size,
+        *offset == descriptor.size,
         "registry blob response ended before descriptor size"
     );
+    Ok(())
+}
+
+async fn verify_and_promote_partial(
+    destination: &PullDestination,
+    file: tokio::fs::File,
+    descriptor: &Descriptor,
+    partial_name: &str,
+    final_name: &str,
+    options: &PullOptions,
+) -> Result<()> {
     ensure_not_cancelled(&options.cancellation)?;
-    let (file, verified) = verify_regular_file_blocking(file, descriptor.clone()).await?;
+    let std_file = file.into_std().await;
+    let (std_file, verified) = verify_regular_file_blocking(std_file, descriptor.clone()).await?;
     if let Err(error) = verified {
+        let file = tokio::fs::File::from_std(std_file);
         file.set_len(0)
+            .await
             .context("clearing invalid partial OCI blob")?;
         file.sync_all()
+            .await
             .context("syncing cleared partial OCI blob")?;
         return Err(error).context("downloaded OCI blob failed descriptor verification");
     }
-    drop(file);
-    destination.promote_blob(&partial_name, &final_name)?;
+    drop(std_file);
+    destination
+        .promote_blob(partial_name.to_owned(), final_name.to_owned())
+        .await?;
     emit(
         &options.events,
         TransferEvent::Complete {
@@ -445,213 +544,13 @@ async fn download_blob(
     Ok(())
 }
 
-struct PullDestination {
-    root: File,
-    blobs: File,
-}
-
-impl PullDestination {
-    fn open(reference: &RegistryReference, options: &PullOptions) -> Result<Self> {
-        let existed = match fs::symlink_metadata(&options.destination) {
-            Ok(metadata) => {
-                ensure!(
-                    metadata.file_type().is_dir(),
-                    "OCI pull state must be a non-symlink directory"
-                );
-                true
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-            Err(error) => return Err(error).context("reading OCI pull-state destination"),
-        };
-        if !existed {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt as _;
-                builder.mode(0o700);
-            }
-            builder.create(&options.destination).with_context(|| {
-                format!(
-                    "creating OCI pull state at {}",
-                    options.destination.display()
-                )
-            })?;
-        }
-        let descriptor = rustix::fs::open(
-            &options.destination,
-            rustix::fs::OFlags::RDONLY
-                | rustix::fs::OFlags::DIRECTORY
-                | rustix::fs::OFlags::CLOEXEC
-                | rustix::fs::OFlags::NOFOLLOW,
-            rustix::fs::Mode::empty(),
-        )
-        .context("opening private OCI pull-state directory")?;
-        let root = File::from(descriptor);
-
-        let identity = format!(
-            "{PULL_STATE_SCHEMA}\nauthority={}\nrepository={}\nreference={}\nplatform={}\n",
-            reference.authority(),
-            reference.repository(),
-            reference.manifest_reference(),
-            options.platform
-        );
-        match open_regular_at(&root, ".aos-oci-pull-state", false)? {
-            Some(marker) => {
-                ensure!(
-                    marker.metadata()?.len() <= 4096,
-                    "OCI pull-state marker is oversized"
-                );
-                let mut bytes = Vec::new();
-                marker.take(4097).read_to_end(&mut bytes)?;
-                ensure!(bytes.len() <= 4096, "OCI pull-state marker grew oversized");
-                ensure!(
-                    bytes == identity.as_bytes(),
-                    "OCI pull state belongs to a different reference or platform"
-                );
-            }
-            None if existed => bail!("existing OCI pull-state directory is not owned by AOS"),
-            None => atomic_write_at(&root, ".aos-oci-pull-state", identity.as_bytes())?,
-        }
-        rustix::fs::fchmod(
-            &root,
-            rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-        )
-        .context("setting private OCI pull-state directory mode")?;
-        let blobs = open_or_create_directory(&root, "blobs")?;
-        let blobs = open_or_create_directory(&blobs, "sha256")?;
-        let destination = Self { root, blobs };
-        Ok(destination)
-    }
-
-    fn open_blob(&self, name: &str, create: bool) -> Result<Option<File>> {
-        open_regular_at(&self.blobs, name, create)
-    }
-
-    fn remove_blob(&self, name: &str) -> Result<()> {
-        rustix::fs::unlinkat(&self.blobs, name, rustix::fs::AtFlags::empty())
-            .context("removing invalid OCI blob")
-    }
-
-    fn promote_blob(&self, partial: &str, final_name: &str) -> Result<()> {
-        rustix::fs::renameat(&self.blobs, partial, &self.blobs, final_name)
-            .context("promoting verified OCI blob")?;
-        rustix::fs::fsync(&self.blobs).context("syncing OCI blobs directory")
-    }
-
-    fn store_exact_blob(&self, descriptor: &Descriptor, bytes: &[u8]) -> Result<()> {
-        descriptor.verify(bytes)?;
-        let name = descriptor.digest.encoded();
-        if let Some(mut file) = self.open_blob(&name, false)? {
-            return verify_regular_file(&mut file, descriptor);
-        }
-        atomic_write_at(&self.blobs, &name, bytes)
-    }
-
-    fn atomic_root_write(&self, name: &str, bytes: &[u8]) -> Result<()> {
-        atomic_write_at(&self.root, name, bytes)
-    }
-}
-
-fn open_or_create_directory(directory: &File, name: &str) -> Result<File> {
-    match rustix::fs::mkdirat(
-        directory,
-        name,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR | rustix::fs::Mode::XUSR,
-    ) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(error) => return Err(error).context("creating OCI pull-state directory"),
-    }
-    let descriptor = rustix::fs::openat(
-        directory,
-        name,
-        rustix::fs::OFlags::RDONLY
-            | rustix::fs::OFlags::DIRECTORY
-            | rustix::fs::OFlags::CLOEXEC
-            | rustix::fs::OFlags::NOFOLLOW,
-        rustix::fs::Mode::empty(),
-    )
-    .context("opening OCI pull-state directory")?;
-    Ok(File::from(descriptor))
-}
-
-fn open_regular_at(directory: &File, name: &str, create: bool) -> Result<Option<File>> {
-    ensure!(
-        !name.is_empty() && !name.contains('/'),
-        "OCI pull-state file name must be one component"
-    );
-    let mut flags =
-        rustix::fs::OFlags::RDWR | rustix::fs::OFlags::CLOEXEC | rustix::fs::OFlags::NOFOLLOW;
-    if create {
-        flags |= rustix::fs::OFlags::CREATE;
-    }
-    let descriptor = match rustix::fs::openat(
-        directory,
-        name,
-        flags,
-        rustix::fs::Mode::RUSR | rustix::fs::Mode::WUSR,
-    ) {
-        Ok(descriptor) => descriptor,
-        Err(rustix::io::Errno::NOENT) if !create => return Ok(None),
-        Err(error) => return Err(error).context("opening OCI pull-state file without links"),
-    };
-    let file = File::from(descriptor);
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file(),
-        "OCI pull-state entry is not a regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        ensure!(
-            metadata.nlink() == 1,
-            "OCI pull-state files must not be hard-linked"
-        );
-    }
-    Ok(Some(file))
-}
-
-fn atomic_write_at(directory: &File, name: &str, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_atomic_at(
-        directory,
-        OsStr::new(name),
-        bytes,
-        aos_fs::AtomicWriteOptions::new().mode(0o600),
-    )
-    .context("persisting OCI pull-state file")
-}
-
-async fn verify_regular_file_blocking(
-    mut file: File,
-    descriptor: Descriptor,
-) -> Result<(File, Result<()>)> {
-    tokio::task::spawn_blocking(move || {
-        let outcome = verify_regular_file(&mut file, &descriptor);
-        (file, outcome)
-    })
-    .await
-    .context("OCI blob verification task panicked")
-}
-
-fn verify_regular_file(file: &mut File, descriptor: &Descriptor) -> Result<()> {
-    let metadata = file.metadata()?;
-    ensure!(metadata.len() == descriptor.size, "OCI blob size mismatch");
-    file.seek(SeekFrom::Start(0))?;
-    let mut hasher = aos_core::io::Sha256Writer::sink();
-    std::io::copy(file, &mut hasher).context("hashing OCI blob")?;
-    let actual = Sha256Digest::from_bytes(*hasher.finalize_digest().as_bytes());
-    ensure!(actual == descriptor.digest, "OCI blob digest mismatch");
-    Ok(())
-}
-
 fn validate_content_range(value: Option<&HeaderValue>, offset: u64, total: u64) -> Result<()> {
     let value = value
         .context("resumed blob response lacks Content-Range")?
         .to_str()
         .context("blob Content-Range is not ASCII")?;
-    let range = aos_core::net::parse_content_range(value)
-        .context("blob Content-Range is malformed")?;
+    let range =
+        aos_core::net::parse_content_range(value).context("blob Content-Range is malformed")?;
     let parsed_total = range
         .total
         .context("blob Content-Range must include a total byte size")?;

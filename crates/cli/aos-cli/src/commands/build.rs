@@ -8,6 +8,7 @@
 //! log and status events back to the terminal.
 
 use std::process::Stdio;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use tokio::io::{AsyncRead, AsyncReadExt as _};
@@ -239,82 +240,100 @@ pub async fn run_remote_attr(
     let missing = client.query_missing(&closure).await?;
     spinner.finish_and_clear();
 
-    if missing.is_empty() {
-        printer.info("All paths present on server");
-    } else {
-        printer.info(&format!("Missing: {} paths to upload", missing.len()));
-
-        // Upload missing paths. Partition into small .drv files
-        // (pack together) and large sources (upload individually).
-        const PACK_SIZE_LIMIT: usize = 1024 * 1024; // 1MB threshold
-
-        let mut pack_paths = Vec::new();
-        let mut large_paths = Vec::new();
-
-        for path in &missing {
-            let exported = export_store_path_bounded(path).await?;
-
-            let hash = path
-                .rsplit('/')
-                .next()
-                .and_then(|b| b.split('-').next())
-                .unwrap_or("unknown")
-                .to_string();
-
-            if path.ends_with(".drv") && exported.len() < PACK_SIZE_LIMIT {
-                pack_paths.push(aos_nar::pack::PackPath {
-                    hash,
-                    nar_data: exported,
-                });
-            } else {
-                large_paths.push((hash, exported));
-            }
-        }
-
-        let pack_data = if pack_paths.is_empty() {
-            None
-        } else {
-            Some(aos_nar::pack::create_pack(&pack_paths)?)
-        };
-        let upload_bytes = pack_data
-            .as_ref()
-            .map_or(0, |pack| pack.len() as u64)
-            .checked_add(large_paths.iter().map(|(_, data)| data.len() as u64).sum())
-            .context("remote build upload byte total overflow")?;
-        let progress = printer.transfer("Uploading remote build inputs", upload_bytes);
-
-        // Upload small .drv files as a pack.
-        if !pack_paths.is_empty() {
-            let pack_data = pack_data
-                .as_ref()
-                .context("remote build path pack was not prepared")?;
-            client
-                .upload_pack(pack_data)
-                .await
-                .context("uploading path pack")?;
-            progress.inc(pack_data.len() as u64);
-        }
-
-        // Upload large sources individually.
-        if !large_paths.is_empty() {
-            for (hash, data) in &large_paths {
-                client
-                    .upload(hash, data)
-                    .await
-                    .with_context(|| format!("uploading {hash}"))?;
-                progress.inc(data.len() as u64);
-            }
-        }
-        progress.finish();
-    }
+    upload_missing_store_paths(&client, printer, &missing).await?;
 
     // Request remote build and stream events via ConnectRPC.
     printer.info("Starting remote build...");
+    let (message, success) = stream_remote_build(&client, printer, &drv_str).await?;
 
+    Ok(RemoteBuildResult {
+        derivation: drv_str,
+        message,
+        success,
+    })
+}
+
+/// Exports and uploads store paths missing from the remote builder.
+///
+/// Small `.drv` files are batched into an AOSP pack; large sources are uploaded
+/// individually.
+async fn upload_missing_store_paths(
+    client: &AosClient,
+    printer: &Printer,
+    missing: &[String],
+) -> Result<()> {
+    if missing.is_empty() {
+        printer.info("All paths present on server");
+        return Ok(());
+    }
+
+    printer.info(&format!("Missing: {} paths to upload", missing.len()));
+
+    const PACK_SIZE_LIMIT: usize = 1024 * 1024; // 1MB threshold
+
+    let mut pack_paths = Vec::new();
+    let mut large_paths = Vec::new();
+
+    for path in missing {
+        let exported = export_store_path_bounded(path).await?;
+        let hash = path
+            .rsplit('/')
+            .next()
+            .and_then(|b| b.split('-').next())
+            .unwrap_or("unknown")
+            .to_string();
+
+        if path.ends_with(".drv") && exported.len() < PACK_SIZE_LIMIT {
+            pack_paths.push(aos_nar::pack::PackPath {
+                hash,
+                nar_data: exported,
+            });
+        } else {
+            large_paths.push((hash, exported));
+        }
+    }
+
+    let pack_data = if pack_paths.is_empty() {
+        None
+    } else {
+        Some(aos_nar::pack::create_pack(&pack_paths)?)
+    };
+    let upload_bytes = pack_data
+        .as_ref()
+        .map_or(0, |pack| pack.len() as u64)
+        .checked_add(large_paths.iter().map(|(_, data)| data.len() as u64).sum())
+        .context("remote build upload byte total overflow")?;
+    let progress = printer.transfer("Uploading remote build inputs", upload_bytes);
+
+    if let Some(pack_data) = pack_data.as_ref() {
+        client
+            .upload_pack(pack_data)
+            .await
+            .context("uploading path pack")?;
+        progress.inc(pack_data.len() as u64);
+    }
+
+    for (hash, data) in &large_paths {
+        client
+            .upload(hash, data)
+            .await
+            .with_context(|| format!("uploading {hash}"))?;
+        progress.inc(data.len() as u64);
+    }
+    progress.finish();
+    Ok(())
+}
+
+/// Streams build log and status events for `drv_str` until completion or error.
+async fn stream_remote_build(
+    client: &AosClient,
+    printer: &Printer,
+    drv_str: &str,
+) -> Result<(Option<String>, bool)> {
     let mut message = None;
     let mut success = false;
     client
-        .build(&drv_str, |event| {
+        .build(drv_str, |event| {
             match event.event_type.as_str() {
                 "log" => printer.plain(&event.message),
                 "status" => printer.info(&format!("[status] {}", event.message)),
@@ -342,12 +361,7 @@ pub async fn run_remote_attr(
             true
         })
         .await?;
-
-    Ok(RemoteBuildResult {
-        derivation: drv_str,
-        message,
-        success,
-    })
+    Ok((message, success))
 }
 
 /// Build every package in the `pkgs` set and list the store paths.
@@ -386,11 +400,15 @@ const MAX_EXPORT_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum stderr diagnostic bytes retained from a failing `nix-store --export`.
 const MAX_EXPORT_STDERR_BYTES: usize = 64 * 1024;
 
-/// Exports one Nix store path asynchronously with bounded stdout and stderr
-/// capture so an unexpectedly huge export cannot exhaust memory and the Tokio
-/// runtime worker is never blocked on subprocess I/O.
+/// Hard wall-clock deadline for exporting a single store path.
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Exports one Nix store path asynchronously with bounded stdout/stderr
+/// capture and a hard timeout so an unexpectedly huge or hung export cannot
+/// exhaust memory or stall the build upload pipeline.
 async fn export_store_path_bounded(path: &str) -> Result<Vec<u8>> {
     let mut child = tokio::process::Command::new("nix-store")
+        .envs(aos_nix::env::aos_nix_env())
         .args(["--export", path])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -408,23 +426,38 @@ async fn export_store_path_bounded(path: &str) -> Result<Vec<u8>> {
         .take()
         .context("nix-store --export child missing stderr pipe")?;
 
-    let capture = tokio::try_join!(
-        read_bounded_strict(stdout, MAX_EXPORT_BYTES),
-        read_bounded_draining(stderr, MAX_EXPORT_STDERR_BYTES),
-    );
-    let (stdout_bytes, stderr_bytes) = match capture {
-        Ok(pair) => pair,
-        Err(err) => {
+    let run = async {
+        let (stdout_bytes, stderr_bytes) = tokio::try_join!(
+            read_bounded_strict(stdout, MAX_EXPORT_BYTES),
+            read_bounded_draining(stderr, MAX_EXPORT_STDERR_BYTES),
+        )
+        .with_context(|| format!("exporting {path}"))?;
+
+        let status = child
+            .wait()
+            .await
+            .with_context(|| format!("waiting for nix-store --export for {path}"))?;
+        Ok::<_, anyhow::Error>((status, stdout_bytes, stderr_bytes))
+    };
+
+    let (status, stdout_bytes, stderr_bytes) = match tokio::time::timeout(EXPORT_TIMEOUT, run).await
+    {
+        Ok(Ok(result)) => result,
+        Ok(Err(err)) => {
             let _ = child.kill().await;
             let _ = child.wait().await;
-            return Err(err).with_context(|| format!("exporting {path}"));
+            return Err(err);
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            bail!(
+                "nix-store --export timed out after {}s for {path}",
+                EXPORT_TIMEOUT.as_secs()
+            );
         }
     };
 
-    let status = child
-        .wait()
-        .await
-        .with_context(|| format!("waiting for nix-store --export for {path}"))?;
     if !status.success() {
         let stderr_text = String::from_utf8_lossy(&stderr_bytes);
         let detail = stderr_text.trim();
