@@ -446,15 +446,16 @@ mod snapshot_insert_tests {
     }
 }
 
+#[macro_use]
+mod row_decode;
+
 mod binding_identity;
 mod credential_probe;
 mod credential_registration;
 mod direct_identity;
 mod direct_target;
 mod direct_upload;
-mod external_copy;
 mod mirror_imports;
-mod mirror_publication;
 mod native_direct_upload;
 mod publication_restore;
 pub(crate) use publication_restore::write_authority_fenced_generation_config_key;
@@ -732,16 +733,8 @@ const BINDING_READ_SUMMARY_SQL: &str = "SELECT id, org_id, name, kind, is_instan
      FROM bindings WHERE org_id = ?1 ORDER BY name";
 
 fn invitation_record_from_row(row: Row) -> Result<InvitationRecord> {
-    Ok(InvitationRecord {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        email: row.get(2)?,
-        scope: row.get(3)?,
-        role: row.get(4)?,
-        created_at: row.get(5)?,
-        accepted_at: row.get(6)?,
-        cancelled_at: row.get(7)?,
-        expires_at: row.get(8)?,
+    from_row!(&row => InvitationRecord {
+        id, org_id, email, scope, role, created_at, accepted_at, cancelled_at, expires_at,
     })
 }
 
@@ -844,21 +837,10 @@ pub struct UnreplicatedPlacementObject {
 // The placement occupies one slot in each bulk delete.
 const MAX_PLACEMENT_SCAN_DELETE_IDS: usize = 99;
 
-fn row_to_webhook(row: &Row) -> Result<WebhookRecord> {
-    let events_json: String = row.get(5)?;
-    Ok(WebhookRecord {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        url: row.get(2)?,
-        secret_version_ref: row.get(3)?,
-        credential_fingerprint: row.get(4)?,
-        events: serde_json::from_str(&events_json).unwrap_or_default(),
-        active: row.get(6)?,
-        created_at: row.get(7)?,
-        resource_version: row.get(8)?,
-        updated_at: row.get(9)?,
-    })
-}
+row_decoder!(fn row_to_webhook -> WebhookRecord {
+    id, org_id, url, secret_version_ref, credential_fingerprint, events: json_default,
+    active, created_at, resource_version, updated_at,
+});
 
 /// Maximum active and inactive webhook subscriptions retained by one org.
 pub const MAX_WEBHOOKS_PER_ORG: usize = 100;
@@ -926,63 +908,30 @@ const BINARY_CACHE_COLUMNS: &str = "id, stable_id, scope_key, owner_scope_key, o
      visibility, priority, compression, want_mass_query, \
      created_at, deleted_at, purge_after, resource_version, updated_at";
 
-/// Maps a `binary_caches` row into a [`BinaryCache`].
-fn row_to_binary_cache(row: &Row) -> Result<BinaryCache> {
-    Ok(BinaryCache {
-        id: row.get(0)?,
-        stable_id: row.get(1)?,
-        scope_key: row.get(2)?,
-        owner_scope_key: row.get(3)?,
-        org_id: row.get(4)?,
-        slug: row.get(5)?,
-        name: row.get(6)?,
-        visibility: row.get(7)?,
-        priority: row.get(8)?,
-        compression: row.get(9)?,
-        want_mass_query: row.get(10)?,
-        created_at: row.get(11)?,
-        deleted_at: row.get(12)?,
-        purge_after: row.get(13)?,
-        resource_version: row.get(14)?,
-        updated_at: row.get(15)?,
-    })
-}
+row_decoder!(
+    /// Maps a `binary_caches` row into a [`BinaryCache`].
+    fn row_to_binary_cache -> BinaryCache {
+        id, stable_id, scope_key, owner_scope_key, org_id, slug, name, visibility,
+        priority, compression, want_mass_query, created_at, deleted_at, purge_after,
+        resource_version, updated_at,
+    }
+);
 
-fn row_to_registry(row: &Row) -> Result<RegistryRecord> {
-    let trust_json: String = row.get(5)?;
-    Ok(RegistryRecord {
-        id: row.get(0)?,
-        stable_id: row.get(1)?,
-        scope_key: row.get(2)?,
-        owner_scope_key: row.get(3)?,
-        slug: row.get(4)?,
-        trust_keys: serde_json::from_str(&trust_json).unwrap_or_default(),
-        require_signatures: row.get(6)?,
-        org_id: row.get(7)?,
-        project_path: row.get(8)?,
-        visibility: row.get(9)?,
-        crawl_policy: row.get(10)?,
-        llms_txt_body: row.get(11)?,
-        resource_version: row.get(12)?,
-        updated_at: row.get(13)?,
-    })
-}
+row_decoder!(fn row_to_registry -> RegistryRecord {
+    id, stable_id, scope_key, owner_scope_key, slug, trust_keys: json_default,
+    require_signatures, org_id, project_path, visibility, crawl_policy, llms_txt_body,
+    resource_version, updated_at,
+});
 
-/// Map a `mirror_sources` row (selected in column order
-/// `upstream_url, mode, verify, schedule_secs, last_sync_at, last_sync_status,
-/// last_sync_error, upstream_frontier`) into a [`MirrorSource`].
-fn row_to_mirror_source(row: &Row) -> Result<MirrorSource> {
-    Ok(MirrorSource {
-        upstream_url: row.get(0)?,
-        mode: row.get(1)?,
-        verify: row.get(2)?,
-        schedule_secs: row.get(3)?,
-        last_sync_at: row.get(4)?,
-        last_sync_status: row.get(5)?,
-        last_sync_error: row.get(6)?,
-        upstream_frontier: row.get(7)?,
-    })
-}
+row_decoder!(
+    /// Map a `mirror_sources` row (selected in column order
+    /// `upstream_url, mode, verify, schedule_secs, last_sync_at, last_sync_status,
+    /// last_sync_error, upstream_frontier`) into a [`MirrorSource`].
+    fn row_to_mirror_source -> MirrorSource {
+        upstream_url, mode, verify, schedule_secs, last_sync_at, last_sync_status,
+        last_sync_error, upstream_frontier,
+    }
+);
 
 /// Normalizes a topology-domain hostname without accepting URL components.
 fn normalize_topology_hostname(hostname: &str) -> Result<String> {
@@ -1131,252 +1080,87 @@ const OPERATION_COLUMNS: &str = "operation_id, operation_kind, authorization_sco
     state, progress_current, progress_total, detail_json, error,
     created_at, started_at, finished_at, resource_version";
 
-fn row_to_domain(row: &Row) -> Result<DomainRecord> {
-    Ok(DomainRecord {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        hostname: row.get(2)?,
-        desired_dns_provider: row.get(3)?,
-        observed_dns_state: row.get(4)?,
-        desired_tls_provider: row.get(5)?,
-        observed_tls_state: row.get(6)?,
-        access_provider_json: row.get(7)?,
-        verified_at: row.get(8)?,
-        created_at: row.get(9)?,
-        updated_at: row.get(10)?,
-        resource_version: row.get(11)?,
-    })
-}
+row_decoder!(fn row_to_domain -> DomainRecord {
+    id, org_id, hostname, desired_dns_provider, observed_dns_state, desired_tls_provider,
+    observed_tls_state, access_provider_json, verified_at, created_at, updated_at,
+    resource_version,
+});
 
-fn row_to_surface_placement(row: &Row) -> Result<SurfacePlacementRecord> {
-    Ok(SurfacePlacementRecord {
-        id: row.get(0)?,
-        registry_id: row.get(1)?,
-        cache_id: row.get(2)?,
-        name: row.get(3)?,
-        binding_id: row.get(4)?,
-        prefix: row.get(5)?,
-        derived_role: row.get(6)?,
-        state: row.get(7)?,
-        completeness: row.get(8)?,
-        hash_range_start: row.get(9)?,
-        hash_range_end: row.get(10)?,
-        mutable_publication_id: row.get(11)?,
-        effective_read_enabled: row.get(12)?,
-        effective_write_enabled: row.get(13)?,
-        read_order: row.get(14)?,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-        resource_version: row.get(17)?,
-        kind: row.get(18)?,
-        desired_state: row.get(19)?,
-        desired_read_enabled: row.get(20)?,
-        write_spec_version: row.get(21)?,
-        requires_conditional_writes: row.get(22)?,
-        observed_at: row.get(23)?,
-        observation_version: row.get(24)?,
-        watermark_resource_version: row.get(25)?,
-        watermark_pending_publication_id: row.get(26)?,
-        write_authority_id: row.get(27)?,
-        authority_desired_placement_id: row.get(28)?,
-        authority_observed_placement_id: row.get(29)?,
-        authority_desired_write_spec_version: row.get(30)?,
-        authority_observed_write_spec_version: row.get(31)?,
-        authority_desired_binding_write_revision: row.get(32)?,
-        authority_observed_binding_write_revision: row.get(33)?,
-        authority_desired_generation: row.get(34)?,
-        authority_observed_generation: row.get(35)?,
-        authority_reconciliation_state: row.get(36)?,
-    })
-}
+row_decoder!(fn row_to_surface_placement -> SurfacePlacementRecord {
+    id, registry_id, cache_id, name, binding_id, prefix, derived_role, state, completeness,
+    hash_range_start, hash_range_end, mutable_publication_id, effective_read_enabled,
+    effective_write_enabled, read_order, created_at, updated_at, resource_version, kind,
+    desired_state, desired_read_enabled, write_spec_version, requires_conditional_writes,
+    observed_at, observation_version, watermark_resource_version,
+    watermark_pending_publication_id, write_authority_id, authority_desired_placement_id,
+    authority_observed_placement_id, authority_desired_write_spec_version,
+    authority_observed_write_spec_version, authority_desired_binding_write_revision,
+    authority_observed_binding_write_revision, authority_desired_generation,
+    authority_observed_generation, authority_reconciliation_state,
+});
 
-fn row_to_binding_write_revision(row: &Row) -> Result<BindingWriteRevisionRecord> {
-    Ok(BindingWriteRevisionRecord {
-        binding_id: row.get(0)?,
-        revision: row.get(1)?,
-        write_credential_version_ref: row.get(2)?,
-        write_credential_purpose: row.get(3)?,
-        write_credential_generation: row.get(4)?,
-        writes_supported: row.get(5)?,
-        conditional_writes_supported: row.get(6)?,
-        revision_fingerprint: row.get(7)?,
-        capability_fingerprint: row.get(8)?,
-        created_at: row.get(9)?,
-    })
-}
+row_decoder!(fn row_to_binding_write_revision -> BindingWriteRevisionRecord {
+    binding_id, revision, write_credential_version_ref, write_credential_purpose,
+    write_credential_generation, writes_supported, conditional_writes_supported,
+    revision_fingerprint, capability_fingerprint, created_at,
+});
 
-fn row_to_binding_write_observation(row: &Row) -> Result<BindingWriteObservationRecord> {
-    Ok(BindingWriteObservationRecord {
-        binding_id: row.get(0)?,
-        revision: row.get(1)?,
-        state: row.get(2)?,
-        validated_at: row.get(3)?,
-        error: row.get(4)?,
-        observation_version: row.get(5)?,
-    })
-}
+row_decoder!(fn row_to_binding_write_observation -> BindingWriteObservationRecord {
+    binding_id, revision, state, validated_at, error, observation_version,
+});
 
-fn row_to_surface_write_authority(row: &Row) -> Result<SurfaceWriteAuthorityRecord> {
-    Ok(SurfaceWriteAuthorityRecord {
-        id: row.get(0)?,
-        incarnation_id: row.get(1)?,
-        registry_id: row.get(2)?,
-        cache_id: row.get(3)?,
-        mode: row.get(4)?,
-        desired_placement_id: row.get(5)?,
-        desired_write_spec_version: row.get(6)?,
-        desired_binding_write_revision: row.get(7)?,
-        desired_generation: row.get(8)?,
-        observed_placement_id: row.get(9)?,
-        observed_write_spec_version: row.get(10)?,
-        observed_binding_write_revision: row.get(11)?,
-        observed_generation: row.get(12)?,
-        reconciliation_state: row.get(13)?,
-        reconciliation_error: row.get(14)?,
-        resource_version: row.get(15)?,
-        created_at: row.get(16)?,
-        updated_at: row.get(17)?,
-    })
-}
+row_decoder!(fn row_to_surface_write_authority -> SurfaceWriteAuthorityRecord {
+    id, incarnation_id, registry_id, cache_id, mode, desired_placement_id,
+    desired_write_spec_version, desired_binding_write_revision, desired_generation,
+    observed_placement_id, observed_write_spec_version, observed_binding_write_revision,
+    observed_generation, reconciliation_state, reconciliation_error, resource_version,
+    created_at, updated_at,
+});
 
-fn row_to_cache_population_target(row: &Row) -> Result<CachePopulationTargetRecord> {
-    Ok(CachePopulationTargetRecord {
-        id: row.get(0)?,
-        cache_id: row.get(1)?,
-        registry_id: row.get(2)?,
-        trigger_kind: row.get(3)?,
-        required: row.get(4)?,
-        placement_policy_revision_id: row.get(5)?,
-        selector_json: row.get(6)?,
-        validation_gate: row.get(7)?,
-        enabled: row.get(8)?,
-        resource_version: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
-    })
-}
+row_decoder!(fn row_to_cache_population_target -> CachePopulationTargetRecord {
+    id, cache_id, registry_id, trigger_kind, required, placement_policy_revision_id,
+    selector_json, validation_gate, enabled, resource_version, created_at, updated_at,
+});
 
-fn row_to_surface_object(row: &Row) -> Result<SurfaceObjectRecord> {
-    Ok(SurfaceObjectRecord {
-        id: row.get(0)?,
-        registry_id: row.get(1)?,
-        cache_id: row.get(2)?,
-        object_key: row.get(3)?,
-        object_kind: row.get(4)?,
-        content_hash: row.get(5)?,
-        size: row.get(6)?,
-        mutable_publication_id: row.get(7)?,
-        lifecycle_state: row.get(8)?,
-        tombstoned_at: row.get(9)?,
-        created_at: row.get(10)?,
-        updated_at: row.get(11)?,
-        resource_version: row.get(12)?,
-    })
-}
+row_decoder!(fn row_to_surface_object -> SurfaceObjectRecord {
+    id, registry_id, cache_id, object_key, object_kind, content_hash, size,
+    mutable_publication_id, lifecycle_state, tombstoned_at, created_at, updated_at,
+    resource_version,
+});
 
-fn row_to_topology_plan(row: &Row) -> Result<TopologyPlanRecord> {
-    Ok(TopologyPlanRecord {
-        plan_id: row.get(0)?,
-        plan_kind: row.get(1)?,
-        actor_kind: row.get(2)?,
-        actor_id: row.get(3)?,
-        actor_label: row.get(4)?,
-        scope: row.get(5)?,
-        input_versions_json: row.get(6)?,
-        effects_json: row.get(7)?,
-        warnings_json: row.get(8)?,
-        confirmation_hash: row.get(9)?,
-        request_idempotency_key: row.get(10)?,
-        request_digest: row.get(11)?,
-        apply_idempotency_key: row.get(12)?,
-        apply_result_json: row.get(13)?,
-        created_at: row.get(14)?,
-        expires_at: row.get(15)?,
-        applied_at: row.get(16)?,
-        actor_incarnation: row.get(17)?,
-        expired_at: row.get(18)?,
-    })
-}
+row_decoder!(fn row_to_topology_plan -> TopologyPlanRecord {
+    plan_id, plan_kind, actor_kind, actor_id, actor_label, scope, input_versions_json,
+    effects_json, warnings_json, confirmation_hash, request_idempotency_key,
+    request_digest, apply_idempotency_key, apply_result_json, created_at, expires_at,
+    applied_at, actor_incarnation, expired_at,
+});
 
-fn row_to_topology_operation(row: &Row) -> Result<TopologyOperationRecord> {
-    Ok(TopologyOperationRecord {
-        operation_id: row.get(0)?,
-        operation_kind: row.get(1)?,
-        authorization_scope_key: row.get(2)?,
-        control_permission: row.get(3)?,
-        primary_target_kind: row.get(4)?,
-        primary_target_stable_id: row.get(5)?,
-        primary_target_generation_key: row.get(6)?,
-        primary_target_configuration_digest: row.get(7)?,
-        state: row.get(8)?,
-        progress_current: row.get(9)?,
-        progress_total: row.get(10)?,
-        detail_json: row.get(11)?,
-        error: row.get(12)?,
-        created_at: row.get(13)?,
-        started_at: row.get(14)?,
-        finished_at: row.get(15)?,
-        resource_version: row.get(16)?,
-    })
-}
+row_decoder!(fn row_to_topology_operation -> TopologyOperationRecord {
+    operation_id, operation_kind, authorization_scope_key, control_permission,
+    primary_target_kind, primary_target_stable_id, primary_target_generation_key,
+    primary_target_configuration_digest, state, progress_current, progress_total,
+    detail_json, error, created_at, started_at, finished_at, resource_version,
+});
 
-fn row_to_idp_config(row: &Row) -> Result<IdpConfigRecord> {
-    Ok(IdpConfigRecord {
-        org_id: row.get(0)?,
-        issuer: row.get(1)?,
-        authorization_endpoint: row.get(2)?,
-        token_endpoint: row.get(3)?,
-        jwks_uri: row.get(4)?,
-        client_id: row.get(5)?,
-        client_secret_enc: row.get(6)?,
-        scopes: row.get(7)?,
-        groups_claim: row.get(8)?,
-        role_map_json: row.get(9)?,
-        allow_jit: row.get(10)?,
-        enforce_sso: row.get(11)?,
-        default_role: row.get(12)?,
-        resource_version: row.get(13)?,
-        incarnation_id: row.get(14)?,
-        mutation_plan_id: row.get(15)?,
-    })
-}
+row_decoder!(fn row_to_idp_config -> IdpConfigRecord {
+    org_id, issuer, authorization_endpoint, token_endpoint, jwks_uri, client_id,
+    client_secret_enc, scopes, groups_claim, role_map_json, allow_jit, enforce_sso,
+    default_role, resource_version, incarnation_id, mutation_plan_id,
+});
 
 /// The `change_requests` columns, in the order [`row_to_changeset`] reads.
 const CHANGESET_COLUMNS: &str = "change_id, actor_kind, actor_id, actor_label, scope, status, \
      summary, created_at, applied_at, reverted_by_change_id, git_ref, git_commit, \
      title, body, closed_at";
 
-fn row_to_changeset(row: &Row) -> Result<ChangesetRow> {
-    Ok(ChangesetRow {
-        change_id: row.get(0)?,
-        actor_kind: row.get(1)?,
-        actor_id: row.get(2)?,
-        actor_label: row.get(3)?,
-        scope: row.get(4)?,
-        status: row.get(5)?,
-        summary: row.get(6)?,
-        created_at: row.get(7)?,
-        applied_at: row.get(8)?,
-        reverted_by_change_id: row.get(9)?,
-        git_ref: row.get(10)?,
-        git_commit: row.get(11)?,
-        title: row.get(12)?,
-        body: row.get(13)?,
-        closed_at: row.get(14)?,
-    })
-}
+row_decoder!(fn row_to_changeset -> ChangesetRow {
+    change_id, actor_kind, actor_id, actor_label, scope, status, summary, created_at,
+    applied_at, reverted_by_change_id, git_ref, git_commit, title, body, closed_at,
+});
 
-fn row_to_oidc_flow(row: &Row) -> Result<OidcFlowRecord> {
-    Ok(OidcFlowRecord {
-        state: row.get(0)?,
-        org_id: row.get(1)?,
-        verifier_id: row.get(2)?,
-        nonce: row.get(3)?,
-        code_verifier: row.get(4)?,
-        redirect_after: row.get(5)?,
-        expires_at: row.get(6)?,
-    })
-}
+row_decoder!(fn row_to_oidc_flow -> OidcFlowRecord {
+    state, org_id, verifier_id, nonce, code_verifier, redirect_after, expires_at,
+});
 
 fn row_to_webauthn_challenge(row: &Row) -> Result<WebauthnChallengeRecord> {
     let session_id_hash: Option<String> = row.get(4)?;
@@ -1392,91 +1176,41 @@ fn row_to_webauthn_challenge(row: &Row) -> Result<WebauthnChallengeRecord> {
         _ => anyhow::bail!("webauthn challenge session binding is malformed"),
     };
 
-    Ok(WebauthnChallengeRecord {
-        challenge: row.get(0)?,
-        user_id: row.get(1)?,
-        kind: row.get(2)?,
-        expires_at: row.get(3)?,
-        registration_binding,
+    from_row!(row => WebauthnChallengeRecord {
+        challenge, user_id, kind, expires_at, registration_binding = registration_binding,
     })
 }
 
-fn row_to_webauthn_credential(row: &Row) -> Result<WebauthnCredentialRecord> {
-    Ok(WebauthnCredentialRecord {
-        id: row.get(0)?,
-        user_id: row.get(1)?,
-        credential_id: row.get(2)?,
-        public_key: row.get(3)?,
-        sign_count: row.get(4)?,
-        transports: row.get(5)?,
-        label: row.get(6)?,
-        created_at: row.get(7)?,
-        last_used_at: row.get(8)?,
-        owner_incarnation: row.get(9)?,
-    })
-}
+row_decoder!(fn row_to_webauthn_credential -> WebauthnCredentialRecord {
+    id, user_id, credential_id, public_key, sign_count, transports, label, created_at,
+    last_used_at, owner_incarnation,
+});
 
 fn row_to_org(row: &Row) -> Result<OrgRecord> {
-    Ok(OrgRecord {
-        id: row.get(0)?,
-        stable_id: row.get(1)?,
-        slug: row.get(2)?,
-        name: row.get(3)?,
-        created_at: row.get(4)?,
-        resource_version: row.get(5)?,
-        updated_at: row.get::<Option<i64>>(6)?.unwrap_or(row.get(4)?),
+    let created_at: i64 = row.get(4)?;
+    from_row!(row, r => OrgRecord {
+        id, stable_id, slug, name,
+        created_at = { let _skip: i64 = r.next()?; created_at },
+        resource_version,
+        updated_at = r.next::<Option<i64>>()?.unwrap_or(created_at),
     })
 }
 
-fn row_to_binding(row: &Row) -> Result<BindingRecord> {
-    Ok(BindingRecord {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        name: row.get(2)?,
-        kind: row.get(3)?,
-        is_instance_default: row.get(4)?,
-        stable_id: row.get(5)?,
-        owner_scope_key: row.get(6)?,
-        local_root_path: row.get(7)?,
-        object_bucket: row.get(8)?,
-        object_prefix: row.get(9)?,
-        endpoint_scheme: row.get(10)?,
-        endpoint_host_kind: row.get(11)?,
-        endpoint_host_bytes: row.get(12)?,
-        endpoint_port: row.get(13)?,
-        signing_region: row.get(14)?,
-        access_mode: row.get(15)?,
-        resource_version: row.get(16)?,
-        created_at: row.get(17)?,
-        updated_at: row.get(18)?,
-    })
-}
+row_decoder!(fn row_to_binding -> BindingRecord {
+    id, org_id, name, kind, is_instance_default, stable_id, owner_scope_key,
+    local_root_path, object_bucket, object_prefix, endpoint_scheme, endpoint_host_kind,
+    endpoint_host_bytes, endpoint_port, signing_region, access_mode, resource_version,
+    created_at, updated_at,
+});
 
-fn row_to_binding_read_detail(row: &Row) -> Result<BindingReadDetail> {
-    Ok(BindingReadDetail {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        name: row.get(2)?,
-        kind: row.get(3)?,
-        is_instance_default: row.get(4)?,
-        stable_id: row.get(5)?,
-        owner_scope_key: row.get(6)?,
-        resource_version: row.get(7)?,
-        created_at: row.get(8)?,
-        updated_at: row.get(9)?,
-    })
-}
+row_decoder!(fn row_to_binding_read_detail -> BindingReadDetail {
+    id, org_id, name, kind, is_instance_default, stable_id, owner_scope_key,
+    resource_version, created_at, updated_at,
+});
 
-fn row_to_binding_read_summary(row: &Row) -> Result<BindingReadSummary> {
-    Ok(BindingReadSummary {
-        id: row.get(0)?,
-        org_id: row.get(1)?,
-        name: row.get(2)?,
-        kind: row.get(3)?,
-        is_instance_default: row.get(4)?,
-        stable_id: row.get(5)?,
-    })
-}
+row_decoder!(fn row_to_binding_read_summary -> BindingReadSummary {
+    id, org_id, name, kind, is_instance_default, stable_id,
+});
 
 /// Builds a managed registry's canonical slug from its coordinates.
 ///
@@ -2231,7 +1965,7 @@ pub use direct_upload::*;
 
 pub use mirror_imports::*;
 
-pub use mirror_publication::*;
+pub use registry_accounting::SurfaceObjectUsageRecord;
 
 pub use storage_authority::*;
 

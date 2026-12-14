@@ -12,6 +12,7 @@ const CONSOLE_BOOTSTRAP_VERSION: &[u8] = b"bootstrap-api=object-v1\n";
 fn main() -> io::Result<()> {
     println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_JS");
     println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_WASM");
+    println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_WASM_GZ");
     println!("cargo:rerun-if-env-changed=AOS_HUB_CONSOLE_CSS");
 
     let manifest_dir = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").ok_or_else(|| {
@@ -34,11 +35,18 @@ fn main() -> io::Result<()> {
         &output.join("hub-console.js"),
         b"document.body.textContent = 'The AOS Hub console asset is unavailable in this development build.';\n",
     )?;
-    let console_wasm = stage(
-        "AOS_HUB_CONSOLE_WASM",
-        &output.join("hub-console_bg.wasm"),
-        &[],
-    )?;
+    let console_wasm = read_optional("AOS_HUB_CONSOLE_WASM", &[])?;
+    let console_wasm_gz = match env::var_os("AOS_HUB_CONSOLE_WASM_GZ") {
+        Some(source) => {
+            println!(
+                "cargo:rerun-if-changed={}",
+                PathBuf::from(&source).display()
+            );
+            fs::read(source)?
+        }
+        None => gzip_stored(&console_wasm),
+    };
+    write_staged(&output.join("hub-console_bg.wasm.gz"), &console_wasm_gz)?;
     let console_css = stage(
         "AOS_HUB_CONSOLE_CSS",
         &output.join("hub-console.css"),
@@ -68,17 +76,20 @@ fn read_static(manifest_dir: &Path, relative: &str) -> io::Result<Vec<u8>> {
     fs::read(path)
 }
 
-fn stage(variable: &str, destination: &Path, fallback: &[u8]) -> io::Result<Vec<u8>> {
-    let contents = match env::var_os(variable) {
+fn read_optional(variable: &str, fallback: &[u8]) -> io::Result<Vec<u8>> {
+    match env::var_os(variable) {
         Some(source) => {
             println!(
                 "cargo:rerun-if-changed={}",
                 PathBuf::from(&source).display()
             );
-            fs::read(source)?
+            fs::read(source)
         }
-        None => fallback.to_vec(),
-    };
+        None => Ok(fallback.to_vec()),
+    }
+}
+
+fn write_staged(destination: &Path, contents: &[u8]) -> io::Result<()> {
     // Store artifacts are read-only. Copying their permissions into OUT_DIR
     // makes the next incremental build unable to replace the staged assets.
     // Replace any older copied output and create a normal writable build file.
@@ -87,8 +98,52 @@ fn stage(variable: &str, destination: &Path, fallback: &[u8]) -> io::Result<Vec<
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(error) => return Err(error),
     }
-    fs::write(destination, &contents)?;
+    fs::write(destination, contents)
+}
+
+fn stage(variable: &str, destination: &Path, fallback: &[u8]) -> io::Result<Vec<u8>> {
+    let contents = read_optional(variable, fallback)?;
+    write_staged(destination, &contents)?;
     Ok(contents)
+}
+
+/// Wraps `input` in a valid RFC 1952 gzip stream using uncompressed DEFLATE
+/// stored blocks so local dev builds work without `[build-dependencies]` or
+/// an external `gzip` binary. Production Nix builds pass `AOS_HUB_CONSOLE_WASM_GZ`
+/// compressed at `gzip -9`.
+fn gzip_stored(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() + 32);
+    // RFC 1952 header: ID1, ID2, CM=deflate, FLG=0, MTIME=0, XFL=0, OS=unknown.
+    out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff]);
+    if input.is_empty() {
+        out.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+    } else {
+        let mut chunks = input.chunks(u16::MAX as usize).peekable();
+        while let Some(chunk) = chunks.next() {
+            let bfinal = u8::from(chunks.peek().is_none());
+            let len = chunk.len() as u16;
+            out.push(bfinal);
+            out.extend_from_slice(&len.to_le_bytes());
+            out.extend_from_slice(&(!len).to_le_bytes());
+            out.extend_from_slice(chunk);
+        }
+    }
+    let crc = crc32_ieee(input);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out.extend_from_slice(&(input.len() as u32).to_le_bytes());
+    out
+}
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xffff_ffffu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 /// Minimal pure-Rust FIPS 180-4 SHA-256 implementation so `build.rs` needs no

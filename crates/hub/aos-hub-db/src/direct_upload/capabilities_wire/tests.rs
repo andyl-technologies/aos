@@ -137,13 +137,6 @@ pub(crate) fn profile() -> DirectExternalStorageCapabilities {
             read_credential: credential("read"),
             presign_credential: credential("presign"),
         },
-        issuer_installation: crate::storage_authority::lease::control::IssuerInstallation {
-            format_version: 1,
-            authority: write.authority.clone(),
-            issuer_resource_id: "retained-independent-volume".into(),
-            runtime_identity: "dedicated-issuer".into(),
-            executor_identity: EXECUTOR.into(),
-        },
         issuer_key_id: "independent-public-verifier".into(),
         issuer_public_key: "ab".repeat(32),
         write_cohort: write,
@@ -241,7 +234,7 @@ fn external_profiles_bind_actual_selected_purpose_and_immutable_issuer_domain() 
         match index {
             0 => changed.selector.write_credential.generation = WireInteger::new(1),
             1 => changed.read_cohort.credential.purpose = LeasePurpose::Write,
-            2 => changed.issuer_installation.executor_identity = "another-executor".into(),
+            2 => changed.read_cohort.executor_identity = "another-executor".into(),
             3 => changed.selector.association.binding_resource_version = integer(1),
             4 => changed.staging_prefix = "outside/.aos-direct-upload".into(),
             _ => changed.issuer_public_key = "invalid-public-key".into(),

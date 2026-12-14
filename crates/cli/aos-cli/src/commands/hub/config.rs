@@ -1,8 +1,7 @@
 //! Handles hub config commands and their domain-specific request validation.
 
 use crate::cli::HubConfigCmd;
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::run_read;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -19,10 +18,9 @@ pub(super) async fn config(printer: &Printer, command: &HubConfigCmd) -> Result<
             scope,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListChangesetsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListChangesets,
                 &hub_types::ListChangesetsRequest {
                     scope: scope.clone(),
@@ -33,10 +31,9 @@ pub(super) async fn config(printer: &Printer, command: &HubConfigCmd) -> Result<
             .await
         }
         HubConfigCmd::Show { access, change_id } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetChangesetResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetChangeset,
                 &hub_types::GetChangesetRequest {
                     change_id: change_id.clone(),
@@ -49,10 +46,9 @@ pub(super) async fn config(printer: &Printer, command: &HubConfigCmd) -> Result<
             registry,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GitLogResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GitLog,
                 &hub_types::GitLogRequest {
                     slug: registry.clone(),
@@ -68,10 +64,9 @@ pub(super) async fn config(printer: &Printer, command: &HubConfigCmd) -> Result<
             from,
             to,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GitDiffResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GitDiff,
                 &hub_types::GitDiffRequest {
                     slug: registry.clone(),
@@ -86,10 +81,9 @@ pub(super) async fn config(printer: &Printer, command: &HubConfigCmd) -> Result<
             registry,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListChangeRequestsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListChangeRequests,
                 &hub_types::ListChangeRequestsRequest {
                     slug: registry.clone(),

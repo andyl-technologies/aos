@@ -22,10 +22,7 @@ use crate::storage_work::StorageWorkPlan;
 /// Exact delegated-stage and server-owned external multipart controls.
 pub mod stage;
 
-/// Exact provider-incarnation commitments for conditional deletion.
-pub mod deletion;
-
-/// Immutable same-binding topology-copy originals and physical ownership.
+/// Source-object identity and guarded closure types shared by conditional reads.
 pub mod copy;
 
 /// First bounded consumer endpoint; older Workers reject the unknown route.

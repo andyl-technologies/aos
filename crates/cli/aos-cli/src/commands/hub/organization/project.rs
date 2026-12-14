@@ -1,10 +1,7 @@
 //! Handles hub project commands and their domain-specific request validation.
 
 use crate::cli::{HubProjectCmd, HubProjectCreateCmd, HubProjectDeleteCmd};
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{
-    apply_project_plan, topology_apply, topology_plan, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -24,10 +21,9 @@ pub(in crate::commands::hub) async fn project(
             org,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListProjectsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListProjects,
                 &hub_types::ListProjectsRequest {
                     org_slug: org.clone(),
@@ -45,11 +41,9 @@ pub(in crate::commands::hub) async fn project(
                 name,
                 if_version,
             }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanCreateProject,
                     &hub_types::PlanCreateProjectRequest {
                         org_slug: org.clone(),
@@ -58,27 +52,17 @@ pub(in crate::commands::hub) async fn project(
                         idempotency_key: request.idempotency_key.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubProjectCreateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::ProjectResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::CreateProject,
-                    apply,
-                    apply_project_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::CreateProject).await
             }
         },
         HubProjectCmd::Show { access, org, path } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ProjectResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetProject,
                 &hub_types::GetProjectRequest {
                     org_slug: org.clone(),
@@ -94,11 +78,9 @@ pub(in crate::commands::hub) async fn project(
                 path,
                 if_version,
             }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanDeleteProject,
                     &hub_types::PlanDeleteProjectRequest {
                         org_slug: org.clone(),
@@ -106,20 +88,11 @@ pub(in crate::commands::hub) async fn project(
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubProjectDeleteCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::DeleteTopologyResourceResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::DeleteProject,
-                    apply,
-                    apply_project_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::DeleteProject).await
             }
         },
     }

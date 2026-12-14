@@ -15,7 +15,7 @@ mod tags;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{CopyableCommand, EmptyState, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{CopyableCommand, EmptyState, InlineError, PlanReview, StatusBadge};
 pub(super) use crate::formatting::{display_or, format_bytes};
 use crate::mutation::{PendingPlan, idempotency_key, scoped_workflow_tasks, watch_draft};
 use crate::transport::ApiClient;
@@ -344,10 +344,7 @@ fn CreateContainerRepositoryForm(
                 <button class="button" type="submit" disabled=move || busy.get()>"Review repository creation"</button>
             </div>
         </form>
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-        })}
+        <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
     }
 }
 
@@ -448,8 +445,7 @@ fn RepositoryDetail(
             {can_manage.then(|| view! {
                 <form class="editor-form" on:submit=on_plan><label><span>"Description"</span><textarea maxlength="512" rows="3" prop:value=move || description.get() on:input=move |event| description.set(event_target_value(&event))></textarea></label><div class="form-actions"><button class="button" type="submit" disabled=move || busy.get()>"Review description"</button></div></form>
             })}
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
             {can_manage.then(|| view! {
                 <details class="advanced-controls danger-subworkflow">
                     <summary>"Delete repository"</summary>
@@ -563,10 +559,7 @@ fn DeleteContainerRepositoryForm(
                 <button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get().trim() != button_target>"Review deletion"</button>
             </div>
         </form>
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! {
-            <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-        })}
+        <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
     }
 }
 

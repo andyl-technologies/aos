@@ -1,0 +1,12 @@
+# Generation-8 additions to the immutable generation-7 classification.
+release_channel_advances	retain	registry_id	integer	no	1	retain
+release_channel_advances	retain	channel	text	no	2	retain
+release_channel_advances	retain	prior_generation	integer	no	0	retain
+release_channel_advances	retain	new_generation	integer	no	3	retain
+release_channel_advances	retain	first_partition	integer	no	0	retain
+release_channel_advances	retain	last_partition	integer	no	0	retain
+release_channel_advances	retain	manifest_digest	text	no	0	retain
+release_channel_advances	retain	publication_receipt_digest	text	no	0	retain
+release_channel_advances	retain	operation_digest	text	no	0	retain
+release_channel_advances	retain	receipt_json	text	no	0	private_json
+release_channel_advances	retain	committed_at	integer	no	0	retain

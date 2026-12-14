@@ -4,7 +4,6 @@ use anyhow::{ensure, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 
-use crate::storage_authority::lease::control::IssuerInstallation;
 use crate::storage_authority::lease::LeaseAssociation;
 use crate::storage_authority::lease::LeaseCohort;
 use crate::storage_authority::lease::LeaseEffect;
@@ -85,8 +84,6 @@ impl DirectExternalProfileSelector {
 pub struct DirectExternalStorageCapabilities {
     /// Exact requested server-resolved binding/purpose selector.
     pub selector: DirectExternalProfileSelector,
-    /// Independent retained issuer resource and immutable authority attachment.
-    pub issuer_installation: IssuerInstallation,
     /// Independently configured issuer verifier identity.
     pub issuer_key_id: String,
     /// Canonical lowercase hexadecimal Ed25519 public key, never a signing seed.
@@ -124,7 +121,6 @@ impl DirectExternalStorageCapabilities {
     /// invalid verifier/policy/timing facts or excessive profile encoding.
     pub fn validate(&self) -> Result<()> {
         self.selector.validate()?;
-        self.issuer_installation.validate()?;
         self.timing_profile.validate()?;
         ensure!(
             valid_direct_identity(&self.issuer_key_id)
@@ -150,10 +146,8 @@ impl DirectExternalStorageCapabilities {
         let read = &self.read_cohort;
         ensure!(
             write.authority == read.authority
-                && write.authority == self.issuer_installation.authority
                 && write.authority.authority_id == self.selector.physical_authority_id
                 && write.executor_identity == read.executor_identity
-                && write.executor_identity == self.issuer_installation.executor_identity
                 && write.alias == read.alias
                 && write.association == read.association
                 && write.association == self.selector.association

@@ -159,28 +159,32 @@ impl DurableObject for HybridObjectGuard {
             )
             .await;
         }
-        if path == "/direct-guard-turn" {
-            return crate::direct_guard::physical_fetch(&mut request, &self.env, &self.state).await;
-        }
-        if path == crate::direct_guard::INLINE_TURN_PATH {
-            return crate::direct_guard::inline_physical_fetch(
-                &mut request,
-                &self.env,
-                &self.state,
-            )
-            .await;
-        }
-        if matches!(
-            path.as_str(),
-            aos_hub_db::direct_upload::DIRECT_FINAL_GUARD_PATH
-                | aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
-        ) {
-            return crate::direct_guard::physical_lookup(&mut request, &self.env, &self.state)
+        #[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
+        {
+            if path == "/direct-guard-turn" {
+                return crate::direct_guard::physical_fetch(&mut request, &self.env, &self.state)
+                    .await;
+            }
+            if path == crate::direct_guard::INLINE_TURN_PATH {
+                return crate::direct_guard::inline_physical_fetch(
+                    &mut request,
+                    &self.env,
+                    &self.state,
+                )
                 .await;
+            }
+            if matches!(
+                path.as_str(),
+                aos_hub_db::direct_upload::DIRECT_FINAL_GUARD_PATH
+                    | aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
+            ) {
+                return crate::direct_guard::physical_lookup(&mut request, &self.env, &self.state)
+                    .await;
+            }
+            crate::direct_guard::deny_legacy(&self.state.storage())
+                .await
+                .map_err(storage_error)?;
         }
-        crate::direct_guard::deny_legacy(&self.state.storage())
-            .await
-            .map_err(storage_error)?;
         let bucket = self
             .env
             .bucket(aos_hub_model::binding::DEPLOYMENT_R2_ATTACHMENT)?;

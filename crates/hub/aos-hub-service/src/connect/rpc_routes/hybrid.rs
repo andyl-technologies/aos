@@ -1,5 +1,13 @@
 //! Internal delivery dispatch, domain probe, controller observation, and operation Connect RPC routes.
 
+use std::sync::Arc;
+
+use axum::body::Bytes;
+
+use crate::service::RpcService;
+
+use super::super::transport::{rpc_dispatch, rpc_known, RpcFuture};
+
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, Method};
 use axum::routing::get;
@@ -9,8 +17,43 @@ use super::super::routing::{
     domain_probe_handler, internal_delivery_handler, serve_control_image, DomainProbeQuery,
     DOMAIN_PROBE_PATH,
 };
-use super::super::transport::{from_state, rpc_route, send_bridge, SharedState};
-use super::topology::REPORT_WRITE_AUTHORITY_PATH;
+use super::super::transport::{from_state, send_bridge, SharedState};
+
+macro_rules! routes {
+    ($macro:ident $(, $arg:expr)*) => {
+        $macro!($($arg,)* {
+            ("BindingControllerService", "ReportBindingWriteRevision") => report_binding_write_revision,
+            ("NetworkPolicyControllerService", "CompleteNetworkPolicyRevisionProbe") => complete_network_policy_revision_probe,
+            ("NetworkPolicyControllerService", "ReportNetworkPolicyRevision") => report_network_policy_revision,
+            ("DeliveryControllerService", "CompleteEndpointProbe") => complete_endpoint_probe,
+            ("DeliveryControllerService", "ReportEndpoint") => report_endpoint,
+            ("DeliveryControllerService", "ReportGateway") => report_gateway,
+            ("RouteControllerService", "CompleteRouteProbe") => complete_route_probe,
+            ("TopologyControllerService", "ReportWriteAuthority") => report_write_authority,
+            ("BinaryCacheUploadControllerService", "ReportCacheUpload") => report_cache_upload,
+            ("BinaryCacheUploadControllerService", "ReportCacheNarinfos") => report_cache_narinfos,
+            ("OperationService", "GetOperation") => get_operation,
+            ("OperationService", "ListOperations") => list_operations,
+            ("OperationService", "WatchOperation") => watch_operation,
+            ("OperationService", "CancelOperation") => cancel_operation,
+            ("OperationService", "RetryOperation") => retry_operation,
+        })
+    };
+}
+
+pub(super) fn is_known(service: &str, method: &str) -> bool {
+    routes!(rpc_known, service, method)
+}
+
+pub(super) fn dispatch(
+    service: &str,
+    method: &str,
+    svc: Arc<RpcService>,
+    auth: Option<String>,
+    body: Bytes,
+) -> Option<RpcFuture> {
+    routes!(rpc_dispatch, service, method, svc, auth, body)
+}
 
 /// Creates the base router with the internal delivery target and domain probe endpoint.
 pub(super) fn prelude() -> Router<SharedState> {
@@ -37,83 +80,8 @@ pub(super) fn prelude() -> Router<SharedState> {
         )
 }
 
-/// Mounts controller-only observation services, operations, and control-image routes onto `r`.
-pub(super) fn mount_controllers(mut r: Router<SharedState>) -> Router<SharedState> {
-    // Controller-only observation services. Every handler independently
-    // requires a service-account token and an exact lease/generation/version fence.
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BindingControllerService/ReportBindingWriteRevision",
-        report_binding_write_revision
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.NetworkPolicyControllerService/CompleteNetworkPolicyRevisionProbe",
-        complete_network_policy_revision_probe
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.NetworkPolicyControllerService/ReportNetworkPolicyRevision",
-        report_network_policy_revision
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.DeliveryControllerService/CompleteEndpointProbe",
-        complete_endpoint_probe
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.DeliveryControllerService/ReportEndpoint",
-        report_endpoint
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.DeliveryControllerService/ReportGateway",
-        report_gateway
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.RouteControllerService/CompleteRouteProbe",
-        complete_route_probe
-    );
-    r = rpc_route!(r, REPORT_WRITE_AUTHORITY_PATH, report_write_authority);
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheUploadControllerService/ReportCacheUpload",
-        report_cache_upload
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.BinaryCacheUploadControllerService/ReportCacheNarinfos",
-        report_cache_narinfos
-    );
-
-    // OperationService
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OperationService/GetOperation",
-        get_operation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OperationService/ListOperations",
-        list_operations
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OperationService/WatchOperation",
-        watch_operation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OperationService/CancelOperation",
-        cancel_operation
-    );
-    r = rpc_route!(
-        r,
-        "/aos.hub.v1.OperationService/RetryOperation",
-        retry_operation
-    );
+/// Mounts control-image delivery routes onto `r`.
+pub(super) fn mount_images(mut r: Router<SharedState>) -> Router<SharedState> {
     r = r.route(
         "/-/images/{registry_id}/{*path}",
         get(

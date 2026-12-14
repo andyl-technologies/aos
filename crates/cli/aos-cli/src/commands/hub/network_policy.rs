@@ -15,7 +15,7 @@ use crate::commands::hub::mutation::{
     BoundaryLifecycleMutationPlan, ConsumerScopeMutationPlan, apply_boundary_lifecycle_mutation,
     apply_consumer_scope_mutation, apply_delete_topology_resource,
     plan_boundary_lifecycle_mutation, plan_consumer_scope_mutation, plan_delete_topology_resource,
-    topology_apply, topology_plan, topology_read, topology_stable_id,
+    run_read, topology_apply, topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -127,10 +127,9 @@ async fn network_policy_show(
     access: &HubAccessArgs,
     boundary: &str,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::NetworkPolicyResponse>(
+    run_read::<_, hub_types::NetworkPolicyResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetNetworkPolicy,
         &hub_types::GetTopologyResourceRequest {
             stable_id: boundary.to_owned(),
@@ -568,10 +567,9 @@ async fn network_policy_revision(
             boundary,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListNetworkPolicyRevisionsResponse>(
+            run_read::<_, hub_types::ListNetworkPolicyRevisionsResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListNetworkPolicyRevisions,
                 &hub_types::ListNetworkPolicyRevisionsRequest {
                     boundary_id: boundary.clone(),
@@ -587,10 +585,9 @@ async fn network_policy_revision(
         } => {
             let (boundary_id, revision) =
                 parse_generation_ref(boundary_revision, "network policy revision")?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::NetworkPolicyRevisionResponse>(
+            run_read::<_, hub_types::NetworkPolicyRevisionResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetNetworkPolicyRevision,
                 &hub_types::GetNetworkPolicyRevisionRequest {
                     boundary_id,

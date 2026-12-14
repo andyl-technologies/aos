@@ -68,10 +68,7 @@ impl RpcService {
         }
         let idempotency_key = std::mem::take(&mut req.idempotency_key);
         let input = OrganizationCreatePlanInput { request: req };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_organization",
             "instance",
@@ -82,7 +79,6 @@ impl RpcService {
                 input.request.slug
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -143,10 +139,7 @@ impl RpcService {
             org_id: org.id,
             baseline_resource_version: org.resource_version,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "update_organization",
             &org.stable_id,
@@ -154,7 +147,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("update organization '{}' profile", org.slug)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -205,10 +197,7 @@ impl RpcService {
             org_id: org.id,
             baseline_resource_version: org.resource_version,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_organization",
             &org.stable_id,
@@ -219,7 +208,6 @@ impl RpcService {
                 org.slug
             )],
             vec!["serving stops immediately; external storage purge is separate".to_string()],
-            Some(confirmation_hash),
         )
         .await
     }

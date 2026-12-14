@@ -5,9 +5,8 @@ use crate::cli::{
     HubCacheRootCreateCmd, HubCacheRootDeleteCmd,
 };
 use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mutation};
-use crate::commands::hub::client::hub_client;
 use crate::commands::hub::input::parse_timestamp;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::run_read;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -24,10 +23,9 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
             cache,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListRetentionRootsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListRetentionRoots,
                 &hub_types::ListRetentionRootsRequest {
                     cache_id: cache.clone(),
@@ -42,10 +40,9 @@ pub(super) async fn cache_root(printer: &Printer, command: &HubCacheRootCmd) -> 
             cache,
             root_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::RetentionRootResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetRetentionRoot,
                 &hub_types::GetRetentionRootRequest {
                     cache_id: cache.clone(),

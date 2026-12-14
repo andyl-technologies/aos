@@ -72,8 +72,8 @@ theorem owned_live {claim : Nat} {j : DelJob} (h : Hub.Job.owned claim j = true)
 
 /-- Under the specified policy a step on the job table is `Hub.Job`'s. -/
 theorem jobApply_strict (tm : Timing) (jobs : Jobs) (e : JobEvent) :
-    jobApply .strict tm jobs e = Hub.Job.apply tm.job jobs e := by
-  cases e <;> simp [jobApply, Policy.strict]
+    jobApply .strict tm jobs e = Hub.Job.apply tm.job jobs e :=
+  rfl
 
 /-- A conditional delete leaves an empty location empty. -/
 theorem condDelete_none {exact : Bool} {st : Store} {loc l : Loc} {expect : Identity}

@@ -6,7 +6,9 @@ use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
 
 use crate::cli::HubStorageAuthorityCmd;
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{confirm_destructive, new_idempotency_key, topology_read};
+use crate::commands::hub::mutation::{
+    confirm_destructive, new_idempotency_key, run_read, topology_read,
+};
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::input::read_bounded_file;
 
@@ -27,10 +29,9 @@ pub(super) async fn storage_authority(
             access,
             authority_id,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::StorageAuthorityProjection>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetStorageAuthority,
                 &hub_types::GetStorageAuthorityRequest {
                     authority_id: authority_id.clone(),
@@ -56,16 +57,13 @@ pub(super) async fn storage_authority(
                         decision_file.display()
                     )
                 })?;
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::TopologyPlanResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::PlanStorageAuthorityDecision,
                 &hub_types::PlanStorageAuthorityDecisionRequest {
                     decision: Some(decision),
-                    idempotency_key: idempotency_key
-                        .clone()
-                        .unwrap_or_else(new_idempotency_key),
+                    idempotency_key: idempotency_key.clone().unwrap_or_else(new_idempotency_key),
                     expected_resource_version: if_version.clone(),
                 },
             )

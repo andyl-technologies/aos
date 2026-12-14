@@ -2,7 +2,6 @@ import Hub.Cache.Roots
 import Hub.Cache.Inventory
 import Hub.Cache.Plan
 import Hub.Cache.Deletion
-import Hub.Job.Counterexample
 
 /-!
 # The cache pipeline: state and steps
@@ -394,8 +393,7 @@ def jobAllowed (pol : Policy) (w : World) (tm : Timing) (s : State) : JobEvent �
           | none => false
       | none => false
   | .release id =>
-    if pol.strictDependency then decide (Hub.Job.Allowed tm.job s.jobs (.release id))
-    else decide (Hub.Job.Has s.jobs id (Hub.Job.laxReleasable s.jobs.jobs))
+    decide (Hub.Job.Allowed tm.job s.jobs (.release id))
   | .prune id now =>
     decide (Hub.Job.Allowed tm.job s.jobs (.prune id now)) &&
       !(s.receipts.any fun r => decide (r.job = id))
@@ -597,11 +595,8 @@ def allowed (pol : Policy) (w : World) (tm : Timing) (s : State) : Event → Boo
 
 /-- What a step on the deletion jobs does to the job table. Under the
 weakened dependency rule a release uses the weaker test. -/
-def jobApply (pol : Policy) (tm : Timing) (jobs : Jobs) : JobEvent → Jobs
-  | .release id =>
-    if pol.strictDependency then Hub.Job.apply tm.job jobs (.release id)
-    else jobs.update id (Hub.Job.laxRow jobs.jobs)
-  | e => Hub.Job.apply tm.job jobs e
+def jobApply (_pol : Policy) (tm : Timing) (jobs : Jobs) (e : JobEvent) : Jobs :=
+  Hub.Job.apply tm.job jobs e
 
 /-- The state after a ticket leaves `active` by completion or recovery: its
 reservation is released and the epoch advances. If anything was written

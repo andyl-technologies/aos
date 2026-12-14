@@ -24,7 +24,6 @@ rust_library(
         "//crates/core/aos-core:aos_core",
     ] + aos_crates_deps([
         "anyhow",
-        "regex",
         "schemars",
         "serde",
         "serde_json",

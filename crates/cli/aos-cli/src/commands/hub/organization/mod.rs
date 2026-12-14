@@ -2,11 +2,8 @@
 
 use crate::cli::{HubOrgCmd, HubOrgCreateCmd, HubOrgDeleteCmd, HubOrgUpdateCmd};
 use crate::commands::hub::audit::audit;
-use crate::commands::hub::client::hub_client;
 use crate::commands::hub::instance::organization_topology_defaults;
-use crate::commands::hub::mutation::{
-    apply_organization_plan, topology_apply, topology_plan, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use crate::commands::hub::organization::domain::organization_domain;
 use crate::commands::hub::organization::identity_provider::identity_provider;
 use crate::commands::hub::organization::invitation::invitation;
@@ -55,10 +52,9 @@ pub(in crate::commands::hub) async fn organization_scope_key(
 pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd) -> Result<()> {
     match command {
         HubOrgCmd::List { access, pagination } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListOrganizationsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListOrganizations,
                 &hub_types::ListOrganizationsRequest {
                     page_size: pagination.page_size.unwrap_or_default(),
@@ -68,10 +64,9 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
             .await
         }
         HubOrgCmd::Show { access, org } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::OrganizationResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetOrganization,
                 &hub_types::GetOrganizationRequest { slug: org.clone() },
             )
@@ -84,11 +79,9 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                 display_name,
                 if_version,
             }) => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanCreateOrganization,
                     &hub_types::PlanCreateOrganizationRequest {
                         slug: slug.clone(),
@@ -96,20 +89,11 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                         idempotency_key: request.idempotency_key.clone(),
                         expected_resource_version: if_version.clone().unwrap_or_default(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubOrgCreateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::OrganizationResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::CreateOrganization,
-                    apply,
-                    apply_organization_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::CreateOrganization).await
             }
         },
         HubOrgCmd::Update { command } => match command {
@@ -123,11 +107,9 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                     !if_version.is_empty(),
                     "organization update requires a non-empty --if-version"
                 );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanUpdateOrganization,
                     &hub_types::PlanUpdateOrganizationRequest {
                         slug: org.clone(),
@@ -135,20 +117,11 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubOrgUpdateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::OrganizationResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::UpdateOrganization,
-                    apply,
-                    apply_organization_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::UpdateOrganization).await
             }
         },
         HubOrgCmd::Delete { command } => match command {
@@ -161,31 +134,20 @@ pub(in crate::commands::hub) async fn org(printer: &Printer, command: &HubOrgCmd
                     !if_version.is_empty(),
                     "organization deletion requires a non-empty --if-version"
                 );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanDeleteOrganization,
                     &hub_types::PlanDeleteOrganizationRequest {
                         slug: org.clone(),
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubOrgDeleteCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::DeleteTopologyResourceResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::DeleteOrganization,
-                    apply,
-                    apply_organization_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::DeleteOrganization).await
             }
         },
         HubOrgCmd::TopologyDefaults { command } => {

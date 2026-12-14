@@ -6,34 +6,10 @@ import Hub.Machine
 import Hub.Iam.Timing
 import Hub.Iam.Owners
 import Hub.Iam.Gate
-import Hub.Iam.Identifiers
-import Hub.Iam.Reparent
-import Hub.Iam.Identity
-import Hub.Iam.IdentityCore
-import Hub.Iam.IdentityInvariant
-import Hub.Iam.IdentitySafety
-import Hub.Iam.IdentityUsable
-import Hub.Iam.IdentityMemberships
 import Hub.Iam.Artifacts
 import Hub.Iam.Credentials
 import Hub.Iam.Refresh
 import Hub.Iam.Sessions
-import Hub.Iam.Devices
-import Hub.Iam.Linked
-import Hub.Iam.Ending
-import Hub.Iam.Joined
-import Hub.Iam.JoinedDecisions
-import Hub.Iam.JoinedCoupling
-import Hub.Iam.JoinedOwners
-import Hub.Iam.JoinedMinting
-import Hub.Iam.JoinedPasskeys
-import Hub.Iam.Lifetimes
-import Hub.Iam.JoinedExits
-import Hub.Iam.Password
-import Hub.Iam.Signup
-import Hub.Iam.Restore
-import Hub.Iam.Claims
-import Hub.Iam.Reuse
 
 /-!
 # Identity: tenancy, authorization, and credentials

@@ -71,7 +71,7 @@ in {
       aosSystem = validatedSystem;
     };
     budgets = {
-      maxClosureMiB = 72;
+      maxClosureMiB = 60;
       maxDevelopmentPayloadMiB = 1;
       maxLayers = 5;
     };

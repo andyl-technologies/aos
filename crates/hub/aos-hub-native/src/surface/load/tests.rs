@@ -52,18 +52,9 @@ async fn actual_large_packed_tree_reaches_native_as_complete_rows_without_body_f
         ))
         .unwrap();
     let verified = reader
-        .finish_tree_projection(oid, |content| {
-            aos_hub_db::mirror_tree_inventory::project_pages(
-                &oid.to_hex(),
-                content,
-                &"a".repeat(64),
-            )
-        })
+        .finish_tree_projection(oid, object::parse_tree)
         .unwrap();
-    let mut rows = Vec::new();
-    for page in verified.tree.unwrap().projection {
-        rows.extend(page.entries.iter().map(|row| row.tree_entry().unwrap()));
-    }
+    let rows = verified.tree.unwrap().projection;
     let source = ProjectedTree {
         oid,
         rows,

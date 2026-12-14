@@ -10,9 +10,9 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{CopyButton, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::parse_ed25519_public_key;
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 use super::cache_integration_preview::CacheIntegrationPreview;
@@ -590,24 +590,13 @@ fn StepRegistryAndTrust(
             expected_resource_version: "absent".to_string(),
             idempotency_key: key.clone(),
         };
-        usage_busy.set(true);
-        usage_error.set(None);
-        usage_pending.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::SIGNING_KEY_SERVICE_PLAN_SET_SIGNING_KEY_USAGE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, key));
-            match result {
-                Ok(reviewed) => usage_pending.set(Some(reviewed)),
-                Err(detail) => usage_error.set(Some(detail)),
-            }
-            usage_busy.set(false);
-        });
+        PlanState::from_signals(usage_pending, usage_error, usage_busy).begin(
+            client,
+            aos_hub_api::SIGNING_KEY_SERVICE_PLAN_SET_SIGNING_KEY_USAGE_PATH,
+            request,
+            key,
+            None,
+        );
     });
 
     let usage_apply_client = client;
@@ -701,15 +690,7 @@ fn StepRegistryAndTrust(
                     </div>
                 </form>
             })}
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard
-                    plan=reviewed.plan
-                    applying=busy.get()
-                    on_apply=on_apply_registry
-                    on_cancel=Callback::new(move |()| pending.set(None))
-                />
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply_registry/>
 
             {move || (can_manage_keys && active_registry.get().is_some() && enroll_key.get()).then(|| view! {
                 <div class="subworkflow">
@@ -772,23 +753,8 @@ fn StepRegistryAndTrust(
                             </div>
                         }
                     })}
-                    {move || usage_error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                    {move || usage_pending.get().map(|reviewed| view! {
-                        <ReviewedPlanCard
-                            plan=reviewed.plan
-                            applying=usage_busy.get()
-                            on_apply=on_apply_usage
-                            on_cancel=Callback::new(move |()| usage_pending.set(None))
-                        />
-                    })}
-                    {move || key_pending.get().map(|reviewed| view! {
-                        <ReviewedPlanCard
-                            plan=reviewed.plan
-                            applying=key_busy.get()
-                            on_apply=on_apply_key
-                            on_cancel=Callback::new(move |()| key_pending.set(None))
-                        />
-                    })}
+                    <PlanReview pending=usage_pending busy=usage_busy error=usage_error on_apply=on_apply_usage/>
+                    <PlanReview pending=key_pending busy=key_busy on_apply=on_apply_key/>
                 </div>
             })}
 
@@ -975,82 +941,40 @@ fn StepStorageAndPlacement(
     });
 
     let add_apply_client = client.clone();
-    let on_apply_placement = Callback::new(move |()| {
-        let Some(reviewed) = add_pending.get_untracked() else {
-            return;
-        };
-        let client = add_apply_client.clone();
-        add_busy.set(true);
-        add_error.set(None);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::PlacementResponse>(
-                    aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_PATH,
-                    &reviewed.topology_apply(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    add_pending.set(None);
-                    refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
-                }
-                Err(failure) => add_error.set(Some(failure.to_string())),
-            }
-            add_busy.set(false);
-        });
-    });
+    let on_apply_placement = PlanState::from_signals(add_pending, add_error, add_busy)
+        .apply_with_outcome::<_, aos_hub_api::PlacementResponse>(
+        add_apply_client.clone(),
+        aos_hub_api::TOPOLOGY_SERVICE_CREATE_PLACEMENT_PATH,
+        PendingPlan::topology_apply,
+        move |_| {
+            add_pending.set(None);
+            refresh_tick.update(|v| *v = v.wrapping_add(1));
+        },
+    );
 
     let grant_apply_client = client.clone();
-    let on_apply_grant = Callback::new(move |()| {
-        let Some(reviewed) = grant_pending.get_untracked() else {
-            return;
-        };
-        let client = grant_apply_client.clone();
-        grant_busy.set(true);
-        grant_error.set(None);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::BINDING_SERVICE_GRANT_BINDING_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    grant_pending.set(None);
-                    refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
-                }
-                Err(failure) => grant_error.set(Some(failure.to_string())),
-            }
-            grant_busy.set(false);
-        });
-    });
+    let on_apply_grant = PlanState::from_signals(grant_pending, grant_error, grant_busy)
+        .apply_with_outcome::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        grant_apply_client.clone(),
+        aos_hub_api::BINDING_SERVICE_GRANT_BINDING_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+        move |_| {
+            grant_pending.set(None);
+            refresh_tick.update(|v| *v = v.wrapping_add(1));
+        },
+    );
 
     let promote_apply_client = client.clone();
-    let on_apply_promote = Callback::new(move |()| {
-        let Some(reviewed) = promote_pending.get_untracked() else {
-            return;
-        };
-        let client = promote_apply_client.clone();
-        promote_busy.set(true);
-        promote_error.set(None);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::GetWriteAuthorityResponse>(
-                    aos_hub_api::TOPOLOGY_SERVICE_PROMOTE_PLACEMENT_PATH,
-                    &reviewed.topology_apply(),
-                )
-                .await
-            {
-                Ok(_) => {
-                    promote_pending.set(None);
-                    refresh_tick.update(|tick| *tick = tick.wrapping_add(1));
-                }
-                Err(failure) => promote_error.set(Some(failure.to_string())),
-            }
-            promote_busy.set(false);
-        });
-    });
+    let on_apply_promote = PlanState::from_signals(promote_pending, promote_error, promote_busy)
+        .apply_with_outcome::<_, aos_hub_api::GetWriteAuthorityResponse>(
+        promote_apply_client.clone(),
+        aos_hub_api::TOPOLOGY_SERVICE_PROMOTE_PLACEMENT_PATH,
+        PendingPlan::topology_apply,
+        move |_| {
+            promote_pending.set(None);
+            refresh_tick.update(|v| *v = v.wrapping_add(1));
+        },
+    );
 
     let org_scope_for_grant = owner_scope_key.clone();
     let grant_plan_client = client.clone();
@@ -1166,24 +1090,7 @@ fn StepStorageAndPlacement(
                                                                                     expected_resource_version: Some(p_ver.clone()),
                                                                                     idempotency_key: key.clone(),
                                                                                 };
-                                                                                promote_busy.set(true);
-                                                                                promote_error.set(None);
-                                                                                promote_pending.set(None);
-                                                                                spawn_local(async move {
-                                                                                    let result = client
-                                                                                        .call::<_, aos_hub_api::TopologyPlanResponse>(
-                                                                                            aos_hub_api::TOPOLOGY_SERVICE_PLAN_PROMOTE_PLACEMENT_PATH,
-                                                                                            &request,
-                                                                                        )
-                                                                                        .await
-                                                                                        .map_err(|failure| failure.to_string())
-                                                                                        .and_then(|response| PendingPlan::from_response(response, key));
-                                                                                    match result {
-                                                                                        Ok(reviewed) => promote_pending.set(Some(reviewed)),
-                                                                                        Err(detail) => promote_error.set(Some(detail)),
-                                                                                    }
-                                                                                    promote_busy.set(false);
-                                                                                });
+                                                                                PlanState::from_signals(promote_pending, promote_error, promote_busy).begin(client, aos_hub_api::TOPOLOGY_SERVICE_PLAN_PROMOTE_PLACEMENT_PATH, request, key, None);
                                                                             }
                                                                         >
                                                                             "Promote to writer"
@@ -1197,15 +1104,7 @@ fn StepStorageAndPlacement(
                                                 <p class="field-note">"Promotion is enabled once a placement is observed as ready and complete. Use Refresh status above after attaching a placement."</p>
                                             }.into_any()
                                         }}
-                                        {move || promote_error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                                        {move || promote_pending.get().map(|reviewed| view! {
-                                            <ReviewedPlanCard
-                                                plan=reviewed.plan
-                                                applying=promote_busy.get()
-                                                on_apply=on_apply_promote
-                                                on_cancel=Callback::new(move |()| promote_pending.set(None))
-                                            />
-                                        })}
+                                        <PlanReview pending=promote_pending busy=promote_busy error=promote_error on_apply=on_apply_promote/>
                                     </div>
                                 }.into_any()
                             }
@@ -1290,24 +1189,7 @@ fn StepStorageAndPlacement(
                                                                 idempotency_key: key.clone(),
                                                                 pin_resolutions: Vec::new(),
                                                             };
-                                                            grant_busy.set(true);
-                                                            grant_error.set(None);
-                                                            grant_pending.set(None);
-                                                            spawn_local(async move {
-                                                                let result = client
-                                                                    .call::<_, aos_hub_api::TopologyPlanResponse>(
-                                                                        aos_hub_api::BINDING_SERVICE_PLAN_GRANT_BINDING_SCOPE_PATH,
-                                                                        &request,
-                                                                    )
-                                                                    .await
-                                                                    .map_err(|failure| failure.to_string())
-                                                                    .and_then(|response| PendingPlan::from_response(response, key));
-                                                                match result {
-                                                                    Ok(reviewed) => grant_pending.set(Some(reviewed)),
-                                                                    Err(detail) => grant_error.set(Some(detail)),
-                                                                }
-                                                                grant_busy.set(false);
-                                                            });
+                                                            PlanState::from_signals(grant_pending, grant_error, grant_busy).begin(client, aos_hub_api::BINDING_SERVICE_PLAN_GRANT_BINDING_SCOPE_PATH, request, key, None);
                                                         };
                                                         view! {
                                                             <div class="subworkflow">
@@ -1319,15 +1201,7 @@ fn StepStorageAndPlacement(
                                                                         "Review consumer-scope grant"
                                                                     </button>
                                                                 })}
-                                                                {move || grant_error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                                                                {move || grant_pending.get().map(|reviewed| view! {
-                                                                    <ReviewedPlanCard
-                                                                        plan=reviewed.plan
-                                                                        applying=grant_busy.get()
-                                                                        on_apply=on_apply_grant
-                                                                        on_cancel=Callback::new(move |()| grant_pending.set(None))
-                                                                    />
-                                                                })}
+                                                                <PlanReview pending=grant_pending busy=grant_busy error=grant_error on_apply=on_apply_grant/>
                                                             </div>
                                                         }
                                                     })
@@ -1339,15 +1213,7 @@ fn StepStorageAndPlacement(
                             })
                         }}
                     </Suspense>
-                    {move || add_error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                    {move || add_pending.get().map(|reviewed| view! {
-                        <ReviewedPlanCard
-                            plan=reviewed.plan
-                            applying=add_busy.get()
-                            on_apply=on_apply_placement
-                            on_cancel=Callback::new(move |()| add_pending.set(None))
-                        />
-                    })}
+                    <PlanReview pending=add_pending busy=add_busy error=add_error on_apply=on_apply_placement/>
                 </div>
             })}
 

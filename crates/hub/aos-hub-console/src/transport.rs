@@ -9,7 +9,6 @@
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 
-use gloo_net::http::Request;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -155,7 +154,20 @@ impl ApiClient {
         request: &Q,
         actor: &(String, String),
     ) -> Result<R, TransportError> {
-        use aos_hub_api::direct_upload::encode_direct_control;
+        let body = aos_hub_api::direct_upload::encode_direct_control(request).map_err(|_| {
+            TransportError::DirectUpload("The publication control exceeds its byte limit")
+        })?;
+        let reply = self.call_publication_raw(path, body, actor).await?;
+        serde_json::from_slice(&reply)
+            .map_err(|_| TransportError::DirectUpload("The publication reply is invalid"))
+    }
+
+    async fn call_publication_raw(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        actor: &(String, String),
+    ) -> Result<Vec<u8>, TransportError> {
         use aos_hub_api::*;
         let large_reply = matches!(
             path,
@@ -173,9 +185,6 @@ impl ApiClient {
         ) {
             return Err(TransportError::InvalidPath);
         }
-        let body = encode_direct_control(request).map_err(|_| {
-            TransportError::DirectUpload("The publication control exceeds its byte limit")
-        })?;
         let limit = if large_reply {
             64 * 1024 * 1024
         } else {
@@ -200,9 +209,7 @@ impl ApiClient {
                     .map_err(|_| TransportError::SessionExpired)?;
                 let (status, reply, retry_after) = send.await?;
                 if status == 200 {
-                    return serde_json::from_slice(&reply).map_err(|_| {
-                        TransportError::DirectUpload("The publication reply is invalid")
-                    });
+                    return Ok(reply);
                 }
                 if status != 401 {
                     let detail = parsed_bytes_error_detail(
@@ -376,13 +383,29 @@ impl ApiClient {
         )>,
     ) -> Result<R, TransportError> {
         use aos_hub_api::direct_upload::{decode_direct_control, encode_direct_control};
+        let body = encode_direct_control(request).map_err(|_| {
+            TransportError::DirectUpload("The upload control exceeds its byte limit")
+        })?;
+        let response = self.call_direct_raw(path, body, actor).await?;
+        decode_direct_control(&response).map_err(|_| {
+            TransportError::DirectUpload("The Hub returned invalid direct upload metadata")
+        })
+    }
+
+    async fn call_direct_raw(
+        &self,
+        path: &str,
+        body: Vec<u8>,
+        actor: Option<(
+            &str,
+            &str,
+            &aos_hub_api::direct_upload::DirectCapabilitiesTarget,
+        )>,
+    ) -> Result<Vec<u8>, TransportError> {
         if !is_generated_connect_path(path) || !path.starts_with("/aos.hub.v1.DirectUploadService/")
         {
             return Err(TransportError::InvalidPath);
         }
-        let body = encode_direct_control(request).map_err(|_| {
-            TransportError::DirectUpload("The upload control exceeds its byte limit")
-        })?;
         // Snapshot ONCE. Other ApiClient clones may refresh their shared session
         // during proof I/O; they cannot change the bearer used by this request.
         let mut bearer = self.session_guard().access_token.clone();
@@ -416,9 +439,7 @@ impl ApiClient {
             );
             return Err(TransportError::Http { status, detail });
         }
-        decode_direct_control(&response).map_err(|_| {
-            TransportError::DirectUpload("The Hub returned invalid direct upload metadata")
-        })
+        Ok(response)
     }
 
     async fn send_direct_as_actor(
@@ -544,10 +565,10 @@ impl ApiClient {
         profile.validate_placement(&grant.placement).map_err(|_| {
             TransportError::DirectUpload("The provider grant changed the original destination")
         })?;
-        let url = url::Url::parse(&grant.url)
+        let url = leptos::web_sys::Url::new(&grant.url)
             .map_err(|_| TransportError::DirectUpload("The provider grant URL is invalid"))?;
-        if url.scheme() != "https"
-            || url.origin().ascii_serialization() != profile.provider_origin
+        if url.protocol() != "https:"
+            || url.origin() != profile.provider_origin
             || body.size() != grant.part.byte_size.get() as f64
         {
             return Err(TransportError::DirectUpload(
@@ -680,11 +701,21 @@ impl ApiClient {
         RequestMessage: Serialize,
         ResponseMessage: DeserializeOwned,
     {
+        let request_body = serde_json::to_string(request)
+            .map_err(|error| TransportError::Json(error.to_string()))?;
+        let response_body = self.call_raw(path, request_body).await?;
+        serde_json::from_str(&response_body)
+            .map_err(|error| TransportError::Json(error.to_string()))
+    }
+
+    pub(crate) async fn call_raw(
+        &self,
+        path: &str,
+        request_body: String,
+    ) -> Result<String, TransportError> {
         if !is_generated_connect_path(path) {
             return Err(TransportError::InvalidPath);
         }
-        let request_body = serde_json::to_string(request)
-            .map_err(|error| TransportError::Json(error.to_string()))?;
         let (bearer, policy, refreshed) = self.legacy_upload_snapshot(true).await?;
         let send = self.dispatch_legacy_with(policy.as_ref(), &bearer, |proven| {
             send_connect(path, proven, &request_body)
@@ -711,8 +742,7 @@ impl ApiClient {
                 ),
             });
         }
-        serde_json::from_str(&response_body)
-            .map_err(|error| TransportError::Json(error.to_string()))
+        Ok(response_body)
     }
 
     /// Collects every page from one generated Connect-JSON list method.
@@ -888,25 +918,69 @@ fn browser_origin() -> Result<String, TransportError> {
         .ok_or(TransportError::SessionExpired)
 }
 
+async fn fetch_text(
+    method: &str,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Option<&wasm_bindgen::JsValue>,
+    skip_ok_body: bool,
+) -> Result<(u16, String, Option<String>), TransportError> {
+    use wasm_bindgen::JsCast as _;
+    use wasm_bindgen_futures::JsFuture;
+
+    let init = web_sys::RequestInit::new();
+    init.set_method(method);
+    if let Some(body) = body {
+        init.set_body(body);
+    }
+    let request = web_sys::Request::new_with_str_and_init(url, &init)
+        .map_err(|error| TransportError::Request(format!("{error:?}")))?;
+    for (name, value) in headers {
+        request
+            .headers()
+            .set(name, value)
+            .map_err(|error| TransportError::Request(format!("{error:?}")))?;
+    }
+    let window = web_sys::window()
+        .ok_or_else(|| TransportError::Request("browser window unavailable".into()))?;
+    let response = JsFuture::from(window.fetch_with_request(&request))
+        .await
+        .map_err(|error| TransportError::Request(format!("{error:?}")))?
+        .dyn_into::<web_sys::Response>()
+        .map_err(|_| TransportError::Response("invalid fetch response".into()))?;
+    let status = response.status();
+    let retry_after = response.headers().get("retry-after").ok().flatten();
+    if skip_ok_body && (200..300).contains(&status) {
+        return Ok((status, String::new(), retry_after));
+    }
+    let text_promise = response
+        .text()
+        .map_err(|error| TransportError::Response(format!("{error:?}")))?;
+    let body = JsFuture::from(text_promise)
+        .await
+        .map_err(|error| TransportError::Response(format!("{error:?}")))?
+        .as_string()
+        .unwrap_or_default();
+    Ok((status, body, retry_after))
+}
+
 async fn exchange_browser_session(
     csrf: &str,
     route: &str,
 ) -> Result<aos_hub_api::BrowserSessionTokenResponse, TransportError> {
-    let response = Request::post(SESSION_TOKEN_PATH)
-        .header("x-aos-csrf", csrf)
-        .header("x-aos-console-route", route)
-        .header("accept", "application/json")
-        .body(String::new())
-        .map_err(|error| TransportError::Request(error.to_string()))?
-        .send()
-        .await
-        .map_err(|error| TransportError::Request(error.to_string()))?;
-    let status = response.status();
-    let retry_after = response.headers().get("retry-after");
-    let body = response
-        .text()
-        .await
-        .map_err(|error| TransportError::Response(error.to_string()))?;
+    let empty = wasm_bindgen::JsValue::from_str("");
+    let (status, body, retry_after) = fetch_text(
+        "POST",
+        SESSION_TOKEN_PATH,
+        &[
+            ("x-aos-csrf", csrf),
+            ("x-aos-console-route", route),
+            ("accept", "application/json"),
+        ],
+        Some(&empty),
+        false,
+    )
+    .await?;
     if !(200..300).contains(&status) {
         return Err(TransportError::Http {
             status,
@@ -930,26 +1004,24 @@ async fn send_connect(
     bearer: &str,
     body: &str,
 ) -> Result<(u16, String, Option<String>), TransportError> {
-    let response = Request::post(path)
-        .header("authorization", &format!("Bearer {bearer}"))
-        .header(
-            aos_hub_api::CONNECT_PROTOCOL_VERSION_HEADER,
-            aos_hub_api::CONNECT_PROTOCOL_VERSION,
-        )
-        .header("content-type", "application/json")
-        .header("accept", "application/json")
-        .body(body.to_string())
-        .map_err(|error| TransportError::Request(error.to_string()))?
-        .send()
-        .await
-        .map_err(|error| TransportError::Request(error.to_string()))?;
-    let status = response.status();
-    let retry_after = response.headers().get("retry-after");
-    let body = response
-        .text()
-        .await
-        .map_err(|error| TransportError::Response(error.to_string()))?;
-    Ok((status, body, retry_after))
+    let auth = format!("Bearer {bearer}");
+    let body_js = wasm_bindgen::JsValue::from_str(body);
+    fetch_text(
+        "POST",
+        path,
+        &[
+            ("authorization", &auth),
+            (
+                aos_hub_api::CONNECT_PROTOCOL_VERSION_HEADER,
+                aos_hub_api::CONNECT_PROTOCOL_VERSION,
+            ),
+            ("content-type", "application/json"),
+            ("accept", "application/json"),
+        ],
+        Some(&body_js),
+        false,
+    )
+    .await
 }
 
 async fn send_direct_connect(
@@ -1103,22 +1175,18 @@ async fn send_publication_upload(
     bearer: &str,
     file: &web_sys::File,
 ) -> Result<(u16, String, Option<String>), TransportError> {
-    let response = Request::put(upload_url)
-        .header("authorization", &format!("Bearer {bearer}"))
-        .header("content-type", "application/octet-stream")
-        .body(file.clone())
-        .map_err(|error| TransportError::Request(error.to_string()))?
-        .send()
-        .await
-        .map_err(|error| TransportError::Request(error.to_string()))?;
-    let status = response.status();
-    let retry_after = response.headers().get("retry-after");
-    let body = if (200..300).contains(&status) {
-        String::new()
-    } else {
-        response.text().await.unwrap_or_default()
-    };
-    Ok((status, body, retry_after))
+    let auth = format!("Bearer {bearer}");
+    fetch_text(
+        "PUT",
+        upload_url,
+        &[
+            ("authorization", &auth),
+            ("content-type", "application/octet-stream"),
+        ],
+        Some(file.as_ref()),
+        true,
+    )
+    .await
 }
 
 async fn send_cache_upload(
@@ -1126,23 +1194,13 @@ async fn send_cache_upload(
     bearer: Option<&str>,
     body: &web_sys::Blob,
 ) -> Result<(u16, String, Option<String>), TransportError> {
-    let mut request = Request::put(upload_url).header("content-type", "application/octet-stream");
-    if let Some(bearer) = bearer {
-        request = request.header("authorization", &format!("Bearer {bearer}"));
+    let auth = bearer.map(|token| format!("Bearer {token}"));
+    let mut headers = Vec::with_capacity(2);
+    headers.push(("content-type", "application/octet-stream"));
+    if let Some(auth) = auth.as_deref() {
+        headers.push(("authorization", auth));
     }
-    let response = request
-        .body(body.clone())
-        .map_err(|error| TransportError::Request(error.to_string()))?
-        .send()
-        .await
-        .map_err(|error| TransportError::Request(error.to_string()))?;
-    let status = response.status();
-    let retry_after = response.headers().get("retry-after");
-    let body = response
-        .text()
-        .await
-        .map_err(|error| TransportError::Response(error.to_string()))?;
-    Ok((status, body, retry_after))
+    fetch_text("PUT", upload_url, &headers, Some(body.as_ref()), false).await
 }
 
 fn validate_cache_upload_url(upload_url: &str) -> Result<(bool, bool), TransportError> {

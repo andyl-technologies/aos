@@ -77,10 +77,7 @@ impl RpcService {
                 .as_ref()
                 .and_then(|snapshot| snapshot.incarnation_id.clone()),
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "set_membership",
             &input.scope,
@@ -91,7 +88,6 @@ impl RpcService {
                 input.principal_ref, input.scope
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

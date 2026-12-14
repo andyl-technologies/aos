@@ -9,9 +9,7 @@ use crate::cli::{
     HubPlacementUpdateCmd, HubPlacementUpdatePlanArgs,
 };
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{
-    apply_topology_plan, topology_apply, topology_plan, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_read, topology_plan};
 use crate::commands::hub::output::print_hub_json;
 use crate::commands::hub::route::surface_message;
 use anyhow::{Context as _, Result};
@@ -264,10 +262,9 @@ async fn placement_presence(
     object: &str,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListObjectPresenceResponse>(
+    run_read::<_, hub_types::ListObjectPresenceResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListObjectPresence,
         &hub_types::ListObjectPresenceRequest {
             surface: Some(surface_message(surface)?),
@@ -346,13 +343,10 @@ async fn placement_add(printer: &Printer, command: &HubPlacementAddCmd) -> Resul
             .await
         }
         HubPlacementAddCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::PlacementResponse, _>(
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::PlacementResponse>(
                 printer,
-                &client,
-                HubTopologyMethod::CreatePlacement,
                 apply,
-                apply_topology_plan,
+                HubTopologyMethod::CreatePlacement,
             )
             .await
         }
@@ -408,13 +402,10 @@ async fn placement_update(printer: &Printer, command: &HubPlacementUpdateCmd) ->
             .await
         }
         HubPlacementUpdateCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::PlacementResponse, _>(
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::PlacementResponse>(
                 printer,
-                &client,
-                HubTopologyMethod::UpdatePlacement,
                 apply,
-                apply_topology_plan,
+                HubTopologyMethod::UpdatePlacement,
             )
             .await
         }

@@ -61,10 +61,7 @@ impl RpcService {
             request: req,
             org_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_domain",
             &input.request.owner_scope_key,
@@ -75,7 +72,6 @@ impl RpcService {
                 input.request.hostname
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -178,10 +174,7 @@ impl RpcService {
             owner_scope_key: current.owner_scope_key,
             baseline_resource_version: current.resource_version,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_domain",
             &input.owner_scope_key,
@@ -189,7 +182,6 @@ impl RpcService {
             &req.idempotency_key,
             vec![format!("delete unreferenced domain '{}'", input.stable_id)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

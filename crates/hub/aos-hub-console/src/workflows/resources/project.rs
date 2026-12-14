@@ -4,9 +4,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::app::{navigate, refresh};
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard};
+use crate::components::{HelpTooltip, InlineError, PlanReview, ReviewedPlanCard};
 use crate::mutation::{
-    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
+    PendingPlan, PlanState, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
 use crate::transport::ApiClient;
 
@@ -138,8 +138,7 @@ pub(super) fn ProjectInventory(
                     <label><span>"Display name"</span><input required prop:value=move || name.get() on:input=move |event| name.set(event_target_value(&event))/></label>
                     <div class="form-actions"><a class="secondary-button" href=cancel_path>"Cancel"</a><button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button></div>
                 </form>
-                {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+                <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
             </section> })}
         </div>
     }
@@ -164,23 +163,13 @@ fn ProjectRow(client: ApiClient, project: aos_hub_api::Project, can_delete: bool
             expected_resource_version: resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::PROJECT_SERVICE_PLAN_DELETE_PROJECT_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::PROJECT_SERVICE_PLAN_DELETE_PROJECT_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
 
     let on_apply = Callback::new(move |()| {

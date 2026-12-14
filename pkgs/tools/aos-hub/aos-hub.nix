@@ -71,6 +71,7 @@
     PROTOC = "${buildProtobuf}/bin/protoc";
     AOS_HUB_CONSOLE_JS = "${aos-hub-console-dist}/hub-console.js";
     AOS_HUB_CONSOLE_WASM = "${aos-hub-console-dist}/hub-console_bg.wasm";
+    AOS_HUB_CONSOLE_WASM_GZ = "${aos-hub-console-dist}/hub-console_bg.wasm.gz";
     AOS_HUB_CONSOLE_CSS = "${aos-hub-console-dist}/hub-console.css";
   };
   cargoArtifactContract = {
@@ -106,6 +107,7 @@
     "--@rules_rust//rust/settings:codegen_units=1"
     "--@rules_rust//rust/settings:extra_rustc_flag=-Copt-level=z"
     "--@rules_rust//rust/settings:extra_rustc_flag=-Cpanic=abort"
+    "--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no"
     "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
   ];
   serverPackage = mkAosBazelPackage {

@@ -11,7 +11,7 @@ use crate::cli::{
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
     ConsumerScopeMutationPlan, apply_consumer_scope_mutation, apply_delete_topology_resource,
-    plan_consumer_scope_mutation, plan_delete_topology_resource, topology_apply,
+    plan_consumer_scope_mutation, plan_delete_topology_resource, run_read, topology_apply,
     topology_operation_apply, topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::organization::organization_scope_key;
@@ -159,10 +159,9 @@ async fn binding_list(
 }
 
 async fn binding_show(printer: &Printer, access: &HubAccessArgs, binding_ref: &str) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::GetBindingResponse>(
+    run_read::<_, hub_types::GetBindingResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetBinding,
         &hub_types::GetBindingRequest {
             binding: Some(parse_binding_ref(binding_ref)?),
@@ -564,10 +563,9 @@ async fn binding_write_revision(
             binding_ref,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListBindingWriteRevisionsResponse>(
+            run_read::<_, hub_types::ListBindingWriteRevisionsResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListBindingWriteRevisions,
                 &hub_types::ListBindingWriteRevisionsRequest {
                     binding: Some(parse_binding_ref(binding_ref)?),
@@ -582,10 +580,9 @@ async fn binding_write_revision(
             binding_ref,
             revision,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::BindingWriteRevisionResponse>(
+            run_read::<_, hub_types::BindingWriteRevisionResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetBindingWriteRevision,
                 &hub_types::GetBindingWriteRevisionRequest {
                     binding: Some(parse_binding_ref(binding_ref)?),

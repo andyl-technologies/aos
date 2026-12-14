@@ -1,11 +1,7 @@
 //! Handles hub identity provider commands and their domain-specific request validation.
 
 use crate::cli::{HubIdentityProviderCmd, HubIdentityProviderRemoveCmd, HubIdentityProviderSetCmd};
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
-use crate::commands::hub::mutation::{
-    retained_apply_mutation, retained_plan_mutation, topology_mutation, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -21,10 +17,9 @@ pub(super) async fn identity_provider(
 ) -> Result<()> {
     match command {
         HubIdentityProviderCmd::Show { access, org } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetIdentityProvider,
                 &hub_types::GetIdentityProviderRequest {
                     org_slug: org.clone(),
@@ -52,14 +47,10 @@ pub(super) async fn identity_provider(
                     default_role,
                     if_version,
                 } = args.as_ref();
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-                topology_mutation(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanSetIdentityProvider,
-                    HubTopologyMethod::SetIdentityProvider,
                     &hub_types::PlanSetIdentityProviderRequest {
                         org_slug: org.clone(),
                         issuer: issuer.clone(),
@@ -78,24 +69,11 @@ pub(super) async fn identity_provider(
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubIdentityProviderSetCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                let mutation = retained_apply_mutation(apply);
-                topology_mutation(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanSetIdentityProvider,
-                    HubTopologyMethod::SetIdentityProvider,
-                    &hub_types::PlanSetIdentityProviderRequest::default(),
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::SetIdentityProvider).await
             }
         },
         HubIdentityProviderCmd::Remove { command } => match command {
@@ -104,37 +82,20 @@ pub(super) async fn identity_provider(
                 org,
                 if_version,
             } => {
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-                topology_mutation(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanRemoveIdentityProvider,
-                    HubTopologyMethod::RemoveIdentityProvider,
                     &hub_types::PlanRemoveIdentityProviderRequest {
                         org_slug: org.clone(),
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubIdentityProviderRemoveCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                let mutation = retained_apply_mutation(apply);
-                topology_mutation(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanRemoveIdentityProvider,
-                    HubTopologyMethod::RemoveIdentityProvider,
-                    &hub_types::PlanRemoveIdentityProviderRequest::default(),
-                    &mutation,
-                    apply_topology_plan,
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::RemoveIdentityProvider).await
             }
         },
     }

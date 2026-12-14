@@ -6,7 +6,6 @@ import Hub.Retention.Selector
 import Hub.Retention.Stability
 import Hub.Retention.Document
 import Hub.Retention.DocumentJson
-import Hub.Retention.DocumentInjective
 
 /-!
 # Retention: which releases root a cache

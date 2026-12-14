@@ -4,11 +4,7 @@ use crate::cli::{
     HubOrganizationDomainClaimCmd, HubOrganizationDomainCmd, HubOrganizationDomainReleaseCmd,
     HubOrganizationDomainVerifyCmd,
 };
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::apply_topology_plan;
-use crate::commands::hub::mutation::{
-    retained_apply_mutation, retained_plan_mutation, topology_mutation, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -28,10 +24,9 @@ pub(super) async fn organization_domain(
             org,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListOrganizationDomains,
                 &hub_types::ListOrganizationDomainsRequest {
                     org_slug: org.clone(),
@@ -46,10 +41,9 @@ pub(super) async fn organization_domain(
             org,
             domain,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetOrganizationDomain,
                 &hub_types::GetOrganizationDomainRequest {
                     org_slug: org.clone(),
@@ -58,150 +52,77 @@ pub(super) async fn organization_domain(
             )
             .await
         }
-        HubOrganizationDomainCmd::Claim { command } => claim_domain(printer, command).await,
-        HubOrganizationDomainCmd::Verify { command } => verify_domain(printer, command).await,
-        HubOrganizationDomainCmd::Release { command } => release_domain(printer, command).await,
-    }
-}
-
-async fn claim_domain(printer: &Printer, command: &HubOrganizationDomainClaimCmd) -> Result<()> {
-    match command {
-        HubOrganizationDomainClaimCmd::Plan {
-            request,
-            org,
-            domain,
-            if_version,
-        } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-            topology_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanClaimOrganizationDomain,
-                HubTopologyMethod::ClaimOrganizationDomain,
-                &hub_types::PlanClaimOrganizationDomainRequest {
-                    org_slug: org.clone(),
-                    domain: domain.clone(),
-                    expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
-                },
-                &mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-        HubOrganizationDomainClaimCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            let mutation = retained_apply_mutation(apply);
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::OrganizationDomainResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanClaimOrganizationDomain,
-                HubTopologyMethod::ClaimOrganizationDomain,
-                &hub_types::PlanClaimOrganizationDomainRequest::default(),
-                &mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-    }
-}
-
-async fn verify_domain(printer: &Printer, command: &HubOrganizationDomainVerifyCmd) -> Result<()> {
-    match command {
-        HubOrganizationDomainVerifyCmd::Plan {
-            request,
-            org,
-            domain,
-            if_version,
-        } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-            topology_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanVerifyOrganizationDomain,
-                HubTopologyMethod::VerifyOrganizationDomain,
-                &hub_types::PlanVerifyOrganizationDomainRequest {
-                    org_slug: org.clone(),
-                    domain: domain.clone(),
-                    expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
-                },
-                &mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-        HubOrganizationDomainVerifyCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            let mutation = retained_apply_mutation(apply);
-            topology_mutation::<
-                _,
-                hub_types::ApplyTopologyPlanRequest,
-                hub_types::OrganizationDomainResponse,
-                _,
-            >(
-                printer,
-                &client,
-                HubTopologyMethod::PlanVerifyOrganizationDomain,
-                HubTopologyMethod::VerifyOrganizationDomain,
-                &hub_types::PlanVerifyOrganizationDomainRequest::default(),
-                &mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-    }
-}
-
-async fn release_domain(
-    printer: &Printer,
-    command: &HubOrganizationDomainReleaseCmd,
-) -> Result<()> {
-    match command {
-        HubOrganizationDomainReleaseCmd::Plan {
-            request,
-            org,
-            domain,
-            if_version,
-        } => {
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            let mutation = retained_plan_mutation(&request.idempotency_key, Some(if_version));
-            topology_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanReleaseOrganizationDomain,
-                HubTopologyMethod::ReleaseOrganizationDomain,
-                &hub_types::PlanReleaseOrganizationDomainRequest {
-                    org_slug: org.clone(),
-                    domain: domain.clone(),
-                    expected_resource_version: if_version.clone(),
-                    idempotency_key: request.idempotency_key.clone(),
-                },
-                &mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
-        HubOrganizationDomainReleaseCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            let mutation = retained_apply_mutation(apply);
-            topology_mutation(
-                printer,
-                &client,
-                HubTopologyMethod::PlanReleaseOrganizationDomain,
-                HubTopologyMethod::ReleaseOrganizationDomain,
-                &hub_types::PlanReleaseOrganizationDomainRequest::default(),
-                &mutation,
-                apply_topology_plan,
-            )
-            .await
-        }
+        HubOrganizationDomainCmd::Claim { command } => match command {
+            HubOrganizationDomainClaimCmd::Plan {
+                request,
+                org,
+                domain,
+                if_version,
+            } => {
+                run_plan(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanClaimOrganizationDomain,
+                    &hub_types::PlanClaimOrganizationDomainRequest {
+                        org_slug: org.clone(),
+                        domain: domain.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubOrganizationDomainClaimCmd::Apply(apply) => {
+                run_apply(printer, apply, HubTopologyMethod::ClaimOrganizationDomain).await
+            }
+        },
+        HubOrganizationDomainCmd::Verify { command } => match command {
+            HubOrganizationDomainVerifyCmd::Plan {
+                request,
+                org,
+                domain,
+                if_version,
+            } => {
+                run_plan(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanVerifyOrganizationDomain,
+                    &hub_types::PlanVerifyOrganizationDomainRequest {
+                        org_slug: org.clone(),
+                        domain: domain.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubOrganizationDomainVerifyCmd::Apply(apply) => {
+                run_apply(printer, apply, HubTopologyMethod::VerifyOrganizationDomain).await
+            }
+        },
+        HubOrganizationDomainCmd::Release { command } => match command {
+            HubOrganizationDomainReleaseCmd::Plan {
+                request,
+                org,
+                domain,
+                if_version,
+            } => {
+                run_plan(
+                    printer,
+                    request,
+                    HubTopologyMethod::PlanReleaseOrganizationDomain,
+                    &hub_types::PlanReleaseOrganizationDomainRequest {
+                        org_slug: org.clone(),
+                        domain: domain.clone(),
+                        expected_resource_version: if_version.clone(),
+                        idempotency_key: request.idempotency_key.clone(),
+                    },
+                )
+                .await
+            }
+            HubOrganizationDomainReleaseCmd::Apply(apply) => {
+                run_apply(printer, apply, HubTopologyMethod::ReleaseOrganizationDomain).await
+            }
+        },
     }
 }

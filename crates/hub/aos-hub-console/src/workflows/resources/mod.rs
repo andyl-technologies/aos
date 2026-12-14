@@ -9,7 +9,7 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::app::navigate;
-use crate::components::{CopyButton, InlineError, ReviewedPlanCard};
+use crate::components::{CopyButton, PlanReview};
 use crate::mutation::{
     PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
@@ -247,10 +247,7 @@ pub(super) fn TopologyDelete(
                     <button class="danger-button" type="submit" disabled=move || busy.get() || !matches_target(&confirmation.get())>"Review deletion"</button>
                 </div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }

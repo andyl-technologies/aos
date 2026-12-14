@@ -13,13 +13,13 @@ use self::access_token::access_token;
 use self::auth::{login, profile};
 use self::binding::binding;
 use self::cache::cache;
-use self::client::hub_client;
 use self::doctor::doctor;
 use self::documentation::documentation;
 use self::domain::domain;
 use self::endpoint::endpoint;
 use self::gateway::gateway;
 use self::instance::instance;
+use self::mutation::run_read;
 use self::network_policy::network_policy;
 use self::operation::operation;
 use self::organization::org;
@@ -119,10 +119,9 @@ pub async fn run(printer: &Printer, command: &HubCmd) -> Result<()> {
         HubCmd::Profile { command } => profile(printer, command),
         HubCmd::PinResolution { command } => pins::run(printer, command),
         HubCmd::Whoami { access } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::WhoAmI,
                 &hub_types::WhoAmIRequest {},
             )

@@ -9,9 +9,7 @@ use crate::cli::{
     HubDocumentationReporterConfigureCmd, HubPaginationArgs,
 };
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{
-    apply_topology_plan, topology_apply, topology_plan, topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_read, topology_plan};
 use crate::commands::hub::output::print_hub_json;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
@@ -196,10 +194,9 @@ async fn documentation_search(
     kind: Option<&str>,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::SearchPackageDocumentationResponse>(
+    run_read::<_, hub_types::SearchPackageDocumentationResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::SearchPackageDocumentation,
         &hub_types::SearchPackageDocumentationRequest {
             registry: registry.to_owned(),
@@ -226,10 +223,9 @@ struct DocumentationOptionArgs<'a> {
 }
 
 async fn documentation_option(printer: &Printer, args: DocumentationOptionArgs<'_>) -> Result<()> {
-    let client = hub_client(&args.access.hub, args.access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListPackageOptionsResponse>(
+    run_read::<_, hub_types::ListPackageOptionsResponse>(
         printer,
-        &client,
+        args.access,
         HubTopologyMethod::ListPackageOptions,
         &hub_types::ListPackageOptionsRequest {
             registry: args.registry.to_owned(),
@@ -400,17 +396,15 @@ async fn documentation_reporter(
                 )
                 .await
             }
-            HubDocumentationReporterConfigureCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::AbilityDeploymentReporter, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::ConfigureAbilityDeploymentReporter,
-                    apply,
-                    apply_topology_plan,
-                )
-                .await
-            }
+            HubDocumentationReporterConfigureCmd::Apply(apply) => run_apply::<
+                hub_types::ApplyTopologyPlanRequest,
+                hub_types::AbilityDeploymentReporter,
+            >(
+                printer,
+                apply,
+                HubTopologyMethod::ConfigureAbilityDeploymentReporter,
+            )
+            .await,
         },
         HubDocumentationReporterCmd::Overlay {
             access,
@@ -421,10 +415,9 @@ async fn documentation_reporter(
             version,
             platform,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::PackageAbilityDeploymentResponse>(
+            run_read::<_, hub_types::PackageAbilityDeploymentResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetPackageAbilityDeployment,
                 &hub_types::GetPackageAbilityDeploymentRequest {
                     registry: registry.clone(),

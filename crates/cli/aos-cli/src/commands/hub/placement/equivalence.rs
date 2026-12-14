@@ -3,10 +3,8 @@
 use crate::cli::{
     HubPlacementEquivalenceCmd, HubPlacementEquivalenceConfirmCmd, HubPlacementEquivalenceRemoveCmd,
 };
-use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_delete_topology_resource, apply_topology_plan, plan_delete_topology_resource,
-    topology_apply, topology_plan, topology_read,
+    apply_delete_topology_resource, plan_delete_topology_resource, run_apply, run_plan, run_read,
 };
 use crate::commands::hub::route::surface_message;
 use anyhow::Result;
@@ -28,10 +26,9 @@ pub(in crate::commands::hub) async fn placement_equivalence(
             surface,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListPlacementEquivalencesResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListPlacementEquivalences,
                 &hub_types::SurfaceListRequest {
                     surface: Some(surface_message(surface)?),
@@ -42,15 +39,17 @@ pub(in crate::commands::hub) async fn placement_equivalence(
             .await
         }
         HubPlacementEquivalenceCmd::Confirm { command } => match command {
-            HubPlacementEquivalenceConfirmCmd::Plan(crate::cli::HubPlacementEquivalenceConfirmPlanArgs {
-                request,
-                surface,
-                placement_a,
-                placement_b,
-                if_a_version,
-                if_b_version,
-                if_version,
-            }) => {
+            HubPlacementEquivalenceConfirmCmd::Plan(
+                crate::cli::HubPlacementEquivalenceConfirmPlanArgs {
+                    request,
+                    surface,
+                    placement_a,
+                    placement_b,
+                    if_a_version,
+                    if_b_version,
+                    if_version,
+                },
+            ) => {
                 anyhow::ensure!(
                     !if_a_version.is_empty(),
                     "placement equivalence confirmation requires a non-empty --if-a-version"
@@ -59,11 +58,9 @@ pub(in crate::commands::hub) async fn placement_equivalence(
                     !if_b_version.is_empty(),
                     "placement equivalence confirmation requires a non-empty --if-b-version"
                 );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanConfirmPlacementEquivalence,
                     &hub_types::PlanPlacementEquivalenceRequest {
                         surface: Some(surface_message(surface)?),
@@ -76,28 +73,26 @@ pub(in crate::commands::hub) async fn placement_equivalence(
                             .clone()
                             .unwrap_or_else(|| format!("{if_a_version}|{if_b_version}")),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubPlacementEquivalenceConfirmCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::PlacementEquivalenceResponse, _>(
+                run_apply(
                     printer,
-                    &client,
-                    HubTopologyMethod::ConfirmPlacementEquivalence,
                     apply,
-                    apply_topology_plan,
+                    HubTopologyMethod::ConfirmPlacementEquivalence,
                 )
                 .await
             }
         },
         HubPlacementEquivalenceCmd::Remove { command } => match command {
-            HubPlacementEquivalenceRemoveCmd::Plan(crate::cli::HubPlacementEquivalenceRemovePlanArgs {
-                request,
-                equivalence,
-                if_version,
-            }) => {
+            HubPlacementEquivalenceRemoveCmd::Plan(
+                crate::cli::HubPlacementEquivalenceRemovePlanArgs {
+                    request,
+                    equivalence,
+                    if_version,
+                },
+            ) => {
                 plan_delete_topology_resource(
                     printer,
                     request,

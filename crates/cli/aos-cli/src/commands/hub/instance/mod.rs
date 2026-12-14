@@ -8,10 +8,7 @@ use crate::cli::{
     HubInstanceSettingsSectionCmd,
 };
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{
-    apply_topology_plan, retained_apply_mutation, retained_plan_mutation, topology_mutation,
-    topology_read,
-};
+use crate::commands::hub::mutation::{run_apply, run_plan, run_read};
 use crate::commands::hub::output::print_topology_message;
 use anyhow::{Context as _, Result};
 use aos_cli_ui::output::Printer;
@@ -64,10 +61,9 @@ async fn instance_settings_section(
 ) -> Result<()> {
     match command {
         HubInstanceSettingsSectionCmd::Show { access } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetInstanceSettingsResponse>(
+            run_read::<_, hub_types::GetInstanceSettingsResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetInstanceSettings,
                 &hub_types::GetInstanceSettingsRequest {},
             )
@@ -96,48 +92,28 @@ async fn instance_settings_section(
                         "instance {section} update plan requires KEY=VALUE or --clear KEY"
                     );
                 }
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                let mutation =
-                    retained_plan_mutation(&request.idempotency_key, Some(if_version.as_str()));
-                topology_mutation::<
-                    _,
-                    hub_types::ApplyTopologyPlanRequest,
-                    hub_types::GetInstanceSettingsResponse,
-                    _,
-                >(
+                anyhow::ensure!(
+                    !if_version.is_empty(),
+                    "instance {section} update plan requires a non-empty --if-version"
+                );
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanSetInstanceSettings,
-                    HubTopologyMethod::SetInstanceSettings,
                     &hub_types::PlanSetInstanceSettingsRequest {
                         values,
                         clear: clear.clone(),
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &mutation,
-                    apply_topology_plan,
                 )
                 .await
             }
             HubInstanceSettingsMutationCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                let mutation = retained_apply_mutation(apply);
-                topology_mutation::<
-                    _,
+                run_apply::<
                     hub_types::ApplyTopologyPlanRequest,
                     hub_types::GetInstanceSettingsResponse,
-                    _,
-                >(
-                    printer,
-                    &client,
-                    HubTopologyMethod::PlanSetInstanceSettings,
-                    HubTopologyMethod::SetInstanceSettings,
-                    &hub_types::PlanSetInstanceSettingsRequest::default(),
-                    &mutation,
-                    apply_topology_plan,
-                )
+                >(printer, apply, HubTopologyMethod::SetInstanceSettings)
                 .await
             }
         },
