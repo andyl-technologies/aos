@@ -16,6 +16,22 @@ invariants, and security guarantees. The Rust implementation under
 `crates/linux/`) reproduces 100% of the checked-in conformance vectors and
 integrates into AOS via [`modules/services/terrane.nix`](../../modules/services/terrane.nix).
 
+This page is the single-page executive summary. For component-level deep dives,
+use the [Terrane engineering guide](terrane/README.md) — covering
+[architecture](terrane/architecture.md), [glossary](terrane/glossary.md),
+[crate structure](terrane/crate-structure.md),
+[data model and formats](terrane/data-model-and-formats.md),
+[catalog compaction and GC](terrane/catalog-compaction-and-gc.md),
+[authz and provenance](terrane/authz-and-provenance.md),
+[wire protocol and edge worker](terrane/wire-and-edge.md),
+[host cache and sealing](terrane/host-cache-and-sealing.md),
+[mounts and FUSE](terrane/mounts-and-fuse.md),
+[protocol surfaces](terrane/protocol-surfaces.md),
+[CLI procedures and jobs](terrane/cli-procedures-and-jobs.md),
+[packaging](terrane/packaging.md), and
+[testing and gates](terrane/testing-and-gates.md). Operator procedures live in
+[`docs/users/terrane/`](../users/terrane/README.md).
+
 ## System overview and 10-layer architecture
 
 Terrane is organized into ten strictly acyclic specification and implementation
