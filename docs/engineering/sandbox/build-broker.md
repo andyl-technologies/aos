@@ -128,3 +128,40 @@ aos.sandbox = {
   };
 };
 ```
+
+
+## Shared Host Network Trust Boundary (`aos-net-proxy`)
+
+All sandbox-originated outbound HTTP/HTTPS traffic and content-addressed
+fixed-output fetches are consolidated into one unprivileged, seccomp-confined
+host daemon (`aos-net-proxy`), removing direct network clients from
+`aos-build-broker` and eliminating per-sandbox proxy processes:
+
+1. **Credential-free `SO_MARK` `HTTP CONNECT` & plain HTTP proxy**:
+   - The host `inet aos_sbx` nftables table stamps
+     `meta mark set (0x80000000 | sandbox_id)` in chain `h_<ID>` on packets
+     arriving from `sbx<ID>` targeting `<gateway>:<listenPort>` (with
+     `net.ipv4.tcp_fwmark_accept=1`).
+   - `aos-net-proxy` authenticates every accepted TCP socket via
+     `getsockopt(SOL_SOCKET, SO_MARK)` with zero credentials inside sandboxes,
+     looks up the live policy pushed by `aos-sandboxd` over
+     `/run/aos-net-proxy/admin.sock`, enforces hostname allowlists + taint +
+     DNS + IP pinning, verifies TLS `ClientHello` SNI == `CONNECT` host before
+     forwarding any payload byte upstream, and kills active tunnels immediately
+     on live `aos-sandbox deny` or `stop`.
+2. **Domain-partitioned content-addressed fetch (`/run/aos-net-proxy/fetch.sock`)**:
+   - `aos-build-broker` routes `builtin:fetchurl` derivations (and REAPI
+     `RemoteAsset/FetchBlob`) to `aos-net-proxy` over host-only `fetch.sock`
+     with `SO_PEERCRED` verification and `SCM_RIGHTS` read-only FD handoff.
+   - Flat FODs (`VerifiedFlat`) complete with zero ephemeral worker spawns,
+     domain-scoped CAS deduplication, domain+policy singleflight, multi-URL
+     failover, and optional host-pinned `mirror-by-hash` mode (safe for
+     `private/*` sandboxes).
+   - Archive-unpacking FODs (`unpack=1` / `r:*`) execute in two stages:
+     Stage 1 streams an unlinked raw archive FD (`UnverifiedRawForUnpack`)
+     through `aos-net-proxy`; Stage 2 unpacks inside a strictly offline
+     ephemeral worker and verifies the exact `r:<alg>` NAR digest on the host
+     via `openat2(RESOLVE_BENEATH)`.
+   - Shell-builder FODs receive only the Lean-verified attenuated network
+     computed by `attenuate_proxy_network` against the parent sandbox's live
+     `broker-network.json`.

@@ -23,10 +23,15 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
+use std::io::Read as _;
+use std::os::fd::OwnedFd;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use aos_sandbox_core::spec::{Spec, valid_store_path};
+use aos_net_proxy::{FetchHashAlg, FetchMode, FetchProxyClient, FetchRequestContext};
+use aos_sandbox_core::net_proxy::offline_network;
+use aos_sandbox_core::spec::{Network, Spec, valid_store_path};
 use sha2::{Digest as _, Sha256};
 use terrane_nar::{Lit, base32};
 use thiserror::Error;
@@ -34,7 +39,8 @@ use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::UnixListener;
 use tokio::sync::{RwLock, Semaphore, watch};
 
-use crate::drv::{Derivation, DrvOutput, plan_ephemeral_build_spec};
+use crate::drv::{Derivation, DrvOutput, plan_ephemeral_build_spec_attenuated};
+use crate::promote::{serialize_canonical_nar, verify_fod_hash};
 use crate::scope::{BuildScope, ScopeError, ScopedPathInfo, SessionStoreEntry};
 
 /// Client-to-daemon handshake magic (`"nixc"` in little-endian).
@@ -582,7 +588,7 @@ async fn read_stderr_until_last<R: AsyncRead + Unpin>(
 
 /// Input handed to a [`BuildExecutor`] after scope validation, taint
 /// calculation, and flat ephemeral child [`Spec`] planning.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct BuildExecutionRequest {
     /// Store path of the `.drv` being realized.
     pub drv_path: String,
@@ -592,6 +598,10 @@ pub struct BuildExecutionRequest {
     pub planned_spec: Spec,
     /// Output disclosure taint domain `D_drv`.
     pub output_domain: String,
+    /// Optional unlinked read-only raw archive FD fetched by `aos-net-proxy`
+    /// (`FetchMode::UnverifiedRawForUnpack`) for Stage-2 strictly offline
+    /// unpacking and host `r:*` NAR hash verification.
+    pub raw_unpack_fd: Option<OwnedFd>,
 }
 
 /// Output returned by [`BuildExecutor::execute`].
@@ -700,6 +710,17 @@ pub struct NixWorkerState {
     pub executor: Arc<dyn BuildExecutor>,
     /// Optional host-side publisher for uploaded `.drv` / source files.
     pub publisher: Option<Arc<dyn StorePublisher>>,
+    /// Pluggable client talking to `aos-net-proxy` (`/run/aos-net-proxy/fetch.sock`)
+    /// for host-mediated `builtin:fetchurl` FOD resolution.
+    pub fetch_proxy: Option<Arc<dyn FetchProxyClient>>,
+    /// Static parent sandbox [`Network`] policy (overridden dynamically when
+    /// `network_policy_path` is configured and readable).
+    pub parent_network: Network,
+    /// Optional `0o600` JSON file maintained by `aos-sandboxd` reflecting live
+    /// `aos-sandbox allow`/`deny` updates for the parent sandbox.
+    pub network_policy_path: Option<PathBuf>,
+    /// Whether `private/*` sandboxes may use explicit non-Internet CIDR rules for FODs.
+    pub allow_tainted_explicit_cidr: bool,
 }
 
 impl NixWorkerState {
@@ -716,6 +737,10 @@ impl NixWorkerState {
             build_semaphore: Semaphore::new(permits),
             executor,
             publisher: None,
+            fetch_proxy: None,
+            parent_network: offline_network(),
+            network_policy_path: None,
+            allow_tainted_explicit_cidr: false,
         }
     }
 
@@ -725,6 +750,46 @@ impl NixWorkerState {
     pub fn with_publisher(mut self, publisher: Arc<dyn StorePublisher>) -> Self {
         self.publisher = Some(publisher);
         self
+    }
+
+    /// Attaches a [`FetchProxyClient`] (`aos-net-proxy`) for host-mediated
+    /// `builtin:fetchurl` FOD execution.
+    #[must_use]
+    pub fn with_fetch_proxy(mut self, proxy: Arc<dyn FetchProxyClient>) -> Self {
+        self.fetch_proxy = Some(proxy);
+        self
+    }
+
+    /// Configures the parent sandbox's [`Network`] policy and optional live
+    /// `broker-network.json` file path.
+    #[must_use]
+    pub fn with_parent_network(
+        mut self,
+        network: Network,
+        network_policy_path: Option<PathBuf>,
+        allow_tainted_explicit_cidr: bool,
+    ) -> Self {
+        self.parent_network = network;
+        self.network_policy_path = network_policy_path;
+        self.allow_tainted_explicit_cidr = allow_tainted_explicit_cidr;
+        self
+    }
+
+    /// Loads the latest parent sandbox [`Network`] policy from
+    /// `network_policy_path` if configured, falling back to `self.parent_network`
+    /// (and failing closed to [`offline_network`] if the file is unreadable/malformed).
+    #[must_use]
+    pub fn effective_parent_network(&self) -> Network {
+        let Some(path) = &self.network_policy_path else {
+            return self.parent_network.clone();
+        };
+        let Ok(raw) = std::fs::read(path) else {
+            return offline_network();
+        };
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+            return offline_network();
+        };
+        Network::from_json(&val).unwrap_or_else(|_| offline_network())
     }
 
     /// Inserts a pre-existing scoped catalog entry under `(entry.domain,
@@ -1598,7 +1663,14 @@ fn execute_scoped_derivation<'a>(
         let (output_domain, parent_id, allow_fod_net, closure_roots) = {
             let scope = state.scope.read().await;
             scope.validate_input_closure(&inputs)?;
-            let taint = scope.compute_output_taint(&inputs)?;
+            // FODs and empty-input derivations carry URLs/parameters originating
+            // inside the requesting sandbox, so their taint MUST be bounded to
+            // `scope.domain` (never downgraded to `"public"` when `inputs` is empty).
+            let taint = if inputs.is_empty() || drv.is_fod() {
+                scope.domain.clone()
+            } else {
+                scope.compute_output_taint(&inputs)?
+            };
             let mut roots: BTreeSet<String> = inputs.iter().cloned().collect();
             for out in drv.outputs.values() {
                 if !out.path.is_empty() && scope.contains_path(&out.path) {
@@ -1674,14 +1746,35 @@ fn execute_scoped_derivation<'a>(
             }
         }
 
-        // 3. Cache miss: plan flat ephemeral direct-PID-1 child Spec and invoke executor.
-        let planned_spec = plan_ephemeral_build_spec(
+        // 3. `builtin:fetchurl` FODs route through the shared `aos-net-proxy`
+        //    trust boundary (`VerifiedFlat` with zero worker, or Stage 1 raw
+        //    FD + Stage 2 strictly offline unpack worker for `unpack=1`/`r:*`).
+        let parent_network = state.effective_parent_network();
+        if drv.builder == "builtin:fetchurl" {
+            return execute_builtin_fetchurl(
+                state,
+                drv_path,
+                drv,
+                &output_domain,
+                parent_id,
+                allow_fod_net,
+                &parent_network,
+                closure_roots,
+            )
+            .await;
+        }
+
+        // 4. Cache miss: plan flat ephemeral direct-PID-1 child Spec with
+        //    Lean-verified FOD network attenuation and invoke executor.
+        let planned_spec = plan_ephemeral_build_spec_attenuated(
             parent_id,
             &drv,
             closure_roots,
             &state.base_image,
             &output_domain,
             allow_fod_net,
+            &parent_network,
+            state.allow_tainted_explicit_cidr,
         );
 
         let _permit = state
@@ -1697,6 +1790,7 @@ fn execute_scoped_derivation<'a>(
                 drv,
                 planned_spec,
                 output_domain: output_domain.clone(),
+                raw_unpack_fd: None,
             })
             .await?;
 
@@ -1728,6 +1822,240 @@ fn execute_scoped_derivation<'a>(
             stop_time: 0,
             built_outputs,
         })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_builtin_fetchurl(
+    state: &NixWorkerState,
+    drv_path: &str,
+    drv: Derivation,
+    output_domain: &str,
+    parent_id: Option<u64>,
+    allow_fod_net: bool,
+    parent_network: &Network,
+    closure_roots: Vec<String>,
+) -> Result<WireBuildResult, NixWireError> {
+    let fail = |msg: String| WireBuildResult {
+        status: BuildStatus::PermanentFailure,
+        error_msg: msg,
+        times_built: 0,
+        is_non_deterministic: false,
+        start_time: 0,
+        stop_time: 0,
+        built_outputs: BTreeMap::new(),
+    };
+
+    let Some(proxy) = &state.fetch_proxy else {
+        return Ok(fail(
+            "builtin:fetchurl requires aos-net-proxy (--fetch-proxy-socket not configured)"
+                .to_string(),
+        ));
+    };
+
+    let Some(out_def) = drv.outputs.get("out") else {
+        return Ok(fail(
+            "builtin:fetchurl derivation missing `out` output".to_string(),
+        ));
+    };
+    if out_def.hash_algo.is_empty() || out_def.hash.is_empty() {
+        return Ok(fail(
+            "builtin:fetchurl derivation must declare a fixed-output hash".to_string(),
+        ));
+    }
+
+    let is_recursive = out_def.hash_algo.starts_with("r:")
+        || drv.env.get("unpack").is_some_and(|v| v == "1")
+        || drv
+            .env
+            .get("outputHashMode")
+            .is_some_and(|v| v == "recursive");
+    let raw_alg = out_def
+        .hash_algo
+        .strip_prefix("r:")
+        .unwrap_or(&out_def.hash_algo);
+    let Some(hash_alg) = FetchHashAlg::parse(raw_alg) else {
+        return Ok(fail(format!(
+            "unsupported builtin:fetchurl hash algorithm `{}`",
+            out_def.hash_algo
+        )));
+    };
+
+    let urls: Vec<String> = if let Some(multi) = drv.env.get("urls") {
+        multi.split_whitespace().map(ToString::to_string).collect()
+    } else if let Some(single) = drv.env.get("url") {
+        vec![single.clone()]
+    } else {
+        Vec::new()
+    };
+
+    let ctx = FetchRequestContext {
+        sandbox_id: parent_id,
+        disclosure_domain: output_domain.to_string(),
+        network: parent_network.clone(),
+        allow_fetch_network: allow_fod_net,
+    };
+
+    if !is_recursive {
+        // Stage 1 only (flat FOD): zero ephemeral worker spawned!
+        let reply = match proxy
+            .fetch_fd(
+                &ctx,
+                &urls,
+                hash_alg,
+                &out_def.hash,
+                FetchMode::VerifiedFlat,
+            )
+            .await
+        {
+            Ok(r) => r,
+            Err(err) => return Ok(fail(format!("aos-net-proxy fetch failed: {err}"))),
+        };
+
+        let raw_bytes = tokio::task::spawn_blocking(move || {
+            let mut file = std::fs::File::from(reply.fd);
+            let mut buf = Vec::with_capacity(usize::try_from(reply.size).unwrap_or(0));
+            file.read_to_end(&mut buf)?;
+            Ok::<Vec<u8>, std::io::Error>(buf)
+        })
+        .await
+        .map_err(|err| NixWireError::Build(format!("join read fetch FD: {err}")))??;
+
+        let executable = drv.env.get("executable").is_some_and(|v| v == "1");
+        let lit = Lit::File {
+            executable,
+            contents: raw_bytes.clone(),
+        };
+        let nar_bytes = serialize_canonical_nar(&lit)
+            .map_err(|err| NixWireError::Build(format!("serialize fetched NAR: {err}")))?;
+        if let Err(err) = verify_fod_hash(
+            &nar_bytes,
+            Some(&raw_bytes),
+            &out_def.hash_algo,
+            &out_def.hash,
+        ) {
+            return Ok(fail(format!("FOD verification failed: {err}")));
+        }
+
+        if let Some(publisher) = &state.publisher {
+            publisher
+                .publish_file(&out_def.path, &raw_bytes, &[])
+                .map_err(NixWireError::Build)?;
+        }
+
+        let nar_hash_sha256: [u8; 32] = Sha256::digest(&nar_bytes).into();
+        let content_digest: [u8; 32] = *blake3::hash(&nar_bytes).as_bytes();
+        let entry = SessionStoreEntry {
+            store_path: out_def.path.clone(),
+            nar_hash_sha256,
+            nar_size: nar_bytes.len() as u64,
+            references: Vec::new(),
+            deriver: Some(drv_path.to_string()),
+            domain: output_domain.to_string(),
+            content_digest,
+            ca: Some(format!("fixed:{}:{}", out_def.hash_algo, out_def.hash)),
+        };
+
+        let mut built_outputs = BTreeMap::new();
+        {
+            let mut scope = state.scope.write().await;
+            let mut catalog = state.catalog_cache.write().await;
+            catalog.insert(
+                (output_domain.to_string(), out_def.path.clone()),
+                entry.clone(),
+            );
+            scope.record_session_entry(entry)?;
+            built_outputs.insert("out".to_string(), out_def.path.clone());
+        }
+
+        return Ok(WireBuildResult {
+            status: BuildStatus::Built,
+            error_msg: String::new(),
+            times_built: 1,
+            is_non_deterministic: false,
+            start_time: 0,
+            stop_time: 0,
+            built_outputs,
+        });
+    }
+
+    // Two-stage unpack (`unpack=1` / `r:*`):
+    // Stage 1: fetch raw unverified archive FD from `aos-net-proxy` (unlinked inode,
+    //          never written to verified CAS).
+    // Stage 2: unpack inside a strictly offline ephemeral worker + host `promote_output`.
+    let raw_reply = match proxy
+        .fetch_fd(
+            &ctx,
+            &urls,
+            hash_alg,
+            &out_def.hash,
+            FetchMode::UnverifiedRawForUnpack,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            return Ok(fail(format!(
+                "aos-net-proxy raw archive fetch failed: {err}"
+            )));
+        }
+    };
+
+    let offline = offline_network();
+    let planned_spec = plan_ephemeral_build_spec_attenuated(
+        parent_id,
+        &drv,
+        closure_roots,
+        &state.base_image,
+        output_domain,
+        false,
+        &offline,
+        false,
+    );
+
+    let _permit = state
+        .build_semaphore
+        .acquire()
+        .await
+        .map_err(|_| NixWireError::Build("build semaphore closed".to_string()))?;
+
+    let outcome = state
+        .executor
+        .execute(BuildExecutionRequest {
+            drv_path: drv_path.to_string(),
+            drv,
+            planned_spec,
+            output_domain: output_domain.to_string(),
+            raw_unpack_fd: Some(raw_reply.fd),
+        })
+        .await?;
+
+    let mut built_outputs = BTreeMap::new();
+    if matches!(
+        outcome.status,
+        BuildStatus::Built | BuildStatus::Substituted | BuildStatus::AlreadyValid
+    ) {
+        let mut scope = state.scope.write().await;
+        let mut catalog = state.catalog_cache.write().await;
+        for (out_name, mut entry) in outcome.built_outputs {
+            entry.domain = output_domain.to_string();
+            built_outputs.insert(out_name, entry.store_path.clone());
+            catalog.insert(
+                (output_domain.to_string(), entry.store_path.clone()),
+                entry.clone(),
+            );
+            scope.record_session_entry(entry)?;
+        }
+    }
+
+    Ok(WireBuildResult {
+        status: outcome.status,
+        error_msg: outcome.error_msg,
+        times_built: u64::from(outcome.status == BuildStatus::Built),
+        is_non_deterministic: false,
+        start_time: 0,
+        stop_time: 0,
+        built_outputs,
     })
 }
 
@@ -2653,6 +2981,144 @@ mod tests {
         assert_eq!(results[0].1.status, BuildStatus::Substituted);
         assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
         assert!(client.is_valid_path(out_path).await.unwrap());
+
+        let _ = tx.send(true);
+        drop(client);
+        server_task.await.unwrap().unwrap();
+    }
+
+    struct MockFetchClient {
+        payload: Vec<u8>,
+        seen: tokio::sync::Mutex<Vec<(String, FetchMode, Vec<String>)>>,
+    }
+
+    impl FetchProxyClient for MockFetchClient {
+        fn fetch_fd<'a>(
+            &'a self,
+            ctx: &'a FetchRequestContext,
+            urls: &'a [String],
+            _hash_alg: FetchHashAlg,
+            _expected_digest: &'a str,
+            mode: FetchMode,
+        ) -> aos_net_proxy::BoxFuture<
+            'a,
+            Result<aos_net_proxy::FetchFdReply, aos_net_proxy::ProxyError>,
+        > {
+            let domain = ctx.disclosure_domain.clone();
+            let urls_owned = urls.to_vec();
+            let payload = self.payload.clone();
+            Box::pin(async move {
+                self.seen
+                    .lock()
+                    .await
+                    .push((domain.clone(), mode, urls_owned));
+                let mut tmp =
+                    tempfile::tempfile().map_err(|e| aos_net_proxy::ProxyError::Storage {
+                        message: e.to_string(),
+                    })?;
+                std::io::Write::write_all(&mut tmp, &payload).map_err(|e| {
+                    aos_net_proxy::ProxyError::Storage {
+                        message: e.to_string(),
+                    }
+                })?;
+                std::io::Seek::seek(&mut tmp, std::io::SeekFrom::Start(0)).map_err(|e| {
+                    aos_net_proxy::ProxyError::Storage {
+                        message: e.to_string(),
+                    }
+                })?;
+                Ok(aos_net_proxy::FetchFdReply {
+                    domain,
+                    size: payload.len() as u64,
+                    sha256: Sha256::digest(&payload).into(),
+                    sha512: sha2::Sha512::digest(&payload).into(),
+                    blake3: *blake3::hash(&payload).as_bytes(),
+                    fd: OwnedFd::from(tmp),
+                })
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn builtin_fetchurl_routes_through_fetch_proxy_and_preserves_private_taint() {
+        let tmp = TempDir::new().unwrap();
+        let sock_path = tmp.path().join("nix-fod.sock");
+        let payload = b"flat-fod-source-tarball".to_vec();
+        let sha_hex = hex::encode(Sha256::digest(&payload));
+        let out_path = "/nix/store/66666666666666666666666666666666-src.tar.gz";
+
+        // Private sandbox with empty derivation inputs MUST remain `private/acme` (never "public").
+        let mut scope = BuildScope::new(Some(77), "private/acme", "ci-main").unwrap();
+        scope.allow_fod_network = true;
+        let exec = Arc::new(RecordingExecutor::new());
+        let mock_fetch = Arc::new(MockFetchClient {
+            payload,
+            seen: tokio::sync::Mutex::new(Vec::new()),
+        });
+        let state = Arc::new(
+            NixWorkerState::new(
+                scope,
+                crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+                exec.clone(),
+            )
+            .with_fetch_proxy(mock_fetch.clone()),
+        );
+
+        let listener = UnixListener::bind(&sock_path).unwrap();
+        let (tx, rx) = watch::channel(false);
+        let server_task = tokio::spawn({
+            let st = Arc::clone(&state);
+            async move { serve_nix_worker_socket(listener, st, rx).await }
+        });
+
+        let stream = UnixStream::connect(&sock_path).await.unwrap();
+        let mut client = NixWireClient::handshake(stream).await.unwrap();
+
+        let drv = Derivation {
+            outputs: BTreeMap::from([(
+                "out".to_string(),
+                DrvOutput {
+                    path: out_path.to_string(),
+                    hash_algo: "sha256".to_string(),
+                    hash: sha_hex.clone(),
+                },
+            )]),
+            input_drvs: BTreeMap::new(),
+            input_srcs: Vec::new(),
+            platform: "x86_64-linux".to_string(),
+            builder: "builtin:fetchurl".to_string(),
+            args: Vec::new(),
+            env: BTreeMap::from([
+                ("name".to_string(), "src.tar.gz".to_string()),
+                (
+                    "url".to_string(),
+                    "https://mirror.example/src.tar.gz".to_string(),
+                ),
+                ("outputHash".to_string(), sha_hex),
+                ("outputHashAlgo".to_string(), "sha256".to_string()),
+            ]),
+        };
+        let drv_path = client
+            .add_text_to_store("src.tar.gz.drv", drv.to_aterm().as_bytes(), &[])
+            .await
+            .unwrap();
+
+        let results = client
+            .build_paths_with_results(&[format!("{drv_path}!out")])
+            .await
+            .unwrap();
+        assert_eq!(results[0].1.status, BuildStatus::Built);
+        // Zero ephemeral worker spawned for flat builtin:fetchurl!
+        assert_eq!(exec.calls.load(Ordering::SeqCst), 0);
+        assert!(client.is_valid_path(out_path).await.unwrap());
+
+        let seen = mock_fetch.seen.lock().await;
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].0, "private/acme");
+        assert_eq!(seen[0].1, FetchMode::VerifiedFlat);
+        assert_eq!(
+            seen[0].2,
+            vec!["https://mirror.example/src.tar.gz".to_string()]
+        );
 
         let _ = tx.send(true);
         drop(client);

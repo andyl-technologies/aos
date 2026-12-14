@@ -88,6 +88,23 @@ struct Cli {
     #[arg(long)]
     parent_store_stage: Option<PathBuf>,
 
+    /// Optional Unix socket path for `aos-net-proxy`'s `fetch.sock`.
+    #[arg(long)]
+    fetch_proxy_socket: Option<PathBuf>,
+
+    /// Optional `0o600` JSON file containing the parent sandbox's live `Network`
+    /// policy (updated by `aos-sandboxd` on `allow`/`deny`).
+    #[arg(long)]
+    network_policy: Option<PathBuf>,
+
+    /// Permit fixed-output derivations to request attenuated upstream network access.
+    #[arg(long, default_value_t = false)]
+    allow_fod_network: bool,
+
+    /// Permit `private/*` sandboxes to use explicit non-Internet CIDR rules for FODs.
+    #[arg(long, default_value_t = false)]
+    allow_tainted_explicit_cidr: bool,
+
     /// Run the built-in latency benchmark suite and exit.
     #[arg(long, default_value_t = false)]
     bench: bool,
@@ -150,11 +167,14 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         domain: cli.domain,
         parent_sandbox_id: cli.sandbox_id,
         base_image: cli.base_image,
+        allow_fod_network: cli.allow_fod_network,
         closure_manifest: cli.closure_manifest,
         reapi_socket: cli.reapi_socket,
         daemon_socket: cli.daemon_socket,
         broker_store_dir: cli.broker_store,
         parent_store_stage: cli.parent_store_stage,
+        fetch_proxy_socket: cli.fetch_proxy_socket,
+        network_policy_path: cli.network_policy,
         ..BrokerConfig::default()
     };
 
@@ -183,7 +203,17 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         )),
         None => Arc::new(RejectingBuildExecutor),
     };
-    let mut worker_state = NixWorkerState::new(scope, cfg.base_image.clone(), executor);
+    let mut worker_state = NixWorkerState::new(scope, cfg.base_image.clone(), executor)
+        .with_parent_network(
+            aos_sandbox_core::net_proxy::offline_network(),
+            cfg.network_policy_path.clone(),
+            cli.allow_tainted_explicit_cidr,
+        );
+    if let Some(fetch_sock) = &cfg.fetch_proxy_socket {
+        worker_state = worker_state.with_fetch_proxy(Arc::new(
+            aos_net_proxy::UnixFetchProxyClient::new(fetch_sock.clone()),
+        ));
+    }
     if cfg.daemon_socket.is_some() || cfg.parent_store_stage.is_some() {
         worker_state = worker_state.with_publisher(publisher);
     }

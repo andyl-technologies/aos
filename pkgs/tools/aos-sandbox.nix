@@ -5,6 +5,7 @@
   mkAosCargoPackage,
   aosWorkspaceVendor,
   aos-configuration-provider,
+  aos-filesystem-provider,
   aos-host-policy,
   aos-kernel-tunable-provider,
   bash,
@@ -124,6 +125,7 @@ in
       kmod
       aos-kernel-tunable-provider
       aos-configuration-provider
+      aos-filesystem-provider
       nftables
       aos-host-policy
     ];

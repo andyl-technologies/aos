@@ -163,6 +163,21 @@ pub(crate) async fn handle_exec(
     insert_default_env("AOS_RUNTIME", "container".to_string());
     insert_default_env("AOS_SANDBOX_NAME", sbx.spec.name.clone());
     insert_default_env("AOS_SANDBOX_ID", id.to_string());
+    if ctx.config.net_proxy_connect_enabled
+        && !sbx.spec.network.is_offline()
+        && let Some(port) = ctx.config.net_proxy_port
+    {
+        let proxy_url = format!(
+            "http://{}:{port}",
+            aos_sandbox_core::addr::format_dotted(ctx.policy.gateway())
+        );
+        insert_default_env("HTTP_PROXY", proxy_url.clone());
+        insert_default_env("HTTPS_PROXY", proxy_url.clone());
+        insert_default_env("http_proxy", proxy_url.clone());
+        insert_default_env("https_proxy", proxy_url);
+        insert_default_env("NO_PROXY", "localhost,127.0.0.1,::1".to_string());
+        insert_default_env("no_proxy", "localhost,127.0.0.1,::1".to_string());
+    }
     let user_runtime_dir = format!("/run/user/{}", resolved.uid);
     if effective_command.tty
         || root_path

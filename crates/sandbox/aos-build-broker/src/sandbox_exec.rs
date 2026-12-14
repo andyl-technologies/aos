@@ -395,6 +395,25 @@ impl SandboxDaemonBuildExecutor {
         let _ = chown(&host_out_dir, Some(work_meta.uid()), Some(work_meta.gid()));
         let _ = fs::set_permissions(&host_out_dir, fs::Permissions::from_mode(0o755));
 
+        // If Stage 1 (`builtin:fetchurl` unpack=`1` / `r:*`) fetched a raw archive
+        // via `aos-net-proxy`, materialize it inside `/work/.aos-fetch-input` for
+        // the strictly offline Stage 2 unpack worker.
+        let is_raw_unpack = req.raw_unpack_fd.is_some();
+        if let Some(raw_fd) = req.raw_unpack_fd.as_ref() {
+            let dup = raw_fd
+                .try_clone()
+                .map_err(|e| NixWireError::Build(format!("dup raw unpack fd: {e}")))?;
+            let mut src_file = File::from(dup);
+            let input_path = host_work.join(".aos-fetch-input");
+            let mut dst_file = File::create(&input_path).map_err(|e| {
+                NixWireError::Build(format!("create {}: {e}", input_path.display()))
+            })?;
+            io::copy(&mut src_file, &mut dst_file)
+                .map_err(|e| NixWireError::Build(format!("stage raw unpack archive: {e}")))?;
+            let _ = chown(&input_path, Some(work_meta.uid()), Some(work_meta.gid()));
+            let _ = fs::set_permissions(&input_path, fs::Permissions::from_mode(0o444));
+        }
+
         let mut env_pairs: BTreeMap<String, String> = req.drv.env.clone();
         env_pairs
             .entry("PATH".to_string())
@@ -409,9 +428,19 @@ impl SandboxDaemonBuildExecutor {
             env_pairs.insert(out_name.clone(), format!("/work/.aos-out/{out_name}"));
         }
 
-        let mut argv = Vec::with_capacity(1 + req.drv.args.len());
-        argv.push(req.drv.builder.clone());
-        argv.extend(req.drv.args.iter().cloned());
+        let argv = if is_raw_unpack {
+            vec![
+                "/bin/sh".to_string(),
+                "-e".to_string(),
+                "-c".to_string(),
+                "mkdir -p /work/.aos-out/out && tar -xf /work/.aos-fetch-input -C /work/.aos-out/out --strip-components=1 2>/dev/null || tar -xf /work/.aos-fetch-input -C /work/.aos-out/out".to_string(),
+            ]
+        } else {
+            let mut v = Vec::with_capacity(1 + req.drv.args.len());
+            v.push(req.drv.builder.clone());
+            v.extend(req.drv.args.iter().cloned());
+            v
+        };
 
         let transport = Arc::clone(&self.transport);
         let exec_res =

@@ -24,9 +24,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use aos_sandbox_core::nesting::NestingSpec;
+use aos_sandbox_core::net_proxy::{attenuate_proxy_network, offline_network};
 use aos_sandbox_core::spec::{
-    Allow, InitMode, Limits, MAX_ENV, MAX_ROOTS, Network, Spec, Target, valid_env_name,
-    valid_env_value,
+    InitMode, Limits, MAX_ENV, MAX_ROOTS, Network, Spec, valid_env_name, valid_env_value,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -519,46 +519,39 @@ pub fn sanitize_sandbox_name(raw: &str, prefix: &str) -> String {
 }
 
 /// Plans a flat ephemeral direct-PID-1 child sandbox [`Spec`] for building
-/// `drv`.
+/// `drv`, strictly attenuating any FOD worker network through the Lean-verified
+/// [`attenuate_proxy_network`] function against `parent_network`.
 ///
 /// Properties guaranteed by the returned [`Spec`]:
 /// - `init_mode = InitMode::Ephemeral` (`aos-sbx-init --ephemeral`).
 /// - `nesting.parent = parent_id`, `nesting.max_depth = 0`, `max_children = 0`.
 /// - `roots = closure_roots` (truncated to [`MAX_ROOTS`] if needed).
 /// - Completely offline network (`dns = false`, `allow = []`, `publish = []`)
-///   unless `drv.is_fod() && allow_fod_net`.
+///   for all normal derivations and for FODs unless `allow_fod_net` is true AND
+///   `parent_network` permits attenuated egress under `domain`.
 /// - Zero host-authority surfaces (`attachments = []`, `secrets = []`,
 ///   `sockets = []`).
 /// - `TERRANE_DOMAIN=<domain>` recorded in `env` for host-side routing and
 ///   attestation.
 #[must_use]
-pub fn plan_ephemeral_build_spec(
+#[allow(clippy::too_many_arguments)]
+pub fn plan_ephemeral_build_spec_attenuated(
     parent_id: Option<u64>,
     drv: &Derivation,
     closure_roots: Vec<String>,
     base: &str,
     domain: &str,
     allow_fod_net: bool,
+    parent_network: &Network,
+    allow_tainted_explicit_cidr: bool,
 ) -> Spec {
     let raw_name = drv.env.get("name").map_or("drv", String::as_str);
     let name = sanitize_sandbox_name(raw_name, "drv");
 
-    let network = if drv.is_fod() && allow_fod_net {
-        Network {
-            dns: true,
-            allow: vec![Allow {
-                target: Target::Internet,
-                port: None,
-                proto: None,
-            }],
-            publish: Vec::new(),
-        }
+    let network = if !allow_tainted_explicit_cidr && domain != "public" {
+        offline_network()
     } else {
-        Network {
-            dns: false,
-            allow: Vec::new(),
-            publish: Vec::new(),
-        }
+        attenuate_proxy_network(parent_network, drv.is_fod(), allow_fod_net, domain)
     };
 
     let mut env = Vec::new();
@@ -615,6 +608,31 @@ pub fn plan_ephemeral_build_spec(
             build_broker: false,
         },
     }
+}
+
+/// Convenience wrapper over [`plan_ephemeral_build_spec_attenuated`] with an
+/// offline parent network (fail-closed default for callers without a parent
+/// sandbox network policy).
+#[must_use]
+pub fn plan_ephemeral_build_spec(
+    parent_id: Option<u64>,
+    drv: &Derivation,
+    closure_roots: Vec<String>,
+    base: &str,
+    domain: &str,
+    allow_fod_net: bool,
+) -> Spec {
+    let offline = offline_network();
+    plan_ephemeral_build_spec_attenuated(
+        parent_id,
+        drv,
+        closure_roots,
+        base,
+        domain,
+        allow_fod_net,
+        &offline,
+        false,
+    )
 }
 
 #[cfg(test)]
@@ -697,27 +715,58 @@ mod tests {
 
     #[test]
     fn fod_network_only_enabled_when_explicitly_permitted() {
+        use aos_sandbox_core::spec::{Allow, Proto, Target};
+
         let fod = Derivation::parse(SAMPLE_FOD).unwrap();
         assert!(fod.is_fod());
 
-        let offline = plan_ephemeral_build_spec(
+        let parent_internet = Network {
+            dns: true,
+            allow: vec![Allow {
+                target: Target::Internet,
+                port: Some(443),
+                proto: Some(Proto::Tcp),
+            }],
+            publish: Vec::new(),
+        };
+
+        // Fail-closed when allow_fod_net is false.
+        let offline = plan_ephemeral_build_spec_attenuated(
             Some(9),
             &fod,
             Vec::new(),
             crate::DEFAULT_EPHEMERAL_BASE,
             "public",
             false,
+            &parent_internet,
+            false,
         );
         assert!(offline.network.is_offline());
         assert_eq!(offline.problems(), Vec::new());
 
-        let online = plan_ephemeral_build_spec(
+        // Tainted private/* FOD strips Internet even when parent has Internet.
+        let tainted = plan_ephemeral_build_spec_attenuated(
+            Some(9),
+            &fod,
+            Vec::new(),
+            crate::DEFAULT_EPHEMERAL_BASE,
+            "private/acme",
+            true,
+            &parent_internet,
+            false,
+        );
+        assert!(tainted.network.is_offline());
+
+        // Public FOD with permitted parent network inherits attenuated rules only.
+        let online = plan_ephemeral_build_spec_attenuated(
             Some(9),
             &fod,
             Vec::new(),
             crate::DEFAULT_EPHEMERAL_BASE,
             "public",
             true,
+            &parent_internet,
+            false,
         );
         assert!(!online.network.is_offline());
         assert!(online.network.dns);

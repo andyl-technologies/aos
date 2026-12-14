@@ -344,11 +344,36 @@ fn vmap_element(map: &str, id: u64, chain: &str) -> String {
 /// Renders the atomic `nft -f -` transaction installing or replacing sandbox `id`'s chains.
 #[must_use]
 pub fn install(subnet: Cidr, id: u64, forward: &[Rule], host: &[Rule]) -> Vec<String> {
+    install_with_proxy(subnet, id, forward, host, 0, None)
+}
+
+/// Renders the atomic `nft -f -` transaction installing or replacing sandbox `id`'s chains,
+/// optionally appending a host-input rule in `h_<ID>` that stamps
+/// `meta mark set (0x80000000 | id)` onto TCP connections targeting
+/// `<gateway>:<net_proxy_port>` so `aos-net-proxy` can authenticate the caller
+/// unforgeably via `getsockopt(SOL_SOCKET, SO_MARK)` with zero guest credentials.
+#[must_use]
+pub fn install_with_proxy(
+    subnet: Cidr,
+    id: u64,
+    forward: &[Rule],
+    host: &[Rule],
+    gateway: u32,
+    net_proxy_port: Option<u16>,
+) -> Vec<String> {
     let e_chain = egress_chain(id);
     let h_chain = host_chain(id);
     let mut lines = static_lines(subnet);
     lines.extend(chain_lines(&e_chain, forward));
     lines.extend(chain_lines(&h_chain, host));
+    if let Some(port) = net_proxy_port
+        && let Some(mark) = crate::net_proxy::encode_so_mark(id)
+    {
+        lines.push(format!(
+            "add rule {TABLE} {h_chain} ip daddr {} meta l4proto tcp th dport {port} meta mark set 0x{mark:08x} accept",
+            format_dotted(gateway)
+        ));
+    }
     lines.push(format!(
         "add element {}",
         vmap_element("egress", id, &e_chain)

@@ -11,7 +11,7 @@ use std::path::Path;
 use aos_sandbox_core::addr::format_dotted;
 use aos_sandbox_core::alloc::project_id;
 use aos_sandbox_core::authz::Response;
-use aos_sandbox_core::firewall::{egress, host_in, install as fw_install};
+use aos_sandbox_core::firewall::{egress, host_in, install_with_proxy};
 use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::layout::{STATE_ROOT, host_lock};
@@ -395,27 +395,32 @@ async fn handle_net_rule_change(
 
     let all = list_sandboxes().unwrap_or_default();
     if is_allow {
-        // Widening (`Net.widen`): disk first, then firewall.
+        // Widening (`Net.widen`): disk first, then firewall, then live proxy & broker policy.
         write_spec(id, &auth.sbx.spec).map_err(|e| format!("write spec: {e}"))?;
-        if auth.phase.active()
-            && let Err(msg) = run_net_rules_helper(ctx.config, ctx.policy, &auth.sbx, &all)
-        {
-            let _ = write_json_frame(
-                stream,
-                &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
-            );
-            return Ok(());
+        if auth.phase.active() {
+            if let Err(msg) = run_net_rules_helper(ctx.config, ctx.policy, &auth.sbx, &all) {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
+                );
+                return Ok(());
+            }
+            let _ = super::net_proxy_sync::sync_sandbox_policy(ctx.config, &auth.sbx, false);
+            let _ = super::build_brokers::update_broker_network_policy(&auth.sbx);
         }
     } else {
-        // Narrowing (`Net.narrow`): firewall first, then disk.
-        if auth.phase.active()
-            && let Err(msg) = run_net_rules_helper(ctx.config, ctx.policy, &auth.sbx, &all)
-        {
-            let _ = write_json_frame(
-                stream,
-                &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
-            );
-            return Ok(());
+        // Narrowing (`Net.narrow`): revoke live proxy tunnels + update broker policy FIRST,
+        // then narrow firewall (`conntrack -D`), then persist to disk.
+        if auth.phase.active() {
+            let _ = super::net_proxy_sync::sync_sandbox_policy(ctx.config, &auth.sbx, true);
+            let _ = super::build_brokers::update_broker_network_policy(&auth.sbx);
+            if let Err(msg) = run_net_rules_helper(ctx.config, ctx.policy, &auth.sbx, &all) {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
+                );
+                return Ok(());
+            }
         }
         write_spec(id, &auth.sbx.spec).map_err(|e| format!("write spec: {e}"))?;
     }
@@ -453,7 +458,14 @@ pub(crate) fn run_net_up_helper(
     let peers = same_owner_peers(policy, sbx, all);
     let forward = egress(addr, &peers, &sbx.spec.network);
     let host = host_in(addr, gw, &sbx.spec.network);
-    let script = fw_install(policy.subnet, id, &forward, &host);
+    let script = install_with_proxy(
+        policy.subnet,
+        id,
+        &forward,
+        &host,
+        gw,
+        config.net_proxy_port,
+    );
 
     let job = json!({
         "address": format_dotted(addr),
@@ -479,7 +491,10 @@ pub(crate) fn run_net_rules_helper(
     let peers = same_owner_peers(policy, sbx, all);
     let forward = egress(addr, &peers, &sbx.spec.network);
     let host = host_in(addr, gw, &sbx.spec.network);
-    let script = fw_install(policy.subnet, id, &forward, &host);
+    let proxy_port = (!sbx.spec.network.is_offline())
+        .then_some(config.net_proxy_port)
+        .flatten();
+    let script = install_with_proxy(policy.subnet, id, &forward, &host, gw, proxy_port);
 
     let job = json!({
         "address": format_dotted(addr),

@@ -54,6 +54,7 @@ pub(crate) async fn recover_on_startup(config: &DaemonConfig, systemd: &SystemdC
             if let (Some(pol), Ok(Some(sbx))) = (&policy, load_sandbox(*id)) {
                 let all = list_sandboxes().unwrap_or_default();
                 let _ = run_net_rules_helper(config, pol, &sbx, &all);
+                let _ = super::net_proxy_sync::sync_sandbox_policy(config, &sbx, false);
                 let _ = run_store_sync_helper(config, pol, &sbx);
                 let _ = run_bind_sync_helper(config, pol, &sbx);
             }
@@ -203,6 +204,10 @@ pub(crate) async fn start_sandbox_locked(
         create_isolated_empty_netns(id)
             .map_err(|e| ("net", format!("create isolated netns: {e}")))?;
     }
+
+    // Register the sandbox's immutable ID, disclosure domain, and network policy
+    // with `aos-net-proxy` BEFORE starting the container unit or build broker.
+    super::net_proxy_sync::sync_sandbox_policy(config, sbx, false).map_err(|e| ("net-proxy", e))?;
 
     // 3. store (`aos-sbx-store sync`)
     if helper_exists(config, "aos-sbx-store") {
@@ -422,8 +427,10 @@ pub(crate) async fn stop_sandbox_locked(
         let _ = run_helper(config, &HelperCall::StoreDown(id), &json!({}), None);
     }
 
-    // Stop any per-sandbox build broker and attenuated child daemon socket before tearing down runtime dirs.
+    // Stop any per-sandbox build broker, revoke proxy policy (kills live CONNECT
+    // tunnels immediately), and stop attenuated child daemon socket before tearing down runtime dirs.
     super::build_brokers::stop_build_broker(id);
+    super::net_proxy_sync::remove_sandbox_policy(config, id);
     super::child_listeners::stop_child_listener(id);
 
     // 5. net

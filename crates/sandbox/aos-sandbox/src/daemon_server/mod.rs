@@ -33,6 +33,7 @@ mod exports;
 mod helpers;
 mod identity;
 mod lifecycle;
+mod net_proxy_sync;
 mod observe;
 mod storage;
 
@@ -76,12 +77,50 @@ pub struct DaemonConfig {
     pub socket_proxyd_bin: String,
     /// Fixed PATH for helper executables.
     pub helper_path: String,
+    /// Optional `aos-net-proxy` host-only admin control socket (`/run/aos-net-proxy/admin.sock`).
+    pub net_proxy_admin_socket: Option<PathBuf>,
+    /// Optional `aos-net-proxy` host-only fetch socket (`/run/aos-net-proxy/fetch.sock`).
+    pub net_proxy_fetch_socket: Option<PathBuf>,
+    /// Optional TCP port on the sandbox gateway where `aos-net-proxy` listens
+    /// for `SO_MARK`-authenticated `HTTP CONNECT` / plain HTTP requests.
+    pub net_proxy_port: Option<u16>,
+    /// Whether `HTTP CONNECT` tunneling through `aos-net-proxy` is enabled for online sandboxes.
+    pub net_proxy_connect_enabled: bool,
+    /// Whether `aos-net-proxy` enforces TLS `ClientHello` SNI == `CONNECT` host matching.
+    pub net_proxy_require_sni_match: bool,
+    /// Whether per-sandbox `aos-build-broker` instances may permit FOD upstream fetches.
+    pub net_proxy_allow_fod_network: bool,
 }
 
 impl DaemonConfig {
     /// Builds configuration from environment overrides and canonical defaults.
     #[must_use]
     pub fn from_env() -> Self {
+        let net_proxy_port = std::env::var("AOS_NET_PROXY_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        let net_proxy_admin_socket = std::env::var("AOS_NET_PROXY_ADMIN_SOCKET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let net_proxy_fetch_socket = std::env::var("AOS_NET_PROXY_FETCH_SOCKET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let net_proxy_connect_enabled = std::env::var("AOS_NET_PROXY_CONNECT_ENABLED")
+            .ok()
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let net_proxy_require_sni_match = std::env::var("AOS_NET_PROXY_REQUIRE_SNI_MATCH")
+            .ok()
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let net_proxy_allow_fod_network = std::env::var("AOS_NET_PROXY_ALLOW_FOD_NETWORK")
+            .ok()
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+
         Self {
             policy_path: PathBuf::from(
                 std::env::var("AOS_SANDBOX_POLICY").unwrap_or_else(|_| POLICY_PATH.to_string()),
@@ -100,6 +139,12 @@ impl DaemonConfig {
             helper_path: std::env::var("AOS_SANDBOX_HELPER_PATH")
                 .or_else(|_| std::env::var("PATH"))
                 .unwrap_or_else(|_| "/run/current-system/sw/bin".to_string()),
+            net_proxy_admin_socket,
+            net_proxy_fetch_socket,
+            net_proxy_port,
+            net_proxy_connect_enabled,
+            net_proxy_require_sni_match,
+            net_proxy_allow_fod_network,
         }
     }
 }
