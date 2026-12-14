@@ -8,6 +8,7 @@ import Reference.Devices
 import Reference.DiffCampaign
 import Reference.DiffRun
 import Reference.FaultAdaptersAbi
+import Reference.FaultEngine
 import Reference.FaultSignal
 import Reference.NodeContract
 import Reference.Programs
@@ -49,6 +50,7 @@ Lean theorems are proved about.
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Topology` | Dynamic `TopologyEpoch` transitions, route validity, frame queueing | `Crucible.Engine.Topology` |
 | `Reference.FaultAdaptersAbi` | 71-effect catalog, Network/Storage adapters, `x86_64`/`aarch64` QEMU Fault ABI v1 | `Crucible.Engine.FaultSignal.{Catalog,NetworkAdapter,StorageAdapter}`, `Crucible.Protocol.FaultCommandAbi` |
+| `Reference.FaultEngine` | Pure Lean SHA-256, `CRUC*` node/memory/event/manifest codecs, QEMU `FaultEngine`, `"fault-engine"` oracle | `Crucible.Crypto.Sha256`, `Crucible.Protocol.NodeFaultCodec`, `Crucible.Vm.FaultEngine` |
 | `Reference.FaultSignal` | Signal DAG evaluator, 2PC binding, mirrored sink, replay mode, `"fault-signal"` oracle | `Crucible.Engine.FaultSignal.*` |
 | `Reference.SignalEval` | Bit-exact 21-source / 36-pure / 9-stateful signal DAG, 3D spatial & binding evaluator | `Crucible.Engine.FaultSignal.{Values,Spatial,SourcesAndPure,Stateful}` |
 | `Reference.Triggers` | 5 quantifiers, deadlines, online/offline bisim, caches, `"triggers"` oracle | `Crucible.Engine.Trigger.*` |
@@ -72,7 +74,8 @@ def commands : List Command :=
   Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
     RrBoundary.commands ++ VmLifecycle.commands ++ RamPaging.commands ++ Devices.commands ++
     DeviceExec.commands ++ ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
-    FaultAdaptersAbi.commands ++ FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++ TemporalGraph.commands ++
+    FaultAdaptersAbi.commands ++ FaultEngine.commands ++ FaultSignal.commands ++
+    SignalEval.commands ++ Triggers.commands ++ TemporalGraph.commands ++
     Store.commands ++ Authority.commands ++ Campaign.commands ++ Control.commands ++
     Workload.commands ++ WorldReducer.commands ++ DiffRun.commands ++ DiffCampaign.commands ++
     Programs.commands
@@ -81,9 +84,9 @@ def commands : List Command :=
 def oracles : List Protocol.OracleModel :=
   [NodeContract.oracleModel, Shmem.oracleModel, RrBoundary.oracleModel,
    RamPaging.oracleModel, VmLifecycle.hotForkOracleModel, ProtocolRam.cnpOracleModel,
-   Scheduler.oracleModel, FaultSignal.oracleModel, Triggers.oracleModel,
-   TemporalGraph.oracleModel, Store.oracleModel, Authority.oracleModel,
-   Campaign.oracleModel, Control.oracleModel, Workload.oracleModel]
+   Scheduler.oracleModel, FaultEngine.faultEngineOracle, FaultSignal.oracleModel,
+   Triggers.oracleModel, TemporalGraph.oracleModel, Store.oracleModel,
+   Authority.oracleModel, Campaign.oracleModel, Control.oracleModel, Workload.oracleModel]
 
 def main (args : List String) : IO UInt32 :=
   match args with

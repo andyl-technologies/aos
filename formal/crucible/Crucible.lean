@@ -14,6 +14,7 @@ import Crucible.Core.RngExec
 import Crucible.Core.Time
 import Crucible.Core.Trace
 import Crucible.Crypto.Blake3
+import Crucible.Crypto.Sha256
 import Crucible.Crypto.StableHasher
 import Crucible.DebugGateway
 import Crucible.Device.Block
@@ -60,6 +61,7 @@ import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
 import Crucible.Protocol.FaultArena
 import Crucible.Protocol.FaultCommandAbi
+import Crucible.Protocol.NodeFaultCodec
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
 import Crucible.Ram
@@ -67,6 +69,7 @@ import Crucible.Ram.MerkleExec
 import Crucible.Store
 import Crucible.Store.Exec
 import Crucible.Vm.Checkpoint
+import Crucible.Vm.FaultEngine
 import Crucible.Vm.Guest
 import Crucible.Vm.HotFork
 import Crucible.Vm.IdlePlan
@@ -314,6 +317,15 @@ privilege and license boundaries.
 * `Crucible.Crypto.Blake3` — pure Lean 4.35 BLAKE3 (`hash`, `keyedHash`,
   `deriveKey`, full 1 KiB chunk Merkle tree and CV stack) with unboxed scalar
   7-round compression and structural digest-length/determinism theorems.
+* `Crucible.Crypto.Sha256` — pure Lean 4.35 FIPS 180-4 SHA-256 (`hash`,
+  `hashDomain`) for QEMU fault evidence and target-manifest authentication.
+* `Crucible.Protocol.NodeFaultCodec` — byte-exact codecs and roundtrip/rejection
+  proofs for `CRUCNOD1`, `CRUCNEV1`, `CRUCMEM1`, `CRUMBAT1`, `CRUCMER1`,
+  `CRUMBAV1`, `FaultEventHeaderV1`/`SlotV1`, `CRUCQFL1`/`CRUCLIM1` terminal
+  evidence, and all 6 target capability manifests (`CRUCRGM1`..`CRUCFSM1`).
+* `Crucible.Vm.FaultEngine` — QEMU deterministic fault-injection engine
+  lifecycle, canonical `BoundaryOrderKey` permutation confluence, non-cancelable
+  `applying`, quiescent VMState snapshot/restore, and weakened counterexamples.
 * `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
   `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
 * `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer

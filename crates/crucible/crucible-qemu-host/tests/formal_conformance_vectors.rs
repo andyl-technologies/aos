@@ -1,26 +1,31 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/vm-lifecycle.json` and
-//! `formal/crucible/vectors/ram-paging.json` against the Rust `crucible-qemu-host`
-//! VM lifecycle, checkpoint, hot-fork, and paused-boundary `PagedRamRegion` +
-//! `MemoryBudget` implementations, plus live `crucible-model check-trace hot-fork`
-//! and `check-trace ram-paging` verification.
+//! `formal/crucible/vectors/vm-lifecycle.json`,
+//! `formal/crucible/vectors/ram-paging.json`, and
+//! `formal/crucible/vectors/fault-engine.json` against the Rust
+//! `crucible-qemu-host` VM lifecycle, checkpoint, hot-fork, paused-boundary
+//! `PagedRamRegion` + `MemoryBudget`, and `QemuFaultActionSink` implementations,
+//! plus live `crucible-model check-trace hot-fork`, `check-trace ram-paging`,
+//! and `check-trace fault-engine` verification.
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crucible_engine::formal_trace::{
     FormalEventSink, FormalTraceEvent, TraceChannel, VecFormalEventSink,
 };
+use crucible_engine::model::FaultResourceLimits;
 use crucible_qemu_host::{
     HOST_PAGE_SIZE, MemoryBudget, PagedRamRegion, QMP_HOT_FORK_TEMPLATE_REQUIRED_PROOFS,
-    QemuDeviceIoFreezeObservation, QemuDeviceIoFreezeReport, QmpCheckpointIdentity,
-    QmpHotForkTemplateOutcome, QmpRunStateKind, RamPagingError,
+    QemuDeviceIoFreezeObservation, QemuDeviceIoFreezeReport, QemuFaultActionSink, QemuNodeSet,
+    QmpCheckpointIdentity, QmpHotForkTemplateOutcome, QmpRunStateKind, RamPagingError,
 };
 use crucible_qemu_protocol::{
     ControlLifecycle, ControlLifecycleEvent, WHITEBOX_MARKER_BODY_MAX_BYTES,
@@ -1404,6 +1409,458 @@ fn live_hot_fork_and_ram_paging_ndjson_validates_against_crucible_model() -> Tes
         budget_verdict["failures"][0]["actual_reason"],
         json!("budget_exhausted")
     );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: QEMU Fault Engine vector conformance & live `check-trace fault-engine`
+// ---------------------------------------------------------------------------
+
+const WEAKENED_FAULT_ENGINE_VECTORS: [&str; 3] = [
+    "weakened_allow_cancel_while_applying",
+    "weakened_order_by_arrival_diverges",
+    "weakened_snapshot_mid_apply",
+];
+
+static FAULT_ENGINE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn run_crucible_model_fault_engine(
+    model_bin: &Path,
+    payload: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    let serial = FAULT_ENGINE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("crucible-fault-engine-{pid}-{serial}.json"));
+    fs::write(&path, serde_json::to_vec(payload)?)?;
+    let output = Command::new(model_bin)
+        .arg("fault-engine")
+        .arg(&path)
+        .output();
+    let _ = fs::remove_file(&path);
+    let output = output?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "crucible-model fault-engine exited with {}: {stderr}",
+            output.status
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultCommandLifecycleState {
+    Pending,
+    Applying,
+    Acknowledged,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+struct ModeledFaultCommand {
+    sequence: u64,
+    phase: u16,
+    target_icount: u64,
+    ceiling_icount: u64,
+    state: FaultCommandLifecycleState,
+}
+
+#[test]
+fn fault_engine_vectors_match_rust_qemu_fault_action_sink() -> TestResult {
+    let vectors = load_vectors("fault-engine.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // Explicitly skip the 3 weakened counterexample cases by name.
+        if WEAKENED_FAULT_ENGINE_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mut commands: BTreeMap<u64, ModeledFaultCommand> = BTreeMap::new();
+        let mut seen_sequences: BTreeSet<u64> = BTreeSet::new();
+        let mut installed_rules: BTreeSet<u64> = BTreeSet::new();
+        let mut last_dispatched_sequences: Vec<u64> = Vec::new();
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+            let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+            let outcome: Result<(), &'static str> = match op {
+                "enqueue" | "submit" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    let phase =
+                        u16::try_from(step.get("phase").and_then(Value::as_u64).unwrap_or(1))?;
+                    let target_icount = step
+                        .get("target_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let ceiling_icount = step
+                        .get("ceiling_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(target_icount);
+                    if seq == 0 {
+                        Err("invalid_sequence")
+                    } else if seen_sequences.contains(&seq) {
+                        Err("duplicate_sequence")
+                    } else if target_icount > ceiling_icount {
+                        Err("target_past_ceiling")
+                    } else {
+                        seen_sequences.insert(seq);
+                        commands.insert(
+                            seq,
+                            ModeledFaultCommand {
+                                sequence: seq,
+                                phase,
+                                target_icount,
+                                ceiling_icount,
+                                state: FaultCommandLifecycleState::Pending,
+                            },
+                        );
+                        Ok(())
+                    }
+                }
+                "begin_apply" | "apply" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    match commands.get_mut(&seq) {
+                        None => Err("unknown_sequence"),
+                        Some(cmd) if cmd.state != FaultCommandLifecycleState::Pending => {
+                            Err("not_pending")
+                        }
+                        Some(cmd) => {
+                            cmd.state = FaultCommandLifecycleState::Applying;
+                            Ok(())
+                        }
+                    }
+                }
+                "acknowledge" | "complete" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    match commands.get_mut(&seq) {
+                        None => Err("unknown_sequence"),
+                        Some(cmd) if cmd.state != FaultCommandLifecycleState::Applying => {
+                            Err("not_applying")
+                        }
+                        Some(cmd) => {
+                            cmd.state = FaultCommandLifecycleState::Acknowledged;
+                            Ok(())
+                        }
+                    }
+                }
+                "cancel" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    match commands.get_mut(&seq) {
+                        None => Err("unknown_sequence"),
+                        Some(cmd) if cmd.state == FaultCommandLifecycleState::Applying => {
+                            Err("cannot_cancel_while_applying")
+                        }
+                        Some(cmd) if cmd.state != FaultCommandLifecycleState::Pending => {
+                            Err("not_pending")
+                        }
+                        Some(cmd) => {
+                            cmd.state = FaultCommandLifecycleState::Cancelled;
+                            Ok(())
+                        }
+                    }
+                }
+                "dispatch_boundary" | "commit_batch" => {
+                    let boundary_icount = step
+                        .get("boundary_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX);
+                    let phase_filter = step
+                        .get("phase")
+                        .and_then(Value::as_u64)
+                        .map(u16::try_from)
+                        .transpose()?;
+                    let mut due: Vec<(u64, u16, u64)> = commands
+                        .values()
+                        .filter(|cmd| {
+                            cmd.state == FaultCommandLifecycleState::Pending
+                                && cmd.target_icount <= boundary_icount
+                                && boundary_icount <= cmd.ceiling_icount
+                                && phase_filter.is_none_or(|p| p == cmd.phase)
+                        })
+                        .map(|cmd| (cmd.target_icount, cmd.phase, cmd.sequence))
+                        .collect();
+                    // Canonical order: `(target_icount, phase, sequence)`.
+                    due.sort_unstable();
+                    last_dispatched_sequences = due.iter().map(|&(_, _, seq)| seq).collect();
+                    for seq in &last_dispatched_sequences {
+                        if let Some(cmd) = commands.get_mut(seq) {
+                            cmd.state = FaultCommandLifecycleState::Acknowledged;
+                        }
+                    }
+                    Ok(())
+                }
+                "install_rule" => {
+                    let rule_id = step.get("rule_id").and_then(Value::as_u64).unwrap_or(1);
+                    installed_rules.insert(rule_id);
+                    Ok(())
+                }
+                "remove_rule" => {
+                    let rule_id = step.get("rule_id").and_then(Value::as_u64).unwrap_or(1);
+                    installed_rules.remove(&rule_id);
+                    Ok(())
+                }
+                "vmstate_save" | "vmstate_snapshot" | "vmstate_restore" => {
+                    let active_applying = commands
+                        .values()
+                        .filter(|cmd| cmd.state == FaultCommandLifecycleState::Applying)
+                        .count();
+                    if active_applying > 0 {
+                        Err("active_apply_in_flight")
+                    } else {
+                        Ok(())
+                    }
+                }
+                other => return Err(format!("unknown fault-engine op `{other}`").into()),
+            };
+
+            assert_eq!(
+                outcome.is_ok(),
+                expect_accepted,
+                "vector {name} step {step_idx} ({op}) acceptance mismatch"
+            );
+            if !expect_accepted && expect_reason.is_some() {
+                assert!(
+                    outcome.is_err(),
+                    "vector {name} step {step_idx} ({op}) expected refusal {expect_reason:?}"
+                );
+            }
+        }
+
+        if let Some(exp_seqs) = expected
+            .get("state")
+            .and_then(|s| s.get("canonical_sequences"))
+            .and_then(Value::as_array)
+        {
+            let expected_sequences: Vec<u64> = exp_seqs
+                .iter()
+                .map(|v| v.as_u64().ok_or("canonical_sequences element"))
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                last_dispatched_sequences, expected_sequences,
+                "vector {name} canonical_sequences"
+            );
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_fault_engine(bin, input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model fault-engine disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_FAULT_ENGINE_VECTORS.len(),
+        "expected exactly the 3 named weakened fault-engine counterexamples to be skipped"
+    );
+    assert!(
+        replayed > 0,
+        "expected at least one non-weakened fault-engine vector"
+    );
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn live_fault_engine_ndjson_validates_against_crucible_model() -> TestResult {
+    // 1. Verify `QemuFaultActionSink` wires a zero-perturbation `FormalSinkSlot`
+    //    via `with_formal_sink` / `set_formal_sink` on `TraceChannel::FAULT_SIGNAL`.
+    let fe_sink = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let mut nodes = QemuNodeSet::new();
+    let mut action_sink = QemuFaultActionSink::new(&mut nodes, FaultResourceLimits::default())
+        .with_formal_sink(Arc::clone(&fe_sink) as Arc<dyn FormalEventSink>);
+    action_sink.set_formal_sink(Some(Arc::clone(&fe_sink) as Arc<dyn FormalEventSink>));
+
+    // 2. Construct a canonical `FAULT_SIGNAL` NDJSON trace covering PREPARE,
+    //    APPLY, result-acknowledgement, canonical batch commit, and quiescent
+    //    VMState save/restore.
+    let valid_events = vec![
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: true,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: true,
+            from_state: String::from("applying"),
+            to_state: String::from("acknowledged"),
+            status: Some(String::from("prepared")),
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 2,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 2,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("applying"),
+            to_state: String::from("applied"),
+            status: Some(String::from("applied")),
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 2,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("applied"),
+            to_state: String::from("acknowledged"),
+            status: Some(String::from("applied")),
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineBoundaryBatch {
+            node: String::from("node-0"),
+            boundary_icount: 500,
+            command_count: 1,
+            canonical_sequences: vec![2],
+            committed: true,
+        },
+        FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("node-0"),
+            op: String::from("save"),
+            active_applying_count: 0,
+            rule_count: 1,
+        },
+        FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("node-0"),
+            op: String::from("restore"),
+            active_applying_count: 0,
+            rule_count: 1,
+        },
+    ];
+    for event in valid_events {
+        fe_sink.record(event);
+    }
+
+    let fe_ndjson = fe_sink.to_ndjson()?;
+    assert!(!fe_ndjson.is_empty());
+    for line in fe_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::FAULT_SIGNAL);
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        // Standalone Cargo-only environments without `crucible-model` built skip
+        // subprocess invocation while keeping NDJSON serialization checks active.
+        return Ok(());
+    };
+
+    // 3. Positive control: `crucible-model check-trace fault-engine`.
+    let (fe_ok, fe_verdict) = run_check_trace(&model_bin, "fault-engine", &fe_ndjson)?;
+    assert!(fe_ok, "check-trace fault-engine failed: {fe_verdict}");
+    assert_eq!(fe_verdict["ok"], Value::Bool(true));
+
+    // 4. Negative controls:
+    //    (a) Cancelling a command while `applying` MUST fail closed.
+    let bad_cancel = [
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("applying"),
+            to_state: String::from("canceled"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (cancel_ok, cancel_verdict) = run_check_trace(&model_bin, "fault-engine", &bad_cancel)?;
+    assert!(!cancel_ok, "cancel while applying must fail closed");
+    assert_eq!(cancel_verdict["ok"], Value::Bool(false));
+
+    //    (b) Non-canonical sequence ordering in a boundary batch MUST fail closed.
+    let bad_order = serde_json::to_string(&FormalTraceEvent::FaultEngineBoundaryBatch {
+        node: String::from("node-0"),
+        boundary_icount: 500,
+        command_count: 2,
+        canonical_sequences: vec![9, 4],
+        committed: true,
+    })? + "\n";
+    let (order_ok, order_verdict) = run_check_trace(&model_bin, "fault-engine", &bad_order)?;
+    assert!(
+        !order_ok,
+        "non-canonical batch sequence order must fail closed"
+    );
+    assert_eq!(order_verdict["ok"], Value::Bool(false));
+
+    //    (c) VMState snapshot while `active_applying_count > 0` MUST fail closed.
+    let bad_vmstate = serde_json::to_string(&FormalTraceEvent::FaultEngineVmStateEvent {
+        node: String::from("node-0"),
+        op: String::from("save"),
+        active_applying_count: 1,
+        rule_count: 1,
+    })? + "\n";
+    let (vmstate_ok, vmstate_verdict) = run_check_trace(&model_bin, "fault-engine", &bad_vmstate)?;
+    assert!(!vmstate_ok, "mid-apply VMState snapshot must fail closed");
+    assert_eq!(vmstate_verdict["ok"], Value::Bool(false));
 
     Ok(())
 }

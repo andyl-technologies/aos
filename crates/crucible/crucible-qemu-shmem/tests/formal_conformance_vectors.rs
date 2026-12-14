@@ -1,9 +1,12 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
 //! `formal/crucible/vectors/shmem.json`, `formal/crucible/vectors/spsc-ring.json`,
-//! `formal/crucible/vectors/fault-arena.json`, and
-//! `formal/crucible/vectors/fault-adapters-abi.json` against the Rust
+//! `formal/crucible/vectors/fault-arena.json`,
+//! `formal/crucible/vectors/fault-adapters-abi.json`,
+//! `formal/crucible/vectors/crypto-sha256.json`, and
+//! `formal/crucible/vectors/node-fault-codec.json` against the Rust
 //! `crucible-qemu-shmem` `NodeSlot`, `RingHeader`, circular
-//! `FaultPayloadArenaHeader`, and QEMU Fault Command ABI v1 implementations.
+//! `FaultPayloadArenaHeader`, QEMU Fault Command ABI v1, SHA-256, and `CRUC*`
+//! payload/manifest codec implementations.
 
 #![forbid(unsafe_code)]
 
@@ -17,11 +20,12 @@ use std::time::Duration;
 use crucible_qemu_shmem::{
     ADVANCE_STOP_CONDITION_CEILING, ADVANCE_STOP_CONDITION_NEXT_AUTHENTICATED_IDLE,
     AdvanceStopCondition, DEFAULT_FAULT_COMMAND_CAPACITY, DEFAULT_FAULT_PAYLOAD_BYTES,
-    DequeuedFaultCommand, DequeuedFaultResult, FAULT_CAPABILITY_HASH_OFFSET,
-    FAULT_CAPABILITY_KIND_OFFSET, FAULT_CAPABILITY_MAXIMUM_PAYLOAD_OFFSET,
-    FAULT_CAPABILITY_MAXIMUM_PENDING_OFFSET, FAULT_CAPABILITY_PHASE_MASK_OFFSET,
-    FAULT_CAPABILITY_REQUIRED_FEATURES_OFFSET, FAULT_CAPABILITY_ROW_V1_BYTES,
-    FAULT_CAPABILITY_SCOPE_OFFSET, FAULT_CAPABILITY_SEMANTIC_VERSION_OFFSET,
+    DequeuedFaultCommand, DequeuedFaultResult, FAULT_ACCELERATOR_MANIFEST_MAGIC_V1,
+    FAULT_CAPABILITY_HASH_OFFSET, FAULT_CAPABILITY_KIND_OFFSET,
+    FAULT_CAPABILITY_MAXIMUM_PAYLOAD_OFFSET, FAULT_CAPABILITY_MAXIMUM_PENDING_OFFSET,
+    FAULT_CAPABILITY_PHASE_MASK_OFFSET, FAULT_CAPABILITY_REQUIRED_FEATURES_OFFSET,
+    FAULT_CAPABILITY_ROW_V1_BYTES, FAULT_CAPABILITY_SCOPE_OFFSET,
+    FAULT_CAPABILITY_SEMANTIC_VERSION_OFFSET, FAULT_CLOCK_MANIFEST_MAGIC_V2,
     FAULT_COMMAND_ABI_MAJOR, FAULT_COMMAND_ABI_MAJOR_OFFSET, FAULT_COMMAND_ABI_MINOR,
     FAULT_COMMAND_ABI_MINOR_OFFSET, FAULT_COMMAND_AUTHORIZATION_CEILING_OFFSET,
     FAULT_COMMAND_BINDING_HASH_OFFSET, FAULT_COMMAND_FLAG_NONE, FAULT_COMMAND_FLAGS_OFFSET,
@@ -35,9 +39,14 @@ use crucible_qemu_shmem::{
     FAULT_COMMAND_SLOT_RESERVATION_END_OFFSET, FAULT_COMMAND_SLOT_RESERVATION_START_OFFSET,
     FAULT_COMMAND_SLOT_RESERVED_OFFSET, FAULT_COMMAND_SLOT_V1_BYTES,
     FAULT_COMMAND_TARGET_ICOUNT_OFFSET, FAULT_COMMAND_TARGET_NODE_HASH_OFFSET,
+    FAULT_EVENT_HEADER_V1_BYTES, FAULT_EVENT_SLOT_V1_BYTES, FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1,
+    FAULT_HARDWARE_ERROR_PRIVILEGE_V1_MASK, FAULT_HARDWARE_ERROR_VISIBILITY_EXCEPTION,
+    FAULT_HARDWARE_ERROR_VISIBILITY_TELEMETRY, FAULT_INTERRUPT_MANIFEST_MAGIC_V1,
     FAULT_PAYLOAD_ARENA_HEADER_BYTES, FAULT_PAYLOAD_ARENA_READ_CURSOR_OFFSET,
-    FAULT_PAYLOAD_ARENA_WRITE_CURSOR_OFFSET, FAULT_RESULT_ABI_MAJOR_OFFSET,
-    FAULT_RESULT_ABI_MINOR_OFFSET, FAULT_RESULT_AFTER_HASH_OFFSET,
+    FAULT_PAYLOAD_ARENA_WRITE_CURSOR_OFFSET, FAULT_QUEUE_TERMINAL_EVIDENCE_MAGIC_V1,
+    FAULT_REGISTER_CAPABILITY_IMPULSE, FAULT_REGISTER_CAPABILITY_VMSTATE,
+    FAULT_REGISTER_MANIFEST_MAGIC_V1, FAULT_RESOURCE_TERMINAL_EVIDENCE_MAGIC_V1,
+    FAULT_RESULT_ABI_MAJOR_OFFSET, FAULT_RESULT_ABI_MINOR_OFFSET, FAULT_RESULT_AFTER_HASH_OFFSET,
     FAULT_RESULT_APPLIED_ICOUNT_OFFSET, FAULT_RESULT_BEFORE_HASH_OFFSET,
     FAULT_RESULT_CAPABILITY_VERSION_OFFSET, FAULT_RESULT_EMITTED_TICK_OFFSET,
     FAULT_RESULT_EVIDENCE_HASH_OFFSET, FAULT_RESULT_HEADER_V2_BYTES, FAULT_RESULT_KIND_OFFSET,
@@ -48,21 +57,49 @@ use crucible_qemu_shmem::{
     FAULT_RESULT_SLOT_HEADER_OFFSET, FAULT_RESULT_SLOT_PAYLOAD_START_OFFSET,
     FAULT_RESULT_SLOT_RESERVATION_END_OFFSET, FAULT_RESULT_SLOT_RESERVATION_START_OFFSET,
     FAULT_RESULT_SLOT_RESERVED_OFFSET, FAULT_RESULT_SLOT_V2_BYTES, FAULT_RESULT_STATUS_OFFSET,
-    FaultAbiError, FaultBoundaryPhase, FaultCapabilityRowV1, FaultCapabilityScope,
-    FaultCommandHeaderV1, FaultCommandKind, FaultCommandSlotV1, FaultHardwareErrorClassV1,
-    FaultHardwareErrorMechanismV1, FaultHardwareErrorRecordKindV1,
-    FaultInstructionEvidenceOutcomeV1, FaultInstructionMutationKindV1,
-    FaultInstructionPortIoDirectionV1, FaultInterruptFamilyV1, FaultPayloadArenaHeader,
-    FaultRegisterGroupV1, FaultRegisterMutationKindV1, FaultResultHeaderV2, FaultResultSlotV2,
-    FaultResultStatus, FaultTargetManifestKind, FaultTransportError, FrameEntry, FutexWait,
+    FAULT_SYSTEM_MANIFEST_MAGIC_V1, FAULT_SYSTEM_MANIFEST_V1_BYTES,
+    FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1, FAULT_TARGET_MANIFEST_QUERY_V1_BYTES,
+    FAULT_TERMINAL_EVIDENCE_V1_BYTES, FaultAbiError, FaultAcceleratorCapabilityManifestV1,
+    FaultAcceleratorCapabilityRowV1, FaultBoundaryPhase, FaultCapabilityRowV1,
+    FaultCapabilityScope, FaultClockCapabilityManifestV2, FaultClockCapabilityRowV2,
+    FaultCommandHeaderV1, FaultCommandKind, FaultCommandSlotV1, FaultEventHeaderV1,
+    FaultEventOutcomeV1, FaultEventSlotV1, FaultHardwareErrorCapabilityManifestV1,
+    FaultHardwareErrorCapabilityRowV1, FaultHardwareErrorClassV1, FaultHardwareErrorMechanismV1,
+    FaultHardwareErrorRecordKindV1, FaultInstructionEvidenceOutcomeV1,
+    FaultInstructionMutationKindV1, FaultInstructionPortIoDirectionV1,
+    FaultInterruptCapabilityManifestV1, FaultInterruptCapabilityRowV1,
+    FaultInterruptDeliveryDropV1, FaultInterruptFamilyV1, FaultInterruptPolarityV1,
+    FaultInterruptTriggerV1, FaultPayloadArenaHeader, FaultRegisterCapabilityManifestV1,
+    FaultRegisterCapabilityRowV1, FaultRegisterGroupV1, FaultRegisterMutationKindV1,
+    FaultResultHeaderV2, FaultResultSlotV2, FaultResultStatus, FaultSystemCapabilityManifestV1,
+    FaultTargetManifestKind, FaultTargetManifestQueryV1, FaultTerminalEvidenceV1,
+    FaultTerminalReasonV1, FaultTerminalResourceV1, FaultTransportError, FrameEntry, FutexWait,
     FutexWaitOutcome, HARD_FAULT_PAYLOAD_BYTES, HostPublicationWaitOutcome, IDLE_WAKE_NONE,
-    KIND_VM, LookaheadGateError, NodeSlot, NodeSlotError, RingHeader, STATUS_DONE, STATUS_IDLE,
-    STATUS_RUNNING, SpscRingError, authorize_advance_ceiling, decode_fault_capability_manifest,
-    dequeue_fault_command, dequeue_fault_result, encode_fault_capability_manifest,
-    enqueue_fault_command, enqueue_fault_result, fault_capability_manifest_digest,
+    KIND_VM, LookaheadGateError, MEMORY_DIRTY_PAGE_BYTES_V1,
+    MEMORY_MUTATION_BATCH_EVIDENCE_HEADER_V1_BYTES, MEMORY_MUTATION_BATCH_EVIDENCE_MAGIC_V1,
+    MEMORY_MUTATION_BATCH_HEADER_V1_BYTES, MEMORY_MUTATION_BATCH_MAGIC_V1,
+    MEMORY_MUTATION_EVIDENCE_HEADER_V1_BYTES, MEMORY_MUTATION_EVIDENCE_MAGIC_V1,
+    MEMORY_MUTATION_FRAGMENT_TB_INVALIDATED, MEMORY_MUTATION_NO_VCPU,
+    MEMORY_MUTATION_PAYLOAD_HEADER_V1_BYTES, MEMORY_MUTATION_PAYLOAD_MAGIC_V1,
+    MEMORY_TRANSLATION_PERMISSION_READ, MEMORY_TRANSLATION_PERMISSION_WRITE, MemoryMappingRecordV1,
+    MemoryMutationAddressSpace, MemoryMutationAtomicity, MemoryMutationBatchActionV1,
+    MemoryMutationBatchEvidenceActionV1, MemoryMutationBatchEvidenceV1, MemoryMutationBatchV1,
+    MemoryMutationEvidenceV1, MemoryMutationFragmentV1, MemoryMutationPayloadV1,
+    MemoryMutationTransformKind, MemoryTranslationRecordV1, NODE_FAULT_EVIDENCE_MAGIC_V1,
+    NODE_FAULT_EVIDENCE_V1_BYTES, NODE_FAULT_PAYLOAD_HEADER_V1_BYTES, NODE_FAULT_PAYLOAD_MAGIC_V1,
+    NodeFaultEvidenceV1, NodeFaultFieldTypeV1, NodeFaultFieldV1, NodeFaultOperationV1,
+    NodeFaultPayloadV1, NodeFaultTargetKindV1, NodeSlot, NodeSlotError, RingHeader, STATUS_DONE,
+    STATUS_IDLE, STATUS_RUNNING, SpscRingError, authorize_advance_ceiling,
+    decode_fault_capability_manifest, dequeue_fault_command, dequeue_fault_event,
+    dequeue_fault_result, encode_fault_capability_manifest, enqueue_fault_command,
+    enqueue_fault_event, enqueue_fault_result, fault_capability_manifest_digest,
     fault_object_id_hash_v1, fault_register_cpu_model_digest_v1, generated_c_header,
+    memory_dirty_ranges_for_fragments, memory_dirty_ranges_sha256, memory_mapping_sha256,
+    memory_mutation_precondition_sha256, memory_ram_block_identity_sha256,
+    memory_region_identity_sha256, memory_translation_sha256, node_fault_field,
 };
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
@@ -2607,5 +2644,1252 @@ fn fault_command_abi_wire_vectors_match_rust_bit_for_bit() -> TestResult {
     }
 
     assert_eq!(replayed, 9, "expected all 9 fault_command_abi wire vectors");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: SHA-256, CRUC* node/memory/event/terminal payload codecs, and all
+// 6 target capability manifests (`CRUCRGM1`..`CRUCFSM1`).
+// ---------------------------------------------------------------------------
+
+fn run_crucible_model_subcommand(
+    model_bin: &Path,
+    subcommand: &str,
+    payload: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    let temp = TempJsonFile::create(&format!("crucible-shmem-{subcommand}"), payload)?;
+    let output = Command::new(model_bin)
+        .arg(subcommand)
+        .arg(&temp.path)
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "crucible-model {subcommand} exited with {}: {stderr}",
+            output.status
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+fn parse_bytes_input(
+    input: &Value,
+    hex_key: &str,
+    text_key: &str,
+) -> Result<Vec<u8>, Box<dyn Error>> {
+    if let Some(hex) = input.get(hex_key).and_then(Value::as_str) {
+        return decode_hex(hex);
+    }
+    if let Some(text) = input.get(text_key).and_then(Value::as_str) {
+        return Ok(text.as_bytes().to_vec());
+    }
+    if let Some(kat_len) = input.get("kat_len").and_then(Value::as_u64) {
+        let len = usize::try_from(kat_len)?;
+        return Ok((0..len)
+            .map(|idx| u8::try_from(idx % 251).unwrap_or(0))
+            .collect());
+    }
+    if let Some(zero_len) = input.get("zero_len").and_then(Value::as_u64) {
+        return Ok(vec![0_u8; usize::try_from(zero_len)?]);
+    }
+    Ok(Vec::new())
+}
+
+fn parse_node_fault_operation(tag: u16) -> Result<NodeFaultOperationV1, Box<dyn Error>> {
+    match tag {
+        1 => Ok(NodeFaultOperationV1::Upsert),
+        2 => Ok(NodeFaultOperationV1::Remove),
+        3 => Ok(NodeFaultOperationV1::Apply),
+        other => Err(format!("unknown NodeFaultOperationV1 tag {other}").into()),
+    }
+}
+
+fn parse_node_fault_target_kind(tag: u16) -> Result<NodeFaultTargetKindV1, Box<dyn Error>> {
+    match tag {
+        1 => Ok(NodeFaultTargetKindV1::Node),
+        2 => Ok(NodeFaultTargetKindV1::Vcpu),
+        3 => Ok(NodeFaultTargetKindV1::Register),
+        4 => Ok(NodeFaultTargetKindV1::Memory),
+        5 => Ok(NodeFaultTargetKindV1::Interrupt),
+        6 => Ok(NodeFaultTargetKindV1::Clock),
+        7 => Ok(NodeFaultTargetKindV1::Accelerator),
+        other => Err(format!("unknown NodeFaultTargetKindV1 tag {other}").into()),
+    }
+}
+
+fn parse_node_fault_field_type(tag: u16) -> Result<NodeFaultFieldTypeV1, Box<dyn Error>> {
+    match tag {
+        1 => Ok(NodeFaultFieldTypeV1::U32),
+        2 => Ok(NodeFaultFieldTypeV1::U64),
+        3 => Ok(NodeFaultFieldTypeV1::I64),
+        4 => Ok(NodeFaultFieldTypeV1::Bool),
+        5 => Ok(NodeFaultFieldTypeV1::Ratio),
+        6 => Ok(NodeFaultFieldTypeV1::Hash),
+        7 => Ok(NodeFaultFieldTypeV1::Bytes),
+        8 => Ok(NodeFaultFieldTypeV1::HashSet),
+        other => Err(format!("unknown NodeFaultFieldTypeV1 tag {other}").into()),
+    }
+}
+
+fn parse_memory_address_space(tag: u16) -> Result<MemoryMutationAddressSpace, Box<dyn Error>> {
+    match tag {
+        1 => Ok(MemoryMutationAddressSpace::GuestPhysical),
+        2 => Ok(MemoryMutationAddressSpace::GuestVirtual),
+        other => Err(format!("unknown MemoryMutationAddressSpace tag {other}").into()),
+    }
+}
+
+fn parse_memory_transform(tag: u16) -> Result<MemoryMutationTransformKind, Box<dyn Error>> {
+    match tag {
+        1 => Ok(MemoryMutationTransformKind::BitFlip),
+        2 => Ok(MemoryMutationTransformKind::Replace),
+        other => Err(format!("unknown MemoryMutationTransformKind tag {other}").into()),
+    }
+}
+
+fn parse_fault_event_outcome(tag: u16) -> Result<FaultEventOutcomeV1, Box<dyn Error>> {
+    match tag {
+        1 => Ok(FaultEventOutcomeV1::Applied),
+        2 => Ok(FaultEventOutcomeV1::Suppressed),
+        3 => Ok(FaultEventOutcomeV1::Corrected),
+        4 => Ok(FaultEventOutcomeV1::Error),
+        5 => Ok(FaultEventOutcomeV1::Passed),
+        6 => Ok(FaultEventOutcomeV1::Recovered),
+        other => Err(format!("unknown FaultEventOutcomeV1 tag {other}").into()),
+    }
+}
+
+fn parse_target_manifest_kind(tag: u16) -> Result<FaultTargetManifestKind, Box<dyn Error>> {
+    match tag {
+        1 => Ok(FaultTargetManifestKind::Register),
+        2 => Ok(FaultTargetManifestKind::Interrupt),
+        3 => Ok(FaultTargetManifestKind::HardwareError),
+        4 => Ok(FaultTargetManifestKind::Clock),
+        5 => Ok(FaultTargetManifestKind::Accelerator),
+        6 => Ok(FaultTargetManifestKind::System),
+        other => Err(format!("unknown FaultTargetManifestKind tag {other}").into()),
+    }
+}
+
+fn parse_memory_payload_json(input: &Value) -> Result<MemoryMutationPayloadV1, Box<dyn Error>> {
+    let address_space = parse_memory_address_space(u16::try_from(
+        input["address_space"]
+            .as_u64()
+            .ok_or("missing address_space")?,
+    )?)?;
+    let transform = parse_memory_transform(u16::try_from(
+        input["transform"].as_u64().ok_or("missing transform")?,
+    )?)?;
+    let vcpu_index = u32::try_from(
+        input
+            .get("vcpu_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::from(MEMORY_MUTATION_NO_VCPU)),
+    )?;
+    let address = input["address"].as_u64().ok_or("missing address")?;
+    let mask = decode_hex(input["mask_hex"].as_str().ok_or("missing mask_hex")?)?;
+    let values = decode_hex(
+        input
+            .get("values_hex")
+            .and_then(Value::as_str)
+            .unwrap_or(""),
+    )?;
+    let expected_translation_sha256 =
+        parse_hash32(input, "expected_translation_sha256_hex", [0; 32])?;
+    Ok(MemoryMutationPayloadV1 {
+        address_space,
+        transform,
+        atomicity: MemoryMutationAtomicity::AllOrNothing,
+        vcpu_index,
+        address,
+        mask,
+        values,
+        expected_translation_sha256,
+    })
+}
+
+fn build_sample_memory_evidence(
+    address: u64,
+    before_bytes: Vec<u8>,
+    after_bytes: Vec<u8>,
+) -> Result<MemoryMutationEvidenceV1, Box<dyn Error>> {
+    let region_id = memory_region_identity_sha256("/machine/ram", "pc.ram")?;
+    let ram_block_id = memory_ram_block_identity_sha256("pc.ram")?;
+    let length = u32::try_from(before_bytes.len())?;
+    let mappings = vec![MemoryMappingRecordV1 {
+        guest_physical_start: 0x0,
+        length: 0x10_0000,
+        memory_region_offset: 0,
+        ram_block_offset: 0,
+        flags: 0,
+        memory_region_identity_sha256: region_id,
+        ram_block_identity_sha256: ram_block_id,
+    }];
+    let fragments = vec![MemoryMutationFragmentV1 {
+        guest_physical_start: address,
+        request_offset: 0,
+        length,
+        flags: MEMORY_MUTATION_FRAGMENT_TB_INVALIDATED,
+        memory_region_offset: address,
+        ram_block_offset: address,
+        memory_region_identity_sha256: region_id,
+        ram_block_identity_sha256: ram_block_id,
+    }];
+    let dirty_ranges = memory_dirty_ranges_for_fragments(&fragments)?;
+    let before_sha256: [u8; 32] = Sha256::digest(&before_bytes).into();
+    let after_sha256: [u8; 32] = Sha256::digest(&after_bytes).into();
+    let mapping_generation_sha256 = memory_mapping_sha256(&mappings)?;
+    let dirty_pages_sha256 = memory_dirty_ranges_sha256(&dirty_ranges)?;
+    let mut evidence = MemoryMutationEvidenceV1 {
+        address_space: MemoryMutationAddressSpace::GuestPhysical,
+        transform: MemoryMutationTransformKind::BitFlip,
+        vcpu_index: MEMORY_MUTATION_NO_VCPU,
+        address,
+        length,
+        observed_icount: 500,
+        translations: Vec::new(),
+        fragments,
+        mappings,
+        dirty_ranges,
+        before_sha256,
+        after_sha256,
+        mapping_generation_sha256,
+        dirty_pages_sha256,
+        invalidated_start: Some(address),
+        invalidated_end: Some(address + u64::from(length) - 1),
+        target_node_hash: [0x55; 32],
+        node_fingerprint: [0; 32],
+        before_bytes,
+        after_bytes,
+    };
+    evidence.node_fingerprint = evidence.expected_node_fingerprint()?;
+    Ok(evidence)
+}
+
+#[test]
+fn stage2_all_cruc_codecs_and_sha256_wire_invariants() -> TestResult {
+    // 1. Standard NIST FIPS 180-4 SHA-256 KATs.
+    let nist_kats: &[(&[u8], &str)] = &[
+        (
+            b"",
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            b"abc",
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+        ),
+        (
+            b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1",
+        ),
+    ];
+    for &(msg, expected_hex) in nist_kats {
+        let digest: [u8; 32] = Sha256::digest(msg).into();
+        assert_eq!(encode_hex(&digest), expected_hex);
+    }
+
+    // 2. CRUCNOD1 (`NodeFaultPayloadV1`) + CRUCNEV1 (`NodeFaultEvidenceV1`).
+    let node_payload = NodeFaultPayloadV1 {
+        command_kind: FaultCommandKind::CpuVcpuState,
+        operation: NodeFaultOperationV1::Upsert,
+        target_kind: NodeFaultTargetKindV1::Vcpu,
+        model_phase: 1,
+        generation: 3,
+        action_hash: [0x11; 32],
+        target_hash: [0x22; 32],
+        schema_hash: [0x33; 32],
+        fields: vec![
+            NodeFaultFieldV1::u32(node_fault_field::P1, 2),
+            NodeFaultFieldV1::boolean(node_fault_field::P2, true),
+            NodeFaultFieldV1::hash(node_fault_field::P3, [0x44; 32]),
+            NodeFaultFieldV1::u32(node_fault_field::T1, 0),
+        ],
+    };
+    let node_payload_bytes = node_payload.encode()?;
+    assert!(node_payload_bytes.len() > NODE_FAULT_PAYLOAD_HEADER_V1_BYTES);
+    assert_eq!(&node_payload_bytes[..8], &NODE_FAULT_PAYLOAD_MAGIC_V1);
+    assert_eq!(
+        NodeFaultPayloadV1::decode(&node_payload_bytes)?,
+        node_payload
+    );
+
+    let node_evidence = NodeFaultEvidenceV1 {
+        command_kind: FaultCommandKind::CpuVcpuState,
+        operation: NodeFaultOperationV1::Upsert,
+        target_kind: NodeFaultTargetKindV1::Vcpu,
+        model_phase: 1,
+        generation: 3,
+        prior_generation: 2,
+        action_hash: [0x11; 32],
+        target_hash: [0x22; 32],
+        schema_hash: [0x33; 32],
+        request_sha256: Sha256::digest(&node_payload_bytes).into(),
+        before_sha256: [0x55; 32],
+        after_sha256: [0x66; 32],
+    };
+    let node_evidence_bytes = node_evidence.encode()?;
+    assert_eq!(node_evidence_bytes.len(), NODE_FAULT_EVIDENCE_V1_BYTES);
+    assert_eq!(&node_evidence_bytes[..8], &NODE_FAULT_EVIDENCE_MAGIC_V1);
+    assert_eq!(
+        NodeFaultEvidenceV1::decode(&node_evidence_bytes)?,
+        node_evidence
+    );
+
+    // 3. CRUCMEM1 (`MemoryMutationPayloadV1`) + CRUMBAT1 (`MemoryMutationBatchV1`).
+    let mem_payload = MemoryMutationPayloadV1 {
+        address_space: MemoryMutationAddressSpace::GuestPhysical,
+        transform: MemoryMutationTransformKind::BitFlip,
+        atomicity: MemoryMutationAtomicity::AllOrNothing,
+        vcpu_index: MEMORY_MUTATION_NO_VCPU,
+        address: 0x2000,
+        mask: vec![0x01, 0x80, 0x0f, 0xf0],
+        values: Vec::new(),
+        expected_translation_sha256: [0; 32],
+    };
+    let mem_bytes = mem_payload.encode()?;
+    assert_eq!(
+        mem_bytes.len(),
+        MEMORY_MUTATION_PAYLOAD_HEADER_V1_BYTES + mem_payload.mask.len()
+    );
+    assert_eq!(&mem_bytes[..8], &MEMORY_MUTATION_PAYLOAD_MAGIC_V1);
+    assert_eq!(MemoryMutationPayloadV1::decode(&mem_bytes)?, mem_payload);
+
+    let mem_batch_prep = MemoryMutationBatchV1 {
+        actions: vec![MemoryMutationBatchActionV1 {
+            action_hash: [0x77; 32],
+            mutation: mem_payload.clone(),
+        }],
+        expected_precondition_sha256: [0; 32],
+    };
+    let mem_batch_prep_bytes = mem_batch_prep.encode_preparation()?;
+    assert!(mem_batch_prep_bytes.len() > MEMORY_MUTATION_BATCH_HEADER_V1_BYTES);
+    assert_eq!(&mem_batch_prep_bytes[..8], &MEMORY_MUTATION_BATCH_MAGIC_V1);
+    assert_eq!(
+        MemoryMutationBatchV1::decode(&mem_batch_prep_bytes, true)?,
+        mem_batch_prep
+    );
+
+    // 4. CRUCMER1 (`MemoryMutationEvidenceV1`) + CRUMBAV1 (`MemoryMutationBatchEvidenceV1`).
+    let mem_ev = build_sample_memory_evidence(
+        0x2000,
+        vec![0x10, 0x20, 0x30, 0x40],
+        vec![0x11, 0xa0, 0x3f, 0xb0],
+    )?;
+    let mem_ev_bytes = mem_ev.encode()?;
+    assert!(mem_ev_bytes.len() > MEMORY_MUTATION_EVIDENCE_HEADER_V1_BYTES);
+    assert_eq!(&mem_ev_bytes[..8], &MEMORY_MUTATION_EVIDENCE_MAGIC_V1);
+    assert_eq!(MemoryMutationEvidenceV1::decode(&mem_ev_bytes)?, mem_ev);
+
+    let translation_record = MemoryTranslationRecordV1 {
+        virtual_page_start: 0x4000,
+        physical_page_start: 0x2000,
+        page_size: u64::from(MEMORY_DIRTY_PAGE_BYTES_V1),
+        permissions: MEMORY_TRANSLATION_PERMISSION_READ | MEMORY_TRANSLATION_PERMISSION_WRITE,
+        attributes: 0,
+        covered_bytes: 4,
+    };
+    let translation_sha = memory_translation_sha256(0, &[translation_record])?;
+    let single_precond = memory_mutation_precondition_sha256(
+        mem_ev.before_sha256,
+        mem_ev.after_sha256,
+        translation_sha,
+        mem_ev.mapping_generation_sha256,
+    );
+    assert_ne!(single_precond, [0; 32]);
+
+    let mut batch_ev = MemoryMutationBatchEvidenceV1 {
+        actions: vec![MemoryMutationBatchEvidenceActionV1 {
+            action_hash: [0x77; 32],
+            evidence: mem_ev,
+        }],
+        precondition_sha256: [0; 32],
+    };
+    batch_ev.precondition_sha256 = batch_ev.expected_precondition_sha256()?;
+    assert_ne!(batch_ev.before_sha256()?, batch_ev.after_sha256()?);
+    let batch_ev_bytes = batch_ev.encode()?;
+    assert!(batch_ev_bytes.len() > MEMORY_MUTATION_BATCH_EVIDENCE_HEADER_V1_BYTES);
+    assert_eq!(
+        &batch_ev_bytes[..8],
+        &MEMORY_MUTATION_BATCH_EVIDENCE_MAGIC_V1
+    );
+    assert_eq!(
+        MemoryMutationBatchEvidenceV1::decode(&batch_ev_bytes)?,
+        batch_ev
+    );
+
+    // 5. `FaultEventHeaderV1` / `FaultEventSlotV1` SPSC roundtrip + layout check.
+    assert_eq!(
+        core::mem::size_of::<FaultEventSlotV1>(),
+        FAULT_EVENT_SLOT_V1_BYTES
+    );
+    assert_eq!(core::mem::align_of::<FaultEventSlotV1>(), 64);
+    let event_payload = b"stage2-event-evidence".to_vec();
+    let event_header = FaultEventHeaderV1 {
+        command_kind: FaultCommandKind::CpuVcpuState,
+        outcome: FaultEventOutcomeV1::Applied,
+        event_sequence: 1,
+        rule_command_sequence: 2,
+        observed_icount: 500,
+        model_phase: 1,
+        target_kind: NodeFaultTargetKindV1::Vcpu as u16,
+        generation: 3,
+        binding_hash: [0x11; 32],
+        opportunity_hash: [0x22; 32],
+        action_hash: [0x33; 32],
+        target_hash: [0x44; 32],
+        before_hash: [0x55; 32],
+        after_hash: [0x66; 32],
+        evidence_hash: Sha256::digest(&event_payload).into(),
+        payload_hash: *blake3::hash(&event_payload).as_bytes(),
+        payload_offset: 0,
+        payload_length: u32::try_from(event_payload.len())?,
+    };
+    let encoded_event_hdr = event_header.encode();
+    assert_eq!(encoded_event_hdr.len(), FAULT_EVENT_HEADER_V1_BYTES);
+    let (decoded_ev_hdr, decoded_ev_payload) =
+        FaultEventHeaderV1::decode(&encoded_event_hdr, &event_payload)?;
+    assert_eq!(decoded_ev_hdr, event_header);
+    assert_eq!(decoded_ev_payload, event_payload.as_slice());
+
+    let ev_ring = RingHeader::new();
+    let ev_arena_hdr = FaultPayloadArenaHeader::new();
+    let mut ev_slots = vec![FaultEventSlotV1::new(); 2];
+    let mut ev_arena = vec![0_u8; 128];
+    enqueue_fault_event(
+        &ev_ring,
+        &mut ev_slots,
+        &ev_arena_hdr,
+        &mut ev_arena,
+        0,
+        event_header.clone(),
+        &event_payload,
+    )?;
+    let dequeued_ev = dequeue_fault_event(&ev_ring, &mut ev_slots, &ev_arena_hdr, &ev_arena, 0)?
+        .ok_or("expected dequeued fault event")?;
+    assert_eq!(dequeued_ev.header, event_header);
+    assert_eq!(dequeued_ev.payload, event_payload);
+
+    // 6. `FaultTerminalEvidenceV1` (`CRUCQFL1` / `CRUCLIM1`).
+    let mut queue_term = [0_u8; FAULT_TERMINAL_EVIDENCE_V1_BYTES];
+    queue_term[..8].copy_from_slice(&FAULT_QUEUE_TERMINAL_EVIDENCE_MAGIC_V1);
+    queue_term[8..12].copy_from_slice(&(FaultTerminalReasonV1::EventCapacity as u32).to_le_bytes());
+    queue_term[12..16].copy_from_slice(&15_u32.to_le_bytes());
+    queue_term[16..20].copy_from_slice(&16_u32.to_le_bytes());
+    queue_term[20..22].copy_from_slice(&1_u16.to_le_bytes());
+    queue_term[24..32].copy_from_slice(&128_u64.to_le_bytes());
+    queue_term[32..64].fill(0x5a);
+    queue_term[66..68].copy_from_slice(&1_u16.to_le_bytes());
+    assert!(FaultTerminalEvidenceV1::has_magic(&queue_term));
+    let decoded_q = FaultTerminalEvidenceV1::decode(&queue_term)?;
+    assert_eq!(decoded_q.reason, FaultTerminalReasonV1::EventCapacity);
+    assert_eq!(decoded_q.resource, None);
+
+    let mut res_term = queue_term;
+    res_term[..8].copy_from_slice(&FAULT_RESOURCE_TERMINAL_EVIDENCE_MAGIC_V1);
+    res_term[8..12].copy_from_slice(&(FaultTerminalReasonV1::ResourceLimit as u32).to_le_bytes());
+    res_term[64..66].copy_from_slice(&(FaultTerminalResourceV1::EventSlots as u16).to_le_bytes());
+    assert!(FaultTerminalEvidenceV1::has_magic(&res_term));
+    let decoded_r = FaultTerminalEvidenceV1::decode(&res_term)?;
+    assert_eq!(decoded_r.reason, FaultTerminalReasonV1::ResourceLimit);
+    assert_eq!(
+        decoded_r.resource,
+        Some(FaultTerminalResourceV1::EventSlots)
+    );
+
+    // 7. All 6 target manifests (`CRUCRGM1`, `CRUCIRM1`, `CRUCHWM1`, `CRUCCLM2`,
+    //    `CRUCACM1`, `CRUCFSM1`) + `CRUCFTQ1` query.
+    let query = FaultTargetManifestQueryV1 {
+        kind: FaultTargetManifestKind::Register,
+    };
+    let query_bytes = query.encode();
+    assert_eq!(query_bytes.len(), FAULT_TARGET_MANIFEST_QUERY_V1_BYTES);
+    assert_eq!(&query_bytes[..8], &FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1);
+    assert_eq!(FaultTargetManifestQueryV1::decode(&query_bytes)?, query);
+
+    let reg_manifest = FaultRegisterCapabilityManifestV1 {
+        architecture: FaultCapabilityScope::X86_64,
+        cpu_model: String::from("qemu64-x86_64-cpu"),
+        rows: vec![FaultRegisterCapabilityRowV1 {
+            numeric_id: 1,
+            name: String::from("rax"),
+            width_bits: 8,
+            group: FaultRegisterGroupV1::GeneralPurpose,
+            model_phase_mask: 1 << 12,
+            side_effects: 0,
+            capabilities: FAULT_REGISTER_CAPABILITY_IMPULSE | FAULT_REGISTER_CAPABILITY_VMSTATE,
+            writable_mask: vec![0x0f],
+            reserved_mask: vec![0x30],
+            ignored_mask: vec![0x40],
+            read_only_mask: vec![0x80],
+        }],
+    };
+    let reg_bytes = reg_manifest.encode()?;
+    assert_eq!(&reg_bytes[..8], &FAULT_REGISTER_MANIFEST_MAGIC_V1);
+    assert_eq!(
+        FaultRegisterCapabilityManifestV1::decode(&reg_bytes)?,
+        reg_manifest
+    );
+
+    let irq_manifest = FaultInterruptCapabilityManifestV1 {
+        architecture: FaultCapabilityScope::X86_64,
+        rows: vec![FaultInterruptCapabilityRowV1 {
+            id: String::from("lapic-timer"),
+            controller: String::from("local-apic"),
+            source: String::from("lapic-timer"),
+            controller_version: String::from("qemu-x86-local-apic-v1"),
+            family: FaultInterruptFamilyV1::X86Timer,
+            vector_start: 32,
+            vector_end: 32,
+            replacement_vector_start: 32,
+            replacement_vector_end: 255,
+            trigger: FaultInterruptTriggerV1::Edge,
+            polarity: FaultInterruptPolarityV1::ActiveHigh,
+            target_vcpus: vec![0],
+            model_phase_mask: (1 << 22) | (1 << 23) | (1 << 25),
+            priority: 128,
+            delivery_drop: FaultInterruptDeliveryDropV1::ConsumeEdge,
+            vmstate: true,
+        }],
+    };
+    let irq_bytes = irq_manifest.encode()?;
+    assert_eq!(&irq_bytes[..8], &FAULT_INTERRUPT_MANIFEST_MAGIC_V1);
+    assert_eq!(
+        FaultInterruptCapabilityManifestV1::decode(&irq_bytes)?,
+        irq_manifest
+    );
+
+    let mk_hw_row = |id: &str,
+                     error_class: FaultHardwareErrorClassV1,
+                     corrected: bool|
+     -> FaultHardwareErrorCapabilityRowV1 {
+        FaultHardwareErrorCapabilityRowV1 {
+            id: String::from(id),
+            bank: String::from("x86.mca.bank"),
+            channel: String::from("x86.memory.channel"),
+            rank: String::from("x86.memory.rank"),
+            firmware: String::from("x86-mca"),
+            state: String::from("x86-mca-bank-record"),
+            record_kind: FaultHardwareErrorRecordKindV1::X86MachineCheck,
+            error_class,
+            mechanism: FaultHardwareErrorMechanismV1::X86Mca,
+            visibility_mask: if corrected {
+                FAULT_HARDWARE_ERROR_VISIBILITY_TELEMETRY
+            } else {
+                FAULT_HARDWARE_ERROR_VISIBILITY_EXCEPTION
+            },
+            bank_number: 0,
+            bank_count: 10,
+            vector: 18,
+            status_required: 1 << 63,
+            status_allowed: u64::MAX,
+            syndrome_required: 0,
+            syndrome_allowed: u64::from(u32::MAX),
+            model_phase_mask: 1 << 10,
+            privilege_mask: FAULT_HARDWARE_ERROR_PRIVILEGE_V1_MASK,
+            corrected,
+            maskable: false,
+            vmstate: true,
+        }
+    };
+    let hw_manifest = FaultHardwareErrorCapabilityManifestV1 {
+        architecture: FaultCapabilityScope::X86_64,
+        rows: vec![
+            mk_hw_row(
+                "x86.machine-check.corrected",
+                FaultHardwareErrorClassV1::Corrected,
+                true,
+            ),
+            mk_hw_row(
+                "x86.machine-check.fatal",
+                FaultHardwareErrorClassV1::Fatal,
+                false,
+            ),
+            mk_hw_row(
+                "x86.machine-check.recoverable",
+                FaultHardwareErrorClassV1::Recoverable,
+                false,
+            ),
+        ],
+    };
+    let hw_bytes = hw_manifest.encode()?;
+    assert_eq!(&hw_bytes[..8], &FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1);
+    assert_eq!(
+        FaultHardwareErrorCapabilityManifestV1::decode(&hw_bytes)?,
+        hw_manifest
+    );
+
+    let clk_manifest = FaultClockCapabilityManifestV2 {
+        architecture: FaultCapabilityScope::X86_64,
+        rows: vec![FaultClockCapabilityRowV2 {
+            id: String::from("x86-tsc"),
+            implementation: String::from("qemu-x86-tsc-v1"),
+            source_kind: 1,
+            base_domain: 1,
+            timer_relationship: 0,
+            width_bits: 64,
+            flags: 0x3,
+            frequency_numerator: 1_000_000_000,
+            frequency_denominator: 1,
+            model_phase_mask: 1 << 27,
+            vmstate: true,
+            monotonicity: 1,
+            epoch_ns: 0,
+        }],
+    };
+    let clk_bytes = clk_manifest.encode()?;
+    assert_eq!(&clk_bytes[..8], &FAULT_CLOCK_MANIFEST_MAGIC_V2);
+    assert_eq!(
+        FaultClockCapabilityManifestV2::decode(&clk_bytes)?,
+        clk_manifest
+    );
+
+    let accel_manifest = FaultAcceleratorCapabilityManifestV1 {
+        rows: vec![FaultAcceleratorCapabilityRowV1 {
+            id: String::from("accel.gpu0"),
+            implementation: String::from("virtio-crucible-accelerator-v1"),
+            class_mask: 0x1,
+            fault_family_mask: 0xf,
+            queue_start: 0,
+            queue_end: 3,
+            queue_depth: 16,
+            maximum_input_bytes: 4_096,
+            maximum_output_bytes: 4_096,
+            device_memory_bytes: 1_048_576,
+            ecc_mode_mask: 0x3,
+            job_kind_count: 4,
+            vmstate: true,
+        }],
+    };
+    let accel_bytes = accel_manifest.encode()?;
+    assert_eq!(&accel_bytes[..8], &FAULT_ACCELERATOR_MANIFEST_MAGIC_V1);
+    assert_eq!(
+        FaultAcceleratorCapabilityManifestV1::decode(&accel_bytes)?,
+        accel_manifest
+    );
+
+    let sys_manifest = FaultSystemCapabilityManifestV1 {
+        semantic_version: 1,
+        vmstate_format_version: 2,
+        vmstate_section_count: 11,
+        vmstate_sections_sha256: [0x11; 32],
+        emulator_build_id: [0x22; 32],
+        emulator_atomic_patch_hash: [0x33; 32],
+        shmem_header_hash: [0x44; 32],
+    };
+    let sys_bytes = sys_manifest.encode()?;
+    assert_eq!(sys_bytes.len(), FAULT_SYSTEM_MANIFEST_V1_BYTES);
+    assert_eq!(&sys_bytes[..8], &FAULT_SYSTEM_MANIFEST_MAGIC_V1);
+    assert_eq!(
+        FaultSystemCapabilityManifestV1::decode(&sys_bytes)?,
+        sys_manifest
+    );
+
+    // 8. Verify generated C header pins the Stage 2 codec sizes and magics.
+    let c_header = generated_c_header();
+    for expected_snippet in [
+        "CRUCIBLE_NODE_FAULT_PAYLOAD_HEADER_V1_BYTES",
+        "CRUCIBLE_NODE_FAULT_EVIDENCE_V1_BYTES",
+        "CRUCIBLE_MEMORY_MUTATION_PAYLOAD_MAGIC_V1 \"CRUCMEM1\"",
+        "CRUCIBLE_FAULT_EVENT_HEADER_V1_BYTES",
+        "CRUCIBLE_FAULT_EVENT_SLOT_V1_BYTES",
+        "CRUCIBLE_FAULT_QUEUE_TERMINAL_EVIDENCE_MAGIC_V1 \"CRUCQFL1\"",
+        "CRUCIBLE_FAULT_RESOURCE_TERMINAL_EVIDENCE_MAGIC_V1 \"CRUCLIM1\"",
+    ] {
+        assert!(
+            c_header.contains(expected_snippet),
+            "generated C header missing `{expected_snippet}`"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn crypto_sha256_vectors_match_rust_sha2() -> TestResult {
+    let vectors = load_vectors("crypto-sha256.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+        let op = input
+            .get("op")
+            .and_then(Value::as_str)
+            .unwrap_or("sha256_hash");
+
+        match op {
+            "sha256" | "sha256_hash" => {
+                let data = parse_bytes_input(input, "input_hex", "input_text")?;
+                let digest: [u8; 32] = Sha256::digest(&data).into();
+                let exp_hex = expected["digest_hex"]
+                    .as_str()
+                    .ok_or("missing expected.digest_hex")?;
+                assert_eq!(
+                    encode_hex(&digest),
+                    exp_hex,
+                    "vector {name} SHA-256 digest mismatch"
+                );
+                if let Some(exp_len) = expected.get("len").and_then(Value::as_u64) {
+                    assert_eq!(u64::try_from(data.len())?, exp_len, "vector {name} len");
+                }
+            }
+            "memory_region_identity" => {
+                let owner = input["owner_path"].as_str().ok_or("missing owner_path")?;
+                let region = input["region_name"].as_str().ok_or("missing region_name")?;
+                let digest = memory_region_identity_sha256(owner, region)?;
+                let exp_hex = expected["digest_hex"]
+                    .as_str()
+                    .ok_or("missing expected.digest_hex")?;
+                assert_eq!(
+                    encode_hex(&digest),
+                    exp_hex,
+                    "vector {name} memory_region_identity_sha256 mismatch"
+                );
+            }
+            "memory_ram_block_identity" => {
+                let identity = input["identity"].as_str().ok_or("missing identity")?;
+                let digest = memory_ram_block_identity_sha256(identity)?;
+                let exp_hex = expected["digest_hex"]
+                    .as_str()
+                    .ok_or("missing expected.digest_hex")?;
+                assert_eq!(
+                    encode_hex(&digest),
+                    exp_hex,
+                    "vector {name} memory_ram_block_identity_sha256 mismatch"
+                );
+            }
+            "memory_mutation_precondition" => {
+                let before = parse_hash32(input, "before_sha256_hex", [0; 32])?;
+                let after = parse_hash32(input, "after_sha256_hex", [0; 32])?;
+                let translation = parse_hash32(input, "translation_sha256_hex", [0; 32])?;
+                let mapping = parse_hash32(input, "mapping_generation_sha256_hex", [0; 32])?;
+                let digest =
+                    memory_mutation_precondition_sha256(before, after, translation, mapping);
+                let exp_hex = expected["digest_hex"]
+                    .as_str()
+                    .ok_or("missing expected.digest_hex")?;
+                assert_eq!(
+                    encode_hex(&digest),
+                    exp_hex,
+                    "vector {name} memory_mutation_precondition_sha256 mismatch"
+                );
+            }
+            other => return Err(format!("unknown crypto-sha256 op `{other}`").into()),
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "crypto-sha256", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model crypto-sha256 disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert!(replayed > 0, "crypto-sha256.json must not be empty");
+    Ok(())
+}
+
+#[test]
+fn node_fault_codec_and_manifests_vectors_match_rust_bit_for_bit() -> TestResult {
+    let vectors = load_vectors("node-fault-codec.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+        let op = input
+            .get("op")
+            .or_else(|| input.get("codec"))
+            .and_then(Value::as_str)
+            .ok_or("missing node-fault-codec op/codec")?;
+        let expect_ok = expected.get("ok").and_then(Value::as_bool).unwrap_or(true);
+
+        match op {
+            "encode_node_payload" | "crucnod1_encode" => {
+                let fields_arr = input["fields"].as_array().ok_or("missing fields")?;
+                let mut fields = Vec::with_capacity(fields_arr.len());
+                for fj in fields_arr {
+                    fields.push(NodeFaultFieldV1 {
+                        tag: u16::try_from(fj["tag"].as_u64().ok_or("field.tag")?)?,
+                        field_type: parse_node_fault_field_type(u16::try_from(
+                            fj["field_type"].as_u64().ok_or("field.field_type")?,
+                        )?)?,
+                        value: decode_hex(fj["value_hex"].as_str().ok_or("field.value_hex")?)?,
+                    });
+                }
+                let payload = NodeFaultPayloadV1 {
+                    command_kind: FaultCommandKind::from_u16(u16::try_from(
+                        input["command_kind"].as_u64().ok_or("command_kind")?,
+                    )?)?,
+                    operation: parse_node_fault_operation(u16::try_from(
+                        input["operation"].as_u64().ok_or("operation")?,
+                    )?)?,
+                    target_kind: parse_node_fault_target_kind(u16::try_from(
+                        input["target_kind"].as_u64().ok_or("target_kind")?,
+                    )?)?,
+                    model_phase: u16::try_from(
+                        input["model_phase"].as_u64().ok_or("model_phase")?,
+                    )?,
+                    generation: input["generation"].as_u64().ok_or("generation")?,
+                    action_hash: parse_hash32(input, "action_hash_hex", [0; 32])?,
+                    target_hash: parse_hash32(input, "target_hash_hex", [0; 32])?,
+                    schema_hash: parse_hash32(input, "schema_hash_hex", [0; 32])?,
+                    fields,
+                };
+                match payload.encode() {
+                    Ok(bytes) => {
+                        assert!(expect_ok, "vector {name} expected failure");
+                        assert_eq!(NodeFaultPayloadV1::decode(&bytes)?, payload);
+                        if let Some(hex) = expected.get("bytes_hex").and_then(Value::as_str) {
+                            assert_eq!(encode_hex(&bytes), hex, "vector {name} CRUCNOD1 bytes");
+                        }
+                    }
+                    Err(err) => {
+                        assert!(!expect_ok, "vector {name} unexpected encode error: {err}");
+                    }
+                }
+            }
+            "decode_node_payload" | "crucnod1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = NodeFaultPayloadV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCNOD1 decode acceptance mismatch: {decoded:?}"
+                );
+            }
+            "encode_node_evidence" | "crucnev1_encode" => {
+                let ev = NodeFaultEvidenceV1 {
+                    command_kind: FaultCommandKind::from_u16(u16::try_from(
+                        input["command_kind"].as_u64().ok_or("command_kind")?,
+                    )?)?,
+                    operation: parse_node_fault_operation(u16::try_from(
+                        input["operation"].as_u64().ok_or("operation")?,
+                    )?)?,
+                    target_kind: parse_node_fault_target_kind(u16::try_from(
+                        input["target_kind"].as_u64().ok_or("target_kind")?,
+                    )?)?,
+                    model_phase: u16::try_from(
+                        input["model_phase"].as_u64().ok_or("model_phase")?,
+                    )?,
+                    generation: input["generation"].as_u64().ok_or("generation")?,
+                    prior_generation: input
+                        .get("prior_generation")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    action_hash: parse_hash32(input, "action_hash_hex", [0; 32])?,
+                    target_hash: parse_hash32(input, "target_hash_hex", [0; 32])?,
+                    schema_hash: parse_hash32(input, "schema_hash_hex", [0; 32])?,
+                    request_sha256: parse_hash32(input, "request_sha256_hex", [0; 32])?,
+                    before_sha256: parse_hash32(input, "before_sha256_hex", [0; 32])?,
+                    after_sha256: parse_hash32(input, "after_sha256_hex", [0; 32])?,
+                };
+                match ev.encode() {
+                    Ok(bytes) => {
+                        assert!(expect_ok, "vector {name} expected failure");
+                        assert_eq!(NodeFaultEvidenceV1::decode(&bytes)?, ev);
+                        if let Some(hex) = expected.get("bytes_hex").and_then(Value::as_str) {
+                            assert_eq!(encode_hex(&bytes), hex, "vector {name} CRUCNEV1 bytes");
+                        }
+                    }
+                    Err(err) => {
+                        assert!(!expect_ok, "vector {name} unexpected encode error: {err}");
+                    }
+                }
+            }
+            "decode_node_evidence" | "crucnev1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = NodeFaultEvidenceV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCNEV1 decode acceptance mismatch: {decoded:?}"
+                );
+            }
+            "encode_memory_payload" | "crucmem1_encode" => {
+                let payload = parse_memory_payload_json(input)?;
+                let preparation = input
+                    .get("preparation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let encoded = if preparation {
+                    payload.encode_preparation()
+                } else {
+                    payload.encode()
+                };
+                match encoded {
+                    Ok(bytes) => {
+                        assert!(expect_ok, "vector {name} expected failure");
+                        let roundtrip = if preparation {
+                            MemoryMutationPayloadV1::decode_preparation(&bytes)?
+                        } else {
+                            MemoryMutationPayloadV1::decode(&bytes)?
+                        };
+                        assert_eq!(roundtrip, payload);
+                        if let Some(hex) = expected.get("bytes_hex").and_then(Value::as_str) {
+                            assert_eq!(encode_hex(&bytes), hex, "vector {name} CRUCMEM1 bytes");
+                        }
+                    }
+                    Err(err) => {
+                        assert!(!expect_ok, "vector {name} unexpected encode error: {err}");
+                    }
+                }
+            }
+            "decode_memory_payload" | "crucmem1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let preparation = input
+                    .get("preparation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let decoded = if preparation {
+                    MemoryMutationPayloadV1::decode_preparation(&raw)
+                } else {
+                    MemoryMutationPayloadV1::decode(&raw)
+                };
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCMEM1 decode acceptance mismatch: {decoded:?}"
+                );
+            }
+            "encode_memory_batch" | "crumbat1_encode" => {
+                let actions_arr = input["actions"].as_array().ok_or("missing actions")?;
+                let mut actions = Vec::with_capacity(actions_arr.len());
+                for aj in actions_arr {
+                    actions.push(MemoryMutationBatchActionV1 {
+                        action_hash: parse_hash32(aj, "action_hash_hex", [0; 32])?,
+                        mutation: parse_memory_payload_json(&aj["mutation"])?,
+                    });
+                }
+                let batch = MemoryMutationBatchV1 {
+                    actions,
+                    expected_precondition_sha256: parse_hash32(
+                        input,
+                        "expected_precondition_sha256_hex",
+                        [0; 32],
+                    )?,
+                };
+                let preparation = input
+                    .get("preparation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let encoded = if preparation {
+                    batch.encode_preparation()
+                } else {
+                    batch.encode()
+                };
+                match encoded {
+                    Ok(bytes) => {
+                        assert!(expect_ok, "vector {name} expected failure");
+                        assert_eq!(MemoryMutationBatchV1::decode(&bytes, preparation)?, batch);
+                        if let Some(hex) = expected.get("bytes_hex").and_then(Value::as_str) {
+                            assert_eq!(encode_hex(&bytes), hex, "vector {name} CRUMBAT1 bytes");
+                        }
+                    }
+                    Err(err) => {
+                        assert!(!expect_ok, "vector {name} unexpected encode error: {err}");
+                    }
+                }
+            }
+            "decode_memory_batch" | "crumbat1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let preparation = input
+                    .get("preparation")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let decoded = MemoryMutationBatchV1::decode(&raw, preparation);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUMBAT1 decode acceptance mismatch: {decoded:?}"
+                );
+            }
+            "decode_memory_evidence" | "crucmer1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = MemoryMutationEvidenceV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCMER1 decode acceptance mismatch: {decoded:?}"
+                );
+                if let Ok(ev) = decoded {
+                    assert_eq!(
+                        ev.encode()?,
+                        raw,
+                        "vector {name} CRUCMER1 canonical re-encode"
+                    );
+                }
+            }
+            "decode_memory_batch_evidence" | "crumbav1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = MemoryMutationBatchEvidenceV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUMBAV1 decode acceptance mismatch: {decoded:?}"
+                );
+                if let Ok(ev) = decoded {
+                    assert_eq!(
+                        ev.encode()?,
+                        raw,
+                        "vector {name} CRUMBAV1 canonical re-encode"
+                    );
+                }
+            }
+            "encode_fault_event" | "fault_event_encode" => {
+                let payload = decode_hex(
+                    input
+                        .get("payload_hex")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )?;
+                let header = FaultEventHeaderV1 {
+                    command_kind: FaultCommandKind::from_u16(u16::try_from(
+                        input["command_kind"].as_u64().ok_or("command_kind")?,
+                    )?)?,
+                    outcome: parse_fault_event_outcome(u16::try_from(
+                        input["outcome"].as_u64().ok_or("outcome")?,
+                    )?)?,
+                    event_sequence: input["event_sequence"].as_u64().ok_or("event_sequence")?,
+                    rule_command_sequence: input["rule_command_sequence"]
+                        .as_u64()
+                        .ok_or("rule_command_sequence")?,
+                    observed_icount: input
+                        .get("observed_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    model_phase: u16::try_from(
+                        input["model_phase"].as_u64().ok_or("model_phase")?,
+                    )?,
+                    target_kind: u16::try_from(
+                        input["target_kind"].as_u64().ok_or("target_kind")?,
+                    )?,
+                    generation: input["generation"].as_u64().ok_or("generation")?,
+                    binding_hash: parse_hash32(input, "binding_hash_hex", [0; 32])?,
+                    opportunity_hash: parse_hash32(input, "opportunity_hash_hex", [0; 32])?,
+                    action_hash: parse_hash32(input, "action_hash_hex", [0; 32])?,
+                    target_hash: parse_hash32(input, "target_hash_hex", [0; 32])?,
+                    before_hash: parse_hash32(input, "before_hash_hex", [0; 32])?,
+                    after_hash: parse_hash32(input, "after_hash_hex", [0; 32])?,
+                    evidence_hash: parse_hash32(
+                        input,
+                        "evidence_hash_hex",
+                        Sha256::digest(&payload).into(),
+                    )?,
+                    payload_hash: parse_hash32(
+                        input,
+                        "payload_hash_hex",
+                        *blake3::hash(&payload).as_bytes(),
+                    )?,
+                    payload_offset: input
+                        .get("payload_offset")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    payload_length: u32::try_from(
+                        input
+                            .get("payload_length")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(payload.len() as u64),
+                    )?,
+                };
+                let encoded = header.encode();
+                let decoded = FaultEventHeaderV1::decode(&encoded, &payload);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} FaultEventHeaderV1 decode mismatch: {decoded:?}"
+                );
+                if let Some(hex) = expected.get("header_hex").and_then(Value::as_str) {
+                    assert_eq!(
+                        encode_hex(&encoded),
+                        hex,
+                        "vector {name} event header bytes"
+                    );
+                }
+            }
+            "decode_fault_event" | "fault_event_decode" => {
+                let hdr = decode_hex(input["header_hex"].as_str().ok_or("header_hex")?)?;
+                let payload = decode_hex(
+                    input
+                        .get("payload_region_hex")
+                        .and_then(Value::as_str)
+                        .unwrap_or(""),
+                )?;
+                let decoded = FaultEventHeaderV1::decode(&hdr, &payload);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} FaultEventHeaderV1 decode mismatch: {decoded:?}"
+                );
+            }
+            "decode_terminal_evidence"
+            | "terminal_evidence_decode"
+            | "crucqfl1_decode"
+            | "cruclim1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultTerminalEvidenceV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} FaultTerminalEvidenceV1 decode mismatch: {decoded:?}"
+                );
+            }
+            "target_manifest_query" | "crucftq1" => {
+                if let Some(raw_hex) = input.get("bytes_hex").and_then(Value::as_str) {
+                    let raw = decode_hex(raw_hex)?;
+                    let decoded = FaultTargetManifestQueryV1::decode(&raw);
+                    assert_eq!(
+                        decoded.is_ok(),
+                        expect_ok,
+                        "vector {name} CRUCFTQ1 decode mismatch: {decoded:?}"
+                    );
+                } else {
+                    let kind = parse_target_manifest_kind(u16::try_from(
+                        input["kind"].as_u64().ok_or("missing kind")?,
+                    )?)?;
+                    let encoded = FaultTargetManifestQueryV1 { kind }.encode();
+                    assert_eq!(
+                        FaultTargetManifestQueryV1::decode(&encoded)?,
+                        FaultTargetManifestQueryV1 { kind }
+                    );
+                    if let Some(hex) = expected.get("bytes_hex").and_then(Value::as_str) {
+                        assert_eq!(encode_hex(&encoded), hex, "vector {name} CRUCFTQ1 bytes");
+                    }
+                }
+            }
+            "decode_register_manifest" | "crucrgm1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultRegisterCapabilityManifestV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCRGM1 decode mismatch: {decoded:?}"
+                );
+                if let Ok(manifest) = decoded {
+                    assert_eq!(manifest.encode()?, raw);
+                }
+            }
+            "decode_interrupt_manifest" | "crucirm1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultInterruptCapabilityManifestV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCIRM1 decode mismatch: {decoded:?}"
+                );
+                if let Ok(manifest) = decoded {
+                    assert_eq!(manifest.encode()?, raw);
+                }
+            }
+            "decode_hardware_error_manifest" | "cruchwm1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultHardwareErrorCapabilityManifestV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCHWM1 decode mismatch: {decoded:?}"
+                );
+                if let Ok(manifest) = decoded {
+                    assert_eq!(manifest.encode()?, raw);
+                }
+            }
+            "decode_clock_manifest" | "crucclm2_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultClockCapabilityManifestV2::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCCLM2 decode mismatch: {decoded:?}"
+                );
+                if let Ok(manifest) = decoded {
+                    assert_eq!(manifest.encode()?, raw);
+                }
+            }
+            "decode_accelerator_manifest" | "crucacm1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultAcceleratorCapabilityManifestV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCACM1 decode mismatch: {decoded:?}"
+                );
+                if let Ok(manifest) = decoded {
+                    assert_eq!(manifest.encode()?, raw);
+                }
+            }
+            "encode_system_manifest" | "crucfsm1_encode" => {
+                let manifest = FaultSystemCapabilityManifestV1 {
+                    semantic_version: u32::try_from(
+                        input["semantic_version"]
+                            .as_u64()
+                            .ok_or("semantic_version")?,
+                    )?,
+                    vmstate_format_version: u32::try_from(
+                        input["vmstate_format_version"]
+                            .as_u64()
+                            .ok_or("vmstate_format_version")?,
+                    )?,
+                    vmstate_section_count: u32::try_from(
+                        input["vmstate_section_count"]
+                            .as_u64()
+                            .ok_or("vmstate_section_count")?,
+                    )?,
+                    vmstate_sections_sha256: parse_hash32(
+                        input,
+                        "vmstate_sections_sha256_hex",
+                        [0; 32],
+                    )?,
+                    emulator_build_id: parse_hash32(input, "emulator_build_id_hex", [0; 32])?,
+                    emulator_atomic_patch_hash: parse_hash32(
+                        input,
+                        "emulator_atomic_patch_hash_hex",
+                        [0; 32],
+                    )?,
+                    shmem_header_hash: parse_hash32(input, "shmem_header_hash_hex", [0; 32])?,
+                };
+                match manifest.encode() {
+                    Ok(bytes) => {
+                        assert!(expect_ok, "vector {name} expected failure");
+                        assert_eq!(FaultSystemCapabilityManifestV1::decode(&bytes)?, manifest);
+                        if let Some(hex) = expected.get("bytes_hex").and_then(Value::as_str) {
+                            assert_eq!(encode_hex(&bytes), hex, "vector {name} CRUCFSM1 bytes");
+                        }
+                    }
+                    Err(err) => {
+                        assert!(!expect_ok, "vector {name} unexpected encode error: {err}");
+                    }
+                }
+            }
+            "decode_system_manifest" | "crucfsm1_decode" => {
+                let raw = decode_hex(input["bytes_hex"].as_str().ok_or("bytes_hex")?)?;
+                let decoded = FaultSystemCapabilityManifestV1::decode(&raw);
+                assert_eq!(
+                    decoded.is_ok(),
+                    expect_ok,
+                    "vector {name} CRUCFSM1 decode mismatch: {decoded:?}"
+                );
+            }
+            other => return Err(format!("unknown node-fault-codec op `{other}`").into()),
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "node-fault-codec", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model node-fault-codec disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert!(replayed > 0, "node-fault-codec.json must not be empty");
     Ok(())
 }

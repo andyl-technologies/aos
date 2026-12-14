@@ -213,7 +213,7 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                         "qemu_fault_command",
                     ))
                 })?;
-            let preparation_header = memory_command_header(
+            let preparation_cmd_header = memory_command_header(
                 prepared
                     .actions
                     .first()
@@ -240,11 +240,18 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                     ))
                 })?;
             let event_staging_allowance = self.event_staging_allowance(&prepared.node)?;
+            self.emit_command_transition(
+                &prepared.node,
+                &preparation_cmd_header,
+                "reached",
+                "applying",
+                None,
+            );
             let preparation_result = self
                 .nodes
                 .apply_fault_preparation_at_current_boundary(
                     &prepared.node,
-                    preparation_header,
+                    preparation_cmd_header.clone(),
                     &preparation_payload,
                     maximum_evidence,
                     event_staging_allowance,
@@ -259,6 +266,11 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                     FaultRuntimeError::IncompleteAdapterState,
                 ));
             };
+            self.emit_command_result_transitions(
+                &prepared.node,
+                &preparation_cmd_header,
+                preparation_header.status,
+            );
             verify_qemu_evidence_hash(&preparation_header, &preparation_evidence)?;
             if preparation_header.status != FaultResultStatus::Prepared {
                 let evidence = result_evidence_hash(&preparation_header, &preparation_evidence);
@@ -359,16 +371,24 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 [0; 32],
             )?;
             let event_staging_allowance = self.event_staging_allowance(&prepared.node)?;
+            self.emit_command_transition(&prepared.node, &header, "reached", "applying", None);
             let result = self
                 .nodes
                 .apply_fault_command_at_current_boundary_with_limits(
                     &prepared.node,
-                    header,
+                    header.clone(),
                     &prepared.payload,
                     result_buffer,
                     event_staging_allowance,
                 )
                 .map_err(map_preparation_result_error)?;
+            if let DequeuedFaultResult::Valid {
+                header: ref result_header,
+                ..
+            } = result
+            {
+                self.emit_command_result_transitions(&prepared.node, &header, result_header.status);
+            }
             if let Some(evidence) = typed_preparation_rejection_evidence(&result)? {
                 return Err(FaultActionCommitError::Rejected(Self::reject(
                     Some(&prepared.action),
@@ -414,6 +434,10 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
         }
 
         stage_apply_commands(self.nodes, &mut authorized, &mut authorized_typed)?;
+        let mut committed_batches = self
+            .formal_sink
+            .is_enabled(TraceChannel::FAULT_SIGNAL)
+            .then(BTreeMap::<(String, u64), Vec<u64>>::new);
         let mut applied = false;
         for authorized in authorized {
             let AuthorizedQemuNodeBatch {
@@ -433,11 +457,18 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 FaultRuntimeError::IncompleteAdapterState,
             ))?;
             let event_staging_allowance = self.event_staging_allowance(&prepared.node)?;
+            self.emit_command_transition(
+                &prepared.node,
+                &mutation_header,
+                "reached",
+                "applying",
+                None,
+            );
             let result = self
                 .nodes
                 .apply_fault_command_at_current_boundary_with_limits(
                     &prepared.node,
-                    mutation_header,
+                    mutation_header.clone(),
                     &mutation_payload,
                     result_buffer,
                     event_staging_allowance,
@@ -452,8 +483,21 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                     FaultRuntimeError::IncompleteAdapterState,
                 ));
             };
+            self.emit_command_result_transitions(
+                &prepared.node,
+                &mutation_header,
+                result_header.status,
+            );
             verify_qemu_evidence_hash(&result_header, &result_payload)?;
             if result_header.status != FaultResultStatus::Applied {
+                if self.formal_sink.is_enabled(TraceChannel::FAULT_SIGNAL) {
+                    self.emit_boundary_batch(
+                        prepared.node.name.clone(),
+                        prepared.coordinate,
+                        vec![mutation_sequence],
+                        false,
+                    );
+                }
                 if applied {
                     return Err(FaultActionCommitError::Fatal(
                         FaultRuntimeError::AdapterTransactionRollback,
@@ -491,6 +535,12 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 after_hash: result_header.after_hash,
             };
             applied = true;
+            if let Some(batches) = committed_batches.as_mut() {
+                batches
+                    .entry((prepared.node.name.clone(), prepared.coordinate))
+                    .or_default()
+                    .push(mutation_sequence);
+            }
             for prepared in prepared.actions {
                 let action = prepared.action_id;
                 let committed_id = prepared.action.committed_state_id();
@@ -521,16 +571,24 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 FaultRuntimeError::IncompleteAdapterState,
             ))?;
             let event_staging_allowance = self.event_staging_allowance(&prepared.node)?;
+            self.emit_command_transition(&prepared.node, &header, "reached", "applying", None);
             let result = self
                 .nodes
                 .apply_fault_command_at_current_boundary_with_limits(
                     &prepared.node,
-                    header,
+                    header.clone(),
                     &prepared.payload,
                     result_buffer,
                     event_staging_allowance,
                 )
                 .map_err(map_preparation_result_error)?;
+            if let DequeuedFaultResult::Valid {
+                header: ref result_header,
+                ..
+            } = result
+            {
+                self.emit_command_result_transitions(&prepared.node, &header, result_header.status);
+            }
             let (evidence, _result_buffer) = validate_typed_node_result_decoded(
                 &request,
                 &prepared.payload,
@@ -557,11 +615,22 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 prepared.action.coordinate.virtual_ticks,
                 evidence_hash,
             )?;
+            if let Some(batches) = committed_batches.as_mut() {
+                batches
+                    .entry((prepared.node.name.clone(), coordinate))
+                    .or_default()
+                    .push(sequence);
+            }
         }
         if results.iter().any(|result| result.precondition.is_none()) {
             return Err(FaultActionCommitError::Fatal(
                 FaultRuntimeError::IncompleteAdapterState,
             ));
+        }
+        if let Some(batches) = committed_batches {
+            for ((node, boundary_icount), canonical_sequences) in batches {
+                self.emit_boundary_batch(node, boundary_icount, canonical_sequences, true);
+            }
         }
         Ok(PreparedActionBatch {
             transaction,
