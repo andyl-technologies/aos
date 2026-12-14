@@ -42,6 +42,7 @@ in
     # CaDiCaL does not publish a library compatibility policy.
     version = "=${version}";
     src = fetchurl {
+      name = "cadical-rel-${version}.tar.gz";
       urls = ["https://codeload.github.com/arminbiere/cadical/tar.gz/refs/tags/rel-${version}"];
       hash = "sha256-KSwruNcS1tBfzj099juSK4+kXgOXSnn3uuW/aMKE8TE=";
     };
