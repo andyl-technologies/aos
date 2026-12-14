@@ -53,7 +53,7 @@ in
   assert imageMatrix.assemblies.external.drvPath == assembly.drvPath;
   # The release plan uses the discovered variant, not the shared OS name.
   assert system.config.aos.system.name != "release-variant-fixture";
-  assert lib.hasInfix "--arg variant 'release-variant-fixture'" (builtins.head assembly.passthru.phases).script;
+  assert lib.hasInfix ''"system_variant":"release-variant-fixture"'' (builtins.head assembly.passthru.phases).script;
     pkgs.mkDerivation {
       pname = "external-image-assembly-evaluation-check";
       version = "0";

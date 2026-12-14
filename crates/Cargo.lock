@@ -382,9 +382,6 @@ dependencies = [
 [[package]]
 name = "aos-boot-identity"
 version = "0.1.0"
-dependencies = [
- "aos-fs",
-]
 
 [[package]]
 name = "aos-boot-media"

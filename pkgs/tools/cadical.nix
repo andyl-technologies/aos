@@ -5,12 +5,13 @@
   fetchurl,
   gnumake,
   bash,
+  stdenv,
 }: let
   # Lean 4 pins this release for `bv_decide`; its LRAT proof output is part
   # of the contract Lean's checker consumes, so move both together.
   version = "2.1.2";
   mkMakePackage = import ../build-support/_make-package.nix {
-    inherit lib mkDerivation gnumake;
+    inherit lib mkDerivation gnumake stdenv;
   };
 in
   mkMakePackage {

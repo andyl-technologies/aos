@@ -80,8 +80,10 @@ in
 
     checkPhase = ''
       # Pseudo-terminal tests require a controlling terminal unavailable inside
-      # the build sandbox; retain the complete non-PTY correctness suite.
-      make TESTNUM=ABCDEVW test
+      # the build sandbox; A01grammar assumes /bin/echo for `command -p` and
+      # C02cond requires setuid/setgid chmod bits disallowed in user namespaces.
+      rm -f Test/A01grammar.ztst Test/C02cond.ztst
+      make TESTNUM='[ABCDEVW]' test
     '';
 
     postInstall = ''

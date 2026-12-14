@@ -116,7 +116,7 @@ pub fn section_range<R: Read + Seek>(
 /// Returns an error for non-regular input, invalid PE sections, inaccessible
 /// files, an existing output, or input truncated during copying.
 pub fn copy_section(image: &Path, name: &str, output: &Path) -> io::Result<()> {
-    let mut input = open_regular(image, aos_fs::OpenRegularOptions::follow())?;
+    let mut input = open_regular(image, true)?;
     let range = section_range(&mut input, name)?;
     let mut extracted = OpenOptions::new()
         .write(true)
@@ -132,14 +132,42 @@ pub fn copy_section(image: &Path, name: &str, output: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn open_regular(path: &Path, options: aos_fs::OpenRegularOptions) -> io::Result<File> {
-    aos_fs::open_regular(path, options).map_err(|error| match error {
-        aos_fs::FsError::NotRegularFile => {
-            invalid("PE section input changed to a non-regular file")
+// Keep `aos-boot-identity` strictly std-only because `pkgs/security/aos-boot-identity.nix`
+// and `pkgs/security/aos-recovery.nix` compile it directly with `rustc` without Cargo.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const LINUX_O_NOFOLLOW: i32 = 0o400_000;
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+const LINUX_O_NOFOLLOW: i32 = 0o100_000;
+#[cfg(target_os = "linux")]
+const LINUX_O_NONBLOCK: i32 = 0o4_000;
+
+fn open_regular(path: &Path, follow_symlinks: bool) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+
+        // O_NONBLOCK prevents opening a FIFO/device from blocking before the
+        // regular-file check on the open descriptor rejects it.
+        let mut flags = LINUX_O_NONBLOCK;
+        if !follow_symlinks {
+            flags |= LINUX_O_NOFOLLOW;
         }
-        aos_fs::FsError::Io { source, .. } => source,
-        other => invalid(other.to_string()),
-    })
+        options.custom_flags(flags);
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    if !follow_symlinks && std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+        return Err(invalid("PE section input must not be a symbolic link"));
+    }
+
+    let file = options.open(path)?;
+    if !file.metadata()?.file_type().is_file() {
+        return Err(invalid("PE section input changed to a non-regular file"));
+    }
+    Ok(file)
 }
 
 /// Reads one required `cmdline` or `osrel` boot identity section.
@@ -155,7 +183,7 @@ pub fn read_uki_text(image: &Path, section: &str) -> io::Result<String> {
     if !matches!(section, "cmdline" | "osrel") {
         return Err(invalid("boot identity section must be cmdline or osrel"));
     }
-    let mut input = open_regular(image, aos_fs::OpenRegularOptions::nofollow())?;
+    let mut input = open_regular(image, false)?;
     let range = section_range(&mut input, section)?
         .ok_or_else(|| invalid(format!("required UKI section .{section} is missing")))?;
     if range.length == 0 || range.length > MAX_IDENTITY_TEXT_BYTES {
