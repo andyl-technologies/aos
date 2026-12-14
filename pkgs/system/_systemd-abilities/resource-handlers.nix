@@ -90,11 +90,10 @@ in {
       input = {
         options.container = lib.mkOption {
           type = lib.types.bool;
+          default = systemConfig.aos.initSystem.container or false;
           internal = true;
-          readOnly = true;
           description = "Whether this deployment targets an AOS container or local sandbox.";
         };
-        config.container = systemConfig.aos.initSystem.container;
       };
     };
     # Local account databases must be ready before early manager services start.

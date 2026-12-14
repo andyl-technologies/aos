@@ -149,72 +149,74 @@ in
       "--enable-multithreading"
     ];
 
-    postInstall = ''
-      # glibc lazily dlopen()s libgcc_s while worker threads exit. A
-      # DT_RUNPATH on mkfs.erofs does not participate in that lookup, so
-      # make the AOS-built unwind runtime explicit for every caller. Use
-      # an exact path so an ambient host LD_LIBRARY_PATH cannot leak in.
-      mv "$out/bin/mkfs.erofs" "$out/bin/.mkfs.erofs-unwrapped"
-      cat > "$out/bin/mkfs.erofs" <<EOF
-      #!${bash}/bin/bash
-      export LD_LIBRARY_PATH="${gcc-libs}/lib"
-      exec "$out/bin/.mkfs.erofs-unwrapped" "\$@"
-      EOF
-      chmod +x "$out/bin/mkfs.erofs"
-
-      mkdir -p "$TMPDIR/erofs-smoke/root"
-      dd if=/dev/zero of="$TMPDIR/erofs-smoke/root/worker-payload" \
-        bs=1M count=17 status=none
-      printf 'multithreaded erofs smoke test\n' > "$TMPDIR/erofs-smoke/root/payload"
-      env -i "$out/bin/mkfs.erofs" --all-root -T0 \
-        -U bdfb6fc9-0000-4000-8000-000000000001 \
-        --workers=1 -z zstd \
-        "$TMPDIR/erofs-smoke/image-one-worker.erofs" \
-        "$TMPDIR/erofs-smoke/root"
-      env -i "$out/bin/mkfs.erofs" --all-root -T0 \
-        -U bdfb6fc9-0000-4000-8000-000000000001 \
-        --workers=2 -z zstd \
-        "$TMPDIR/erofs-smoke/image-two-workers.erofs" \
-        "$TMPDIR/erofs-smoke/root"
-      cmp \
-        "$TMPDIR/erofs-smoke/image-one-worker.erofs" \
-        "$TMPDIR/erofs-smoke/image-two-workers.erofs"
-      "$out/bin/fsck.erofs" \
-        --extract="$TMPDIR/erofs-smoke/extracted" \
-        "$TMPDIR/erofs-smoke/image-two-workers.erofs" >/dev/null
-      cmp \
-        "$TMPDIR/erofs-smoke/root/worker-payload" \
-        "$TMPDIR/erofs-smoke/extracted/worker-payload"
-      cmp \
-        "$TMPDIR/erofs-smoke/root/payload" \
-        "$TMPDIR/erofs-smoke/extracted/payload"
-
-      # This incompressible PNG reaches compressed-to-raw fallback. Check
-      # the published bytes, since structural fsck accepts a shifted tail.
-      mkdir -p "$TMPDIR/erofs-raw-tail/root"
-      if [ -d "${gawk.src}" ]; then
-        cp "${gawk.src}/doc/gawk_api-figure3.png" \
-          "$TMPDIR/erofs-raw-tail/root/payload.png"
-      else
-        tar -xJf "${gawk.src}" \
-          -O "gawk-${gawk.version}/doc/gawk_api-figure3.png" \
-          > "$TMPDIR/erofs-raw-tail/root/payload.png"
-      fi
-      for workers in 1 2; do
+    postInstall =
+      ''
+        # glibc lazily dlopen()s libgcc_s while worker threads exit. A
+        # DT_RUNPATH on mkfs.erofs does not participate in that lookup, so
+        # make the AOS-built unwind runtime explicit for every caller. Use
+        # an exact path so an ambient host LD_LIBRARY_PATH cannot leak in.
+        mv "$out/bin/mkfs.erofs" "$out/bin/.mkfs.erofs-unwrapped"
+        cat > "$out/bin/mkfs.erofs" <<EOF
+        #!${bash}/bin/bash
+        export LD_LIBRARY_PATH="${gcc-libs}/lib"
+        exec "$out/bin/.mkfs.erofs-unwrapped" "\$@"
+        EOF
+        chmod +x "$out/bin/mkfs.erofs"
+      ''
+      + lib.optionalString (!stdenv.isCross) ''
+        mkdir -p "$TMPDIR/erofs-smoke/root"
+        dd if=/dev/zero of="$TMPDIR/erofs-smoke/root/worker-payload" \
+          bs=1M count=17 status=none
+        printf 'multithreaded erofs smoke test\n' > "$TMPDIR/erofs-smoke/root/payload"
         env -i "$out/bin/mkfs.erofs" --all-root -T0 \
           -U bdfb6fc9-0000-4000-8000-000000000001 \
-          --workers="$workers" -z zstd,level=19 \
-          -C262144 -Eztailpacking \
-          "$TMPDIR/erofs-raw-tail/image-$workers.erofs" \
-          "$TMPDIR/erofs-raw-tail/root"
-        "$out/bin/fsck.erofs" \
-          --extract="$TMPDIR/erofs-raw-tail/extracted-$workers" \
-          "$TMPDIR/erofs-raw-tail/image-$workers.erofs" >/dev/null
+          --workers=1 -z zstd \
+          "$TMPDIR/erofs-smoke/image-one-worker.erofs" \
+          "$TMPDIR/erofs-smoke/root"
+        env -i "$out/bin/mkfs.erofs" --all-root -T0 \
+          -U bdfb6fc9-0000-4000-8000-000000000001 \
+          --workers=2 -z zstd \
+          "$TMPDIR/erofs-smoke/image-two-workers.erofs" \
+          "$TMPDIR/erofs-smoke/root"
         cmp \
-          "$TMPDIR/erofs-raw-tail/root/payload.png" \
-          "$TMPDIR/erofs-raw-tail/extracted-$workers/payload.png"
-      done
-    '';
+          "$TMPDIR/erofs-smoke/image-one-worker.erofs" \
+          "$TMPDIR/erofs-smoke/image-two-workers.erofs"
+        "$out/bin/fsck.erofs" \
+          --extract="$TMPDIR/erofs-smoke/extracted" \
+          "$TMPDIR/erofs-smoke/image-two-workers.erofs" >/dev/null
+        cmp \
+          "$TMPDIR/erofs-smoke/root/worker-payload" \
+          "$TMPDIR/erofs-smoke/extracted/worker-payload"
+        cmp \
+          "$TMPDIR/erofs-smoke/root/payload" \
+          "$TMPDIR/erofs-smoke/extracted/payload"
+
+        # This incompressible PNG reaches compressed-to-raw fallback. Check
+        # the published bytes, since structural fsck accepts a shifted tail.
+        mkdir -p "$TMPDIR/erofs-raw-tail/root"
+        if [ -d "${gawk.src}" ]; then
+          cp "${gawk.src}/doc/gawk_api-figure3.png" \
+            "$TMPDIR/erofs-raw-tail/root/payload.png"
+        else
+          tar -xJf "${gawk.src}" \
+            -O "gawk-${gawk.version}/doc/gawk_api-figure3.png" \
+            > "$TMPDIR/erofs-raw-tail/root/payload.png"
+        fi
+        for workers in 1 2; do
+          env -i "$out/bin/mkfs.erofs" --all-root -T0 \
+            -U bdfb6fc9-0000-4000-8000-000000000001 \
+            --workers="$workers" -z zstd,level=19 \
+            -C262144 -Eztailpacking \
+            "$TMPDIR/erofs-raw-tail/image-$workers.erofs" \
+            "$TMPDIR/erofs-raw-tail/root"
+          "$out/bin/fsck.erofs" \
+            --extract="$TMPDIR/erofs-raw-tail/extracted-$workers" \
+            "$TMPDIR/erofs-raw-tail/image-$workers.erofs" >/dev/null
+          cmp \
+            "$TMPDIR/erofs-raw-tail/root/payload.png" \
+            "$TMPDIR/erofs-raw-tail/extracted-$workers/payload.png"
+        done
+      '';
 
     meta = {
       description = "erofs-utils — EROFS user-space tools";

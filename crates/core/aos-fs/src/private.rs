@@ -204,9 +204,11 @@ pub fn open_private_dir(path: &Path, policy: CustodyPolicy) -> Result<OwnedFd, F
     let mut current = openat(CWD, base, dir_flags, Mode::empty())
         .map_err(|error| io_err("opening base directory for private custody walk", error))?;
 
+    let unmapped_host_root = unmapped_host_root_in_user_namespace(euid);
     let mut created_leaf = false;
     for (index, segment) in segments.iter().enumerate() {
-        inspect_ancestor(&current, path, euid, policy)?;
+        let is_root = index == 0 && path.is_absolute();
+        inspect_ancestor(&current, path, euid, is_root, unmapped_host_root, policy)?;
         let is_leaf = index + 1 == segments.len();
 
         let next = match openat(&current, *segment, dir_flags, Mode::empty()) {
@@ -347,6 +349,8 @@ fn inspect_ancestor(
     fd: &OwnedFd,
     path: &Path,
     euid: u32,
+    is_root: bool,
+    unmapped_host_root: bool,
     policy: CustodyPolicy,
 ) -> Result<(), FsError> {
     let stat = fstat(fd).map_err(|error| io_err("statting ancestor directory", error))?;
@@ -354,7 +358,10 @@ fn inspect_ancestor(
         return Err(unsafe_custody(path, "ancestor is not a directory"));
     }
 
-    if stat.st_uid != euid && stat.st_uid != 0 {
+    let mode = stat.st_mode & 0o7777;
+    let is_root_owner =
+        is_trusted_root_ancestor_owner(stat.st_uid, mode, euid, is_root, unmapped_host_root);
+    if stat.st_uid != euid && !is_root_owner {
         return Err(unsafe_custody(
             path,
             format!(
@@ -364,9 +371,7 @@ fn inspect_ancestor(
         ));
     }
 
-    let mode = stat.st_mode & 0o7777;
-    let sticky_root =
-        policy.allow_sticky_root_ancestors && stat.st_uid == 0 && (mode & 0o1000 != 0);
+    let sticky_root = policy.allow_sticky_root_ancestors && is_root_owner && (mode & 0o1000 != 0);
     if (mode & 0o022 != 0) && !sticky_root {
         return Err(unsafe_custody(
             path,
@@ -375,6 +380,62 @@ fn inspect_ancestor(
     }
 
     Ok(())
+}
+
+/// Checks whether an ancestor directory's UID represents root (UID `0`) or an
+/// unmapped host-root projection inside an unprivileged Linux user namespace.
+///
+/// Outside a user namespace where both UID `0` and `65534` are unmapped, only
+/// UID `0` is trusted (plus a non-writable `/` fallback if `/proc` is absent).
+/// Inside an unprivileged sandbox (such as a Nix build sandbox or bubblewrap)
+/// where neither UID `0` nor `65534` is mapped in `/proc/self/uid_map`, no
+/// in-namespace process can own files as `65534`, so host-root directories like
+/// `/` (`0o755`) and `/tmp` (`0o1777`) project as `overflowuid` (`65534`).
+fn is_trusted_root_ancestor_owner(
+    uid: u32,
+    mode: u32,
+    euid: u32,
+    is_root: bool,
+    unmapped_host_root: bool,
+) -> bool {
+    if uid == 0 {
+        return true;
+    }
+    if uid != NOBODY_UID || euid == NOBODY_UID {
+        return false;
+    }
+    unmapped_host_root || (is_root && (mode & 0o022 == 0))
+}
+
+fn unmapped_host_root_in_user_namespace(euid: u32) -> bool {
+    if euid == NOBODY_UID {
+        return false;
+    }
+    let Ok(uid_map) = std::fs::read_to_string("/proc/self/uid_map") else {
+        return false;
+    };
+    uid_map_unmaps_root_and_nobody(&uid_map)
+}
+
+fn uid_map_unmaps_root_and_nobody(uid_map: &str) -> bool {
+    let mut parsed_any = false;
+    for line in uid_map.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(inside), Some(_outside), Some(length)) =
+            (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(start), Ok(len)) = (inside.parse::<u64>(), length.parse::<u64>()) else {
+            continue;
+        };
+        parsed_any = true;
+        let range = start..start.saturating_add(len);
+        if range.contains(&0) || range.contains(&u64::from(NOBODY_UID)) {
+            return false;
+        }
+    }
+    parsed_any
 }
 
 fn inspect_or_enforce_leaf(
@@ -548,5 +609,40 @@ mod tests {
             Err(FsError::MultipleHardLinks { links: 2 })
         ));
         assert!(verify_private_regular(&file, false).is_ok());
+    }
+
+    #[test]
+    fn trusted_root_ancestor_owner_and_uid_map_parsing() {
+        assert!(uid_map_unmaps_root_and_nobody(
+            "      1000       1000          1\n"
+        ));
+        assert!(!uid_map_unmaps_root_and_nobody(
+            "         0          0 4294967295\n"
+        ));
+        assert!(!uid_map_unmaps_root_and_nobody(
+            "     65534      65534          1\n"
+        ));
+        assert!(!uid_map_unmaps_root_and_nobody(""));
+
+        assert!(is_trusted_root_ancestor_owner(0, 0o755, 1000, false, false));
+        assert!(is_trusted_root_ancestor_owner(
+            NOBODY_UID, 0o755, 1000, true, false
+        ));
+        assert!(is_trusted_root_ancestor_owner(
+            NOBODY_UID, 0o1777, 1000, false, true
+        ));
+
+        assert!(!is_trusted_root_ancestor_owner(
+            NOBODY_UID, 0o755, 1000, false, false
+        ));
+        assert!(!is_trusted_root_ancestor_owner(
+            NOBODY_UID, 0o775, 1000, true, false
+        ));
+        assert!(!is_trusted_root_ancestor_owner(
+            NOBODY_UID, 0o755, NOBODY_UID, true, true
+        ));
+        assert!(!is_trusted_root_ancestor_owner(
+            1001, 0o755, 1000, true, true
+        ));
     }
 }

@@ -60,6 +60,7 @@ rust_binary(
         "@aos_crates//:anyhow",
         "@aos_crates//:clap",
         "@aos_crates//:humantime",
+        "@aos_crates//:serde",
         "@aos_crates//:serde_json",
         "@aos_crates//:tokio",
     ],
