@@ -245,6 +245,7 @@ in {
   crucibleWorkspace = pkgs.mkAosBazelWorkspace {
     root = ../..;
     sourceDirectories = [
+      "formal/crucible/vectors"
       "tools/bazel/toolchains"
       "tools/bazel/rules"
       "tests/crucible/fixtures"
@@ -266,12 +267,16 @@ in {
       "crates/crucible/crucible-device"
       "crates/crucible/crucible-engine"
       "crates/crucible/crucible-guest"
+      "crates/crucible/crucible-node-format"
+      "crates/crucible/crucible-node-transport"
       "crates/crucible/crucible-qemu-debug-gateway"
       "crates/crucible/crucible-qemu-host"
       "crates/crucible/crucible-qemu-plugin"
       "crates/crucible/crucible-qemu-protocol"
       "crates/crucible/crucible-qemu-shmem"
+      "crates/crucible/crucible-ram"
       "crates/crucible/crucible-session"
+      "crates/crucible/crucible-sqlite-heap"
       "crates/crucible/crucible-store"
       "crates/crucible/crucible-store-s3"
       "crates/crucible/crucible-test-support"
@@ -286,7 +291,7 @@ in {
       "//crates/crucible/crucible-qemu-plugin:package"
       "//crates/crucible/crucible-qemu-protocol:license_check"
       "//crates/crucible/crucible-qemu-shmem:license_check"
-      "//crates/crucible/crucible-store:package"
+      "//crates/crucible/crucible-store:crucible_store"
     ];
   };
 

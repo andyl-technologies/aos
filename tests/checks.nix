@@ -194,7 +194,10 @@ in rec {
   advisories = import ./advisory-gate {inherit pkgs;};
 
   # Lean models: proofs, the axiom audit, and executable conformance vectors.
-  formal = import ./formal {inherit pkgs;};
+  formal = import ./formal {
+    inherit pkgs;
+    crucibleConformance = build.bazel.crucible-formal-conformance;
+  };
 
   # Pure ability suites evaluate focused module fixed points. Full image
   # construction belongs to the build and qualification checks.
