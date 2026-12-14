@@ -109,50 +109,20 @@ in
     phases = [
       {
         name = "verify";
-        script = ''
-          verify_macho() {
-            executable=$1
-            expected_cpu=$2
-            header=$(llvm-objdump --macho --private-header "$executable")
-            if ! printf '%s\n' "$header" | grep -q "$expected_cpu"; then
-              echo "unexpected Mach-O architecture in $executable: expected $expected_cpu" >&2
-              printf '%s\n' "$header" >&2
-              exit 1
-            fi
-          }
-
-          test "$(cat ${x86.pkgs.go}/nix-support/aos-target-platform)" = x86_64-darwin
-          test "$(cat ${arm.pkgs.go}/nix-support/aos-target-platform)" = aarch64-darwin
-          verify_macho ${x86.pkgs.go}/bin/go X86_64
-          verify_macho ${x86.pkgs.go}/pkg/tool/darwin_amd64/compile X86_64
-          verify_macho ${arm.pkgs.go}/bin/go ARM64
-          verify_macho ${arm.pkgs.go}/pkg/tool/darwin_arm64/compile ARM64
-
-          test "$(cat ${x86.pkgs.rust}/nix-support/aos-target-platform)" = x86_64-darwin
-          test "$(cat ${arm.pkgs.rust}/nix-support/aos-target-platform)" = aarch64-darwin
-          test "$(cat ${x86.pkgs.rust.dev}/nix-support/aos-target-platform)" = x86_64-darwin
-          test "$(cat ${arm.pkgs.rust.dev}/nix-support/aos-target-platform)" = aarch64-darwin
-          verify_macho ${x86.pkgs.rust}/bin/rustc X86_64
-          verify_macho ${x86.pkgs.rust}/bin/cargo X86_64
-          verify_macho ${arm.pkgs.rust}/bin/rustc ARM64
-          verify_macho ${arm.pkgs.rust}/bin/cargo ARM64
-          test -n "$(find ${x86.pkgs.rust}/lib/rustlib/x86_64-apple-darwin/lib -name 'libstd-*.rlib' -print -quit)"
-          test -n "$(find ${arm.pkgs.rust}/lib/rustlib/aarch64-apple-darwin/lib -name 'libstd-*.rlib' -print -quit)"
-          test -n "$(find ${x86.pkgs.rust}/lib/rustlib/wasm32-unknown-unknown/lib -name 'libstd-*.rlib' -print -quit)"
-          test -n "$(find ${arm.pkgs.rust}/lib/rustlib/wasm32-unknown-unknown/lib -name 'libstd-*.rlib' -print -quit)"
-
-          test "$(cat ${x86Cargo}/nix-support/aos-target-platform)" = x86_64-darwin
-          test "$(cat ${armCargo}/nix-support/aos-target-platform)" = aarch64-darwin
-          test "$(cat ${x86Go}/nix-support/aos-target-platform)" = x86_64-darwin
-          test "$(cat ${armGo}/nix-support/aos-target-platform)" = aarch64-darwin
-          verify_macho ${x86Cargo}/bin/aos-darwin-rust-smoke X86_64
-          verify_macho ${armCargo}/bin/aos-darwin-rust-smoke ARM64
-          verify_macho ${x86Go}/bin/aos-darwin-go-smoke X86_64
-          verify_macho ${armGo}/bin/aos-darwin-go-smoke ARM64
-
-          mkdir -p "$out"
-          printf 'PASS\n' > "$out/result"
-        '';
+        script =
+          ''
+            x86_go="${x86.pkgs.go}"
+            arm_go="${arm.pkgs.go}"
+            x86_rust="${x86.pkgs.rust}"
+            arm_rust="${arm.pkgs.rust}"
+            x86_rust_dev="${x86.pkgs.rust.dev}"
+            arm_rust_dev="${arm.pkgs.rust.dev}"
+            x86_cargo_smoke="${x86Cargo}"
+            arm_cargo_smoke="${armCargo}"
+            x86_go_smoke="${x86Go}"
+            arm_go_smoke="${armGo}"
+          ''
+          + builtins.readFile ./_darwin-language-toolchains-verify.sh;
       }
     ];
     passthru.x86.go = x86Go;

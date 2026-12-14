@@ -155,41 +155,15 @@
       packageProbe = probeFixture;
     };
   };
-  declarativeProbeCheck = pkgs.runCommand "qualification-package-declarative-probe-check" {} ''
-    mkdir -p work/home work/tmp work/profile
-    export HOME=$PWD/work/home
-    export USER=aos-qualification
-    export TMPDIR=$PWD/work/tmp
-    export LC_ALL=C
-    buildPath=$PATH
-    export PATH=
-    export AOS_QUALIFICATION_PACKAGE=fixture
-    export AOS_QUALIFICATION_PLATFORM=x86_64-linux
-    export AOS_QUALIFICATION_PACKAGE_OUTPUTS='{"out":"/nix/store/00000000000000000000000000000000-fixture"}'
-    export AOS_QUALIFICATION_PACKAGE_CLOSURE='["/nix/store/00000000000000000000000000000000-fixture"]'
-    export AOS_QUALIFICATION_PACKAGE_PROFILE=$PWD/work/profile
-    export AOS_QUALIFICATION_PROBE_REPORT=$PWD/work/result.json
-    export AOS_QUALIFICATION_PROBE_WORK=$PWD/work
-    export AOS_QUALIFICATION_CC=${pkgs.cc}/bin/cc
-    export AOS_QUALIFICATION_PYTHON=${pkgs.python3}/bin/python3
-
-    ${declarativeProbe}
-    export PATH=$buildPath
-    ${pkgs.python3}/bin/python3 - "$AOS_QUALIFICATION_PROBE_REPORT" <<'PY'
-    import json
-    import pathlib
-    import sys
-
-    report = pathlib.Path(sys.argv[1]).read_bytes()
-    parsed = json.loads(report)
-    assert report == json.dumps(
-        parsed, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-    ).encode() + b"\n"
-    assert parsed["primary"]["observed"].startswith("step1=exit:0")
-    assert parsed["bad_input"]["observed"].startswith("step1=exit:7")
-    PY
-    ${pkgs.coreutils}/bin/cp "$AOS_QUALIFICATION_PROBE_REPORT" $out/result.json
-  '';
+  declarativeProbeCheck = pkgs.runCommand "qualification-package-declarative-probe-check" {} (
+    ''
+      cc_bin=${lib.escapeShellArg "${pkgs.cc}/bin/cc"}
+      python3_bin=${lib.escapeShellArg "${pkgs.python3}/bin/python3"}
+      cp_bin=${lib.escapeShellArg "${pkgs.coreutils}/bin/cp"}
+      declarative_probe=${lib.escapeShellArg "${declarativeProbe}"}
+    ''
+    + builtins.readFile ./_declarative-probe-check.sh
+  );
 
   executor = testing.mkQualificationExecutor {
     name = "qualification-executor-contract-fixture";

@@ -33,6 +33,7 @@
             INVENTORY
             mkdir -p modules
             cp ${./toolchain_boundaries.py} modules/toolchain_boundaries.py
+            cp ${./toolchain_boundaries_probes.py} modules/toolchain_boundaries_probes.py
             cp ${./toolchain_elf.py} modules/toolchain_elf.py
             ${pkgs.python3}/bin/python3 modules/toolchain_boundaries.py \
               inventory.json \
@@ -60,6 +61,7 @@
         script = ''
           mkdir -p modules "$out"
           cp ${./toolchain_boundaries.py} modules/toolchain_boundaries.py
+          cp ${./toolchain_boundaries_probes.py} modules/toolchain_boundaries_probes.py
           cp ${./toolchain_elf.py} modules/toolchain_elf.py
           cp ${./test_toolchain_elf.py} modules/test_toolchain_elf.py
           cp ${./test_toolchain_boundaries.py} modules/test_toolchain_boundaries.py

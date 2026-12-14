@@ -89,7 +89,7 @@ Hub's raw-path router locates the fixed `/v2/`, `/blobs/`, `/manifests/`,
 to this parser. Authorization compares the same bytes, without case folding or
 decoding.
 
-Protocol errors use the standard Distribution codes (`distribution.rs`), with
+Protocol errors use the standard Distribution codes (`crates/artifacts/aos-oci-types/src/distribution.rs`), with
 AOS detail in bounded message and detail fields.
 
 ## Hub data plane
