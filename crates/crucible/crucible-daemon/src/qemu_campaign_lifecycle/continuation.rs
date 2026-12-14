@@ -17,6 +17,7 @@ fn retain_failed_observation_checkpoint<L, D>(
     pending: &D::Pending,
     input: &CrucibleAttemptExecution,
     context: &AttemptExecutionContext,
+    native_retirement: &mut Option<crate::ProductionExactCheckpointRetirement>,
 ) -> Option<()>
 where
     L: QemuFreshAttemptLifecycleOwner,
@@ -59,6 +60,7 @@ where
         lifecycle.prepare_terminal_checkpoint(cause).ok()?;
     }
     let capture = lifecycle.capture_attempt_checkpoint(context).ok()?;
+    *native_retirement = Some(capture.native_retirement());
     let identity = FindingTerminalCheckpointIdentity {
         scenario: input.lineage().scenario(),
         scenario_artifact: input.lineage().scenario_content(),
@@ -95,6 +97,7 @@ fn schedule_selection_count(configuration: &Configuration) -> usize {
         .count()
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn retain_pre_failure_checkpoint(
     source: &dyn FindingExactRetentionSource,
     lifecycle: &mut (impl QemuFreshAttemptLifecycleOwner + ?Sized),
@@ -103,6 +106,7 @@ pub(super) fn retain_pre_failure_checkpoint(
     event_count: u64,
     input: &CrucibleAttemptExecution,
     context: &AttemptExecutionContext,
+    native_retirement: &mut Option<crate::ProductionExactCheckpointRetirement>,
 ) -> bool {
     if configuration.is_genesis()
         || lifecycle.terminal_verdict_for_stop().is_some()
@@ -114,6 +118,7 @@ pub(super) fn retain_pre_failure_checkpoint(
     let Ok(capture) = lifecycle.capture_attempt_checkpoint(context) else {
         return false;
     };
+    *native_retirement = Some(capture.native_retirement());
     let identity = FindingTerminalCheckpointIdentity {
         scenario: input.lineage().scenario(),
         scenario_artifact: input.lineage().scenario_content(),
@@ -134,6 +139,7 @@ fn retain_materialized_start_checkpoint<L>(
     materialization: &QemuFreshStartMaterialization,
     input: &CrucibleAttemptExecution,
     context: &AttemptExecutionContext,
+    native_retirement: &mut Option<crate::ProductionExactCheckpointRetirement>,
 ) -> Option<ConfigurationId>
 where
     L: QemuFreshAttemptLifecycleOwner,
@@ -154,6 +160,7 @@ where
         event_count,
         input,
         context,
+        native_retirement,
     ) {
         Some(ConfigurationId::from_hash(CampaignHash::from_bytes(
             configuration.id().bytes,
@@ -534,6 +541,7 @@ where
             .and_then(|materialization| {
                 replay_selected_origins(&mut lifecycle, input, context, materialization)
             });
+        let mut auxiliary_native_retirement = None;
         let driven = materialization.and_then(|materialization| {
             if matches!(
                 context.start_mode(),
@@ -594,35 +602,39 @@ where
                         &materialization,
                         input,
                         context,
+                        &mut auxiliary_native_retirement,
                     )
                 });
             if input.attempt().stop().accepts_next_choice() {
                 lifecycle.enable_signal_fault_campaign_promotion();
             }
-            let mut facade = QemuFreshAttemptLifecycle::new(&mut lifecycle);
-            if let Some(source) = self.terminal_exact_retention.as_ref()
-                && pre_failure_exact_retention_active(source.as_ref(), input, context)
-            {
-                let initial_captured_selections = if captured_pre_failure_configuration.is_some() {
-                    let start_configuration = materialization
-                        .restored_configuration
-                        .as_ref()
-                        .unwrap_or_else(|| input.start().configuration());
-                    schedule_selection_count(start_configuration)
-                } else {
-                    0
-                };
-                facade = facade.with_pre_failure_retention(
-                    source.as_ref(),
-                    input,
-                    context,
-                    initial_captured_selections,
-                );
-            }
-            let outcome = self
-                .driver
-                .drive(&mut facade, input, context, materialization)
-                .map_err(map_fresh_driver_failure)?;
+            let outcome = {
+                let mut facade = QemuFreshAttemptLifecycle::new(&mut lifecycle);
+                if let Some(source) = self.terminal_exact_retention.as_ref()
+                    && pre_failure_exact_retention_active(source.as_ref(), input, context)
+                {
+                    let initial_captured_selections =
+                        if captured_pre_failure_configuration.is_some() {
+                            let start_configuration = materialization
+                                .restored_configuration
+                                .as_ref()
+                                .unwrap_or_else(|| input.start().configuration());
+                            schedule_selection_count(start_configuration)
+                        } else {
+                            0
+                        };
+                    facade = facade.with_pre_failure_retention(
+                        source.as_ref(),
+                        input,
+                        context,
+                        initial_captured_selections,
+                        &mut auxiliary_native_retirement,
+                    );
+                }
+                self.driver
+                    .drive(&mut facade, input, context, materialization)
+                    .map_err(map_fresh_driver_failure)?
+            };
             match outcome {
                 QemuFreshDriveOutcome::Observation(pending) => {
                     Ok(QemuFreshRunnerResult::Observation(pending))
@@ -679,6 +691,7 @@ where
                 pending,
                 input,
                 context,
+                &mut auxiliary_native_retirement,
             );
         }
         let captured_trace = if matches!(&driven, Ok(QemuFreshRunnerResult::Observation(_))) {
@@ -697,6 +710,17 @@ where
                 cleanup.is_ok()
             ),
         );
+        if cleanup.is_ok()
+            && !matches!(&driven, Ok(QemuFreshRunnerResult::Checkpoint(_)))
+            && let Some(retirement) = auxiliary_native_retirement
+        {
+            // Auxiliary pre-failure and terminal captures are already durable
+            // in the campaign CAS (or discarded when optional retention fails).
+            // Retire the attempt-local native catalog once QEMU has shut down
+            // so later attempts on this worker slot neither accumulate stale
+            // closures nor re-authenticate them on startup.
+            let _ = crate::retire_production_exact_checkpoint_catalog(&retirement);
+        }
 
         let (pending, final_events) = match (driven, cleanup) {
             (Ok(pending), Ok(events)) => (pending, events),

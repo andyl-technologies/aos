@@ -85,8 +85,6 @@ use persist::*;
 pub use set_io::open_exact_checkpoint_closure;
 #[cfg(test)]
 pub(super) use set_io::prepare_exact_checkpoint_set;
-#[cfg(any(test, feature = "test-support"))]
-pub(super) use set_io::stage_checkpoint_artifact_chunks_with_boundary;
 #[cfg(test)]
 use set_io::stage_open_checkpoint_artifact_chunks_with_boundary;
 use set_io::{
@@ -95,8 +93,12 @@ use set_io::{
 };
 pub(super) use set_io::{
     load_exact_checkpoint_set, open_exact_checkpoint_closure_with_boundary,
-    prepare_exact_checkpoint_set_with_boundary,
+    prepare_exact_checkpoint_set_replacing_with_boundary,
     stage_open_checkpoint_artifact_chunks_with_sha256_and_boundary,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub(super) use set_io::{
+    prepare_exact_checkpoint_set_with_boundary, stage_checkpoint_artifact_chunks_with_boundary,
 };
 use wire_manifest::*;
 

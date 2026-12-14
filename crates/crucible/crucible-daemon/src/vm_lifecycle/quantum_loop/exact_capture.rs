@@ -8,6 +8,7 @@ impl ProductionVmLifecycleLoop {
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
         lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
+        replacing: Option<ContentHash>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, ExactCheckpointTransactionError> {
         self.require_published_host_continuation()?;
@@ -618,11 +619,12 @@ impl ProductionVmLifecycleLoop {
                 node_service_states,
                 repository_restore: None,
             };
-            let prepared = prepare_exact_checkpoint_set_with_boundary(
+            let prepared = prepare_exact_checkpoint_set_replacing_with_boundary(
                 &self.inputs.config.run_state_root,
                 self.inputs.scenario.id(),
                 resource_limits,
                 &mut checkpoint_set,
+                replacing,
                 boundary,
             )
             .map_err(|error| match error {

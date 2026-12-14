@@ -272,11 +272,19 @@ pub(super) fn enforce_persist_limits(
     objects: &ClosureObjects,
     checkpoint: &ProductionVmExactCheckpointSet,
     manifest_bytes: usize,
+    replacing: Option<ContentHash>,
 ) -> Result<(), SchedulerError> {
     let parent = closure_parent(run_state_root, scenario);
     let destination = parent.join(manifest.identity.to_hex());
     if !destination.exists() {
-        admit_new_checkpoint_publication(&parent, limits)?;
+        let replaces_existing = replacing
+            .filter(|previous| *previous != manifest.identity)
+            .is_some_and(|previous| parent.join(previous.to_hex()).exists());
+        if replaces_existing {
+            enforce_published_checkpoint_count(&parent, limits)?;
+        } else {
+            admit_new_checkpoint_publication(&parent, limits)?;
+        }
     }
 
     let mut identities = BTreeSet::new();
