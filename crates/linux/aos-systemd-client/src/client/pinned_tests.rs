@@ -130,8 +130,7 @@ async fn duplicate_job_path_completion_wakes_every_waiter() {
     let jobs = Arc::new(Mutex::new(PinnedJobRegistry::default()));
     let mut first = PinnedSubmission::begin(&jobs).unwrap();
     let mut second = PinnedSubmission::begin(&jobs).unwrap();
-    let PinnedRegistration::Pending(first_receiver) = first.register("/job/merged").unwrap()
-    else {
+    let PinnedRegistration::Pending(first_receiver) = first.register("/job/merged").unwrap() else {
         panic!("first call unexpectedly completed before a signal");
     };
     let PinnedRegistration::Pending(second_receiver) = second.register("/job/merged").unwrap()
@@ -155,8 +154,7 @@ async fn merged_early_completion_reaches_a_later_method_reply() {
     let jobs = Arc::new(Mutex::new(PinnedJobRegistry::default()));
     let mut first = PinnedSubmission::begin(&jobs).unwrap();
     let mut second = PinnedSubmission::begin(&jobs).unwrap();
-    let PinnedRegistration::Pending(first_receiver) = first.register("/job/merged").unwrap()
-    else {
+    let PinnedRegistration::Pending(first_receiver) = first.register("/job/merged").unwrap() else {
         panic!("first call unexpectedly completed before a signal");
     };
 

@@ -46,8 +46,7 @@ impl NativeFilesystem {
                     self.remove(previous_path, Some(&previous_claim))?;
                 }
                 self.remove(&input.path, Some(claim))?;
-            } else if claim.pending
-                && claim.previous_path.as_deref() == Some(input.path.as_path())
+            } else if claim.pending && claim.previous_path.as_deref() == Some(input.path.as_path())
             {
                 self.validate_path(&claim.path, claim.kind == "symlink-tree")?;
                 self.remove(&claim.path, Some(claim))?;
@@ -67,9 +66,10 @@ impl NativeFilesystem {
         } else {
             self.remove(&input.path, None)?;
         }
-        if claim_path.exists() {
-            fs::remove_file(claim_path)?;
-            File::open(&self.state_root)?.sync_all()?;
+        match fs::remove_file(claim_path) {
+            Ok(()) => File::open(&self.state_root)?.sync_all()?,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(json!({}))
     }

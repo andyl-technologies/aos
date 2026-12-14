@@ -8,10 +8,12 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Read as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, ensure};
 use aos_activation::activation::Action;
@@ -27,6 +29,11 @@ mod io;
 type Invocation = ProviderInvocation<Input>;
 
 const MAX_RECEIPT_BYTES: usize = 1024 * 1024;
+const MAX_ACCOUNT_LOOKUP_STDOUT_BYTES: usize = 127;
+const MAX_ACCOUNT_LOOKUP_STDERR_BYTES: usize = 64 * 1024;
+const ACCOUNT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(15);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const IO_CHUNK_BYTES: usize = 8 * 1024;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -408,36 +415,171 @@ fn account(database: &str, name: &str) -> Result<u32> {
         );
         sibling
     };
-    let mut child = Command::new(&executable)
-        .args([database, name])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("resolving configuration account through NSS")?;
-    let mut output = Vec::new();
-    child
-        .stdout
-        .take()
-        .context("account lookup output is absent")?
-        .take(128)
-        .read_to_end(&mut output)?;
-    if output.len() >= 128 {
-        let _ = child.kill();
-        let _ = child.wait();
-        anyhow::bail!("NSS account lookup response exceeds bound");
-    }
-    let status = child.wait()?;
+    let mut command = Command::new(&executable);
+    command.args([database, name]);
+    let output = match run_bounded_command(
+        &mut command,
+        ACCOUNT_LOOKUP_TIMEOUT,
+        MAX_ACCOUNT_LOOKUP_STDOUT_BYTES,
+        MAX_ACCOUNT_LOOKUP_STDERR_BYTES,
+    ) {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::FileTooLarge => {
+            anyhow::bail!("NSS account lookup response exceeds bound");
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::TimedOut => {
+            anyhow::bail!("NSS {database} account lookup timed out");
+        }
+        Err(error) => {
+            return Err(error).context("resolving configuration account through NSS");
+        }
+    };
     ensure!(
-        status.code() != Some(2),
+        output.status.code() != Some(2),
         "unknown {database} account {name}"
     );
-    ensure!(status.success(), "NSS {database} account lookup failed");
-    let record = std::str::from_utf8(&output)?.trim_end();
+    ensure!(
+        output.status.success(),
+        "NSS {database} account lookup failed"
+    );
+    let record = std::str::from_utf8(&output.stdout)?.trim_end();
     ensure!(
         !record.is_empty() && record.bytes().all(|byte| byte.is_ascii_digit()),
         "invalid NSS identity response"
     );
     Ok(record.parse()?)
+}
+
+enum WaitOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    Overflow,
+}
+
+fn run_bounded_command(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> std::io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| std::io::Error::other("account lookup stdout pipe was not created"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| std::io::Error::other("account lookup stderr pipe was not created"))?;
+
+    let overflow = AtomicBool::new(false);
+
+    let (wait_outcome, stdout_result, stderr_result) = thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(|| drain_pipe(stdout_pipe, max_stdout, &overflow, "stdout"));
+        let stderr_handle =
+            scope.spawn(|| drain_pipe(stderr_pipe, max_stderr, &overflow, "stderr"));
+
+        let wait_outcome = wait_with_timeout(&mut child, timeout, &overflow);
+
+        let stdout_result = stdout_handle
+            .join()
+            .map_err(|_| std::io::Error::other("account lookup stdout reader thread panicked"))
+            .and_then(|inner| inner);
+        let stderr_result = stderr_handle
+            .join()
+            .map_err(|_| std::io::Error::other("account lookup stderr reader thread panicked"))
+            .and_then(|inner| inner);
+
+        (wait_outcome, stdout_result, stderr_result)
+    });
+
+    let status = match wait_outcome? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("subprocess timed out after {} ms", timeout.as_millis()),
+            ));
+        }
+        WaitOutcome::Overflow => {
+            let _ = stdout_result?;
+            let _ = stderr_result?;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                "subprocess output exceeded byte limit",
+            ));
+        }
+    };
+
+    let stdout = stdout_result?;
+    let stderr = stderr_result?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn wait_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    overflow: &AtomicBool,
+) -> std::io::Result<WaitOutcome> {
+    let mut remaining = timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(WaitOutcome::Exited(status));
+        }
+        if overflow.load(Ordering::Acquire) {
+            kill_and_reap(child);
+            return Ok(WaitOutcome::Overflow);
+        }
+        if remaining.is_zero() {
+            kill_and_reap(child);
+            return Ok(WaitOutcome::TimedOut);
+        }
+        let step = POLL_INTERVAL.min(remaining);
+        thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain_pipe(
+    mut pipe: impl std::io::Read,
+    max_bytes: usize,
+    overflow: &AtomicBool,
+    stream_name: &'static str,
+) -> std::io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; IO_CHUNK_BYTES];
+    loop {
+        let read = match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let remaining = max_bytes.saturating_sub(buffer.len());
+        if read > remaining {
+            overflow.store(true, Ordering::Release);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::FileTooLarge,
+                format!("subprocess {stream_name} exceeded {max_bytes}-byte limit"),
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
 }
 
 #[cfg(test)]

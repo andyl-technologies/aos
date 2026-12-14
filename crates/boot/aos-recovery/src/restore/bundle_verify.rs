@@ -2,16 +2,16 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
-use std::fs;
 use std::path::Path;
 use std::process::Command;
 
 use aos_boot_identity::{BootSlot, parse_normal, parse_recovery, pe::read_uki_text};
+use aos_boot_media::{MediaError, Tools};
 
 use crate::trust;
 use crate::{HELPER_TIMEOUT, VERITY_TIMEOUT, run_bounded_helper};
 
-use super::{BUNDLE_DIR, Component, RestoreError, bounded_regular, sha256, stderr_reason};
+use super::{BUNDLE_DIR, Component, RestoreError, bounded_regular, stderr_reason};
 
 const MANIFEST: &str = "/run/aos-recovery/media/aos/recovery/recovery-bundle.json";
 const SIGNATURE: &str = "/run/aos-recovery/media/aos/recovery/recovery-bundle.json.sig";
@@ -167,19 +167,26 @@ pub(super) fn verify_component(id: &str, component: &Component) -> Result<(), Re
         "root-hash" | "recovery-entry-a" | "recovery-entry-b" => 4096,
         _ => return Err(RestoreError::Manifest(format!("unknown component {id}"))),
     };
+    if component.byte_size == 0 {
+        return Err(RestoreError::Component(format!("{id} is empty")));
+    }
     if component.byte_size > maximum {
         return Err(RestoreError::Component(format!(
             "{id} exceeds its {maximum}-byte bound"
         )));
     }
-    bounded_regular(&component.path, maximum)?;
-    if fs::metadata(&component.path)?.len() != component.byte_size {
-        return Err(RestoreError::Component(format!("{id} size mismatch")));
-    }
-    if sha256(&component.path)? != component.sha256 {
-        return Err(RestoreError::Component(format!("{id} digest mismatch")));
-    }
-    Ok(())
+    let tools = Tools::initrd();
+    aos_boot_media::digest::verify_file(
+        &tools,
+        &component.path,
+        component.byte_size,
+        &component.sha256,
+    )
+    .map_err(|error| match error {
+        MediaError::Io(io_err) => RestoreError::Io(io_err),
+        MediaError::Helper(reason) => RestoreError::Helper(reason),
+        other => RestoreError::Component(format!("{id}: {other}")),
+    })
 }
 
 pub(super) fn canonical_bundle_root_hash(
