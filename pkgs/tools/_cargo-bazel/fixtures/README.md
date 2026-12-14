@@ -1,6 +1,6 @@
 These test inputs are the unmodified outputs of rules_rust 0.71.2's
 `crate_universe/test_data/serialized_configs/BUILD.bazel`, licensed under
-Apache-2.0. The source archive is pinned in `../../_cargo-bazel.nix`.
+Apache-2.0. The source archive is pinned in `../../cargo-bazel.nix`.
 
 Generate them from that archive with AOS-built Bazel:
 

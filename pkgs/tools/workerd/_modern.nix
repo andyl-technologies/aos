@@ -12,6 +12,7 @@
   glibc,
   python3,
   rust,
+  cargo-bazel,
   llvm,
   binutils,
   nodejs,
@@ -78,6 +79,7 @@
     tcl
     python3
     rust
+    cargo-bazel
     llvm
     binutils
     nodejs
@@ -119,7 +121,7 @@
     test -x "${tcl}/bin/tclsh9.0"
     ln -s "${tcl}/bin/tclsh9.0" "$out/bin/tclsh"
   '';
-  cargoBazel = nativeCallPackage ./_cargo-bazel.nix {};
+  cargoBazel = cargo-bazel;
   rustRepository = nativeCallPackage ./_rust-repository.nix {};
   nodeRepository = nativeCallPackage ./_node-repository.nix {};
   esbuildRepository = nativeCallPackage ./_esbuild-repository.nix {};

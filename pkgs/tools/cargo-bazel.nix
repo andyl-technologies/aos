@@ -1,5 +1,6 @@
-##! Source-built dependency generator for workerd's rules_rust module.
+##! cargo-bazel — Cargo dependency generator for Bazel's rules_rust
 {
+  lib,
   mkCargoPackage,
   fetchurl,
   fetchCargoVendor,
@@ -9,39 +10,66 @@
   stdenv,
 }: let
   rulesVersion = "0.71.2";
+  version = "0.18.0";
+
   src = fetchurl {
     urls = ["https://github.com/bazelbuild/rules_rust/archive/refs/tags/${rulesVersion}.tar.gz"];
     hash = "078gjw7p4f4qbz5v3zjy6fzvzs0k5vr92i9kbvhjs5dzlck1r29k";
   };
+
   cargoVendorRaw = fetchCargoVendor {
     inherit src;
     sourceRoot = "rules_rust-${rulesVersion}/crate_universe";
-    name = "workerd-cargo-bazel-vendor";
+    name = "cargo-bazel-vendor";
     hash = "sha256-MPaL3S2xxtzk+7JbAk5xskeKvQ7d3w353HTWrG4XHio=";
   };
-  sourceOnlyCargoVendor = callPackage ../../build-support/_cargo-source-vendor.nix {};
+
+  sourceOnlyCargoVendor = callPackage ../build-support/_cargo-source-vendor.nix {};
 in
   mkCargoPackage {
-    pname = "workerd-cargo-bazel";
-    version = "0.18.0";
+    platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
+    pname = "cargo-bazel";
+    smokeTest = lib.qualification.singleCommandProbe {
+      primary = {
+        input = "The --version flag requesting the installed generator version.";
+        operation = "Invoke cargo-bazel with --version.";
+        expected = "cargo-bazel prints its exact version line and exits with status 0.";
+        argv = ["@out@/bin/cargo-bazel" "--version"];
+        stdout = "cargo-bazel ${version}\n";
+        stderr = "";
+      };
+      badInput = {
+        input = "An unsupported command-line flag.";
+        operation = "Invoke cargo-bazel with an unrecognized flag.";
+        expected = "cargo-bazel rejects the unsupported flag with status 2.";
+        argv = ["@out@/bin/cargo-bazel" "--aos-qualification-invalid"];
+        exitCode = 2;
+      };
+    };
+
+    # Keep module compatibility at this release until a broader policy is reviewed.
+    version = "=${version}";
+
     # Toolchain helper used to render Bazel crate graphs; keep cache-invariant.
     sharedBuildCache = false;
     inherit src;
     cargoRoot = "crate_universe";
     cargoDeps = sourceOnlyCargoVendor {
-      name = "workerd-cargo-bazel-source-only";
+      name = "cargo-bazel-source-only";
       vendor = cargoVendorRaw;
     };
     cargoFlags = "-p cargo-bazel";
     cargoTestFlags = "-p cargo-bazel --lib";
     doCheck = !stdenv.isCross;
+
     buildDeps = [buildPackages.python3];
     runtimeDeps = [bash];
+
     # Upstream normally supplies test runfiles through Bazel. Use the same
     # checked-in helper and fixtures when running its library tests with Cargo.
     preConfigure = ''
-      cp ${./fixtures/cargo-bazel/config.json} crate_universe/test_data/serialized_configs/config.json
-      cp ${./fixtures/cargo-bazel/splicing_manifest.json} crate_universe/test_data/serialized_configs/splicing_manifest.json
+      cp ${./_cargo-bazel/fixtures/config.json} crate_universe/test_data/serialized_configs/config.json
+      cp ${./_cargo-bazel/fixtures/splicing_manifest.json} crate_universe/test_data/serialized_configs/splicing_manifest.json
       ${buildPackages.python3}/bin/python3 <<'PY'
       from pathlib import Path
 
@@ -52,7 +80,7 @@ in
 
       lockfile = Path('crate_universe/Cargo.lock')
       text = lockfile.read_text()
-      marker = 'name = "cargo-bazel"\nversion = "0.18.0"\ndependencies = ['
+      marker = 'name = "cargo-bazel"\nversion = "${version}"\ndependencies = ['
       assert text.count(marker) == 1
       text = text.replace(marker, marker + '\n "runfiles",')
       text += '\n[[package]]\nname = "runfiles"\nversion = "0.2.0"\n'
@@ -107,12 +135,27 @@ in
       export TEST_TMPDIR="$NIX_BUILD_TOP/cargo-bazel-tests"
       mkdir -p "$TEST_TMPDIR"
     '';
+
     postInstall = ''
-      mkdir -p "$out/share/licenses/workerd-cargo-bazel"
-      cp ../LICENSE.txt "$out/share/licenses/workerd-cargo-bazel/"
+      mkdir -p "$out/share/licenses/cargo-bazel"
+      cp ../LICENSE.txt "$out/share/licenses/cargo-bazel/"
     '';
+
+    checks = {
+      testing,
+      self,
+      ...
+    }: {
+      tool = testing.mkToolCheck {
+        pname = "tool-cargo-bazel";
+        tool = self;
+        command = "cargo-bazel --version";
+        expectedOutput = "cargo-bazel ${version}";
+      };
+    };
+
     meta = {
-      description = "Cargo dependency generator for workerd's Bazel build";
+      description = "Cargo dependency generator for Bazel's rules_rust";
       homepage = "https://github.com/bazelbuild/rules_rust";
       license = "Apache-2.0";
       mainProgram = "cargo-bazel";
