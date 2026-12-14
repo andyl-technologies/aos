@@ -1,0 +1,373 @@
+//! Live REAPI v2 + Google ByteStream + Bazel Remote Asset v1 HTTP/2 gRPC server
+//! and pluggable [`ReapiUpstreamClient`] / [`SandboxDaemonActionRunner`].
+
+pub mod proto;
+pub mod runner;
+pub mod server;
+pub mod upstream;
+
+pub use runner::SandboxDaemonActionRunner;
+pub use server::{ReapiGrpcState, serve_reapi_grpc_connection, serve_reapi_grpc_socket};
+pub use upstream::{
+    H2UnixReapiClient, MemoryReapiUpstream, ReapiUpstreamClient, ReapiUpstreamError,
+    sha256_proto_digest,
+};
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::os::fd::OwnedFd;
+    use std::sync::Arc;
+
+    use aos_net_proxy::{
+        BoxFuture, FetchFdReply, FetchHashAlg, FetchMode, FetchProxyClient, FetchRequestContext,
+        ProxyError,
+    };
+    use base64::Engine as _;
+    use bytes::Bytes;
+    use http::Request;
+    use prost::Message as _;
+    use sha2::{Digest as _, Sha256};
+    use tokio::net::UnixStream;
+    use tokio::sync::RwLock;
+
+    use crate::reapi_exec::{
+        ActionExecutionRequest, ActionRunFuture, ActionRunner, ReapiActionResult,
+    };
+    use crate::scope::{BuildScope, SessionStoreEntry};
+
+    use super::proto::{
+        Action, ActionResult, Command, DIGEST_FUNCTION_SHA256, Directory, ExecuteRequest,
+        ExecuteResponse, FetchBlobRequest, FetchBlobResponse, FileNode, GRPC_FAILED_PRECONDITION,
+        GRPC_INVALID_ARGUMENT, GRPC_OK, Operation, OutputFile, Qualifier, decode_grpc_frames,
+        encode_grpc_frame,
+    };
+    use super::server::{ReapiGrpcState, serve_reapi_grpc_connection};
+    use super::upstream::{MemoryReapiUpstream, ReapiUpstreamClient, sha256_proto_digest};
+
+    struct EchoRunner;
+
+    impl ActionRunner for EchoRunner {
+        fn run<'a>(&'a self, req: ActionExecutionRequest) -> ActionRunFuture<'a> {
+            Box::pin(async move {
+                let mut outputs = BTreeMap::new();
+                outputs.insert("out.txt".to_string(), b"reapi-exec-ok".to_vec());
+                Ok(ReapiActionResult {
+                    exit_code: 0,
+                    stdout: b"ran".to_vec(),
+                    stderr: Vec::new(),
+                    output_files: outputs,
+                    output_domain: req.output_domain,
+                    cached: false,
+                })
+            })
+        }
+    }
+
+    struct StaticFetchClient(Vec<u8>);
+
+    impl FetchProxyClient for StaticFetchClient {
+        fn fetch_fd<'a>(
+            &'a self,
+            ctx: &'a FetchRequestContext,
+            _urls: &'a [String],
+            _hash_alg: FetchHashAlg,
+            _expected_digest: &'a str,
+            _mode: FetchMode,
+        ) -> BoxFuture<'a, Result<FetchFdReply, ProxyError>> {
+            let domain = ctx.disclosure_domain.clone();
+            let payload = self.0.clone();
+            Box::pin(async move {
+                let mut f = tempfile::tempfile().unwrap();
+                std::io::Write::write_all(&mut f, &payload).unwrap();
+                std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(0)).unwrap();
+                Ok(FetchFdReply {
+                    domain,
+                    size: payload.len() as u64,
+                    sha256: Sha256::digest(&payload).into(),
+                    sha512: sha2::Sha512::digest(&payload).into(),
+                    blake3: *blake3::hash(&payload).as_bytes(),
+                    fd: OwnedFd::from(f),
+                })
+            })
+        }
+    }
+
+    async fn h2_rpc<M: prost::Message>(
+        send_req: &mut h2::client::SendRequest<Bytes>,
+        path: &str,
+        msg: &M,
+    ) -> (i32, Vec<u8>) {
+        let req = Request::builder()
+            .method(http::Method::POST)
+            .uri(format!("http://localhost{path}"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .unwrap();
+        let (resp_fut, mut send_stream) = send_req.send_request(req, false).unwrap();
+        send_stream
+            .send_data(Bytes::from(encode_grpc_frame(msg)), true)
+            .unwrap();
+        let resp = resp_fut.await.unwrap();
+        let mut status = resp
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<i32>().ok());
+        let mut body = resp.into_body();
+        let mut raw = Vec::new();
+        while let Some(chunk) = body.data().await {
+            let c = chunk.unwrap();
+            let _ = body.flow_control().release_capacity(c.len());
+            raw.extend_from_slice(&c);
+        }
+        if let Ok(Some(tr)) = body.trailers().await
+            && let Some(st) = tr
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i32>().ok())
+        {
+            status = Some(st);
+        }
+        (status.unwrap_or(0), raw)
+    }
+
+    #[tokio::test]
+    async fn live_h2_grpc_execute_closure_verification_ac_and_remote_asset_fetch_blob() {
+        let mut scope = BuildScope::new(Some(10), "public", "ci-main").unwrap();
+        let verified_store_path = "/nix/store/11111111111111111111111111111111-gcc-14";
+        let verified_nar_hash = [0x42u8; 32];
+        scope
+            .insert_closure_entry(SessionStoreEntry {
+                store_path: verified_store_path.to_string(),
+                nar_hash_sha256: verified_nar_hash,
+                nar_size: 100,
+                references: Vec::new(),
+                deriver: None,
+                domain: "public".to_string(),
+                content_digest: [0x11u8; 32],
+                ca: None,
+            })
+            .unwrap();
+
+        let upstream = Arc::new(MemoryReapiUpstream::new());
+        let asset_bytes = b"bazel-remote-asset-blob-v1".to_vec();
+        let asset_sha256: [u8; 32] = Sha256::digest(&asset_bytes).into();
+        let asset_sri = format!(
+            "sha256-{}",
+            base64::engine::general_purpose::STANDARD.encode(asset_sha256)
+        );
+
+        let state = Arc::new(
+            ReapiGrpcState::new(
+                Arc::new(RwLock::new(scope)),
+                crate::DEFAULT_EPHEMERAL_BASE.to_string(),
+                Arc::new(EchoRunner),
+                upstream.clone(),
+            )
+            .with_fetch_proxy(Arc::new(StaticFetchClient(asset_bytes.clone()))),
+        );
+
+        let (client_sock, server_sock) = UnixStream::pair().unwrap();
+        tokio::spawn(async move {
+            let _ = serve_reapi_grpc_connection(server_sock, state).await;
+        });
+
+        let (mut send_req, conn) = h2::client::handshake(client_sock).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 1. RemoteAsset/FetchBlob WITHOUT checksum.sri MUST fail closed!
+        let (code, _) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            &FetchBlobRequest {
+                instance_name: String::new(),
+                uris: vec!["https://example.org/dep.tar.gz".to_string()],
+                qualifiers: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_INVALID_ARGUMENT);
+
+        // 2. RemoteAsset/FetchBlob WITH valid checksum.sri populates CAS and returns digest.
+        let (code, raw) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.asset.v1.Fetch/FetchBlob",
+            &FetchBlobRequest {
+                instance_name: String::new(),
+                uris: vec!["https://example.org/dep.tar.gz".to_string()],
+                qualifiers: vec![Qualifier {
+                    name: "checksum.sri".to_string(),
+                    value: asset_sri,
+                }],
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_OK);
+        let frames = decode_grpc_frames(&raw).unwrap();
+        let fb = FetchBlobResponse::decode(frames[0]).unwrap();
+        let blob_digest = fb.blob_digest.unwrap();
+        assert_eq!(blob_digest.hash, hex::encode(asset_sha256));
+        assert_eq!(
+            upstream
+                .get_blob("public", blob_digest)
+                .await
+                .unwrap()
+                .unwrap()
+                .as_ref(),
+            asset_bytes.as_slice()
+        );
+
+        // 3. Execution/Execute with VALID closure.json succeeds & uploads output to CAS + AC.
+        let good_closure = serde_json::to_vec(&serde_json::json!({
+            "entries": [{
+                "path": verified_store_path,
+                "narHash": format!("sha256:{}", hex::encode(verified_nar_hash))
+            }]
+        }))
+        .unwrap();
+        let closure_digest = sha256_proto_digest(&good_closure);
+        upstream
+            .put_blob("public", closure_digest.clone(), Bytes::from(good_closure))
+            .await
+            .unwrap();
+
+        let root_dir = Directory {
+            files: vec![FileNode {
+                name: "closure.json".to_string(),
+                digest: Some(closure_digest),
+                is_executable: false,
+            }],
+            directories: Vec::new(),
+            symlinks: Vec::new(),
+        };
+        let root_bytes = root_dir.encode_to_vec();
+        let root_digest = sha256_proto_digest(&root_bytes);
+        upstream
+            .put_blob("public", root_digest.clone(), Bytes::from(root_bytes))
+            .await
+            .unwrap();
+
+        let cmd_bytes = Command {
+            arguments: vec!["/bin/true".to_string()],
+            environment_variables: Vec::new(),
+            output_files: vec!["out.txt".to_string()],
+            output_directories: Vec::new(),
+            working_directory: String::new(),
+            output_paths: Vec::new(),
+        }
+        .encode_to_vec();
+        let cmd_digest = sha256_proto_digest(&cmd_bytes);
+        upstream
+            .put_blob("public", cmd_digest.clone(), Bytes::from(cmd_bytes))
+            .await
+            .unwrap();
+
+        let act_bytes = Action {
+            command_digest: Some(cmd_digest.clone()),
+            input_root_digest: Some(root_digest),
+            do_not_cache: false,
+        }
+        .encode_to_vec();
+        let act_digest = sha256_proto_digest(&act_bytes);
+        upstream
+            .put_blob("public", act_digest.clone(), Bytes::from(act_bytes))
+            .await
+            .unwrap();
+
+        let (code, raw) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            &ExecuteRequest {
+                instance_name: String::new(),
+                skip_cache_lookup: false,
+                action_digest: Some(act_digest.clone()),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_OK);
+        let frames = decode_grpc_frames(&raw).unwrap();
+        let op = Operation::decode(frames[0]).unwrap();
+        assert!(op.done);
+        assert!(op.error.is_none());
+        let exec_resp = ExecuteResponse::decode(op.response.unwrap().value.as_slice()).unwrap();
+        let ar = exec_resp.result.unwrap();
+        assert_eq!(ar.exit_code, 0);
+        assert_eq!(ar.output_files.len(), 1);
+        assert_eq!(ar.output_files[0].path, "out.txt");
+
+        // Canonical AC roundtrip preserves exact bytes (accache contract).
+        let raw_ac = upstream
+            .get_action_result_raw("public", act_digest)
+            .await
+            .unwrap()
+            .unwrap();
+        let decoded_ac = ActionResult::decode(raw_ac.as_slice()).unwrap();
+        assert_eq!(decoded_ac.encode_to_vec(), raw_ac);
+        let _: &OutputFile = &decoded_ac.output_files[0];
+
+        // 4. Execution/Execute with FORGED closure.json fails closed!
+        let forged_closure = serde_json::to_vec(&serde_json::json!({
+            "entries": [{
+                "path": verified_store_path,
+                "narHash": format!("sha256:{}", hex::encode([0x99u8; 32]))
+            }]
+        }))
+        .unwrap();
+        let f_digest = sha256_proto_digest(&forged_closure);
+        upstream
+            .put_blob("public", f_digest.clone(), Bytes::from(forged_closure))
+            .await
+            .unwrap();
+        let f_dir = Directory {
+            files: vec![FileNode {
+                name: "closure.json".to_string(),
+                digest: Some(f_digest),
+                is_executable: false,
+            }],
+            directories: Vec::new(),
+            symlinks: Vec::new(),
+        }
+        .encode_to_vec();
+        let f_dir_digest = sha256_proto_digest(&f_dir);
+        upstream
+            .put_blob("public", f_dir_digest.clone(), Bytes::from(f_dir))
+            .await
+            .unwrap();
+        let f_act = Action {
+            command_digest: Some(cmd_digest),
+            input_root_digest: Some(f_dir_digest),
+            do_not_cache: false,
+        }
+        .encode_to_vec();
+        let f_act_digest = sha256_proto_digest(&f_act);
+        upstream
+            .put_blob("public", f_act_digest.clone(), Bytes::from(f_act))
+            .await
+            .unwrap();
+
+        let (code, raw) = h2_rpc(
+            &mut send_req,
+            "/build.bazel.remote.execution.v2.Execution/Execute",
+            &ExecuteRequest {
+                instance_name: String::new(),
+                skip_cache_lookup: true,
+                action_digest: Some(f_act_digest),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+        )
+        .await;
+        assert_eq!(code, GRPC_OK);
+        let frames = decode_grpc_frames(&raw).unwrap();
+        let op = Operation::decode(frames[0]).unwrap();
+        assert!(op.done);
+        assert_eq!(op.error.unwrap().code, GRPC_FAILED_PRECONDITION);
+    }
+}

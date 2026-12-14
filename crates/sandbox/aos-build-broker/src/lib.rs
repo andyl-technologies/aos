@@ -68,6 +68,7 @@ pub mod drv;
 pub mod nix_wire;
 pub mod promote;
 pub mod reapi_exec;
+pub mod reapi_grpc;
 pub mod sandbox_exec;
 pub mod scope;
 

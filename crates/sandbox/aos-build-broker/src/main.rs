@@ -65,9 +65,15 @@ struct Cli {
     #[arg(long)]
     closure_manifest: Option<PathBuf>,
 
-    /// Optional Unix domain socket path for the local Terrane REAPI v2 sidecar.
+    /// Optional Unix domain socket path for the local Terrane REAPI v2 sidecar
+    /// (upstream CAS / ActionCache).
     #[arg(long)]
     reapi_socket: Option<PathBuf>,
+
+    /// Listening Unix domain socket path where this broker serves REAPI v2 +
+    /// ByteStream + RemoteAsset HTTP/2 gRPC (`--mode reapi|both`).
+    #[arg(long)]
+    reapi_listen_socket: Option<PathBuf>,
 
     /// Optional `aos-sandboxd` Unix socket path enabling real ephemeral child
     /// sandbox execution on derivation misses.
@@ -179,65 +185,174 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
     };
 
     let scope = load_scope_from_config(&cfg)?;
+    let max_builds = usize::try_from(scope.max_active_builds.max(1)).unwrap_or(1);
+    let shared_scope = Arc::new(tokio::sync::RwLock::new(scope));
 
-    if let Some(parent) = cfg.socket_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent)?;
-    }
-    if cfg.socket_path.exists() {
-        std::fs::remove_file(&cfg.socket_path)?;
-    }
-
-    let listener = UnixListener::bind(&cfg.socket_path)?;
     let publisher = Arc::new(HostBrokerStorePublisher::new(
         cfg.broker_store_dir
             .clone()
             .unwrap_or_else(default_broker_store_dir),
         cfg.parent_store_stage.clone(),
     ));
-    let executor: Arc<dyn BuildExecutor> = match &cfg.daemon_socket {
-        Some(sock) => Arc::new(SandboxDaemonBuildExecutor::new(
-            sock.clone(),
+    let transport: Option<Arc<dyn aos_build_broker::sandbox_exec::SandboxDaemonTransport>> =
+        cfg.daemon_socket.as_ref().map(|sock| {
+            Arc::new(aos_build_broker::sandbox_exec::UnixSandboxDaemonTransport::new(sock.clone()))
+                as Arc<dyn aos_build_broker::sandbox_exec::SandboxDaemonTransport>
+        });
+    let executor: Arc<dyn BuildExecutor> = match &transport {
+        Some(t) => Arc::new(SandboxDaemonBuildExecutor::with_transport(
+            Arc::clone(t),
             Arc::clone(&publisher),
         )),
         None => Arc::new(RejectingBuildExecutor),
     };
-    let mut worker_state = NixWorkerState::new(scope, cfg.base_image.clone(), executor)
+    let fetch_proxy: Option<Arc<dyn aos_net_proxy::FetchProxyClient>> =
+        cfg.fetch_proxy_socket.as_ref().map(|fetch_sock| {
+            Arc::new(aos_net_proxy::UnixFetchProxyClient::new(fetch_sock.clone()))
+                as Arc<dyn aos_net_proxy::FetchProxyClient>
+        });
+
+    let serve_nix = matches!(cfg.mode, BrokerMode::Nix | BrokerMode::Both);
+    let serve_reapi = matches!(cfg.mode, BrokerMode::Reapi | BrokerMode::Both)
+        && (cli.reapi_listen_socket.is_some() || cfg.mode == BrokerMode::Reapi);
+    let reapi_listen_path = cli
+        .reapi_listen_socket
+        .unwrap_or_else(|| cfg.socket_path.clone());
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_task = tokio::spawn(async move {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        match sigterm.as_mut() {
+            Some(s) => {
+                tokio::select! {
+                    _ = tokio::signal::ctrl_c() => {}
+                    _ = s.recv() => {}
+                }
+            }
+            None => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mut nix_task = None;
+    if serve_nix {
+        if let Some(parent) = cfg.socket_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if cfg.socket_path.exists() {
+            std::fs::remove_file(&cfg.socket_path)?;
+        }
+        let listener = UnixListener::bind(&cfg.socket_path)?;
+        let mut worker_state = NixWorkerState::new_shared(
+            Arc::clone(&shared_scope),
+            max_builds,
+            cfg.base_image.clone(),
+            executor,
+        )
         .with_parent_network(
             aos_sandbox_core::net_proxy::offline_network(),
             cfg.network_policy_path.clone(),
             cli.allow_tainted_explicit_cidr,
         );
-    if let Some(fetch_sock) = &cfg.fetch_proxy_socket {
-        worker_state = worker_state.with_fetch_proxy(Arc::new(
-            aos_net_proxy::UnixFetchProxyClient::new(fetch_sock.clone()),
-        ));
+        if let Some(fp) = &fetch_proxy {
+            worker_state = worker_state.with_fetch_proxy(Arc::clone(fp));
+        }
+        if cfg.daemon_socket.is_some() || cfg.parent_store_stage.is_some() {
+            worker_state = worker_state.with_publisher(publisher);
+        }
+        let state = Arc::new(worker_state);
+        let rx = shutdown_rx.clone();
+        nix_task = Some(tokio::spawn(async move {
+            serve_nix_worker_socket(listener, state, rx).await
+        }));
     }
-    if cfg.daemon_socket.is_some() || cfg.parent_store_stage.is_some() {
-        worker_state = worker_state.with_publisher(publisher);
+
+    let mut reapi_task = None;
+    if serve_reapi {
+        if let Some(parent) = reapi_listen_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        if reapi_listen_path.exists() {
+            std::fs::remove_file(&reapi_listen_path)?;
+        }
+        let reapi_listener = UnixListener::bind(&reapi_listen_path)?;
+        let upstream: Arc<dyn aos_build_broker::reapi_grpc::ReapiUpstreamClient> =
+            match &cfg.reapi_socket {
+                Some(sock) => Arc::new(aos_build_broker::reapi_grpc::H2UnixReapiClient::new(
+                    sock.clone(),
+                )),
+                None => Arc::new(aos_build_broker::reapi_grpc::MemoryReapiUpstream::new()),
+            };
+        let runner: Arc<dyn aos_build_broker::reapi_exec::ActionRunner> = match transport {
+            Some(t) => Arc::new(aos_build_broker::reapi_grpc::SandboxDaemonActionRunner::new(t)),
+            None => Arc::new(RejectingActionRunner),
+        };
+        let mut reapi_state = aos_build_broker::reapi_grpc::ReapiGrpcState::new(
+            Arc::clone(&shared_scope),
+            cfg.base_image.clone(),
+            runner,
+            upstream,
+        )
+        .with_parent_network(
+            aos_sandbox_core::net_proxy::offline_network(),
+            cfg.network_policy_path.clone(),
+        );
+        if let Some(fp) = &fetch_proxy {
+            reapi_state = reapi_state.with_fetch_proxy(Arc::clone(fp));
+        }
+        let st = Arc::new(reapi_state);
+        let rx = shutdown_rx.clone();
+        reapi_task = Some(tokio::spawn(async move {
+            aos_build_broker::reapi_grpc::serve_reapi_grpc_socket(reapi_listener, st, rx).await
+        }));
     }
-    let state = Arc::new(worker_state);
 
     tracing::info!(
         socket = %cfg.socket_path.display(),
+        reapi_listen = %reapi_listen_path.display(),
         mode = cfg.mode.as_str(),
         domain = %cfg.domain,
         parent_sandbox_id = ?cfg.parent_sandbox_id,
         "aos-build-broker listening"
     );
 
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let signal_task = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        let _ = shutdown_tx.send(true);
-    });
-
-    let result = serve_nix_worker_socket(listener, state, shutdown_rx).await;
+    if let Some(t) = nix_task {
+        t.await
+            .map_err(|e| BrokerError::Config(format!("nix worker task panicked: {e}")))??;
+        let _ = std::fs::remove_file(&cfg.socket_path);
+    }
+    if let Some(t) = reapi_task {
+        t.await
+            .map_err(|e| BrokerError::Config(format!("reapi grpc task panicked: {e}")))??;
+        let _ = std::fs::remove_file(&reapi_listen_path);
+    }
     signal_task.abort();
-    let _ = std::fs::remove_file(&cfg.socket_path);
-    result?;
     Ok(())
+}
+
+struct RejectingActionRunner;
+
+impl aos_build_broker::reapi_exec::ActionRunner for RejectingActionRunner {
+    fn run<'a>(
+        &'a self,
+        req: aos_build_broker::reapi_exec::ActionExecutionRequest,
+    ) -> aos_build_broker::reapi_exec::ActionRunFuture<'a> {
+        Box::pin(async move {
+            Err(aos_build_broker::reapi_exec::ReapiExecError::Runner(
+                format!(
+                    "no --daemon-socket configured for REAPI action {}",
+                    String::from_utf8_lossy(&req.action.action_digest.hash)
+                ),
+            ))
+        })
+    }
 }
 
 #[tokio::main]

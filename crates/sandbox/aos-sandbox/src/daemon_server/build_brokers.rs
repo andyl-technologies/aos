@@ -21,6 +21,7 @@ use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::layout::{Runtime, STATE_ROOT, daemon_socket, run_dir};
 use aos_sandbox_core::spec::parse_terrane_base;
 use serde_json::json;
+use sha2::{Digest as _, Sha256};
 
 use crate::state::LoadedSandbox;
 
@@ -29,6 +30,7 @@ use super::DaemonConfig;
 struct BrokerEntry {
     child: Child,
     socket_path: PathBuf,
+    reapi_socket_path: PathBuf,
     manifest_path: PathBuf,
     network_policy_path: PathBuf,
 }
@@ -56,11 +58,111 @@ fn resolve_broker_bin(config: &DaemonConfig) -> Option<PathBuf> {
     None
 }
 
+/// Computes or loads the cached canonical NAR SHA-256 hex digest for a read-only
+/// store entry so `broker-closure.json` carries real verifiable digests (never
+/// `"000...0"`) without re-hashing unchanged `/nix/store` paths on every start.
+fn compute_or_load_nar_sha256_hex(store_stage: &Path, name: &str) -> Option<String> {
+    let cache_dir = PathBuf::from(STATE_ROOT).join(".nar-hashes");
+    let cache_file = cache_dir.join(name);
+    if let Ok(cached) = fs::read_to_string(&cache_file) {
+        let trimmed = cached.trim();
+        if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Some(trimmed.to_string());
+        }
+    }
+
+    let entry_path = store_stage.join(name);
+    let mut hasher = Sha256::new();
+    hash_nar_path(&entry_path, &mut hasher).ok()?;
+    let hex_digest = hex::encode(hasher.finalize());
+
+    let _ = fs::create_dir_all(&cache_dir);
+    let tmp = cache_dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    if fs::write(&tmp, format!("{hex_digest}\n")).is_ok() {
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o644));
+        let _ = fs::rename(&tmp, &cache_file);
+    }
+    Some(hex_digest)
+}
+
+fn hash_nar_str(h: &mut Sha256, bytes: &[u8]) {
+    let len = bytes.len() as u64;
+    h.update(len.to_le_bytes());
+    h.update(bytes);
+    let pad = (8 - (bytes.len() % 8)) % 8;
+    if pad > 0 {
+        h.update(&[0u8; 8][..pad]);
+    }
+}
+
+fn hash_nar_path(path: &Path, h: &mut Sha256) -> std::io::Result<()> {
+    hash_nar_str(h, b"nix-archive-1");
+    hash_nar_node(path, h)
+}
+
+fn hash_nar_node(path: &Path, h: &mut Sha256) -> std::io::Result<()> {
+    use std::io::Read as _;
+    use std::os::unix::ffi::OsStrExt as _;
+    use std::os::unix::fs::MetadataExt as _;
+
+    let meta = fs::symlink_metadata(path)?;
+    hash_nar_str(h, b"(");
+    hash_nar_str(h, b"type");
+    if meta.file_type().is_symlink() {
+        hash_nar_str(h, b"symlink");
+        hash_nar_str(h, b"target");
+        let target = fs::read_link(path)?;
+        hash_nar_str(h, target.as_os_str().as_bytes());
+    } else if meta.is_file() {
+        hash_nar_str(h, b"regular");
+        if (meta.mode() & 0o111) != 0 {
+            hash_nar_str(h, b"executable");
+            hash_nar_str(h, b"");
+        }
+        hash_nar_str(h, b"contents");
+        let len = meta.len();
+        h.update(len.to_le_bytes());
+        let mut f = fs::File::open(path)?;
+        let mut buf = [0u8; 32 * 1024];
+        let mut remaining = len;
+        while remaining > 0 {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            let take = (n as u64).min(remaining) as usize;
+            h.update(&buf[..take]);
+            remaining -= take as u64;
+        }
+        let pad = (8 - (len % 8)) % 8;
+        if pad > 0 {
+            h.update(&[0u8; 8][..pad as usize]);
+        }
+    } else if meta.is_dir() {
+        hash_nar_str(h, b"directory");
+        let mut children: Vec<(Vec<u8>, PathBuf)> = fs::read_dir(path)?
+            .filter_map(Result::ok)
+            .map(|e| (e.file_name().as_bytes().to_vec(), e.path()))
+            .collect();
+        children.sort_by(|a, b| a.0.cmp(&b.0));
+        for (name_bytes, child_path) in children {
+            hash_nar_str(h, b"entry");
+            hash_nar_str(h, b"(");
+            hash_nar_str(h, b"name");
+            hash_nar_str(h, &name_bytes);
+            hash_nar_str(h, b"node");
+            hash_nar_node(&child_path, h)?;
+            hash_nar_str(h, b")");
+        }
+    }
+    hash_nar_str(h, b")");
+    Ok(())
+}
+
 fn write_closure_manifest(id: u64, init_path: &str) -> Result<PathBuf, String> {
     let store_stage = PathBuf::from(Runtime::Store.path(id));
     let init_name = Path::new(init_path).file_name();
     let mut entries = Vec::new();
-    let zero_hash = "0".repeat(64);
 
     if let Ok(read_dir) = fs::read_dir(&store_stage) {
         let mut names: Vec<String> = read_dir
@@ -80,10 +182,12 @@ fn write_closure_manifest(id: u64, init_path: &str) -> Result<PathBuf, String> {
         names.sort();
         names.dedup();
         for name in names {
-            entries.push(json!({
-                "path": format!("/nix/store/{name}"),
-                "narHash": zero_hash,
-            }));
+            if let Some(nar_hash) = compute_or_load_nar_sha256_hex(&store_stage, &name) {
+                entries.push(json!({
+                    "path": format!("/nix/store/{name}"),
+                    "narHash": format!("sha256:{nar_hash}"),
+                }));
+            }
         }
     }
 
@@ -140,11 +244,15 @@ pub(crate) fn start_build_broker(
     let manifest_path = write_closure_manifest(id, &policy.init)?;
     let network_policy_path = update_broker_network_policy(sbx)?;
     let socket_path = PathBuf::from(Runtime::BuildSocket.path(id));
+    let reapi_socket_path = PathBuf::from(Runtime::ReapiSocket.path(id));
     if let Some(parent) = socket_path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create dir for build.sock: {e}"))?;
     }
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
+    }
+    if reapi_socket_path.exists() {
+        let _ = fs::remove_file(&reapi_socket_path);
     }
 
     let domain =
@@ -156,8 +264,10 @@ pub(crate) fn start_build_broker(
     cmd.args([
         "--socket",
         &socket_path.to_string_lossy(),
+        "--reapi-listen-socket",
+        &reapi_socket_path.to_string_lossy(),
         "--mode",
-        "nix",
+        "both",
         "--domain",
         &domain,
         "--sandbox-id",
@@ -191,14 +301,16 @@ pub(crate) fn start_build_broker(
 
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if socket_path.exists() {
+        if socket_path.exists() && reapi_socket_path.exists() {
             let _ = fs::set_permissions(&socket_path, fs::Permissions::from_mode(0o666));
+            let _ = fs::set_permissions(&reapi_socket_path, fs::Permissions::from_mode(0o666));
             if let Ok(mut map) = registry().lock() {
                 map.insert(
                     id,
                     BrokerEntry {
                         child,
                         socket_path,
+                        reapi_socket_path,
                         manifest_path,
                         network_policy_path,
                     },
@@ -217,13 +329,15 @@ pub(crate) fn start_build_broker(
     let _ = child.kill();
     let _ = child.wait();
     Err(format!(
-        "timed out waiting for aos-build-broker socket {}",
-        socket_path.display()
+        "timed out waiting for aos-build-broker sockets {} and {}",
+        socket_path.display(),
+        reapi_socket_path.display()
     ))
 }
 
 /// Stops any active per-sandbox `aos-build-broker` process for `id` and cleans
-/// up `/run/aos-sandbox/<id>/build.sock`, `broker-closure.json`, and `broker-network.json`.
+/// up `/run/aos-sandbox/<id>/build.sock`, `reapi.sock`, `broker-closure.json`,
+/// and `broker-network.json`.
 pub(crate) fn stop_build_broker(id: u64) {
     if let Ok(mut map) = registry().lock()
         && let Some(mut entry) = map.remove(&id)
@@ -231,6 +345,7 @@ pub(crate) fn stop_build_broker(id: u64) {
         let _ = entry.child.kill();
         let _ = entry.child.wait();
         let _ = fs::remove_file(&entry.socket_path);
+        let _ = fs::remove_file(&entry.reapi_socket_path);
         let _ = fs::remove_file(&entry.manifest_path);
         let _ = fs::remove_file(&entry.network_policy_path);
         return;
@@ -238,6 +353,10 @@ pub(crate) fn stop_build_broker(id: u64) {
     let sock = PathBuf::from(Runtime::BuildSocket.path(id));
     if sock.exists() {
         let _ = fs::remove_file(sock);
+    }
+    let reapi_sock = PathBuf::from(Runtime::ReapiSocket.path(id));
+    if reapi_sock.exists() {
+        let _ = fs::remove_file(reapi_sock);
     }
     let manifest = PathBuf::from(run_dir(id)).join("broker-closure.json");
     if manifest.exists() {
