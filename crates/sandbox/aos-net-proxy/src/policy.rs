@@ -80,7 +80,11 @@ impl MirrorEndpoint {
 
 /// Host-level egress mode configured on the shared `aos-net-proxy`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "kebab-case")]
+#[serde(
+    tag = "mode",
+    rename_all = "kebab-case",
+    rename_all_fields = "camelCase"
+)]
 pub enum FetchEgressMode {
     /// Zero network egress: satisfy fetches strictly from the domain-scoped CAS.
     CacheOnly,

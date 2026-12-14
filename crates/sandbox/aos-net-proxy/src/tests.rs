@@ -324,6 +324,22 @@ fn cgroup_and_sni_parsers_handle_valid_and_malformed_inputs() {
 
 #[test]
 fn digest_parsers_support_hex_sri_and_nix_base32() {
+    let cfg: crate::NetProxyDaemonConfig = serde_json::from_value(json!({
+        "listenTcp": "10.200.0.1:3128",
+        "egress": {
+            "mode": "attenuated-network",
+            "allowHttp": true,
+            "allowIpv6": true,
+            "allowTaintedExplicitCidr": true,
+            "mirrors": [{"baseUrl": "https://mirror.example/cas", "allowPrivateIp": true}]
+        }
+    }))
+    .unwrap();
+    assert!(cfg.egress.allow_http());
+    assert!(cfg.egress.allow_ipv6());
+    assert_eq!(cfg.egress.mirrors().len(), 1);
+    assert!(cfg.egress.mirrors()[0].allow_private_ip);
+
     let payload = b"hello aos net proxy";
     let sha256: [u8; 32] = Sha256::digest(payload).into();
     let hex_str = hex::encode(sha256);
