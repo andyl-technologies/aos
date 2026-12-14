@@ -1604,6 +1604,53 @@ pub fn try_acquire_cache_lease_delegated(
     Ok(Some(lease_id))
 }
 
+/// Extends an existing `terrane-cached` lease (`ExtendLease`) with additional
+/// content/sealed-file digests, paginating across `LEASE_BATCH_KEYS` batches.
+///
+/// Must be called **before** updating a following-mode `terrane-fuse`
+/// `.trnindex` and sending `SIGHUP`, so the running `terrane-fuse` process
+/// (which continues to use its startup `--lease` ID) already has every new
+/// file pinned when the `MOVE_MOUNT_BENEATH` generation opens files.
+///
+/// # Errors
+/// Returns an error string if `cache.sock` cannot be reached or `terrane-cached`
+/// returns a protocol error.
+pub fn extend_cache_lease(ipc_dir: &Path, lease_id: u64, keys: &[Digest]) -> Result<u64, String> {
+    if keys.is_empty() {
+        return Ok(0);
+    }
+    let cache_sock = ipc_dir.join("cache.sock");
+    let stream = UnixStream::connect(&cache_sock)
+        .map_err(|e| format!("connect {}: {e}", cache_sock.display()))?;
+    let mut last_count = 0u64;
+    for batch in keys.chunks(LEASE_BATCH_KEYS) {
+        let ext_req = CacheRequest::ExtendLease {
+            lease_id,
+            keys: batch.to_vec(),
+        };
+        send_cache_request(stream.as_fd(), &ext_req)
+            .map_err(|e| format!("send ExtendLease to terrane-cached: {e}"))?;
+        let (ext_resp, _) = recv_cache_response(stream.as_fd())
+            .map_err(|e| format!("recv ExtendLease from terrane-cached: {e}"))?;
+        match ext_resp {
+            CacheResponse::LeaseExtended { key_count, .. } => {
+                last_count = key_count;
+            }
+            CacheResponse::Error { code, message } => {
+                return Err(format!(
+                    "terrane-cached ExtendLease error ({code:?}): {message}"
+                ));
+            }
+            other => {
+                return Err(format!(
+                    "unexpected terrane-cached ExtendLease reply: {other:?}"
+                ));
+            }
+        }
+    }
+    Ok(last_count)
+}
+
 /// Releases a previously acquired `terrane-cached` lease (`ReleaseLease`),
 /// starting its configured grace period before S3-FIFO may evict its keys.
 pub fn release_cache_lease(ipc_dir: &Path, lease_id: u64) {

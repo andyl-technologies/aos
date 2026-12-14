@@ -12,27 +12,33 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::CString;
 use std::fs::{self, File};
+use std::future::Future;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, chown};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use aos_sandbox_core::init_proto::{DEFAULT_LIMIT, Reply, exit_status};
 use aos_sandbox_core::layout::{Item, STATE_ROOT};
 use aos_sandbox_core::spec::valid_store_path;
 use aos_sandbox_core::wire::MAX_FRAME;
+use bytes::Bytes;
 use serde_json::{Value, json};
+use sha2::{Digest as _, Sha256};
 
 use crate::nix_wire::{
     BuildExecuteFuture, BuildExecutionOutcome, BuildExecutionRequest, BuildExecutor, BuildStatus,
     NixWireError, StorePublisher,
 };
-use crate::promote::{DEFAULT_MAX_PROMOTE_BYTES, PromoteRequest, promote_output};
+use crate::promote::{DEFAULT_MAX_PROMOTE_BYTES, PromoteRequest, PromotedOutput, promote_output};
+use crate::reapi_grpc::upstream::{ReapiUpstreamClient, sha256_proto_digest};
 use crate::scope::SessionStoreEntry;
 
 static WORKER_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -260,6 +266,158 @@ impl SandboxDaemonTransport for UnixSandboxDaemonTransport {
     }
 }
 
+/// Boxed `Send` future returned by [`TerraneCatalogPublisher`].
+pub type CatalogPublishFuture<'a> = Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>>;
+
+/// Pluggable, mockable host-side Terrane provenance publisher for verified
+/// [`PromotedOutput`]s emitted by [`SandboxDaemonBuildExecutor`].
+///
+/// Implementations persist canonical [`terrane_catalog::wal::WalEntry`] records
+/// and verified NAR blobs into Terrane's domain-partitioned WAL / REAPI CAS
+/// without requiring any guest credentials or host `nix-daemon`.
+pub trait TerraneCatalogPublisher: Send + Sync {
+    /// Publishes a host-verified [`PromotedOutput`] into its disclosure domain.
+    fn publish_promoted<'a>(&'a self, promoted: &'a PromotedOutput) -> CatalogPublishFuture<'a>;
+}
+
+/// No-op [`TerraneCatalogPublisher`] used when neither a Terrane WAL directory
+/// nor a `terraned` REAPI CAS upstream is configured.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopCatalogPublisher;
+
+impl TerraneCatalogPublisher for NoopCatalogPublisher {
+    fn publish_promoted<'a>(&'a self, _promoted: &'a PromotedOutput) -> CatalogPublishFuture<'a> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// Production [`TerraneCatalogPublisher`] that atomically writes canonical
+/// domain-partitioned CBOR [`terrane_catalog::wal::WalEntry`] provenance
+/// records and canonical NAR blobs to disk and/or uploads the verified NAR
+/// payload and Nix binding index to `terraned`'s domain-partitioned REAPI v2
+/// CAS + ActionCache.
+#[derive(Clone)]
+pub struct TerraneWalCatalogPublisher {
+    /// Optional host directory receiving domain-partitioned `.wal.cbor` + `.nar` files.
+    pub wal_dir: Option<PathBuf>,
+    /// Optional upstream `terraned` REAPI v2 client receiving verified NAR blobs.
+    pub reapi: Option<Arc<dyn ReapiUpstreamClient>>,
+}
+
+impl TerraneWalCatalogPublisher {
+    /// Creates a new publisher with optional local WAL directory and optional
+    /// `terraned` REAPI v2 upstream.
+    #[must_use]
+    pub fn new(wal_dir: Option<PathBuf>, reapi: Option<Arc<dyn ReapiUpstreamClient>>) -> Self {
+        Self { wal_dir, reapi }
+    }
+
+    fn domain_slug(domain: &str) -> String {
+        if domain == "public" {
+            "public".to_string()
+        } else {
+            domain.replace(['/', ':'], "-")
+        }
+    }
+}
+
+impl TerraneCatalogPublisher for TerraneWalCatalogPublisher {
+    fn publish_promoted<'a>(&'a self, promoted: &'a PromotedOutput) -> CatalogPublishFuture<'a> {
+        Box::pin(async move {
+            let wal_bytes = terrane_cbor::encode(&promoted.wal_entry.to_cbor())
+                .map_err(|e| format!("encode Terrane WalEntry CBOR: {e}"))?;
+
+            if let Some(root) = &self.wal_dir {
+                let dom_dir = root.join(Self::domain_slug(&promoted.domain));
+                fs::create_dir_all(&dom_dir)
+                    .map_err(|e| format!("mkdir WAL dir {}: {e}", dom_dir.display()))?;
+                let _ = fs::set_permissions(&dom_dir, fs::Permissions::from_mode(0o750));
+
+                let store_hash = String::from_utf8_lossy(&promoted.nix_binding.store_path.hash);
+                let variant_hex = hex::encode(promoted.nix_binding.variant.variant_id.as_bytes());
+
+                let nar_path = dom_dir.join(format!("{store_hash}.nar"));
+                if fs::symlink_metadata(&nar_path).is_err() {
+                    let tmp_nar =
+                        dom_dir.join(format!(".{store_hash}.{}.nar.tmp", std::process::id()));
+                    fs::write(&tmp_nar, &promoted.nar_bytes)
+                        .map_err(|e| format!("write {}: {e}", tmp_nar.display()))?;
+                    let _ = fs::set_permissions(&tmp_nar, fs::Permissions::from_mode(0o444));
+                    if let Err(err) = fs::rename(&tmp_nar, &nar_path) {
+                        let _ = fs::remove_file(&tmp_nar);
+                        if fs::symlink_metadata(&nar_path).is_err() {
+                            return Err(format!("rename {}: {err}", nar_path.display()));
+                        }
+                    }
+                }
+
+                let wal_path =
+                    dom_dir.join(format!("{store_hash}-{}.wal.cbor", &variant_hex[..16]));
+                let tmp_wal = dom_dir.join(format!(
+                    ".{store_hash}-{}.{}.wal.tmp",
+                    &variant_hex[..16],
+                    std::process::id()
+                ));
+                fs::write(&tmp_wal, &wal_bytes)
+                    .map_err(|e| format!("write {}: {e}", tmp_wal.display()))?;
+                let _ = fs::set_permissions(&tmp_wal, fs::Permissions::from_mode(0o444));
+                fs::rename(&tmp_wal, &wal_path)
+                    .map_err(|e| format!("rename {}: {e}", wal_path.display()))?;
+            }
+
+            if let Some(reapi) = &self.reapi {
+                let nar_digest = sha256_proto_digest(&promoted.nar_bytes);
+                reapi
+                    .put_blob(
+                        &promoted.domain,
+                        nar_digest.clone(),
+                        Bytes::from(promoted.nar_bytes.clone()),
+                    )
+                    .await
+                    .map_err(|e| format!("publish NAR to Terrane REAPI CAS: {e}"))?;
+
+                let wal_digest = sha256_proto_digest(&wal_bytes);
+                reapi
+                    .put_blob(&promoted.domain, wal_digest.clone(), Bytes::from(wal_bytes))
+                    .await
+                    .map_err(|e| format!("publish WalEntry to Terrane REAPI CAS: {e}"))?;
+
+                let key_input = format!("aos-nix-binding:v1:{}", promoted.store_path);
+                let action_digest = crate::reapi_grpc::proto::ProtoDigest {
+                    hash: hex::encode(Sha256::digest(key_input.as_bytes())),
+                    size_bytes: i64::try_from(key_input.len()).unwrap_or(0),
+                };
+                let summary_json = serde_json::to_vec(&json!({
+                    "storePath": promoted.store_path,
+                    "domain": promoted.domain,
+                    "narSha256": nar_digest.hash,
+                    "narSize": promoted.nar_size,
+                    "walSha256": wal_digest.hash,
+                    "references": promoted.references,
+                    "attestedAt": promoted.wal_entry.attested_at,
+                }))
+                .map_err(|e| format!("encode nix binding summary: {e}"))?;
+                let raw_ar =
+                    prost::Message::encode_to_vec(&terrane_surfaces::reapi_proto::ActionResult {
+                        output_files: Vec::new(),
+                        output_directories: Vec::new(),
+                        exit_code: 0,
+                        stdout_raw: summary_json,
+                        stdout_digest: None,
+                        stderr_raw: Vec::new(),
+                        stderr_digest: None,
+                    });
+                let _ = reapi
+                    .update_action_result_raw(&promoted.domain, action_digest, raw_ar)
+                    .await
+                    .map_err(|e| format!("publish nix binding ActionResult: {e}"))?;
+            }
+
+            Ok(())
+        })
+    }
+}
+
 /// Real [`BuildExecutor`] that realizes Nix derivations by creating, starting,
 /// executing, promoting, and tearing down flat ephemeral direct-PID-1 child
 /// sandboxes through `aos-sandboxd`.
@@ -269,6 +427,8 @@ pub struct SandboxDaemonBuildExecutor {
     pub transport: Arc<dyn SandboxDaemonTransport>,
     /// Host broker store publisher for verified outputs.
     pub publisher: Arc<HostBrokerStorePublisher>,
+    /// Pluggable Terrane catalog WAL / REAPI CAS publisher.
+    pub catalog_publisher: Arc<dyn TerraneCatalogPublisher>,
 }
 
 impl SandboxDaemonBuildExecutor {
@@ -290,7 +450,19 @@ impl SandboxDaemonBuildExecutor {
         Self {
             transport,
             publisher,
+            catalog_publisher: Arc::new(NoopCatalogPublisher),
         }
+    }
+
+    /// Attaches a [`TerraneCatalogPublisher`] so every promoted output is also
+    /// emitted into Terrane's domain-partitioned WAL and/or REAPI CAS.
+    #[must_use]
+    pub fn with_catalog_publisher(
+        mut self,
+        catalog_publisher: Arc<dyn TerraneCatalogPublisher>,
+    ) -> Self {
+        self.catalog_publisher = catalog_publisher;
+        self
     }
 
     async fn execute_inner(
@@ -490,7 +662,14 @@ impl SandboxDaemonBuildExecutor {
                 });
             }
 
-            let empty_ref_hashes = BTreeMap::new();
+            let attested_at = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let selector_tier = if req.selector_tier.is_empty() {
+                "dev"
+            } else {
+                req.selector_tier.as_str()
+            };
             let fod_hash = (!out_def.hash_algo.is_empty() && !out_def.hash.is_empty())
                 .then_some((out_def.hash_algo.as_str(), out_def.hash.as_str()));
             let promoted = promote_output(PromoteRequest {
@@ -498,14 +677,19 @@ impl SandboxDaemonBuildExecutor {
                 store_path: &out_def.path,
                 output_domain: &req.output_domain,
                 target_domain: &req.output_domain,
-                selector_tier: "dev",
+                selector_tier,
                 allowed_refs: &allowed_refs,
-                ref_nar_hashes: &empty_ref_hashes,
+                ref_nar_hashes: &req.ref_nar_hashes,
                 fod_hash,
-                attested_at: 0,
+                attested_at,
                 max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
             })
             .map_err(|e| NixWireError::Build(format!("promote output `{out_name}`: {e}")))?;
+
+            self.catalog_publisher
+                .publish_promoted(&promoted)
+                .await
+                .map_err(NixWireError::Build)?;
 
             let entry = SessionStoreEntry {
                 store_path: out_def.path.clone(),
@@ -846,4 +1030,83 @@ fn bind_mount_readonly(src: &Path, dst: &Path) -> Result<(), String> {
 #[must_use]
 pub fn default_broker_store_dir() -> PathBuf {
     PathBuf::from(STATE_ROOT).join(".broker-store")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::reapi_grpc::upstream::MemoryReapiUpstream;
+    use terrane_catalog::wal::WalEntry;
+
+    #[tokio::test]
+    async fn terrane_wal_catalog_publisher_writes_valid_cbor_and_domain_partitioned_reapi() {
+        let dir = tempfile::tempdir().unwrap();
+        let out_dir = dir.path().join("out");
+        fs::create_dir_all(&out_dir).unwrap();
+        let dep_path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc-2.40";
+        let out_path = "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-hello-1.0";
+        fs::write(out_dir.join("hello"), format!("ref={dep_path}\n")).unwrap();
+
+        let mut allowed_refs = BTreeSet::new();
+        allowed_refs.insert(dep_path.to_string());
+        let mut ref_nar_hashes = BTreeMap::new();
+        let dep_digest = terrane_core::base::Digest::new([0x42; 32]);
+        ref_nar_hashes.insert(dep_path.to_string(), dep_digest);
+
+        let promoted = promote_output(PromoteRequest {
+            output_dir: &out_dir,
+            store_path: out_path,
+            output_domain: "private/acme",
+            target_domain: "private/acme",
+            selector_tier: "ci-main",
+            allowed_refs: &allowed_refs,
+            ref_nar_hashes: &ref_nar_hashes,
+            fod_hash: None,
+            attested_at: 1_750_000_000,
+            max_bytes: DEFAULT_MAX_PROMOTE_BYTES,
+        })
+        .unwrap();
+
+        assert_eq!(promoted.wal_entry.attested_at, 1_750_000_000);
+        assert_eq!(promoted.nix_binding.refs.len(), 1);
+        assert_eq!(promoted.nix_binding.refs[0].1, dep_digest);
+
+        let wal_dir = dir.path().join("wal");
+        let reapi = Arc::new(MemoryReapiUpstream::new());
+        let publisher = TerraneWalCatalogPublisher::new(
+            Some(wal_dir.clone()),
+            Some(Arc::clone(&reapi) as Arc<dyn ReapiUpstreamClient>),
+        );
+        publisher.publish_promoted(&promoted).await.unwrap();
+
+        // 1. Verify on-disk domain-partitioned CBOR WAL record decodes cleanly.
+        let dom_dir = wal_dir.join("private-acme");
+        let wal_files: Vec<PathBuf> = fs::read_dir(&dom_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.to_string_lossy().ends_with(".wal.cbor"))
+            .collect();
+        assert_eq!(wal_files.len(), 1);
+        let decoded_cbor = terrane_cbor::decode(&fs::read(&wal_files[0]).unwrap()).unwrap();
+        let decoded_wal = WalEntry::from_cbor(&decoded_cbor).unwrap();
+        assert_eq!(decoded_wal.attested_at, 1_750_000_000);
+        assert_eq!(decoded_wal.ns, b"nix");
+
+        // 2. Verify NAR blob is stored strictly in "private/acme" REAPI CAS (not "public").
+        let nar_digest = sha256_proto_digest(&promoted.nar_bytes);
+        let got_private = reapi
+            .get_blob("private/acme", nar_digest.clone())
+            .await
+            .unwrap()
+            .expect("NAR must be present in private/acme CAS");
+        assert_eq!(got_private.as_ref(), promoted.nar_bytes.as_slice());
+        assert!(
+            reapi
+                .get_blob("public", nar_digest)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
 }

@@ -32,6 +32,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 terrane-catalog = { workspace = true }
+terrane-cbor = { workspace = true }
 terrane-core = { workspace = true }
 terrane-index = { workspace = true }
 terrane-nar = { workspace = true }

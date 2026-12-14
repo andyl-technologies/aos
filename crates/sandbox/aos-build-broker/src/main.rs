@@ -17,7 +17,8 @@ use aos_build_broker::nix_wire::{
 };
 use aos_build_broker::reapi_exec::ClosureManifest;
 use aos_build_broker::sandbox_exec::{
-    HostBrokerStorePublisher, SandboxDaemonBuildExecutor, default_broker_store_dir,
+    HostBrokerStorePublisher, NoopCatalogPublisher, SandboxDaemonBuildExecutor,
+    TerraneCatalogPublisher, TerraneWalCatalogPublisher, default_broker_store_dir,
 };
 use aos_build_broker::scope::{BuildScope, SessionStoreEntry};
 use aos_build_broker::{BrokerConfig, BrokerError, BrokerMode, DEFAULT_EPHEMERAL_BASE};
@@ -103,6 +104,15 @@ struct Cli {
     #[arg(long)]
     network_policy: Option<PathBuf>,
 
+    /// Optional host directory receiving domain-partitioned canonical CBOR
+    /// Terrane WAL provenance records for promoted outputs.
+    #[arg(long)]
+    wal_dir: Option<PathBuf>,
+
+    /// Terrane provenance selector tier label recorded on promoted outputs.
+    #[arg(long, default_value = "dev")]
+    selector_tier: String,
+
     /// Permit fixed-output derivations to request attenuated upstream network access.
     #[arg(long, default_value_t = false)]
     allow_fod_network: bool,
@@ -173,6 +183,7 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         domain: cli.domain,
         parent_sandbox_id: cli.sandbox_id,
         base_image: cli.base_image,
+        selector_tier: cli.selector_tier,
         allow_fod_network: cli.allow_fod_network,
         closure_manifest: cli.closure_manifest,
         reapi_socket: cli.reapi_socket,
@@ -181,6 +192,7 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         parent_store_stage: cli.parent_store_stage,
         fetch_proxy_socket: cli.fetch_proxy_socket,
         network_policy_path: cli.network_policy,
+        wal_dir: cli.wal_dir,
         ..BrokerConfig::default()
     };
 
@@ -194,16 +206,31 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
             .unwrap_or_else(default_broker_store_dir),
         cfg.parent_store_stage.clone(),
     ));
+    let reapi_upstream: Option<Arc<dyn aos_build_broker::reapi_grpc::ReapiUpstreamClient>> =
+        cfg.reapi_socket.as_ref().map(|sock| {
+            Arc::new(aos_build_broker::reapi_grpc::H2UnixReapiClient::new(
+                sock.clone(),
+            )) as Arc<dyn aos_build_broker::reapi_grpc::ReapiUpstreamClient>
+        });
+    let catalog_publisher: Arc<dyn TerraneCatalogPublisher> =
+        if cfg.wal_dir.is_some() || reapi_upstream.is_some() {
+            Arc::new(TerraneWalCatalogPublisher::new(
+                cfg.wal_dir.clone(),
+                reapi_upstream.clone(),
+            ))
+        } else {
+            Arc::new(NoopCatalogPublisher)
+        };
     let transport: Option<Arc<dyn aos_build_broker::sandbox_exec::SandboxDaemonTransport>> =
         cfg.daemon_socket.as_ref().map(|sock| {
             Arc::new(aos_build_broker::sandbox_exec::UnixSandboxDaemonTransport::new(sock.clone()))
                 as Arc<dyn aos_build_broker::sandbox_exec::SandboxDaemonTransport>
         });
     let executor: Arc<dyn BuildExecutor> = match &transport {
-        Some(t) => Arc::new(SandboxDaemonBuildExecutor::with_transport(
-            Arc::clone(t),
-            Arc::clone(&publisher),
-        )),
+        Some(t) => Arc::new(
+            SandboxDaemonBuildExecutor::with_transport(Arc::clone(t), Arc::clone(&publisher))
+                .with_catalog_publisher(catalog_publisher),
+        ),
         None => Arc::new(RejectingBuildExecutor),
     };
     let fetch_proxy: Option<Arc<dyn aos_net_proxy::FetchProxyClient>> =
@@ -284,10 +311,8 @@ async fn run(cli: Cli) -> Result<(), BrokerError> {
         }
         let reapi_listener = UnixListener::bind(&reapi_listen_path)?;
         let upstream: Arc<dyn aos_build_broker::reapi_grpc::ReapiUpstreamClient> =
-            match &cfg.reapi_socket {
-                Some(sock) => Arc::new(aos_build_broker::reapi_grpc::H2UnixReapiClient::new(
-                    sock.clone(),
-                )),
+            match reapi_upstream {
+                Some(client) => client,
                 None => Arc::new(aos_build_broker::reapi_grpc::MemoryReapiUpstream::new()),
             };
         let runner: Arc<dyn aos_build_broker::reapi_exec::ActionRunner> = match transport {

@@ -90,6 +90,10 @@ pub struct DaemonConfig {
     pub net_proxy_require_sni_match: bool,
     /// Whether per-sandbox `aos-build-broker` instances may permit FOD upstream fetches.
     pub net_proxy_allow_fod_network: bool,
+    /// Optional upstream `terraned` REAPI v2 Unix socket path forwarded to `aos-build-broker`.
+    pub terrane_reapi_socket: Option<PathBuf>,
+    /// Optional host directory receiving domain-partitioned Terrane WAL records from `aos-build-broker`.
+    pub build_broker_wal_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
@@ -120,6 +124,14 @@ impl DaemonConfig {
             .ok()
             .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
             .unwrap_or(false);
+        let terrane_reapi_socket = std::env::var("AOS_TERRANE_REAPI_SOCKET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let build_broker_wal_dir = std::env::var("AOS_BUILD_BROKER_WAL_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
 
         Self {
             policy_path: PathBuf::from(
@@ -145,6 +157,8 @@ impl DaemonConfig {
             net_proxy_connect_enabled,
             net_proxy_require_sni_match,
             net_proxy_allow_fod_network,
+            terrane_reapi_socket,
+            build_broker_wal_dir,
         }
     }
 }

@@ -24,6 +24,7 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
+h2 = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
 http-body = { workspace = true }
@@ -32,6 +33,7 @@ hyper = { workspace = true }
 hyper-util = { workspace = true }
 libc = { workspace = true }
 lru = { workspace = true }
+prost = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
 rustls-pki-types = { workspace = true }

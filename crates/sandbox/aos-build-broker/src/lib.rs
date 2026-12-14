@@ -154,6 +154,9 @@ pub struct BrokerConfig {
     /// Optional `0o600` JSON file written by `aos-sandboxd` containing the
     /// parent sandbox's live [`aos_sandbox_core::spec::Network`] policy.
     pub network_policy_path: Option<PathBuf>,
+    /// Optional host directory receiving domain-partitioned canonical CBOR
+    /// Terrane [`terrane_catalog::wal::WalEntry`] provenance records for promoted outputs.
+    pub wal_dir: Option<PathBuf>,
 }
 
 impl Default for BrokerConfig {
@@ -176,6 +179,7 @@ impl Default for BrokerConfig {
             parent_store_stage: None,
             fetch_proxy_socket: None,
             network_policy_path: None,
+            wal_dir: None,
         }
     }
 }

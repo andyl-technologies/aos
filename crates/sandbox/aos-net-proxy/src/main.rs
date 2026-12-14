@@ -54,6 +54,10 @@ struct Cli {
     #[arg(long)]
     extra_ca_bundle: Option<PathBuf>,
 
+    /// Optional Unix socket path for `terraned` REAPI v2 CAS backing `TerraneFetchBlobStore`.
+    #[arg(long)]
+    terrane_reapi_socket: Option<PathBuf>,
+
     /// Skip installing the post-bind seccomp-bpf filter (test harness debugging only).
     #[arg(long)]
     no_seccomp: bool,
@@ -90,6 +94,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Some(ca) = cli.extra_ca_bundle {
         cfg.extra_ca_bundle = Some(ca);
+    }
+    if let Some(reapi_sock) = cli.terrane_reapi_socket {
+        cfg.terrane_reapi_socket = Some(reapi_sock);
     }
 
     // Build server (loads CA roots + initializes cache directories) BEFORE binding/seccomp.
