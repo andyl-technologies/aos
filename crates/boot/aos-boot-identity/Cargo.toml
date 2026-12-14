@@ -6,7 +6,6 @@ license.workspace = true
 description = "Normal and recovery boot identity parsing and UKI inspection"
 
 [dependencies]
-aos-fs.workspace = true
 
 [lib]
 path = "src/lib.rs"

@@ -32,6 +32,7 @@ in
     pname = "libaec";
     inherit version;
     src = fetchurl {
+      name = "libaec-${version}.tar.gz";
       urls = ["https://codeload.github.com/Deutsches-Klimarechenzentrum/libaec/tar.gz/refs/tags/v${version}"];
       hash = "sha256-emQySjf3X5bKjg9tGtnRMFewE7taBSmMQ0afZHakAjI=";
     };
