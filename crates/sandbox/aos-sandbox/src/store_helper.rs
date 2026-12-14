@@ -454,6 +454,21 @@ pub fn sync_host_profile_dir(profile_dir: &Path, desired_roots: &[String]) {
 }
 
 fn cmd_down(id: u64) -> Result<(), (i32, String)> {
+    let scoped_state_path = crate::scoped_store::scoped_store_state_path(id);
+    if let Ok(Some(state)) = crate::scoped_store::load_scoped_store_state(&scoped_state_path) {
+        crate::scoped_store::teardown_scoped_store(&state);
+        let _ = fs::remove_file(&scoped_state_path);
+    }
+    let nix_parent = crate::scoped_store::scoped_nix_parent_dir(id);
+    if is_mountpoint(&nix_parent)
+        && let Ok(c_dst) = CString::new(nix_parent.as_os_str().as_bytes())
+    {
+        // SAFETY: Detaching dedicated `MS_SHARED` `/nix` parent staging mount on teardown.
+        unsafe {
+            let _ = libc::umount2(c_dst.as_ptr(), libc::MNT_DETACH);
+        }
+    }
+
     let root_dir = PathBuf::from(Runtime::Root.path(id));
     let local_store = PathBuf::from(Runtime::Store.path(id));
     let host_profile = PathBuf::from(Runtime::HostProfile.path(id));

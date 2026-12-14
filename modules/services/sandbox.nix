@@ -162,6 +162,7 @@
         maxFetchBytes
         maxRedirects
         extraCaBundle
+        terraneReapiSocket
         user
         uid
         group

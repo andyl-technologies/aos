@@ -291,6 +291,14 @@ pub(crate) fn start_build_broker(
     if let Some(fetch_sock) = &config.net_proxy_fetch_socket {
         cmd.args(["--fetch-proxy-socket", &fetch_sock.to_string_lossy()]);
     }
+    if let Some(reapi_sock) = &config.terrane_reapi_socket
+        && reapi_sock.exists()
+    {
+        cmd.args(["--reapi-socket", &reapi_sock.to_string_lossy()]);
+    }
+    if let Some(wal_dir) = &config.build_broker_wal_dir {
+        cmd.args(["--wal-dir", &wal_dir.to_string_lossy()]);
+    }
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::inherit());

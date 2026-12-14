@@ -604,7 +604,9 @@ impl SystemdClient {
 
 /// Builds the full `systemd-nspawn` argument vector, inserting an optional
 /// read-only `/run/host/registry` bind mount right before `--` when
-/// `host_registry` refers to an existing host directory.
+/// `host_registry` refers to an existing host directory, and switching to the
+/// `MS_SHARED` `/nix` parent + `/run/host/init` layout whenever a scoped
+/// `terrane-fuse` mount is active for `host.id`.
 #[must_use]
 pub fn build_nspawn_argv(
     nspawn_bin: &str,
@@ -612,9 +614,60 @@ pub fn build_nspawn_argv(
     spec: &Spec,
     host_registry: Option<&str>,
 ) -> Vec<String> {
+    let scoped_nix = crate::scoped_store::scoped_store_state_path(host.id)
+        .is_file()
+        .then(|| crate::scoped_store::scoped_nix_parent_dir(host.id));
+    build_nspawn_argv_with_scoped_nix(nspawn_bin, host, spec, host_registry, scoped_nix.as_deref())
+}
+
+/// Builds the full `systemd-nspawn` argument vector with an explicit optional
+/// `MS_SHARED` `/nix` parent staging directory for scoped `terrane-fuse`
+/// mounts.
+///
+/// When `scoped_nix_parent` is `Some(dir)`:
+/// - `--bind-ro=<Store>:/nix/store` (or `--bind=...`) is replaced by
+///   `--bind-ro=<dir>:/nix` so `MOVE_MOUNT_BENEATH` reloads on `<dir>/store`
+///   propagate atomically into the running container's `/nix/store`.
+/// - `--bind-ro=<host.init>` is relocated to `--bind-ro=<host.init>:/run/host/init`
+///   and invoked as `/run/host/init` so PID 1 never sits as a submount inside
+///   `/nix/store` and cannot detach on `/nix/store` reload.
+#[must_use]
+pub fn build_nspawn_argv_with_scoped_nix(
+    nspawn_bin: &str,
+    host: &UnitHost,
+    spec: &Spec,
+    host_registry: Option<&str>,
+    scoped_nix_parent: Option<&Path>,
+) -> Vec<String> {
     let mut full_argv = Vec::new();
     full_argv.push(nspawn_bin.to_string());
     full_argv.extend(unit_argv(host, spec));
+
+    if let Some(nix_parent) = scoped_nix_parent {
+        let store_path = aos_sandbox_core::layout::Runtime::Store.path(host.id);
+        let old_ro = format!("--bind-ro={store_path}:/nix/store");
+        let old_rw = format!("--bind={store_path}:/nix/store");
+        let new_nix_bind = format!("--bind-ro={}:/nix", nix_parent.display());
+        let old_init_bind = format!("--bind-ro={}", host.init);
+        let new_init_bind = format!("--bind-ro={}:/run/host/init", host.init);
+
+        let mut seen_sep = false;
+        for arg in &mut full_argv {
+            if arg == "--" {
+                seen_sep = true;
+                continue;
+            }
+            if !seen_sep {
+                if *arg == old_ro || *arg == old_rw {
+                    *arg = new_nix_bind.clone();
+                } else if *arg == old_init_bind {
+                    *arg = new_init_bind.clone();
+                }
+            } else if *arg == host.init {
+                *arg = "/run/host/init".to_string();
+            }
+        }
+    }
 
     if let Some(dir) = host_registry
         && !dir.is_empty()
@@ -663,4 +716,72 @@ fn read_u64_file(path: &Path) -> io::Result<u64> {
     raw.trim()
         .parse::<u64>()
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use aos_sandbox_core::nesting::NestingSpec;
+    use aos_sandbox_core::spec::{Limits, Network};
+
+    #[test]
+    fn build_nspawn_argv_relocates_init_and_binds_shared_nix_parent_for_scoped_fuse() {
+        let host = UnitHost {
+            id: 7,
+            slot: 1,
+            uid_base: 1_048_576,
+            init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+        };
+        let mut spec = Spec {
+            version: 1,
+            name: "scoped".to_string(),
+            base: "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-base".to_string(),
+            roots: Vec::new(),
+            attachments: Vec::new(),
+            caches: Vec::new(),
+            secrets: Vec::new(),
+            sockets: Vec::new(),
+            network: Network::default(),
+            limits: Limits {
+                memory: 536_870_912,
+                cpu: 200,
+                tasks: 256,
+                disk: 536_870_912,
+            },
+            fuse: false,
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: Vec::new(),
+            nesting: NestingSpec {
+                build_broker: true,
+                ..NestingSpec::default()
+            },
+            init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        };
+
+        // Standard mode retains `/nix/store` bind and host init store path.
+        let standard =
+            build_nspawn_argv_with_scoped_nix("systemd-nspawn", &host, &spec, None, None);
+        assert!(standard.contains(&"--bind-ro=/run/aos-sandbox/7/store:/nix/store".to_string()));
+        assert!(standard.contains(&format!("--bind-ro={}", host.init)));
+        assert_eq!(standard.last(), Some(&host.init));
+
+        // Scoped FUSE mode binds MS_SHARED `/run/aos-sandbox/7/nix:/nix` and relocates init to `/run/host/init`.
+        spec.init_mode = aos_sandbox_core::spec::InitMode::Ephemeral;
+        let scoped = build_nspawn_argv_with_scoped_nix(
+            "systemd-nspawn",
+            &host,
+            &spec,
+            None,
+            Some(Path::new("/run/aos-sandbox/7/nix")),
+        );
+        assert!(scoped.contains(&"--bind-ro=/run/aos-sandbox/7/nix:/nix".to_string()));
+        assert!(!scoped.iter().any(|a| a.ends_with(":/nix/store")));
+        assert!(scoped.contains(&format!("--bind-ro={}:/run/host/init", host.init)));
+        assert_eq!(
+            &scoped[scoped.len() - 3..],
+            &["--", "/run/host/init", "--ephemeral"]
+        );
+    }
 }

@@ -81,14 +81,26 @@ for the complete zero-`nix-daemon` execution architecture.
   `host-config-ctl` route Nix commands to `NIX_REMOTE=unix:///run/host/build.sock`,
   served by `aos-build-broker` with an immutable per-sandbox `BuildScope` and
   host-side `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` output promotion.
-- **Scoped read-only `/nix/store` + per-domain Terrane caches.**
+- **Scoped read-only `/nix/store` + atomic `terrane-fuse` reloads.**
   `aos-sbx-store` supports `StoreMode::Broker` (strictly read-only `/nix/store`
   without writable `nix-store-upper/` or SQLite DB seeding), and
   `scoped_store.rs` synthesizes reference-closed `.trnindex` views over
   per-domain `(terrane-cached, terrane-seal)` pairs (`domains/public`,
-  `domains/private/<name>`). `Sandbox.Unit.argv_no_host_nix_daemon` continues
-  to guarantee that the legacy host `/nix/var/nix/daemon-socket/socket` is
-  never bound into any sandbox.
+  `domains/private/<name>`). To guarantee atomic `MOVE_MOUNT_BENEATH` reloads
+  into running containers without detaching PID 1 or leaking cache leases:
+  - The host stages an `MS_SHARED` parent mount at `/run/aos-sandbox/<id>/nix`,
+    mounts `terrane-fuse --mode following` on the child `/run/aos-sandbox/<id>/nix/store`,
+    binds `--bind-ro=/run/aos-sandbox/<id>/nix:/nix` into `systemd-nspawn`, and
+    relocates `aos-sbx-init` to `/run/host/init` outside `/nix/store`.
+  - Active FUSE state (including `fusePid` and delegated `leaseId`) is persisted
+    in `/run/aos-sandbox/<id>/scoped-store.json`. On live reload, the host calls
+    `CacheRequest::ExtendLease` on the running daemon's existing `leaseId`
+    **before** atomically replacing `.trnindex` and sending `SIGHUP`, so newly
+    exposed store files are already pinned under `terrane-fuse`'s startup
+    `--lease` without acquiring a second orphaned lease.
+  - `Sandbox.Unit.argv_no_host_nix_daemon` continues to guarantee that the
+    legacy host `/nix/var/nix/daemon-socket/socket` is never bound into any
+    sandbox.
 
 ## Formal invariants
 

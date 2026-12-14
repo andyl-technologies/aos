@@ -97,16 +97,27 @@ Build workers and REAPI actions do not need guest `systemd`, `dbus`, or
   canonical NAR bytes, computes `NarHash`, `NarSize`, and allowed `References`,
   verifies FOD `outputHash`, and emits a `terrane-catalog` WAL entry under
   `D_drv`.
-- **Singleflight FOD fetcher.** `fod.rs` deduplicates concurrent cold
-  fixed-output downloads keyed by `(url, hash_alg, expected_digest, unpack)`
-  and verifies cryptographic hashes before caching.
-- **REAPI v2 execution and Unix-socket sidecar.** `terraned` exposes a
+- **Terrane CAS-backed fetch store & live provenance promotion.**
+  `aos-net-proxy` supports [`TerraneFetchBlobStore`](../../../crates/sandbox/aos-net-proxy/src/terrane_store.rs)
+  (`aos.sandbox.netProxy.terraneReapiSocket`), composing a bounded local L1
+  `DiskFetchBlobStore` (for streaming staging and `SCM_RIGHTS` read-only FD
+  handoff) with `terraned`'s domain-partitioned REAPI v2 CAS + ActionCache
+  (independently re-verifying SHA-256, SHA-512, and BLAKE3 digests on every L2
+  read). `aos-build-broker` feeds real `BuildScope` reference NAR digests,
+  `selector_tier`, and wall-clock `attested_at` timestamps into
+  `promote_output` and emits canonical CBOR `WalEntry` records + verified NAR
+  blobs through `TerraneCatalogPublisher` (`TerraneWalCatalogPublisher`).
+- **Live HTTP/2 gRPC REAPI v2 & Bazel RemoteAsset.** `aos-build-broker` serves
+  REAPI v2 (`Capabilities`, `ContentAddressableStorage`, `ActionCache`,
+  `ByteStream`, `Execution`, `Operations`) and `RemoteAsset/FetchBlob`
+  (fail-closed without `checksum.sri`) over `/run/host/reapi.sock`, sharing
+  one `Arc<RwLock<BuildScope>>` with `/run/host/build.sock` and validating
+  every `**/closure.json` entry against `Scope(S)` before running an ephemeral
+  direct-PID-1 child sandbox. `terraned` exposes a domain-partitioned
   Unix-socket HTTP/2 gRPC REAPI v2 listener (`--reapi-unix-socket`,
   `aos.terrane.gateway.reapiUnixSocket`) with `:authority` normalization and
   async WAL micro-batching; `accache` connects directly over
-  `ACCACHE_REAPI_SOCKET`. `aos-build-broker` validates every `**/closure.json`
-  entry in an action's input tree against `Scope(S)` before checking
-  `Terrane.Cache.Reapi` or spawning an ephemeral direct-PID-1 worker.
+  `ACCACHE_REAPI_SOCKET`.
 
 ## Host configuration
 

@@ -492,6 +492,12 @@ in {
         description = "Optional path to an extra PEM root CA bundle loaded by `aos-net-proxy` before seccomp activation.";
       };
 
+      terraneReapiSocket = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Unix domain socket path for `terraned`'s domain-partitioned REAPI v2 CAS backing `TerraneFetchBlobStore`.";
+      };
+
       user = lib.mkOption {
         type = lib.types.str;
         default = "aos-net-proxy";

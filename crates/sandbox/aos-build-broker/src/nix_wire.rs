@@ -598,6 +598,10 @@ pub struct BuildExecutionRequest {
     pub planned_spec: Spec,
     /// Output disclosure taint domain `D_drv`.
     pub output_domain: String,
+    /// Terrane provenance selector tier label (e.g. `"ci-main"` or `"dev"`).
+    pub selector_tier: String,
+    /// Content-pinned SHA-256 NAR digests for in-scope store references.
+    pub ref_nar_hashes: BTreeMap<String, terrane_core::base::Digest>,
     /// Optional unlinked read-only raw archive FD fetched by `aos-net-proxy`
     /// (`FetchMode::UnverifiedRawForUnpack`) for Stage-2 strictly offline
     /// unpacking and host `r:*` NAR hash verification.
@@ -1790,6 +1794,17 @@ fn execute_scoped_derivation<'a>(
             state.allow_tainted_explicit_cidr,
         );
 
+        let (selector_tier, ref_nar_hashes) = {
+            let scope = state.scope.read().await;
+            let mut hashes = BTreeMap::new();
+            for path in scope.all_visible_paths() {
+                if let Some(info) = scope.query_path_info(&path) {
+                    hashes.insert(path, terrane_core::base::Digest::new(info.nar_hash_sha256));
+                }
+            }
+            (scope.selector_tier.clone(), hashes)
+        };
+
         let _permit = state
             .build_semaphore
             .acquire()
@@ -1803,6 +1818,8 @@ fn execute_scoped_derivation<'a>(
                 drv,
                 planned_spec,
                 output_domain: output_domain.clone(),
+                selector_tier,
+                ref_nar_hashes,
                 raw_unpack_fd: None,
             })
             .await?;
@@ -2026,6 +2043,17 @@ async fn execute_builtin_fetchurl(
         false,
     );
 
+    let (selector_tier, ref_nar_hashes) = {
+        let scope = state.scope.read().await;
+        let mut hashes = BTreeMap::new();
+        for path in scope.all_visible_paths() {
+            if let Some(info) = scope.query_path_info(&path) {
+                hashes.insert(path, terrane_core::base::Digest::new(info.nar_hash_sha256));
+            }
+        }
+        (scope.selector_tier.clone(), hashes)
+    };
+
     let _permit = state
         .build_semaphore
         .acquire()
@@ -2039,6 +2067,8 @@ async fn execute_builtin_fetchurl(
             drv,
             planned_spec,
             output_domain: output_domain.to_string(),
+            selector_tier,
+            ref_nar_hashes,
             raw_unpack_fd: Some(raw_reply.fd),
         })
         .await?;

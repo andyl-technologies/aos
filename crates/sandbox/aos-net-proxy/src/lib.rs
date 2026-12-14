@@ -36,6 +36,7 @@ pub mod peer_auth;
 pub mod policy;
 pub mod sni;
 pub mod store;
+pub mod terrane_store;
 pub mod traits;
 
 #[cfg(test)]
@@ -66,6 +67,10 @@ pub use policy::{
 };
 pub use sni::{SniParseOutcome, parse_client_hello_sni};
 pub use store::{DEFAULT_DISK_CACHE_MAX_BYTES, DiskFetchBlobStore, MemoryFetchBlobStore};
+pub use terrane_store::{
+    H2UnixTerraneCasBackend, MemoryTerraneCasBackend, TerraneBlobIndexEntry, TerraneCasBackend,
+    TerraneFetchBlobStore,
+};
 pub use traits::{
     AsyncStream, BodyStream, BoxAsyncStream, BoxBodyStream, BoxFuture, DnsResolver, EgressClass,
     FetchBlobRef, FetchBlobStore, FetchBlobWriter, FetchDigest, FetchFdReply, FetchHashAlg,
@@ -118,6 +123,10 @@ pub struct NetProxyDaemonConfig {
     /// Optional path to an extra PEM root certificate bundle (read before seccomp install).
     #[serde(default)]
     pub extra_ca_bundle: Option<PathBuf>,
+    /// Optional Unix domain socket path for `terraned`'s domain-partitioned REAPI v2
+    /// CAS + ActionCache backing [`TerraneFetchBlobStore`].
+    #[serde(default)]
+    pub terrane_reapi_socket: Option<PathBuf>,
     /// Host-level egress mode (`cache-only`, `mirror-by-hash-only`, or `attenuated-network`).
     #[serde(default)]
     pub egress: FetchEgressMode,
@@ -163,6 +172,7 @@ impl Default for NetProxyDaemonConfig {
             max_redirects: default_max_redirects(),
             allowed_peer_uids: default_allowed_uids(),
             extra_ca_bundle: None,
+            terrane_reapi_socket: None,
             egress: FetchEgressMode::CacheOnly,
         }
     }
@@ -266,10 +276,15 @@ impl NetProxyServer {
             None => None,
         };
 
-        let store = Arc::new(DiskFetchBlobStore::new(
-            cfg.cache_dir.clone(),
-            cfg.cache_max_bytes,
-        )?);
+        let disk_store = DiskFetchBlobStore::new(cfg.cache_dir.clone(), cfg.cache_max_bytes)?;
+        let store: Arc<dyn FetchBlobStore> = match &cfg.terrane_reapi_socket {
+            Some(reapi_sock) => {
+                let backend: Arc<dyn TerraneCasBackend> =
+                    Arc::new(H2UnixTerraneCasBackend::new(reapi_sock.clone()));
+                Arc::new(TerraneFetchBlobStore::new(disk_store, backend))
+            }
+            None => Arc::new(disk_store),
+        };
         let http: Arc<dyn HttpClient> = Arc::new(HyperPinnedHttpClient::new(HyperPoolConfig {
             extra_root_pem,
             ..HyperPoolConfig::default()

@@ -187,6 +187,7 @@
       maxRedirects = cfg.netProxy.maxRedirects;
       allowedPeerUids = [0];
       extraCaBundle = cfg.netProxy.extraCaBundle;
+      terraneReapiSocket = cfg.netProxy.terraneReapiSocket;
       egress = netProxyEgressConfig;
     }
     // lib.optionalAttrs cfg.netProxy.connectAllowed {
@@ -665,23 +666,31 @@ in {
               stop_timeout_millis = 15000;
             };
             dependencies = {
-              after = ["aos-sbx-gateway.service"];
+              after =
+                ["aos-sbx-gateway.service"]
+                ++ lib.optional (cfg.terrane.enable && cfg.netProxy.terraneReapiSocket != null) "terraned.service";
               requires = ["aos-sbx-gateway.service"];
               before = ["aos-sandboxd.service"];
               wanted_by = ["multi-user.target"];
             };
-            storage.mounts = [
-              {
-                name = "runtime";
-                source = dirEffects.aos-net-proxy-runtime.outputs.path;
+            storage.mounts =
+              [
+                {
+                  name = "runtime";
+                  source = dirEffects.aos-net-proxy-runtime.outputs.path;
+                  access = "read-write";
+                }
+                {
+                  name = "state";
+                  source = dirEffects.aos-net-proxy-state.outputs.path;
+                  access = "read-write";
+                }
+              ]
+              ++ lib.optional (cfg.netProxy.terraneReapiSocket != null) {
+                name = "terrane-reapi";
+                source = builtins.dirOf cfg.netProxy.terraneReapiSocket;
                 access = "read-write";
-              }
-              {
-                name = "state";
-                source = dirEffects.aos-net-proxy-state.outputs.path;
-                access = "read-write";
-              }
-            ];
+              };
             identity = {
               principal = identityOps.principal.effects.aos-net-proxy.outputs.name;
               primary_group = identityOps.group.effects.aos-net-proxy.outputs.name;
@@ -777,7 +786,11 @@ in {
                   AOS_SANDBOX_HELPER_PATH = helperPath;
                   AOS_SANDBOX_NSPAWN = "${dependencies.systemd}/bin/systemd-nspawn";
                   AOS_SANDBOX_SOCKET_PROXYD = "${dependencies.systemd}/lib/systemd/systemd-socket-proxyd";
+                  AOS_BUILD_BROKER_WAL_DIR = "/var/lib/aos-sandbox/.wal";
                   PATH = helperPath;
+                }
+                // lib.optionalAttrs (cfg.buildBroker.reapiSocketPath != null) {
+                  AOS_TERRANE_REAPI_SOCKET = cfg.buildBroker.reapiSocketPath;
                 }
                 // lib.optionalAttrs cfg.netProxy.enable (
                   {

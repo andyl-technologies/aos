@@ -997,3 +997,89 @@ async fn fetch_socket_scm_rights_and_admin_socket_roundtrip() {
     let _ = f_task.await;
     let _ = a_task.await;
 }
+
+#[tokio::test]
+async fn terrane_fetch_blob_store_domain_partitioning_l2_promotion_and_corruption_fail_closed() {
+    use crate::{MemoryTerraneCasBackend, TerraneCasBackend, TerraneFetchBlobStore};
+
+    let dir1 = tempfile::tempdir().unwrap();
+    let dir2 = tempfile::tempdir().unwrap();
+    let backend = Arc::new(MemoryTerraneCasBackend::new());
+
+    let store1 = TerraneFetchBlobStore::new(
+        DiskFetchBlobStore::new(dir1.path().to_path_buf(), 1024 * 1024).unwrap(),
+        Arc::clone(&backend) as Arc<dyn TerraneCasBackend>,
+    )
+    .with_strict_backend(true);
+
+    let payload = b"terrane-l2-verified-blob-payload";
+    let sha256: [u8; 32] = Sha256::digest(payload).into();
+    let sha512: [u8; 64] = sha2::Sha512::digest(payload).into();
+    let b3: [u8; 32] = *blake3::hash(payload).as_bytes();
+
+    // Commit into "private/acme" populates both local L1 and shared L2 Terrane CAS.
+    let mut writer = store1.begin_write(4096).await.unwrap();
+    writer.write_chunk(payload).await.unwrap();
+    let committed = writer
+        .commit("private/acme", sha256, sha512, b3)
+        .await
+        .unwrap();
+    assert!(committed.path.as_ref().unwrap().is_file());
+    assert!(backend.has_blob("private/acme", &hex::encode(sha256)).await);
+    assert!(!backend.has_blob("public", &hex::encode(sha256)).await);
+
+    // Cold second instance with empty L1 cache hits L2 across all three hash algorithms
+    // in "private/acme" and materializes a local read-only file for SCM_RIGHTS handoff.
+    let store2 = TerraneFetchBlobStore::new(
+        DiskFetchBlobStore::new(dir2.path().to_path_buf(), 1024 * 1024).unwrap(),
+        Arc::clone(&backend) as Arc<dyn TerraneCasBackend>,
+    )
+    .with_strict_backend(true);
+
+    // Cross-domain isolation: "public" must NEVER see "private/acme" blobs.
+    assert!(
+        store2
+            .get_verified("public", &FetchDigest::Sha256(sha256))
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store2
+            .get_verified("private/other", &FetchDigest::Blake3(b3))
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // Same domain ("private/acme") hits by SHA-512 and materializes to L1 disk!
+    let hit = store2
+        .get_verified("private/acme", &FetchDigest::Sha512(sha512))
+        .await
+        .unwrap()
+        .expect("L2 Terrane CAS hit must materialize locally");
+    assert_eq!(hit.sha256, sha256);
+    assert_eq!(hit.blake3, b3);
+    assert_eq!(std::fs::read(hit.path.unwrap()).unwrap(), payload);
+
+    // Fail-closed: corrupting L2 bytes must return HashMismatch rather than trusting L2.
+    let dir3 = tempfile::tempdir().unwrap();
+    backend
+        .put_blob(
+            "private/acme",
+            &hex::encode(sha256),
+            Bytes::from_static(b"corrupted-bytes-xxxxxxxxxxxxxxxx"),
+        )
+        .await
+        .unwrap();
+    let store3 = TerraneFetchBlobStore::new(
+        DiskFetchBlobStore::new(dir3.path().to_path_buf(), 1024 * 1024).unwrap(),
+        backend,
+    )
+    .with_strict_backend(true);
+    let err = store3
+        .get_verified("private/acme", &FetchDigest::Sha256(sha256))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::HashMismatch { .. }));
+}
