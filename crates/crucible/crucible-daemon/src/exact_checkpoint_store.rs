@@ -110,6 +110,10 @@ impl CapturedAttemptCheckpoint {
     pub(crate) fn into_closure(self) -> ProductionExactCheckpointClosure {
         self.closure
     }
+
+    pub(crate) fn native_retirement(&self) -> crate::ProductionExactCheckpointRetirement {
+        self.closure.native_retirement()
+    }
 }
 
 /// No-write-prepared exact capture ready for durable root staging.
