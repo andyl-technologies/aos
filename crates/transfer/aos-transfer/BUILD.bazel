@@ -15,7 +15,6 @@ PACKAGE = aos_rust_package(
 
 COMMON_DEPS = [
     "//crates/core/aos-core:aos_core",
-    "//crates/core/aos-http:aos_http",
     "@aos_crates//:anyhow",
     "@aos_crates//:aws-config",
     "@aos_crates//:aws-sdk-s3",
@@ -38,6 +37,15 @@ COMMON_DEPS = [
     "@aos_crates//:zeroize",
 ]
 
+DIRECT_UPLOAD_DEPS = [
+    "//crates/core/aos-fs:aos_fs_sqlite",
+    "//crates/hub/aos-hub-api:aos_hub_api",
+    "@aos_crates//:base64",
+    "@aos_crates//:md-5",
+    "@aos_crates//:rusqlite",
+    "@aos_crates//:rustix",
+]
+
 rust_library(
     name = "aos_transfer_base",
     crate_name = "aos_transfer",
@@ -48,6 +56,7 @@ rust_library(
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = COMMON_DEPS + [
         "//crates/core/aos-fs:aos_fs",
+        "//crates/core/aos-http:aos_http",
     ],
 )
 
@@ -62,17 +71,23 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     proc_macro_deps = ["@aos_crates//:async-trait"],
-    deps = COMMON_DEPS + [
-        "//crates/core/aos-fs:aos_fs_sqlite",
-        "//crates/hub/aos-hub-api:aos_hub_api",
-        "@aos_crates//:base64",
-        "@aos_crates//:md-5",
-        "@aos_crates//:rusqlite",
-        "@aos_crates//:rustix",
+    deps = COMMON_DEPS + DIRECT_UPLOAD_DEPS + [
+        "//crates/core/aos-http:aos_http",
     ],
 )
 
 rust_test(
     name = "aos_transfer_test",
-    crate = ":aos_transfer",
+    srcs = glob(["src/**/*.rs"]),
+    crate_features = [
+        "direct-upload",
+        "transfer",
+    ],
+    crate_root = "src/lib.rs",
+    edition = "2024",
+    proc_macro_deps = ["@aos_crates//:async-trait"],
+    deps = COMMON_DEPS + DIRECT_UPLOAD_DEPS + [
+        "//crates/core/aos-http:aos_http_test_support",
+        "@aos_crates//:aws-smithy-http-client",
+    ],
 )

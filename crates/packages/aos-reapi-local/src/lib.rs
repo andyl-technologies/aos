@@ -84,17 +84,20 @@ where
 {
     let store = LocalStore::open(config.cache_dir.clone(), config.max_size_bytes)?;
     if let Some(parent) = config.socket_path.parent() {
-        fs::create_dir_all(parent)?;
+        tokio::fs::create_dir_all(parent).await?;
     }
-    if config.socket_path.exists() {
-        fs::remove_file(&config.socket_path)?;
+    match tokio::fs::remove_file(&config.socket_path).await {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(ServerError::Io(err)),
     }
 
     let listener = UnixListener::bind(&config.socket_path)?;
-    fs::set_permissions(
+    tokio::fs::set_permissions(
         &config.socket_path,
         fs::Permissions::from_mode(config.socket_mode),
-    )?;
+    )
+    .await?;
 
     let service = Arc::new(ReapiService::new(
         store,
@@ -118,7 +121,7 @@ where
         }
     }
 
-    let _ = fs::remove_file(&config.socket_path);
+    let _ = tokio::fs::remove_file(&config.socket_path).await;
     Ok(())
 }
 
@@ -197,7 +200,11 @@ mod tests {
             let _ = body.flow_control().release_capacity(chunk.len());
             buf.extend_from_slice(&chunk);
         }
-        let trailers = body.trailers().await.expect("trailers").expect("some trailers");
+        let trailers = body
+            .trailers()
+            .await
+            .expect("trailers")
+            .expect("some trailers");
         let code = trailers
             .get("grpc-status")
             .and_then(|v| v.to_str().ok())
@@ -409,7 +416,8 @@ mod tests {
             arguments: vec![
                 sh_path.to_string_lossy().into_owned(),
                 "-c".to_owned(),
-                "printf '%s:%s' \"$DECLARED_ONLY\" \"${AMBIENT_SECRET:-unset}\" > sub/out.txt".to_owned(),
+                "printf '%s:%s' \"$DECLARED_ONLY\" \"${AMBIENT_SECRET:-unset}\" > sub/out.txt"
+                    .to_owned(),
             ],
             environment_variables: vec![EnvironmentVariable {
                 name: "DECLARED_ONLY".to_owned(),

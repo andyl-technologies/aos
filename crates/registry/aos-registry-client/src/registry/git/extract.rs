@@ -11,11 +11,17 @@ use crate::provenance::{self, PACKAGE_PROVENANCE_TRANSPARENCY_LOG};
 use crate::registry::repo;
 use crate::types::validate_attestation_provenance_ref;
 
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
+
 /// Extract package TOML files from a git tree into the output directory.
 ///
 /// Uses `git archive` to export the `packages/` directory from the commit
 /// and extract it into the output directory.
-pub(super) async fn extract_packages(repo_dir: &Path, commit: &str, output_dir: &Path) -> Result<()> {
+pub(super) async fn extract_packages(
+    repo_dir: &Path,
+    commit: &str,
+    output_dir: &Path,
+) -> Result<()> {
     extract_tree_dir(repo_dir, commit, "packages", output_dir, true).await
 }
 
@@ -110,12 +116,18 @@ pub(super) async fn extract_provenance(
 /// Presence semantics match `store/`: a registry without a committed
 /// `provenance/` tree must yield no local directory, and dropping the tree
 /// upstream must remove stale local statements.
-pub(super) async fn extract_provenance_tree(repo_dir: &Path, commit: &str, output_dir: &Path) -> Result<()> {
+pub(super) async fn extract_provenance_tree(
+    repo_dir: &Path,
+    commit: &str,
+    output_dir: &Path,
+) -> Result<()> {
     extract_tree_dir(repo_dir, commit, "provenance", output_dir, false).await
 }
 
 /// Collect provenance references declared by package TOML files.
-pub(super) async fn collect_declared_provenance_refs(packages_dir: &Path) -> Result<BTreeSet<String>> {
+pub(super) async fn collect_declared_provenance_refs(
+    packages_dir: &Path,
+) -> Result<BTreeSet<String>> {
     let mut refs = BTreeSet::new();
     let mut buckets = match tokio::fs::read_dir(packages_dir).await {
         Ok(entries) => entries,
@@ -158,9 +170,16 @@ pub(super) async fn collect_declared_provenance_refs(packages_dir: &Path) -> Res
             {
                 continue;
             }
-            let content = tokio::fs::read_to_string(&path)
-                .await
-                .with_context(|| format!("reading package metadata {}", path.display()))?;
+            let read_path = path.clone();
+            let content = tokio::task::spawn_blocking(move || {
+                aos_fs::read_regular_to_string(
+                    &read_path,
+                    aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+                )
+                .with_context(|| format!("reading package metadata {}", read_path.display()))
+            })
+            .await
+            .context("joining package metadata read task")??;
             refs.extend(collect_provenance_refs_from_toml(&content, &path)?);
         }
     }
@@ -169,7 +188,10 @@ pub(super) async fn collect_declared_provenance_refs(packages_dir: &Path) -> Res
 }
 
 /// Collect provenance references from one package TOML document.
-pub(super) fn collect_provenance_refs_from_toml(content: &str, source: &Path) -> Result<BTreeSet<String>> {
+pub(super) fn collect_provenance_refs_from_toml(
+    content: &str,
+    source: &Path,
+) -> Result<BTreeSet<String>> {
     let value = content
         .parse::<toml::Value>()
         .with_context(|| format!("parsing package metadata {}", source.display()))?;
@@ -258,7 +280,10 @@ pub(super) async fn prune_cached_extra_provenance_artifacts(
 }
 
 /// Invalidates the complete declared set after a failed artifact refresh.
-pub(super) async fn clear_provenance_artifacts(paths: &[String], registry_cache_dir: &Path) -> Result<()> {
+pub(super) async fn clear_provenance_artifacts(
+    paths: &[String],
+    registry_cache_dir: &Path,
+) -> Result<()> {
     for tree_path in paths {
         validate_extractable_registry_blob_ref(tree_path)?;
         ensure_registry_artifact_parent(registry_cache_dir, tree_path).await?;
@@ -276,31 +301,34 @@ pub(super) async fn write_required_registry_blob(
     validate_extractable_registry_blob_ref(tree_path)?;
     let output_path = registry_cache_dir.join(Path::new(tree_path));
     ensure_registry_artifact_parent(registry_cache_dir, tree_path).await?;
-    if cached_artifact_matches(&output_path, content)? {
-        return Ok(());
-    }
-    if let Ok(meta) = tokio::fs::symlink_metadata(&output_path).await
-        && meta.is_dir()
-    {
-        bail!(
-            "cached registry artifact '{}' must be a file",
-            output_path.display()
-        );
-    }
+    let content_owned = content.to_vec();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        if cached_artifact_matches(&output_path, &content_owned)? {
+            return Ok(());
+        }
+        if let Ok(meta) = std::fs::symlink_metadata(&output_path)
+            && meta.is_dir()
+        {
+            bail!(
+                "cached registry artifact '{}' must be a file",
+                output_path.display()
+            );
+        }
 
-    aos_fs::write_atomic(
-        &output_path,
-        content,
-        aos_fs::AtomicWriteOptions::new().mode(0o644),
-    )
-    .with_context(|| format!("persisting registry artifact {}", output_path.display()))?;
+        aos_fs::write_atomic(
+            &output_path,
+            &content_owned,
+            aos_fs::AtomicWriteOptions::new().mode(0o644),
+        )
+        .with_context(|| format!("persisting registry artifact {}", output_path.display()))
+    })
+    .await
+    .context("joining registry artifact persistence task")??;
     Ok(())
 }
 
 /// Compares an ordinary cached artifact without following symlinks or opening FIFOs.
 pub(super) fn cached_artifact_matches(path: &Path, content: &[u8]) -> Result<bool> {
-    use std::io::Read;
-
     let Ok(file) = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -314,11 +342,13 @@ pub(super) fn cached_artifact_matches(path: &Path, content: &[u8]) -> Result<boo
     if !metadata.is_file() || metadata.len() != content.len() as u64 {
         return Ok(false);
     }
-    let mut cached = Vec::new();
-    file.take(content.len() as u64 + 1)
-        .read_to_end(&mut cached)
-        .with_context(|| format!("reading {}", path.display()))?;
-    Ok(cached == content)
+    match aos_core::io::read_bounded(file, content.len()) {
+        Ok(cached) => Ok(cached == content),
+        Err(aos_core::io::BoundedReadError::ExceedsLimit { .. }) => Ok(false),
+        Err(aos_core::io::BoundedReadError::Io(err)) => {
+            Err(err).with_context(|| format!("reading {}", path.display()))
+        }
+    }
 }
 
 pub(super) fn validate_extractable_registry_blob_ref(tree_path: &str) -> Result<()> {
@@ -329,7 +359,10 @@ pub(super) fn validate_extractable_registry_blob_ref(tree_path: &str) -> Result<
 }
 
 /// Ensure the parent directories for a cached registry artifact are real dirs.
-pub(super) async fn ensure_registry_artifact_parent(registry_cache_dir: &Path, tree_path: &str) -> Result<()> {
+pub(super) async fn ensure_registry_artifact_parent(
+    registry_cache_dir: &Path,
+    tree_path: &str,
+) -> Result<()> {
     let mut current = registry_cache_dir.to_path_buf();
     let Some(parent) = Path::new(tree_path).parent() else {
         return Ok(());
@@ -393,7 +426,10 @@ pub(super) async fn remove_cached_registry_artifact_target(output_path: &Path) -
 }
 
 /// Convert a cache path back to a slash-separated registry artifact ref.
-pub(super) fn registry_cache_relative_ref(registry_cache_dir: &Path, path: &Path) -> Option<String> {
+pub(super) fn registry_cache_relative_ref(
+    registry_cache_dir: &Path,
+    path: &Path,
+) -> Option<String> {
     let relative = path.strip_prefix(registry_cache_dir).ok()?;
     let mut parts = Vec::new();
     for component in relative.components() {
@@ -485,9 +521,17 @@ pub(super) async fn extract_optional_root_file(
         .with_context(|| format!("reading {commit}:{file}"))?
     {
         Some(content) => {
-            tokio::fs::write(&dest, &content)
-                .await
-                .with_context(|| format!("writing {}", dest.display()))?;
+            let dest_owned = dest.clone();
+            tokio::task::spawn_blocking(move || {
+                aos_fs::write_atomic(
+                    &dest_owned,
+                    &content,
+                    aos_fs::AtomicWriteOptions::new().mode(0o644),
+                )
+                .with_context(|| format!("writing {}", dest_owned.display()))
+            })
+            .await
+            .context("joining registry root file write task")??;
         }
         None => {
             if dest.exists() {

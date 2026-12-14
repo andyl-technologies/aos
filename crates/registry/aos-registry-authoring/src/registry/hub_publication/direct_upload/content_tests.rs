@@ -1,10 +1,10 @@
 //! Tests admitted immutable completion and closed options against durable pointers.
 
-use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt as _;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
+use aos_http::test_server::{TestHttpServer, TestResponse};
 use aos_hub_client::hub_types::direct_upload::*;
 use aos_hub_client::{DirectUploadCoordinator, checkpoint_namespace};
 use aos_transfer::direct_upload::{
@@ -126,58 +126,14 @@ async fn retain_completion(
     (original_complete, original_status)
 }
 
-fn request(listener: &TcpListener) -> (TcpStream, String, Vec<u8>) {
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    let mut stream = loop {
-        match listener.accept() {
-            Ok((stream, _)) => break stream,
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "expected completion request"
-                );
-                std::thread::sleep(Duration::from_millis(5));
-            }
-            Err(error) => panic!("local completion listener: {error}"),
-        }
-    };
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    let mut bytes = Vec::new();
-    loop {
-        let mut chunk = [0; 4096];
-        let count = stream.read(&mut chunk).unwrap();
-        assert_ne!(count, 0);
-        bytes.extend_from_slice(&chunk[..count]);
-        assert!(bytes.len() <= MAX_DIRECT_CONTROL_BYTES + 8192);
-        let Some(end) = bytes.windows(4).position(|bytes| bytes == b"\r\n\r\n") else {
-            continue;
-        };
-        let headers = String::from_utf8_lossy(&bytes[..end]);
-        let length = headers
-            .lines()
-            .find_map(|line| {
-                line.to_ascii_lowercase()
-                    .strip_prefix("content-length: ")
-                    .and_then(|value| value.parse::<usize>().ok())
-            })
-            .unwrap();
-        if bytes.len() == end + 4 + length {
-            return (
-                stream,
-                headers.lines().next().unwrap().to_owned(),
-                bytes[end + 4..].to_vec(),
-            );
-        }
-    }
+fn json_response(bytes: Vec<u8>) -> TestResponse {
+    TestResponse::status(200, "OK", bytes).with_header("Content-Type", "application/json")
 }
 
-fn reply(
-    stream: &mut TcpStream,
+fn complete_reply(
     batch: &DirectBatch<DirectCompleteRequest>,
     status: DirectSessionStatus,
-) {
+) -> TestResponse {
     let bytes = encode_direct_control(&DirectUploadResponse {
         operation_id: batch.operation_id.clone(),
         sessions: vec![status],
@@ -185,8 +141,7 @@ fn reply(
         errors: Vec::new(),
     })
     .unwrap();
-    write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
-    stream.write_all(&bytes).unwrap();
+    json_response(bytes)
 }
 
 #[tokio::test]
@@ -225,10 +180,6 @@ async fn exercise_retained_completions(invocation: Invocation) {
     .unwrap();
     std::fs::write(root.join("releases/1.0.0/release.json"), b"{}").unwrap();
     let pinned = super::super::inventory::publication_from_root(&root, "example/main").unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let origin = format!("http://{}", listener.local_addr().unwrap());
-    let hub = HubClient::connect_with_token(&origin, "original-owned-bearer").unwrap();
     let profile = DirectProviderProfile {
         placement_id: WireInteger::new(1),
         placement_resource_version: WireInteger::new(1),
@@ -295,6 +246,86 @@ async fn exercise_retained_completions(invocation: Invocation) {
         ..Default::default()
     };
     let checkpoint = directory.path().join("direct.sqlite");
+    let pointer_count = publication
+        .objects
+        .iter()
+        .filter(|object| object.kind == "mutable_pointer")
+        .count();
+    let request_targets: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let completed_batch: Arc<Mutex<Option<DirectBatch<DirectCompleteRequest>>>> =
+        Arc::new(Mutex::new(None));
+    let pointer_ids: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
+    let expected_complete: Arc<Mutex<Option<(DirectCompleteRequest, DirectSessionStatus)>>> =
+        Arc::new(Mutex::new(None));
+
+    let server = {
+        let capabilities = capabilities.clone();
+        let request_targets = Arc::clone(&request_targets);
+        let completed_batch = Arc::clone(&completed_batch);
+        let pointer_ids = Arc::clone(&pointer_ids);
+        let expected_complete = Arc::clone(&expected_complete);
+        TestHttpServer::serve_handler(move |req| {
+            request_targets.lock().unwrap().push(req.target.clone());
+            match invocation {
+                Invocation::ClosedOptions => {
+                    assert_eq!(req.method, "POST");
+                    assert_eq!(
+                        req.target,
+                        "/aos.hub.v1.DirectUploadService/GetCapabilities"
+                    );
+                    json_response(encode_direct_control(&capabilities).unwrap())
+                }
+                Invocation::AdmittedAdapter | Invocation::OrdinaryPublication => {
+                    assert_eq!(req.method, "POST");
+                    if req.target == "/aos.hub.v1.DirectUploadService/CompleteBatch" {
+                        let (content_original, content_status) = expected_complete
+                            .lock()
+                            .unwrap()
+                            .clone()
+                            .expect("retained completion seeded before requests");
+                        let batch: DirectBatch<DirectCompleteRequest> =
+                            decode_direct_control(&req.body).unwrap();
+                        assert_eq!(batch.items, vec![content_original]);
+                        let response = complete_reply(
+                            &batch,
+                            DirectSessionStatus {
+                                state: DirectSessionState::Committed,
+                                resource_version: WireInteger::new(2),
+                                ..content_status
+                            },
+                        );
+                        *completed_batch.lock().unwrap() = Some(batch);
+                        response
+                    } else if matches!(invocation, Invocation::OrdinaryPublication)
+                        && req.target == "/aos.hub.v1.DirectUploadService/BeginBatch"
+                    {
+                        let begin: DirectBeginBatch = decode_direct_control(&req.body).unwrap();
+                        assert_eq!(begin.items.len(), 1);
+                        let intent = &begin.items[0];
+                        assert_eq!(intent.dependency_phase, DirectDependencyPhase::Visibility);
+                        assert!(
+                            pointer_ids
+                                .lock()
+                                .unwrap()
+                                .insert(intent.client_operation_id.clone())
+                        );
+                        // Every admitted neighbor drains after the first refusal.
+                        // Stop before provider effects with a non-authentication error.
+                        TestResponse::status(409, "Conflict", Vec::new())
+                    } else {
+                        panic!(
+                            "unexpected direct upload request: {} {}",
+                            req.method, req.target
+                        );
+                    }
+                }
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let hub = HubClient::connect_with_token(&server.base_url(), "original-owned-bearer").unwrap();
+
     let first = DirectUploadCoordinator::open(
         &hub,
         capabilities.clone(),
@@ -342,58 +373,8 @@ async fn exercise_retained_completions(invocation: Invocation) {
         .unwrap()
         .clone();
     let expected_original = content_original.clone();
+    *expected_complete.lock().unwrap() = Some((content_original, content_status));
     let original_capabilities = capabilities.clone();
-    let pointer_count = publication
-        .objects
-        .iter()
-        .filter(|object| object.kind == "mutable_pointer")
-        .count();
-    let worker = std::thread::spawn(move || {
-        if matches!(invocation, Invocation::ClosedOptions) {
-            let (mut stream, route, _) = request(&listener);
-            assert!(route.starts_with("POST /aos.hub.v1.DirectUploadService/GetCapabilities "));
-            let bytes = encode_direct_control(&capabilities).unwrap();
-            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", bytes.len()).unwrap();
-            stream.write_all(&bytes).unwrap();
-            return (listener, None);
-        }
-
-        let (mut stream, route, bytes) = request(&listener);
-        assert!(route.starts_with("POST /aos.hub.v1.DirectUploadService/CompleteBatch "));
-        let batch: DirectBatch<DirectCompleteRequest> = decode_direct_control(&bytes).unwrap();
-        assert_eq!(batch.items, vec![content_original]);
-        reply(
-            &mut stream,
-            &batch,
-            DirectSessionStatus {
-                state: DirectSessionState::Committed,
-                resource_version: WireInteger::new(2),
-                ..content_status
-            },
-        );
-        if matches!(invocation, Invocation::OrdinaryPublication) {
-            let mut pointer_ids = std::collections::BTreeSet::new();
-            for _ in 0..pointer_count {
-                let (mut stream, route, bytes) = request(&listener);
-                assert!(route.starts_with("POST /aos.hub.v1.DirectUploadService/BeginBatch "));
-                let begin: DirectBeginBatch = decode_direct_control(&bytes).unwrap();
-                assert_eq!(begin.items.len(), 1);
-                let intent = &begin.items[0];
-                assert_eq!(intent.dependency_phase, DirectDependencyPhase::Visibility);
-                assert!(pointer_ids.insert(intent.client_operation_id.clone()));
-
-                // Every admitted neighbor drains after the first refusal.
-                // Stop before provider effects with a non-authentication error.
-                stream
-                    .write_all(
-                        b"HTTP/1.1 409 Conflict\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                    )
-                    .unwrap();
-            }
-            assert_eq!(pointer_ids.len(), pointer_count);
-        }
-        (listener, Some(batch))
-    });
     let prepared = aos_hub_client::PreparedDirectPublication {
         publication,
         deployment_id: "deployment".into(),
@@ -432,10 +413,13 @@ async fn exercise_retained_completions(invocation: Invocation) {
                     error.downcast_ref::<aos_transfer::direct_upload::DirectClientError>(),
                     Some(&aos_transfer::direct_upload::DirectClientError::Blocked)
                 );
+                assert_eq!(pointer_ids.lock().unwrap().len(), pointer_count);
+                assert_eq!(request_targets.lock().unwrap().len(), 1 + pointer_count);
             } else {
                 assert!(result.unwrap());
+                assert_eq!(request_targets.lock().unwrap().len(), 1);
             }
-            let (_, batch) = worker.join().unwrap();
+            let batch = completed_batch.lock().unwrap().clone();
             assert_eq!(batch.unwrap().items, vec![expected_original]);
         }
         Invocation::ClosedOptions => {
@@ -464,14 +448,14 @@ async fn exercise_retained_completions(invocation: Invocation) {
                         aos_transfer::direct_upload::DirectClientError::Checkpoint
                     ))
             );
-            let (listener, batch) = worker.join().unwrap();
-            assert!(batch.is_none());
+            assert!(completed_batch.lock().unwrap().is_none());
             assert_eq!(
-                listener.accept().unwrap_err().kind(),
-                std::io::ErrorKind::WouldBlock
+                *request_targets.lock().unwrap(),
+                vec!["/aos.hub.v1.DirectUploadService/GetCapabilities".to_string()]
             );
         }
     }
+    drop(server);
     assert_eq!(
         prepared.publication.objects.len(),
         pinned.request.objects.len()

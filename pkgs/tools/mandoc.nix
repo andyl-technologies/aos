@@ -8,8 +8,11 @@
   stdenv,
 }: let
   version = "1.14.6";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "mandoc";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -44,59 +47,39 @@ in
       hash = "sha256-i/DVcPAecKbhJIhAiIcMvtdTfzYyjVEpCesQzVMXnZw=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [zlib];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd mandoc-${version}
-        '';
+    sourceRoot = "mandoc-${version}";
+    configurePhase = ''
+      cat >configure.local <<EOF
+      PREFIX="$out"
+      SBINDIR="$out/bin"
+      MANPATH_DEFAULT="/run/current-system/sw/share/man"
+      MANPATH_BASE="/run/current-system/sw/share/man"
+      OSNAME="AOS"
+      CC="$CC"
+      AR="$AR"
+      LD_OHASH="-lutil"
+      LN="ln -sf"
+      HAVE_WCHAR=1
+      UTF8_LOCALE="C.UTF-8"
+      ${
+        if stdenv.hostPlatform.isDarwin
+        then ''
+          # Configure executes probes; these interfaces are in the Darwin
+          # SDK and must be declared for a Linux-hosted build.
+          HAVE_NTOHL=1
+          HAVE_NANOSLEEP=1
+          HAVE_ISBLANK=1
+          HAVE_STRLCAT=1
+          HAVE_STRLCPY=1
+        ''
+        else ""
       }
-      {
-        name = "configure";
-        script = ''
-          cat >configure.local <<EOF
-          PREFIX="$out"
-          SBINDIR="$out/bin"
-          MANPATH_DEFAULT="/run/current-system/sw/share/man"
-          MANPATH_BASE="/run/current-system/sw/share/man"
-          OSNAME="AOS"
-          CC="$CC"
-          AR="$AR"
-          LD_OHASH="-lutil"
-          LN="ln -sf"
-          HAVE_WCHAR=1
-          UTF8_LOCALE="C.UTF-8"
-          ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              # Configure executes probes; these interfaces are in the Darwin
-              # SDK and must be declared for a Linux-hosted build.
-              HAVE_NTOHL=1
-              HAVE_NANOSLEEP=1
-              HAVE_ISBLANK=1
-              HAVE_STRLCAT=1
-              HAVE_STRLCPY=1
-            ''
-            else ""
-          }
-          EOF
-          "$CONFIG_SHELL" ./configure
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES"'';
-      }
-      {
-        name = "install";
-        script = ''make install'';
-      }
-    ];
+      EOF
+      "$CONFIG_SHELL" ./configure
+    '';
 
     checks = {
       testing,

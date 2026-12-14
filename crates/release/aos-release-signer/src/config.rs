@@ -65,7 +65,6 @@
 //! coordinator and image assembly pin independently.
 
 use std::collections::BTreeMap;
-use std::fs;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
@@ -74,6 +73,9 @@ use aos_release_format::artifact::require_identifier;
 use aos_release_format::registry::registry_policy;
 use aos_release_format::signing::SignerRole;
 use serde::{Deserialize, Serialize};
+
+/// Maximum accepted signer configuration file size (1 MiB).
+const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// Exact configuration schema identifier.
 pub const CONFIG_SCHEMA_V1: &str = "aos.release.file-signer-config/v1";
@@ -196,8 +198,7 @@ impl SignerConfigV1 {
                 )?),
             };
         require_private_file(&path, "signer configuration", false)?;
-        let bytes = fs::read(&path)
-            .with_context(|| format!("reading signer configuration {}", path.display()))?;
+        let bytes = crate::read_regular_file(&path, MAX_CONFIG_BYTES, "signer configuration")?;
         let config: Self = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing signer configuration {}", path.display()))?;
         config.validate()?;
@@ -311,6 +312,8 @@ fn require_private_file(path: &Path, label: &str, secret: bool) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     fn config(private_key: &Path) -> SignerConfigV1 {

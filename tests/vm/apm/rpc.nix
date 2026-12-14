@@ -25,73 +25,7 @@
       {
         name = "build";
         script = ''
-          cat > builder.c <<'CEOF'
-          #include <errno.h>
-          #include <stdio.h>
-          #include <stdlib.h>
-          #include <string.h>
-          #include <sys/stat.h>
-
-          static int mkdir_if_missing(const char *path) {
-            if (mkdir(path, 0755) == 0 || errno == EEXIST) {
-              return 0;
-            }
-            fprintf(stderr, "mkdir %s: %s\n", path, strerror(errno));
-            return 1;
-          }
-
-          int main(int argc, char **argv) {
-            const char *out = getenv("out");
-            const char *bash = argc > 1 ? argv[1] : NULL;
-            char bin_dir[4096];
-            char exe_path[4096];
-
-            if (out == NULL || out[0] == '\0') {
-              fputs("missing out environment variable\n", stderr);
-              return 1;
-            }
-            if (bash == NULL || bash[0] == '\0') {
-              fputs("missing bash store path argument\n", stderr);
-              return 1;
-            }
-
-            fputs("rpc build fixture: configure\n", stderr);
-            fputs("rpc build fixture: carriage-before", stderr);
-            fputs("\rrpc build fixture: carriage-after\r\n", stderr);
-            for (int i = 0; i < 256; i++) {
-              fputc('x', stderr);
-            }
-            fputc('\n', stderr);
-            fputs("rpc build fixture: eof-tail-without-newline", stderr);
-
-            if (snprintf(bin_dir, sizeof(bin_dir), "%s/bin", out) >= (int)sizeof(bin_dir) ||
-                snprintf(exe_path, sizeof(exe_path), "%s/rpc-build-log-fixture", bin_dir) >= (int)sizeof(exe_path)) {
-              fputs("output path too long\n", stderr);
-              return 1;
-            }
-
-            if (mkdir_if_missing(out) != 0 || mkdir_if_missing(bin_dir) != 0) {
-              return 1;
-            }
-
-            FILE *exe = fopen(exe_path, "w");
-            if (exe == NULL) {
-              fprintf(stderr, "open %s: %s\n", exe_path, strerror(errno));
-              return 1;
-            }
-            fprintf(exe, "#!%s/bin/bash\nprintf 'rpc build fixture executed\\n'\n", bash);
-            if (fclose(exe) != 0) {
-              fprintf(stderr, "close %s: %s\n", exe_path, strerror(errno));
-              return 1;
-            }
-            if (chmod(exe_path, 0755) != 0) {
-              fprintf(stderr, "chmod %s: %s\n", exe_path, strerror(errno));
-              return 1;
-            }
-
-            return 0;
-          }
-          CEOF
+          cp ${./_rpc-build-fixture.c} builder.c
           mkdir -p "$out/bin"
           cc builder.c -o "$out/bin/rpc-build-log-fixture-builder"
         '';
@@ -131,10 +65,12 @@
     ++ nixRuntimeDeps;
 
   buildStreamDeps = serverDeps ++ [rpcBuildFixtureBuilder];
-  rpcBody = builtins.readFile ./_rpc.bash;
+  aosServeHelpers = builtins.readFile ./_aos-serve-helpers.bash;
+  rpcHelpers = builtins.readFile ./_rpc/_helpers.bash;
 
   mkRpcTest = {
     name,
+    script,
     entrypoint,
     rootfsDeps ? serverDeps,
     memory ? 1024,
@@ -147,17 +83,23 @@
           ${toolExports}
           ${extraExports}
         ''
-        + rpcBody
+        + aosServeHelpers
+        + "\n"
+        + rpcHelpers
+        + "\n"
+        + builtins.readFile script
         + "\n${entrypoint}\n";
     };
 in {
   rpc-cache-query-missing = mkRpcTest {
     name = "rpc-cache-query-missing";
+    script = ./_rpc/_cache.bash;
     entrypoint = "run_rpc_cache_query_missing";
   };
 
   rpc-cache-upload-download = mkRpcTest {
     name = "rpc-cache-upload-download";
+    script = ./_rpc/_cache.bash;
     entrypoint = "run_rpc_cache_upload_download";
   };
 
@@ -169,16 +111,19 @@ in {
       BASH_STORE="${pkgs.bash}"
       RPC_BUILD_FIXTURE_BUILDER="${rpcBuildFixtureBuilder}"
     '';
+    script = ./_rpc/_build-stream.bash;
     entrypoint = "run_rpc_build_stream";
   };
 
   rpc-auth-token = mkRpcTest {
     name = "rpc-auth-token";
+    script = ./_rpc/_auth-and-gc.bash;
     entrypoint = "run_rpc_auth_token";
   };
 
   rpc-gc = mkRpcTest {
     name = "rpc-gc";
+    script = ./_rpc/_auth-and-gc.bash;
     entrypoint = "run_rpc_gc";
   };
 }

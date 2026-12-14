@@ -12,8 +12,11 @@
 }: let
   version = "3.6.2";
   tag = "V3-6-2";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "lm-sensors";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -47,51 +50,27 @@ in
       hash = "sha256-xqBYflZXeKQNiIkZKL+JQ/J9NT84LVt0Wpl9Y1l4qPA=";
     };
 
-    buildDeps = [gnumake bison flex which];
+    extraBuildDeps = [bison flex which];
     runtimeDeps = [perl bash];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd lm-sensors-3-6-2
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          sed -i 's|ETCDIR "/sensors.d"|"/etc/sensors.d"|' lib/init.c
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j"$NIX_BUILD_CORES" \
-            PREFIX="$out" \
-            ETCDIR="$out/etc" \
-            BUILD_SHARED_LIB=1 \
-            BUILD_STATIC_LIB=0
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install \
-            PREFIX="$out" \
-            ETCDIR="$out/etc" \
-            BUILD_SHARED_LIB=1 \
-            BUILD_STATIC_LIB=0
-
-          for program in sensors-detect sensors-conf-convert; do
-            if [ -f "$out/sbin/$program" ]; then
-              sed -i "1s|^#!.*|#!${perl}/bin/perl|" "$out/sbin/$program"
-            fi
-          done
-        '';
-      }
+    sourceRoot = "lm-sensors-3-6-2";
+    postPatch = ''
+      sed -i 's|ETCDIR "/sensors.d"|"/etc/sensors.d"|' lib/init.c
+    '';
+    makeFlags = [
+      ''PREFIX="$out"''
+      ''ETCDIR="$out/etc"''
+      "BUILD_SHARED_LIB=1"
+      "BUILD_STATIC_LIB=0"
     ];
+    postInstall = ''
+      for program in sensors-detect sensors-conf-convert; do
+        if [ -f "$out/sbin/$program" ]; then
+          sed -i "1s|^#!.*|#!${perl}/bin/perl|" "$out/sbin/$program"
+        fi
+      done
+    '';
 
     checks = {
       testing,

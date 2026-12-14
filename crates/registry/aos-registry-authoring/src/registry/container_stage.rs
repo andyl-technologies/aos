@@ -95,7 +95,10 @@ pub fn capture_layout_objects(
             "container stage object differs from its signed descriptor: {}",
             source.display()
         );
-        match staged.persist(aos_fs::OverwritePolicy::FailIfExists, aos_fs::Durability::Full) {
+        match staged.persist(
+            aos_fs::OverwritePolicy::FailIfExists,
+            aos_fs::Durability::Full,
+        ) {
             Ok(()) => {}
             Err(error) if error.is_already_exists() => {
                 verify_object(&destination, descriptor)?;
@@ -343,16 +346,24 @@ fn retained_container_layout(
 }
 
 fn verify_object(path: &Path, descriptor: &aos_oci_types::Descriptor) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
+    let file =
+        aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow()).with_context(|| {
+            format!(
+                "container stage object has unexpected type or path: {}",
+                path.display()
+            )
+        })?;
+    let metadata = file.metadata()?;
     ensure!(
         metadata.is_file() && metadata.len() == descriptor.size,
         "container stage object has unexpected type or size: {}",
         path.display()
     );
-    let file = File::open(path)?;
-    let (digest, size) = aos_core::io::hash_reader(file)?;
+    let (digest, size) = aos_core::io::hash_reader(&file)?;
     ensure!(
-        size == descriptor.size && digest.hex() == descriptor.digest.encoded(),
+        size == descriptor.size
+            && file.metadata()?.len() == descriptor.size
+            && digest.hex() == descriptor.digest.encoded(),
         "container stage object differs from its signed digest: {}",
         path.display()
     );

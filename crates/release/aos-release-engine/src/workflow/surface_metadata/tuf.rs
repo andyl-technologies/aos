@@ -3,8 +3,7 @@
 //! Covers single-operator signing and two-round multi-party share preparation
 //! and assembly for targets, delegated, snapshot, and timestamp roles.
 
-use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context as _, Result};
@@ -97,7 +96,7 @@ impl Driver<'_> {
         };
 
         let output = work.destination_signing(name);
-        create_parent(&output)?;
+        create_parent_async(&output).await?;
         tuf::run(
             &ReleaseTufArgs {
                 to: Some(name.to_owned()),
@@ -131,7 +130,10 @@ impl Driver<'_> {
         )
         .await?;
 
-        workdir::write_new_json(&work.tuf_signing_params(name), &params)
+        let params_path = work.tuf_signing_params(name);
+        tokio::task::spawn_blocking(move || workdir::write_new_json(&params_path, &params))
+            .await
+            .context("joining TUF signing parameters write task")?
     }
 
     /// Prepares round 2 multi-party TUF snapshot signing request once targets
@@ -203,8 +205,15 @@ impl Driver<'_> {
         let delegated_role = TufRole::for_release(session.plan.release_class).signer_role();
 
         let params_path = work.tuf_signing_params(name);
-        if params_path.is_file() {
-            let params = read_tuf_signing_params(&params_path)?;
+        if tokio::fs::metadata(&params_path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
+            let params_read_path = params_path.clone();
+            let params =
+                tokio::task::spawn_blocking(move || read_tuf_signing_params(&params_read_path))
+                    .await
+                    .context("joining TUF signing parameters read task")??;
             let signing_dir = work.destination_signing(name);
             let mut shares = Vec::new();
             for kind in [
@@ -219,7 +228,7 @@ impl Driver<'_> {
                 shares.extend(tally.verified_shares.into_iter().map(|(_, path)| path));
             }
             let output = work.tuf_metadata(name);
-            create_parent(&output)?;
+            create_parent_async(&output).await?;
             tuf::run(
                 &ReleaseTufArgs {
                     to: Some(name.to_owned()),
@@ -252,7 +261,13 @@ impl Driver<'_> {
                 self.printer,
             )
             .await?;
-            return workdir::write_new_json(&work.surface_tuf_state(name), &params.state);
+            let state_path = work.surface_tuf_state(name);
+            let state = params.state;
+            return tokio::task::spawn_blocking(move || {
+                workdir::write_new_json(&state_path, &state)
+            })
+            .await
+            .context("joining surface TUF state write task")?;
         }
 
         let served = self.served_tuf(destination, true).await?;
@@ -271,7 +286,7 @@ impl Driver<'_> {
         let now = SystemTime::now();
 
         let output = work.tuf_metadata(name);
-        create_parent(&output)?;
+        create_parent_async(&output).await?;
         tuf::run(
             &ReleaseTufArgs {
                 to: None,
@@ -307,7 +322,10 @@ impl Driver<'_> {
 
         // Recorded after the set exists: it documents where the versions came
         // from, and a failed attempt observes the surface afresh.
-        workdir::write_new_json(&work.surface_tuf_state(name), &state)
+        let state_path = work.surface_tuf_state(name);
+        tokio::task::spawn_blocking(move || workdir::write_new_json(&state_path, &state))
+            .await
+            .context("joining surface TUF state write task")?
     }
 
     /// Prepares a multi-party timestamp signing request under `publish/<slug>/signing/timestamp/`.
@@ -322,15 +340,21 @@ impl Driver<'_> {
         let trust = require_tuf(config)?;
 
         let signing_dir = work.timestamp_signing(name);
-        if signing_dir.exists() {
+        if tokio::fs::try_exists(&signing_dir).await? {
             retire(work, &signing_dir, self.printer)?;
         }
-        fs::create_dir_all(&signing_dir)?;
+        tokio::fs::create_dir_all(&signing_dir).await?;
         let served = self.served_tuf(destination, false).await?;
         let previous = match &served.timestamp {
             Some(bytes) => {
                 let path = work.timestamp_signing_previous(name);
-                workdir::write_new_file(&path, bytes)?;
+                let write_path = path.clone();
+                let write_bytes = bytes.clone();
+                tokio::task::spawn_blocking(move || {
+                    workdir::write_new_file(&write_path, &write_bytes)
+                })
+                .await
+                .context("joining previous timestamp write task")??;
                 Some(path)
             }
             None => None,
@@ -379,15 +403,18 @@ impl Driver<'_> {
         let trust = require_tuf(config)?;
 
         let attempt = work.timestamp_attempt(name);
-        if attempt.exists() {
+        if tokio::fs::try_exists(&attempt).await? {
             // A previous refresh failed before signing; keep it for audit.
             retire(work, &attempt, self.printer)?;
         }
-        fs::create_dir_all(&attempt)?;
+        tokio::fs::create_dir_all(&attempt).await?;
         let metadata = MetadataFiles::find(&work.tuf_metadata(name), &session.plan)?;
 
         let request_path = work.timestamp_signing_request(name);
-        if request_path.is_file() {
+        if tokio::fs::metadata(&request_path)
+            .await
+            .is_ok_and(|metadata| metadata.is_file())
+        {
             let tally = sign::observe_request_dir(
                 config,
                 &work.timestamp_signing(name),
@@ -398,13 +425,21 @@ impl Driver<'_> {
             let pending: TimestampMetadataV1 =
                 canonical::from_slice(&payload_bytes, "pending TUF timestamp payload")?;
             let previous_source = work.timestamp_signing_previous(name);
-            let previous = if previous_source.is_file() {
-                let bytes = super::super::super::capture::control_file(
-                    &previous_source,
-                    "captured previous TUF timestamp",
-                )?;
+            let previous = if tokio::fs::metadata(&previous_source)
+                .await
+                .is_ok_and(|metadata| metadata.is_file())
+            {
                 let target = work.previous_timestamp(name);
-                workdir::write_new_file(&target, &bytes)?;
+                let target_write = target.clone();
+                tokio::task::spawn_blocking(move || -> Result<()> {
+                    let bytes = super::super::super::capture::control_file(
+                        &previous_source,
+                        "captured previous TUF timestamp",
+                    )?;
+                    workdir::write_new_file(&target_write, &bytes)
+                })
+                .await
+                .context("joining previous timestamp copy task")??;
                 Some(target)
             } else {
                 None
@@ -443,7 +478,13 @@ impl Driver<'_> {
         let previous = match &served.timestamp {
             Some(bytes) => {
                 let path = work.previous_timestamp(name);
-                workdir::write_new_file(&path, bytes)?;
+                let write_path = path.clone();
+                let write_bytes = bytes.clone();
+                tokio::task::spawn_blocking(move || {
+                    workdir::write_new_file(&write_path, &write_bytes)
+                })
+                .await
+                .context("joining previous timestamp write task")??;
                 Some(path)
             }
             None => None,
@@ -492,4 +533,11 @@ impl Driver<'_> {
         }
         Ok(())
     }
+}
+
+async fn create_parent_async(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    Ok(())
 }

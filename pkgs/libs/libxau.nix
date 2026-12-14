@@ -6,7 +6,9 @@
   buildPackages,
   xorgproto,
 }: let
-  version = "1.0.12";
+  mkXorgPackage = import ./_xorg-package.nix {
+    inherit lib mkAutotoolsPackage fetchurl buildPackages;
+  };
   probeSource = ''
     #include <stdio.h>
     #include <string.h>
@@ -56,9 +58,14 @@
     exit_code = 0;
   };
 in
-  mkAutotoolsPackage {
-    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
+  mkXorgPackage {
     pname = "libxau";
+    upstreamName = "libXau";
+    # Keep module compatibility at this release until a broader policy is reviewed.
+    version = "1.0.12";
+    versionPin = true;
+    hash = "1yy0gx3psxyjcj284xhh44labav7b5zs7gcrks9xi6nklggy9l3l";
+
     smokeTest = lib.qualification.commandProbe {
       primary = {
         input = "An X authorization record with a four-byte cookie.";
@@ -94,29 +101,14 @@ in
         ];
       };
     };
-    # Keep module compatibility at this release until a broader policy is reviewed.
-    version = "=${version}";
-    src = fetchurl {
-      urls = ["https://www.x.org/releases/individual/lib/libXau-${version}.tar.xz"];
-      hash = "1yy0gx3psxyjcj284xhh44labav7b5zs7gcrks9xi6nklggy9l3l";
-    };
-    buildDeps = [buildPackages.pkg-config];
+
     runtimeDeps = [xorgproto];
     propagatedDeps = [xorgproto];
 
-    dontDisableStatic = true;
     configureFlags = [
       "--enable-shared"
       "--enable-static"
     ];
-    doCheck = true;
-    postInstall = ''
-      mkdir -p "$out/share/licenses/libxau"
-      cp COPYING "$out/share/licenses/libxau/"
-    '';
-    meta = {
-      description = "X11 authorization-file library";
-      homepage = "https://www.x.org/";
-      license = "MIT";
-    };
+
+    description = "X11 authorization-file library";
   }

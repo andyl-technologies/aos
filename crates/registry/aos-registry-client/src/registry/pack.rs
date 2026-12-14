@@ -9,6 +9,9 @@ pub const ZSTD_LEVEL: &str = "-22";
 /// Long-distance window used by producer and consumer.
 pub const ZSTD_LONG: &str = "27";
 
+/// Maximum size accepted when loading a zstd decompression dictionary.
+const MAX_ZSTD_DICT_BYTES: usize = 16 * 1024 * 1024;
+
 /// Generate a self-contained full pack over `release_commit`.
 ///
 /// # Errors
@@ -111,8 +114,11 @@ fn decompress_zstd_bounded(
 
     let dict_bytes = match dictionary {
         Some(dictionary) => Some(
-            std::fs::read(dictionary)
-                .with_context(|| format!("reading zstd dictionary {}", dictionary.display()))?,
+            aos_fs::read_regular(
+                dictionary,
+                aos_fs::RegularReadOptions::follow(MAX_ZSTD_DICT_BYTES),
+            )
+            .with_context(|| format!("reading zstd dictionary {}", dictionary.display()))?,
         ),
         None => None,
     };

@@ -23,7 +23,7 @@ mod generate;
 mod static_gc;
 
 pub use closure_discovery::{collect_static_cache_roots, registry_has_store_roots};
-pub use generate::{generate_static_cache, generate_static_cache_with_roots};
+pub use generate::{StaticCacheOptions, generate_static_cache, generate_static_cache_with_roots};
 pub use static_gc::{gc_static_cache, gc_static_cache_retaining_paths};
 
 use std::collections::BTreeSet;
@@ -56,6 +56,9 @@ pub(super) const NAR_ZSTD_LEVEL: i32 = 3;
 /// Each metadata query or NAR dump also owns pipes and files, so CPU capacity
 /// must not determine how many store processes can be open at once.
 pub(super) const MAX_STORE_PROCESS_WORKERS: usize = 16;
+
+/// Upper bound for reading staged `.narinfo` metadata files.
+pub(super) const MAX_NARINFO_BYTES: usize = 1024 * 1024;
 
 /// Maximum uploads kept in flight per destination. The `aos_transfer`
 /// connection pool enforces the real per-host limit (8 connections);
@@ -243,31 +246,19 @@ pub async fn upload_static_cache(
     let (root_narinfos, member_narinfos): (Vec<_>, Vec<_>) = narinfos
         .into_iter()
         .partition(|(stem, _)| root_hashes.contains(stem.as_str()));
-    upload_concurrently(member_narinfos.into_iter().map(|(stem, path)| async move {
-        let relative_path = format!("{stem}.narinfo");
-        if !no_skip && cache.exists(&relative_path).await? {
-            return Ok(());
-        }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        cache.put_narinfo(&stem, &content).await
-    }))
-    .await?;
-
-    upload_concurrently(root_narinfos.into_iter().map(|(stem, path)| async move {
-        let relative_path = format!("{stem}.narinfo");
-        if !no_skip && cache.exists(&relative_path).await? {
-            return Ok(());
-        }
-        let content = std::fs::read_to_string(&path)
-            .with_context(|| format!("reading {}", path.display()))?;
-        cache.put_narinfo(&stem, &content).await
-    }))
-    .await?;
+    upload_narinfo_batch(cache, member_narinfos, no_skip).await?;
+    upload_narinfo_batch(cache, root_narinfos, no_skip).await?;
 
     let cache_info_path = output_dir.join("nix-cache-info");
-    let cache_info = std::fs::read_to_string(&cache_info_path)
-        .with_context(|| format!("reading {}", cache_info_path.display()))?;
+    let cache_info = tokio::task::spawn_blocking(move || {
+        aos_fs::read_regular_to_string(
+            &cache_info_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_NARINFO_BYTES),
+        )
+        .with_context(|| format!("reading {}", cache_info_path.display()))
+    })
+    .await
+    .context("joining nix-cache-info read task")??;
     cache.put_cache_info(&cache_info).await?;
     #[cfg(unix)]
     if let Some(hub) = cache.as_hub_upload() {
@@ -276,6 +267,32 @@ pub async fn upload_static_cache(
 
     printer.success(&format!("Uploaded static cache files to {upload_url}"));
     Ok(())
+}
+
+/// Uploads a batch of `.narinfo` files concurrently, offloading bounded disk
+/// reads onto the blocking thread pool.
+async fn upload_narinfo_batch(
+    cache: &dyn backend::CacheBackend,
+    narinfos: Vec<(String, PathBuf)>,
+    no_skip: bool,
+) -> Result<()> {
+    upload_concurrently(narinfos.into_iter().map(|(stem, path)| async move {
+        let relative_path = format!("{stem}.narinfo");
+        if !no_skip && cache.exists(&relative_path).await? {
+            return Ok(());
+        }
+        let content = tokio::task::spawn_blocking(move || {
+            aos_fs::read_regular_to_string(
+                &path,
+                aos_fs::RegularReadOptions::nofollow(MAX_NARINFO_BYTES),
+            )
+            .with_context(|| format!("reading {}", path.display()))
+        })
+        .await
+        .context("joining narinfo read task")??;
+        cache.put_narinfo(&stem, &content).await
+    }))
+    .await
 }
 
 /// Drive a set of upload futures with at most [`UPLOAD_CONCURRENCY`] in

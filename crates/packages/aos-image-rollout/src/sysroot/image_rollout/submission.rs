@@ -3,7 +3,6 @@
 //! These entry points append ordinary package configuration to the retained
 //! native profile descriptor. They never submit a caller-authored effect graph.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -13,10 +12,10 @@ use aos_cli_ui::output::Printer;
 use serde_json::Value;
 
 use super::{ImageRolloutRequest, RolloutImageIdentity, is_qualified_image_rollout};
-use aos_package_manager::profile::{Generation, Profile};
 use crate::sysroot::{SystemTransitionMode, running_image_generation};
-use aos_package_manager::types::ImageGeneration;
 use aos_deployment::evaluation::Evaluation;
+use aos_package_manager::profile::{Generation, Profile};
+use aos_package_manager::types::ImageGeneration;
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::types::ProfileScope;
 
@@ -26,8 +25,9 @@ pub(super) fn evaluation(config: &ApmConfig) -> Result<(Evaluation, PathBuf)> {
         "image selection requires the system profile"
     );
     let profile = Profile::open_readonly(config.scope);
-    let number = aos_package_manager::profile::deployment::current_committed_generation(&profile.path)?
-        .context("image selection requires a committed native system profile")?;
+    let number =
+        aos_package_manager::profile::deployment::current_committed_generation(&profile.path)?
+            .context("image selection requires a committed native system profile")?;
     let generation = Generation {
         number,
         path: profile.path.join(format!("gen-{number}")),
@@ -147,14 +147,17 @@ pub(crate) fn submit_image_selection(
     let staging = tempfile::tempdir()?;
     let json = serde_json::to_string(&serde_json::json!({"rollout":request,"qualified":qualified,
         "restart":matches!(mode, SystemTransitionMode::Reboot)}))?;
-    fs::write(
-        source.path().join("image-selection.nix"),
-        format!(
-            "{{ ... }}: {{ aos.imageRollout.requests = [ (builtins.fromJSON {}) ]; }}\n",
-            aos_deployment::nix::nix_string(&json)
-        ),
+    let module = format!(
+        "{{ ... }}: {{ aos.imageRollout.requests = [ (builtins.fromJSON {}) ]; }}\n",
+        aos_deployment::nix::nix_string(&json)
+    );
+    aos_fs::write_atomic(
+        &source.path().join("image-selection.nix"),
+        module.as_bytes(),
+        aos_fs::AtomicWriteOptions::new(),
     )?;
-    let snapshot = aos_package_manager::runtime_modules::snapshot(source.path(), staging.path(), true)?;
+    let snapshot =
+        aos_package_manager::runtime_modules::snapshot(source.path(), staging.path(), true)?;
     let (mut evaluated, _) = evaluation(config)?;
     evaluated
         .configuration
@@ -163,16 +166,19 @@ pub(crate) fn submit_image_selection(
         .as_str()
         .context("native image request did not select an effect")?
         .to_owned();
-    match aos_package_manager::install::native::append_runtime_snapshot(config, &snapshot, printer) {
+    match aos_package_manager::install::native::append_runtime_snapshot(config, &snapshot, printer)
+    {
         Ok(_) => Ok(()),
         Err(error) if qualified => {
             // A reboot may intentionally leave the aggregate transaction pending.
             // Only the exact admitted effect with a completed restart receipt is accepted.
-            let receipt: Value =
-                match fs::read("/var/lib/profiles/image/active-native-rollout.json") {
-                    Ok(bytes) if bytes.len() <= 64 * 1024 => serde_json::from_slice(&bytes)?,
-                    _ => return Err(error),
-                };
+            let receipt: Value = match aos_fs::read_regular_optional(
+                Path::new("/var/lib/profiles/image/active-native-rollout.json"),
+                aos_fs::RegularReadOptions::nofollow(64 * 1024),
+            ) {
+                Ok(Some(bytes)) => serde_json::from_slice(&bytes)?,
+                _ => return Err(error),
+            };
             if receipt.get("effect").and_then(Value::as_str) == Some(&effect)
                 && receipt
                     .pointer("/phases/candidate-restart")

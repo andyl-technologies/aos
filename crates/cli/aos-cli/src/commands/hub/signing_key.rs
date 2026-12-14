@@ -280,9 +280,17 @@ fn signing_purpose(value: &str) -> Result<&'static str> {
     }
 }
 
+/// Maximum accepted size for a signing public key file (64 KiB).
+const MAX_SIGNING_PUBLIC_KEY_BYTES: u64 = 64 * 1024;
+
 fn read_signing_public_key(path: &std::path::Path) -> Result<String> {
-    let public_key = std::fs::read_to_string(path)
-        .with_context(|| format!("reading signing public key from {}", path.display()))?;
+    let bytes = crate::commands::input::read_bounded_file(
+        path,
+        MAX_SIGNING_PUBLIC_KEY_BYTES,
+        "signing public key",
+    )?;
+    let public_key = String::from_utf8(bytes)
+        .with_context(|| format!("signing public key {} is not valid UTF-8", path.display()))?;
     anyhow::ensure!(!public_key.is_empty(), "signing public-key file is empty");
     Ok(public_key)
 }

@@ -1,17 +1,13 @@
 ##! fuse3 — Filesystem in Userspace library and mount helper
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  meson,
-  ninja,
-  pkg-config,
-  python3,
   util-linux,
 }: let
   version = "3.17.4";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "fuse3";
     smokeTest = lib.qualification.cCompileProbe {
@@ -49,10 +45,10 @@ in
       hash = "sha256-3SHRVFwF5zraWUuT/lkzUbfb8QlA/ZO5NLk5VRMQizQ=";
     };
 
-    buildDeps = [meson ninja pkg-config python3];
     runtimeDeps = [util-linux];
     propagatedDeps = [];
-    mesonFlags = builtins.concatStringsSep " " [
+
+    mesonFlags = [
       "-Duseroot=false"
       "-Dinitscriptdir="
       "-Dexamples=false"
@@ -61,12 +57,12 @@ in
     ];
 
     postPatch = ''
-      sed -i         -e "s|/bin/mount|${util-linux}/bin/mount|g"         -e "s|/bin/umount|${util-linux}/bin/umount|g"         lib/mount_util.c
+      sed -i \
+        -e "s|/bin/mount|${util-linux}/bin/mount|g" \
+        -e "s|/bin/umount|${util-linux}/bin/umount|g" \
+        lib/mount_util.c
       sed -i "s|/bin/sh|$CONFIG_SHELL|g" util/mount.fuse.c
     '';
-
-    preBuild = ''export PYTHONPATH="${meson}/lib/python3/site-packages"'';
-    preInstall = ''export PYTHONPATH="${meson}/lib/python3/site-packages"'';
 
     checks = {
       testing,

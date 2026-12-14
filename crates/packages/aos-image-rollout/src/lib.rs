@@ -51,9 +51,8 @@ pub async fn run_package_command(
     } = command
     {
         aos_package_manager::prepare_command_environment(command)?;
-        let config = config::ApmConfig::load(
-            aos_package_manager::runtime_boundary::configuration_scope(),
-        )?;
+        let config =
+            config::ApmConfig::load(aos_package_manager::runtime_boundary::configuration_scope())?;
         return sysroot::rollback_system(&config, *generation, *list, dry_run, printer).await;
     }
 
@@ -100,13 +99,15 @@ pub async fn run_package_command(
             sysroot::install_system(
                 &config,
                 std::slice::from_ref(package),
-                registry.as_deref(),
-                None,
-                None,
-                dry_run,
-                yes,
-                parse_system_transition_mode(transition.reboot),
-                transition.drain,
+                &sysroot::InstallSystemOptions {
+                    registry_filter: registry.as_deref(),
+                    image_format: None,
+                    image_output: None,
+                    dry_run,
+                    yes,
+                    transition_mode: parse_system_transition_mode(transition.reboot),
+                    drain: transition.drain,
+                },
                 printer,
             )
             .await
@@ -121,13 +122,15 @@ pub async fn run_package_command(
             sysroot::install_system(
                 &config,
                 std::slice::from_ref(package),
-                registry.as_deref(),
-                Some(format),
-                output.as_deref(),
-                dry_run,
-                yes,
-                SystemTransitionMode::Advisory,
-                false,
+                &sysroot::InstallSystemOptions {
+                    registry_filter: registry.as_deref(),
+                    image_format: Some(format),
+                    image_output: output.as_deref(),
+                    dry_run,
+                    yes,
+                    transition_mode: SystemTransitionMode::Advisory,
+                    drain: false,
+                },
                 printer,
             )
             .await

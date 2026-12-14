@@ -11,7 +11,11 @@
   kmod,
 }: let
   version = "2.3.5";
-  payload = mkDerivation {
+  mkGoEnv = import ../build-support/_go-env.nix;
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
+  payload = mkMakePackage {
     pname = "containerd-payload";
     inherit version;
     src = fetchurl {
@@ -20,53 +24,27 @@
       ];
       hash = "sha256-qZpNypgGEGT/TLNdJ9HsI0VxfpEIyCIyn87JHccr/5Y=";
     };
-    buildDeps = [gnumake buildPackages.go];
+    extraBuildDeps = [buildPackages.go];
     runtimeDeps = [runc];
     disallowedReferences = [buildPackages.go];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd containerd-${version}
-        '';
-      }
-      {
-        name = "setup-gopath";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          mkdir -p $GOPATH/src/github.com/containerd
-          ln -sf $PWD $GOPATH/src/github.com/containerd/containerd
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export GOPATH=$TMPDIR/go
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=0
-          export GOPROXY=off
-          export GOFLAGS="-trimpath"
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          mkdir -p "$GOCACHE"
-          make SHELL="$CONFIG_SHELL" VERSION=v${version} \
-            REVISION=v${version} \
-            STATIC=1 \
-            GO_BUILD_FLAGS="-trimpath" \
-            binaries
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/bin
-          install -m 755 bin/* $out/bin/
-        '';
-      }
+    sourceRoot = "containerd-${version}";
+    preBuild = mkGoEnv {
+      cgoEnabled = false;
+      goFlags = "-trimpath";
+      gopathImportPath = "github.com/containerd/containerd";
+    };
+    buildFlags = [
+      ''SHELL="$CONFIG_SHELL"''
+      "VERSION=v${version}"
+      "REVISION=v${version}"
+      "STATIC=1"
+      ''GO_BUILD_FLAGS="-trimpath"''
     ];
+    buildTargets = ["binaries"];
+    installPhase = ''
+      mkdir -p $out/bin
+      install -m 755 bin/* $out/bin/
+    '';
   };
 in
   mkDerivation {

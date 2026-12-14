@@ -28,7 +28,9 @@ async fn invoke(
     let request_bytes = capture::control_file(&args.request, "signing request")?;
     let request: SigningRequest = canonical::from_slice(&request_bytes, "signing request")?;
     let payload = capture::control_file(&args.payload, "signing payload")?;
-    let (key_id, key_path) = parse_key_spec(&args.trusted_key)?;
+    let key_spec = aos_crypto::key_spec::parse_key_spec(&args.trusted_key)
+        .context("trusted signer key must use nonempty KEY_ID=PATH")?;
+    let (key_id, key_path) = (key_spec.key_id, Path::new(key_spec.path));
     if key_id != request.key_id {
         bail!("trusted signer key id does not match the request");
     }
@@ -48,7 +50,7 @@ async fn invoke(
         )
         .await?;
     let response_bytes = canonical::to_vec(&response)?;
-    write_new_file(&args.output, &response_bytes)?;
+    crate::write_new_file(&args.output, &response_bytes)?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.signer-result/v1",
@@ -65,19 +67,4 @@ async fn invoke(
         args.output.display()
     ));
     Ok(())
-}
-
-fn parse_key_spec(value: &str) -> Result<(&str, &Path)> {
-    let spec = aos_crypto::key_spec::parse_key_spec(value)
-        .context("trusted signer key must use nonempty KEY_ID=PATH")?;
-    Ok((spec.key_id, Path::new(spec.path)))
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    aos_fs::write_atomic(
-        path,
-        bytes,
-        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
-    )
-    .with_context(|| format!("installing signer response {}", path.display()))
 }

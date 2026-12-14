@@ -14,6 +14,8 @@
     ++ (import ./submodules.nix {inherit lib;})
     ++ (import ./extensible.nix {inherit lib;})
     ++ (import ./operator-priority.nix {inherit lib;})
+    ++ (import ./package-ownership.nix {inherit lib;})
+    ++ (import ./runtime-options.nix {inherit lib;})
     ++ (import ./package-roots.nix {inherit lib;});
 
   evalAssertions =

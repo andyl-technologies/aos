@@ -4,6 +4,7 @@ use anyhow::Context;
 use tokio::io::AsyncReadExt;
 
 use super::*;
+use crate::multipart::resume;
 
 /// Adapts the S3 multipart RPCs to the backend-neutral upload manager.
 pub(super) struct S3MultipartBackend<'a> {

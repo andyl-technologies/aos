@@ -22,7 +22,6 @@ pub use workflow::{
 /// Registry workspace and authoring commands exposed by `apr`.
 #[derive(Subcommand)]
 pub enum RegistryCommand {
-    // ----- Registry Lifecycle -----
     /// Initialize a new empty registry
     Create {
         /// Registry name
@@ -121,7 +120,7 @@ pub enum RegistryCommand {
         #[command(subcommand)]
         command: KeysCommand,
     },
-    // ----- Package Entries -----
+
     /// Publish a package to the registry from a store path
     Publish(Box<RegistryPublishArgs>),
     /// Remove a package entry from the registry
@@ -150,7 +149,6 @@ pub enum RegistryCommand {
         registry: Option<String>,
     },
 
-    // ----- Registry Query -----
     /// Show a package entry from the registry
     Show {
         /// Package name
@@ -220,7 +218,6 @@ pub enum RegistryCommand {
         registry: Option<String>,
     },
 
-    // ----- Git Workflow -----
     /// Show working tree status
     Status {
         /// Registry to operate on
@@ -348,7 +345,6 @@ pub enum RegistryCommand {
     /// Run the ordered producer release pipeline
     Release(Box<RegistryReleaseArgs>),
 
-    // ----- Release -----
     /// Create a git tag
     Tag {
         /// Tag name

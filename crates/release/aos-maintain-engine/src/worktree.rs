@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::Sha256Digest;
@@ -12,6 +12,8 @@ use aos_package_maintenance::identity::RunId;
 use aos_package_maintenance::plan::PackageUpdatePlanV1;
 use aos_package_maintenance::run::{PackageUpdateRunV1, validate_branch_prefix};
 use aos_package_maintenance::workflow::{ActorClass, RunState};
+
+use crate::git::git_text;
 
 use super::state::{self, StateStore};
 
@@ -133,15 +135,12 @@ fn create(root: &Path, destination: &Path, branch: &str, commit: &str) -> Result
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).context("creating managed worktree parent")?;
     }
-    let output = Command::new("git")
-        .arg("-C")
-        .arg(root)
+    let mut command = aos_proc::noninteractive_git(root);
+    command
         .args(["worktree", "add", "-b", branch])
         .arg(destination)
-        .arg(commit)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
+        .arg(commit);
+    let output = aos_proc::run_bounded(command, &aos_proc::CommandLimits::new())
         .context("creating isolated maintenance worktree")?;
     if !output.status.success() {
         let detail = String::from_utf8_lossy(&output.stderr);
@@ -220,7 +219,7 @@ fn validate_destination(path: &Path) -> Result<()> {
 /// Returns an error when the resolved prefix fails validation or when no
 /// branch prefix is configured.
 pub(super) fn resolve_branch_prefix(root: &Path, explicit: Option<&str>) -> Result<String> {
-    resolve_branch_prefix_with(explicit, |key| git_config_get(root, key))
+    resolve_branch_prefix_with(explicit, |key| crate::git::git_config_get(root, key))
 }
 
 fn resolve_branch_prefix_with(
@@ -256,26 +255,6 @@ fn resolve_branch_prefix_with(
     bail!(
         "no maintenance branch prefix is configured; pass --branch-prefix <name>/ (or set AOS_BRANCH_PREFIX) or run `git config aos.branchPrefix <name>/`"
     );
-}
-
-fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
-    let output = git(root, &["config", "--get", key])?;
-    match output.status.code() {
-        Some(0) => {
-            let value = String::from_utf8(output.stdout)
-                .with_context(|| format!("git config {key} is not UTF-8"))?;
-            let trimmed = value.trim();
-            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
-        }
-        Some(1) => Ok(None),
-        _ => {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            bail!(
-                "Git could not read config key {key}: {}",
-                stderr.trim().chars().take(512).collect::<String>()
-            );
-        }
-    }
 }
 
 fn available_branch(
@@ -334,16 +313,6 @@ fn branch_exists(root: &Path, branch: &str) -> Result<bool> {
     }
 }
 
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
-}
-
 fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
     crate::git::run_git(root, arguments)
 }
@@ -351,6 +320,7 @@ fn git(root: &Path, arguments: &[&str]) -> Result<Output> {
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
+    use std::process::Command;
 
     use super::*;
 

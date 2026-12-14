@@ -68,7 +68,6 @@ pub const QUALIFICATION_CASE: &str = "aos.release.qualification-case/v2";
 mod k3s_tests;
 
 #[cfg(test)]
-#[path = "release_tests/tests.rs"]
 mod tests;
 
 /// A prior accepted snapshot selected before qualification begins.
@@ -136,7 +135,11 @@ impl ReleaseTest {
     /// Returns an error for an unsupported case schema or failed canonical
     /// encoding.
     pub fn digest(&self) -> Result<Sha256Digest> {
-        require_schema(&self.schema_version, QUALIFICATION_CASE, "qualification case")?;
+        require_schema(
+            &self.schema_version,
+            QUALIFICATION_CASE,
+            "qualification case",
+        )?;
         Sha256Digest::of_canonical(QUALIFICATION_CASE, self)
     }
 }

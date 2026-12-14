@@ -233,10 +233,14 @@ impl Profile {
     ///
     /// Returns an error if `state.json` cannot be read or parsed.
     pub fn state(&self) -> Result<ProfileState> {
+        const MAX_PROFILE_STATE_BYTES: usize = 64 * 1024;
         let state_path = self.path.join("state.json");
-        let data = std::fs::read_to_string(&state_path)
-            .with_context(|| format!("reading {}", state_path.display()))?;
-        let state: ProfileState = serde_json::from_str(&data)
+        let bytes = aos_fs::read_regular(
+            &state_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_PROFILE_STATE_BYTES),
+        )
+        .with_context(|| format!("reading {}", state_path.display()))?;
+        let state: ProfileState = serde_json::from_slice(&bytes)
             .with_context(|| format!("parsing {}", state_path.display()))?;
         Ok(state)
     }
@@ -424,10 +428,24 @@ fn read_root_dir(dir: &Path) -> Result<Vec<(String, PathBuf)>> {
     Ok(results)
 }
 
+/// Atomically writes `bytes` to `path` with POSIX `mode` and durable parent sync.
+///
+/// Stages the payload in a unique same-directory temporary file, applies
+/// `mode`, syncs the file, atomically renames it into place, and syncs the
+/// parent directory.
+///
+/// # Errors
+///
+/// Returns an error if staging, setting permissions, writing, syncing, or
+/// renaming fails.
+pub fn write_atomic_file(path: &Path, bytes: &[u8], mode: u32) -> Result<()> {
+    aos_fs::write_atomic(path, bytes, aos_fs::AtomicWriteOptions::new().mode(mode))
+        .with_context(|| format!("atomically writing {}", path.display()))
+}
+
 /// Write data to a file atomically via a temp file and rename.
 pub(crate) fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
-    aos_fs::write_atomic(path, data, aos_fs::AtomicWriteOptions::new().mode(0o644))
-        .with_context(|| format!("atomically writing {}", path.display()))
+    write_atomic_file(path, data, 0o644)
 }
 
 #[cfg(test)]

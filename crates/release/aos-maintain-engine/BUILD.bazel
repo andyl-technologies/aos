@@ -18,7 +18,6 @@ COMMON_DEPS = [
     "//crates/core/aos-core:aos_core",
     "//crates/core/aos-crypto:aos_crypto",
     "//crates/core/aos-fs:aos_fs",
-    "//crates/core/aos-http:aos_http",
     "//crates/core/aos-proc:aos_proc",
     "//crates/core/aos-sshsig:aos_sshsig",
     "//crates/nix/aos-nix:aos_nix",
@@ -54,7 +53,9 @@ rust_library(
     srcs = glob(["src/**/*.rs"]),
     crate_root = "src/lib.rs",
     package = PACKAGE,
-    deps = COMMON_DEPS,
+    deps = COMMON_DEPS + [
+        "//crates/core/aos-http:aos_http",
+    ],
 )
 
 rust_library(
@@ -65,12 +66,18 @@ rust_library(
     crate_root = "src/lib.rs",
     package = PACKAGE,
     deps = COMMON_DEPS + [
+        "//crates/core/aos-http:aos_http",
         "@aos_crates//:clap",
     ],
 )
 
 rust_test(
     name = "aos_maintain_engine_test",
-    crate = ":aos_maintain_engine",
+    srcs = glob(["src/**/*.rs"]),
+    crate_root = "src/lib.rs",
+    edition = "2024",
     env = {"PATH": TEST_TOOLS_PATH},
+    deps = COMMON_DEPS + [
+        "//crates/core/aos-http:aos_http_test_support",
+    ],
 )

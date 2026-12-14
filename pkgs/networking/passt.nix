@@ -7,8 +7,11 @@
   gnumake,
 }: let
   version = "2026_07_28.f8df3f1";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "passt";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -33,40 +36,24 @@ in
       urls = ["https://passt.top/passt/snapshot/passt-${version}.tar.gz"];
       hash = "sha256-Kz7/s9zR9rG0baOiQZwDdQjSS8OfkFE7u7Zg6OtlIOU=";
     };
-    buildDeps = [gnumake buildPackages.glibc.bin];
+    extraBuildDeps = [buildPackages.glibc.bin];
     runtimeDeps = [];
     propagatedDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd passt-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          sed -i "1s|^#!.*|#!$CONFIG_SHELL|" seccomp.sh doc/demo.sh
-          sed -i \
-            's|PAGE_SIZE=$(shell getconf PAGE_SIZE)|PAGE_SIZE=$(shell ${buildPackages.glibc.bin}/bin/getconf PAGE_SIZE)|' \
-            Makefile
-        '';
-      }
-      {
-        name = "build";
-        script = ''make -j"$NIX_BUILD_CORES" VERSION=${version}'';
-      }
-      {
-        name = "install";
-        script = ''
-          make install prefix="$out" VERSION=${version}
-          "$out/bin/passt" --version 2>&1 | grep -q '${version}'
-          test -x "$out/bin/pasta"
-          test -x "$out/bin/passt-repair"
-        '';
-      }
-    ];
+
+    sourceRoot = "passt-${version}";
+    postPatch = ''
+      sed -i "1s|^#!.*|#!$CONFIG_SHELL|" seccomp.sh doc/demo.sh
+      sed -i \
+        's|PAGE_SIZE=$(shell getconf PAGE_SIZE)|PAGE_SIZE=$(shell ${buildPackages.glibc.bin}/bin/getconf PAGE_SIZE)|' \
+        Makefile
+    '';
+    makeFlags = ["VERSION=${version}"];
+    installFlags = [''prefix="$out"''];
+    postInstall = ''
+      "$out/bin/passt" --version 2>&1 | grep -q '${version}'
+      test -x "$out/bin/pasta"
+      test -x "$out/bin/passt-repair"
+    '';
     checks = {
       testing,
       self,

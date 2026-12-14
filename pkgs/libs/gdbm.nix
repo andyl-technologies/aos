@@ -1,9 +1,8 @@
 ##! gdbm — GNU database manager
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   gettext,
   patch,
   readline,
@@ -12,7 +11,7 @@
 }: let
   version = "1.26";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "gdbm";
     smokeTest = lib.qualification.cCompileProbe {
@@ -43,7 +42,7 @@ in
       hash = "sha256-aiRQShTeSnRBA9y5Nr6Xbfb76IzP8mBl5UwcR5RvSl4=";
     };
 
-    buildDeps = [gnumake gettext] ++ lib.optionals stdenv.hostPlatform.isLinux [patch];
+    buildDeps = [gettext] ++ lib.optionals stdenv.hostPlatform.isLinux [patch];
 
     # Strict flexible-array checks reject the lexer's one-element tail buffers.
     # Patch both the lexer input and its generated C without weakening hardening.
@@ -52,7 +51,9 @@ in
     # Linux gdbmtool links ncurses directly in addition to readline.
     runtimeDeps = [readline] ++ lib.optionals stdenv.hostPlatform.isLinux [ncurses];
     propagatedDeps = [readline];
-    configureFlags = builtins.concatStringsSep " " [
+
+    dontDisableStatic = true;
+    configureFlags = [
       "--enable-libgdbm-compat"
       "--enable-nls"
       "--enable-memory-mapped-io"

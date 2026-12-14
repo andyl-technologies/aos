@@ -1,10 +1,9 @@
 ##! nmap — Network exploration and security scanner
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
-  gnumake,
   pkg-config,
   patch,
   libpcap,
@@ -18,7 +17,7 @@
 }: let
   version = "7.99";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nmap";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -58,14 +57,19 @@ in
       hash = "sha256-31Ekkv/RCOU6J6BvJthjW76J4OVpRV3I/+8FjANdUbI=";
     };
 
-    buildDeps = [gnumake pkg-config patch];
+    buildDeps = [pkg-config patch];
     runtimeDeps = [libpcap openssl lua pcre2 liblinear libssh2 zlib python3];
     propagatedDeps = [];
     # Ndiff is installed directly below because AOS does not yet package the
     # generic Python wheel frontend used by Nmap's upstream install target.
     # Zenmap is a separate graphical application and requires a GTK stack;
     # this package provides Nmap's complete command-line tool suite.
-    configureFlags = "--with-liblua=${lua} --without-ndiff --without-zenmap";
+    dontDisableStatic = true;
+    configureFlags = [
+      "--with-liblua=${lua}"
+      "--without-ndiff"
+      "--without-zenmap"
+    ];
 
     postPatch = ''
       patch -p1 < ${./nmap-openssl4.patch}${

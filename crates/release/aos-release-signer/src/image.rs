@@ -7,8 +7,11 @@
 //! digests and verifies independently before installing them.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
 use aos_release_format::canonical;
@@ -20,6 +23,24 @@ const MODULE_SIGNATURE_MAGIC: &[u8] = b"~Module signature appended~\n";
 
 /// `PKEY_ID_PKCS7` in the kernel's `module_signature.id_type` field.
 const PKEY_ID_PKCS7: u8 = 2;
+
+/// Maximum Authenticode signature overhead beyond the unsigned PE image.
+const MAX_PE_SIGNATURE_OVERHEAD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum accepted DER PKCS#7 kernel-module signature size.
+const MAX_PKCS7_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum accepted raw RSA signature or DER public-key size.
+const MAX_RSA_OUTPUT_BYTES: usize = 64 * 1024;
+
+/// Maximum wall-clock runtime allowed for a single `sbsign` or `openssl` call.
+const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Polling interval while waiting for a signing tool subprocess to exit.
+const TOOL_POLL_INTERVAL: Duration = Duration::from_millis(25);
+
+/// Maximum diagnostic bytes retained from a signing tool's stdout or stderr.
+const MAX_TOOL_DIAGNOSTIC_BYTES: usize = 64 * 1024;
 
 /// Signs one PE/COFF image with Authenticode through `sbsign`.
 ///
@@ -48,7 +69,10 @@ pub fn sign_pe(sbsign: &Path, key: &Path, certificate: &Path, unsigned: &[u8]) -
             path_text(&input)?,
         ],
     )?;
-    let signed = fs::read(&output).context("reading sbsign output")?;
+    let max_signed = unsigned
+        .len()
+        .saturating_add(MAX_PE_SIGNATURE_OVERHEAD_BYTES);
+    let signed = crate::read_regular_file(&output, max_signed, "sbsign output")?;
     if signed.len() <= unsigned.len() {
         bail!("sbsign produced an output no larger than its input");
     }
@@ -102,7 +126,7 @@ pub fn sign_kernel_module(
             path_text(&signature)?,
         ],
     )?;
-    let pkcs7 = fs::read(&signature).context("reading CMS signature")?;
+    let pkcs7 = crate::read_regular_file(&signature, MAX_PKCS7_BYTES, "CMS signature")?;
     append_module_signature(module, &pkcs7)
 }
 
@@ -125,9 +149,7 @@ pub(crate) fn append_module_signature(module: &[u8], pkcs7: &[u8]) -> Result<Vec
     Ok(signed)
 }
 
-use aos_release_format::pcr_policy::{
-    PolicyDocument, SignedPolicyDocument, SignedPolicyRecord,
-};
+use aos_release_format::pcr_policy::{PolicyDocument, SignedPolicyDocument, SignedPolicyRecord};
 
 /// Signs every policy digest in a measured-boot policy document.
 ///
@@ -190,7 +212,7 @@ pub(crate) fn rsa_sha256_sign(openssl: &Path, key: &Path, payload: &[u8]) -> Res
             path_text(&input)?,
         ],
     )?;
-    let signature = fs::read(&signature).context("reading RSA signature")?;
+    let signature = crate::read_regular_file(&signature, MAX_RSA_OUTPUT_BYTES, "RSA signature")?;
     if signature.is_empty() {
         bail!("openssl produced an empty RSA signature");
     }
@@ -217,29 +239,130 @@ fn rsa_public_der(openssl: &Path, key: &Path) -> Result<Vec<u8>> {
             path_text(&output)?,
         ],
     )?;
-    let public_der = fs::read(&output).context("reading RSA public key")?;
+    let public_der = crate::read_regular_file(&output, MAX_RSA_OUTPUT_BYTES, "RSA public key")?;
     if public_der.is_empty() {
         bail!("openssl produced an empty RSA public key");
     }
     Ok(public_der)
 }
 
-/// Runs one external tool with a cleared environment and captured diagnostics.
+/// Captured diagnostic output from a bounded pipe drain.
+struct BoundedCapture {
+    bytes: Vec<u8>,
+    truncated: bool,
+}
+
+/// Drains `reader` to EOF while retaining at most `max_bytes` in memory.
+///
+/// Continuing to discard bytes past `max_bytes` prevents the child process from
+/// blocking on a full OS pipe buffer while bounding memory consumption.
+fn drain_bounded<R: Read>(mut reader: R, max_bytes: usize) -> BoundedCapture {
+    let mut retained = Vec::new();
+    let mut truncated = false;
+    let mut chunk = [0u8; 8192];
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                if retained.len() < max_bytes {
+                    let keep = count.min(max_bytes - retained.len());
+                    retained.extend_from_slice(&chunk[..keep]);
+                    if keep < count {
+                        truncated = true;
+                    }
+                } else {
+                    truncated = true;
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+
+    BoundedCapture {
+        bytes: retained,
+        truncated,
+    }
+}
+
+/// Waits for `child` to exit within `timeout`, terminating and reaping it on timeout.
+fn wait_with_timeout(
+    child: &mut Child,
+    executable: &Path,
+    timeout: Duration,
+) -> Result<ExitStatus> {
+    let mut remaining = timeout;
+    loop {
+        if let Some(status) = child
+            .try_wait()
+            .with_context(|| format!("waiting for {}", executable.display()))?
+        {
+            return Ok(status);
+        }
+
+        if remaining.is_zero() {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "{} timed out after {}s",
+                executable.display(),
+                timeout.as_secs()
+            );
+        }
+        let step = remaining.min(TOOL_POLL_INTERVAL);
+        thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
+
+/// Runs one external tool with a cleared environment, bounded pipes, and a timeout.
 fn run_tool(executable: &Path, arguments: &[&str]) -> Result<()> {
-    let output = Command::new(executable)
+    run_tool_with_timeout(executable, arguments, TOOL_TIMEOUT)
+}
+
+fn run_tool_with_timeout(executable: &Path, arguments: &[&str], timeout: Duration) -> Result<()> {
+    let mut child = Command::new(executable)
         .args(arguments)
         .env_clear()
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()
+        .spawn()
         .with_context(|| format!("running {}", executable.display()))?;
-    if !output.status.success() {
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_thread = stdout_pipe
+        .map(|pipe| thread::spawn(move || drain_bounded(pipe, MAX_TOOL_DIAGNOSTIC_BYTES)));
+    let stderr_thread = stderr_pipe
+        .map(|pipe| thread::spawn(move || drain_bounded(pipe, MAX_TOOL_DIAGNOSTIC_BYTES)));
+
+    let wait_result = wait_with_timeout(&mut child, executable, timeout);
+
+    if let Some(handle) = stdout_thread {
+        let _ = handle.join();
+    }
+    let stderr = stderr_thread
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or(BoundedCapture {
+            bytes: Vec::new(),
+            truncated: false,
+        });
+
+    let status = wait_result?;
+    if !status.success() {
+        let message = String::from_utf8_lossy(&stderr.bytes);
+        let trimmed = message.trim();
+        let suffix = if stderr.truncated {
+            " [stderr truncated]"
+        } else {
+            ""
+        };
         bail!(
-            "{} failed with {}: {}",
+            "{} failed with {}: {trimmed}{suffix}",
             executable.display(),
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
+            status
         );
     }
     Ok(())
@@ -284,5 +407,17 @@ mod tests {
         let error = sign_pcr_policy(&missing_tool, &key, &document).unwrap_err();
         assert!(error.to_string().contains("running"));
         assert!(sign_pcr_policy(&missing_tool, &key, b"{\"sha256\":[]}").is_err());
+    }
+
+    #[test]
+    fn drain_bounded_caps_memory_and_marks_truncation() {
+        let small = drain_bounded(std::io::Cursor::new(b"ok".as_slice()), 16);
+        assert_eq!(small.bytes, b"ok");
+        assert!(!small.truncated);
+
+        let large_input = vec![b'x'; 20_000];
+        let capped = drain_bounded(std::io::Cursor::new(large_input.as_slice()), 128);
+        assert_eq!(capped.bytes.len(), 128);
+        assert!(capped.truncated);
     }
 }

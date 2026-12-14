@@ -8,11 +8,16 @@
 }: let
   version = "1.0.1";
   # Upstream's Makefile defaults to ELF soname flags and Linux libdl.
-  darwinMakeFlags =
-    lib.optionalString stdenv.hostPlatform.isDarwin
-    "SOEXT=.dylib VERSION_OPT=-Wl,-current_version,1.0 LDL=";
+  darwinMakeFlags = lib.optionals stdenv.hostPlatform.isDarwin [
+    "SOEXT=.dylib"
+    "VERSION_OPT=-Wl,-current_version,1.0"
+    "LDL="
+  ];
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "lmdb";
     smokeTest = lib.qualification.cCompileProbe {
@@ -43,55 +48,34 @@ in
       hash = "sha256-fOHbS4wT9g4IgfElNzQMc/teASXbpNqmZJojFDQYVds=";
     };
 
-    buildDeps = [gnumake];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases =
+    sourceRoot = "lmdb-LMDB_${version}/libraries/liblmdb";
+    makeFlags =
       [
-        {
-          name = "unpack";
-          script = ''
-            tar xf "$src"
-            cd lmdb-LMDB_${version}/libraries/liblmdb
-          '';
-        }
-        {
-          name = "build";
-          script = ''
-            make -j"$NIX_BUILD_CORES" CC="$CC" AR="$AR" ${darwinMakeFlags}
-          '';
-        }
+        ''CC="$CC"''
+        ''AR="$AR"''
       ]
-      ++ lib.optionals (!stdenv.isCross) [
-        {
-          name = "check";
-          script = ''
-            make test CC="$CC" AR="$AR"
-          '';
-        }
-      ]
-      ++ [
-        {
-          name = "install";
-          script = ''
-            make install prefix="$out" CC="$CC" AR="$AR" ${darwinMakeFlags}
-            mkdir -p "$out/lib/pkgconfig"
-            cat > "$out/lib/pkgconfig/lmdb.pc" << EOF
-            prefix=$out
-            libdir=$out/lib
-            includedir=$out/include
+      ++ darwinMakeFlags;
+    doCheck = true;
+    checkTarget = "test";
+    installFlags = [''prefix="$out"''];
+    postInstall = ''
+      mkdir -p "$out/lib/pkgconfig"
+      cat > "$out/lib/pkgconfig/lmdb.pc" << EOF
+      prefix=$out
+      libdir=$out/lib
+      includedir=$out/include
 
-            Name: lmdb
-            Description: Lightning Memory-Mapped Database
-            Version: ${version}
-            Libs: -L$out/lib -llmdb
-            Cflags: -I$out/include
-            EOF
-            ln -s lmdb.pc "$out/lib/pkgconfig/liblmdb.pc"
-          '';
-        }
-      ];
+      Name: lmdb
+      Description: Lightning Memory-Mapped Database
+      Version: ${version}
+      Libs: -L$out/lib -llmdb
+      Cflags: -I$out/include
+      EOF
+      ln -s lmdb.pc "$out/lib/pkgconfig/liblmdb.pc"
+    '';
 
     checks = {
       testing,

@@ -3,7 +3,6 @@
 //! Enforces private directory permissions (`0700`), private file modes (`0600`),
 //! symlink refusal, strict document size bounds, and canonical JSON serialization.
 
-use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
@@ -26,7 +25,7 @@ pub(super) fn validate_state_name(value: &str, label: &str) -> Result<()> {
 }
 
 /// Returns wall-clock Unix seconds for observational metadata only.
-pub(in crate) fn now_unix() -> Result<u64> {
+pub(crate) fn now_unix() -> Result<u64> {
     std::time::UNIX_EPOCH
         .elapsed()
         .context("system clock is before the Unix epoch")
@@ -87,8 +86,9 @@ pub(super) fn read_bounded_regular_file(path: &Path, maximum: u64, label: &str) 
             aos_fs::FsError::NotRegularFile | aos_fs::FsError::ExceedsLimit { .. } => {
                 anyhow::anyhow!("{label} is unsafe or oversized")
             }
-            other => anyhow::Error::new(other)
-                .context(format!("reading {label} {}", path.display())),
+            other => {
+                anyhow::Error::new(other).context(format!("reading {label} {}", path.display()))
+            }
         }
     })
 }
@@ -119,11 +119,7 @@ where
     T: Serialize + DeserializeOwned,
 {
     let destination = directory.join(name);
-    if let Ok(metadata) = destination.symlink_metadata() {
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            bail!("immutable maintenance object is not a regular file");
-        }
-        let existing: T = read_required(&destination, "immutable maintenance object")?;
+    if let Some(existing) = read_optional::<T>(&destination, "immutable maintenance object")? {
         let expected = json::to_vec(value)?;
         let actual = json::to_vec(&existing)?;
         if actual != expected {
@@ -135,21 +131,29 @@ where
 }
 
 pub(super) fn write_immutable_bytes(directory: &Path, name: &str, bytes: &[u8]) -> Result<()> {
+    if bytes.len() as u64 > MAX_STATE_DOCUMENT_BYTES {
+        bail!("immutable maintenance byte object exceeds size limit");
+    }
     let destination = directory.join(name);
-    match destination.symlink_metadata() {
-        Ok(metadata) => {
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                bail!("immutable maintenance byte object is not a regular file");
-            }
-            if fs::read(&destination)? != bytes {
+    let max_bytes = usize::try_from(MAX_STATE_DOCUMENT_BYTES).unwrap_or(usize::MAX);
+    match aos_fs::read_regular_optional(
+        &destination,
+        aos_fs::RegularReadOptions::nofollow(max_bytes),
+    ) {
+        Ok(Some(existing)) => {
+            if existing != bytes {
                 bail!("immutable maintenance byte object collision");
             }
             Ok(())
         }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            atomic_write_bytes(directory, name, bytes)
+        Ok(None) => atomic_write_bytes(directory, name, bytes),
+        Err(aos_fs::FsError::NotRegularFile) => {
+            bail!("immutable maintenance byte object is not a regular file");
         }
-        Err(error) => Err(error).context("inspecting immutable maintenance byte object"),
+        Err(aos_fs::FsError::ExceedsLimit { .. }) => {
+            bail!("immutable maintenance byte object exceeds size limit");
+        }
+        Err(error) => Err(error).context("reading immutable maintenance byte object"),
     }
 }
 

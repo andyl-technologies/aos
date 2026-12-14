@@ -14,8 +14,11 @@
   stdenv,
 }: let
   version = "1.0.10";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake stdenv;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "gptfdisk";
     smokeTest = lib.qualification.commandProbe {
@@ -104,7 +107,6 @@ in
       hash = "sha256-Kr7WG8bSuexJiXPARAuLgEt6ctcUQGm1qSCbKtaTooI=";
     };
 
-    buildDeps = [gnumake];
     # gptfdisk dlopens uuid (libuuid from util-linux), parses
     # options via popt, and uses ncurses for the interactive cgdisk
     # variant. Keep all three in runtimeDeps.
@@ -119,52 +121,34 @@ in
         else [util-linux]
       );
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd gptfdisk-${version}
-        '';
-      }
-      {
-        name = "build";
-        # gptfdisk's plain Makefile honors CC/CXX/CFLAGS. The AOS
-        # ccWrapper already injects -isystem/-L/-Wl,-rpath flags for
-        # the runtime deps, so `make` links correctly without hints.
-        script = ''
-          make -j$NIX_BUILD_CORES \
-            CC="$CC" \
-            CXX="$CXX" \
-            ${
-            if stdenv.hostPlatform.isDarwin
-            then ''
-              TARGET=macos \
-              FATBINFLAGS= \
-              THINBINFLAGS= \
-              CXXFLAGS="''${CXXFLAGS:-} -O2 -Wall -D_FILE_OFFSET_BITS=64 -stdlib=libc++" \
-              LDLIBS= \
-              SGDISK_LDLIBS=-lpopt \
-              CGDISK_LDLIBS=-lncursesw
-            ''
-            else ""
-          }
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/sbin $out/share/man/man8
-          install -m 0755 sgdisk $out/sbin/sgdisk
-          install -m 0755 gdisk  $out/sbin/gdisk
-          install -m 0755 cgdisk $out/sbin/cgdisk
-          install -m 0755 fixparts $out/sbin/fixparts
-          for m in sgdisk gdisk cgdisk fixparts; do
-            [ -f "$m.8" ] && install -m 0644 "$m.8" "$out/share/man/man8/$m.8"
-          done
-        '';
-      }
-    ];
+    sourceRoot = "gptfdisk-${version}";
+    # gptfdisk's plain Makefile honors CC/CXX/CFLAGS. The AOS
+    # ccWrapper already injects -isystem/-L/-Wl,-rpath flags for
+    # the runtime deps, so `make` links correctly without hints.
+    buildFlags =
+      [
+        ''CC="$CC"''
+        ''CXX="$CXX"''
+      ]
+      ++ lib.optionals stdenv.hostPlatform.isDarwin [
+        "TARGET=macos"
+        "FATBINFLAGS="
+        "THINBINFLAGS="
+        ''CXXFLAGS="''${CXXFLAGS:-} -O2 -Wall -D_FILE_OFFSET_BITS=64 -stdlib=libc++"''
+        "LDLIBS="
+        "SGDISK_LDLIBS=-lpopt"
+        "CGDISK_LDLIBS=-lncursesw"
+      ];
+    installPhase = ''
+      mkdir -p $out/sbin $out/share/man/man8
+      install -m 0755 sgdisk $out/sbin/sgdisk
+      install -m 0755 gdisk  $out/sbin/gdisk
+      install -m 0755 cgdisk $out/sbin/cgdisk
+      install -m 0755 fixparts $out/sbin/fixparts
+      for m in sgdisk gdisk cgdisk fixparts; do
+        [ -f "$m.8" ] && install -m 0644 "$m.8" "$out/share/man/man8/$m.8"
+      done
+    '';
 
     meta = {
       description = "gptfdisk — GPT fdisk family (sgdisk, gdisk, cgdisk)";

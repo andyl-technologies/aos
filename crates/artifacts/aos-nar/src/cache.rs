@@ -103,6 +103,9 @@ pub struct StaticNarInfoInput<'a> {
     pub compression: NarCompression,
 }
 
+/// Maximum size accepted for a Nix binary-cache signing key file.
+const MAX_SIGNING_KEY_BYTES: usize = 64 * 1024;
+
 /// Optional narinfo signer using a Nix Ed25519 secret key file.
 ///
 /// A signer may be deliberately unconfigured (no key), in which case
@@ -119,16 +122,21 @@ impl NarInfoSigner {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file cannot be read, is not in
-    /// `name:base64` form, contains invalid base64, or decodes to fewer
-    /// than 32 bytes of secret material.
+    /// Returns an error if the file cannot be read, exceeds the bounded key
+    /// size, is not valid UTF-8, is not in `name:base64` form, contains
+    /// invalid base64, or decodes to fewer than 32 bytes of secret material.
     pub fn load(key_file: Option<&Path>) -> Result<Self> {
         let key_data = match key_file {
             Some(path) => {
-                let content = Zeroizing::new(
-                    std::fs::read_to_string(path)
+                let file = std::fs::File::open(path)
+                    .with_context(|| format!("opening signing key from {}", path.display()))?;
+                let bytes = Zeroizing::new(
+                    aos_core::io::read_bounded(file, MAX_SIGNING_KEY_BYTES)
                         .with_context(|| format!("reading signing key from {}", path.display()))?,
                 );
+                let content = std::str::from_utf8(&bytes).with_context(|| {
+                    format!("signing key {} is not valid UTF-8", path.display())
+                })?;
                 Some(parse_key_data(content.trim())?)
             }
             None => None,

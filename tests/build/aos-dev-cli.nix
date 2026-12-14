@@ -14,14 +14,14 @@
         "${repositoryRootString}/tools/dev"
         "${repositoryRootString}/tools/dev/lib"
         "${repositoryRootString}/tools/dev/tests"
-        "${repositoryRootString}/tools/dev/tests/cli.bash"
         "${repositoryRootString}/tools/dev/tests/hub-direct.py"
         "${repositoryRootString}/tools/dev/hub-direct.py"
         "${repositoryRootString}/tools/dev/cache-mount-smoke.nix"
         "${repositoryRootString}/tools/dev/nix-config.nix"
         "${repositoryRootString}/tools/dev/targets.nix"
       ]
-      || builtins.match "${repositoryRootString}/tools/dev/lib/[^/]+\\.bash" pathString != null;
+      || builtins.match "${repositoryRootString}/tools/dev/lib/[^/]+\\.bash" pathString != null
+      || builtins.match "${repositoryRootString}/tools/dev/tests/[^/]+\\.bash" pathString != null;
   };
 in
   pkgs.mkDerivation {

@@ -42,6 +42,24 @@ environment are derived from those lists.
 `lib/derivations/mk-derivation.nix` (re-exported via `lib/derivations.nix`)
 implements `mkDerivation`, which runs the declared phases under the stdenv's
 shell and `PATH`. `pkgs/build-support/_language-builders.nix` (wired into
-`pkgs/default.nix`) layers the language builders on top of it: `mkCargoPackage`
-and its artifact and test variants, `mkGoPackage`, `mkBazelPackage`,
-`mkAutotoolsPackage`, `mkCmakePackage`, `mkMesonPackage`, and `mkPythonPackage`.
+`pkgs/default.nix`) is a thin composition facade that re-exports the focused
+language builders under `pkgs/build-support/_builders/`:
+
+- `pkgs/build-support/_builders/cargo.nix` — `fetchCargoDeps`, `fetchCargoVendor`, `mkCargoPackage`, `mkAosCargoPackage`, `mkCargoArtifacts`, and `mkCargoNextestCheck`
+- `pkgs/build-support/_builders/go.nix` — `fetchGoModules` and `mkGoPackage`
+- `pkgs/build-support/_builders/bazel.nix` — `fetchBazelDeps` and `mkBazelPackage`
+- `pkgs/build-support/_builders/autotools.nix` — `mkAutotoolsPackage`
+- `pkgs/build-support/_builders/cmake.nix` — `mkCmakePackage`
+- `pkgs/build-support/_builders/meson.nix` — `mkMesonPackage`
+- `pkgs/build-support/_builders/python.nix` — `mkPythonPackage`
+- Shared helpers in `pkgs/build-support/_builders/_common.nix`, `pkgs/build-support/_builders/_cc-for-build.nix` (native `CC_FOR_BUILD`/`CXX_FOR_BUILD` wrapper snippet for cross-compiled build-time generators), `pkgs/build-support/_builders/_gpgrt-config.nix` (cross `gpgrt-config` wrapper and `PKG_CONFIG_PATH` snippet for GnuPG-ecosystem packages), `_cargo-build-linker.nix`, and `_cross-introspection.nix`
+
+Focused family-specific builders outside `_language-builders.nix` factor out repeated recipe boilerplate:
+
+- `pkgs/build-support/_make-package.nix` — shared builder for plain-Makefile packages with configurable subdirectories, flags, targets, optional check phases, and `overrideAttrs` preservation
+- `pkgs/build-support/_perl-module.nix` — shared builder for pure-Perl CPAN modules with build-time import validation and explicit runtime-closure retention
+- `pkgs/build-support/_perl-xs-module.nix` — shared builder for compiled Perl XS (`ExtUtils::MakeMaker`) CPAN modules with deterministic install cleanup and cross-compilation support
+- `pkgs/libs/_docbook-xml.nix` — shared builder for DocBook XML 4.x document type definitions
+- `pkgs/libs/_xorg-package.nix` — shared builder for leaf X.Org autotools packages with cross `malloc0returnsnull` configuration, optional pkg-config symlinks, and license installation
+- `pkgs/security/_selinux-component.nix` — shared builder for SELinux userspace components built from the upstream `selinux` release tarball
+- `pkgs/toolchain/java/_jamvm.nix` — shared builder for JamVM pure-C Java Virtual Machine releases (`jamvm-1_5`, `jamvm-2_0`) with AArch64 and Darwin backports, bytecode smoke-test probes, and `java` symlink creation

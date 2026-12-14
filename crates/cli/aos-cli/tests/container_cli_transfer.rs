@@ -4,22 +4,204 @@
 
 #[path = "../../../artifacts/aos-oci/tests/support/mod.rs"]
 mod oci_support;
-#[path = "support/oci_registry_mock.rs"]
-mod oci_registry_mock;
 
 use std::fs;
-use std::process::Command;
+use std::path::Path;
+use std::process::{Command, Output};
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 
+use aos_oci::test_support::registry_mock::{MockRegistryConfig, SeedImage, TestRegistry};
 use aos_oci::{PlatformSelector, verify_layout, write_oci_archive};
 use aos_oci_types::{
     CONTAINER_DSSE_SIGNATURE_NAMESPACE, ContainerRelease, Sha256Digest, to_canonical_json,
 };
+use axum::body::{Body, Bytes};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::{HeaderMap, Response, StatusCode};
 use ed25519_dalek::SigningKey;
-use oci_registry_mock::{
-    SEED_CREDENTIAL, assert_output_is_redacted, run_aos, spawn_registry, successful_json,
-};
 use serde_json::Value;
+
+const SEED_CREDENTIAL: &str = "process-transfer-seed-credential";
+const EXCHANGED_CREDENTIAL: &str = "process-transfer-registry-credential";
+const SEED_AUTHORIZATION: &str = "Bearer process-transfer-seed-credential";
+
+struct CliRegistry {
+    inner: TestRegistry,
+    control_calls: Arc<Mutex<Vec<String>>>,
+    publication_root: Arc<Mutex<Option<String>>>,
+}
+
+impl CliRegistry {
+    fn reference(&self, tag: &str) -> String {
+        self.inner.tag_reference(tag)
+    }
+}
+
+async fn spawn_registry(repository: &str, fixture: Option<&oci_support::Fixture>) -> CliRegistry {
+    let control_calls = Arc::new(Mutex::new(Vec::new()));
+    let publication_root = Arc::new(Mutex::new(None::<String>));
+    let calls_hook = Arc::clone(&control_calls);
+    let root_hook = Arc::clone(&publication_root);
+
+    let pre_auth_handler = Arc::new(move |path: &str, headers: &HeaderMap, body: Bytes| {
+        if path.starts_with("/aos.hub.v1.ContainerService/") {
+            return Some(container_control_response(
+                &calls_hook,
+                &root_hook,
+                path,
+                headers,
+                body,
+            ));
+        }
+        if path == "/oauth2/token" {
+            calls_hook
+                .lock()
+                .expect("control calls")
+                .push(path.to_string());
+            return Some(
+                Response::builder()
+                    .status(StatusCode::UNAUTHORIZED)
+                    .body(Body::empty())
+                    .expect("oauth2 unauthorized response"),
+            );
+        }
+        None
+    });
+
+    let seed = fixture.map(|fixture| SeedImage {
+        index: &fixture.index,
+        manifest: &fixture.manifest,
+        manifest_digest: fixture.manifest_descriptor.digest,
+        blobs: &fixture.blobs,
+    });
+    let inner = TestRegistry::spawn_configured(MockRegistryConfig {
+        repository,
+        seed,
+        allowed_seed_credentials: vec![SEED_CREDENTIAL.to_string()],
+        exchanged_token: EXCHANGED_CREDENTIAL.to_string(),
+        pre_auth_handler: Some(pre_auth_handler),
+        ..MockRegistryConfig::default()
+    })
+    .await;
+
+    CliRegistry {
+        inner,
+        control_calls,
+        publication_root,
+    }
+}
+
+fn container_control_response(
+    control_calls: &Mutex<Vec<String>>,
+    publication_root: &Mutex<Option<String>>,
+    path: &str,
+    headers: &HeaderMap,
+    body: Bytes,
+) -> Response<Body> {
+    assert_eq!(
+        headers
+            .get(AUTHORIZATION)
+            .and_then(|value| value.to_str().ok()),
+        Some(SEED_AUTHORIZATION)
+    );
+    assert_eq!(
+        headers
+            .get("connect-protocol-version")
+            .and_then(|value| value.to_str().ok()),
+        Some("1")
+    );
+    let request: Value = serde_json::from_slice(&body).expect("container control request");
+    if path.ends_with("/BeginContainerPublication") {
+        assert_eq!(request["registry"], "core");
+        assert_eq!(request["repository"], "aos");
+        assert_eq!(request["targetTag"], "stable");
+        assert_eq!(request["idempotencyKey"], "process-release-1");
+        assert!(request["containerReleaseJson"].is_string());
+    } else if path.ends_with("/CommitContainerPublication") {
+        assert_eq!(request["expectedResourceVersion"], "2");
+        assert_eq!(request["idempotencyKey"], "process-release-1:commit");
+    }
+    control_calls
+        .lock()
+        .expect("control calls")
+        .push(path.to_string());
+
+    let ready = path.ends_with("/CommitContainerPublication");
+    let root = publication_root
+        .lock()
+        .expect("publication root")
+        .clone()
+        .expect("configured publication root");
+    let value = serde_json::json!({
+        "publicationId": "publication-1",
+        "registry": "core",
+        "repository": "aos",
+        "rootDigest": root,
+        "catalogDigest": Sha256Digest::digest(b"catalog").to_string(),
+        "topologyDigest": Sha256Digest::digest(b"topology").to_string(),
+        "requiredPlacementCount": "1",
+        "sourceKind": "channel",
+        "state": if ready { "ready" } else { "preparing" },
+        "targetTag": "stable",
+        "resourceVersion": if ready { "3" } else { "2" },
+        "expiresAt": "1800000000",
+        "createdAt": "1700000000",
+        "committedAt": if ready { "1700000001" } else { "0" },
+        "confirmationHash": Sha256Digest::digest(b"confirmation").to_string(),
+        "verifiedReleaseRoot": if ready { root } else { String::new() },
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            serde_json::to_vec(&value).expect("container control response"),
+        ))
+        .expect("container control response")
+}
+
+fn run_aos(directory: &Path, home: &Path, arguments: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_aos"))
+        .args(arguments)
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", "")
+        .output()
+        .expect("run process-level aos command")
+}
+
+fn successful_json(operation: &str, output: &Output) -> Value {
+    if !output.status.success() {
+        let stdout = redact(&String::from_utf8_lossy(&output.stdout));
+        let stderr = redact(&String::from_utf8_lossy(&output.stderr));
+        panic!("container {operation} failed\nstdout: {stdout}\nstderr: {stderr}");
+    }
+    serde_json::from_slice(&output.stdout).expect("CLI JSON output")
+}
+
+fn assert_output_is_redacted(output: &Output) {
+    for stream in [&output.stdout, &output.stderr] {
+        assert!(
+            !stream
+                .windows(SEED_CREDENTIAL.len())
+                .any(|window| window == SEED_CREDENTIAL.as_bytes()),
+            "seed credential appeared in CLI output"
+        );
+        assert!(
+            !stream
+                .windows(EXCHANGED_CREDENTIAL.len())
+                .any(|window| window == EXCHANGED_CREDENTIAL.as_bytes()),
+            "exchanged credential appeared in CLI output"
+        );
+    }
+}
+
+fn redact(value: &str) -> String {
+    value
+        .replace(SEED_CREDENTIAL, "<redacted>")
+        .replace(EXCHANGED_CREDENTIAL, "<redacted>")
+}
 
 #[test]
 fn process_external_signing_never_passes_private_material_to_aos() {
@@ -127,7 +309,7 @@ async fn public_transfers_ignore_matching_expired_hub_profiles() {
     let home = workspace.path().join("home");
     let config = home.join(".config/aos");
     fs::create_dir_all(&config).expect("profile directory");
-    let origin = registry.origin.trim_end_matches('/');
+    let origin = registry.inner.origin.trim_end_matches('/');
     let profile = serde_json::json!({
         "schema_version": "aos.hub.profiles/v1",
         "active_origin": origin,
@@ -172,14 +354,17 @@ async fn public_transfers_ignore_matching_expired_hub_profiles() {
     );
     assert!(
         registry
-            .state
             .control_calls
             .lock()
             .expect("control calls")
             .is_empty()
     );
 
-    registry.state.require_seed.store(true, Ordering::SeqCst);
+    registry
+        .inner
+        .state
+        .require_seed
+        .store(true, Ordering::SeqCst);
     let denied = run_aos(
         workspace.path(),
         &home,
@@ -196,7 +381,7 @@ async fn public_transfers_ignore_matching_expired_hub_profiles() {
     assert!(error.contains("refreshing Hub profile"), "{error}");
     assert!(!error.contains("expired-refresh-secret"), "{error}");
     assert_eq!(
-        *registry.state.control_calls.lock().expect("refresh calls"),
+        *registry.control_calls.lock().expect("refresh calls"),
         vec!["/oauth2/token"]
     );
 
@@ -216,12 +401,7 @@ async fn public_transfers_ignore_matching_expired_hub_profiles() {
     );
     successful_json("explicit inspect", &explicit);
     assert_eq!(
-        registry
-            .state
-            .control_calls
-            .lock()
-            .expect("refresh calls")
-            .len(),
+        registry.control_calls.lock().expect("refresh calls").len(),
         1
     );
 }
@@ -250,7 +430,7 @@ async fn process_pull_then_push_is_checkout_and_nix_independent() {
             "pull",
             &source_reference,
             "--hub",
-            &source.origin,
+            &source.inner.origin,
             "--token",
             SEED_CREDENTIAL,
             "--platform",
@@ -298,7 +478,7 @@ async fn process_pull_then_push_is_checkout_and_nix_independent() {
             "pulled.oci.tar",
             &destination_reference,
             "--hub",
-            &destination.origin,
+            &destination.inner.origin,
             "--token",
             SEED_CREDENTIAL,
             "--platform",
@@ -309,9 +489,17 @@ async fn process_pull_then_push_is_checkout_and_nix_independent() {
     assert_eq!(push_json["operation"], "push");
     assert_output_is_redacted(&push);
 
-    assert_eq!(source.state.token_requests.load(Ordering::SeqCst), 1);
-    assert_eq!(destination.state.token_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(source.inner.state.token_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        destination
+            .inner
+            .state
+            .token_requests
+            .load(Ordering::SeqCst),
+        1
+    );
     let manifests = destination
+        .inner
         .state
         .manifests
         .lock()
@@ -324,7 +512,12 @@ async fn process_pull_then_push_is_checkout_and_nix_independent() {
     );
     drop(manifests);
 
-    let events = destination.state.events.lock().expect("destination events");
+    let events = destination
+        .inner
+        .state
+        .events
+        .lock()
+        .expect("destination events");
     let immutable_index = format!("manifest:{published_index_digest}");
     let immutable_position = events
         .iter()
@@ -343,11 +536,8 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
     let fixture = oci_support::fixture();
     let release = oci_support::add_signed_release_graph(&fixture);
     let registry = spawn_registry("aos", None).await;
-    *registry
-        .state
-        .publication_root
-        .lock()
-        .expect("publication root") = Some(release.oci.index.digest.to_string());
+    *registry.publication_root.lock().expect("publication root") =
+        Some(release.oci.index.digest.to_string());
     let workspace = tempfile::tempdir().expect("process workspace");
     let home = workspace.path().join("home");
     fs::create_dir(&home).expect("process home");
@@ -403,7 +593,7 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
             "--idempotency-key",
             "process-release-1",
             "--registry-origin",
-            &registry.origin,
+            &registry.inner.origin,
             "--registry-token",
             SEED_CREDENTIAL,
             "--stage-only",
@@ -412,10 +602,12 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
     assert_eq!(staged.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&staged.stderr).contains("--registry-stage"));
     assert_output_is_redacted(&staged);
-    assert_eq!(registry.state.token_requests.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        registry.inner.state.token_requests.load(Ordering::SeqCst),
+        0
+    );
     assert!(
         registry
-            .state
             .control_calls
             .lock()
             .expect("stage control calls")
@@ -423,6 +615,7 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
     );
     assert!(
         registry
+            .inner
             .state
             .events
             .lock()
@@ -431,6 +624,7 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
     );
     assert!(
         registry
+            .inner
             .state
             .blobs
             .lock()
@@ -439,6 +633,7 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
     );
     assert!(
         registry
+            .inner
             .state
             .manifests
             .lock()
@@ -470,9 +665,9 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
             "--idempotency-key",
             "process-release-1",
             "--registry-origin",
-            &registry.origin,
+            &registry.inner.origin,
             "--hub",
-            &registry.origin,
+            &registry.inner.origin,
             "--token",
             SEED_CREDENTIAL,
         ],
@@ -488,14 +683,19 @@ async fn process_publish_finalizes_complete_signed_graph_without_a_data_plane_ta
     assert_output_is_redacted(&publish);
 
     assert_eq!(
-        *registry.state.control_calls.lock().expect("control calls"),
+        *registry.control_calls.lock().expect("control calls"),
         [
             "/aos.hub.v1.ContainerService/BeginContainerPublication",
             "/aos.hub.v1.ContainerService/GetContainerPublication",
             "/aos.hub.v1.ContainerService/CommitContainerPublication",
         ]
     );
-    let manifests = registry.state.manifests.lock().expect("registry manifests");
+    let manifests = registry
+        .inner
+        .state
+        .manifests
+        .lock()
+        .expect("registry manifests");
     assert!(manifests.contains_key(&release.oci.index.digest.to_string()));
     assert!(!manifests.contains_key("stable"));
 }

@@ -1,9 +1,8 @@
 ##! inetutils — GNU network utility suite
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   buildPackages,
   ncurses,
   libxcrypt,
@@ -13,7 +12,7 @@
 }: let
   version = "2.8";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "inetutils";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -46,24 +45,22 @@ in
       [./inetutils-format-security.patch]
       ++ lib.optional stdenv.hostPlatform.isDarwin ./inetutils-darwin-ipv4-options.patch;
 
-    buildDeps = [gnumake perl] ++ lib.optional stdenv.hostPlatform.isDarwin buildPackages.glibc.dev;
+    buildDeps = [perl] ++ lib.optional stdenv.hostPlatform.isDarwin buildPackages.glibc.dev;
     runtimeDeps = [ncurses libxcrypt];
     propagatedDeps = [];
     module = ./_inetutils;
     moduleDeps = [aos-filesystem-provider];
+
+    dontDisableStatic = true;
     configureFlags =
-      "--with-ncurses-include-dir=${ncurses}/include"
-      + (
-        if stdenv.isCross && stdenv.hostPlatform.isLinux
-        then
-          # Cross configure cannot inspect the target procfs. Linux ifconfig
-          # requires this kernel interface even when the build sandbox lacks it.
-          " inetutils_cv_path_procnet_dev=/proc/net/dev"
-        else ""
-      );
+      ["--with-ncurses-include-dir=${ncurses}/include"]
+      ++ lib.optional (stdenv.isCross && stdenv.hostPlatform.isLinux)
+      # Cross configure cannot inspect the target procfs. Linux ifconfig
+      # requires this kernel interface even when the build sandbox lacks it.
+      "inetutils_cv_path_procnet_dev=/proc/net/dev";
     # Inetutils 2.8 adds -Wno-format, which conflicts with the stdenv's
     # mandatory -Wformat-security hardening. Keep format checking enabled.
-    makeFlags = "WARN_CFLAGS=-Wformat";
+    makeFlags = ["WARN_CFLAGS=-Wformat"];
 
     preConfigure = lib.optionalString stdenv.hostPlatform.isDarwin ''
       # The Darwin SDK omits these portable protocol headers. Use the

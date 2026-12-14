@@ -120,3 +120,12 @@ package source hashes; inspect its diff before committing.
 `aos fmt` formats Nix files with its embedded Alejandra formatter by default
 (without requiring `nix-build` on `PATH`); pass `--rust` to run `cargo fmt` on
 the Rust workspace or `--all` for both.
+
+## Related command references
+
+- [Development builds](../engineering/build/development-builds.md) — `aos-dev` build, check, and shared compiler cache commands
+- [Upgrade packages with `aos maintain`](package-upgrades.md) — `aos maintain` upstream discovery and package upgrade workflows
+- [Release commands](release-commands.md) and [Release step commands](release-step-commands.md) — `aos maintain release` coordinator and step subcommands
+- [OCI containers](../users/aos/containers.md) — `aos container` build, inspection, and transfer commands
+- [Local sandboxes](../users/aos/sandbox.md) — `aos sandbox` isolated environment commands
+- [Use the AOS command-line tools](../users/aos/cli.md) — checkout-free `aos image`, `aos vm`, `aos doc`, `aos completions`, `apm`, and `apr` workflows

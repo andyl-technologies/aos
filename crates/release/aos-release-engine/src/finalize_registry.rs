@@ -140,7 +140,7 @@ pub(super) async fn prepare(
             .await?
     };
     let transaction_bytes = canonical::to_vec(&transaction)?;
-    write_new_file(&args.transaction, &transaction_bytes)?;
+    crate::write_new_file(&args.transaction, &transaction_bytes)?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.registry-preparation-result/v1",
@@ -218,7 +218,7 @@ pub(super) async fn finalize(
         prepared.finalize(&identity, &mut signer).await?
     };
     let result = canonical::to_vec(&finalized)?;
-    write_new_file(&args.result, &result)?;
+    crate::write_new_file(&args.result, &result)?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.registry-finalization-result/v1",
@@ -279,20 +279,25 @@ fn registry_intent(
     })
 }
 
+/// Upper bound on prepared container release sidecar documents.
+const MAX_CONTAINER_SIDECAR_BYTES: usize = 4 * 1024 * 1024;
+
 fn validate_prepared_container(
     prepared_registry: &Path,
     attachment: Option<&ContainerReleaseAttachment>,
 ) -> Result<()> {
     let path = prepared_registry.join(CONTAINER_RELEASE_SIDECAR_PATH);
-    match (attachment, fs::read(&path)) {
-        (Some(attachment), Ok(bytes)) if bytes == attachment.canonical_bytes => Ok(()),
-        (Some(_), Ok(_)) => bail!("prepared container sidecar differs from its reviewed input"),
-        (Some(_), Err(error)) => Err(error)
-            .with_context(|| format!("reading prepared container sidecar {}", path.display())),
-        (None, Err(error)) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        (None, Err(error)) => Err(error)
-            .with_context(|| format!("checking prepared container sidecar {}", path.display())),
-        (None, Ok(_)) => bail!("prepared registry contains an unexpected container sidecar"),
+    let existing = aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_CONTAINER_SIDECAR_BYTES),
+    )
+    .with_context(|| format!("reading prepared container sidecar {}", path.display()))?;
+    match (attachment, existing) {
+        (Some(attachment), Some(bytes)) if bytes == attachment.canonical_bytes => Ok(()),
+        (Some(_), Some(_)) => bail!("prepared container sidecar differs from its reviewed input"),
+        (Some(_), None) => bail!("prepared container sidecar is missing: {}", path.display()),
+        (None, None) => Ok(()),
+        (None, Some(_)) => bail!("prepared registry contains an unexpected container sidecar"),
     }
 }
 
@@ -557,18 +562,4 @@ impl RegistryObjectSigner for ReleaseRegistrySigner<'_> {
             armored_signature,
         })
     }
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let parent = path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    aos_fs::write_atomic(
-        path,
-        bytes,
-        aos_fs::AtomicWriteOptions::new().overwrite(aos_fs::OverwritePolicy::FailIfExists),
-    )
-    .with_context(|| format!("installing registry finalization result {}", path.display()))
 }

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, bail};
 
+use crate::io_util::files_match_with_zero_padding_async;
 use crate::tools::PinnedTool;
 
 pub(super) async fn verify_uki_sections(
@@ -19,16 +20,11 @@ pub(super) async fn verify_uki_sections(
     expected: &[(&str, &PathBuf)],
     scratch: &Path,
 ) -> Result<()> {
-    fs::create_dir(scratch)?;
+    tokio::fs::create_dir(scratch).await?;
     for (section, source) in expected {
         let extracted = scratch.join(section);
         extract_section(objcopy, uki, section, &extracted).await?;
-        let expected = fs::read(source)?;
-        let actual = fs::read(&extracted)?;
-        if actual.len() < expected.len()
-            || actual[..expected.len()] != expected
-            || actual[expected.len()..].iter().any(|byte| *byte != 0)
-        {
+        if !files_match_with_zero_padding_async(source, &extracted).await? {
             bail!("final UKI section .{section} differs from its authorized input");
         }
     }
@@ -41,11 +37,11 @@ pub(super) async fn verify_absent_section(
     section: &str,
     scratch: &Path,
 ) -> Result<()> {
-    fs::create_dir(scratch)?;
+    tokio::fs::create_dir(scratch).await?;
     let extracted = scratch.join(section);
     extract_section(objcopy, uki, section, &extracted).await?;
-    if extracted
-        .metadata()
+    if tokio::fs::metadata(&extracted)
+        .await
         .is_ok_and(|metadata| metadata.len() != 0)
     {
         bail!("recovery UKI unexpectedly carries .{section}");
@@ -60,8 +56,15 @@ pub(super) async fn extract_section(
     output: &Path,
 ) -> Result<()> {
     // Native binutils need not recognize the target architecture's PE format.
-    aos_boot_identity::pe::copy_section(uki, section, output)
-        .context("extracting image-owned PE section")
+    let uki = uki.to_path_buf();
+    let section = section.to_owned();
+    let output = output.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        aos_boot_identity::pe::copy_section(&uki, &section, &output)
+            .context("extracting image-owned PE section")
+    })
+    .await
+    .context("joining PE section extraction worker")?
 }
 
 pub(super) fn verify_pe_machine(path: &Path, expected: &str) -> Result<()> {

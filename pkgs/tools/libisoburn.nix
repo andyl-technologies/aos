@@ -11,9 +11,8 @@
 ##! privilege-drop paths in xorriso's CLI (we're not running it setuid).
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   pkg-config,
   zlib,
   acl,
@@ -27,7 +26,7 @@
   version = "1.5.8.pl02";
   sourceVersion = "1.5.8";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libisoburn";
     smokeTest = lib.qualification.commandProbe {
@@ -121,7 +120,7 @@ in
       hash = "sha256-qXewPcNobZ/cpgBFixV4+crCuHVgm9XsIfWtpV8g7FA=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    extraBuildDeps = [pkg-config];
     runtimeDeps =
       [zlib]
       ++ (
@@ -137,45 +136,19 @@ in
       );
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libisoburn-${sourceVersion}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ./configure \
-            $configureFlags \
-            --prefix=$out \
-            --disable-libjte \
-            --disable-libcdio \
-            --disable-external-filters-setuid \
-            --disable-launch-frontend-setuid
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          make -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script =
-          if stdenv.hostPlatform.isDarwin
-          then ''
-            make install
-            sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/xorriso-dd-target"
-          ''
-          else ''
-            make install
-          '';
-      }
+    sourceRoot = "libisoburn-${sourceVersion}";
+    dontDisableStatic = true;
+
+    configureFlags = [
+      "--disable-libjte"
+      "--disable-libcdio"
+      "--disable-external-filters-setuid"
+      "--disable-launch-frontend-setuid"
     ];
+
+    postInstall = lib.optionalString stdenv.hostPlatform.isDarwin ''
+      sed -i "1s|^#!.*|#!${bash}/bin/bash|" "$out/bin/xorriso-dd-target"
+    '';
 
     meta = {
       description = "libisoburn + xorriso — ISO9660 manipulation";

@@ -11,6 +11,7 @@ use rustix::fs::{AtFlags, CWD, Timespec, Timestamps, utimensat};
 
 use crate::assembly::ImageLayoutV1;
 use crate::input::VerifiedTool;
+use crate::io_util::path_text;
 use crate::tools::PinnedTool;
 
 const MAX_TOOL_STDOUT_BYTES: u64 = 1024 * 1024;
@@ -29,7 +30,7 @@ pub async fn extract_erofs(
     image: &Path,
     destination: &Path,
 ) -> Result<()> {
-    if destination.symlink_metadata().is_ok() {
+    if tokio::fs::symlink_metadata(destination).await.is_ok() {
         bail!("EROFS extraction destination already exists");
     }
     let extract = format!("--extract={}", path_text(destination)?);
@@ -46,7 +47,10 @@ pub async fn extract_erofs(
             MAX_TOOL_STDOUT_BYTES,
         )
         .await?;
-    if !destination.is_dir() {
+    if !tokio::fs::metadata(destination)
+        .await
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
         bail!("EROFS checker did not create its extraction directory");
     }
     Ok(())
@@ -67,8 +71,11 @@ pub async fn rebuild_erofs(
     layout: &ImageLayoutV1,
     maximum_bytes: u64,
 ) -> Result<()> {
-    normalize_tree_times(tree, 1)?;
-    if output.symlink_metadata().is_ok() {
+    let tree_for_norm = tree.to_path_buf();
+    tokio::task::spawn_blocking(move || normalize_tree_times(&tree_for_norm, 1))
+        .await
+        .context("joining EROFS tree timestamp normalization worker")??;
+    if tokio::fs::symlink_metadata(output).await.is_ok() {
         bail!("rebuilt EROFS output already exists");
     }
     // Match image-side inode sharing after signing changes module contents.
@@ -98,7 +105,7 @@ pub async fn rebuild_erofs(
             MAX_TOOL_STDOUT_BYTES,
         )
         .await?;
-    require_bounded_file(output, maximum_bytes, "rebuilt EROFS")?;
+    require_bounded_file(output, maximum_bytes, "rebuilt EROFS").await?;
     let _ = fsck_erofs
         .run(["-d0", output_text], MAX_TOOL_STDOUT_BYTES)
         .await?;
@@ -119,7 +126,8 @@ pub async fn extract_initrd(
     compressed_budget_bytes: u64,
     scratch: &Path,
 ) -> Result<()> {
-    fs::create_dir(scratch)
+    tokio::fs::create_dir(scratch)
+        .await
         .with_context(|| format!("creating initrd scratch {}", scratch.display()))?;
     let maximum_archive_bytes = compressed_budget_bytes
         .checked_mul(INITRD_EXPANSION_FACTOR)
@@ -133,7 +141,8 @@ pub async fn extract_initrd(
             maximum_archive_bytes,
         )
         .await?;
-    fs::create_dir(destination)
+    tokio::fs::create_dir(destination)
+        .await
         .with_context(|| format!("creating initrd tree {}", destination.display()))?;
     let cpio = PinnedTool::from_verified(
         cpio_specification.clone(),
@@ -147,7 +156,7 @@ pub async fn extract_initrd(
             MAX_TOOL_STDOUT_BYTES,
         )
         .await?;
-    fs::remove_file(archive)?;
+    tokio::fs::remove_file(archive).await?;
     Ok(())
 }
 
@@ -165,9 +174,15 @@ pub async fn rebuild_initrd(
     maximum_bytes: u64,
     scratch: &Path,
 ) -> Result<()> {
-    normalize_tree_times(tree, 1)?;
     let list = scratch.join("initrd-file-list");
-    write_sorted_file_list(tree, &list)?;
+    let tree_for_list = tree.to_path_buf();
+    let list_for_worker = list.clone();
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        normalize_tree_times(&tree_for_list, 1)?;
+        write_sorted_file_list(&tree_for_list, &list_for_worker)
+    })
+    .await
+    .context("joining initrd file-list worker")??;
     let archive = scratch.join("initrd-rebuilt.cpio");
     let maximum_archive_bytes = maximum_bytes
         .checked_mul(INITRD_EXPANSION_FACTOR)
@@ -202,8 +217,8 @@ pub async fn rebuild_initrd(
             maximum_bytes,
         )
         .await?;
-    fs::remove_file(list)?;
-    fs::remove_file(archive)?;
+    tokio::fs::remove_file(list).await?;
+    tokio::fs::remove_file(archive).await?;
     Ok(())
 }
 
@@ -304,17 +319,12 @@ pub fn normalize_tree_times(root: &Path, epoch_seconds: i64) -> Result<()> {
     Ok(())
 }
 
-fn require_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<u64> {
-    let metadata = path.symlink_metadata()?;
+async fn require_bounded_file(path: &Path, maximum: u64, label: &str) -> Result<u64> {
+    let metadata = tokio::fs::symlink_metadata(path).await?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > maximum {
         bail!("{label} is empty, special, or exceeds its byte budget");
     }
     Ok(metadata.len())
-}
-
-fn path_text(path: &Path) -> Result<&str> {
-    path.to_str()
-        .ok_or_else(|| anyhow::anyhow!("finalizer path is not UTF-8"))
 }
 
 #[cfg(test)]

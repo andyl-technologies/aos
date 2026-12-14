@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
+use aos_core::identity::RelativePath;
 
 use super::artifact::validate_artifacts;
 use super::{
@@ -256,16 +257,9 @@ pub(super) fn validate_relative_path(path: &str, label: &str) -> Result<()> {
     if path == "." {
         return Ok(());
     }
-    if path.is_empty()
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
-        bail!("invalid {label}: {path}");
-    }
-    Ok(())
+    RelativePath::new(path)
+        .map(|_| ())
+        .map_err(|_| anyhow::anyhow!("invalid {label}: {path}"))
 }
 
 pub(super) fn validate_repository_path(path: &str, label: &str) -> Result<()> {
@@ -277,15 +271,7 @@ pub(super) fn validate_repository_path(path: &str, label: &str) -> Result<()> {
 }
 
 pub(crate) fn validate_owner(owner: &str) -> Result<()> {
-    if owner.is_empty()
-        || owner.len() > 4096
-        || owner.starts_with('/')
-        || owner.ends_with('/')
-        || owner
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-        || !owner.starts_with("pkgs/")
-        || !owner.ends_with(".nix")
+    if RelativePath::new(owner).is_err() || !owner.starts_with("pkgs/") || !owner.ends_with(".nix")
     {
         bail!("invalid maintenance owner path: {owner}");
     }

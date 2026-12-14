@@ -18,6 +18,7 @@ use crate::registry::store::StoreMap;
 use aos_registry_format::consumer::{package_name_bucket, validate_registry_name};
 
 const DIGEST_DOMAIN: &[u8] = b"aos.registry-release-surface/v1\0";
+const MAX_PACKAGE_TOML_BYTES: usize = 4 * 1024 * 1024;
 
 /// Digests expected after all entries have been materialized.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -30,7 +31,6 @@ pub struct RegistrySurfaceDigests {
     /// Digest of registry, trust-roster, Secure Boot, and TUF policy files.
     pub policy: String,
 }
-
 
 /// One exact file in the generated registry static surface.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -46,9 +46,8 @@ pub struct RegistryStaticSurfaceFile {
     pub sha256: String,
 }
 
-
 pub(super) fn sha256_bytes(bytes: &[u8]) -> String {
-    aos_core::Sha256Digest::of_bytes(bytes).to_string()
+    format!("sha256:{}", aos_core::digest::sha256_hex(bytes))
 }
 
 pub(super) fn verify_catalog_metadata(directory: &Path) -> Result<()> {
@@ -80,9 +79,13 @@ pub(super) fn validate_container_graph(
         &crate::registry::container_stage::graph_objects(graph),
         release,
     )?;
-    let sidecar = aos_oci_types::ContainerRelease::from_canonical_json(&fs::read(
-        directory.join(CONTAINER_RELEASE_SIDECAR_PATH),
-    )?)?;
+    let sidecar_path = directory.join(CONTAINER_RELEASE_SIDECAR_PATH);
+    let sidecar_bytes = aos_fs::read_regular(
+        &sidecar_path,
+        aos_fs::RegularReadOptions::nofollow(aos_oci_types::limits::MAX_JSON_BYTES),
+    )
+    .with_context(|| format!("reading container sidecar {}", sidecar_path.display()))?;
+    let sidecar = aos_oci_types::ContainerRelease::from_canonical_json(&sidecar_bytes)?;
     if sidecar != graph.release {
         bail!("reviewed container graph differs from its signed catalog sidecar");
     }
@@ -110,7 +113,15 @@ pub fn collect_static_surface(directory: &Path) -> Result<Vec<RegistryStaticSurf
 }
 
 pub(super) fn sha256_file(path: &Path) -> Result<(u64, String)> {
-    crate::registry::publication_surface::hash_regular_file_prefixed(path)
+    let file = aos_fs::open_regular(path, aos_fs::OpenRegularOptions::nofollow())
+        .with_context(|| format!("opening {}", path.display()))?;
+    let expected_size = file.metadata()?.len();
+    let (digest, observed_size) =
+        aos_core::io::hash_reader(&file).with_context(|| format!("hashing {}", path.display()))?;
+    if observed_size != expected_size || file.metadata()?.len() != expected_size {
+        bail!("file changed while hashing: {}", path.display());
+    }
+    Ok((observed_size, digest.to_string()))
 }
 
 pub(super) fn validate_source(source: &Path, base_commit: &str, release: &str) -> Result<()> {
@@ -162,7 +173,10 @@ pub(super) fn require_worktree_changes(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn validate_materialized_entries(directory: &Path, entries: &[RegistryReleaseEntry]) -> Result<()> {
+pub(super) fn validate_materialized_entries(
+    directory: &Path,
+    entries: &[RegistryReleaseEntry],
+) -> Result<()> {
     let store_map = StoreMap::load(directory).context("loading prepared registry store graph")?;
     let platforms = entries
         .iter()
@@ -192,8 +206,11 @@ pub(super) fn validate_materialized_entries(directory: &Path, entries: &[Registr
             .join("packages")
             .join(package_name_bucket(&entry.name))
             .join(format!("{}.toml", entry.name));
-        let content = fs::read_to_string(&package_path)
-            .with_context(|| format!("reading prepared package {}", package_path.display()))?;
+        let content = aos_fs::read_regular_to_string(
+            &package_path,
+            aos_fs::RegularReadOptions::nofollow(MAX_PACKAGE_TOML_BYTES),
+        )
+        .with_context(|| format!("reading prepared package {}", package_path.display()))?;
         let package = parse_package_file(&content)
             .with_context(|| format!("parsing prepared package {}", package_path.display()))?;
         let version = package
@@ -347,12 +364,13 @@ pub(super) fn set_container_release(directory: &Path, bytes: Option<&[u8]>) -> R
     }
     let bytes = bytes.context("container sidecar bytes disappeared")?;
     if let Ok(metadata) = fs::symlink_metadata(&path)
-        && !metadata.file_type().is_file() {
-            bail!(
-                "container sidecar destination is not a regular file: {}",
-                path.display()
-            );
-        }
+        && !metadata.file_type().is_file()
+    {
+        bail!(
+            "container sidecar destination is not a regular file: {}",
+            path.display()
+        );
+    }
     let mut file = OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -517,4 +535,3 @@ pub(super) const fn is_identifier_byte(byte: u8) -> bool {
 pub(super) const fn is_output_name_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'+' | b'-')
 }
-

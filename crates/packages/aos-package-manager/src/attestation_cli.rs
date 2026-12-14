@@ -15,6 +15,15 @@ use crate::{
     attestation, install, native_deployment, package_attestation, profile, runtime_boundary,
 };
 
+/// Maximum size in bytes for a binary package attestation event log file.
+const MAX_EVENT_LOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum size in bytes for a JSON package attestation measurement catalog.
+const MAX_ATTESTATION_CATALOG_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum size in bytes for single-value attestation inputs (PCR 15 baseline or nonce).
+const MAX_ATTESTATION_SCALAR_BYTES: usize = 64 * 1024;
+
 #[derive(Debug)]
 pub(crate) enum AttestationMeasurement {
     Pcr15(String),
@@ -105,18 +114,30 @@ pub(crate) fn read_attestation_measurement(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+pub(crate) struct VerifyPackageAttestationRequest<'a> {
+    pub(crate) event_log: &'a Path,
+    pub(crate) measurement: AttestationMeasurement,
+    pub(crate) catalog_files: &'a [PathBuf],
+    pub(crate) pcr15_baseline: &'a Option<String>,
+    pub(crate) generation_attestation: Option<&'a Path>,
+    pub(crate) generation_policy_file: Option<&'a Path>,
+    pub(crate) result_file: Option<&'a Path>,
+}
+
 pub(crate) fn run_verify_package_attestation(
     config: &config::ApmConfig,
-    event_log: &Path,
-    measurement: AttestationMeasurement,
-    catalog_files: &[PathBuf],
-    pcr15_baseline: &Option<String>,
-    generation_attestation: Option<&Path>,
-    generation_policy_file: Option<&Path>,
-    result_file: Option<&Path>,
+    request: VerifyPackageAttestationRequest<'_>,
     printer: &Printer,
 ) -> Result<()> {
+    let VerifyPackageAttestationRequest {
+        event_log,
+        measurement,
+        catalog_files,
+        pcr15_baseline,
+        generation_attestation,
+        generation_policy_file,
+        result_file,
+    } = request;
     let (pcr15, trust, quoted_generation_quote) = match measurement {
         AttestationMeasurement::Pcr15(pcr15) => (pcr15, AttestationQuoteTrust::PcrValueOnly, None),
         AttestationMeasurement::Quote {
@@ -152,8 +173,11 @@ pub(crate) fn run_verify_package_attestation(
             (quote.quoted_pcr15, trust, Some(checker))
         }
     };
-    let log = fs::read(event_log)
-        .with_context(|| format!("reading package event log {}", event_log.display()))?;
+    let log = aos_fs::read_regular(
+        event_log,
+        aos_fs::RegularReadOptions::nofollow(MAX_EVENT_LOG_BYTES),
+    )
+    .with_context(|| format!("reading package event log {}", event_log.display()))?;
     let log = package_attestation::decode_package_event_log_bytes(&log)
         .with_context(|| format!("decoding package event log {}", event_log.display()))?;
     let catalog = load_package_attestation_catalog(config, catalog_files)?;
@@ -257,8 +281,11 @@ pub(crate) fn run_verify_package_attestation(
 }
 
 pub(crate) fn read_attestation_baseline(path: &Path) -> Result<String> {
-    let baseline = fs::read_to_string(path)
-        .with_context(|| format!("reading package attestation baseline {}", path.display()))?;
+    let baseline = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_ATTESTATION_SCALAR_BYTES),
+    )
+    .with_context(|| format!("reading package attestation baseline {}", path.display()))?;
     let baseline = baseline.trim();
     if baseline.is_empty() {
         bail!(
@@ -302,13 +329,14 @@ pub(crate) fn write_attestation_result(path: &Path, value: &serde_json::Value) -
     let mut bytes = serde_json::to_vec(value).context("encoding package attestation result")?;
     bytes.push(b'\n');
 
-    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
-        .with_context(|| {
+    aos_fs::write_atomic(path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644)).with_context(
+        || {
             format!(
                 "atomically replacing package attestation result {}",
                 path.display()
             )
-        })
+        },
+    )
 }
 
 pub(crate) fn verify_generation_attestation_cli(
@@ -477,19 +505,28 @@ fn append_package_attestation_catalog(
 pub(crate) fn read_package_attestation_catalog(
     path: &Path,
 ) -> Result<Vec<package_attestation::PackageMeasurementCatalogEntry>> {
-    let content = fs::read_to_string(path)
-        .with_context(|| format!("reading package attestation catalog {}", path.display()))?;
+    let content = aos_fs::read_regular_to_string(
+        path,
+        aos_fs::RegularReadOptions::nofollow(MAX_ATTESTATION_CATALOG_BYTES),
+    )
+    .with_context(|| format!("reading package attestation catalog {}", path.display()))?;
     serde_json::from_str(&content)
         .with_context(|| format!("parsing package attestation catalog {}", path.display()))
 }
 
-pub(crate) fn read_attestation_nonce(nonce: &Option<String>, nonce_file: &Option<PathBuf>) -> Result<String> {
+pub(crate) fn read_attestation_nonce(
+    nonce: &Option<String>,
+    nonce_file: &Option<PathBuf>,
+) -> Result<String> {
     match (nonce.as_deref(), nonce_file.as_ref()) {
         (Some(_), Some(_)) => bail!("use either --nonce or --nonce-file, not both"),
         (Some(nonce), None) => Ok(nonce.to_string()),
-        (None, Some(path)) => fs::read_to_string(path)
-            .with_context(|| format!("reading attestation nonce {}", path.display()))
-            .map(|nonce| nonce.trim().to_string()),
+        (None, Some(path)) => aos_fs::read_regular_to_string(
+            path,
+            aos_fs::RegularReadOptions::nofollow(MAX_ATTESTATION_SCALAR_BYTES),
+        )
+        .with_context(|| format!("reading attestation nonce {}", path.display()))
+        .map(|nonce| nonce.trim().to_string()),
         (None, None) => bail!("attest quote requires --nonce or --nonce-file"),
     }
 }
@@ -543,4 +580,3 @@ pub(crate) fn run_enroll_package_attestation_quote(
     }
     Ok(())
 }
-

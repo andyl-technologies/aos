@@ -1,20 +1,19 @@
 ##! wheel — Python wheel archive utility
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
   python3,
   packaging,
-  stdenv,
   buildPackages,
 }: let
   version = "0.48.0";
-  buildPython =
-    if stdenv.isCross
-    then buildPackages.python3
-    else python3;
+  verifyInstalled = ''
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$site:${packaging}/$PYTHON_SITE_PACKAGES" \
+      ${buildPackages.python3}/bin/python3 "$out/bin/wheel" version | grep -F "wheel ${version}"
+  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "wheel";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -53,64 +52,42 @@ in
       hash = "sha256-lIAHZWAekXG/XVjQZuZAZihCvO3Lq5grLJB4eiyYcyI=";
     };
 
-    buildDeps = [buildPython];
-    runtimeDeps = [
-      python3
-      packaging
-    ];
-    propagatedDeps = [];
+    pythonDeps = [packaging];
+    installModules = ["src/wheel"];
+    distInfo = {
+      name = "wheel";
+      metadata = ''
+        Metadata-Version: 2.4
+        Name: wheel
+        Version: ${version}
+        Requires-Python: >=3.9
+        Requires-Dist: packaging >=24.0
+      '';
+      licenseFile = "LICENSE.txt";
+      installer = true;
+    };
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd wheel-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          site=$out/lib/python3.14/site-packages
-          mkdir -p "$site" "$out/bin"
-          cp -r src/wheel "$site/"
+    postInstall = ''
+      cat > "$site/wheel-${version}.dist-info/entry_points.txt" <<'EOF'
+      [console_scripts]
+      wheel = wheel._commands:main
 
-          metadata="$site/wheel-${version}.dist-info"
-          mkdir -p "$metadata"
-          cat > "$metadata/METADATA" <<'EOF'
-          Metadata-Version: 2.4
-          Name: wheel
-          Version: ${version}
-          Requires-Python: >=3.9
-          Requires-Dist: packaging >=24.0
-          EOF
-          cat > "$metadata/entry_points.txt" <<'EOF'
-          [console_scripts]
-          wheel = wheel._commands:main
+      [distutils.commands]
+      bdist_wheel = wheel.bdist_wheel:bdist_wheel
+      EOF
 
-          [distutils.commands]
-          bdist_wheel = wheel.bdist_wheel:bdist_wheel
-          EOF
-          touch "$metadata/INSTALLER"
-          cp LICENSE.txt "$metadata/"
+      mkdir -p "$out/bin"
+      cat > "$out/bin/wheel" <<'EOF'
+      #!${python3}/bin/python3
+      from wheel._commands import main
 
-          cat > "$out/bin/wheel" <<'EOF'
-          #!${python3}/bin/python3
-          from wheel._commands import main
+      raise SystemExit(main())
+      EOF
+      chmod +x "$out/bin/wheel"
+    '';
 
-          raise SystemExit(main())
-          EOF
-          chmod +x "$out/bin/wheel"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          PYTHONPATH=$out/lib/python3.14/site-packages:${packaging}/lib/python3.14/site-packages \
-            ${buildPython}/bin/python3 "$out/bin/wheel" version | grep -F "wheel ${version}"
-        '';
-      }
-    ];
+    installCheck = verifyInstalled;
+    crossInstallCheck = verifyInstalled;
 
     meta = {
       description = "Command-line tool for manipulating Python wheel archives";

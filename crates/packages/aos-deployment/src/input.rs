@@ -8,7 +8,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
-use aos_activation::adapter::CancellationToken;
+use aos_activation::adapter::{CancellationToken, FixedRuntimeControl};
 use aos_core::Sha256Digest;
 use aos_deployment_format::input::EvaluationInput;
 use aos_module_format::graph::GRAPH_LIMITS;
@@ -114,7 +114,7 @@ pub fn import_evaluation_input_retained(
         &mut command,
         None,
         64 * 1024,
-        &ImportControl(cancellation),
+        &FixedRuntimeControl::new(60_000).with_cancellation(cancellation),
         &environment,
     )?;
     ensure!(
@@ -140,27 +140,6 @@ pub struct ImportedEvaluationInput {
     /// Immutable descriptor locator in the configured store.
     pub path: PathBuf,
     _temporary_roots: crate::store::temp_roots::TemporaryRoots,
-}
-
-/// Supplies the fixed import deadline and caller cancellation to bounded subprocesses.
-pub struct ImportControl<'a>(
-    /// Supplies the caller's cancellation signal.
-    pub &'a CancellationToken,
-);
-
-impl aos_activation::adapter::RuntimeControl for ImportControl<'_> {
-    fn is_cancelled(&self) -> bool {
-        self.0.is_cancelled()
-    }
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-    fn attempt_remaining_millis(&self) -> u64 {
-        60_000
-    }
-    fn recovery_remaining_millis(&self) -> u64 {
-        60_000
-    }
 }
 
 /// Resolves one explicitly supplied immutable packaged runtime input.

@@ -19,8 +19,8 @@ pub use history::{
     collect_commit_catalog, published_metadata_history, semver_tag_versions, snapshot_worktree,
 };
 pub use verify::{
-    validate_root_policy, validate_root_policy_for_registry, verify_commit_metadata,
-    verify_envelope, verify_worktree_metadata,
+    CommitMetadataVerification, validate_root_policy, validate_root_policy_for_registry,
+    verify_commit_metadata, verify_envelope, verify_worktree_metadata,
 };
 
 /// Contains the four signed catalog envelopes read from one registry commit.

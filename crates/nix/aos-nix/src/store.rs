@@ -14,12 +14,62 @@
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use serde::Deserialize;
 
 use super::env::aos_nix_env;
+
+/// Captured output from a bounded Nix or helper subprocess invocation.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct NixCommandOutput {
+    /// Exit status of the child process.
+    pub status: ExitStatus,
+    /// Captured stdout bytes (strictly capped at `max_stdout_bytes`).
+    pub stdout: Vec<u8>,
+    /// Captured stderr bytes (truncated at `max_stderr_bytes`).
+    pub stderr: Vec<u8>,
+    /// `true` if stderr exceeded `max_stderr_bytes` and was truncated.
+    pub stderr_truncated: bool,
+}
+
+/// Runs `command` in an isolated Unix process group with bounded stdout/stderr
+/// capture and an optional wall-clock timeout.
+///
+/// Stdout enforces [`aos_proc::CapturePolicy::Reject`] so oversized structured
+/// output fails closed instead of silently truncating, while stderr enforces
+/// [`aos_proc::CapturePolicy::Truncate`] so diagnostic text remains bounded
+/// without aborting successful commands.
+///
+/// # Errors
+///
+/// Returns an error annotated with `context` if spawning fails, `timeout`
+/// expires, stdout exceeds `max_stdout_bytes`, or reading child pipes fails. A
+/// non-zero exit status is returned in [`NixCommandOutput::status`] rather than
+/// mapped to an error.
+pub fn run_nix_bounded(
+    command: Command,
+    timeout: Option<Duration>,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+    context: &str,
+) -> Result<NixCommandOutput> {
+    let limits = aos_proc::CommandLimits::new()
+        .optional_timeout(timeout)
+        .max_stdout_bytes(max_stdout_bytes)
+        .max_stderr_bytes(max_stderr_bytes)
+        .stdout_policy(aos_proc::CapturePolicy::Reject)
+        .stderr_policy(aos_proc::CapturePolicy::Truncate);
+    let output = aos_proc::run_bounded(command, &limits).with_context(|| context.to_owned())?;
+    Ok(NixCommandOutput {
+        status: output.status,
+        stdout: output.stdout,
+        stderr: output.stderr,
+        stderr_truncated: output.stderr_truncated,
+    })
+}
 
 /// Metadata for a store path, from nix-store queries or Nix DB.
 #[derive(Debug, Clone)]
@@ -118,10 +168,7 @@ impl NixCli {
         if self.verbose > 0 {
             cmd.arg("--show-trace");
         }
-        let output = cmd
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-instantiate")?;
+        let output = run_nix_cli(cmd, true, "failed to run nix-instantiate")?;
         if !output.status.success() {
             anyhow::bail!("nix-instantiate failed for {}", attr);
         }
@@ -147,10 +194,7 @@ impl NixCli {
         if self.verbose > 0 {
             cmd.arg("--show-trace");
         }
-        let output = cmd
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-instantiate -E")?;
+        let output = run_nix_cli(cmd, true, "failed to run nix-instantiate -E")?;
         if !output.status.success() {
             anyhow::bail!("nix-instantiate -E failed");
         }
@@ -195,10 +239,7 @@ impl NixCli {
         if self.verbose > 0 {
             cmd.arg("--show-trace");
         }
-        let output = cmd
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-build")?;
+        let output = run_nix_cli(cmd, true, "failed to run nix-build")?;
         if !output.status.success() {
             anyhow::bail!("nix-build failed for {}", attr);
         }
@@ -217,12 +258,9 @@ impl NixCli {
     /// Returns an error if `nix-store` cannot be spawned, the
     /// realisation fails, or the output is not UTF-8.
     pub fn realise(&self, drv: &str) -> Result<String> {
-        let output = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["--realise", drv])
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-store --realise")?;
+        let mut cmd = Command::new("nix-store");
+        cmd.envs(aos_nix_env()).args(["--realise", drv]);
+        let output = run_nix_cli(cmd, true, "failed to run nix-store --realise")?;
         if !output.status.success() {
             anyhow::bail!("nix-store --realise failed for {}", drv);
         }
@@ -241,12 +279,9 @@ impl NixCli {
     /// Returns an error if `nix-store` cannot be spawned, the query
     /// fails (e.g. the path is not valid), or the output is not UTF-8.
     pub fn closure(&self, path: &str) -> Result<Vec<String>> {
-        let output = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["-qR", path])
-            .stderr(Stdio::inherit())
-            .output()
-            .context("failed to run nix-store -qR")?;
+        let mut cmd = Command::new("nix-store");
+        cmd.envs(aos_nix_env()).args(["-qR", path]);
+        let output = run_nix_cli(cmd, true, "failed to run nix-store -qR")?;
         if !output.status.success() {
             anyhow::bail!("nix-store -qR failed for {}", path);
         }
@@ -277,13 +312,9 @@ impl NixCli {
         }
         let mut results = Vec::new();
         for chunk in paths.chunks(MAX_ARGV_PATHS) {
-            let output = Command::new("nix-store")
-                .envs(aos_nix_env())
-                .arg("-qR")
-                .args(chunk)
-                .stderr(Stdio::inherit())
-                .output()
-                .context("failed to run nix-store -qR")?;
+            let mut cmd = Command::new("nix-store");
+            cmd.envs(aos_nix_env()).arg("-qR").args(chunk);
+            let output = run_nix_cli(cmd, true, "failed to run nix-store -qR")?;
             if !output.status.success() {
                 anyhow::bail!("nix-store -qR failed");
             }
@@ -359,18 +390,16 @@ impl NixCli {
         for chunk in paths.chunks(MAX_ARGV_PATHS) {
             // `nix path-info` is a new-CLI command; enable `nix-command` explicitly
             // so this works regardless of the ambient experimental-features config.
-            let output = Command::new("nix")
-                .envs(aos_nix_env())
+            let mut cmd = Command::new("nix");
+            cmd.envs(aos_nix_env())
                 .args([
                     "--extra-experimental-features",
                     "nix-command",
                     "path-info",
                     "--json",
                 ])
-                .args(chunk)
-                .stderr(Stdio::null())
-                .output()
-                .context("failed to run nix path-info --json")?;
+                .args(chunk);
+            let output = run_nix_cli(cmd, false, "failed to run nix path-info --json")?;
             if !output.status.success() {
                 anyhow::bail!("nix path-info --json failed");
             }
@@ -396,12 +425,33 @@ impl NixCli {
             .context("failed to run nix-store --check-validity")?;
         Ok(status.success())
     }
-
 }
 
 /// Maximum number of store paths passed per `nix` / `nix-store` invocation to
 /// stay well below OS `ARG_MAX` limits.
 const MAX_ARGV_PATHS: usize = 512;
+
+/// Maximum stdout bytes captured from a `nix-*` or `nix` CLI invocation (64 MiB).
+const MAX_NIX_CLI_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Maximum stderr bytes captured when stderr is not inherited (256 KiB).
+const MAX_NIX_CLI_STDERR_BYTES: usize = 256 * 1024;
+
+/// Executes a classic `nix-*` or `nix` subprocess with bounded stdout/stderr
+/// capture and isolated process-group cleanup.
+fn run_nix_cli(
+    command: Command,
+    inherit_stderr: bool,
+    context_label: &str,
+) -> Result<aos_proc::CommandOutput> {
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(MAX_NIX_CLI_STDOUT_BYTES)
+        .max_stderr_bytes(MAX_NIX_CLI_STDERR_BYTES)
+        .stdout_policy(aos_proc::CapturePolicy::Reject)
+        .stderr_policy(aos_proc::CapturePolicy::Truncate)
+        .inherit_stderr(inherit_stderr);
+    aos_proc::run_bounded(command, &limits).with_context(|| context_label.to_owned())
+}
 
 /// Appends the top-level cross-compilation argument to a Nix command.
 fn add_cross_system_arg(command: &mut Command, cross_system: Option<&str>) {
@@ -440,14 +490,12 @@ fn parse_path_info_batch_json(bytes: &[u8], requested: &[&str]) -> Result<Vec<Pa
 }
 
 /// Runs a single `nix-store -q <flag> <path>` query and returns its
-/// trimmed stdout. Stderr is discarded; failures map to an error.
+/// trimmed stdout. Stderr is captured up to a small bound and discarded;
+/// failures map to an error.
 fn run_nix_store_query(path: &str, flag: &str) -> Result<String> {
-    let output = Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["-q", flag, path])
-        .stderr(Stdio::null())
-        .output()
-        .with_context(|| format!("nix-store -q {flag} {path}"))?;
+    let mut cmd = Command::new("nix-store");
+    cmd.envs(aos_nix_env()).args(["-q", flag, path]);
+    let output = run_nix_cli(cmd, false, &format!("nix-store -q {flag} {path}"))?;
     if !output.status.success() {
         anyhow::bail!("nix-store -q {flag} failed for {path}");
     }
@@ -559,5 +607,56 @@ mod tests {
         let err = parse_path_info_batch_json(b"{}", &["/nix/store/missing"])
             .expect_err("missing entry must error");
         assert!(err.to_string().contains("/nix/store/missing"));
+    }
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    #[test]
+    fn run_nix_bounded_captures_output_rejects_stdout_overflow_and_truncates_stderr() -> Result<()>
+    {
+        let Some(sh) = find_bin("sh") else {
+            return Ok(());
+        };
+
+        let mut ok_cmd = Command::new(&sh);
+        ok_cmd.args(["-c", "printf 'hello'; printf '0123456789abcdef' >&2"]);
+        let output = run_nix_bounded(ok_cmd, Some(Duration::from_secs(5)), 64, 8, "bounded test")?;
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hello");
+        assert_eq!(output.stderr, b"01234567");
+        assert!(output.stderr_truncated);
+
+        let mut overflow_cmd = Command::new(&sh);
+        overflow_cmd.args(["-c", "printf '0123456789'"]);
+        let err = run_nix_bounded(
+            overflow_cmd,
+            Some(Duration::from_secs(5)),
+            4,
+            64,
+            "stdout overflow context",
+        )
+        .expect_err("stdout exceeding cap must fail closed");
+        assert!(err.to_string().contains("stdout overflow context"));
+
+        if let Some(sleep) = find_bin("sleep") {
+            let mut timeout_cmd = Command::new(sleep);
+            timeout_cmd.arg("30");
+            let err = run_nix_bounded(
+                timeout_cmd,
+                Some(Duration::from_millis(100)),
+                64,
+                64,
+                "timeout context",
+            )
+            .expect_err("expired timeout must error");
+            assert!(err.to_string().contains("timeout context"));
+        }
+        Ok(())
     }
 }

@@ -26,6 +26,7 @@ pub const IMAGE_PROFILE_DIR: &str = "/var/lib/profiles/image";
 pub const RUNNING_TOPLEVEL_LINK: &str = "/usr/lib/aos/toplevel";
 
 const MAX_IMAGE_METADATA_BYTES: u64 = 64 * 1024;
+const MAX_IMAGE_STATE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Resolves the booted image generation from immutable image identity.
 ///
@@ -51,8 +52,11 @@ pub fn running_image_generation() -> Result<ImageGeneration> {
 /// Returns an error if reading, parsing, or validating the state file fails.
 pub fn load_image_generation_state_pub(profile: &Path) -> Result<ImageGenerationState> {
     let path = profile.join(IMAGE_STATE_FILE);
-    let bytes = std::fs::read(&path)
-        .with_context(|| format!("reading image generation state {}", path.display()))?;
+    let bytes = aos_fs::read_regular(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_IMAGE_STATE_BYTES),
+    )
+    .with_context(|| format!("reading image generation state {}", path.display()))?;
     let state: ImageGenerationState = serde_json::from_slice(&bytes)
         .with_context(|| format!("parsing image generation state {}", path.display()))?;
     state
@@ -72,14 +76,7 @@ pub fn load_running_image_generation_from(
     toplevel_link: &Path,
     immutable_root: &Path,
 ) -> Result<ImageGeneration> {
-    let state_path = image_profile.join(IMAGE_STATE_FILE);
-    let state_bytes = std::fs::read(&state_path)
-        .with_context(|| format!("reading image generation state {}", state_path.display()))?;
-    let state: ImageGenerationState = serde_json::from_slice(&state_bytes)
-        .with_context(|| format!("parsing image generation state {}", state_path.display()))?;
-    state
-        .validate()
-        .with_context(|| format!("validating image generation state {}", state_path.display()))?;
+    let state = load_image_generation_state_pub(image_profile)?;
     let running = state.running_generation().cloned().with_context(|| {
         format!(
             "image generation state names missing running generation {}",
@@ -107,8 +104,9 @@ pub fn load_running_image_generation_from(
         );
     }
     let read_meta = |name: &str| read_immutable_metadata(immutable_root, &baked_toplevel, name);
-    let library: ModuleLibraryIdentity = serde_json::from_str(&read_meta("module-library.json")?)
-        .context("reading immutable native module-library identity")?;
+    let library: ModuleLibraryIdentity =
+        serde_json::from_str(&read_meta("module-library.json")?)
+            .context("reading immutable native module-library identity")?;
     let descriptor = read_meta("evaluation-descriptor")?;
     let immutable_package = read_meta("package-name")?;
     let immutable_version = read_meta("version")?;
@@ -289,8 +287,12 @@ pub fn write_atomic_durable(path: &Path, contents: &[u8]) -> Result<()> {
         .parent()
         .with_context(|| format!("{} has no parent directory", path.display()))?;
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    aos_fs::write_atomic(path, contents, aos_fs::AtomicWriteOptions::new().mode(0o600))
-        .with_context(|| format!("publishing {}", path.display()))
+    aos_fs::write_atomic(
+        path,
+        contents,
+        aos_fs::AtomicWriteOptions::new().mode(0o600),
+    )
+    .with_context(|| format!("publishing {}", path.display()))
 }
 
 /// Durably syncs a directory descriptor.

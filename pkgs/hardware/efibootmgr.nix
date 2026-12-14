@@ -9,8 +9,11 @@
   popt,
 }: let
   version = "18";
+  mkMakePackage = import ../build-support/_make-package.nix {
+    inherit lib mkDerivation gnumake;
+  };
 in
-  mkDerivation {
+  mkMakePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "efibootmgr";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -37,12 +40,18 @@ in
       hash = "sha256-RChn0S+FJQNKQE/IrzA226jh/JcJmK8khsO5QN+tCHQ=";
     };
 
-    buildDeps = [gnumake pkg-config];
+    extraBuildDeps = [pkg-config];
     runtimeDeps = [efivar popt];
     propagatedDeps = [];
 
-    makeFlags = "EFIDIR=aos PKG_CONFIG=pkg-config";
-    installFlags = "EFIDIR=aos prefix=${builtins.placeholder "out"}";
+    makeFlags = [
+      "EFIDIR=aos"
+      "PKG_CONFIG=pkg-config"
+    ];
+    installFlags = [
+      "DESTDIR="
+      ''prefix="$out"''
+    ];
 
     checks = {
       testing,

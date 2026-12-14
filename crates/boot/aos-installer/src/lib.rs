@@ -37,9 +37,11 @@ use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
+use aos_boot_media::process::run_bounded_output;
 use aos_boot_media::trust::DbTrust;
 use aos_boot_media::{Tools, block, device};
 use aos_storage_layout::CanonicalProvisioningPlan;
@@ -53,6 +55,11 @@ pub const PAYLOAD_LABEL: &str = "aos-payload";
 const WORK_DIR: &str = "/run/aos-installer";
 const PAYLOAD_MOUNT: &str = "/run/aos-installer/payload";
 const MAX_ZSTD_STDERR_BYTES: u64 = 64 * 1024;
+const HELPER_TIMEOUT: Duration = Duration::from_secs(60);
+const HELPER_MAX_STDOUT: usize = 256 * 1024;
+const HELPER_MAX_STDERR: usize = 64 * 1024;
+pub(crate) const MAX_SYSFS_UEVENT_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_SYSFS_ATTR_BYTES: usize = 4096;
 
 /// Exact helper executables, supplied as store paths by the installer module.
 #[derive(Debug, Deserialize)]
@@ -259,12 +266,18 @@ fn install_from_payload(
 
 fn mount_read_only(mount: &Path, device: &Path, mountpoint: &Path) -> Result<()> {
     fs::create_dir_all(mountpoint)?;
-    let output = Command::new(mount)
+    let mut command = Command::new(mount);
+    command
         .args(["-o", "ro,nodev,nosuid,noexec"])
         .arg(device)
-        .arg(mountpoint)
-        .output()
-        .context("mounting the payload partition")?;
+        .arg(mountpoint);
+    let output = run_bounded_output(
+        &mut command,
+        HELPER_TIMEOUT,
+        HELPER_MAX_STDOUT,
+        HELPER_MAX_STDERR,
+    )
+    .context("mounting the payload partition")?;
     ensure!(
         output.status.success(),
         "the payload partition could not be mounted: {}",
@@ -274,11 +287,15 @@ fn mount_read_only(mount: &Path, device: &Path, mountpoint: &Path) -> Result<()>
 }
 
 fn relocate_backup_gpt(tools: &InstallerTools, disk: &Path) -> Result<()> {
-    let output = Command::new(&tools.sgdisk)
-        .arg("-e")
-        .arg(disk)
-        .output()
-        .context("running sgdisk -e")?;
+    let mut command = Command::new(&tools.sgdisk);
+    command.arg("-e").arg(disk);
+    let output = run_bounded_output(
+        &mut command,
+        HELPER_TIMEOUT,
+        HELPER_MAX_STDOUT,
+        HELPER_MAX_STDERR,
+    )
+    .context("running sgdisk -e")?;
     ensure!(
         output.status.success(),
         "sgdisk could not relocate the backup GPT header: {}",
@@ -295,13 +312,23 @@ fn relocate_backup_gpt(tools: &InstallerTools, disk: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn read_bounded_sysfs_text(path: &Path, max_bytes: usize) -> Result<String> {
+    let mut file = fs::File::open(path).with_context(|| format!("opening {}", path.display()))?;
+    let bytes = aos_fs::read_bounded(&mut file, max_bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    String::from_utf8(bytes).with_context(|| format!("decoding {}", path.display()))
+}
+
 fn esp_partition_number(disk: &Path) -> Result<u32> {
     for partition in device::partitions(disk)? {
-        let uevent = fs::read_to_string(partition.join("uevent"))?;
+        let uevent = read_bounded_sysfs_text(&partition.join("uevent"), MAX_SYSFS_UEVENT_BYTES)?;
         if uevent.lines().any(|line| line == "PARTNAME=ESP") {
-            return Ok(fs::read_to_string(partition.join("partition"))?
-                .trim()
-                .parse()?);
+            return Ok(read_bounded_sysfs_text(
+                &partition.join("partition"),
+                MAX_SYSFS_ATTR_BYTES,
+            )?
+            .trim()
+            .parse()?);
         }
     }
     bail!("the written image has no ESP partition")
@@ -328,12 +355,14 @@ fn target_is_untouched(stable_path: &str) -> bool {
 fn disk_is_untouched(disk: &Path) -> bool {
     device::partitions(disk).is_ok_and(|partitions| {
         partitions.iter().all(|partition| {
-            fs::read_to_string(partition.join("uevent")).is_ok_and(|uevent| {
-                !uevent.lines().any(|line| {
-                    line.strip_prefix("PARTNAME=")
-                        .is_some_and(target::is_aos_partition_label)
-                })
-            })
+            read_bounded_sysfs_text(&partition.join("uevent"), MAX_SYSFS_UEVENT_BYTES).is_ok_and(
+                |uevent| {
+                    !uevent.lines().any(|line| {
+                        line.strip_prefix("PARTNAME=")
+                            .is_some_and(target::is_aos_partition_label)
+                    })
+                },
+            )
         })
     })
 }

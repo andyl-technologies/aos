@@ -5,10 +5,13 @@ use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
-use sha2::{Digest, Sha256};
+
+const STAGING_TOOL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const STAGING_TOOL_OUTPUT_CAP: usize = 64 * 1024;
 
 pub(super) fn verify_range(
     source: &Path,
@@ -112,29 +115,12 @@ pub(super) fn digest_hex(value: &str) -> Result<&str> {
 }
 
 pub(super) fn digest_reader(reader: &mut impl Read) -> Result<String> {
-    let mut digest = Sha256::new();
-    let mut bytes = [0_u8; 64 * 1024];
-    loop {
-        let size = reader.read(&mut bytes)?;
-        if size == 0 {
-            break;
-        }
-        digest.update(&bytes[..size]);
-    }
-    Ok(hex::encode(digest.finalize()))
+    let (digest, _) = aos_core::io::hash_reader(reader)?;
+    Ok(digest.hex())
 }
 
 pub(super) fn read_bounded(path: &Path, size: u64) -> Result<Vec<u8>> {
-    let max_bytes = usize::try_from(size).unwrap_or(usize::MAX);
-    aos_fs::read_regular(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(|error| {
-        match error {
-            aos_fs::FsError::NotRegularFile => anyhow::anyhow!("metadata is not a regular file"),
-            aos_fs::FsError::ExceedsLimit { .. } => {
-                anyhow::anyhow!("metadata exceeds its boundary")
-            }
-            other => anyhow::Error::new(other),
-        }
-    })
+    crate::read_bounded(path, size, "metadata")
 }
 
 pub(super) fn string<'a>(value: &'a Value, key: &str) -> Result<&'a str> {
@@ -151,8 +137,12 @@ pub(super) fn integer(value: &Value, key: &str) -> Result<u64> {
         .with_context(|| format!("missing integer {key}"))
 }
 
-pub(super) fn successful(command: &mut Command) -> Result<()> {
-    let output = command.output()?;
+pub(super) fn successful(command: Command) -> Result<()> {
+    let limits = aos_proc::CommandLimits::new()
+        .timeout(STAGING_TOOL_TIMEOUT)
+        .max_stdout_bytes(STAGING_TOOL_OUTPUT_CAP)
+        .max_stderr_bytes(STAGING_TOOL_OUTPUT_CAP);
+    let output = aos_proc::run_bounded(command, &limits)?;
     ensure!(
         output.status.success(),
         "selected staging tool failed: {}",

@@ -96,5 +96,7 @@ in {
       NFT = ${builtins.toJSON "${pkgs.nftables}/sbin/nft"}
       WORKLOAD_IMAGE = ${builtins.toJSON "${workloadImage}"}
     ''
+    + builtins.readFile ./_k3s-fleet-helpers.py
+    + "\n"
     + builtins.readFile ./_k3s-control-plane-worker.py;
 }

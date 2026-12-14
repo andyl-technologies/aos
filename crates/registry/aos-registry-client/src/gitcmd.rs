@@ -20,7 +20,14 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::LazyLock;
+use std::thread;
+use std::time::{Duration, Instant};
+
+const SSH_KEYGEN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const SSH_KEYGEN_PROBE_MAX_OUTPUT_BYTES: usize = 64 * 1024;
+const PROBE_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 /// Environment overrides hiding the host's git configuration.
 const HERMETIC_ENV: [(&str, &str); 2] = [
@@ -135,15 +142,16 @@ fn ssh_keygen_can_sign(candidate: &Path) -> bool {
         return false;
     };
     let key = tmp.path().join("key");
-    let Ok(keygen) = std::process::Command::new(candidate)
+    let mut keygen = Command::new(candidate);
+    keygen
         .env_remove("LD_LIBRARY_PATH")
         .args(["-q", "-t", "ed25519", "-N", "", "-C", "aos-registry", "-f"])
-        .arg(&key)
-        .output()
-    else {
-        return false;
-    };
-    if !keygen.status.success() {
+        .arg(&key);
+    if !run_probe_bounded(
+        keygen,
+        SSH_KEYGEN_PROBE_TIMEOUT,
+        SSH_KEYGEN_PROBE_MAX_OUTPUT_BYTES,
+    ) {
         return false;
     }
 
@@ -152,17 +160,76 @@ fn ssh_keygen_can_sign(candidate: &Path) -> bool {
         return false;
     }
 
-    std::process::Command::new(candidate)
-        .env_remove("LD_LIBRARY_PATH")
+    let mut sign = Command::new(candidate);
+    sign.env_remove("LD_LIBRARY_PATH")
         .arg("-Y")
         .arg("sign")
         .arg("-f")
         .arg(&key)
         .arg("-n")
         .arg("git")
-        .arg(&payload)
-        .output()
-        .is_ok_and(|output| output.status.success())
+        .arg(&payload);
+    run_probe_bounded(
+        sign,
+        SSH_KEYGEN_PROBE_TIMEOUT,
+        SSH_KEYGEN_PROBE_MAX_OUTPUT_BYTES,
+    )
+}
+
+/// Runs a probe command with bounded stdout/stderr draining and a wall-clock
+/// timeout, returning `true` only if the child exits zero within `timeout` and
+/// neither stream exceeds `max_output_bytes`.
+fn run_probe_bounded(mut cmd: Command, timeout: Duration, max_output_bytes: usize) -> bool {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let Ok(mut child) = cmd.spawn() else {
+        return false;
+    };
+
+    let stdout_handle = child.stdout.take().map(|mut pipe| {
+        thread::spawn(move || {
+            aos_core::io::read_bounded_draining(&mut pipe, max_output_bytes)
+                .map(|(_, truncated)| !truncated)
+                .unwrap_or(false)
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        thread::spawn(move || {
+            aos_core::io::read_bounded_draining(&mut pipe, max_output_bytes)
+                .map(|(_, truncated)| !truncated)
+                .unwrap_or(false)
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(PROBE_POLL_INTERVAL);
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout_ok = stdout_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or(true);
+    let stderr_ok = stderr_handle
+        .and_then(|handle| handle.join().ok())
+        .unwrap_or(true);
+
+    status.is_some_and(|exit| exit.success()) && stdout_ok && stderr_ok
 }
 
 #[cfg(test)]
@@ -219,5 +286,21 @@ mod tests {
     fn transport_path_without_host_inherits() {
         let hermetic = std::env::join_paths(["/aos/bin"]).unwrap();
         assert!(transport_path(Some(hermetic), None).is_none());
+    }
+
+    #[test]
+    fn run_probe_bounded_kills_hanging_command_on_timeout() {
+        let Some(sleep) = std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join("sleep"))
+                .find(|candidate| candidate.is_file())
+        }) else {
+            return;
+        };
+        let mut cmd = Command::new(sleep);
+        cmd.arg("30");
+        let started = Instant::now();
+        assert!(!run_probe_bounded(cmd, Duration::from_millis(100), 1024));
+        assert!(started.elapsed() < Duration::from_secs(3));
     }
 }

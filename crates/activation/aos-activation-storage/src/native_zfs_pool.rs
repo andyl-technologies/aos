@@ -53,8 +53,9 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
                 && old.input.pool != input.pool
                 && is_imported(&old.input.zpool, &old.input.pool)?
             {
-                run_success(
+                state::run_zfs_command(
                     &old.input.zpool,
+                    "zpool",
                     &["export", "--", &old.input.pool],
                     invocation.effect.timeout_ms,
                 )?;
@@ -68,8 +69,9 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             };
             state::write(root, &invocation.id, &receipt)?;
             if !is_imported(&input.zpool, &input.pool)? {
-                run_success(
+                state::run_zfs_command(
                     &input.zpool,
+                    "zpool",
                     &["import", "-N", "-f", "--", &input.pool],
                     invocation.effect.timeout_ms,
                 )?;
@@ -81,8 +83,9 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             )?;
             for (name, value) in &input.properties {
                 if observed.get(name) != Some(value) {
-                    run_success(
+                    state::run_zfs_command(
                         &input.zpool,
+                        "zpool",
                         &["set", &format!("{name}={value}"), "--", &input.pool],
                         invocation.effect.timeout_ms,
                     )?;
@@ -94,8 +97,9 @@ pub fn handle(action: &str, bytes: &[u8]) -> Result<Vec<u8>> {
             if let Some(claim) = &claim
                 && is_imported(&claim.input.zpool, &claim.input.pool)?
             {
-                run_success(
+                state::run_zfs_command(
                     &claim.input.zpool,
+                    "zpool",
                     &["export", "--", &claim.input.pool],
                     invocation.effect.timeout_ms,
                 )?;
@@ -248,16 +252,6 @@ fn validate_pool_name(pool: &str) -> Result<()> {
             }
         }),
         "storage-pool name is invalid"
-    );
-    Ok(())
-}
-
-fn run_success(executable: &Path, arguments: &[&str], remaining_millis: u64) -> Result<()> {
-    let output = run_native(executable, arguments, remaining_millis)?;
-    ensure!(
-        output.status.success(),
-        "zpool command failed: {}",
-        String::from_utf8_lossy(&output.stderr)
     );
     Ok(())
 }

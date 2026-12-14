@@ -5,16 +5,15 @@
 //! second and 1,000 per day, and stores content-addressed provider responses.
 
 use std::collections::BTreeMap;
-use std::fs;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use aos_core::Sha256Digest;
 use serde::{Deserialize, Serialize};
 
 use super::StateStore;
 use super::io::{
-    MAX_STATE_DOCUMENT_BYTES, atomic_write, atomic_write_bytes, cache_root, read_optional,
-    secure_directory,
+    MAX_STATE_DOCUMENT_BYTES, atomic_write, cache_root, read_optional, secure_directory,
+    write_immutable_bytes,
 };
 
 #[derive(Default, Serialize, Deserialize)]
@@ -35,7 +34,7 @@ struct SourceIdentityRecord {
 
 impl StateStore {
     /// Records a provider response's identities with one atomic index update.
-    pub(in crate) fn record_first_observed_batch(
+    pub(crate) fn record_first_observed_batch(
         &self,
         identities: &[String],
         observed_at: u64,
@@ -77,7 +76,7 @@ impl StateStore {
     ///
     /// Re-observing the same unit/component/slot/upstream identity with a
     /// different hash is a supply-chain conflict, never an ordinary update.
-    pub(in crate) fn record_source_identity(&self, identity: &str, hash: &str) -> Result<()> {
+    pub(crate) fn record_source_identity(&self, identity: &str, hash: &str) -> Result<()> {
         if identity.is_empty()
             || identity.len() > 4096
             || !hash.starts_with("sha256-")
@@ -112,7 +111,7 @@ impl StateStore {
     }
 
     /// Claims one Repology request under the host-wide spacing and daily budget.
-    pub(in crate) fn claim_repology_request(&self, now_unix: u64) -> Result<()> {
+    pub(crate) fn claim_repology_request(&self, now_unix: u64) -> Result<()> {
         self.with_provider_lock(|| {
             let path = self.root.join("repology-budget.json");
             let mut budget: RepologyBudget =
@@ -140,28 +139,14 @@ impl StateStore {
     }
 
     /// Stores exact bounded public provider bytes by their content identity.
-    pub(in crate) fn store_provider_response(&self, bytes: &[u8]) -> Result<Sha256Digest> {
+    pub(crate) fn store_provider_response(&self, bytes: &[u8]) -> Result<Sha256Digest> {
         if bytes.len() as u64 > MAX_STATE_DOCUMENT_BYTES {
             bail!("provider response exceeds cache size limit");
         }
         let digest = Sha256Digest::separated("aos.maintain.provider-response/v1", bytes);
         let cache = cache_root()?.join("observations");
         secure_directory(&cache)?;
-        let destination = cache.join(digest.hex());
-        match destination.symlink_metadata() {
-            Ok(metadata) => {
-                if !metadata.is_file() || metadata.file_type().is_symlink() {
-                    bail!("provider response cache entry is not a regular file");
-                }
-                if fs::read(&destination)? != bytes {
-                    bail!("provider response cache digest collision");
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                atomic_write_bytes(&cache, &digest.hex(), bytes)?;
-            }
-            Err(error) => return Err(error).context("inspecting provider response cache"),
-        }
+        write_immutable_bytes(&cache, &digest.hex(), bytes)?;
         Ok(digest)
     }
 }

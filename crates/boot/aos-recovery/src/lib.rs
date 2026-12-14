@@ -19,10 +19,63 @@ mod trust;
 pub mod verify;
 
 use std::error::Error;
+use std::ffi::OsStr;
 use std::fmt;
+use std::io;
+use std::path::Path;
+use std::process::{Command, Output};
+use std::time::Duration;
 
 use aos_boot_identity::BootSlot;
+use aos_boot_media::process::{
+    DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, DEFAULT_TIMEOUT, run_bounded_output,
+};
+use aos_boot_media::stderr_reason;
 use verify::{VerificationError, VerifiedSlot, verify_slot};
+
+const MAX_CMDLINE_BYTES: u64 = 64 * 1024;
+
+pub(crate) const HELPER_TIMEOUT: Duration = DEFAULT_TIMEOUT;
+pub(crate) const VERITY_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+/// Reads the kernel command line from `path` within a bounded byte limit.
+///
+/// Works on `/proc/cmdline` (whose `stat` size is zero) by streaming up to the
+/// byte cap on the opened regular file descriptor.
+///
+/// # Errors
+///
+/// Returns an [`io::Error`] if `path` cannot be opened or read, is not a
+/// regular file, exceeds the command-line byte limit, or is not valid UTF-8.
+pub fn read_cmdline(path: &Path) -> io::Result<String> {
+    let bytes = aos_boot_media::read_bounded_file(path, MAX_CMDLINE_BYTES)?;
+    String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+pub(crate) fn run_bounded_helper(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    run_bounded_output(command, timeout, DEFAULT_MAX_STDOUT, DEFAULT_MAX_STDERR)
+}
+
+pub(crate) fn run_success<I, S, E>(
+    program: &str,
+    args: I,
+    timeout: Duration,
+    map_io: impl FnOnce(io::Error) -> E,
+    map_failure: impl FnOnce(String) -> E,
+) -> Result<(), E>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new(program);
+    command.args(args);
+    let output = run_bounded_helper(&mut command, timeout).map_err(map_io)?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(map_failure(stderr_reason(&output)))
+    }
+}
 
 /// Identifies an operation available before recovery-key authentication.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

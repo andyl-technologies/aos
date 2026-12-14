@@ -6,7 +6,7 @@
 
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::Write;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -220,7 +220,7 @@ pub fn snapshot(
         &mut command,
         None,
         64 * 1024,
-        &SnapshotImportControl,
+        &aos_activation::adapter::FixedRuntimeControl::new(60_000),
         &environment,
     )
     .context("adding runtime module snapshot to the store")?;
@@ -263,26 +263,6 @@ pub fn snapshot(
         entrypoints,
         _temporary_roots: std::sync::Arc::new(temporary_roots),
     })
-}
-
-struct SnapshotImportControl;
-
-impl aos_activation::adapter::RuntimeControl for SnapshotImportControl {
-    fn is_cancelled(&self) -> bool {
-        false
-    }
-
-    fn elapsed_millis(&self) -> u64 {
-        0
-    }
-
-    fn attempt_remaining_millis(&self) -> u64 {
-        60_000
-    }
-
-    fn recovery_remaining_millis(&self) -> u64 {
-        60_000
-    }
 }
 
 fn copy_directory(
@@ -407,9 +387,14 @@ fn valid_component_name(name: &str) -> bool {
 }
 
 fn copy_regular_file(source: OwnedFd, destination: &Path, expected_size: u64) -> Result<()> {
-    let mut source = File::from(source).take(MAX_FILE_BYTES + 1);
-    let mut bytes = Vec::with_capacity(usize::try_from(expected_size).unwrap_or(0));
-    source.read_to_end(&mut bytes)?;
+    let max_bytes = usize::try_from(MAX_FILE_BYTES)?;
+    let bytes =
+        aos_core::io::read_bounded(File::from(source), max_bytes).map_err(|error| match error {
+            aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("runtime module changed size while its descriptor was being read")
+            }
+            aos_core::io::BoundedReadError::Io(source) => source.into(),
+        })?;
     if u64::try_from(bytes.len())? != expected_size {
         bail!("runtime module changed size while its descriptor was being read");
     }

@@ -1,18 +1,17 @@
 ##! valgrind — Dynamic analysis and profiling tools
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   autoconf,
   automake,
   libtool,
-  gnumake,
   perl,
   gdb,
 }: let
   version = "3.27.1";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "valgrind";
     smokeTest = lib.qualification.commandProbe {
@@ -108,12 +107,13 @@ in
       hash = "sha256-XViRUuuAccAv6rjOarcZ5DGh+8PisXAPVDJjKouSZNw=";
     };
 
-    buildDeps = [autoconf automake libtool gnumake perl];
+    buildDeps = [autoconf automake libtool perl];
     runtimeDeps = [perl gdb];
     propagatedDeps = [];
     hardeningDisable = ["stackprotector"];
 
-    configureFlags = "--enable-only64bit --with-mpicc=no";
+    dontDisableStatic = true;
+    configureFlags = ["--enable-only64bit" "--with-mpicc=no"];
 
     checks = {
       testing,

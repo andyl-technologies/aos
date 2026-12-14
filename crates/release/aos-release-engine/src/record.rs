@@ -9,11 +9,8 @@
 //! compose-surface` serves at `releases/<class>/<version>/release-record.json`.
 
 use std::collections::BTreeMap;
-use std::fs;
-use std::io::Write as _;
-use std::path::Path;
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Result, bail};
 use aos_cli_ui::output::Printer;
 use aos_release_format::canonical;
 use aos_release_format::digest::Sha256Digest;
@@ -114,7 +111,7 @@ pub(super) fn run(args: &ReleaseRecordArgs, printer: &Printer) -> Result<()> {
     )?;
     record.validate()?;
     let bytes = canonical::to_vec(&record)?;
-    write_new_file(&args.output, &bytes)?;
+    crate::write_new_file(&args.output, &bytes)?;
 
     if printer.json_if_active(&serde_json::json!({
         "schema_version": "aos.release.record-result/v1",
@@ -141,15 +138,4 @@ fn key_map(specifications: &[String]) -> Result<BTreeMap<String, [u8; 32]>> {
         .into_iter()
         .map(|key| (key.key_id, key.public_key))
         .collect())
-}
-
-fn write_new_file(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("creating {}", path.display()))?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    Ok(())
 }

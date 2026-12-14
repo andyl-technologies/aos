@@ -239,7 +239,12 @@ fn verified_commit(plan: &PackageUpdatePlanV1, run: &PackageUpdateRunV1) -> Resu
     Ok(expected)
 }
 
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
+/// Runs a non-interactive Git command inside `root` and returns trimmed UTF-8 stdout.
+///
+/// # Errors
+///
+/// Returns an error if Git fails to spawn, exits non-zero, or emits non-UTF-8 stdout.
+pub(crate) fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
     let output = git(root, arguments)?;
     if !output.status.success() {
         bail!(
@@ -251,6 +256,29 @@ fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
     String::from_utf8(output.stdout)
         .context("Git output is not UTF-8")
         .map(|text| text.trim_end().to_string())
+}
+
+/// Reads a single Git configuration value under `root`, returning `Ok(None)` when unset.
+///
+/// # Errors
+///
+/// Returns an error if Git fails with a status other than `0` or `1`, or if the
+/// configured value is not valid UTF-8.
+pub(crate) fn git_config_get(root: &Path, key: &str) -> Result<Option<String>> {
+    let output = run_git(root, &["config", "--get", key])?;
+    match output.status.code() {
+        Some(0) => {
+            let value = String::from_utf8(output.stdout)
+                .with_context(|| format!("git config {key} is not UTF-8"))?;
+            let trimmed = value.trim();
+            Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+        }
+        Some(1) => Ok(None),
+        _ => bail!(
+            "Git could not read config key {key}: {}",
+            bounded_git_error(&output)
+        ),
+    }
 }
 
 fn bounded_git_error(output: &Output) -> String {

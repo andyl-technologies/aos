@@ -33,6 +33,7 @@
             export JDK10_SDK_SMOKE_SRC="${./darwin-jdk10-sdk-smoke.m}"
             export JDK25_SDK_SMOKE_SRC="${./darwin-jdk25-sdk-smoke.m}"
             export JRS_SDK_SMOKE_SRC="${./darwin-jrs-sdk-smoke.m}"
+            export DARWIN_CROSS_SMOKE_DIR="${./_darwin-cross-smoke}"
             export DARWIN_RUNTIMES="${cross.stdenv.darwinRuntimes}"
             export EXPECTED_CPU="${expectedCpu}"
             export EXPECTED_DARWIN_ARCH="${expectedDarwinArch}"

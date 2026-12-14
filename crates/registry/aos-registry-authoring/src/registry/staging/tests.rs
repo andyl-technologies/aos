@@ -137,20 +137,22 @@ impl Fixture {
     }
 
     async fn capture(&self) -> StageRecord {
+        let destinations = self.destinations();
+        let auth = AuthOptions::default();
         self.store
-            .capture(
-                "candidate",
-                "example",
-                "1.0.0",
-                "dplecki/test",
-                &self.workspace,
-                None,
-                None,
-                &self.destinations(),
-                &AuthOptions::default(),
-                None,
-                &[],
-            )
+            .capture(&StageCaptureRequest {
+                id: "candidate",
+                registry: "example",
+                release_id: "1.0.0",
+                source_branch: "dplecki/test",
+                workspace: &self.workspace,
+                expected_revision: None,
+                cache_dir: None,
+                destinations: &destinations,
+                auth: &auth,
+                container_graph: None,
+                graph_objects: &[],
+            })
             .await
             .unwrap()
     }
@@ -319,22 +321,24 @@ async fn finalization_and_retry_import_exact_tag_without_moving_author_workspace
 async fn absent_bootstrap_and_destination_drift_fail_closed() {
     let fixture = Fixture::new();
     fs::remove_file(fixture.origin.join("HEAD")).unwrap();
+    let destinations = fixture.destinations();
+    let auth = AuthOptions::default();
     assert!(
         fixture
             .store
-            .capture(
-                "candidate",
-                "example",
-                "1.0.0",
-                "dplecki/test",
-                &fixture.workspace,
-                None,
-                None,
-                &fixture.destinations(),
-                &AuthOptions::default(),
-                None,
-                &[]
-            )
+            .capture(&StageCaptureRequest {
+                id: "candidate",
+                registry: "example",
+                release_id: "1.0.0",
+                source_branch: "dplecki/test",
+                workspace: &fixture.workspace,
+                expected_revision: None,
+                cache_dir: None,
+                destinations: &destinations,
+                auth: &auth,
+                container_graph: None,
+                graph_objects: &[],
+            })
             .await
             .is_err()
     );
@@ -403,21 +407,23 @@ async fn frozen_partial_publication_resumes_the_exact_revision() {
         .unwrap();
     fs::write(fixture.origin.join("info/refs"), &listing.bytes).unwrap();
 
+    let destinations = fixture.destinations();
+    let auth = AuthOptions::default();
     let rejected = fixture
         .store
-        .capture(
-            "candidate",
-            "example",
-            "1.0.0",
-            "dplecki/test",
-            &fixture.workspace,
-            Some(1),
-            None,
-            &fixture.destinations(),
-            &AuthOptions::default(),
-            None,
-            &[],
-        )
+        .capture(&StageCaptureRequest {
+            id: "candidate",
+            registry: "example",
+            release_id: "1.0.0",
+            source_branch: "dplecki/test",
+            workspace: &fixture.workspace,
+            expected_revision: Some(1),
+            cache_dir: None,
+            destinations: &destinations,
+            auth: &auth,
+            container_graph: None,
+            graph_objects: &[],
+        })
         .await;
     assert!(rejected.is_err());
     assert_eq!(
@@ -495,22 +501,24 @@ async fn lightweight_candidate_tag_cannot_be_captured_as_a_release() {
         .unwrap();
     crate::registry::objectstore::refresh_server_info(&fixture.workspace).unwrap();
 
+    let destinations = fixture.destinations();
+    let auth = AuthOptions::default();
     assert!(
         fixture
             .store
-            .capture(
-                "candidate",
-                "example",
-                "1.0.0",
-                "dplecki/test",
-                &fixture.workspace,
-                None,
-                None,
-                &fixture.destinations(),
-                &AuthOptions::default(),
-                None,
-                &[]
-            )
+            .capture(&StageCaptureRequest {
+                id: "candidate",
+                registry: "example",
+                release_id: "1.0.0",
+                source_branch: "dplecki/test",
+                workspace: &fixture.workspace,
+                expected_revision: None,
+                cache_dir: None,
+                destinations: &destinations,
+                auth: &auth,
+                container_graph: None,
+                graph_objects: &[],
+            })
             .await
             .is_err()
     );
@@ -566,21 +574,23 @@ async fn completed_release_retry_preserves_a_newer_publication() {
         .reference("refs/tags/1.0.1", tag, false, "next candidate")
         .unwrap();
     crate::registry::objectstore::refresh_server_info(&fixture.workspace).unwrap();
+    let destinations = fixture.destinations();
+    let auth = AuthOptions::default();
     fixture
         .store
-        .capture(
-            "next",
-            "example",
-            "1.0.1",
-            "dplecki/test",
-            &fixture.workspace,
-            None,
-            None,
-            &fixture.destinations(),
-            &AuthOptions::default(),
-            None,
-            &[],
-        )
+        .capture(&StageCaptureRequest {
+            id: "next",
+            registry: "example",
+            release_id: "1.0.1",
+            source_branch: "dplecki/test",
+            workspace: &fixture.workspace,
+            expected_revision: None,
+            cache_dir: None,
+            destinations: &destinations,
+            auth: &auth,
+            container_graph: None,
+            graph_objects: &[],
+        })
         .await
         .unwrap();
     fixture

@@ -8,6 +8,9 @@
 mod authoring_clone;
 mod commands;
 mod dispatch;
+mod dispatch_package;
+mod dispatch_release;
+pub(crate) mod fs_io;
 #[cfg(test)]
 mod tests;
 

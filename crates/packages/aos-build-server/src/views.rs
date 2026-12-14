@@ -267,12 +267,10 @@ impl ViewManager {
         source_ttl: Option<std::time::Duration>,
     ) -> Result<()> {
         // Query the derivation's own references (not build outputs).
-        let output = std::process::Command::new("nix-store")
-            .envs(aos_nix_env())
-            .args(["-qR", drv_path])
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .output()
+        let mut command = std::process::Command::new("nix-store");
+        command.envs(aos_nix_env()).args(["-qR", drv_path]);
+        let limits = aos_proc::CommandLimits::new().stdout_policy(aos_proc::CapturePolicy::Reject);
+        let output = aos_proc::run_bounded(command, &limits)
             .with_context(|| format!("querying references of {drv_path}"))?;
 
         if !output.status.success() {

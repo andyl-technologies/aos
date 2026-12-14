@@ -1,10 +1,9 @@
 ##! Fontconfig — font configuration and customization library
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
   stdenv,
-  gnumake,
   autoconf,
   automake,
   libtool,
@@ -18,7 +17,7 @@
 }: let
   version = "2.18.3";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "fontconfig";
     smokeTest = lib.qualification.cCompileProbe {
@@ -53,7 +52,6 @@ in
     };
 
     buildDeps = [
-      gnumake
       autoconf
       automake
       libtool
@@ -70,47 +68,28 @@ in
     # Consumers need these to resolve fontconfig.pc's Requires fields.
     propagatedDeps = [freetype expat];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd fontconfig-${version}
-        '';
-      }
-      {
-        name = "patch";
-        script = ''
-          export ACLOCAL_PATH="${libtool}/share/aclocal"
-          NOCONFIGURE=1 $CONFIG_SHELL ./autogen.sh
-        '';
-      }
-      {
-        name = "build";
-        script =
-          lib.optionalString stdenv.isCross ''
-            # The runtime-only configure probe has no cross fallback. AOS
-            # target toolchains provide C99 va_copy for Linux and Darwin.
-            export ac_cv_va_copy=C99
-          ''
-          + ''
-            FREETYPE_CFLAGS="-I${freetype}/include/freetype2" \
-            FREETYPE_LIBS="-L${freetype}/lib -lfreetype" \
-            $CONFIG_SHELL ./configure \
-              $configureFlags \
-              --prefix=$out \
-              --sysconfdir=$out/etc \
-              --localstatedir=$out/var \
-              --disable-docs
-            make -j$NIX_BUILD_CORES
-          '';
-      }
-      {
-        name = "install";
-        script = ''
-          make install
-        '';
-      }
+    dontDisableStatic = true;
+
+    postPatch = ''
+      export ACLOCAL_PATH="${libtool}/share/aclocal"
+      NOCONFIGURE=1 $CONFIG_SHELL ./autogen.sh
+    '';
+
+    preConfigure =
+      lib.optionalString stdenv.isCross ''
+        # The runtime-only configure probe has no cross fallback. AOS
+        # target toolchains provide C99 va_copy for Linux and Darwin.
+        export ac_cv_va_copy=C99
+      ''
+      + ''
+        export FREETYPE_CFLAGS="-I${freetype}/include/freetype2"
+        export FREETYPE_LIBS="-L${freetype}/lib -lfreetype"
+      '';
+
+    configureFlags = [
+      ''--sysconfdir="$out/etc"''
+      ''--localstatedir="$out/var"''
+      "--disable-docs"
     ];
 
     meta = {

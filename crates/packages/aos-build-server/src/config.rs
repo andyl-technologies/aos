@@ -365,9 +365,15 @@ impl Default for ServerConfig {
 /// not valid TOML for [`ServerConfig`], or if a NAR materialization limit is
 /// zero.
 pub fn load_config(path: &Path) -> Result<ServerConfig> {
+    /// Maximum accepted size for a TOML server configuration file.
+    const MAX_CONFIG_FILE_BYTES: usize = 1024 * 1024;
+
     let config = if path.exists() {
-        let contents = std::fs::read_to_string(path)
-            .with_context(|| format!("reading config file {}", path.display()))?;
+        let contents = aos_fs::read_regular_to_string(
+            path,
+            aos_fs::RegularReadOptions::follow(MAX_CONFIG_FILE_BYTES),
+        )
+        .with_context(|| format!("reading config file {}", path.display()))?;
         toml::from_str(&contents)
             .with_context(|| format!("parsing config file {}", path.display()))?
     } else {

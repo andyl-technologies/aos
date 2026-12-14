@@ -5,22 +5,35 @@ from __future__ import annotations
 import base64
 import hashlib
 import io
+import os
 import pathlib
 import struct
 import tempfile
 import unittest
+from unittest import mock
 
 from aos_qualification.ability import check_detail as ability_check_detail
+from aos_qualification.ability.artifact_validation import ArtifactValidationMixin
+from aos_qualification.ability.cohort_validation import CohortValidationMixin
+from aos_qualification.ability.predecessor_binding import PredecessorBindingMixin
+from aos_qualification.ability.validation import ValidationMixin
+from aos_qualification.package_closure import validate_permissions
+from aos_qualification.package_probe import validate_profile_outputs
 from aos_qualification.common import (
     MAX_I_JSON_INTEGER,
+    ascii_hex_digest,
     canonical,
+    canonical_ascii,
     decode_strict_json,
     digest,
     raw_hex_digest,
     read_unique_json,
     sha256_bytes,
+    strict_canonical,
+    strict_digest,
     unique_object,
     validate_json_value,
+    write_strict_canonical,
 )
 from aos_qualification.image import CHECK_DETAILS as IMAGE_CHECK_DETAILS
 from aos_qualification.nar import (
@@ -272,6 +285,27 @@ class CommonAndSubpackageTests(unittest.TestCase):
                 canonical({"b": 1, "a": 2}, ensure_ascii=True, trailing_newline=True)
             ).hexdigest(),
         )
+        self.assertEqual(
+            canonical_ascii({"u": "\u00e9"}, trailing_newline=True),
+            b'{"u":"\\u00e9"}\n',
+        )
+        self.assertEqual(
+            ascii_hex_digest({"b": 1, "a": 2}, trailing_newline=True),
+            raw_hex_digest({"b": 1, "a": 2}, ensure_ascii=True, trailing_newline=True),
+        )
+        self.assertEqual(strict_canonical({"b": 1, "a": 2}), b'{"a":2,"b":1}')
+        self.assertEqual(
+            strict_digest("aos.test/v1", {"a": 1}),
+            digest("aos.test/v1", {"a": 1}),
+        )
+        with self.assertRaises(RuntimeError):
+            strict_canonical({"x": 1.5})
+        with self.assertRaises(RuntimeError):
+            strict_digest("aos.test/v1", {"x": MAX_I_JSON_INTEGER + 1})
+        with tempfile.TemporaryDirectory() as tmp:
+            out = pathlib.Path(tmp) / "out.json"
+            write_strict_canonical(out, {"b": 1, "a": 2})
+            self.assertEqual(out.read_bytes(), b'{"a":2,"b":1}\n')
 
     def test_image_and_ability_subpackages_expose_checks(self) -> None:
         self.assertIn("uefi-boot", IMAGE_CHECK_DETAILS)
@@ -280,6 +314,58 @@ class CommonAndSubpackageTests(unittest.TestCase):
             "container execution surface",
             ability_check_detail("container-execution-surface-v1-sha256-abc"),
         )
+
+    def test_ability_validation_facade_composes_focused_mixins(self) -> None:
+        self.assertTrue(issubclass(ValidationMixin, CohortValidationMixin))
+        self.assertTrue(issubclass(ValidationMixin, PredecessorBindingMixin))
+        self.assertTrue(issubclass(ValidationMixin, ArtifactValidationMixin))
+        for method in (
+            "_validate_cohort",
+            "validate_inputs",
+            "_bind_predecessor_image",
+            "_prepare_candidate_evaluations",
+            "native_adapter_package_subject",
+            "_validate_image_controls",
+            "_bind_published_package_outputs",
+        ):
+            self.assertTrue(hasattr(ValidationMixin, method), method)
+
+    def test_package_closure_validate_permissions(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp) / "pkg"
+            root.mkdir(mode=0o755)
+            artifact = root / "tool"
+            artifact.write_text("ok", encoding="utf-8")
+            artifact.chmod(0o555)
+            validate_permissions({"out": str(root)})
+
+            artifact.chmod(0o775)
+            with self.assertRaises(RuntimeError):
+                validate_permissions({"out": str(root)})
+
+    def test_package_probe_validate_profile_outputs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = pathlib.Path(tmp)
+            store_out = tmp_path / ("a" * 32 + "-demo")
+            store_out.mkdir()
+            profile_root = tmp_path / "profiles"
+            user_dir = profile_root / "per-user" / "tester"
+            gen_dir = user_dir / "gen-1"
+            (gen_dir / "usr").mkdir(parents=True)
+            (user_dir / "current").symlink_to("gen-1")
+            (gen_dir / "usr" / ("a" * 32)).symlink_to(store_out)
+
+            env = {"AOS_PROFILE_ROOT": str(profile_root), "USER": "tester"}
+            with mock.patch.dict(os.environ, env, clear=False):
+                self.assertEqual(
+                    validate_profile_outputs({"out": str(store_out)}, present=True),
+                    "gen-1",
+                )
+                (gen_dir / "usr" / ("a" * 32)).unlink()
+                self.assertEqual(
+                    validate_profile_outputs({"out": str(store_out)}, present=False),
+                    "gen-1",
+                )
 
 
 if __name__ == "__main__":

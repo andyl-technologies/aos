@@ -1,9 +1,8 @@
 ##! sudo — Delegated privilege execution and auditing
 {
   lib,
-  mkDerivation,
+  mkAutotoolsPackage,
   fetchurl,
-  gnumake,
   patch,
   linux-pam,
   audit,
@@ -18,7 +17,7 @@
 }: let
   version = "1.9.17p2";
 in
-  mkDerivation {
+  mkAutotoolsPackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "sudo";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -49,12 +48,13 @@ in
       hash = "sha256-SjihqzrbEZklftwqfEor1xRmXrYFsENohDsG2tos/Ps=";
     };
 
-    buildDeps = [gnumake patch];
+    buildDeps = [patch];
     runtimeDeps = [linux-pam audit libselinux openldap cyrus-sasl openssl zlib];
     propagatedDeps = [];
     module = ./_sudo;
     moduleDeps = [service-management aos-filesystem-provider linux-pam];
-    configureFlags = builtins.concatStringsSep " " [
+    dontDisableStatic = true;
+    configureFlags = [
       "--with-env-editor"
       "--with-editor=/run/current-system/sw/bin/vi"
       "--with-rundir=/run/sudo"
@@ -68,6 +68,15 @@ in
       "--with-ldap"
       "--enable-zlib=system"
       "--enable-tmpfiles.d=no"
+    ];
+    installFlags = [
+      "INSTALL_OWNER="
+      "sudoers_uid=0"
+      "sudoers_gid=0"
+      ''sysconfdir="$out/etc"''
+      ''rundir="$TMPDIR/run"''
+      ''vardir="$TMPDIR/var"''
+      "DESTDIR=/"
     ];
 
     postPatch = ''
@@ -87,9 +96,6 @@ in
       # The sandbox's user namespace reports uid 0 but does not permit chown on
       # store outputs. Ownership is applied to runtime wrappers at activation.
       find . -name Makefile -exec sed -i 's/^INSTALL_OWNER =.*$/INSTALL_OWNER =/' {} +
-
-      installFlags="INSTALL_OWNER= sudoers_uid=0 sudoers_gid=0 \
-        sysconfdir=$out/etc rundir=$TMPDIR/run vardir=$TMPDIR/var DESTDIR=/"
     '';
 
     checks = {

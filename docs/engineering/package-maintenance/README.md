@@ -160,7 +160,7 @@ candidates, or decides gate outcomes.
 ## Publication
 
 Git commits use the maintainer's identity. GitHub publication
-(`crates/release/aos-maintain-engine/src/remote.rs`) pushes only the exact final-gated branch head
+(`crates/release/aos-maintain-engine/src/remote/`) pushes only the exact final-gated branch head
 after a compare-and-swap check on the expected remote head, and PR observation
 is read-only. The tool never merges, signs, or publishes packages; the release
 flow independently rebuilds and qualifies the merged source.

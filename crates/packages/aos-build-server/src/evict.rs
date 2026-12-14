@@ -117,8 +117,12 @@ fn collect_ttl_roots(views: &ViewManager, view: &str, dry_run: bool) -> Result<V
                 continue;
             }
 
-            let meta_str = fs::read_to_string(&meta_path)
-                .with_context(|| format!("reading {}", meta_path.display()))?;
+            const MAX_METADATA_FILE_BYTES: usize = 1024 * 1024;
+            let meta_str = aos_fs::read_regular_to_string(
+                &meta_path,
+                aos_fs::RegularReadOptions::nofollow(MAX_METADATA_FILE_BYTES),
+            )
+            .with_context(|| format!("reading {}", meta_path.display()))?;
             let meta: serde_json::Value = serde_json::from_str(&meta_str)
                 .with_context(|| format!("parsing {}", meta_path.display()))?;
 
@@ -175,7 +179,11 @@ pub fn scan_roots(views: &ViewManager, view: &str) -> Result<Vec<RootInfo>> {
 
         let meta_path = meta_dir.join(format!("{hash}.json"));
         let (last_accessed, access_count, is_root) = if meta_path.exists() {
-            let meta_str = fs::read_to_string(&meta_path)?;
+            const MAX_METADATA_FILE_BYTES: usize = 1024 * 1024;
+            let meta_str = aos_fs::read_regular_to_string(
+                &meta_path,
+                aos_fs::RegularReadOptions::nofollow(MAX_METADATA_FILE_BYTES),
+            )?;
             let meta: serde_json::Value = serde_json::from_str(&meta_str)?;
             (
                 meta.get("last_accessed")

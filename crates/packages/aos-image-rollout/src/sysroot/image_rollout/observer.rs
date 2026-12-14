@@ -1,10 +1,11 @@
 //! Read-only physical observations of one explicitly selected native image rollout.
 
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, Write as _};
 use std::path::Path;
 
 use anyhow::{Result, ensure};
 use aos_core::Sha256Digest;
+use aos_core::io::BoundedReadError;
 use serde::{Deserialize, Serialize};
 
 use super::ability::AbilityRolloutState;
@@ -32,12 +33,13 @@ struct Observation {
 /// Returns an error for malformed bounded input, mismatched retained identity,
 /// nonregular state files, or an unreadable physical image index.
 pub fn run_from_process() -> Result<()> {
-    let mut bytes = Vec::new();
-    io::stdin().take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= 1024 * 1024,
-        "native rollout observation exceeds its bound"
-    );
+    let bytes =
+        aos_core::io::read_bounded(io::stdin(), 1024 * 1024).map_err(|error| match error {
+            BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("native rollout observation exceeds its bound")
+            }
+            BoundedReadError::Io(source) => source.into(),
+        })?;
     let request: Request = serde_json::from_slice(&bytes)?;
     let image_profile = Path::new("/var/lib/profiles/image");
     let backend = NativeImageRolloutBackend::new(image_profile);

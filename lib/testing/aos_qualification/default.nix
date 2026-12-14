@@ -10,6 +10,8 @@ in
     cp ${./__init__.py} "$out/share/aos-release/aos_qualification/__init__.py"
     cp ${./common.py} "$out/share/aos-release/aos_qualification/common.py"
     cp ${./nar.py} "$out/share/aos-release/aos_qualification/nar.py"
+    cp ${./package_closure.py} "$out/share/aos-release/aos_qualification/package_closure.py"
+    cp ${./package_probe.py} "$out/share/aos-release/aos_qualification/package_probe.py"
     cp ${./scenario.py} "$out/share/aos-release/aos_qualification/scenario.py"
 
     cp ${./image/__init__.py} "$out/share/aos-release/aos_qualification/image/__init__.py"
@@ -23,10 +25,13 @@ in
     cp ${./image/workload.py} "$out/share/aos-release/aos_qualification/image/workload.py"
 
     cp ${./ability/__init__.py} "$out/share/aos-release/aos_qualification/ability/__init__.py"
+    cp ${./ability/artifact_validation.py} "$out/share/aos-release/aos_qualification/ability/artifact_validation.py"
     cp ${./ability/checks.py} "$out/share/aos-release/aos_qualification/ability/checks.py"
+    cp ${./ability/cohort_validation.py} "$out/share/aos-release/aos_qualification/ability/cohort_validation.py"
     cp ${./ability/env.py} "$out/share/aos-release/aos_qualification/ability/env.py"
     cp ${./ability/guest.py} "$out/share/aos-release/aos_qualification/ability/guest.py"
     cp ${./ability/machine.py} "$out/share/aos-release/aos_qualification/ability/machine.py"
+    cp ${./ability/predecessor_binding.py} "$out/share/aos-release/aos_qualification/ability/predecessor_binding.py"
     cp ${./ability/reporting.py} "$out/share/aos-release/aos_qualification/ability/reporting.py"
     cp ${./ability/scenario.py} "$out/share/aos-release/aos_qualification/ability/scenario.py"
     cp ${./ability/validation.py} "$out/share/aos-release/aos_qualification/ability/validation.py"

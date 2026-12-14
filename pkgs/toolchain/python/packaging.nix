@@ -1,13 +1,17 @@
 ##! packaging — Core Python package-version and metadata utilities
 {
   lib,
-  mkDerivation,
+  mkPythonPackage,
   fetchurl,
-  python3,
+  buildPackages,
 }: let
   version = "26.3";
+  verifyInstalled = ''
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$site" ${buildPackages.python3}/bin/python3 -c \
+      'import packaging; assert packaging.__version__ == "${version}"'
+  '';
 in
-  mkDerivation {
+  mkPythonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "packaging";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -45,45 +49,24 @@ in
       hash = "sha256-lO3CVkJK84di6zEwbu0ovrnw78UKiDdJLJ1v1gBK7Xk=";
     };
 
-    buildDeps = [python3];
-    runtimeDeps = [python3];
-    propagatedDeps = [];
+    installModules = ["src/packaging"];
+    distInfo = {
+      name = "packaging";
+      metadata = ''
+        Metadata-Version: 2.4
+        Name: packaging
+        Version: ${version}
+        Requires-Python: >=3.9
+      '';
+      installer = true;
+    };
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd packaging-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          site=$out/lib/python3.14/site-packages
-          mkdir -p "$site"
-          cp -r src/packaging "$site/"
+    postInstall = ''
+      cp LICENSE LICENSE.APACHE LICENSE.BSD "$site/packaging-${version}.dist-info/"
+    '';
 
-          metadata="$site/packaging-${version}.dist-info"
-          mkdir -p "$metadata"
-          cat > "$metadata/METADATA" <<'EOF'
-          Metadata-Version: 2.4
-          Name: packaging
-          Version: ${version}
-          Requires-Python: >=3.9
-          EOF
-          touch "$metadata/INSTALLER"
-          cp LICENSE LICENSE.APACHE LICENSE.BSD "$metadata/"
-        '';
-      }
-      {
-        name = "check";
-        script = ''
-          PYTHONPATH=$out/lib/python3.14/site-packages \
-            python3 -c 'import packaging; assert packaging.__version__ == "${version}"'
-        '';
-      }
-    ];
+    installCheck = verifyInstalled;
+    crossInstallCheck = verifyInstalled;
 
     meta = {
       description = "Core utilities for Python package versions and metadata";

@@ -138,15 +138,18 @@ fn path_to_posix(path: &Path) -> Result<String> {
 }
 
 pub(super) fn read_bounded_recipe(path: &Path) -> Result<String> {
-    let metadata =
-        fs::metadata(path).with_context(|| format!("reading metadata for {}", path.display()))?;
-    if metadata.len() > MAX_RECIPE_BYTES {
-        bail!(
-            "recipe {} exceeds {MAX_RECIPE_BYTES}-byte safety bound",
-            path.display()
-        );
-    }
-    fs::read_to_string(path).with_context(|| format!("reading recipe {}", path.display()))
+    let max_bytes = usize::try_from(MAX_RECIPE_BYTES).unwrap_or(usize::MAX);
+    aos_fs::read_regular_to_string(path, aos_fs::RegularReadOptions::nofollow(max_bytes)).map_err(
+        |error| match error {
+            aos_fs::FsError::ExceedsLimit { .. } => anyhow::anyhow!(
+                "recipe {} exceeds {MAX_RECIPE_BYTES}-byte safety bound",
+                path.display()
+            ),
+            other => {
+                anyhow::Error::new(other).context(format!("reading recipe {}", path.display()))
+            }
+        },
+    )
 }
 
 pub(super) fn atomic_write_verified(path: &Path, formatted_source: &str) -> Result<()> {

@@ -6,17 +6,15 @@
 ##! consumers too.
 {
   lib,
-  mkDerivation,
+  mkCmakePackage,
   fetchurl,
-  cmake,
-  gnumake,
   pkg-config,
   abseil-cpp,
   zlib,
 }: let
   version = "36.1";
 in
-  mkDerivation {
+  mkCmakePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "protobuf";
     smokeTest = lib.qualification.singleCommandProbe {
@@ -51,11 +49,7 @@ in
       hash = "sha256-3HT6WC9VnL0xYU3f77SGj0PJGdcYS95RS7R/kMYCXrg=";
     };
 
-    buildDeps = [
-      cmake
-      gnumake
-      pkg-config
-    ];
+    buildDeps = [pkg-config];
     runtimeDeps = [
       abseil-cpp
       zlib
@@ -65,89 +59,60 @@ in
       zlib
     ];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd protobuf-${version}
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          mkdir build
-          cd build
-          cmake .. \
-            $cmakeFlags \
-            -DCMAKE_INSTALL_PREFIX=$out \
-            -DCMAKE_INSTALL_LIBDIR=lib \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_STANDARD=17 \
-            -DBUILD_SHARED_LIBS=ON \
-            -Dprotobuf_ABSL_PROVIDER=package \
-            -Dabsl_DIR=${abseil-cpp}/lib/cmake/absl \
-            -Dprotobuf_BUILD_TESTS=OFF \
-            -Dprotobuf_BUILD_EXAMPLES=OFF \
-            -Dprotobuf_WITH_ZLIB=ON \
-            -DZLIB_ROOT=${zlib}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          cmake --build . -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          cmake --install .
-
-          config=$out/lib/cmake/protobuf/protobuf-config.cmake
-          sed -i "1i set(ZLIB_ROOT \"${zlib}\")" "$config"
-          sed -i "1i set(utf8_range_DIR \"$out/lib/cmake/utf8_range\")" "$config"
-          sed -i "1i set(absl_DIR \"${abseil-cpp}/lib/cmake/absl\")" "$config"
-
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            echo "skipping protoc execution while cross-compiling for $AOS_TARGET_PLATFORM"
-          else
-            $out/bin/protoc --version
-
-            mkdir -p "$TMPDIR/protobuf-consumer"
-            cd "$TMPDIR/protobuf-consumer"
-            cat > smoke.proto <<'EOF'
-          syntax = "proto3";
-          package aos.protobuf.smoke;
-          message Probe { string value = 1; }
-          EOF
-            $out/bin/protoc --cpp_out=. smoke.proto
-            cat > main.cc <<'EOF'
-          #include "smoke.pb.h"
-
-          int main() {
-            aos::protobuf::smoke::Probe probe;
-            probe.set_value("source-built");
-            return probe.value() == "source-built" ? 0 : 1;
-          }
-          EOF
-            cat > CMakeLists.txt <<'EOF'
-          cmake_minimum_required(VERSION 3.16)
-          project(aos_protobuf_consumer LANGUAGES CXX)
-          find_package(Protobuf CONFIG REQUIRED)
-          add_executable(protobuf-consumer main.cc smoke.pb.cc)
-          target_link_libraries(protobuf-consumer PRIVATE protobuf::libprotobuf)
-          EOF
-            cmake -S . -B build \
-              -DCMAKE_BUILD_TYPE=Release \
-              -DProtobuf_DIR=$out/lib/cmake/protobuf
-            cmake --build build -j$NIX_BUILD_CORES
-            LD_LIBRARY_PATH="$out/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
-              build/protobuf-consumer
-          fi
-        '';
-      }
+    cmakeFlags = [
+      "-DCMAKE_CXX_STANDARD=17"
+      "-DBUILD_SHARED_LIBS=ON"
+      "-Dprotobuf_ABSL_PROVIDER=package"
+      "-Dabsl_DIR=${abseil-cpp}/lib/cmake/absl"
+      "-Dprotobuf_BUILD_TESTS=OFF"
+      "-Dprotobuf_BUILD_EXAMPLES=OFF"
+      "-Dprotobuf_WITH_ZLIB=ON"
+      "-DZLIB_ROOT=${zlib}"
     ];
+
+    postInstall = ''
+      config=$out/lib/cmake/protobuf/protobuf-config.cmake
+      sed -i "1i set(ZLIB_ROOT \"${zlib}\")" "$config"
+      sed -i "1i set(utf8_range_DIR \"$out/lib/cmake/utf8_range\")" "$config"
+      sed -i "1i set(absl_DIR \"${abseil-cpp}/lib/cmake/absl\")" "$config"
+
+      if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
+        echo "skipping protoc execution while cross-compiling for $AOS_TARGET_PLATFORM"
+      else
+        $out/bin/protoc --version
+
+        mkdir -p "$TMPDIR/protobuf-consumer"
+        cd "$TMPDIR/protobuf-consumer"
+        cat > smoke.proto <<'EOF'
+      syntax = "proto3";
+      package aos.protobuf.smoke;
+      message Probe { string value = 1; }
+      EOF
+        $out/bin/protoc --cpp_out=. smoke.proto
+        cat > main.cc <<'EOF'
+      #include "smoke.pb.h"
+
+      int main() {
+        aos::protobuf::smoke::Probe probe;
+        probe.set_value("source-built");
+        return probe.value() == "source-built" ? 0 : 1;
+      }
+      EOF
+        cat > CMakeLists.txt <<'EOF'
+      cmake_minimum_required(VERSION 3.16)
+      project(aos_protobuf_consumer LANGUAGES CXX)
+      find_package(Protobuf CONFIG REQUIRED)
+      add_executable(protobuf-consumer main.cc smoke.pb.cc)
+      target_link_libraries(protobuf-consumer PRIVATE protobuf::libprotobuf)
+      EOF
+        cmake -S . -B build \
+          -DCMAKE_BUILD_TYPE=Release \
+          -DProtobuf_DIR=$out/lib/cmake/protobuf
+        cmake --build build -j$NIX_BUILD_CORES
+        LD_LIBRARY_PATH="$out/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
+          build/protobuf-consumer
+      fi
+    '';
 
     meta = {
       description = "Protocol Buffers compiler and C++ runtime";

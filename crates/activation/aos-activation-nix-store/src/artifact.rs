@@ -5,11 +5,10 @@
 //! the provider-neutral request beside that root so admission can distinguish
 //! a converged resource from an older semantic revision.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Write as _};
-use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _, symlink};
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use anyhow::{Context as _, Result, bail, ensure};
 use aos_activation::activation::{Action, Invocation};
@@ -29,7 +28,6 @@ const MAX_CONTENT_BYTES: u64 = 1024 * 1024;
 const METADATA_SCHEMA: &str = "aos.artifact.content-addressed-object-metadata/v1";
 const ROOT_DIRECTORY: &str = "/nix/var/nix/gcroots/aos/content-addressed-objects";
 const NIX_STORE_RELATIVE: &str = "../libexec/nix-store";
-static TEMPORARY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 /// Handles persistent content-addressed object methods for the Nix store.
 pub(super) struct ContentArtifactProvider {
@@ -243,9 +241,9 @@ impl ContentArtifactProvider {
     ) -> Result<StoredArtifact> {
         validate_store_path(store_path, &self.store_directory)?;
         let deadline = Deadline::from_timeout_ms(remaining_millis)?;
-        let references = self
-            .commands
-            .references(executable, store_path, deadline.remaining_ms()?)?;
+        let references =
+            self.commands
+                .references(executable, store_path, deadline.remaining_ms()?)?;
         ensure!(
             references.is_empty(),
             "content-addressed flat object unexpectedly carries store references"
@@ -288,31 +286,25 @@ impl ContentArtifactProvider {
         let paths = self.paths(resource)?;
         create_real_directory(&self.root_directory)?;
         create_real_directory(&paths.directory)?;
-        let suffix = temporary_suffix();
-        let root_temporary = paths.directory.join(format!("root.{suffix}.tmp"));
-        let metadata_temporary = paths.directory.join(format!("metadata.{suffix}.tmp"));
-        remove_if_present(&root_temporary)?;
-        remove_if_present(&metadata_temporary)?;
 
-        symlink(store_path, &root_temporary).context("creating temporary Nix GC root")?;
-        fs::rename(&root_temporary, &paths.root).context("publishing Nix GC root")?;
-        sync_directory(&paths.directory)?;
+        aos_fs::atomic_symlink(
+            store_path,
+            &paths.root,
+            aos_fs::OverwritePolicy::Replace,
+            aos_fs::Durability::Full,
+        )
+        .context("publishing Nix GC root")?;
 
         let encoded = aos_core::json::to_vec(metadata)?;
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .mode(0o600)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&metadata_temporary)
-            .context("creating content object metadata")?;
-        file.write_all(&encoded)
-            .context("writing content object metadata")?;
-        file.sync_all().context("syncing content object metadata")?;
-        drop(file);
-        fs::rename(&metadata_temporary, &paths.metadata)
-            .context("publishing content object metadata")?;
-        sync_directory(&paths.directory)
+        aos_fs::write_atomic(
+            &paths.metadata,
+            &encoded,
+            aos_fs::AtomicWriteOptions::new()
+                .mode(0o600)
+                .overwrite(aos_fs::OverwritePolicy::Replace)
+                .durability(aos_fs::Durability::Full),
+        )
+        .context("publishing content object metadata")
     }
 
     fn remove(&self, resource: &str) -> Result<()> {
@@ -483,8 +475,9 @@ fn read_bounded_regular(path: &Path) -> Result<Vec<u8>> {
         aos_fs::FsError::ChangedDuringRead { .. } => {
             anyhow::anyhow!("checked object changed while it was read")
         }
-        other => anyhow::Error::new(other)
-            .context(format!("reading regular file {}", path.display())),
+        other => {
+            anyhow::Error::new(other).context(format!("reading regular file {}", path.display()))
+        }
     })
 }
 
@@ -552,17 +545,6 @@ fn create_real_directory(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn remove_if_present(path: &Path) -> Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_file() || metadata.file_type().is_symlink() => {
-            fs::remove_file(path).context("removing stale content object temporary")
-        }
-        Ok(_) => bail!("content object temporary path has an unexpected type"),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).context("inspecting content object temporary"),
-    }
-}
-
 fn remove_symlink_if_present(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
@@ -586,16 +568,7 @@ fn remove_regular_if_present(path: &Path) -> Result<()> {
 }
 
 fn sync_directory(path: &Path) -> Result<()> {
-    aos_fs::sync_directory(path)
-        .with_context(|| format!("syncing directory {}", path.display()))
-}
-
-fn temporary_suffix() -> String {
-    format!(
-        "{}-{}",
-        std::process::id(),
-        TEMPORARY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
-    )
+    aos_fs::sync_directory(path).with_context(|| format!("syncing directory {}", path.display()))
 }
 
 #[cfg(test)]

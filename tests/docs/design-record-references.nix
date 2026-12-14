@@ -11,48 +11,10 @@
   pkgs,
   lib,
 }: let
-  repoRoot = ../..;
-  repoRootString = toString repoRoot;
   # Concatenated so the source of this check does not match its own rule.
   retiredDirectory = "docs/" + "rfcs";
 
-  # Version-control metadata, agent checkouts, and build or runtime state are
-  # not repository content. The names mirror `.gitignore`, so a working-tree
-  # evaluation scans the same files as the flake's Git-filtered source.
-  ignoredNames = [
-    ".git"
-    ".direnv"
-    ".worktrees"
-    ".wrangler"
-    ".lake"
-    ".crucible"
-    ".aos-hub"
-    ".aos-doc-cache.json"
-    "__pycache__"
-    "result"
-  ];
-  ignoredPaths = [
-    ".claude"
-    "output"
-    "mirror"
-    "crates/target"
-  ];
-
-  isIgnored = path: type: let
-    base = baseNameOf path;
-    relative = lib.removePrefix "${repoRootString}/" (toString path);
-  in
-    builtins.elem base ignoredNames
-    || lib.hasPrefix "result-" base
-    || lib.hasSuffix ".pyc" base
-    || (type == "directory" && (base == "target" || lib.hasPrefix "target-" base))
-    || builtins.elem relative ignoredPaths;
-
-  source = builtins.path {
-    path = repoRoot;
-    name = "aos-design-record-reference-source";
-    filter = path: type: !(isIgnored path type);
-  };
+  source = import ./_repo-source.nix {inherit lib;};
 
   # Bracketed letters keep each pattern from matching its own source text.
   # Paths into the retired directory appear either rooted at `docs/` or

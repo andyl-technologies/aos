@@ -42,6 +42,10 @@
         JQ="${pkgs.jq}/bin/jq"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_static-origin.bash;
+      + builtins.readFile ./_static-origin/_setup-and-stock-nix.bash
+      + "\n"
+      + builtins.readFile ./_static-origin/_download-and-install.bash
+      + "\n"
+      + builtins.readFile ./_static-origin/_upgrade-v2.bash;
   };
 }

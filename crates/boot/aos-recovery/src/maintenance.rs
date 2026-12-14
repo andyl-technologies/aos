@@ -19,6 +19,7 @@ const METADATA: &str = "/run/aos-recovery/var-luks.json";
 const MAX_LUKS_METADATA_BYTES: u64 = 16 * 1024 * 1024;
 
 use crate::device::discover_host_layout;
+use crate::{HELPER_TIMEOUT, run_bounded_helper};
 
 const RECOVERY_SLOT_FILTER: &str = r#"
   . as $root
@@ -145,9 +146,9 @@ impl MaintenanceSession {
         }
         self.mapper_open = true;
 
-        let output = Command::new("/bin/mount")
-            .args(["-t", "ext4", "-o", "rw,nosuid,nodev", VAR_MAPPER, VAR_MOUNT])
-            .output()?;
+        let mut mount_command = Command::new("/bin/mount");
+        mount_command.args(["-t", "ext4", "-o", "rw,nosuid,nodev", VAR_MAPPER, VAR_MOUNT]);
+        let output = run_bounded_helper(&mut mount_command, HELPER_TIMEOUT)?;
         if !output.status.success() {
             self.close_mapping()?;
             return Err(MaintenanceError::Mount(stderr_reason(&output)));
@@ -236,7 +237,9 @@ impl MaintenanceSession {
             return Ok(());
         }
         if self.mounted {
-            let unmount = Command::new("/bin/umount").arg(VAR_MOUNT).output()?;
+            let mut unmount_command = Command::new("/bin/umount");
+            unmount_command.arg(VAR_MOUNT);
+            let unmount = run_bounded_helper(&mut unmount_command, HELPER_TIMEOUT)?;
             if !unmount.status.success() {
                 return Err(MaintenanceError::Cleanup(stderr_reason(&unmount)));
             }
@@ -252,9 +255,9 @@ impl MaintenanceSession {
         if !self.mapper_open && !std::path::Path::new(VAR_MAPPER).exists() {
             return Ok(());
         }
-        let close = Command::new("/bin/cryptsetup")
-            .args(["close", "var"])
-            .output()?;
+        let mut close_command = Command::new("/bin/cryptsetup");
+        close_command.args(["close", "var"]);
+        let close = run_bounded_helper(&mut close_command, HELPER_TIMEOUT)?;
         if !close.status.success() || std::path::Path::new(VAR_MAPPER).exists() {
             self.mapper_open = true;
             return Err(MaintenanceError::Cleanup(stderr_reason(&close)));
@@ -284,9 +287,9 @@ fn open_with_recovery_key(var_device: &std::path::Path) -> Result<(), Maintenanc
     let ask_status = ask.wait()?;
     if !ask_status.success() || !crypt_status.success() {
         if std::path::Path::new(VAR_MAPPER).exists() {
-            let close = Command::new("/bin/cryptsetup")
-                .args(["close", "var"])
-                .output()?;
+            let mut close_command = Command::new("/bin/cryptsetup");
+            close_command.args(["close", "var"]);
+            let close = run_bounded_helper(&mut close_command, HELPER_TIMEOUT)?;
             if !close.status.success() || std::path::Path::new(VAR_MAPPER).exists() {
                 return Err(MaintenanceError::Cleanup(stderr_reason(&close)));
             }
@@ -318,9 +321,9 @@ fn recovery_keyslot(var_device: &std::path::Path) -> Result<String, MaintenanceE
         )));
     }
 
-    let output = Command::new("/bin/jq")
-        .args(["-er", RECOVERY_SLOT_FILTER, METADATA])
-        .output()?;
+    let mut jq_command = Command::new("/bin/jq");
+    jq_command.args(["-er", RECOVERY_SLOT_FILTER, METADATA]);
+    let output = run_bounded_helper(&mut jq_command, HELPER_TIMEOUT)?;
     if !output.status.success() {
         return Err(MaintenanceError::RecoveryToken(stderr_reason(&output)));
     }

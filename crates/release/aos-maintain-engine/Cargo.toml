@@ -43,6 +43,9 @@ tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
 
+[dev-dependencies]
+aos-http = { workspace = true, features = ["test-support"] }
+
 [lints.clippy]
 all = { level = "deny", priority = -1 }
 disallowed_methods = "allow"

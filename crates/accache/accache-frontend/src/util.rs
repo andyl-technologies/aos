@@ -1,3 +1,5 @@
+//! OS-string prefix helpers used during compiler argument parsing.
+
 // Copyright 2016 Mozilla Foundation
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
@@ -14,9 +16,7 @@
 
 // Adapted from sccache 8396f0209d74d496b7cb27cdf323cd3ff8d4a291.
 
-//! OS-string prefix helpers used during compiler argument parsing.
-
-use std::ffi::{OsStr,OsString};
+use std::ffi::{OsStr, OsString};
 
 /// Prefix-matching helpers on [`OsStr`] without requiring UTF-8 conversion.
 pub trait OsStrExt {

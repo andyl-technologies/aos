@@ -4,6 +4,8 @@ use anyhow::{Context, Result};
 use aos_registry_format::consumer::{CacheEntry, RegistryConfig, RegistryRootConfig};
 use std::path::Path;
 
+const MAX_REGISTRY_TOML_BYTES: usize = 4 * 1024 * 1024;
+
 /// Reads and parses the committed registry manifest.
 ///
 /// # Errors
@@ -11,11 +13,16 @@ use std::path::Path;
 /// Returns an error when an existing manifest cannot be read or parsed.
 pub fn read_registry_toml(dir: &Path) -> Result<Option<RegistryRootConfig>> {
     let path = dir.join("registry.toml");
-    if !path.exists() {
+    let Some(bytes) = aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_REGISTRY_TOML_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+    else {
         return Ok(None);
-    }
+    };
     let content =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+        String::from_utf8(bytes).with_context(|| format!("decoding {}", path.display()))?;
     let config: RegistryRootConfig =
         toml::from_str(&content).with_context(|| format!("parsing {}", path.display()))?;
     Ok(Some(config))

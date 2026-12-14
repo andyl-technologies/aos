@@ -11,6 +11,8 @@ source "$aos_dev_dir/lib/common.bash"
 source "$aos_dev_dir/lib/targets.bash"
 # shellcheck source=tools/dev/lib/cache.bash
 source "$aos_dev_dir/lib/cache.bash"
+# shellcheck source=tools/dev/lib/cache-bazel-remote.bash
+source "$aos_dev_dir/lib/cache-bazel-remote.bash"
 # shellcheck source=tools/dev/lib/maintenance.bash
 source "$aos_dev_dir/lib/maintenance.bash"
 # shellcheck source=tools/dev/lib/cache-report.bash

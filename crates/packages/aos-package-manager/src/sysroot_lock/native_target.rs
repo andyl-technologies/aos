@@ -4,7 +4,7 @@
 //! release identity alone does not imply a separately pinned host sysroot.
 
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -148,13 +148,13 @@ fn immutable_document(path: &Path) -> Result<(PathBuf, Vec<u8>)> {
         file.metadata()?.is_file(),
         "native image document is not a regular file"
     );
-    let mut bytes = Vec::new();
-    file.take(GRAPH_LIMITS.max_bytes as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() <= GRAPH_LIMITS.max_bytes,
-        "native image document exceeds its byte limit"
-    );
+    let bytes =
+        aos_core::io::read_bounded(file, GRAPH_LIMITS.max_bytes).map_err(|error| match error {
+            aos_core::io::BoundedReadError::ExceedsLimit { .. } => {
+                anyhow::anyhow!("native image document exceeds its byte limit")
+            }
+            aos_core::io::BoundedReadError::Io(source) => source.into(),
+        })?;
     Ok((identity, bytes))
 }
 

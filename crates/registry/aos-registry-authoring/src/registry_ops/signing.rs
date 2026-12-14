@@ -7,6 +7,19 @@ use aos_registry_client::registry::keys;
 use aos_registry_client::security::parse_signing_key;
 use aos_registry_format::consumer::{RegistryConfig, SigningKeySource};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{Ordering, compiler_fence};
+use std::time::Duration;
+
+const SIGNING_KEY_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_SIGNING_KEY_STDOUT_BYTES: usize = 64 * 1024;
+const MAX_SIGNING_KEY_STDERR_BYTES: usize = 64 * 1024;
+
+/// Overwrites sensitive byte slices in place with a compiler fence so dead-store
+/// elimination cannot elide the wipe.
+fn scrub_secret_bytes(bytes: &mut [u8]) {
+    bytes.fill(0);
+    compiler_fence(Ordering::SeqCst);
+}
 
 /// A producer signing key resolved to a filesystem path that git can open.
 ///
@@ -127,10 +140,15 @@ fn materialize_signing_key_command_with_path(
     if let Some(search_path) = search_path {
         shell.env("PATH", search_path);
     }
-    let output = shell
-        .output()
-        .with_context(|| format!("running signing key command `{command}`"))?;
+    let mut output = aos_nix::run_nix_bounded(
+        shell,
+        Some(SIGNING_KEY_COMMAND_TIMEOUT),
+        MAX_SIGNING_KEY_STDOUT_BYTES,
+        MAX_SIGNING_KEY_STDERR_BYTES,
+        &format!("running signing key command `{command}`"),
+    )?;
     if !output.status.success() {
+        scrub_secret_bytes(&mut output.stdout);
         bail!(
             "signing key command `{command}` failed ({}): {}",
             output.status,
@@ -138,17 +156,23 @@ fn materialize_signing_key_command_with_path(
         );
     }
     if output.stdout.iter().all(u8::is_ascii_whitespace) {
+        scrub_secret_bytes(&mut output.stdout);
         bail!("signing key command `{command}` produced no key material on stdout");
     }
 
     // `tempfile` creates the file with mode 0600 and O_EXCL on Unix and
     // removes it when the handle drops.
-    let mut file = create_ephemeral_key_file()?;
-    std::io::Write::write_all(file.as_file_mut(), &output.stdout)
-        .context("writing materialized signing key to a temporary file")?;
-    file.as_file()
-        .sync_all()
-        .context("flushing materialized signing key")?;
+    let write_result = (|| -> Result<tempfile::NamedTempFile> {
+        let mut file = create_ephemeral_key_file()?;
+        std::io::Write::write_all(file.as_file_mut(), &output.stdout)
+            .context("writing materialized signing key to a temporary file")?;
+        file.as_file()
+            .sync_all()
+            .context("flushing materialized signing key")?;
+        Ok(file)
+    })();
+    scrub_secret_bytes(&mut output.stdout);
+    let file = write_result?;
 
     let path = file
         .path()

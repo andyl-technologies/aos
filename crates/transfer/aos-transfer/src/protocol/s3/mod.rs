@@ -18,7 +18,6 @@ mod client;
 mod get;
 mod multipart;
 mod put;
-mod resume;
 
 #[cfg(test)]
 mod conditional_tests;

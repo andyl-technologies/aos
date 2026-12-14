@@ -4,50 +4,8 @@
   mkDerivation,
   fetchurl,
   buildPackages,
-}: let
+}:
+import ./_docbook-xml.nix {inherit lib mkDerivation fetchurl buildPackages;} {
   version = "4.2";
-in
-  mkDerivation {
-    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
-    pname = "docbook-xml";
-    smokeTest = import ./_docbook-xml-probe.nix {inherit lib version;};
-    inherit version;
-
-    src = fetchurl {
-      urls = [
-        "https://www.oasis-open.org/docbook/xml/${version}/docbook-xml-${version}.zip"
-      ];
-      hash = "18hgwvmywh6a5jh38szjmg3hg2r4v5lb6r3ydc3rd8cp9wg61i5c";
-    };
-
-    buildDeps = [buildPackages.unzip];
-    runtimeDeps = [];
-    propagatedDeps = [];
-
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          mkdir source
-          unzip -q $src -d source
-          cd source
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          target=$out/share/xml/docbook/schema/dtd/${version}
-          mkdir -p "$target"
-          cp -R . "$target"
-          test -f "$target/docbookx.dtd"
-          test -f "$target/catalog.xml"
-        '';
-      }
-    ];
-
-    meta = {
-      description = "DocBook XML 4.2 document type definition";
-      homepage = "https://docbook.org/xml/4.2/";
-      license = "DocBook";
-    };
-  }
+  hash = "18hgwvmywh6a5jh38szjmg3hg2r4v5lb6r3ydc3rd8cp9wg61i5c";
+}

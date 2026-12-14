@@ -32,7 +32,6 @@ pub(super) async fn plan_upgrade(
     request: &UpgradeRequest<'_>,
     printer: &Printer,
 ) -> Result<UpgradePlanOutcome> {
-    let json_mode = printer.mode() == OutputMode::Json;
     printer.step(1, 7, "Loading installed packages...");
     let inspect_profile = Profile::open_readonly(request.config.scope);
     let profile_guard = if !request.dry_run {
@@ -49,8 +48,7 @@ pub(super) async fn plan_upgrade(
     let registries = load_registries(request.config)?;
 
     let candidates = find_upgradable(&installed, &registries, request.packages);
-    let (to_upgrade, held_back) =
-        filter_held_and_excluded(candidates, &installed, request.exclude);
+    let (to_upgrade, held_back) = filter_held_and_excluded(candidates, &installed, request.exclude);
     let allowed_names =
         module_upgrade::refresh_names(&installed, request.packages, request.exclude);
 
@@ -101,29 +99,7 @@ pub(super) async fn plan_upgrade(
 
     enforce_upgrade_sysroot_lock(request.config, &upgrade_closures, request.ignore_lock)?;
 
-    // Trust-graph totality: seed from the WHOLE graph closure of each upgraded
-    // root, so the check covers every reachable member over the whole closure,
-    // not just the missing subset.
-    let trust_roots_owned: Vec<(String, String)> = to_upgrade
-        .iter()
-        .map(|c| {
-            (
-                c.registry.clone(),
-                store_path_hash(&c.new_meta.store_path).to_string(),
-            )
-        })
-        .chain(
-            secondary_artifacts
-                .iter()
-                .filter(|artifact| artifact.trust_graph_root)
-                .map(|artifact| {
-                    (
-                        artifact.registry_name.clone(),
-                        store_path_hash(&artifact.store_path).to_string(),
-                    )
-                }),
-        )
-        .collect();
+    let trust_roots_owned = collect_upgrade_trust_roots(&to_upgrade, &secondary_artifacts);
     let trust_root_refs: Vec<(&str, &str)> = trust_roots_owned
         .iter()
         .map(|(registry, hash)| (registry.as_str(), hash.as_str()))
@@ -132,69 +108,24 @@ pub(super) async fn plan_upgrade(
     trust_ctx.enforce_totality()?;
     crate::install::native::validate_package_envelopes(&installed, &native_closures)?;
 
-    let mut store_paths: Vec<String> = all_new_metas.iter().map(|m| m.store_path.clone()).collect();
-    store_paths.extend(
-        secondary_artifacts
-            .iter()
-            .map(|artifact| artifact.store_path.clone()),
-    );
-    let temporary_roots = if !request.dry_run {
-        let mut lease = aos_deployment::store::temp_roots::TemporaryRoots::open(
-            &crate::install::native::packaged_path("AOS_NIX_STORE")?,
-            &Default::default(),
-        )?;
-        lease.retain(store_paths.iter().cloned(), &Default::default())?;
-        Some(lease)
-    } else {
-        None
-    };
-    let missing = filter_missing(&store_paths).await?;
-    let missing_set: HashSet<&str> = missing.iter().map(|s| s.as_str()).collect();
-    let to_download: Vec<&PackageMeta> = all_new_metas
-        .iter()
-        .filter(|m| missing_set.contains(m.store_path.as_str()))
-        .collect();
-
-    let mut requests = build_download_requests(&upgrade_closures, &to_download, request.config)?;
-    requests.extend(build_secondary_artifact_download_requests(
-        &registries,
-        &secondary_artifacts,
-        &missing,
-        false,
-        request.config,
-    )?);
-    dedupe_download_requests(&mut requests);
-    let resolved: Vec<ResolvedDownload> = if !requests.is_empty() {
-        printer.step(4, 7, "Planning downloads...");
-        let engine = std::sync::Arc::new(default_engine());
-        fetch_narinfo_closure_for_trust(
-            std::sync::Arc::clone(&engine),
-            &requests,
-            request.config.settings.parallel_downloads,
-            printer,
-            &trust_ctx,
-        )
-        .await?
-    } else {
-        Vec::new()
-    };
+    let (store_paths, temporary_roots) =
+        retain_upgrade_temporary_roots(request.dry_run, &all_new_metas, &secondary_artifacts)?;
+    let resolved = plan_upgrade_downloads(
+        &UpgradeDownloadPlanContext {
+            request,
+            registries: &registries,
+            upgrade_closures: &upgrade_closures,
+            all_new_metas: &all_new_metas,
+            secondary_artifacts: &secondary_artifacts,
+            store_paths: &store_paths,
+            trust_ctx: &trust_ctx,
+        },
+        printer,
+    )
+    .await?;
 
     if request.dry_run {
-        if json_mode {
-            printer.json(&upgrade_result_json(
-                "planned",
-                request.packages,
-                request.exclude,
-                &to_upgrade,
-                &held_back,
-                true,
-                None,
-                &resolved,
-                0,
-                0,
-            ));
-        }
-        printer.info("Dry run -- no changes made.");
+        report_upgrade_dry_run(request, &to_upgrade, &held_back, &resolved, printer);
         return Ok(UpgradePlanOutcome::EarlyReturn);
     }
 
@@ -219,6 +150,137 @@ pub(super) async fn plan_upgrade(
         trust_roots: trust_roots_owned,
         resolved,
     })))
+}
+
+/// Seeds trust-graph totality over every upgraded root and trust-rooted secondary artifact.
+fn collect_upgrade_trust_roots(
+    to_upgrade: &[UpgradeCandidate],
+    secondary_artifacts: &[SecondaryArtifactDownload],
+) -> Vec<(String, String)> {
+    to_upgrade
+        .iter()
+        .map(|c| {
+            (
+                c.registry.clone(),
+                store_path_hash(&c.new_meta.store_path).to_string(),
+            )
+        })
+        .chain(
+            secondary_artifacts
+                .iter()
+                .filter(|artifact| artifact.trust_graph_root)
+                .map(|artifact| {
+                    (
+                        artifact.registry_name.clone(),
+                        store_path_hash(&artifact.store_path).to_string(),
+                    )
+                }),
+        )
+        .collect()
+}
+
+/// Collects all target store paths and retains temporary GC roots for non-dry-run upgrades.
+fn retain_upgrade_temporary_roots(
+    dry_run: bool,
+    all_new_metas: &[PackageMeta],
+    secondary_artifacts: &[SecondaryArtifactDownload],
+) -> Result<(
+    Vec<String>,
+    Option<aos_deployment::store::temp_roots::TemporaryRoots>,
+)> {
+    let mut store_paths: Vec<String> = all_new_metas.iter().map(|m| m.store_path.clone()).collect();
+    store_paths.extend(
+        secondary_artifacts
+            .iter()
+            .map(|artifact| artifact.store_path.clone()),
+    );
+    let temporary_roots = if !dry_run {
+        let mut lease = aos_deployment::store::temp_roots::TemporaryRoots::open(
+            &crate::install::native::packaged_path("AOS_NIX_STORE")?,
+            &Default::default(),
+        )?;
+        lease.retain(store_paths.iter().cloned(), &Default::default())?;
+        Some(lease)
+    } else {
+        None
+    };
+    Ok((store_paths, temporary_roots))
+}
+
+/// Borrowed planning inputs for resolving missing upgrade downloads.
+struct UpgradeDownloadPlanContext<'a> {
+    request: &'a UpgradeRequest<'a>,
+    registries: &'a RegistrySet,
+    upgrade_closures: &'a [(String, Vec<PackageMeta>)],
+    all_new_metas: &'a [PackageMeta],
+    secondary_artifacts: &'a [SecondaryArtifactDownload],
+    store_paths: &'a [String],
+    trust_ctx: &'a crate::registry::store::TrustContext<'a>,
+}
+
+/// Determines missing store paths and fetches their trusted narinfo closure.
+async fn plan_upgrade_downloads(
+    ctx: &UpgradeDownloadPlanContext<'_>,
+    printer: &Printer,
+) -> Result<Vec<ResolvedDownload>> {
+    let missing = filter_missing(ctx.store_paths).await?;
+    let missing_set: HashSet<&str> = missing.iter().map(|s| s.as_str()).collect();
+    let to_download: Vec<&PackageMeta> = ctx
+        .all_new_metas
+        .iter()
+        .filter(|m| missing_set.contains(m.store_path.as_str()))
+        .collect();
+
+    let mut requests =
+        build_download_requests(ctx.upgrade_closures, &to_download, ctx.request.config)?;
+    requests.extend(build_secondary_artifact_download_requests(
+        ctx.registries,
+        ctx.secondary_artifacts,
+        &missing,
+        false,
+        ctx.request.config,
+    )?);
+    dedupe_download_requests(&mut requests);
+
+    if requests.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    printer.step(4, 7, "Planning downloads...");
+    let engine = std::sync::Arc::new(default_engine());
+    fetch_narinfo_closure_for_trust(
+        std::sync::Arc::clone(&engine),
+        &requests,
+        ctx.request.config.settings.parallel_downloads,
+        printer,
+        ctx.trust_ctx,
+    )
+    .await
+}
+
+/// Emits dry-run upgrade output in JSON or human-readable form.
+fn report_upgrade_dry_run(
+    request: &UpgradeRequest<'_>,
+    to_upgrade: &[UpgradeCandidate],
+    held_back: &[UpgradeCandidate],
+    resolved: &[ResolvedDownload],
+    printer: &Printer,
+) {
+    if printer.mode() == OutputMode::Json {
+        printer.json(&upgrade_result_json(&super::output::UpgradeResultSummary {
+            status: "planned",
+            packages: request.packages,
+            exclude: request.exclude,
+            upgrades: to_upgrade,
+            held_back,
+            dry_run: true,
+            generation: None,
+            planned_downloads: resolved,
+            downloaded: 0,
+            imported: 0,
+        }));
+    }
+    printer.info("Dry run -- no changes made.");
 }
 
 async fn handle_interface_only_upgrade(
@@ -256,18 +318,22 @@ async fn handle_interface_only_upgrade(
             Some(module_upgrade::commit(&profile, installed, prepared, printer)?.number)
         };
         if json_mode {
-            let mut result = upgrade_result_json(
-                if request.dry_run { "planned" } else { "upgraded" },
-                request.packages,
-                request.exclude,
-                &[],
+            let mut result = upgrade_result_json(&super::output::UpgradeResultSummary {
+                status: if request.dry_run {
+                    "planned"
+                } else {
+                    "upgraded"
+                },
+                packages: request.packages,
+                exclude: request.exclude,
+                upgrades: &[],
                 held_back,
-                request.dry_run,
+                dry_run: request.dry_run,
                 generation,
-                &[],
-                0,
-                0,
-            );
+                planned_downloads: &[],
+                downloaded: 0,
+                imported: 0,
+            });
             // Companion discovery has its own download accounting; this
             // branch must not report zero downloads as an observed count.
             result
@@ -297,18 +363,18 @@ async fn handle_interface_only_upgrade(
         } else {
             "held_back"
         };
-        printer.json(&upgrade_result_json(
+        printer.json(&upgrade_result_json(&super::output::UpgradeResultSummary {
             status,
-            request.packages,
-            request.exclude,
-            &[],
+            packages: request.packages,
+            exclude: request.exclude,
+            upgrades: &[],
             held_back,
-            request.dry_run,
-            None,
-            &[],
-            0,
-            0,
-        ));
+            dry_run: request.dry_run,
+            generation: None,
+            planned_downloads: &[],
+            downloaded: 0,
+            imported: 0,
+        }));
     }
     printer.info("All packages are up to date.");
     Ok(())
@@ -361,8 +427,7 @@ fn enforce_upgrade_sysroot_lock(
     if matches!(ignore_lock, IgnoreSysrootLock::All) {
         return Ok(());
     }
-    let Some((sysroot_refs, sys_name, sys_version)) =
-        sysroot_lock::get_sysroot_references(config)?
+    let Some((sysroot_refs, sys_name, sys_version)) = sysroot_lock::get_sysroot_references(config)?
     else {
         return Ok(());
     };

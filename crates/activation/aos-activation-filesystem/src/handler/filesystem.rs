@@ -47,7 +47,9 @@ pub(super) fn sync_parent(path: &Path) -> Result<()> {
 
 pub(super) fn open_regular_nofollow(path: &Path) -> Result<File> {
     aos_fs::open_regular_nofollow(path, false).map_err(|error| match error {
-        aos_fs::FsError::NotRegularFile => anyhow::anyhow!("filesystem entry is not a regular file"),
+        aos_fs::FsError::NotRegularFile => {
+            anyhow::anyhow!("filesystem entry is not a regular file")
+        }
         other => anyhow::Error::new(other).context("opening filesystem entry file"),
     })
 }
@@ -218,15 +220,7 @@ pub(super) fn copy_file_atomic_guarded(
         );
     }
 
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = format!(".aos-entry-{}.{}.tmp", std::process::id(), sequence);
-    let descriptor = openat(
-        &parent,
-        &temporary,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_raw_mode(0o600),
-    )
-    .context("creating filesystem entry temporary file")?;
+    let (temporary, descriptor) = create_staging_file(&parent, "aos-entry")?;
     let result = (|| -> Result<Sha256Digest> {
         let mut file = File::from(descriptor);
         let mut digest = Sha256::new();
@@ -481,9 +475,7 @@ pub(super) fn symlink_tree_atomic(
             "tree link changed before mutation"
         );
     }
-    let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = format!(".aos-tree-{}.{}.tmp", std::process::id(), sequence);
-    rustix::fs::symlinkat(source, &parent, &temporary)?;
+    let temporary = create_staging_symlink(&parent, source, "aos-tree")?;
     let result = (|| -> Result<()> {
         rustix::fs::chownat(
             &parent,
@@ -515,4 +507,67 @@ pub(super) fn symlink_tree_atomic(
         let _ = rustix::fs::unlinkat(&parent, &temporary, rustix::fs::AtFlags::empty());
     }
     result
+}
+
+const MAX_STAGING_ATTEMPTS: usize = 1024;
+
+fn next_staging_nonce(sequence: u64) -> u64 {
+    let mut entropy = [0_u8; 8];
+    if let Ok(fd) = openat(
+        rustix::fs::CWD,
+        "/dev/urandom",
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) && File::from(fd).read_exact(&mut entropy).is_ok()
+    {
+        return u64::from_ne_bytes(entropy) ^ sequence;
+    }
+
+    // Fall back to a per-attempt SHA-256 mix when /dev/urandom is unavailable.
+    let mut digest = Sha256::new();
+    digest.update(std::process::id().to_le_bytes());
+    digest.update(sequence.to_le_bytes());
+    let hash = digest.finalize();
+    let mut bytes = [0_u8; 8];
+    bytes.copy_from_slice(&hash[..8]);
+    u64::from_le_bytes(bytes)
+}
+
+fn create_staging_file(parent: &OwnedFd, prefix: &str) -> Result<(String, OwnedFd)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGING_ATTEMPTS {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = next_staging_nonce(sequence);
+        let temporary = format!(".{prefix}-{pid}.{sequence}.{nonce:016x}.tmp");
+        match openat(
+            parent,
+            &temporary,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(descriptor) => return Ok((temporary, descriptor)),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => {
+                return Err(error).context("creating filesystem entry temporary file");
+            }
+        }
+    }
+    bail!("exhausted temporary file names while staging filesystem entry")
+}
+
+fn create_staging_symlink(parent: &OwnedFd, source: &Path, prefix: &str) -> Result<String> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGING_ATTEMPTS {
+        let sequence = TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let nonce = next_staging_nonce(sequence);
+        let temporary = format!(".{prefix}-{pid}.{sequence}.{nonce:016x}.tmp");
+        match rustix::fs::symlinkat(source, parent, &temporary) {
+            Ok(()) => return Ok(temporary),
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(error) => {
+                return Err(error).context("creating filesystem tree temporary symlink");
+            }
+        }
+    }
+    bail!("exhausted temporary symlink names while staging filesystem tree")
 }

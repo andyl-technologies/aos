@@ -8,6 +8,7 @@ use std::process::{Command, Output};
 
 use anyhow::{Context as _, Result, bail};
 use aos_core::{Sha256Digest, json};
+use aos_fs::RegularReadOptions;
 use aos_nix::NixRunner;
 use aos_package_maintenance::MAINTENANCE_INVENTORY_ENVELOPE_V1;
 use aos_package_maintenance::envelope::{
@@ -19,7 +20,10 @@ use aos_package_maintenance::inventory::{Classification, UpdateUnit};
 use sha2::{Digest as _, Sha256};
 use url::Url;
 
+use crate::git::git_text;
+
 const MAX_DIRTY_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+const MAX_DERIVATION_JSON_BYTES: usize = 64 * 1024 * 1024;
 
 /// Evaluates and binds one target-specific maintenance inventory.
 ///
@@ -237,13 +241,17 @@ fn derivation_documents<'a>(
     if paths.is_empty() {
         return Ok(serde_json::json!({"derivations": {}}));
     }
-    let output = Command::new("nix")
+    let mut command = Command::new("nix");
+    command
         .args(["derivation", "show"])
         .args(paths)
         .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .output()
-        .context("inspecting package derivation inputs")?;
+        .env("GIT_TERMINAL_PROMPT", "0");
+    let limits = aos_proc::CommandLimits::new()
+        .max_stdout_bytes(MAX_DERIVATION_JSON_BYTES)
+        .stdout_policy(aos_proc::CapturePolicy::Reject);
+    let output =
+        aos_proc::run_bounded(command, &limits).context("inspecting package derivation inputs")?;
     if !output.status.success() {
         bail!(
             "Nix could not inspect package derivations: {}",
@@ -407,8 +415,9 @@ fn dirty_content_digest(root: &Path, status: &[u8]) -> Result<Sha256Digest> {
                 .ok_or_else(|| anyhow::anyhow!("untracked symlink target is not UTF-8"))?;
             append_bounded(&mut bytes, b"symlink\0", target.as_bytes())?;
         } else if metadata.is_file() {
-            let content =
-                fs::read(&path).with_context(|| format!("reading untracked file {relative}"))?;
+            let remaining = MAX_DIRTY_CONTENT_BYTES.saturating_sub(bytes.len());
+            let content = aos_fs::read_regular(&path, RegularReadOptions::nofollow(remaining))
+                .with_context(|| format!("reading untracked file {relative}"))?;
             append_bounded(&mut bytes, b"file\0", &content)?;
         } else {
             bail!("untracked path has unsupported file type: {relative}");
@@ -474,16 +483,6 @@ fn path_text(path: &Path, label: &str) -> Result<String> {
     path.to_str()
         .map(str::to_string)
         .ok_or_else(|| anyhow::anyhow!("{label} is not UTF-8"))
-}
-
-fn git_text(root: &Path, arguments: &[&str]) -> Result<String> {
-    let output = git(root, arguments)?;
-    if !output.status.success() {
-        bail!("Git command failed: git {}", arguments.join(" "));
-    }
-    String::from_utf8(output.stdout)
-        .context("Git output is not UTF-8")
-        .map(|text| text.trim_end().to_string())
 }
 
 fn git(root: &Path, arguments: &[&str]) -> Result<Output> {

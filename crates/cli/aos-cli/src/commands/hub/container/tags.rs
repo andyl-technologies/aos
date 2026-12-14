@@ -6,7 +6,9 @@ use aos_cli_ui::output::Printer;
 use aos_hub_client::hub_rpc as Method;
 use aos_hub_client::hub_types;
 
-use crate::cli::{HubContainerTagCmd, HubContainerTagSetCmd, HubContainerTagUnsetCmd};
+use crate::cli::{
+    HubAccessArgs, HubContainerTagCmd, HubContainerTagSetCmd, HubContainerTagUnsetCmd,
+};
 
 use super::super::{topology_apply, topology_plan, topology_read};
 use super::{apply_request, client};
@@ -60,39 +62,7 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerTagCmd) -> Resu
             registry,
             repository,
             reference,
-        } => {
-            let client = client(access).await?;
-            if reference.starts_with("sha256:") {
-                topology_read::<_, hub_types::ContainerManifestResponse>(
-                    printer,
-                    &client,
-                    Method::GetContainerManifest,
-                    &hub_types::GetContainerManifestRequest {
-                        registry: registry.clone(),
-                        repository: repository.clone(),
-                        digest: reference.clone(),
-                    },
-                )
-                .await
-            } else {
-                topology_read::<_, hub_types::ContainerTagResolutionResponse>(
-                    printer,
-                    &client,
-                    Method::ResolveContainerTag,
-                    &hub_types::ResolveContainerTagRequest {
-                        registry: registry.clone(),
-                        repository: repository.clone(),
-                        tag: reference.clone(),
-                        operating_system: String::new(),
-                        architecture: String::new(),
-                        variant: String::new(),
-                        os_version: String::new(),
-                        os_features: Vec::new(),
-                    },
-                )
-                .await
-            }
-        }
+        } => resolve_tag(printer, access, registry, repository, reference).await,
         HubContainerTagCmd::History {
             access,
             registry,
@@ -115,85 +85,133 @@ pub(super) async fn run(printer: &Printer, command: &HubContainerTagCmd) -> Resu
             )
             .await
         }
-        HubContainerTagCmd::Set { command } => match command {
-            HubContainerTagSetCmd::Plan {
-                request,
-                registry,
-                repository,
-                tag,
-                digest,
-                if_digest,
-                if_version,
-            } => {
-                let client = client(&request.access).await?;
-                topology_plan(
-                    printer,
-                    &client,
-                    Method::PlanSetContainerTag,
-                    &hub_types::PlanSetContainerTagRequest {
-                        registry: registry.clone(),
-                        repository: repository.clone(),
-                        tag: tag.clone(),
-                        target_digest: digest.clone(),
-                        expected_resource_version: if_version.clone(),
-                        expected_digest: if_digest.clone(),
-                        idempotency_key: request.idempotency_key.clone(),
-                    },
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubContainerTagSetCmd::Apply(apply) => {
-                let client = client(&apply.access).await?;
-                topology_apply::<_, hub_types::ContainerTagResponse, _>(
-                    printer,
-                    &client,
-                    Method::SetContainerTag,
-                    apply,
-                    apply_request,
-                )
-                .await
-            }
-        },
-        HubContainerTagCmd::Unset { command } => match command {
-            HubContainerTagUnsetCmd::Plan {
-                request,
-                registry,
-                repository,
-                tag,
-                if_digest,
-                if_version,
-            } => {
-                let client = client(&request.access).await?;
-                let plan_request = plan_unset_container_tag_request(
-                    registry.clone(),
-                    repository.clone(),
-                    tag.clone(),
-                    if_version.clone().unwrap_or_default(),
-                    if_digest.clone(),
-                    request.idempotency_key.clone(),
-                );
-                topology_plan(
-                    printer,
-                    &client,
-                    Method::PlanUnsetContainerTag,
-                    &plan_request,
-                    &request.idempotency_key,
-                )
-                .await
-            }
-            HubContainerTagUnsetCmd::Apply(apply) => {
-                let client = client(&apply.access).await?;
-                topology_apply::<_, hub_types::ContainerDeletionResponse, _>(
-                    printer,
-                    &client,
-                    Method::UnsetContainerTag,
-                    apply,
-                    apply_request,
-                )
-                .await
-            }
-        },
+        HubContainerTagCmd::Set { command } => set_tag(printer, command).await,
+        HubContainerTagCmd::Unset { command } => unset_tag(printer, command).await,
+    }
+}
+
+async fn resolve_tag(
+    printer: &Printer,
+    access: &HubAccessArgs,
+    registry: &str,
+    repository: &str,
+    reference: &str,
+) -> Result<()> {
+    let client = client(access).await?;
+    if reference.starts_with("sha256:") {
+        topology_read::<_, hub_types::ContainerManifestResponse>(
+            printer,
+            &client,
+            Method::GetContainerManifest,
+            &hub_types::GetContainerManifestRequest {
+                registry: registry.to_owned(),
+                repository: repository.to_owned(),
+                digest: reference.to_owned(),
+            },
+        )
+        .await
+    } else {
+        topology_read::<_, hub_types::ContainerTagResolutionResponse>(
+            printer,
+            &client,
+            Method::ResolveContainerTag,
+            &hub_types::ResolveContainerTagRequest {
+                registry: registry.to_owned(),
+                repository: repository.to_owned(),
+                tag: reference.to_owned(),
+                operating_system: String::new(),
+                architecture: String::new(),
+                variant: String::new(),
+                os_version: String::new(),
+                os_features: Vec::new(),
+            },
+        )
+        .await
+    }
+}
+
+async fn set_tag(printer: &Printer, command: &HubContainerTagSetCmd) -> Result<()> {
+    match command {
+        HubContainerTagSetCmd::Plan {
+            request,
+            registry,
+            repository,
+            tag,
+            digest,
+            if_digest,
+            if_version,
+        } => {
+            let client = client(&request.access).await?;
+            topology_plan(
+                printer,
+                &client,
+                Method::PlanSetContainerTag,
+                &hub_types::PlanSetContainerTagRequest {
+                    registry: registry.clone(),
+                    repository: repository.clone(),
+                    tag: tag.clone(),
+                    target_digest: digest.clone(),
+                    expected_resource_version: if_version.clone(),
+                    expected_digest: if_digest.clone(),
+                    idempotency_key: request.idempotency_key.clone(),
+                },
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubContainerTagSetCmd::Apply(apply) => {
+            let client = client(&apply.access).await?;
+            topology_apply::<_, hub_types::ContainerTagResponse, _>(
+                printer,
+                &client,
+                Method::SetContainerTag,
+                apply,
+                apply_request,
+            )
+            .await
+        }
+    }
+}
+
+async fn unset_tag(printer: &Printer, command: &HubContainerTagUnsetCmd) -> Result<()> {
+    match command {
+        HubContainerTagUnsetCmd::Plan {
+            request,
+            registry,
+            repository,
+            tag,
+            if_digest,
+            if_version,
+        } => {
+            let client = client(&request.access).await?;
+            let plan_request = plan_unset_container_tag_request(
+                registry.clone(),
+                repository.clone(),
+                tag.clone(),
+                if_version.clone().unwrap_or_default(),
+                if_digest.clone(),
+                request.idempotency_key.clone(),
+            );
+            topology_plan(
+                printer,
+                &client,
+                Method::PlanUnsetContainerTag,
+                &plan_request,
+                &request.idempotency_key,
+            )
+            .await
+        }
+        HubContainerTagUnsetCmd::Apply(apply) => {
+            let client = client(&apply.access).await?;
+            topology_apply::<_, hub_types::ContainerDeletionResponse, _>(
+                printer,
+                &client,
+                Method::UnsetContainerTag,
+                apply,
+                apply_request,
+            )
+            .await
+        }
     }
 }
 

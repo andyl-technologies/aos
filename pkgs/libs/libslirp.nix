@@ -1,20 +1,14 @@
 ##! libslirp — General purpose TCP-IP emulator (user-mode networking for QEMU)
 {
   lib,
-  mkDerivation,
+  mkMesonPackage,
   fetchurl,
-  gnumake,
-  pkg-config,
-  meson,
-  ninja,
-  python3,
   glib,
   stdenv,
-  buildPackages,
 }: let
   version = "4.9.4";
 in
-  mkDerivation {
+  mkMesonPackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "libslirp";
     smokeTest = lib.qualification.cCompileProbe {
@@ -45,80 +39,31 @@ in
       hash = "sha256-OZiGOwIK7aNL3cVnCXxu+6VaeM327u5rzULBHvI5Z9o=";
     };
 
-    buildDeps =
-      if stdenv.isCross
-      then [
-        buildPackages.gnumake
-        buildPackages.pkg-config
-        buildPackages.meson
-        buildPackages.ninja
-        buildPackages.python3
-      ]
-      else [
-        gnumake
-        pkg-config
-        meson
-        ninja
-        python3
-        glib.dev
-        glib.tools
-      ];
+    extraBuildDeps = lib.optionals (!stdenv.isCross) [
+      glib.dev
+      glib.tools
+    ];
     runtimeDeps = [glib];
     propagatedDeps = [glib];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd libslirp-v${version}
-          # libslirp derives its version from git via build-aux/git-version-gen.
-          # When building from a tarball, drop the version into .tarball-version
-          # so meson reads it instead of failing the git probe.
-          echo ${version} > .tarball-version
-        '';
-      }
-      {
-        name = "configure";
-        script = ''
-          ${
-            if stdenv.isCross
-            then ''
-              # Cross pkg-config must preserve absolute Nix store paths from
-              # GLib's metadata. Provide the target include and split library
-              # outputs explicitly while all Meson/Python tools stay native.
-              export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
-              export CFLAGS="''${CFLAGS:-} -I${glib.dev}/include/glib-2.0 -I${glib.dev}/lib/glib-2.0/include"
-              # GLib keeps its unversioned linker-name symlinks in the dev
-              # output.  The symlinks resolve to the runtime output, so linked
-              # artifacts retain only the latter.
-              export LDFLAGS="''${LDFLAGS:-} -L${glib.dev}/lib"
-            ''
-            else ""
-          }
-          meson setup build \
-            $mesonFlags \
-            --prefix=$out \
-            --buildtype=release
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          # Meson records its Python module invocation in build.ninja, not the
-          # environment-setting launcher used during setup.
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build -j$NIX_BUILD_CORES
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          PYTHONPATH=${buildPackages.meson}/lib/python3/site-packages \
-            ninja -C build install
-        '';
-      }
-    ];
+    postUnpack = ''
+      # libslirp derives its version from git via build-aux/git-version-gen.
+      # When building from a tarball, drop the version into .tarball-version
+      # so meson reads it instead of failing the git probe.
+      echo ${version} > .tarball-version
+    '';
+
+    preConfigure = lib.optionalString stdenv.isCross ''
+      # Cross pkg-config must preserve absolute Nix store paths from
+      # GLib's metadata. Provide the target include and split library
+      # outputs explicitly while all Meson/Python tools stay native.
+      export PKG_CONFIG_PATH="${glib.dev}/lib/pkgconfig''${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+      export CFLAGS="''${CFLAGS:-} -I${glib.dev}/include/glib-2.0 -I${glib.dev}/lib/glib-2.0/include"
+      # GLib keeps its unversioned linker-name symlinks in the dev
+      # output.  The symlinks resolve to the runtime output, so linked
+      # artifacts retain only the latter.
+      export LDFLAGS="''${LDFLAGS:-} -L${glib.dev}/lib"
+    '';
 
     checks = {
       testing,

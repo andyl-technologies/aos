@@ -19,12 +19,15 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use anyhow::Result;
+use anyhow::{Context as _, Result};
 
 use crate::data::builtins as builtins_data;
 use crate::data::language as language_data;
 use crate::model::{DOC_INDEX_SCHEMA_VERSION, DocCategory, DocEntry, DocIndex};
 use crate::nix_parser;
+
+/// Maximum Nix documentation source file size read into memory (8 MiB).
+const MAX_NIX_DOC_SOURCE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Builds a complete [`DocIndex`] by scanning all source files in the repo root.
 ///
@@ -89,7 +92,11 @@ fn extract_lib_functions(root: &Path, entries: &mut Vec<DocEntry>) -> Result<()>
             continue;
         }
 
-        let content = std::fs::read_to_string(&path)?;
+        let content = aos_fs::read_regular_to_string(
+            &path,
+            aos_fs::RegularReadOptions::follow(MAX_NIX_DOC_SOURCE_BYTES),
+        )
+        .with_context(|| format!("reading Nix library source {}", path.display()))?;
         let parsed = nix_parser::parse_file(&content);
         let rel_path = format!("lib/{}.nix", filename);
 
@@ -110,11 +117,17 @@ fn extract_lib_functions(root: &Path, entries: &mut Vec<DocEntry>) -> Result<()>
 /// Extracts type docs from `lib/types.nix` into `types.<name>` entries.
 fn extract_lib_types(root: &Path, entries: &mut Vec<DocEntry>) -> Result<()> {
     let types_path = root.join("lib/types.nix");
-    if !types_path.is_file() {
+    let Some(bytes) = aos_fs::read_regular_optional(
+        &types_path,
+        aos_fs::RegularReadOptions::follow(MAX_NIX_DOC_SOURCE_BYTES),
+    )
+    .with_context(|| format!("reading {}", types_path.display()))?
+    else {
         return Ok(());
-    }
+    };
 
-    let content = std::fs::read_to_string(&types_path)?;
+    let content = String::from_utf8(bytes)
+        .with_context(|| format!("decoding {} as UTF-8", types_path.display()))?;
     let parsed = nix_parser::parse_file(&content);
     let rel_path = "lib/types.nix";
 

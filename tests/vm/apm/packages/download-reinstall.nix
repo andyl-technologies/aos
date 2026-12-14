@@ -26,7 +26,7 @@
         WRAPPER_STORE="${downloadOnlyWrapper}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_download-reinstall.bash
+      + builtins.readFile ./_download-reinstall/_download-only.bash
       + "\nrun_download_only_package\n";
   };
 
@@ -45,7 +45,7 @@
         PEER_STORE="${reinstallPeerTool}"
         IP="${pkgs.iproute2}/sbin/ip"
       ''
-      + builtins.readFile ./_download-reinstall.bash
+      + builtins.readFile ./_download-reinstall/_reinstall.bash
       + "\nrun_reinstall_package\n";
   };
 }

@@ -5,10 +5,14 @@ its authenticated predecessor graph and explicit retirement; independent
 foreign resources never pass through the selected backend invocation.
 """
 
-import base64
 import hashlib
-import json
 import shlex
+
+from _native_reference_flights_common import (
+    cell_slug,
+    run_guest_oracle,
+    select_unique_effect,
+)
 
 DIRECTORY_OPERATIONS = {"directory", "allocate", "persistentAllocate", "entry"}
 INTERRUPTION_SCENARIOS = {
@@ -49,32 +53,36 @@ def supports(cell, adapter, graph):
 
 def guest_oracle(request):
     """Executes source-backed observations inside the actual resource-owning guest."""
-    program = base64.b64encode(NATIVE_FILESYSTEM_ORACLE_SOURCE.encode()).decode()
-    launcher = "import base64;exec(compile(base64.b64decode(" + repr(program) + "),'<native-domain-oracle>','exec'))"
-    return json.loads(runtime.succeed(f"{PYTHON} -c {shlex.quote(launcher)} {shlex.quote(json.dumps(request))}"))
+    return run_guest_oracle(
+        runtime,
+        PYTHON,
+        NATIVE_FILESYSTEM_ORACLE_SOURCE,
+        "<native-domain-oracle>",
+        request,
+    )
 
 
 def selected_effect(graph, ability, operation, adapter):
     """Requires one actual fixture identity with the retained matrix handler."""
-    matches = []
-    for effect, node in graph["nodes"].items():
-        if node["identity"][-3:-1] != [ability, operation] or node["handler"] != adapter["handler"]:
-            continue
-        if ability == "networkPolicy" or node["identity"][-1] == "native-qualification":
-            matches.append(effect)
-    if len(matches) != 1:
-        raise RuntimeError("native domain fixture has no unique selected effect")
-    return matches[0]
-
+    return select_unique_effect(
+        graph,
+        lambda node: (
+            node["identity"][-3:-1] == [ability, operation]
+            and node["handler"] == adapter["handler"]
+            and (ability == "networkPolicy" or node["identity"][-1] == "native-qualification")
+        ),
+        "native domain fixture has no unique selected effect",
+    )
 
 
 def dependency_effect(graph, operation, relationship):
     """Selects the independently authored marker in the original checked graph."""
     expected = ["nativeDependencyBarrier", "ensure", relationship + "-" + operation]
-    matches = [identity for identity, node in graph["nodes"].items() if node["identity"][-3:] == expected]
-    if len(matches) != 1:
-        raise RuntimeError("controlled dependency has no unique original marker")
-    return matches[0]
+    return select_unique_effect(
+        graph,
+        lambda node: node["identity"][-3:] == expected,
+        "controlled dependency has no unique original marker",
+    )
 
 
 def run_cell(cell, adapter, graph):
@@ -83,7 +91,7 @@ def run_cell(cell, adapter, graph):
         raise RuntimeError("native domain cell has no implemented concrete proof")
     ability = cell["operation"]["ability"]
     operation = cell["operation"]["name"]
-    slug = hashlib.sha256(cell["id"].encode()).hexdigest()[:20]
+    slug = cell_slug(cell)
     unit = "native-domain-" + slug
     baseline_worktree = write_reference_worktree(
         f"/var/lib/aos/native-worktrees/{unit}-baseline",

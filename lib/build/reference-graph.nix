@@ -43,89 +43,13 @@ in
     dontStrip = true;
     dontNukeRefs = true;
 
+    REQUESTED_ROOTS_JSON = builtins.toJSON roots;
+    REQUESTED_SUBTRACT_ROOTS_JSON = builtins.toJSON subtract;
+
     phases = [
       {
         name = "build";
-        script = ''
-          set -eu
-          export LC_ALL=C
-          mkdir -p "$out"
-
-          jq -e '
-            (.roots | map(.path) | length) == (.roots | map(.path) | unique | length)
-            and
-            (.subtract | map(.path) | length) == (.subtract | map(.path) | unique | length)
-          ' "$NIX_ATTRS_JSON_FILE" >/dev/null
-
-          # The exported graph can include build inputs that are not reachable
-          # from the requested output roots. Follow exact runtime references
-          # before writing registration records or a filesystem inventory.
-          jq \
-            --argjson requestedRoots ${lib.escapeShellArg (builtins.toJSON roots)} \
-            --argjson requestedSubtractRoots ${lib.escapeShellArg (builtins.toJSON subtract)} '
-            def reachable($by_path; $pending; $seen):
-              if ($pending | length) == 0 then
-                $seen
-              else
-                ($pending[-1]) as $path
-                | if $seen[$path] then
-                    reachable($by_path; $pending[:-1]; $seen)
-                  else
-                    ($by_path[$path] // error("reference graph is missing " + $path)) as $entry
-                    | reachable(
-                        $by_path;
-                        ($pending[:-1] + $entry.references);
-                        ($seen + {($path): true})
-                      )
-                  end
-              end;
-
-            (.roots | INDEX(.path)) as $root_index
-            | (.subtract | INDEX(.path)) as $subtract_index
-            | reachable($root_index; $requestedRoots; {}) as $selected
-            | reachable($subtract_index; $requestedSubtractRoots; {}) as $subtracted
-            | [.roots[] | select($selected[.path] and ($subtracted[.path] | not))]
-          ' "$NIX_ATTRS_JSON_FILE" > selected-order.json
-
-          selected_count=$(jq 'length' selected-order.json)
-          if [ "$selected_count" -eq 0 ]; then
-            : > "$out/registration"
-            : > "$out/store-paths"
-          else
-            jq -r '
-              map([.path, .narHash, .narSize, "", (.references | length)] + .references)
-              | add
-              | map("\(.)\n")
-              | add
-            ' selected-order.json | head -n -1 > "$out/registration"
-            jq -r '.[].path' selected-order.json | sort > "$out/store-paths"
-          fi
-
-          jq -S \
-            --arg schema "aos.reference-graph/v1" \
-            --argjson roots ${lib.escapeShellArg (builtins.toJSON roots)} \
-            --argjson subtractRoots ${lib.escapeShellArg (builtins.toJSON subtract)} '
-              {
-                schema: $schema,
-                roots: $roots,
-                subtractRoots: $subtractRoots,
-                paths: [
-                  .[] | {
-                    path: .path,
-                    narHash: .narHash,
-                    narSize: .narSize,
-                    references: (.references | sort)
-                  }
-                ] | sort_by(.path)
-              }
-            ' selected-order.json > inventory.pretty.json
-          jq -cS . inventory.pretty.json > inventory.with-newline.json
-          inventory_size=$(stat -c %s inventory.with-newline.json)
-          truncate -s "$((inventory_size - 1))" inventory.with-newline.json
-          mv inventory.with-newline.json "$out/inventory.json"
-
-          rm -f selected-order.json inventory.pretty.json
-        '';
+        script = builtins.readFile ./_reference-graph.sh;
       }
     ];
 

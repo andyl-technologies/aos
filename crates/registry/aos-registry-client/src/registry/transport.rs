@@ -183,10 +183,15 @@ impl RegistryTransport {
             .parent()
             .context("registry download destination has no parent")?;
         tokio::fs::create_dir_all(parent).await?;
-        let temporary = tempfile::Builder::new()
-            .prefix(".registry-download-")
-            .tempfile_in(parent)?
-            .into_temp_path();
+        let parent_buf = parent.to_path_buf();
+        let temporary = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(".registry-download-")
+                .tempfile_in(&parent_buf)
+                .map(tempfile::NamedTempFile::into_temp_path)
+        })
+        .await
+        .context("registry download temp file worker panicked")??;
         let mut request = TransferRequest::get_to_file(&url, temporary.to_path_buf());
         request.maximum_bytes = Some(max_bytes);
         let observer = RegistryDownloadProgress {
@@ -201,17 +206,25 @@ impl RegistryTransport {
                     .with_context(|| format!("downloading registry object {relative}"));
             }
         };
-        std::fs::File::open(&temporary)
-            .with_context(|| format!("opening downloaded temporary {}", temporary.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing downloaded temporary {}", temporary.display()))?;
-        temporary
-            .persist(destination)
-            .map_err(|error| anyhow::anyhow!("installing registry download: {error}"))?;
-        aos_fs::sync_parent(destination)
-            .with_context(|| format!("syncing parent of {}", destination.display()))?;
+        let destination = destination.to_path_buf();
+        tokio::task::spawn_blocking(move || persist_downloaded_file(temporary, &destination))
+            .await
+            .context("registry download persist worker panicked")??;
         Ok(true)
     }
+}
+
+fn persist_downloaded_file(temporary: tempfile::TempPath, destination: &Path) -> Result<()> {
+    std::fs::File::open(&temporary)
+        .with_context(|| format!("opening downloaded temporary {}", temporary.display()))?
+        .sync_all()
+        .with_context(|| format!("syncing downloaded temporary {}", temporary.display()))?;
+    temporary
+        .persist(destination)
+        .map_err(|error| anyhow::anyhow!("installing registry download: {error}"))?;
+    aos_fs::sync_parent(destination)
+        .with_context(|| format!("syncing parent of {}", destination.display()))?;
+    Ok(())
 }
 
 fn is_not_found(error: &anyhow::Error) -> bool {
@@ -248,15 +261,10 @@ impl TransferObserver for RegistryDownloadProgress<'_> {
 ///
 /// # Errors
 ///
-/// Returns an error for empty, absolute, traversing, or non-normal path components.
+/// Returns an error for empty, absolute, traversing, backslash-bearing, or
+/// non-normal path components.
 pub fn validate_relative_path(relative: &str) -> Result<()> {
-    if relative.is_empty()
-        || relative.contains('\\')
-        || relative.contains('\0')
-        || relative
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == "..")
-    {
+    if relative.contains('\\') || aos_core::identity::RelativePath::new(relative).is_err() {
         bail!("registry object path must be a normalized relative path: {relative:?}");
     }
     Ok(())
@@ -265,6 +273,29 @@ pub fn validate_relative_path(relative: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validate_relative_path_preserves_normalized_and_backslash_checks() {
+        for valid in [
+            "HEAD",
+            "channels/stable/00",
+            "objects/pack/pack-abc.idx",
+            "a/b?c#d",
+        ] {
+            assert!(validate_relative_path(valid).is_ok(), "{valid:?}");
+        }
+
+        for invalid in [
+            "", "/HEAD", "HEAD/", "a//b", ".", "..", "a/./b", "a/../b", "../HEAD", "a\\b", "a\0b",
+        ] {
+            let err = validate_relative_path(invalid).unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("registry object path must be a normalized relative path"),
+                "{invalid:?}: {err}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn local_paths_and_file_urls_read_the_same_namespace() {

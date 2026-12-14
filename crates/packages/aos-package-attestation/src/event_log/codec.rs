@@ -498,25 +498,41 @@ pub(crate) fn event_digest_hex(event: &str) -> String {
     digest_for_word(event)
 }
 
+const MAX_EVENT_LOG_BYTES: usize = 64 * 1024 * 1024;
+
 pub(crate) fn event_log_has_records(root: &Path) -> Result<bool> {
     let path = rooted_absolute_path(root, Path::new("/").join(AOS_PACKAGE_CEL_REL).as_path())?;
-    match fs::read_to_string(&path) {
-        Ok(log) => Ok(log.lines().any(|line| !line.trim().is_empty())),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(err).with_context(|| format!("reading {}", path.display())),
-    }
+    let Some(bytes) = aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_EVENT_LOG_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+    else {
+        return Ok(false);
+    };
+    let log = String::from_utf8(bytes)
+        .with_context(|| format!("decoding UTF-8 event log {}", path.display()))?;
+    Ok(log.lines().any(|line| !line.trim().is_empty()))
 }
 
 pub(crate) fn append_event_log(root: &Path, events: &[MeasurementEvent]) -> Result<()> {
     let path = rooted_absolute_path(root, Path::new("/").join(AOS_PACKAGE_CEL_REL).as_path())?;
-    let (existing_lines, needs_separator, created_file) = match fs::read_to_string(&path) {
-        Ok(log) => (
-            log.lines().count(),
-            !log.is_empty() && !log.ends_with('\n'),
-            false,
-        ),
-        Err(err) if err.kind() == ErrorKind::NotFound => (0, false, true),
-        Err(err) => return Err(err).with_context(|| format!("reading {}", path.display())),
+    let (existing_lines, needs_separator, created_file) = match aos_fs::read_regular_optional(
+        &path,
+        aos_fs::RegularReadOptions::nofollow(MAX_EVENT_LOG_BYTES),
+    )
+    .with_context(|| format!("reading {}", path.display()))?
+    {
+        Some(bytes) => {
+            let log = String::from_utf8(bytes)
+                .with_context(|| format!("decoding UTF-8 event log {}", path.display()))?;
+            (
+                log.lines().count(),
+                !log.is_empty() && !log.ends_with('\n'),
+                false,
+            )
+        }
+        None => (0, false, true),
     };
     let parent = path
         .parent()
@@ -537,10 +553,8 @@ pub(crate) fn append_event_log(root: &Path, events: &[MeasurementEvent]) -> Resu
     file.sync_all()
         .with_context(|| format!("syncing {}", path.display()))?;
     if created_file {
-        File::open(parent)
-            .with_context(|| format!("opening {}", parent.display()))?
-            .sync_all()
-            .with_context(|| format!("syncing {}", parent.display()))?;
+        aos_fs::sync_parent(&path)
+            .with_context(|| format!("syncing parent directory of {}", path.display()))?;
     }
     Ok(())
 }

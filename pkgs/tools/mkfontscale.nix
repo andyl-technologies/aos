@@ -10,11 +10,18 @@
   bzip2,
   xorgproto,
 }: let
-  version = "1.2.4";
+  mkXorgPackage = import ../libs/_xorg-package.nix {
+    inherit lib mkAutotoolsPackage fetchurl buildPackages;
+  };
 in
-  mkAutotoolsPackage {
-    platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
+  mkXorgPackage {
+    category = "app";
     pname = "mkfontscale";
+    # Keep module compatibility at this release until a broader policy is reviewed.
+    version = "1.2.4";
+    versionPin = true;
+    hash = "0phsn0fvbm0wd805znlqyawialrh1s2pir9fz7ihwv4vgahr4550";
+
     smokeTest = lib.qualification.commandProbe {
       primary = {
         input = "A one-glyph BDF font with an ISO-8859-11 XLFD name.";
@@ -108,24 +115,8 @@ in
         ];
       };
     };
-    # Keep module compatibility at this release until a broader policy is reviewed.
-    version = "=${version}";
-    src = fetchurl {
-      urls = ["https://www.x.org/releases/individual/app/mkfontscale-${version}.tar.xz"];
-      hash = "0phsn0fvbm0wd805znlqyawialrh1s2pir9fz7ihwv4vgahr4550";
-    };
-    buildDeps = [buildPackages.pkg-config];
+
     runtimeDeps = [libfontenc freetype zlib bzip2 xorgproto];
 
-    dontDisableStatic = true;
-    doCheck = true;
-    postInstall = ''
-      mkdir -p "$out/share/licenses/mkfontscale"
-      cp COPYING "$out/share/licenses/mkfontscale/"
-    '';
-    meta = {
-      description = "X font index generator";
-      homepage = "https://www.x.org/";
-      license = "MIT";
-    };
+    description = "X font index generator";
   }

@@ -44,149 +44,200 @@ pub(super) fn assemble(
     let mut observed = BTreeSet::new();
 
     for root in roots {
-        let assembly_bytes =
-            super::read_canonical(&root.join("unsigned-image-assembly.json"), "image assembly")?;
-        let assembly: UnsignedImageAssemblyV1 =
-            canonical::from_slice(&assembly_bytes, "image assembly")?;
-        if assembly.release_id != plan.release_id || assembly.version != plan.version {
-            bail!("finalized image assembly differs from the release plan identity");
-        }
-        let set_bytes = super::read_canonical(
-            &root.join("finalized-image-set.json"),
-            "finalized image set",
+        let cell = assemble_image_set(
+            root,
+            plan,
+            &expected_cells,
+            &nar_hashes,
+            nix,
+            &mut tool_nar_hashes,
+            payload,
         )?;
-        let set: FinalizedImageSetV1 = canonical::from_slice(&set_bytes, "finalized image set")?;
-        set.validate(&assembly)?;
-        let key = (set.system_variant.as_str(), set.platform);
-        if !expected_cells.contains(&key)
-            || !observed.insert((set.system_variant.clone(), set.platform))
-        {
+        if !observed.insert(cell) {
             bail!("finalized image set is unplanned or duplicated");
-        }
-
-        let planned_artifacts = planned_cell(plan, &set.system_variant, set.platform)?;
-        let assembly_root = planned_assembly_root(planned_artifacts)?;
-        let recaptured =
-            capture_unsigned_assembly(assembly_root, &plan.release_id, |executable| {
-                tool_owner_nar_hash(executable, nix, &mut tool_nar_hashes)
-            })?;
-        if recaptured != assembly {
-            bail!("finalized image control differs from its planned Nix assembly");
-        }
-        if planned_artifacts.len() != set.artifacts.len() {
-            bail!(
-                "finalized {} {} artifact count differs from its plan",
-                set.system_variant,
-                set.platform
-            );
-        }
-        let provenance_prefix = format!("provenance/image/{}/{}", set.system_variant, set.platform);
-        let assembly_id = format!("{provenance_prefix}/unsigned-assembly");
-        let finalized_id = format!("{provenance_prefix}/finalized-set");
-        payload.copy(
-            &root.join("unsigned-image-assembly.json"),
-            assembly_id.clone(),
-            ArtifactKind::Provenance,
-            format!(
-                "evidence/images/{}/{}/unsigned-image-assembly.json",
-                set.system_variant, set.platform
-            ),
-            ArtifactAttributes {
-                platform: Some(set.platform),
-                expected: Some((
-                    u64::try_from(assembly_bytes.len())?,
-                    Sha256Digest::of_bytes(&assembly_bytes),
-                )),
-                ..ArtifactAttributes::plain("application/vnd.aos.image.unsigned-assembly.v3+json")
-            },
-        )?;
-        payload.copy(
-            &root.join("finalized-image-set.json"),
-            finalized_id.clone(),
-            ArtifactKind::Provenance,
-            format!(
-                "evidence/images/{}/{}/finalized-image-set.json",
-                set.system_variant, set.platform
-            ),
-            ArtifactAttributes {
-                platform: Some(set.platform),
-                relationships: vec![ArtifactRelationship {
-                    relation: ArtifactRelation::Finalizes,
-                    target: assembly_id,
-                }],
-                expected: Some((
-                    u64::try_from(set_bytes.len())?,
-                    Sha256Digest::of_bytes(&set_bytes),
-                )),
-                ..ArtifactAttributes::plain("application/vnd.aos.image.finalized-set.v1+json")
-            },
-        )?;
-        let mut matched = BTreeSet::new();
-        for artifact in &set.artifacts {
-            let planned = planned_artifacts
-                .iter()
-                .find(|planned| local_id(&planned.id) == artifact.id)
-                .with_context(|| {
-                    format!(
-                        "finalized image artifact {} has no exact planned id suffix",
-                        artifact.id
-                    )
-                })?;
-            if !matched.insert(planned.id.as_str()) {
-                bail!("finalized image artifacts repeat planned id {}", planned.id);
-            }
-            let mut relationships = Vec::new();
-            if let Some(encoded) = artifact.publication.encodes.as_deref() {
-                let target = planned_artifacts
-                    .iter()
-                    .find(|candidate| local_id(&candidate.id) == encoded)
-                    .with_context(|| {
-                        format!(
-                            "provider image role {} encodes absent artifact {encoded}",
-                            artifact.publication.role
-                        )
-                    })?;
-                relationships.push(ArtifactRelationship {
-                    relation: ArtifactRelation::Encodes,
-                    target: target.id.clone(),
-                });
-            }
-            relationships.push(ArtifactRelationship {
-                relation: ArtifactRelation::Documents,
-                target: finalized_id.clone(),
-            });
-            let (derivation, output, store_path, nar_hash) = nix_identity(planned, &nar_hashes)?;
-            let attributes = ArtifactAttributes {
-                platform: Some(set.platform),
-                system_variant: Some(set.system_variant.clone()),
-                image: Some(ImageArtifactIdentity {
-                    contract_schema: set.schema_version.clone(),
-                    contract_artifact: finalized_id.clone(),
-                    role: artifact.publication.role.clone(),
-                }),
-                media_type: artifact.publication.media_type.clone(),
-                compression: artifact.publication.compression,
-                derivation,
-                output,
-                store_path,
-                nar_hash,
-                relationships,
-                expected: Some((artifact.size_bytes, artifact.sha256)),
-            };
-            payload.link_immutable(
-                &root.join(artifact.path.as_str()),
-                planned.id.clone(),
-                ArtifactKind::Image,
-                format!(
-                    "images/{}/{}/{}",
-                    set.system_variant, set.platform, artifact.id
-                ),
-                attributes,
-            )?;
         }
     }
     if observed.len() != expected_cells.len() {
         bail!("finalized image sets do not cover the complete planned matrix");
+    }
+    Ok(())
+}
+
+fn assemble_image_set(
+    root: &Path,
+    plan: &ReleasePlan,
+    expected_cells: &BTreeSet<(&str, Platform)>,
+    nar_hashes: &BTreeMap<String, Sha256Digest>,
+    nix: &NixRunner,
+    tool_nar_hashes: &mut BTreeMap<PathBuf, String>,
+    payload: &mut PayloadBuilder,
+) -> Result<(String, Platform)> {
+    let assembly_bytes =
+        super::read_canonical(&root.join("unsigned-image-assembly.json"), "image assembly")?;
+    let assembly: UnsignedImageAssemblyV1 =
+        canonical::from_slice(&assembly_bytes, "image assembly")?;
+    if assembly.release_id != plan.release_id || assembly.version != plan.version {
+        bail!("finalized image assembly differs from the release plan identity");
+    }
+    let set_bytes = super::read_canonical(
+        &root.join("finalized-image-set.json"),
+        "finalized image set",
+    )?;
+    let set: FinalizedImageSetV1 = canonical::from_slice(&set_bytes, "finalized image set")?;
+    set.validate(&assembly)?;
+    if !expected_cells.contains(&(set.system_variant.as_str(), set.platform)) {
+        bail!("finalized image set is unplanned or duplicated");
+    }
+
+    let planned_artifacts = planned_cell(plan, &set.system_variant, set.platform)?;
+    let assembly_root = planned_assembly_root(planned_artifacts)?;
+    let recaptured = capture_unsigned_assembly(assembly_root, &plan.release_id, |executable| {
+        tool_owner_nar_hash(executable, nix, tool_nar_hashes)
+    })?;
+    if recaptured != assembly {
+        bail!("finalized image control differs from its planned Nix assembly");
+    }
+    if planned_artifacts.len() != set.artifacts.len() {
+        bail!(
+            "finalized {} {} artifact count differs from its plan",
+            set.system_variant,
+            set.platform
+        );
+    }
+
+    let finalized_id = stage_image_provenance(root, &set, &assembly_bytes, &set_bytes, payload)?;
+    stage_image_artifacts(
+        root,
+        &set,
+        &finalized_id,
+        planned_artifacts,
+        nar_hashes,
+        payload,
+    )?;
+    Ok((set.system_variant, set.platform))
+}
+
+fn stage_image_provenance(
+    root: &Path,
+    set: &FinalizedImageSetV1,
+    assembly_bytes: &[u8],
+    set_bytes: &[u8],
+    payload: &mut PayloadBuilder,
+) -> Result<String> {
+    let provenance_prefix = format!("provenance/image/{}/{}", set.system_variant, set.platform);
+    let assembly_id = format!("{provenance_prefix}/unsigned-assembly");
+    let finalized_id = format!("{provenance_prefix}/finalized-set");
+    payload.copy(
+        &root.join("unsigned-image-assembly.json"),
+        assembly_id.clone(),
+        ArtifactKind::Provenance,
+        format!(
+            "evidence/images/{}/{}/unsigned-image-assembly.json",
+            set.system_variant, set.platform
+        ),
+        ArtifactAttributes {
+            platform: Some(set.platform),
+            expected: Some((
+                u64::try_from(assembly_bytes.len())?,
+                Sha256Digest::of_bytes(assembly_bytes),
+            )),
+            ..ArtifactAttributes::plain("application/vnd.aos.image.unsigned-assembly.v3+json")
+        },
+    )?;
+    payload.copy(
+        &root.join("finalized-image-set.json"),
+        finalized_id.clone(),
+        ArtifactKind::Provenance,
+        format!(
+            "evidence/images/{}/{}/finalized-image-set.json",
+            set.system_variant, set.platform
+        ),
+        ArtifactAttributes {
+            platform: Some(set.platform),
+            relationships: vec![ArtifactRelationship {
+                relation: ArtifactRelation::Finalizes,
+                target: assembly_id,
+            }],
+            expected: Some((
+                u64::try_from(set_bytes.len())?,
+                Sha256Digest::of_bytes(set_bytes),
+            )),
+            ..ArtifactAttributes::plain("application/vnd.aos.image.finalized-set.v1+json")
+        },
+    )?;
+    Ok(finalized_id)
+}
+
+fn stage_image_artifacts(
+    root: &Path,
+    set: &FinalizedImageSetV1,
+    finalized_id: &str,
+    planned_artifacts: &[PlannedArtifact],
+    nar_hashes: &BTreeMap<String, Sha256Digest>,
+    payload: &mut PayloadBuilder,
+) -> Result<()> {
+    let mut matched = BTreeSet::new();
+    for artifact in &set.artifacts {
+        let planned = planned_artifacts
+            .iter()
+            .find(|planned| local_id(&planned.id) == artifact.id)
+            .with_context(|| {
+                format!(
+                    "finalized image artifact {} has no exact planned id suffix",
+                    artifact.id
+                )
+            })?;
+        if !matched.insert(planned.id.as_str()) {
+            bail!("finalized image artifacts repeat planned id {}", planned.id);
+        }
+        let mut relationships = Vec::new();
+        if let Some(encoded) = artifact.publication.encodes.as_deref() {
+            let target = planned_artifacts
+                .iter()
+                .find(|candidate| local_id(&candidate.id) == encoded)
+                .with_context(|| {
+                    format!(
+                        "provider image role {} encodes absent artifact {encoded}",
+                        artifact.publication.role
+                    )
+                })?;
+            relationships.push(ArtifactRelationship {
+                relation: ArtifactRelation::Encodes,
+                target: target.id.clone(),
+            });
+        }
+        relationships.push(ArtifactRelationship {
+            relation: ArtifactRelation::Documents,
+            target: finalized_id.to_owned(),
+        });
+        let (derivation, output, store_path, nar_hash) = nix_identity(planned, nar_hashes)?;
+        let attributes = ArtifactAttributes {
+            platform: Some(set.platform),
+            system_variant: Some(set.system_variant.clone()),
+            image: Some(ImageArtifactIdentity {
+                contract_schema: set.schema_version.clone(),
+                contract_artifact: finalized_id.to_owned(),
+                role: artifact.publication.role.clone(),
+            }),
+            media_type: artifact.publication.media_type.clone(),
+            compression: artifact.publication.compression,
+            derivation,
+            output,
+            store_path,
+            nar_hash,
+            relationships,
+            expected: Some((artifact.size_bytes, artifact.sha256)),
+        };
+        payload.link_immutable(
+            &root.join(artifact.path.as_str()),
+            planned.id.clone(),
+            ArtifactKind::Image,
+            format!(
+                "images/{}/{}/{}",
+                set.system_variant, set.platform, artifact.id
+            ),
+            attributes,
+        )?;
     }
     Ok(())
 }
