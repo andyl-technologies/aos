@@ -119,7 +119,7 @@ impl DirectoryAssignmentLedger {
             &self.authority,
             &self.root,
             MAX_RUNTIME_ATTEMPT_RECORDS,
-            false,
+            RecordReadMode::WriterLocked,
             visitor,
         )?;
         if !complete {
@@ -159,11 +159,12 @@ pub(crate) fn directory_assignment_retention_generation(
     let authority = crate::anchored_fs::AnchoredDirectory::open(root.to_owned())
         .map_err(|source| anchored_ledger_error(source, "open-ledger-root"))?;
     let path = root.join(RETENTION_STATE_FILE);
-    let bytes = read_optional_with_limit(
+    let bytes = read_optional_with_mode(
         &authority,
         &path,
         MAX_RETENTION_STATE_BYTES,
         "retention-state-size",
+        RecordReadMode::ConcurrentReadOnly,
     )?
     .ok_or_else(|| corrupt("retention-state-is-missing"))?;
     authority
@@ -191,7 +192,13 @@ pub fn visit_directory_attempt_states_bounded(
 ) -> Result<bool, AssignmentLedgerError> {
     let authority = crate::anchored_fs::AnchoredDirectory::open(root.to_owned())
         .map_err(|source| anchored_ledger_error(source, "open-ledger-root"))?;
-    visit_directory_attempt_states_with_authority(&authority, root, maximum, true, visitor)
+    visit_directory_attempt_states_with_authority(
+        &authority,
+        root,
+        maximum,
+        RecordReadMode::ConcurrentReadOnly,
+        visitor,
+    )
 }
 
 fn is_in_flight_staging_entry(name: &str) -> bool {
@@ -211,7 +218,7 @@ fn visit_directory_attempt_states_with_authority(
     authority: &crate::anchored_fs::AnchoredDirectory,
     root: &Path,
     maximum: usize,
-    allow_in_flight_staging: bool,
+    mode: RecordReadMode,
     visitor: &mut dyn FnMut(AttemptExecutionKey, AttemptRuntimeState),
 ) -> Result<bool, AssignmentLedgerError> {
     let attempts = root.join("attempts");
@@ -249,7 +256,7 @@ fn visit_directory_attempt_states_with_authority(
                 // atomic `.staging-<pid>-<ordinal>` file before rename on
                 // slower durable filesystems. Writer-locked validation and any
                 // other hidden entry still fail closed.
-                if allow_in_flight_staging && is_in_flight_staging_entry(name) {
+                if mode == RecordReadMode::ConcurrentReadOnly && is_in_flight_staging_entry(name) {
                     continue;
                 }
                 return Err(corrupt("attempt-root-unknown-hidden-entry"));
@@ -260,8 +267,15 @@ fn visit_directory_attempt_states_with_authority(
             if visited >= maximum {
                 return Ok(false);
             }
-            let bytes = read_optional_bounded(&shard_authority, &path)?
-                .ok_or_else(|| corrupt("attempt-root-record-disappeared"))?;
+            let Some(bytes) = read_optional_bounded(&shard_authority, &path, mode)? else {
+                if mode == RecordReadMode::ConcurrentReadOnly {
+                    shard_authority.verify_path_binding().map_err(|source| {
+                        anchored_ledger_error(source, "verify-attempt-root-shard")
+                    })?;
+                    continue;
+                }
+                return Err(corrupt("attempt-root-record-disappeared"));
+            };
             let (key, state) = decode_attempt_state(&bytes)?;
             if attempt_path_at(root, key) != path {
                 return Err(corrupt("attempt-root-record-path-identity-mismatch"));
@@ -291,7 +305,7 @@ fn validate_runtime_attempt_inventory(
         authority,
         authority.path(),
         MAX_RUNTIME_ATTEMPT_RECORDS,
-        false,
+        RecordReadMode::WriterLocked,
         &mut |_key, _state| {},
     )?;
     if complete {
@@ -310,7 +324,9 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
     ) -> Result<Option<AssignmentRecord>, Self::Error> {
         self.verify_authority()?;
         let path = self.assignment_path(assignment);
-        let Some(bytes) = read_optional_bounded(&self.authority, &path)? else {
+        let Some(bytes) =
+            read_optional_bounded(&self.authority, &path, RecordReadMode::WriterLocked)?
+        else {
             return Ok(None);
         };
         sync_record_parent(&self.authority, &path)?;
@@ -358,7 +374,9 @@ impl AssignmentLedger for DirectoryAssignmentLedger {
     ) -> Result<Option<AttemptRuntimeState>, Self::Error> {
         self.verify_authority()?;
         let path = self.attempt_path(key);
-        let Some(bytes) = read_optional_bounded(&self.authority, &path)? else {
+        let Some(bytes) =
+            read_optional_bounded(&self.authority, &path, RecordReadMode::WriterLocked)?
+        else {
             return Ok(None);
         };
         sync_record_parent(&self.authority, &path)?;
@@ -487,11 +505,31 @@ impl AssignmentRetentionFence for DirectoryAssignmentRetentionFence<'_> {
     }
 }
 
+/// Maximum retries for an unlocked read-only observer when a concurrent writer
+/// atomically replaces a mutable record under an authenticated directory.
+pub(super) const MAX_CONCURRENT_READ_RETRIES: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RecordReadMode {
+    /// Caller owns the exclusive writer lock; any leaf replacement fails closed.
+    WriterLocked,
+    /// Unlocked read-only observer; tolerates bounded concurrent atomic leaf
+    /// replacement while keeping directory-authority fencing fail-closed.
+    ConcurrentReadOnly,
+}
+
 fn read_optional_bounded(
     authority: &crate::anchored_fs::AnchoredDirectory,
     path: &Path,
+    mode: RecordReadMode,
 ) -> Result<Option<Vec<u8>>, AssignmentLedgerError> {
-    read_optional_with_limit(authority, path, MAX_LEDGER_RECORD_BYTES, "record-size")
+    read_optional_with_mode(
+        authority,
+        path,
+        MAX_LEDGER_RECORD_BYTES,
+        "record-size",
+        mode,
+    )
 }
 
 pub(super) fn read_optional_with_limit(
@@ -500,24 +538,95 @@ pub(super) fn read_optional_with_limit(
     limit: u64,
     size_reason: &'static str,
 ) -> Result<Option<Vec<u8>>, AssignmentLedgerError> {
-    let Some(file) = authority
-        .open_regular_optional(path, "open-record")
-        .map_err(|source| anchored_ledger_error(source, "open-record"))?
-    else {
-        return Ok(None);
+    read_optional_with_mode(
+        authority,
+        path,
+        limit,
+        size_reason,
+        RecordReadMode::WriterLocked,
+    )
+}
+
+fn read_optional_with_mode(
+    authority: &crate::anchored_fs::AnchoredDirectory,
+    path: &Path,
+    limit: u64,
+    size_reason: &'static str,
+    mode: RecordReadMode,
+) -> Result<Option<Vec<u8>>, AssignmentLedgerError> {
+    read_optional_with_mode_hook(authority, path, limit, size_reason, mode, |_| {})
+}
+
+pub(super) fn read_optional_with_mode_hook(
+    authority: &crate::anchored_fs::AnchoredDirectory,
+    path: &Path,
+    limit: u64,
+    size_reason: &'static str,
+    mode: RecordReadMode,
+    mut after_read: impl FnMut(usize),
+) -> Result<Option<Vec<u8>>, AssignmentLedgerError> {
+    let mut attempt = 0_usize;
+    let mut retries_remaining = match mode {
+        RecordReadMode::WriterLocked => 0,
+        RecordReadMode::ConcurrentReadOnly => MAX_CONCURRENT_READ_RETRIES,
     };
-    let bytes = file
-        .read_bounded(limit)
-        .map_err(|source| anchored_ledger_error(source, "read-record"))?;
-    if bytes.len() as u64 > limit {
-        return Err(corrupt(size_reason));
+
+    loop {
+        let Some(file) = authority
+            .open_regular_optional(path, "open-record")
+            .map_err(|source| anchored_ledger_error(source, "open-record"))?
+        else {
+            return Ok(None);
+        };
+        let bytes = file
+            .read_bounded(limit)
+            .map_err(|source| anchored_ledger_error(source, "read-record"))?;
+        if bytes.len() as u64 > limit {
+            return Err(corrupt(size_reason));
+        }
+
+        after_read(attempt);
+
+        match file.verify_path_binding() {
+            Ok(()) => {
+                authority
+                    .verify_path_binding()
+                    .map_err(|source| anchored_ledger_error(source, "verify-ledger-root"))?;
+                return Ok(Some(bytes));
+            }
+            Err(source)
+                if mode == RecordReadMode::ConcurrentReadOnly
+                    && is_concurrent_leaf_change(&source, file.path()) =>
+            {
+                // Re-authenticate the directory authority before retrying so a
+                // replaced ledger root or shard directory fails closed immediately.
+                authority.verify_path_binding().map_err(|auth_source| {
+                    anchored_ledger_error(auth_source, "verify-ledger-root")
+                })?;
+                if retries_remaining == 0 {
+                    return Err(anchored_ledger_error(source, "verify-record"));
+                }
+                retries_remaining -= 1;
+                attempt = attempt.saturating_add(1);
+            }
+            Err(source) => return Err(anchored_ledger_error(source, "verify-record")),
+        }
     }
-    file.verify_path_binding()
-        .map_err(|source| anchored_ledger_error(source, "verify-record"))?;
-    authority
-        .verify_path_binding()
-        .map_err(|source| anchored_ledger_error(source, "verify-ledger-root"))?;
-    Ok(Some(bytes))
+}
+
+fn is_concurrent_leaf_change(
+    error: &crate::anchored_fs::AnchoredFsError,
+    file_path: &Path,
+) -> bool {
+    match error {
+        crate::anchored_fs::AnchoredFsError::Replaced { path } => path == file_path,
+        crate::anchored_fs::AnchoredFsError::Io {
+            operation: "reopen-file",
+            source,
+            ..
+        } => source.kind() == std::io::ErrorKind::NotFound,
+        _ => false,
+    }
 }
 
 fn publish_immutable(
