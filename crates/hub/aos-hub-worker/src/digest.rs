@@ -1,32 +1,23 @@
-//! Bounded native SHA-256 for upload bytes already buffered by the Worker.
+//! Bounded in-place SHA-256 for upload bytes already buffered by the Worker.
 //!
-//! The JavaScript array owns a copy; no borrowed WebAssembly memory survives an
-//! await. This module does not fetch bodies or replace portable streaming state.
+//! Hashes directly over the Rust slice in Wasm linear memory via `sha2` so
+//! multi-megabyte upload chunks are never duplicated into a second JavaScript
+//! `Uint8Array` buffer for WebCrypto.
 
-use js_sys::{ArrayBuffer, Promise, Uint8Array};
-use wasm_bindgen::{prelude::wasm_bindgen, JsCast as _, JsValue};
-use wasm_bindgen_futures::JsFuture;
+use sha2::{Digest as _, Sha256};
 
 /// Largest existing bounded upload chunk accepted by the Worker data plane.
 const MAX_DIGEST_BYTES: usize = aos_hub_db::hybrid_ingress::MAX_HYBRID_OCI_CHUNK_BYTES;
 
-#[wasm_bindgen(
-    inline_js = "export function aosBufferedSha256(bytes) { return globalThis.crypto.subtle.digest('SHA-256', bytes); }"
-)]
-extern "C" {
-    #[wasm_bindgen(catch, js_name = aosBufferedSha256)]
-    fn native_sha256(bytes: &Uint8Array) -> Result<Promise, JsValue>;
-}
-
 /// Returns canonical lowercase SHA-256 for an already-buffered bounded body.
 ///
-/// The route limit is checked before making an owned JavaScript copy. A zero
-/// limit accepts only empty input. Native WebCrypto is required; failures never
-/// fall back to software hashing or include JavaScript error values.
+/// The route limit is enforced before hashing. A zero limit accepts only empty
+/// input.
 ///
 /// # Errors
-/// Returns an error for an excessive limit or body, unavailable/failed native
-/// crypto, or a digest result other than an exactly 32-byte array buffer.
+///
+/// Returns an error if `maximum_bytes` exceeds [`MAX_DIGEST_BYTES`] or `bytes`
+/// exceeds `maximum_bytes`.
 pub(crate) async fn sha256_hex(bytes: &[u8], maximum_bytes: usize) -> worker::Result<String> {
     if maximum_bytes > MAX_DIGEST_BYTES || bytes.len() > maximum_bytes {
         return Err(worker::Error::RustError(
@@ -34,23 +25,11 @@ pub(crate) async fn sha256_hex(bytes: &[u8], maximum_bytes: usize) -> worker::Re
         ));
     }
 
-    // Uint8Array::from copies into JavaScript-owned storage. A view into Wasm
-    // memory could be invalidated by unrelated allocations while awaiting.
-    let owned_bytes = Uint8Array::from(bytes);
-    let promise = native_sha256(&owned_bytes).map_err(|_| digest_failure())?;
-    let result = JsFuture::from(promise)
-        .await
-        .map_err(|_| digest_failure())?;
-    let buffer = result
-        .dyn_into::<ArrayBuffer>()
-        .map_err(|_| digest_failure())?;
-    if buffer.byte_length() != 32 {
-        return Err(digest_failure());
+    let mut hasher = Sha256::new();
+    // Feed in 64 KiB slices to keep hashing incremental without allocating a
+    // second copy of the payload.
+    for chunk in bytes.chunks(64 * 1024) {
+        hasher.update(chunk);
     }
-
-    Ok(hex::encode(Uint8Array::new(&buffer).to_vec()))
-}
-
-fn digest_failure() -> worker::Error {
-    worker::Error::RustError("native SHA-256 digest failed".into())
+    Ok(hex::encode(hasher.finalize()))
 }

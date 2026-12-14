@@ -15,16 +15,16 @@
 use std::collections::BTreeMap;
 use std::sync::LazyLock;
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 #[cfg(test)]
 use zeroize::Zeroizing;
 
-use crate::snapshot::retire_columns;
-use crate::snapshot::SnapshotClassifier;
 use crate::snapshot::GENERATION27_RETIRED_COLUMNS;
+use crate::snapshot::SnapshotClassifier;
 use crate::snapshot::SnapshotSchemaManifest;
+use crate::snapshot::retire_columns;
 use crate::value::Row;
 use crate::value::Value;
 
@@ -105,17 +105,59 @@ static GENERATION28_SOURCE: LazyLock<String> = LazyLock::new(|| {
     ]
     .concat()
 });
-static COVERAGE: LazyLock<String> = LazyLock::new(|| {
+static GENERATION29_COVERAGE: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION28_COVERAGE.as_str(),
         include_str!("coverage-v29-delta.tsv"),
     ]
     .concat()
 });
-static SOURCE: LazyLock<String> = LazyLock::new(|| {
+static GENERATION29_SOURCE: LazyLock<String> = LazyLock::new(|| {
     [
         GENERATION28_SOURCE.as_str(),
         include_str!("../schema-v29-delta.tsv"),
+    ]
+    .concat()
+});
+static GENERATION30_COVERAGE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION29_COVERAGE.as_str(),
+        include_str!("coverage-v30-delta.tsv"),
+    ]
+    .concat()
+});
+static GENERATION30_SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION29_SOURCE.as_str(),
+        include_str!("../schema-v30-delta.tsv"),
+    ]
+    .concat()
+});
+static GENERATION31_COVERAGE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION30_COVERAGE.as_str(),
+        include_str!("coverage-v31-delta.tsv"),
+    ]
+    .concat()
+});
+static GENERATION31_SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION30_SOURCE.as_str(),
+        include_str!("../schema-v31-delta.tsv"),
+    ]
+    .concat()
+});
+static COVERAGE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION31_COVERAGE.as_str(),
+        include_str!("coverage-v32-delta.tsv"),
+    ]
+    .concat()
+});
+static SOURCE: LazyLock<String> = LazyLock::new(|| {
+    [
+        GENERATION31_SOURCE.as_str(),
+        include_str!("../schema-v32-delta.tsv"),
     ]
     .concat()
 });
@@ -281,16 +323,56 @@ impl ObjectRequirementsCoverage {
         )
     }
 
-    /// Admits the current coverage, including normalized package assessment tables.
+    /// Admits the generation-twenty-nine coverage, including normalized package assessment tables.
     ///
     /// # Errors
     /// Refuses changed columns or inconsistent confidentiality policies.
     pub fn current29() -> Result<Self> {
+        Self::from_generation_contract(
+            GENERATION29_COVERAGE.as_str(),
+            GENERATION29_SOURCE.as_str(),
+            29,
+        )
+    }
+
+    /// Admits the generation-thirty coverage, including passkey
+    /// incarnation/deletion tracking and terminal plan expiry.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current30() -> Result<Self> {
+        Self::from_generation_contract(
+            GENERATION30_COVERAGE.as_str(),
+            GENERATION30_SOURCE.as_str(),
+            30,
+        )
+    }
+
+    /// Admits the generation-thirty-one coverage, including cache GC
+    /// durable leases, receipt settlement, per-location quota charges, leak
+    /// ledger, and cache multipart upload rows.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current31() -> Result<Self> {
+        Self::from_generation_contract(
+            GENERATION31_COVERAGE.as_str(),
+            GENERATION31_SOURCE.as_str(),
+            31,
+        )
+    }
+
+    /// Admits the current generation-thirty-two coverage, including direct-upload
+    /// promotion tracking and durable reaper claim leases.
+    ///
+    /// # Errors
+    /// Refuses changed columns or inconsistent confidentiality policies.
+    pub fn current32() -> Result<Self> {
         Self::from_contract(COVERAGE.as_str())
     }
 
     fn from_contract(coverage: &str) -> Result<Self> {
-        Self::from_generation_contract(coverage, SOURCE.as_str(), 29)
+        Self::from_generation_contract(coverage, SOURCE.as_str(), 32)
     }
 
     fn from_generation_contract(coverage: &str, source: &str, generation: usize) -> Result<Self> {

@@ -27,9 +27,15 @@ use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, ensure};
 use aos_hub_db::db::{
-    Database, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE, NativeDirectUploadRecord,
+    DEFAULT_REAP_LEASE_SECONDS, Database, ExpiredDirectUploadSession, MAX_DIRECT_UPLOAD_REAP_PAGE,
+    NativeDirectUploadRecord,
 };
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+/// Durable `instance_config` key storing the serialized [`DirectUploadReapCursor`].
+pub const DIRECT_UPLOAD_REAP_CURSOR_CONFIG_KEY: &str = "direct_upload_reap_cursor";
 
 /// Default safety grace (5 minutes) past `expires_at` before reaping an
 /// abandoned direct upload session.
@@ -52,6 +58,8 @@ pub struct DirectUploadReapConfig {
     pub page_size: u32,
     /// Maximum pages scanned per table in one sweep (`>= 1`).
     pub max_pages: u32,
+    /// Durable claim lease duration in seconds (`>= 1`).
+    pub lease_seconds: i64,
 }
 
 impl Default for DirectUploadReapConfig {
@@ -60,6 +68,7 @@ impl Default for DirectUploadReapConfig {
             safety_grace_seconds: DEFAULT_REAP_SAFETY_GRACE_SECONDS,
             page_size: DEFAULT_REAP_PAGE_SIZE,
             max_pages: DEFAULT_REAP_MAX_PAGES,
+            lease_seconds: DEFAULT_REAP_LEASE_SECONDS,
         }
     }
 }
@@ -78,6 +87,10 @@ impl DirectUploadReapConfig {
             self.max_pages >= 1,
             "direct upload reaper max pages must be at least 1"
         );
+        ensure!(
+            self.lease_seconds >= 1,
+            "direct upload reaper lease seconds must be at least 1"
+        );
         Ok(())
     }
 }
@@ -93,6 +106,9 @@ pub struct DirectUploadReapReport {
     pub direct_sessions_raced: u64,
     /// Expired `direct_upload_sessions` rows that failed to settle.
     pub direct_sessions_failed: u64,
+    /// Expired `direct_upload_sessions` rows fenced before claiming because a
+    /// hybrid `create-stage` outcome remains unknown (`UP-18`).
+    pub direct_sessions_fenced: u64,
     /// Non-terminal `native_direct_uploads` rows inspected in this sweep.
     pub native_uploads_scanned: u64,
     /// Expired `native_direct_uploads` rows transitioned to `aborted`.
@@ -103,20 +119,49 @@ pub struct DirectUploadReapReport {
     pub native_uploads_failed: u64,
     /// Best-effort abort/cleanup hook invocations that returned an error.
     pub hook_failures: u64,
+    /// `abort_unknown` `direct_upload_sessions` rows settled to `aborted` after
+    /// confirmed provider/guard evidence.
+    pub abort_unknown_settled: u64,
+    /// `blocked_unknown` `native_direct_uploads` rows settled via background
+    /// read-back recovery.
+    pub native_unknown_settled: u64,
+    /// Recorded direct-upload staging leaks positively removed and marked swept (`UP-19`).
+    pub staging_leaks_swept: u64,
     /// Whether either table hit its page budget and may have more overdue rows.
     pub has_more: bool,
 }
 
-/// Persistent scan cursor carried across bounded reaper sweeps so expired
-/// rows beyond `page_size * max_pages` active entries are never starved.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Persistent scan cursor carried across bounded reaper sweeps and persisted in
+/// `instance_config` (`direct_upload_reap_cursor`) so restarts resume where the
+/// previous pass left off instead of starving rows beyond `page_size * max_pages`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DirectUploadReapCursor {
     /// Last inspected `direct_upload_sessions.expires_at` boundary.
+    #[serde(default)]
     pub direct_after_expires_at: i64,
     /// Last inspected `direct_upload_sessions.session_id` boundary.
+    #[serde(default)]
     pub direct_after_session_id: String,
+    /// Frozen expiry horizon (`expires_at <= horizon`) for the active
+    /// `direct_upload_sessions` pass.
+    #[serde(default)]
+    pub direct_pass_horizon: Option<i64>,
+    /// Last inspected `native_direct_uploads` expiry boundary.
+    #[serde(default)]
+    pub native_after_expires_at: i64,
     /// Last inspected `native_direct_uploads.session_id` boundary.
+    #[serde(default)]
     pub native_after_session_id: String,
+    /// Frozen expiry horizon (`expires_at <= horizon`) for the active
+    /// `native_direct_uploads` pass.
+    #[serde(default)]
+    pub native_pass_horizon: Option<i64>,
+    /// Last inspected `abort_unknown` `direct_upload_sessions.session_id` boundary.
+    #[serde(default)]
+    pub abort_unknown_after_session_id: String,
+    /// Last inspected `blocked_unknown` `native_direct_uploads.session_id` boundary.
+    #[serde(default)]
+    pub native_unknown_after_session_id: String,
 }
 
 /// Optional provider/broker cleanup hook invoked after claiming an overdue row
@@ -129,6 +174,26 @@ pub struct DirectUploadReapCursor {
 /// `aborting`) so subsequent sweeps retry cleanup.
 #[async_trait]
 pub trait DirectUploadReapHook: Send + Sync {
+    /// Checks whether an expired `direct_upload_sessions` row may be claimed
+    /// for abort, fencing hybrid sessions whose Worker DO journal still holds
+    /// an unknown `create-stage` outcome (`UP-18`).
+    ///
+    /// Returning `Ok(false)` skips the row without mutating SQL state so the
+    /// session cannot be prematurely reaped before its stage-creation arrival
+    /// window resolves or positive absence is confirmed.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the fence inspection fails; the reaper fails closed
+    /// and skips claiming the row.
+    async fn pre_claim_direct_session_allowed(
+        &self,
+        _session: &ExpiredDirectUploadSession,
+        _now: i64,
+    ) -> Result<bool> {
+        Ok(true)
+    }
+
     /// Attempts provider or broker cleanup for one claimed overdue
     /// `direct_upload_sessions` row.
     ///
@@ -141,6 +206,25 @@ pub trait DirectUploadReapHook: Send + Sync {
         now: i64,
     ) -> Result<()>;
 
+    /// Attempts provider or broker cleanup for one claimed overdue
+    /// `direct_upload_sessions` row and optionally returns a 64-hex canonical
+    /// settlement receipt digest binding the verified disposal evidence.
+    ///
+    /// Defaults to invoking [`Self::on_expired_direct_session`] and returning
+    /// `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the optional provider or broker cleanup fails.
+    async fn on_expired_direct_session_with_receipt(
+        &self,
+        session: &ExpiredDirectUploadSession,
+        now: i64,
+    ) -> Result<Option<String>> {
+        self.on_expired_direct_session(session, now).await?;
+        Ok(None)
+    }
+
     /// Attempts provider cleanup for one claimed overdue
     /// `native_direct_uploads` row.
     ///
@@ -152,6 +236,56 @@ pub trait DirectUploadReapHook: Send + Sync {
         upload: &NativeDirectUploadRecord,
         now: i64,
     ) -> Result<()>;
+
+    /// Confirms provider/guard disposal for an `abort_unknown`
+    /// `direct_upload_sessions` row and returns a 64-hex settlement receipt
+    /// digest (`Ok(Some(digest))`) once cleanup is verified, or `Ok(None)` if
+    /// the outcome remains unresolved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if provider/guard confirmation fails.
+    async fn confirm_abort_unknown_direct_session(
+        &self,
+        _session: &ExpiredDirectUploadSession,
+        _now: i64,
+    ) -> Result<Option<String>> {
+        Ok(None)
+    }
+
+    /// Drives background read-back settlement for one `blocked_unknown`
+    /// `native_direct_uploads` row once its dispatch lag has elapsed.
+    ///
+    /// Returns `Ok(true)` when uncertainty was resolved and persisted, or
+    /// `Ok(false)` when the upload must remain in `blocked_unknown`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if provider read-back or database persistence fails.
+    async fn on_blocked_unknown_native_upload(
+        &self,
+        _upload: &NativeDirectUploadRecord,
+        _now: i64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Removes one recorded direct-upload staging leak whose owning session has
+    /// ended and whose `safe_sweep_at` horizon has elapsed (`UP-19`).
+    ///
+    /// Returns `Ok(true)` once provider removal or absence is positively
+    /// confirmed, or `Ok(false)` to leave the leak unswept for a later sweep.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if provider cleanup fails.
+    async fn sweep_staging_leak(
+        &self,
+        _leak: &aos_hub_db::db::DirectUploadStagingLeak,
+        _now: i64,
+    ) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Stateful wrapper around [`reap_expired_direct_uploads_with_cursor`] for
@@ -164,26 +298,35 @@ pub struct DirectUploadReaper {
     db: Arc<Database>,
     config: DirectUploadReapConfig,
     hook: Option<Arc<dyn DirectUploadReapHook>>,
+    owner_id: String,
     cursor: Mutex<DirectUploadReapCursor>,
 }
 
 impl DirectUploadReaper {
-    /// Constructs a reaper using [`DirectUploadReapConfig::default`] and no
-    /// external cleanup hook.
+    /// Constructs a reaper using [`DirectUploadReapConfig::default`], a fresh
+    /// unique lease owner identifier, and no external cleanup hook.
     #[must_use]
     pub fn new(db: Arc<Database>) -> Self {
         Self {
             db,
             config: DirectUploadReapConfig::default(),
             hook: None,
+            owner_id: format!("reaper-{}", Uuid::new_v4()),
             cursor: Mutex::new(DirectUploadReapCursor::default()),
         }
     }
 
-    /// Overrides the sweep page size, page budget, and safety grace.
+    /// Overrides the sweep page size, page budget, safety grace, and claim lease duration.
     #[must_use]
     pub fn with_config(mut self, config: DirectUploadReapConfig) -> Self {
         self.config = config;
+        self
+    }
+
+    /// Overrides the durable claim lease owner identity used by this reaper.
+    #[must_use]
+    pub fn with_owner_id(mut self, owner_id: impl Into<String>) -> Self {
+        self.owner_id = owner_id.into();
         self
     }
 
@@ -194,32 +337,83 @@ impl DirectUploadReaper {
         self
     }
 
-    /// Executes one bounded reap sweep at Unix timestamp `now`, advancing the
-    /// retained cursor across sweeps.
+    /// Executes one bounded reap sweep at Unix timestamp `now`, loading any
+    /// durable cursor from `instance_config`, advancing it, and persisting the
+    /// updated cursor back to `instance_config` so restarts resume cleanly.
     ///
     /// # Errors
     ///
     /// Returns an error if `now` or the configuration is invalid, or if listing
     /// candidate pages from the database fails.
     pub async fn reap(&self, now: i64) -> Result<DirectUploadReapReport> {
-        let mut cursor = self
-            .cursor
-            .lock()
-            .map(|guard| guard.clone())
-            .unwrap_or_default();
-        let report = reap_expired_direct_uploads_with_cursor(
+        let mut cursor = match load_durable_reap_cursor(&self.db).await {
+            Ok(Some(persisted)) => persisted,
+            Ok(None) => self
+                .cursor
+                .lock()
+                .map(|guard| guard.clone())
+                .unwrap_or_default(),
+            Err(error) => {
+                tracing::warn!(
+                    error = %format!("{error:#}"),
+                    "failed to load durable direct upload reap cursor; falling back to in-memory cursor"
+                );
+                self.cursor
+                    .lock()
+                    .map(|guard| guard.clone())
+                    .unwrap_or_default()
+            }
+        };
+        let report = reap_expired_direct_uploads_with_cursor_and_owner(
             &self.db,
             now,
             self.config,
             self.hook.as_deref(),
+            &self.owner_id,
             &mut cursor,
         )
         .await?;
         if let Ok(mut guard) = self.cursor.lock() {
-            *guard = cursor;
+            *guard = cursor.clone();
+        }
+        if let Err(error) = save_durable_reap_cursor(&self.db, &cursor).await {
+            tracing::warn!(
+                error = %format!("{error:#}"),
+                "failed to persist durable direct upload reap cursor"
+            );
         }
         Ok(report)
     }
+}
+
+/// Loads the persisted [`DirectUploadReapCursor`] from `instance_config`, if any.
+///
+/// # Errors
+///
+/// Returns an error on database failure or malformed persisted cursor JSON.
+pub async fn load_durable_reap_cursor(db: &Database) -> Result<Option<DirectUploadReapCursor>> {
+    let Some(raw) = db
+        .instance_config_get(DIRECT_UPLOAD_REAP_CURSOR_CONFIG_KEY)
+        .await?
+    else {
+        return Ok(None);
+    };
+    let cursor: DirectUploadReapCursor = serde_json::from_str(&raw)?;
+    Ok(Some(cursor))
+}
+
+/// Persists the [`DirectUploadReapCursor`] to `instance_config`.
+///
+/// # Errors
+///
+/// Returns an error on serialization or database write failure.
+pub async fn save_durable_reap_cursor(
+    db: &Database,
+    cursor: &DirectUploadReapCursor,
+) -> Result<()> {
+    let encoded = serde_json::to_string(cursor)?;
+    db.instance_config_set(DIRECT_UPLOAD_REAP_CURSOR_CONFIG_KEY, &encoded)
+        .await
 }
 
 /// Reaps one bounded sweep of expired non-terminal `direct_upload_sessions`
@@ -271,8 +465,33 @@ pub async fn reap_expired_direct_uploads_with_cursor(
     hook: Option<&dyn DirectUploadReapHook>,
     cursor: &mut DirectUploadReapCursor,
 ) -> Result<DirectUploadReapReport> {
+    let owner_id = format!("reaper-{}", Uuid::new_v4());
+    reap_expired_direct_uploads_with_cursor_and_owner(db, now, config, hook, &owner_id, cursor)
+        .await
+}
+
+/// Reaps one bounded sweep of expired non-terminal `direct_upload_sessions`
+/// and `native_direct_uploads` rows at Unix timestamp `now`, acquiring durable
+/// claim leases under `owner_id` and resuming from/updating `cursor`.
+///
+/// # Errors
+///
+/// Returns an error for an invalid timestamp, invalid [`DirectUploadReapConfig`],
+/// invalid `owner_id`, or a database error while listing candidate pages.
+pub async fn reap_expired_direct_uploads_with_cursor_and_owner(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: Option<&dyn DirectUploadReapHook>,
+    owner_id: &str,
+    cursor: &mut DirectUploadReapCursor,
+) -> Result<DirectUploadReapReport> {
     config.validate()?;
     ensure!(now > 0, "direct upload reap timestamp must be positive");
+    ensure!(
+        !owner_id.is_empty() && owner_id.len() <= 128,
+        "direct upload reaper owner id is invalid"
+    );
     let cutoff = now.saturating_sub(config.safety_grace_seconds);
     if cutoff <= 0 {
         return Ok(DirectUploadReapReport::default());
@@ -280,29 +499,41 @@ pub async fn reap_expired_direct_uploads_with_cursor(
 
     let mut report = DirectUploadReapReport::default();
 
-    // 1. Bounded cursor sweep over expired `direct_upload_sessions`.
+    // 1. Bounded expiry-order sweep over expired `direct_upload_sessions`
+    //    within a frozen per-pass horizon (`expires_at <= direct_horizon`).
     let mut after_expires_at = cursor.direct_after_expires_at;
     let mut after_session_id = cursor.direct_after_session_id.clone();
     let direct_started_at_beginning = after_expires_at == 0 && after_session_id.is_empty();
+    let mut direct_horizon = if direct_started_at_beginning {
+        cutoff
+    } else {
+        cursor
+            .direct_pass_horizon
+            .filter(|&horizon| horizon > 0)
+            .unwrap_or(cutoff)
+            .min(cutoff)
+    };
     let mut direct_wrapped = false;
     let mut direct_exhausted = false;
 
     for page_index in 0..config.max_pages {
         let mut page = db
             .list_expired_direct_upload_sessions(
-                cutoff,
+                direct_horizon,
                 after_expires_at,
                 &after_session_id,
                 config.page_size,
             )
             .await?;
         if page.is_empty() && !direct_started_at_beginning && !direct_wrapped {
+            // Current pass exhausted; start a fresh pass with the latest cutoff.
             after_expires_at = 0;
             after_session_id.clear();
+            direct_horizon = cutoff;
             direct_wrapped = true;
             page = db
                 .list_expired_direct_upload_sessions(
-                    cutoff,
+                    direct_horizon,
                     after_expires_at,
                     &after_session_id,
                     config.page_size,
@@ -319,8 +550,38 @@ pub async fn reap_expired_direct_uploads_with_cursor(
             after_expires_at = candidate.expires_at;
             after_session_id.clone_from(&candidate.session_id);
 
+            // UP-18: inspect hybrid DO create-stage fence BEFORE mutating SQL
+            // into `abort_pending`, so an unknown `create-stage` cannot be
+            // prematurely claimed or reaped.
+            if let Some(hook) = hook {
+                match hook.pre_claim_direct_session_allowed(candidate, now).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        report.direct_sessions_fenced =
+                            report.direct_sessions_fenced.saturating_add(1);
+                        continue;
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            deployment_id = %candidate.deployment_id,
+                            session_id = %candidate.session_id,
+                            error = %format!("{error:#}"),
+                            "direct upload pre-claim fence check failed; failing closed without claiming"
+                        );
+                        report.hook_failures = report.hook_failures.saturating_add(1);
+                        continue;
+                    }
+                }
+            }
+
             let claimed = match db
-                .claim_expired_direct_upload_session_for_abort(candidate, cutoff, now)
+                .claim_expired_direct_upload_session_for_abort_leased(
+                    candidate,
+                    direct_horizon,
+                    now,
+                    owner_id,
+                    config.lease_seconds,
+                )
                 .await
             {
                 Ok(Some(claimed)) => claimed,
@@ -339,20 +600,34 @@ pub async fn reap_expired_direct_uploads_with_cursor(
                     continue;
                 }
             };
-            if let Some(hook) = hook
-                && let Err(error) = hook.on_expired_direct_session(&claimed, now).await
-            {
-                tracing::warn!(
-                    deployment_id = %claimed.deployment_id,
-                    session_id = %claimed.session_id,
-                    error = %format!("{error:#}"),
-                    "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
-                );
-                report.hook_failures = report.hook_failures.saturating_add(1);
-                continue;
-            }
+            let receipt_digest = if let Some(hook) = hook {
+                match hook
+                    .on_expired_direct_session_with_receipt(&claimed, now)
+                    .await
+                {
+                    Ok(digest) => digest,
+                    Err(error) => {
+                        tracing::warn!(
+                            deployment_id = %claimed.deployment_id,
+                            session_id = %claimed.session_id,
+                            error = %format!("{error:#}"),
+                            "direct upload cleanup hook failed; retaining non-terminal abort state for retry"
+                        );
+                        report.hook_failures = report.hook_failures.saturating_add(1);
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
             let settled = db
-                .reap_expired_direct_upload_session(&claimed, cutoff, now)
+                .reap_expired_direct_upload_session_with_evidence(
+                    &claimed,
+                    direct_horizon,
+                    now,
+                    Some(owner_id),
+                    receipt_digest.as_deref(),
+                )
                 .await;
 
             match settled {
@@ -385,26 +660,52 @@ pub async fn reap_expired_direct_uploads_with_cursor(
     if direct_exhausted {
         cursor.direct_after_expires_at = 0;
         cursor.direct_after_session_id.clear();
+        cursor.direct_pass_horizon = None;
     } else {
         cursor.direct_after_expires_at = after_expires_at;
         cursor.direct_after_session_id = after_session_id;
+        cursor.direct_pass_horizon = Some(direct_horizon);
     }
 
-    // 2. Bounded cursor sweep over non-terminal `native_direct_uploads`.
+    // 2. Bounded expiry-order sweep over expired `native_direct_uploads`
+    //    ordered by `(expires_at ASC, session_id ASC)` within a frozen pass
+    //    horizon so long-lived uploads never starve overdue rows.
+    let mut after_native_expires_at = cursor.native_after_expires_at;
     let mut after_native_id = cursor.native_after_session_id.clone();
-    let native_started_at_beginning = after_native_id.is_empty();
+    let native_started_at_beginning = after_native_expires_at == 0 && after_native_id.is_empty();
+    let mut native_horizon = if native_started_at_beginning {
+        cutoff
+    } else {
+        cursor
+            .native_pass_horizon
+            .filter(|&horizon| horizon > 0)
+            .unwrap_or(cutoff)
+            .min(cutoff)
+    };
     let mut native_wrapped = false;
     let mut native_exhausted = false;
 
     for page_index in 0..config.max_pages {
         let mut page = db
-            .list_non_terminal_native_direct_uploads(&after_native_id, config.page_size)
+            .list_expired_native_direct_uploads(
+                native_horizon,
+                after_native_expires_at,
+                &after_native_id,
+                config.page_size,
+            )
             .await?;
         if page.is_empty() && !native_started_at_beginning && !native_wrapped {
+            after_native_expires_at = 0;
             after_native_id.clear();
+            native_horizon = cutoff;
             native_wrapped = true;
             page = db
-                .list_non_terminal_native_direct_uploads(&after_native_id, config.page_size)
+                .list_expired_native_direct_uploads(
+                    native_horizon,
+                    after_native_expires_at,
+                    &after_native_id,
+                    config.page_size,
+                )
                 .await?;
         }
         let page_len = page.len();
@@ -419,17 +720,23 @@ pub async fn reap_expired_direct_uploads_with_cursor(
             let Some(meta) = parse_native_journal_metadata(&candidate.state_json) else {
                 continue;
             };
+            after_native_expires_at = meta.expires_at;
             if candidate.state == "blocked_unknown"
                 || aos_hub_db::db::native_direct_upload_journal_blocks_reap(&candidate.state_json)
             {
                 continue;
             }
-            if meta.expires_at > cutoff {
+            if meta.expires_at > native_horizon {
                 continue;
             }
 
             let claimed = match db
-                .claim_expired_native_direct_upload_for_abort(candidate)
+                .claim_expired_native_direct_upload_for_abort_leased(
+                    candidate,
+                    now,
+                    owner_id,
+                    config.lease_seconds,
+                )
                 .await
             {
                 Ok(Some(claimed)) => claimed,
@@ -461,7 +768,12 @@ pub async fn reap_expired_direct_uploads_with_cursor(
                 continue;
             }
             let settled = db
-                .reap_expired_native_direct_upload(&claimed, meta.cache_ticket_id.as_deref(), now)
+                .reap_expired_native_direct_upload_leased(
+                    &claimed,
+                    meta.cache_ticket_id.as_deref(),
+                    now,
+                    Some(owner_id),
+                )
                 .await;
 
             match settled {
@@ -492,12 +804,185 @@ pub async fn reap_expired_direct_uploads_with_cursor(
     }
 
     if native_exhausted {
+        cursor.native_after_expires_at = 0;
         cursor.native_after_session_id.clear();
+        cursor.native_pass_horizon = None;
     } else {
+        cursor.native_after_expires_at = after_native_expires_at;
         cursor.native_after_session_id = after_native_id;
+        cursor.native_pass_horizon = Some(native_horizon);
+    }
+
+    // 3. Bounded evidence-driven settlement pass for `abort_unknown` direct
+    //    sessions, `blocked_unknown` native uploads, and due staging leaks (`UP-19`).
+    if let Some(hook) = hook {
+        settle_abort_unknown_direct_sessions(db, now, config, hook, cursor, &mut report).await?;
+        settle_blocked_unknown_native_uploads(db, now, config, hook, cursor, &mut report).await?;
+        sweep_due_direct_upload_staging_leaks(db, now, config, hook, &mut report).await?;
     }
 
     Ok(report)
+}
+
+/// Sweeps one bounded page of recorded direct-upload staging leaks whose
+/// owning session is terminal and whose `safe_sweep_at` wait has elapsed (`UP-19`).
+async fn sweep_due_direct_upload_staging_leaks(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: &dyn DirectUploadReapHook,
+    report: &mut DirectUploadReapReport,
+) -> Result<()> {
+    let leaks = db
+        .list_due_direct_upload_staging_leaks(now, config.page_size)
+        .await?;
+    for leak in &leaks {
+        match hook.sweep_staging_leak(leak, now).await {
+            Ok(true) => {
+                if db
+                    .mark_direct_upload_staging_leak_swept(
+                        &leak.deployment_id,
+                        &leak.session_id,
+                        leak.placement_id,
+                        now,
+                    )
+                    .await?
+                {
+                    report.staging_leaks_swept = report.staging_leaks_swept.saturating_add(1);
+                }
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    deployment_id = %leak.deployment_id,
+                    session_id = %leak.session_id,
+                    placement_id = leak.placement_id,
+                    error = %format!("{error:#}"),
+                    "direct upload staging leak sweep failed; retaining leak record for retry"
+                );
+                report.hook_failures = report.hook_failures.saturating_add(1);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Runs one bounded page of evidence-driven settlement for `abort_unknown`
+/// `direct_upload_sessions` rows, transitioning rows to `aborted` only when the
+/// hook returns confirmed provider/guard cleanup evidence.
+async fn settle_abort_unknown_direct_sessions(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: &dyn DirectUploadReapHook,
+    cursor: &mut DirectUploadReapCursor,
+    report: &mut DirectUploadReapReport,
+) -> Result<()> {
+    let mut after_id = cursor.abort_unknown_after_session_id.clone();
+    let mut page = db
+        .list_abort_unknown_direct_upload_sessions(&after_id, config.page_size)
+        .await?;
+    if page.is_empty() && !after_id.is_empty() {
+        after_id.clear();
+        page = db
+            .list_abort_unknown_direct_upload_sessions(&after_id, config.page_size)
+            .await?;
+    }
+    let page_len = page.len();
+    for candidate in &page {
+        after_id.clone_from(&candidate.session_id);
+        let receipt_digest = match hook
+            .confirm_abort_unknown_direct_session(candidate, now)
+            .await
+        {
+            Ok(Some(digest)) => digest,
+            Ok(None) => continue,
+            Err(error) => {
+                tracing::warn!(
+                    deployment_id = %candidate.deployment_id,
+                    session_id = %candidate.session_id,
+                    error = %format!("{error:#}"),
+                    "abort_unknown confirmation hook failed; keeping session in abort_unknown"
+                );
+                report.hook_failures = report.hook_failures.saturating_add(1);
+                continue;
+            }
+        };
+        match db
+            .settle_abort_unknown_direct_upload_session(candidate, &receipt_digest, now)
+            .await
+        {
+            Ok(true) => {
+                report.abort_unknown_settled = report.abort_unknown_settled.saturating_add(1);
+            }
+            Ok(false) => {
+                report.direct_sessions_raced = report.direct_sessions_raced.saturating_add(1);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    deployment_id = %candidate.deployment_id,
+                    session_id = %candidate.session_id,
+                    error = %format!("{error:#}"),
+                    "failed to settle abort_unknown direct upload session"
+                );
+                report.direct_sessions_failed = report.direct_sessions_failed.saturating_add(1);
+            }
+        }
+    }
+    if page_len < config.page_size as usize {
+        cursor.abort_unknown_after_session_id.clear();
+    } else {
+        cursor.abort_unknown_after_session_id = after_id;
+    }
+    Ok(())
+}
+
+/// Runs one bounded page of background read-back settlement for
+/// `blocked_unknown` `native_direct_uploads` rows without waiting for a client
+/// `StatusBatch` poll.
+async fn settle_blocked_unknown_native_uploads(
+    db: &Database,
+    now: i64,
+    config: DirectUploadReapConfig,
+    hook: &dyn DirectUploadReapHook,
+    cursor: &mut DirectUploadReapCursor,
+    report: &mut DirectUploadReapReport,
+) -> Result<()> {
+    let mut after_id = cursor.native_unknown_after_session_id.clone();
+    let mut page = db
+        .list_blocked_unknown_native_direct_uploads(&after_id, config.page_size)
+        .await?;
+    if page.is_empty() && !after_id.is_empty() {
+        after_id.clear();
+        page = db
+            .list_blocked_unknown_native_direct_uploads(&after_id, config.page_size)
+            .await?;
+    }
+    let page_len = page.len();
+    for candidate in &page {
+        after_id.clone_from(&candidate.session_id);
+        match hook.on_blocked_unknown_native_upload(candidate, now).await {
+            Ok(true) => {
+                report.native_unknown_settled = report.native_unknown_settled.saturating_add(1);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(
+                    deployment_id = %candidate.deployment_id,
+                    session_id = %candidate.session_id,
+                    error = %format!("{error:#}"),
+                    "background blocked_unknown native upload settlement failed"
+                );
+                report.hook_failures = report.hook_failures.saturating_add(1);
+            }
+        }
+    }
+    if page_len < config.page_size as usize {
+        cursor.native_unknown_after_session_id.clear();
+    } else {
+        cursor.native_unknown_after_session_id = after_id;
+    }
+    Ok(())
 }
 
 /// Extracted expiry and cache-ticket owner from `native_direct_uploads.state_json`.
@@ -621,6 +1106,8 @@ mod tests {
                 10,
                 None,
                 None,
+                None,
+                &[],
             )
             .await
             .unwrap();
@@ -997,6 +1484,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             },
             None,
         )
@@ -1049,6 +1537,8 @@ mod tests {
                 10,
                 None,
                 None,
+                None,
+                &[],
             )
             .await
             .unwrap();
@@ -1118,8 +1608,9 @@ mod tests {
             .unwrap();
         db.create_native_direct_upload(&live_native).await.unwrap();
 
-        // Bounded sweep with page_size = 1, max_pages = 1 processes the first
-        // row and signals has_more = true.
+        // Bounded sweep with page_size = 1, max_pages = 1 scans only due
+        // expired rows (`expires_at <= pass_horizon`) in `(expires_at ASC,
+        // session_id ASC)` order, ignoring the live row (`expires_at: 9_999`).
         let first = reap_expired_direct_uploads(
             &db,
             500,
@@ -1127,6 +1618,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 1,
                 max_pages: 1,
+                ..Default::default()
             },
             None,
         )
@@ -1157,7 +1649,7 @@ mod tests {
         let usage = db.org_usage(1).await.unwrap();
         assert_eq!((usage.used_bytes, usage.object_count), (0, 0));
 
-        // Second sweep inspects the still-live native upload and leaves it active.
+        // Second sweep sees zero overdue rows and leaves the live upload active.
         let second = reap_expired_direct_uploads(
             &db,
             500,
@@ -1165,12 +1657,13 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 10,
                 max_pages: 4,
+                ..Default::default()
             },
             None,
         )
         .await
         .unwrap();
-        assert_eq!(second.native_uploads_scanned, 1);
+        assert_eq!(second.native_uploads_scanned, 0);
         assert_eq!(second.native_uploads_reaped, 0);
         assert!(!second.has_more);
         let still_live = db
@@ -1245,6 +1738,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             },
             Some(hook.as_ref()),
         )
@@ -1333,6 +1827,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             })
             .with_hook(hook.clone());
 
@@ -1414,32 +1909,21 @@ mod tests {
             .await
             .unwrap();
 
-        // Budget of 2 rows per sweep (page_size = 1, max_pages = 2) cannot
-        // reach `zzz-expired-05` in a single sweep because 4 live rows precede
-        // it lexicographically. Advancing the cursor across sweeps must still
-        // reach and reap `zzz-expired-05` on sweep 3.
+        // With expiry-order scanning `(expires_at ASC, session_id ASC)` and a
+        // pass horizon, `zzz-expired-05` (`expires_at: 100`) is reaped on the
+        // very first sweep without ever being starved behind `aaa-live-01..04`
+        // (`expires_at: 9_999`).
         let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_config(DirectUploadReapConfig {
             safety_grace_seconds: 60,
             page_size: 1,
             max_pages: 2,
+            ..Default::default()
         });
 
         let sweep1 = reaper.reap(500).await.unwrap();
-        assert_eq!(sweep1.native_uploads_scanned, 2);
-        assert_eq!(sweep1.native_uploads_reaped, 0);
-        assert!(sweep1.has_more);
-
-        let sweep2 = reaper.reap(501).await.unwrap();
-        assert_eq!(sweep2.native_uploads_scanned, 2);
-        assert_eq!(sweep2.native_uploads_reaped, 0);
-        assert!(sweep2.has_more);
-
-        let sweep3 = reaper.reap(502).await.unwrap();
-        // Page 1 scans and reaps `zzz-expired-05`; page 2 wraps around to
-        // `aaa-live-01` cleanly within the same 2-page budget.
-        assert_eq!(sweep3.native_uploads_scanned, 2);
-        assert_eq!(sweep3.native_uploads_reaped, 1);
-        assert!(sweep3.has_more);
+        assert_eq!(sweep1.native_uploads_scanned, 1);
+        assert_eq!(sweep1.native_uploads_reaped, 1);
+        assert!(!sweep1.has_more);
 
         let reaped = db
             .native_direct_upload("deployment", "zzz-expired-05")
@@ -1448,10 +1932,10 @@ mod tests {
             .unwrap();
         assert_eq!(reaped.state, "aborted");
 
-        // Sweep 4 wraps around to the beginning of the table cleanly.
-        let sweep4 = reaper.reap(503).await.unwrap();
-        assert_eq!(sweep4.native_uploads_scanned, 2);
-        assert_eq!(sweep4.native_uploads_reaped, 0);
+        // Subsequent sweep sees zero overdue rows and leaves live uploads alone.
+        let sweep2 = reaper.reap(501).await.unwrap();
+        assert_eq!(sweep2.native_uploads_scanned, 0);
+        assert_eq!(sweep2.native_uploads_reaped, 0);
     }
 
     #[tokio::test]
@@ -1565,6 +2049,7 @@ mod tests {
                 safety_grace_seconds: 60,
                 page_size: 16,
                 max_pages: 4,
+                ..Default::default()
             },
             Some(hook.as_ref()),
         )
@@ -1596,5 +2081,579 @@ mod tests {
             let json: serde_json::Value = serde_json::from_str(&row.state_json).unwrap();
             assert_eq!(json["pending"].as_str(), expected_pending);
         }
+    }
+
+    struct SettlementHook {
+        confirm_abort_digest: Option<String>,
+        settle_native_unknown: AtomicBool,
+        abort_unknown_calls: AtomicU64,
+        native_unknown_calls: AtomicU64,
+    }
+
+    #[async_trait]
+    impl DirectUploadReapHook for SettlementHook {
+        async fn on_expired_direct_session(
+            &self,
+            _session: &ExpiredDirectUploadSession,
+            _now: i64,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn on_expired_native_upload(
+            &self,
+            _upload: &NativeDirectUploadRecord,
+            _now: i64,
+        ) -> Result<()> {
+            Ok(())
+        }
+
+        async fn confirm_abort_unknown_direct_session(
+            &self,
+            _session: &ExpiredDirectUploadSession,
+            _now: i64,
+        ) -> Result<Option<String>> {
+            self.abort_unknown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.confirm_abort_digest.clone())
+        }
+
+        async fn on_blocked_unknown_native_upload(
+            &self,
+            _upload: &NativeDirectUploadRecord,
+            _now: i64,
+        ) -> Result<bool> {
+            self.native_unknown_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(self.settle_native_unknown.load(Ordering::SeqCst))
+        }
+    }
+
+    #[tokio::test]
+    async fn reaper_persists_cursor_across_restarts_and_honors_pass_horizon() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        // Create three native uploads expiring at 100, 150, and 250.
+        // Give the earliest-expiring one a lexicographically LATER session_id
+        // to prove ordering is `(expires_at ASC, session_id ASC)`.
+        for (id, expires_at) in [
+            ("zzz-first-100", 100),
+            ("mmm-second-150", 150),
+            ("aaa-third-250", 250),
+        ] {
+            let row = NativeDirectUploadRecord {
+                session_id: id.into(),
+                deployment_id: "deployment".into(),
+                principal_id: "principal-1".into(),
+                client_operation_id: format!("op-{id}"),
+                oci_upload_id: None,
+                state: "uploading".into(),
+                source_sha256: "a".repeat(64),
+                declared_size: 128,
+                verified_sha256: None,
+                verified_size: None,
+                materialization_placement_id: Some(1),
+                materialization_binding_id: Some(1),
+                state_json: serde_json::json!({
+                    "original": { "expires_at": expires_at, "owner": "Publication" },
+                    "state": "active",
+                    "pending": null
+                })
+                .to_string(),
+                resource_version: 1,
+            };
+            db.create_native_direct_upload(&row).await.unwrap();
+        }
+
+        let cfg = DirectUploadReapConfig {
+            safety_grace_seconds: 50,
+            page_size: 1,
+            max_pages: 1,
+            ..Default::default()
+        };
+        // Sweep 1 at now = 250 (cutoff = 200): horizon freezes at 200.
+        // Should reap `zzz-first-100` (expires_at = 100) and persist cursor!
+        let reaper1 = DirectUploadReaper::new(Arc::clone(&db)).with_config(cfg);
+        let r1 = reaper1.reap(250).await.unwrap();
+        assert_eq!(r1.native_uploads_reaped, 1);
+        assert!(r1.has_more);
+        assert_eq!(
+            db.native_direct_upload("deployment", "zzz-first-100")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "aborted"
+        );
+        let saved = load_durable_reap_cursor(&db).await.unwrap().unwrap();
+        assert_eq!(saved.native_after_expires_at, 100);
+        assert_eq!(saved.native_after_session_id, "zzz-first-100");
+        assert_eq!(saved.native_pass_horizon, Some(200));
+
+        // Simulate process restart: brand-new DirectUploadReaper instance!
+        // Advance now to 400 (cutoff = 350, so aaa-third-250 is now past cutoff),
+        // but the resumed pass horizon is frozen at 200 so it finishes
+        // `mmm-second-150` first and leaves `aaa-third-250` for the next pass.
+        let reaper2 = DirectUploadReaper::new(Arc::clone(&db)).with_config(cfg);
+        let r2 = reaper2.reap(400).await.unwrap();
+        assert_eq!(r2.native_uploads_reaped, 1);
+        assert_eq!(
+            db.native_direct_upload("deployment", "mmm-second-150")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "aborted"
+        );
+        assert_eq!(
+            db.native_direct_upload("deployment", "aaa-third-250")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "uploading"
+        );
+
+        // Next sweep exhausts the old pass horizon (200) and wraps to a fresh
+        // pass with horizon 350, reaping `aaa-third-250`.
+        let r3 = reaper2.reap(400).await.unwrap();
+        assert_eq!(r3.native_uploads_reaped, 1);
+        assert_eq!(
+            db.native_direct_upload("deployment", "aaa-third-250")
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            "aborted"
+        );
+    }
+
+    #[tokio::test]
+    async fn reaper_settles_abort_unknown_and_blocked_unknown_via_hook() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        db.install_write_failure_test_tickets().await.unwrap();
+        let user = db
+            .create_user("unknown-settle@example.test", None)
+            .await
+            .unwrap();
+        let actor_slot = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: WireInteger::new(user as u64),
+            incarnation: db
+                .principal_incarnation(aos_hub_model::domain::Principal::user(user))
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let ticket = db
+            .begin_cache_write_ticket(
+                "abort-unknown-ticket",
+                1,
+                1,
+                1,
+                1,
+                1,
+                "nar/unknown.nar",
+                1_024,
+                "single",
+                Some(1),
+                0,
+                0,
+                100,
+                10,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let credential = |purpose: &str| DirectCredentialRevision {
+            purpose: purpose.into(),
+            credential_id: "profile".into(),
+            generation: WireInteger::new(1),
+            secret_version_ref: "profile:1".into(),
+            credential_fingerprint: "a".repeat(64),
+        };
+        let mut admission = DirectUploadAdmission {
+            session_id: "abort-unknown-session".into(),
+            principal_id: actor_slot.principal_id("deployment").unwrap(),
+            actor_slot,
+            intent: DirectUploadIntent {
+                version: 1,
+                client_operation_id: "7".repeat(64),
+                target: DirectUploadTarget::CacheObject {
+                    cache_id: "cache:00000000000000000000000000000001".into(),
+                    path: "nar/unknown.nar".into(),
+                },
+                expected_sha256: "8".repeat(64),
+                byte_size: WireInteger::new(1_024),
+                part_size: WireInteger::new(8 * 1024 * 1024),
+                dependency_phase: DirectDependencyPhase::Content,
+                transfer_mode: DirectTransferMode::DirectRequired,
+            },
+            logical_fingerprint: String::new(),
+            expires_at: WireInteger::new(100),
+            placements: vec![DirectPlacement {
+                placement_id: WireInteger::new(1),
+                placement_resource_version: WireInteger::new(1),
+                write_spec_version: WireInteger::new(1),
+                binding_id: WireInteger::new(1),
+                binding_resource_version: WireInteger::new(1),
+                binding_write_revision: WireInteger::new(1),
+                final_key: "cache/nar/unknown.nar".into(),
+                staging_prefix: ".aos-direct-upload".into(),
+                private_stage_policy: DirectPrivateStagePolicyRef {
+                    policy_id: "private".into(),
+                    policy_digest: "d".repeat(64),
+                    namespace: "bucket".into(),
+                },
+                protected_profile_digest: "e".repeat(64),
+                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                physical: DirectPhysicalContext::DeploymentR2 {
+                    deployment_id: "deployment".into(),
+                    bucket_namespace: "bucket".into(),
+                },
+                write_credential: credential("write"),
+                read_credential: credential("read"),
+                presign_credential: credential("presign"),
+            }],
+        };
+        admission.logical_fingerprint = admission.fingerprint("deployment").unwrap();
+        let admitted = db
+            .admit_direct_upload(
+                "deployment",
+                &admission,
+                "cache:00000000000000000000000000000001",
+                &DirectSqlOwner::Cache {
+                    cache_id: 1,
+                    ticket_id: ticket.ticket_id.clone(),
+                },
+                10,
+            )
+            .await
+            .unwrap();
+        let abort_req = DirectAbortRequest {
+            session: DirectSessionRef {
+                session_id: admitted.admission.session_id.clone(),
+                logical_fingerprint: admitted.admission.logical_fingerprint.clone(),
+            },
+            operation_id: "6".repeat(64),
+            expected_resource_version: admitted.resource_version,
+        };
+        let aborting = db
+            .retain_direct_abort("deployment", &abort_req, 20)
+            .await
+            .unwrap();
+        db.report_direct_abort_checked(
+            "deployment",
+            &aborting,
+            &aos_hub_db::direct_upload::DirectAbortEvidence {
+                session: abort_req.session.clone(),
+                operation_id: abort_req.operation_id.clone(),
+                outcome: aos_hub_db::direct_upload::DirectAbortOutcome::Unknown,
+                receipt_digest: None,
+            },
+            Vec::new(),
+            30,
+        )
+        .await
+        .unwrap();
+
+        // Also seed a blocked_unknown native direct upload.
+        let blocked_native = NativeDirectUploadRecord {
+            session_id: "native-unknown-bg-01".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-unknown-bg-01".into(),
+            oci_upload_id: None,
+            state: "blocked_unknown".into(),
+            source_sha256: "f".repeat(64),
+            declared_size: 256,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 100, "owner": "Publication" },
+                "state": "blocked_unknown",
+                "pending": "proc-1:create-stage-0",
+                "pending_dispatched_at": 10
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&blocked_native)
+            .await
+            .unwrap();
+
+        // Without hook: abort_unknown stays in abort_unknown and is never reaped.
+        let no_hook =
+            reap_expired_direct_uploads(&db, 500, DirectUploadReapConfig::default(), None)
+                .await
+                .unwrap();
+        assert_eq!(no_hook.abort_unknown_settled, 0);
+        assert_eq!(no_hook.native_unknown_settled, 0);
+
+        // With hook returning confirmed digest & settling native unknown:
+        let hook = Arc::new(SettlementHook {
+            confirm_abort_digest: Some("9".repeat(64)),
+            settle_native_unknown: AtomicBool::new(true),
+            abort_unknown_calls: AtomicU64::new(0),
+            native_unknown_calls: AtomicU64::new(0),
+        });
+        let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_hook(hook.clone());
+        let report = reaper.reap(500).await.unwrap();
+        assert_eq!(report.abort_unknown_settled, 1);
+        assert_eq!(report.native_unknown_settled, 1);
+        assert_eq!(hook.abort_unknown_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(hook.native_unknown_calls.load(Ordering::SeqCst), 1);
+
+        let settled = db
+            .direct_upload_session("deployment", "abort-unknown-session")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(settled.state, DirectSessionState::Aborted);
+        let ticket_after = db
+            .cache_write_ticket(&ticket.ticket_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ticket_after.state, "aborted");
+    }
+
+    #[tokio::test]
+    async fn up18_and_up19_reaper_fences_unknown_create_stage_and_sweeps_terminal_leaks() {
+        struct FenceAndSweepHook {
+            allow_claim: AtomicBool,
+            swept: Mutex<Vec<String>>,
+        }
+
+        #[async_trait]
+        impl DirectUploadReapHook for FenceAndSweepHook {
+            async fn pre_claim_direct_session_allowed(
+                &self,
+                _session: &ExpiredDirectUploadSession,
+                _now: i64,
+            ) -> Result<bool> {
+                Ok(self.allow_claim.load(Ordering::SeqCst))
+            }
+
+            async fn on_expired_direct_session(
+                &self,
+                _session: &ExpiredDirectUploadSession,
+                _now: i64,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn on_expired_native_upload(
+                &self,
+                _upload: &NativeDirectUploadRecord,
+                _now: i64,
+            ) -> Result<()> {
+                Ok(())
+            }
+
+            async fn sweep_staging_leak(
+                &self,
+                leak: &aos_hub_db::db::DirectUploadStagingLeak,
+                _now: i64,
+            ) -> Result<bool> {
+                self.swept
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", leak.session_id, leak.leaked_bytes));
+                Ok(true)
+            }
+        }
+
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        db.install_write_failure_test_tickets().await.unwrap();
+        let user = db
+            .create_user("fence-sweep@example.test", None)
+            .await
+            .unwrap();
+        let actor_slot = DirectActorSlot {
+            kind: DirectActorKind::User,
+            numeric_id: WireInteger::new(u64::try_from(user).unwrap()),
+            incarnation: db
+                .principal_incarnation(aos_hub_model::domain::Principal::user(user))
+                .await
+                .unwrap()
+                .unwrap(),
+        };
+        let ticket = db
+            .begin_cache_write_ticket(
+                "fenced-create-ticket",
+                1,
+                1,
+                1,
+                1,
+                1,
+                "nar/fenced.nar",
+                1_024,
+                "single",
+                Some(1),
+                0,
+                0,
+                100,
+                10,
+                None,
+                None,
+                None,
+                &[],
+            )
+            .await
+            .unwrap();
+        let credential = |purpose: &str| DirectCredentialRevision {
+            purpose: purpose.into(),
+            credential_id: "cred-1".into(),
+            generation: WireInteger::new(1),
+            secret_version_ref: "env:TEST".into(),
+            credential_fingerprint: "a".repeat(64),
+        };
+        let session = "fenced-create-session".to_owned();
+        let mut admission = DirectUploadAdmission {
+            session_id: session.clone(),
+            principal_id: actor_slot.principal_id("deployment").unwrap(),
+            actor_slot,
+            intent: DirectUploadIntent {
+                version: 1,
+                client_operation_id: "7".repeat(64),
+                target: DirectUploadTarget::CacheObject {
+                    cache_id: "cache:00000000000000000000000000000001".into(),
+                    path: "nar/fenced.nar".into(),
+                },
+                expected_sha256: "b".repeat(64),
+                byte_size: WireInteger::new(1024),
+                part_size: WireInteger::new(5 * 1024 * 1024),
+                dependency_phase: DirectDependencyPhase::Content,
+                transfer_mode: DirectTransferMode::DirectRequired,
+            },
+            logical_fingerprint: String::new(),
+            expires_at: WireInteger::new(100),
+            placements: vec![DirectPlacement {
+                placement_id: WireInteger::new(1),
+                placement_resource_version: WireInteger::new(1),
+                write_spec_version: WireInteger::new(1),
+                binding_id: WireInteger::new(1),
+                binding_resource_version: WireInteger::new(1),
+                binding_write_revision: WireInteger::new(1),
+                final_key: "cache/nar/fenced.nar".into(),
+                staging_prefix: ".aos-direct-upload".into(),
+                private_stage_policy: DirectPrivateStagePolicyRef {
+                    policy_id: "private".into(),
+                    policy_digest: "d".repeat(64),
+                    namespace: "bucket".into(),
+                },
+                protected_profile_digest: "e".repeat(64),
+                checksum_algorithm: DirectChecksumAlgorithm::Md5,
+                physical: DirectPhysicalContext::DeploymentR2 {
+                    deployment_id: "deployment".into(),
+                    bucket_namespace: "bucket".into(),
+                },
+                write_credential: credential("write"),
+                read_credential: credential("read"),
+                presign_credential: credential("presign"),
+            }],
+        };
+        admission.logical_fingerprint = admission.fingerprint("deployment").unwrap();
+        db.admit_direct_upload(
+            "deployment",
+            &admission,
+            "cache:00000000000000000000000000000001",
+            &DirectSqlOwner::Cache {
+                cache_id: 1,
+                ticket_id: ticket.ticket_id.clone(),
+            },
+            10,
+        )
+        .await
+        .unwrap();
+
+        // Record a staging leak for a LIVE native session and for an ENDED (absent/terminal) session.
+        let live_native = NativeDirectUploadRecord {
+            session_id: "live-native-leak".into(),
+            deployment_id: "deployment".into(),
+            principal_id: "principal-1".into(),
+            client_operation_id: "op-live-leak".into(),
+            oci_upload_id: None,
+            state: "uploading".into(),
+            source_sha256: "f".repeat(64),
+            declared_size: 4096,
+            verified_sha256: None,
+            verified_size: None,
+            materialization_placement_id: Some(1),
+            materialization_binding_id: Some(1),
+            state_json: serde_json::json!({
+                "original": { "expires_at": 10_000, "owner": "Publication" },
+                "state": "uploading"
+            })
+            .to_string(),
+            resource_version: 1,
+        };
+        db.create_native_direct_upload(&live_native).await.unwrap();
+        db.record_direct_upload_staging_leak(&aos_hub_db::db::DirectUploadStagingLeak {
+            deployment_id: "deployment".into(),
+            session_id: "live-native-leak".into(),
+            runtime_kind: "native".into(),
+            binding_id: 1,
+            placement_id: 1,
+            staging_path: ".aos-direct-upload/native/live/1".into(),
+            staging_upload: Some("up-live".into()),
+            staging_etag: None,
+            leaked_bytes: 4096,
+            recorded_at: 100,
+            safe_sweep_at: 200,
+            reason: "abort_before_unqualified_staging_wait".into(),
+            swept_at: None,
+        })
+        .await
+        .unwrap();
+        db.record_direct_upload_staging_leak(&aos_hub_db::db::DirectUploadStagingLeak {
+            deployment_id: "deployment".into(),
+            session_id: "ended-native-leak".into(),
+            runtime_kind: "native".into(),
+            binding_id: 1,
+            placement_id: 1,
+            staging_path: ".aos-direct-upload/native/ended/1".into(),
+            staging_upload: Some("up-ended".into()),
+            staging_etag: None,
+            leaked_bytes: 8192,
+            recorded_at: 100,
+            safe_sweep_at: 600,
+            reason: "abort_before_unqualified_staging_wait".into(),
+            swept_at: None,
+        })
+        .await
+        .unwrap();
+
+        let hook = Arc::new(FenceAndSweepHook {
+            allow_claim: AtomicBool::new(false),
+            swept: Mutex::new(Vec::new()),
+        });
+        let reaper = DirectUploadReaper::new(Arc::clone(&db)).with_hook(hook.clone());
+
+        // At t=500: unknown create-stage fences claiming (row stays `admitted` / Creating!),
+        // live leak is spared, and ended leak is not yet past safe_sweep_at (600).
+        let report1 = reaper.reap(500).await.unwrap();
+        assert_eq!(report1.direct_sessions_fenced, 1);
+        assert_eq!(report1.direct_sessions_reaped, 0);
+        assert_eq!(report1.staging_leaks_swept, 0);
+        let row = db
+            .direct_upload_session("deployment", &session)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.state, DirectSessionState::Creating);
+        assert!(row.abort_intent.is_none());
+
+        // At t=700 after create-stage resolves: session reaps AND ended leak is swept
+        // while live leak remains spared!
+        hook.allow_claim.store(true, Ordering::SeqCst);
+        let report2 = reaper.reap(700).await.unwrap();
+        assert_eq!(report2.direct_sessions_fenced, 0);
+        assert_eq!(report2.direct_sessions_reaped, 1);
+        assert_eq!(report2.staging_leaks_swept, 1);
+        assert_eq!(*hook.swept.lock().unwrap(), vec!["ended-native-leak:8192"]);
     }
 }

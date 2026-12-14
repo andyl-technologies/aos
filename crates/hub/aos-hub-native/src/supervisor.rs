@@ -53,6 +53,8 @@ pub struct TaskStatus {
 pub struct SupervisorHealth {
     /// `true` when every registered task is running and within its heartbeat bound.
     pub healthy: bool,
+    /// `true` when the periodic schema-lineage monitor detected drift (`LIFE-4`).
+    pub schema_drifted: bool,
     /// Total number of registered background tasks.
     pub total_tasks: usize,
     /// Names of tasks that have stalled or exited unexpectedly.
@@ -104,6 +106,7 @@ pub struct TaskSupervisor {
     token: CancellationToken,
     statuses: Arc<Mutex<BTreeMap<String, TaskStatus>>>,
     handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    schema_drift: Arc<Mutex<Option<String>>>,
 }
 
 impl Default for TaskSupervisor {
@@ -120,13 +123,54 @@ impl TaskSupervisor {
             token: CancellationToken::new(),
             statuses: Arc::new(Mutex::new(BTreeMap::new())),
             handles: Arc::new(Mutex::new(Vec::new())),
+            schema_drift: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// Returns `true` if the periodic schema-lineage drift monitor recorded a
+    /// serving-window violation (`LIFE-4`).
+    #[must_use]
+    pub fn is_schema_drifted(&self) -> bool {
+        self.schema_drift
+            .lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true)
     }
 
     /// Returns the supervisor's shared [`CancellationToken`].
     #[must_use]
     pub fn token(&self) -> CancellationToken {
         self.token.clone()
+    }
+
+    /// Spawns a periodic schema-lineage drift monitor (`LIFE-4`).
+    ///
+    /// Every `interval`, calls [`aos_hub_db::db::Database::require_schema_identity`].
+    /// If the database schema lineage drifts outside this binary's
+    /// `ServingVersionWindow`, records replica-visible drift status, logs a
+    /// fatal error, and cancels the supervisor's [`CancellationToken`] so the
+    /// process fails closed and stops serving.
+    pub fn spawn_schema_drift_check(&self, db: Arc<aos_hub_db::db::Database>, interval: Duration) {
+        let token = self.token.clone();
+        let schema_drift = Arc::clone(&self.schema_drift);
+        self.spawn_periodic("schema-lineage-drift-check", interval, true, move || {
+            let db = Arc::clone(&db);
+            let token = token.clone();
+            let schema_drift = Arc::clone(&schema_drift);
+            async move {
+                if let Err(error) = db.require_schema_identity().await {
+                    let detail = format!("{error:#}");
+                    if let Ok(mut guard) = schema_drift.lock() {
+                        *guard = Some(detail.clone());
+                    }
+                    tracing::error!(
+                        error = %detail,
+                        "fatal: database schema identity drifted outside binary ServingVersionWindow; failing closed"
+                    );
+                    token.cancel();
+                }
+            }
+        });
     }
 
     /// Spawns a periodic background task whose iteration body is invoked on
@@ -162,7 +206,23 @@ impl TaskSupervisor {
                         () = ctx.token().cancelled() => break,
                         _ = ticker.tick() => {
                             ctx.heartbeat();
-                            iteration().await;
+                            // Keep heartbeating while long-running maintenance or
+                            // GC passes execute so /healthz never falsely reports
+                            // 503 during a healthy >5 minute work iteration.
+                            let heartbeat_period = interval.min(Duration::from_secs(60));
+                            let mut keepalive = tokio::time::interval(heartbeat_period);
+                            keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                            // Consume the immediate initial tick.
+                            keepalive.tick().await;
+                            let mut run = std::pin::pin!(iteration());
+                            loop {
+                                tokio::select! {
+                                    () = &mut run => break,
+                                    _ = keepalive.tick() => {
+                                        ctx.heartbeat();
+                                    }
+                                }
+                            }
                             ctx.heartbeat();
                         }
                     }
@@ -243,10 +303,11 @@ impl TaskSupervisor {
                 }
 
                 if let Ok(mut guard) = statuses.lock()
-                    && let Some(entry) = guard.get_mut(&task_name) {
-                        entry.restarts = entry.restarts.saturating_add(1);
-                        entry.last_heartbeat_unix = now_unix_secs();
-                    }
+                    && let Some(entry) = guard.get_mut(&task_name)
+                {
+                    entry.restarts = entry.restarts.saturating_add(1);
+                    entry.last_heartbeat_unix = now_unix_secs();
+                }
 
                 tokio::select! {
                     () = token.cancelled() => break,
@@ -256,9 +317,10 @@ impl TaskSupervisor {
             }
 
             if let Ok(mut guard) = statuses.lock()
-                && let Some(entry) = guard.get_mut(&task_name) {
-                    entry.running = false;
-                }
+                && let Some(entry) = guard.get_mut(&task_name)
+            {
+                entry.running = false;
+            }
         });
 
         if let Ok(mut guard) = self.handles.lock() {
@@ -270,11 +332,13 @@ impl TaskSupervisor {
     /// reported a heartbeat within its allowed stall window.
     #[must_use]
     pub fn health(&self, now_unix: i64) -> SupervisorHealth {
+        let schema_drifted = self.is_schema_drifted();
         let guard = match self.statuses.lock() {
             Ok(guard) => guard,
             Err(_) => {
                 return SupervisorHealth {
                     healthy: false,
+                    schema_drifted,
                     total_tasks: 0,
                     unhealthy_tasks: vec!["supervisor_lock_poisoned".to_string()],
                 };
@@ -294,8 +358,16 @@ impl TaskSupervisor {
                 unhealthy.push(name.clone());
             }
         }
+        if schema_drifted
+            && !unhealthy
+                .iter()
+                .any(|name| name == "schema-lineage-drift-check")
+        {
+            unhealthy.push("schema-lineage-drift-check".to_string());
+        }
         SupervisorHealth {
-            healthy: unhealthy.is_empty(),
+            healthy: !schema_drifted && unhealthy.is_empty(),
+            schema_drifted,
             total_tasks: guard.len(),
             unhealthy_tasks: unhealthy,
         }
@@ -321,7 +393,7 @@ fn record_heartbeat(statuses: &Arc<Mutex<BTreeMap<String, TaskStatus>>>, name: &
     if let Ok(mut guard) = statuses.lock()
         && let Some(entry) = guard.get_mut(name)
     {
-        entry.last_heartbeat_unix = aos_hub_model::clock::now_unix_secs();
+        entry.last_heartbeat_unix = now_unix_secs();
     }
 }
 
@@ -405,6 +477,82 @@ mod tests {
         }
         assert!(runs.load(Ordering::SeqCst) >= 2);
         assert!(supervisor.health(now_unix_secs()).healthy);
+        supervisor.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn schema_drift_check_cancels_supervisor_when_identity_drifts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("hub.sqlite");
+        let db = Arc::new(aos_hub_db::db::Database::open(&db_path).await.unwrap());
+        let supervisor = TaskSupervisor::new();
+        let token = supervisor.token();
+
+        supervisor.spawn_schema_drift_check(Arc::clone(&db), Duration::from_millis(25));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            !token.is_cancelled(),
+            "matching schema identity must stay healthy"
+        );
+
+        // Drift hub_schema_identity outside this binary's ServingVersionWindow.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE hub_schema_identity SET identity = 'aos-hub/canonical-serving/999999'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !token.is_cancelled() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            token.is_cancelled(),
+            "schema drift outside ServingVersionWindow must fail closed"
+        );
+        assert!(
+            supervisor.is_schema_drifted(),
+            "supervisor must expose replica-visible schema drift status"
+        );
+        let drifted_health = supervisor.health(now_unix_secs());
+        assert!(!drifted_health.healthy);
+        assert!(drifted_health.schema_drifted);
+        assert!(
+            drifted_health
+                .unhealthy_tasks
+                .iter()
+                .any(|name| name == "schema-lineage-drift-check")
+        );
+        supervisor.shutdown(Duration::from_secs(2)).await;
+    }
+
+    #[tokio::test]
+    async fn periodic_task_keeps_heartbeating_during_slow_iteration() {
+        let supervisor = TaskSupervisor::new();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let done_rx = Arc::new(tokio::sync::Mutex::new(Some(done_rx)));
+
+        supervisor.spawn_periodic(
+            "slow-gc",
+            Duration::from_millis(20),
+            true,
+            move || {
+                let done_rx = Arc::clone(&done_rx);
+                async move {
+                    if let Some(rx) = done_rx.lock().await.take() {
+                        let _ = rx.await;
+                    }
+                }
+            },
+        );
+
+        // Sleep longer than 2x the periodic interval while the first iteration
+        // is still running; keepalive heartbeats must keep `/healthz` healthy.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(supervisor.health(now_unix_secs()).healthy);
+        let _ = done_tx.send(());
         supervisor.shutdown(Duration::from_secs(2)).await;
     }
 }

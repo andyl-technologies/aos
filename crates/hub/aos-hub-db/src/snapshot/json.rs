@@ -8,9 +8,9 @@
 
 use std::collections::BTreeMap;
 
-use anyhow::{ensure, Result};
-use serde::de::DeserializeOwned;
+use anyhow::{Result, ensure};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value as JsonValue;
 
 use crate::storage_authority::ApproveStorageAuthorityAlias;
@@ -37,7 +37,10 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
             );
             Ok(None)
         }
-        "password_login" | "caches_public" => {
+        "password_login"
+        | "caches_public"
+        | "restore_reconciliation_pending"
+        | "restore_revocation_sync_pending" => {
             ensure!(
                 matches!(value, "on" | "off" | "true" | "false" | "0" | "1"),
                 "snapshot boolean setting is unknown"
@@ -51,12 +54,74 @@ pub(super) fn classify_setting(key: &str, value: &str) -> Result<Option<PrivateD
             );
             Ok(None)
         }
-        "session_lifetime_secs" | "max_upload_bytes" => {
+        "session_lifetime_secs"
+        | "max_upload_bytes"
+        | "deployment_incarnation"
+        | "restore_revocation_floor_at"
+        | "restore_revocation_horizon_at" => {
             let integer = value
                 .parse::<i64>()
                 .map_err(|_| anyhow::anyhow!("snapshot numeric setting is invalid"))?;
             ensure!(
                 integer >= 0 && integer.to_string() == value,
+                "snapshot numeric setting is invalid"
+            );
+            Ok(None)
+        }
+        "minimum_serving_generation" => {
+            let integer = value
+                .parse::<usize>()
+                .map_err(|_| anyhow::anyhow!("snapshot minimum serving generation is invalid"))?;
+            ensure!(
+                integer >= 1 && integer.to_string() == value,
+                "snapshot minimum serving generation is invalid"
+            );
+            Ok(None)
+        }
+        "direct_upload_reap_cursor" => {
+            let _ = parse(value)?;
+            Ok(Some(PrivateDependencyReason::OpaqueJson))
+        }
+        "sealing_key_rotation_state" => {
+            let record: crate::db::SealingKeyRotationRecord = closed(parse(value)?)?;
+            record
+                .validate()
+                .map_err(|_| anyhow::anyhow!("snapshot sealing key rotation record is invalid"))?;
+            Ok(None)
+        }
+        "backup_retention_catalogue" => {
+            let catalogue: crate::db::BackupRetentionCatalogue = closed(parse(value)?)?;
+            catalogue
+                .validate()
+                .map_err(|_| anyhow::anyhow!("snapshot backup retention catalogue is invalid"))?;
+            Ok(None)
+        }
+        "mysql_migration_statement_ledger" => {
+            let ledger: crate::backend::schema_lineage::MysqlMigrationStatementLedger =
+                closed(parse(value)?)?;
+            ledger
+                .validate()
+                .map_err(|_| anyhow::anyhow!("snapshot mysql migration ledger is invalid"))?;
+            Ok(None)
+        }
+        _ if key.starts_with("publication_incarnation:")
+            || key.starts_with("registry_key_roster_floor:") =>
+        {
+            let integer = value
+                .parse::<u64>()
+                .map_err(|_| anyhow::anyhow!("snapshot numeric setting is invalid"))?;
+            ensure!(
+                integer.to_string() == value,
+                "snapshot numeric setting is invalid"
+            );
+            Ok(None)
+        }
+        _ if key.starts_with("write_authority_fenced_generation:") => {
+            let integer = value
+                .parse::<i64>()
+                .map_err(|_| anyhow::anyhow!("snapshot numeric setting is invalid"))?;
+            ensure!(
+                integer > 0 && integer.to_string() == value,
                 "snapshot numeric setting is invalid"
             );
             Ok(None)
@@ -203,8 +268,8 @@ pub(super) fn validate_private(
 
 fn validate_receipt(value: JsonValue, table: &str, column: &str) -> Result<()> {
     use aos_release_format::receipt::{
-        ChannelReceiptV1, PublicationReceiptV1, QualificationReceiptV1, SignedReceiptEnvelopeV1,
-        SIGNED_RECEIPT_V1,
+        ChannelReceiptV1, PublicationReceiptV1, QualificationReceiptV1, SIGNED_RECEIPT_V1,
+        SignedReceiptEnvelopeV1,
     };
     let envelope: SignedReceiptEnvelopeV1 = closed(value)?;
     ensure!(
@@ -433,7 +498,7 @@ pub(super) fn validate_idp_locator(raw: &str) -> Result<()> {
 /// Admits generation-eight evidence without rewriting historical private cells.
 pub(super) fn validate_current_release_receipt(table: &str, text: &str) -> Result<()> {
     use aos_release_format::receipt::{
-        ChannelReceipt, PublicationReceipt, SignedEnvelope, SIGNED_RECEIPT,
+        ChannelReceipt, PublicationReceipt, SIGNED_RECEIPT, SignedEnvelope,
     };
 
     let envelope: SignedEnvelope = closed(parse(text)?)?;

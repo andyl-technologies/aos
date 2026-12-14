@@ -45,6 +45,11 @@ impl RpcService {
         path: &str,
         upload_ticket_id: &str,
     ) -> Result<pb::CacheUploadObservationResponse, RpcError> {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(upload_ticket_id) {
+            return Err(RpcError::FailedPrecondition(
+                "replication write tickets cannot be used by client uploads".into(),
+            ));
+        }
         let now = clock::now_unix_secs();
         let ticket = self
             .db
@@ -111,11 +116,12 @@ impl RpcService {
             .staged_publication_state(&publication.publication_id)
             .await
             .map_err(RpcError::internal)?
-            && matches!(state.as_str(), "discarded" | "superseded") {
-                return Err(RpcError::FailedPrecondition(
-                    "staged release inventory is retired".into(),
-                ));
-            }
+            && matches!(state.as_str(), "discarded" | "superseded")
+        {
+            return Err(RpcError::FailedPrecondition(
+                "staged release inventory is retired".into(),
+            ));
+        }
         if object.object_kind == "immutable" && publication.state != "preparing" {
             return Err(RpcError::FailedPrecondition(
                 "immutable upload phase is closed".into(),
@@ -129,11 +135,12 @@ impl RpcService {
             .staged_publication_state(&publication.publication_id)
             .await
             .map_err(RpcError::internal)?
-            && state != "releasing" {
-                return Err(RpcError::FailedPrecondition(
-                    "staged release pointers require explicit finalization".into(),
-                ));
-            }
+            && state != "releasing"
+        {
+            return Err(RpcError::FailedPrecondition(
+                "staged release pointers require explicit finalization".into(),
+            ));
+        }
         if !self
             .db
             .registry_publication_class_is_complete(&publication.publication_id, "immutable")
@@ -144,22 +151,27 @@ impl RpcService {
                 "all immutable objects must verify before pointer upload".into(),
             ));
         }
+        let now = clock::now_unix_secs();
+        let lease_token = self
+            .publication_lease_token(&publication.publication_id)
+            .await?;
         self.lease
-            .acquire(
-                registry.id,
-                &publication.publication_id,
-                clock::now_unix_secs(),
-            )
+            .acquire(registry.id, &lease_token, now)
             .await
             .map_err(RpcError::publish_lease)?;
+        let db_lease_token = self
+            .lease
+            .is_database_backed()
+            .then_some(lease_token.as_str());
         if publication.state == "preparing" {
             let advanced = self
                 .db
-                .advance_registry_publication(
+                .advance_registry_publication_fenced(
                     &publication.publication_id,
                     "preparing",
                     "writing_pointers",
-                    clock::now_unix_secs(),
+                    now,
+                    db_lease_token,
                 )
                 .await
                 .map_err(RpcError::internal)?;
@@ -291,6 +303,23 @@ impl RpcService {
                 "publication multipart upload is not abortable".into(),
             ));
         }
+        let create_window_secs = CACHE_MULTIPART_CREATE_LEASE_SECS
+            .saturating_add(aos_hub_db::db::CACHE_GC_CLOCK_SKEW_SECS);
+        if self
+            .db
+            .registry_publication_multipart_creating_in_flight(
+                &upload.upload_id,
+                clock::now_unix_secs(),
+                create_window_secs,
+            )
+            .await
+            .map_err(RpcError::internal)?
+        {
+            return Err(RpcError::FailedPrecondition(
+                "publication multipart backend creation is still in flight; retry abort after signed-create expiry"
+                    .into(),
+            ));
+        }
 
         let backends = self
             .db
@@ -373,6 +402,103 @@ impl RpcService {
                                 .await
                                 .map_err(RpcError::internal)?;
                             completed_placements.insert(backend.placement_id);
+                        }
+                        Some(observed) if object.object_kind == "mutable_pointer" => {
+                            // CACHE-40: settle mutable-pointer PossiblyCompleted
+                            // aborts via read-back + pointer version-fence
+                            // verification instead of refusing forever.
+                            let now = clock::now_unix_secs();
+                            let matches_target = observed.size == object.expected_size
+                                && crate::cache_scan::sha256_hash_matches(
+                                    &object.expected_hash,
+                                    &observed.sha256,
+                                );
+                            let publication = self
+                                .db
+                                .registry_publication(&upload.publication_id)
+                                .await
+                                .map_err(RpcError::internal)?
+                                .ok_or_else(|| RpcError::not_found("registry publication"))?;
+                            let parent_pointer = if let Some(parent_id) =
+                                publication.parent_publication_id.as_deref()
+                            {
+                                self.db
+                                    .registry_publication_upload_objects(parent_id)
+                                    .await
+                                    .map_err(RpcError::internal)?
+                                    .into_iter()
+                                    .find(|entry| {
+                                        entry.object_kind == "mutable_pointer"
+                                            && entry.object_key == object.object_key
+                                    })
+                            } else {
+                                None
+                            };
+                            let matches_parent = parent_pointer.as_ref().is_some_and(|parent| {
+                                observed.size == parent.expected_size
+                                    && crate::cache_scan::sha256_hash_matches(
+                                        &parent.expected_hash,
+                                        &observed.sha256,
+                                    )
+                            });
+                            let matches_prior_catalog = if parent_pointer.is_none() {
+                                self.db
+                                    .surface_object(object.surface_object_id)
+                                    .await
+                                    .map_err(RpcError::internal)?
+                                    .is_some_and(|surface_obj| {
+                                        surface_obj.size == Some(observed.size)
+                                            && surface_obj.content_hash.as_deref().is_some_and(
+                                                |prior_hash| {
+                                                    crate::cache_scan::sha256_hash_matches(
+                                                        prior_hash,
+                                                        &observed.sha256,
+                                                    )
+                                                },
+                                            )
+                                    })
+                            } else {
+                                false
+                            };
+                            if matches_target {
+                                let db_lease_token = self
+                                    .lease
+                                    .is_database_backed()
+                                    .then_some(upload.publication_id.as_str());
+                                self.db
+                                    .verify_registry_publication_pointer_fence(
+                                        &upload.publication_id,
+                                        registry.id,
+                                        db_lease_token,
+                                        now,
+                                    )
+                                    .await
+                                    .map_err(|error| {
+                                        RpcError::FailedPrecondition(format!("{error:#}"))
+                                    })?;
+                                self.db
+                                    .record_registry_publication_object_presence(
+                                        &upload.publication_id,
+                                        object.surface_object_id,
+                                        backend.placement_id,
+                                        &object.expected_hash,
+                                        observed.size,
+                                        observed.strong_etag.as_deref(),
+                                        now,
+                                    )
+                                    .await
+                                    .map_err(RpcError::internal)?;
+                                completed_placements.insert(backend.placement_id);
+                            } else if matches_parent || matches_prior_catalog {
+                                // Prior pointer head remains intact on this
+                                // placement: the racing completion did not land,
+                                // so this placement settles cleanly as aborted.
+                            } else {
+                                return Err(RpcError::FailedPrecondition(
+                                    "multipart abort observed an unexpected object at target key"
+                                        .into(),
+                                ));
+                            }
                         }
                         Some(_) => {
                             return Err(RpcError::FailedPrecondition(
@@ -593,6 +719,11 @@ impl RpcService {
         )>,
         SurfaceWriteOutcome,
     > {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(ticket_id) {
+            return Err(SurfaceWriteOutcome::NotWritable(
+                "replication write tickets cannot accept client uploads",
+            ));
+        }
         let Some(raw) = self
             .db
             .cache_write_ticket(ticket_id)
@@ -754,15 +885,27 @@ impl RpcService {
                         aos_hub_model::storage::MultipartAbortOutcome::Aborted
                         | aos_hub_model::storage::MultipartAbortOutcome::Absent,
                     ) => {
-                        let _ = self
+                        if self
                             .db
-                            .abort_cache_write_ticket(
+                            .confirm_cache_multipart_abort(
                                 &current.ticket_id,
                                 current.resource_version,
                                 "failed",
                                 attach_now,
                             )
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            let _ = self
+                                .db
+                                .abort_cache_write_ticket(
+                                    &current.ticket_id,
+                                    current.resource_version,
+                                    "failed",
+                                    attach_now,
+                                )
+                                .await;
+                        }
                     }
                     Ok(aos_hub_model::storage::MultipartAbortOutcome::PossiblyCompleted)
                     | Err(_) => {
@@ -785,6 +928,11 @@ impl RpcService {
         &self,
         upload_id: &str,
     ) -> Result<(aos_hub_db::db::BinaryCache, String), RpcError> {
+        if aos_hub_db::db::is_replication_cache_write_ticket_id(upload_id) {
+            return Err(RpcError::FailedPrecondition(
+                "replication write tickets cannot be used by client uploads".into(),
+            ));
+        }
         let ticket = self
             .db
             .cache_write_ticket(upload_id)

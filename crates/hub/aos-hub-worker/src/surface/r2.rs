@@ -7,27 +7,40 @@ use async_trait::async_trait;
 use sha2::{Digest as _, Sha256};
 use worker::{Bucket, Env};
 
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::{BindingWriteRevisionRecord, Database, SurfacePlacementRecord};
 use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
+#[cfg(feature = "worker-only")]
 use aos_hub_model::secret_version::SecretVersionResolver;
-use aos_hub_model::storage::{FrozenSurfaceAccess, MultipartAbortOutcome, PartTag};
+#[cfg(feature = "worker-only")]
+use aos_hub_model::storage::FrozenSurfaceAccess;
+use aos_hub_model::storage::{MultipartAbortOutcome, PartTag};
+#[cfg(feature = "worker-only")]
+use aos_hub_service::fetch::SurfaceProvider;
 use aos_hub_service::fetch::{
     StreamedRead, SurfaceFetch, SurfaceInventoryChunk, SurfaceInventoryHead, SurfaceListPage,
-    SurfaceListedEvidence, SurfaceObjectEvidence, SurfaceProvider,
+    SurfaceListedEvidence, SurfaceObjectEvidence,
 };
+#[cfg(feature = "worker-only")]
 use aos_hub_service::s3surface::S3Surface;
+#[cfg(feature = "worker-only")]
 use aos_hub_service::storage_credential::{
     DatabaseStorageCredentialResolver, StorageCredentialResolver,
 };
-use aos_hub_service::surface_write::{SurfaceWrite, SurfaceWriteProvider};
+#[cfg(feature = "worker-only")]
+use aos_hub_service::surface_write::SurfaceWriteProvider;
+use aos_hub_service::surface_write::SurfaceWrite;
 
+#[cfg(feature = "worker-only")]
 use crate::consoleports::WorkerEgressClient;
+#[cfg(feature = "worker-only")]
 use crate::frozen_surface_access::{
     binding as frozen_access_binding, delete_credential as frozen_delete_credential,
 };
 use crate::keymap;
 use crate::r2_adapter::{R2BucketAdapter, R2Contract, R2HeadObject, R2ListObject, R2ListPage};
 
+#[cfg(feature = "worker-only")]
 use super::s3::{S3SurfaceFetch, S3Write, placement_s3_delete_surface, placement_s3_surface};
 
 #[derive(Clone)]
@@ -52,7 +65,76 @@ pub(super) fn r2_object_version(object: &wasm_bindgen::JsValue, key: &str) -> Re
 #[async_trait(?Send)]
 impl R2BucketAdapter for WorkerR2BucketAdapter {
     async fn put(&self, key: &str, bytes: &[u8]) -> Result<()> {
-        use js_sys::{Function, Promise, Reflect, Uint8Array};
+        self.put_with_metadata(key, bytes, &[]).await
+    }
+
+    async fn put_conditional(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        use aos_hub_service::surface_write::{
+            ConditionalWriteOutcome, ConditionalWritePrecondition,
+        };
+        use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
+        use wasm_bindgen::{JsCast, JsValue};
+        use wasm_bindgen_futures::JsFuture;
+
+        let bucket = &self.bucket;
+        let put: Function = Reflect::get(bucket, &JsValue::from_str("put"))
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: method: {e:?}"))?
+            .dyn_into()
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: not a function: {e:?}"))?;
+        let bytes = Uint8Array::from(bytes);
+        let options = Object::new();
+        let only_if = Object::new();
+        match precondition {
+            ConditionalWritePrecondition::IfAbsent => {
+                Reflect::set(
+                    &only_if,
+                    &JsValue::from_str("etagDoesNotMatch"),
+                    &JsValue::from_str("*"),
+                )
+                .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: onlyIf: {e:?}"))?;
+            }
+            ConditionalWritePrecondition::IfMatch(etag) => {
+                let normalized = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
+                // R2's `R2Conditional.etagMatches` accepts the unquoted entity tag
+                // (or quoted ETag); strip surrounding double quotes to match R2's
+                // `R2Object.etag` representation consistently.
+                let bare = normalized.trim_matches('"');
+                Reflect::set(
+                    &only_if,
+                    &JsValue::from_str("etagMatches"),
+                    &JsValue::from_str(bare),
+                )
+                .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: onlyIf: {e:?}"))?;
+            }
+        }
+        Reflect::set(&options, &JsValue::from_str("onlyIf"), &only_if)
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: options.onlyIf: {e:?}"))?;
+        let promise: Promise = put
+            .call3(bucket, &JsValue::from_str(key), bytes.as_ref(), &options)
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: call: {e:?}"))?
+            .dyn_into()
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: not a promise: {e:?}"))?;
+        let written = JsFuture::from(promise)
+            .await
+            .map_err(|e| anyhow::anyhow!("R2 conditional put {key}: {e:?}"))?;
+        if written.is_null() || written.is_undefined() {
+            return Ok(ConditionalWriteOutcome::PreconditionFailed);
+        }
+        Ok(ConditionalWriteOutcome::Written)
+    }
+
+    async fn put_with_metadata(
+        &self,
+        key: &str,
+        bytes: &[u8],
+        custom_metadata: &[(&str, &str)],
+    ) -> Result<()> {
+        use js_sys::{Function, Object, Promise, Reflect, Uint8Array};
         use wasm_bindgen::{JsCast, JsValue};
         use wasm_bindgen_futures::JsFuture;
         let bucket = &self.bucket;
@@ -61,11 +143,22 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
             .dyn_into()
             .map_err(|e| anyhow::anyhow!("R2 put {key}: not a function: {e:?}"))?;
         let bytes = Uint8Array::from(bytes);
-        let promise: Promise = put
-            .call2(bucket, &JsValue::from_str(key), bytes.as_ref())
-            .map_err(|e| anyhow::anyhow!("R2 put {key}: call: {e:?}"))?
-            .dyn_into()
-            .map_err(|e| anyhow::anyhow!("R2 put {key}: not a promise: {e:?}"))?;
+        let promise: Promise = if custom_metadata.is_empty() {
+            put.call2(bucket, &JsValue::from_str(key), bytes.as_ref())
+        } else {
+            let options = Object::new();
+            let metadata = Object::new();
+            for (k, v) in custom_metadata {
+                Reflect::set(&metadata, &JsValue::from_str(k), &JsValue::from_str(v))
+                    .map_err(|e| anyhow::anyhow!("R2 put {key}: customMetadata.{k}: {e:?}"))?;
+            }
+            Reflect::set(&options, &JsValue::from_str("customMetadata"), &metadata)
+                .map_err(|e| anyhow::anyhow!("R2 put {key}: customMetadata: {e:?}"))?;
+            put.call3(bucket, &JsValue::from_str(key), bytes.as_ref(), &options)
+        }
+        .map_err(|e| anyhow::anyhow!("R2 put {key}: call: {e:?}"))?
+        .dyn_into()
+        .map_err(|e| anyhow::anyhow!("R2 put {key}: not a promise: {e:?}"))?;
         JsFuture::from(promise)
             .await
             .map_err(|e| anyhow::anyhow!("R2 put {key}: {e:?}"))?;
@@ -204,10 +297,25 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
             .map_err(|e| anyhow::anyhow!("R2 head {key}: etag: {e:?}"))?
             .as_string()
             .context("R2 HEAD object has no string etag")?;
+        let guard_attempt = js_sys::Reflect::get(&object, &JsValue::from_str("customMetadata"))
+            .ok()
+            .filter(|meta| !meta.is_null() && !meta.is_undefined())
+            .and_then(|meta| {
+                js_sys::Reflect::get(
+                    &meta,
+                    &JsValue::from_str(crate::r2_adapter::GUARD_ATTEMPT_METADATA_KEY),
+                )
+                .ok()
+            })
+            .and_then(|value| value.as_string())
+            .and_then(|raw| raw.parse::<u64>().ok())
+            .filter(|&attempt| attempt > 0);
         Ok(Some(R2HeadObject {
             size: size as u64,
             etag,
             version: r2_object_version(&object, key)?,
+            guard_attempt,
+            guard_incarnation: None,
         }))
     }
 
@@ -234,18 +342,40 @@ impl R2BucketAdapter for WorkerR2BucketAdapter {
     }
 
     async fn create_multipart(&self, key: &str) -> Result<String> {
+        self.create_multipart_with_metadata(key, &[]).await
+    }
+
+    async fn create_multipart_with_metadata(
+        &self,
+        key: &str,
+        custom_metadata: &[(&str, &str)],
+    ) -> Result<String> {
+        use js_sys::{Object, Reflect};
         use wasm_bindgen::JsValue;
         use wasm_bindgen_futures::JsFuture;
         let bucket = &self.bucket;
-        let promise = js_promise(
-            js_method(bucket, "createMultipartUpload")?.call1(bucket, &JsValue::from_str(key)),
-            key,
-            "createMultipartUpload",
-        )?;
+        let call = if custom_metadata.is_empty() {
+            js_method(bucket, "createMultipartUpload")?.call1(bucket, &JsValue::from_str(key))
+        } else {
+            let options = Object::new();
+            let metadata = Object::new();
+            for (k, v) in custom_metadata {
+                Reflect::set(&metadata, &JsValue::from_str(k), &JsValue::from_str(v))
+                    .map_err(|e| anyhow::anyhow!("R2 create {key}: customMetadata.{k}: {e:?}"))?;
+            }
+            Reflect::set(&options, &JsValue::from_str("customMetadata"), &metadata)
+                .map_err(|e| anyhow::anyhow!("R2 create {key}: customMetadata: {e:?}"))?;
+            js_method(bucket, "createMultipartUpload")?.call2(
+                bucket,
+                &JsValue::from_str(key),
+                &options,
+            )
+        };
+        let promise = js_promise(call, key, "createMultipartUpload")?;
         let upload = JsFuture::from(promise)
             .await
             .map_err(|e| anyhow::anyhow!("R2 create {key}: {e:?}"))?;
-        js_sys::Reflect::get(&upload, &JsValue::from_str("uploadId"))
+        Reflect::get(&upload, &JsValue::from_str("uploadId"))
             .ok()
             .and_then(|v| v.as_string())
             .context("R2 multipart create returned no upload id")
@@ -532,24 +662,6 @@ pub(super) async fn r2_get_range(
     offset: u64,
     length: u64,
 ) -> Result<Option<wasm_bindgen::JsValue>> {
-    r2_get_range_observed(
-        bucket,
-        key,
-        offset,
-        length,
-        #[cfg(feature = "do-e2e")]
-        None,
-    )
-    .await
-}
-
-async fn r2_get_range_observed(
-    bucket: &wasm_bindgen::JsValue,
-    key: &str,
-    offset: u64,
-    length: u64,
-    #[cfg(feature = "do-e2e")] trace: Option<&crate::managed_gc_sdk_observer::RequestTrace>,
-) -> Result<Option<wasm_bindgen::JsValue>> {
     use js_sys::{Function, Object, Promise, Reflect};
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -583,8 +695,6 @@ async fn r2_get_range_observed(
         .map_err(|e| anyhow::anyhow!("R2 get {key}: get is not a function: {e:?}"))?;
     let mut attempt = 0u32;
     loop {
-        #[cfg(feature = "do-e2e")]
-        let observation = trace.and_then(|trace| trace.call_range(offset, length));
         let promise: Promise = get_fn
             .call2(bucket, &JsValue::from_str(key), &options)
             .map_err(|e| anyhow::anyhow!("R2 get {key}: ranged call: {e:?}"))?
@@ -593,8 +703,6 @@ async fn r2_get_range_observed(
                 anyhow::anyhow!("R2 get {key}: ranged get did not return a promise: {e:?}")
             })?;
         let result = JsFuture::from(promise).await;
-        #[cfg(feature = "do-e2e")]
-        crate::managed_gc_sdk_observer::record_js_result(observation, &result);
         match result {
             Ok(v) if v.is_null() || v.is_undefined() => return Ok(None),
             Ok(v) => return Ok(Some(v)),
@@ -643,6 +751,7 @@ pub(super) fn r2_body_stream(
 /// registry's prefix — proxying to the external origin via signed URLs when the
 /// binding is external ([`S3SurfaceFetch`]), else reading the hub R2 bucket
 /// ([`R2SurfaceFetch`]).
+#[cfg(feature = "worker-only")]
 pub struct R2SurfaceProvider {
     bucket: Bucket,
     db: Arc<Database>,
@@ -650,6 +759,7 @@ pub struct R2SurfaceProvider {
     egress: Arc<WorkerEgressClient>,
 }
 
+#[cfg(feature = "worker-only")]
 impl R2SurfaceProvider {
     /// Wrap a bound R2 bucket (`env.bucket(binding)`) as a surface provider,
     /// with the HubDb [`Database`] and [`SecretVersionResolver`] used to resolve external
@@ -674,6 +784,7 @@ impl R2SurfaceProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl SurfaceProvider for R2SurfaceProvider {
     async fn placement_fetcher(
@@ -689,8 +800,6 @@ impl SurfaceProvider for R2SurfaceProvider {
             }));
         }
         Ok(Box::new(R2SurfaceFetch {
-            #[cfg(feature = "do-e2e")]
-            sdk_trace: None,
             bucket: self.bucket.clone(),
             contract: R2Contract::new(WorkerR2BucketAdapter {
                 bucket: self.bucket.as_ref().clone(),
@@ -732,8 +841,6 @@ impl SurfaceProvider for R2SurfaceProvider {
 
 /// A [`SurfaceFetch`] reading one registry's prefix from an R2 bucket.
 pub(super) struct R2SurfaceFetch {
-    #[cfg(feature = "do-e2e")]
-    pub(super) sdk_trace: Option<crate::managed_gc_sdk_observer::RequestTrace>,
     pub(super) bucket: Bucket,
     pub(super) contract: R2Contract<WorkerR2BucketAdapter>,
     pub(super) prefix: String,
@@ -750,8 +857,6 @@ pub(crate) async fn hybrid_delivery_read(
     range: Option<(u64, u64)>,
 ) -> Result<StreamedRead> {
     let fetcher = R2SurfaceFetch {
-        #[cfg(feature = "do-e2e")]
-        sdk_trace: None,
         contract: R2Contract::new(WorkerR2BucketAdapter {
             bucket: bucket.as_ref().clone(),
         }),
@@ -798,6 +903,20 @@ pub(crate) async fn hybrid_r2_put(bucket: Bucket, object_key: &str, bytes: &[u8]
         bucket: bucket.as_ref().clone(),
     });
     contract.put(object_key, bytes).await
+}
+
+/// Writes an object stamped with the guard's monotonic `x-aos-guard-attempt`
+/// metadata so unknown-outcome read-back can disambiguate identical-byte writes.
+pub(crate) async fn hybrid_r2_put_with_attempt(
+    bucket: Bucket,
+    object_key: &str,
+    bytes: &[u8],
+    attempt: u64,
+) -> Result<()> {
+    let contract = R2Contract::new(WorkerR2BucketAdapter {
+        bucket: bucket.as_ref().clone(),
+    });
+    contract.put_with_attempt(object_key, bytes, attempt).await
 }
 
 /// Stages an object body before the guard makes the multipart object visible.
@@ -920,15 +1039,7 @@ impl R2SurfaceFetch {
                             "R2 range length for {key} overflows u64"
                         ))
                     })?;
-                r2_get_range_observed(
-                    self.bucket.as_ref(),
-                    &key,
-                    start,
-                    length,
-                    #[cfg(feature = "do-e2e")]
-                    self.sdk_trace.as_ref(),
-                )
-                .await?
+                r2_get_range(self.bucket.as_ref(), &key, start, length).await?
             }
             None => r2_get(self.bucket.as_ref(), &key).await?,
             Some(_) => r2_get(self.bucket.as_ref(), &key).await?,
@@ -1252,6 +1363,7 @@ impl SurfaceFetch for R2SurfaceFetch {
 /// large NAR never buffers). A presigned URL signs only the `Host` header, so a
 /// `Range` request header may be added freely on the streaming path.
 
+#[cfg(feature = "worker-only")]
 pub struct R2SurfaceWriteProvider {
     bucket: Bucket,
     db: Arc<Database>,
@@ -1260,6 +1372,7 @@ pub struct R2SurfaceWriteProvider {
     guard_env: Option<Env>,
 }
 
+#[cfg(feature = "worker-only")]
 impl R2SurfaceWriteProvider {
     /// Wrap a bound R2 bucket (`env.bucket(binding)`) as a surface write
     /// provider, with the HubDb [`Database`] and [`SecretVersionResolver`] used to resolve
@@ -1294,6 +1407,7 @@ impl R2SurfaceWriteProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl SurfaceWriteProvider for R2SurfaceWriteProvider {
     async fn placement_writer(
@@ -1405,6 +1519,7 @@ impl SurfaceWriteProvider for R2SurfaceWriteProvider {
     }
 }
 
+#[cfg(feature = "worker-only")]
 impl R2SurfaceWriteProvider {
     /// Returns the bound deployment bucket as a fenced deleter when the
     /// placement's binding is the Worker's own `deployment_r2` binding.
@@ -1482,6 +1597,25 @@ impl SurfaceWrite for R2Write {
         self.contract.put(&key, bytes).await
     }
 
+    fn supports_conditional_write(&self) -> bool {
+        self.guard_env.is_none()
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        let key = keymap::r2_key(&self.prefix, path);
+        if self.guard_env.is_some() {
+            anyhow::bail!("hybrid guarded R2 path does not expose direct conditional writes");
+        }
+        self.contract
+            .put_conditional(&key, bytes, precondition)
+            .await
+    }
+
     async fn delete(&self, path: &str) -> Result<()> {
         let key = if aos_hub_db::storage_work::admitted_direct_staging_path(path) {
             path.to_owned()
@@ -1544,6 +1678,7 @@ impl SurfaceWrite for R2Write {
                 expected_size: size,
                 expected_hash: expected.content_hash.clone(),
                 expected_provider_version: Some(version.to_owned()),
+                expected_incarnation: expected.expected_incarnation,
             };
             let outcome = crate::hybrid_object::delete_if_matches(env, &key, &claim).await?;
             return match outcome {

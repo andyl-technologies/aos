@@ -8,10 +8,14 @@
 //! into a single report, and asserts both zero mismatches and exact
 //! replayed/skipped counts so vectors cannot be silently dropped.
 //!
-//! # Covered suites (144 replayed, 23 explicitly accounted skips)
+//! # Covered suites (170 replayed, 34 explicitly accounted skips)
 //!
 //! - `semver.json` (13/13) — [`CanonicalSemver`]
 //! - `retention-requirement.json` (14/14) — [`RetentionSemverRequirement`]
+//! - `retention-document.json` (10/10) — [`RetentionSelectorDocument`],
+//!   [`RetentionSelectorDocument::canonicalize`],
+//!   [`RetentionSelectorDocument::to_canonical_json`], and
+//!   [`validate_canonical_retention_selector_json`]
 //! - `http-headers.json` (14/14) — `delivery_http` header classification,
 //!   [`EntityTag`], [`EntityTagCondition`], [`HttpTimestamp`], [`ConnectionOptions`]
 //! - `http-range.json` (14/14) — [`SingleByteRange`]
@@ -22,22 +26,36 @@
 //! - `iam-scope.json` (10/10) — `domain::iam` canonical scope parsing and checks
 //! - `iam-ceiling.json` (10/10) — `domain::iam` membership-management ceiling
 //!   ([`grants_cover_rank`] and [`grants_cover_role`])
+//! - `iam-mint.json` (10/10) — `domain::iam` credential-minting bounds
+//!   ([`AuthorizationContext::try_new`] and [`allow`])
 //! - `retention-select.json` (9/14; 5 skipped) — [`select_recent_releases`];
 //!   skips the 5 service-layer multi-term selector cases (`"selector"` present)
 //! - `route-match.json` (10/14; 4 skipped) — `delivery` path parsing, longest-prefix
 //!   matching, capability classification (`op == "match"`), and hash-partition
 //!   selection (`op == "partition"`); skips 4 access/authorize cases
-//! - `webhook.json` (1/15; 14 skipped) — [`backoff_secs`] (`"backoff-schedule"`);
-//!   skips 14 delivery state-machine, posting-window, and replay-verification cases
+//! - `oci-path.json` (1/14; 13 skipped) — [`classify_capability`] for registry
+//!   image paths; skips 13 OCI Distribution grammar, method-action, and route
+//!   admission cases owned by `aos-hub-service::oci`
+//! - `webhook.json` (3/15; 12 skipped) — [`backoff_secs`] (`"backoff-schedule"`),
+//!   [`encode_delivery_numeric`], [`sign_delivery_numeric_bytes`], and
+//!   [`verify_delivery_numeric_bytes`] (`"signature-replay"`,
+//!   `"signed-bytes-cover-identity-timestamp-body"`); skips 12 delivery
+//!   state-machine and posting-window cases
 //! - `endpoint-origin.json` (19/19) — [`EndpointOrigin`] parsing, realm admission,
 //!   request validation, and identity digest verification
+//! - `key-rotation.json` (3/3) — [`JwtKeys`] zero-downtime dual-key rotation
 
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::fs;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use aos_hub_model::auth::jwt::{AUTHORIZATION_CLAIMS_VERSION, BearerProvenance, Claims};
+use aos_hub_model::auth::jwt::{
+    AUTHORIZATION_CLAIMS_VERSION, BearerProvenance, Claims, JwtKeys,
+};
+use aos_hub_model::domain::Principal;
+use aos_hub_model::identity::TokenAuth;
 use aos_hub_model::delivery::{
     DeliveryCapability, DeliverySurfaceKind, HashRange, RouteAdvertisementBasePath,
     RouteAdvertisementPath, RouteCandidate, RouteMatchError, RoutePathError, classify_capability,
@@ -64,16 +82,21 @@ use aos_hub_model::endpoint::{
     EndpointPosture, EndpointRealm, TlsEndpointIdentity,
 };
 use aos_hub_model::retention::{
-    CanonicalGitObjectId, CanonicalSemver, ComparatorOperator, GitObjectIdAlgorithm,
-    RecentReleaseError, RetentionRequirementError, RetentionSemverRequirement, VerifiedRelease,
-    select_recent_releases,
+    CanonicalGitObjectId, CanonicalSemver, ChannelTargetDocument, ComparatorOperator,
+    GitObjectIdAlgorithm, RecentReleaseError, RecentReleasesDocument, RetentionRequirementError,
+    RetentionSelectorDocument, RetentionSelectorError, RetentionSemverRequirement,
+    SemverSelectorDocument, VerifiedRelease, select_recent_releases,
+    validate_canonical_retention_selector_json,
 };
-use aos_hub_model::webhook::backoff_secs;
+use aos_hub_model::webhook::{
+    backoff_secs, encode_delivery_numeric, sign_body, sign_delivery_numeric_bytes,
+    verify_delivery_numeric_bytes,
+};
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-const EXPECTED_TOTAL_REPLAYED: usize = 144;
-const EXPECTED_TOTAL_SKIPPED: usize = 23;
+const EXPECTED_TOTAL_REPLAYED: usize = 170;
+const EXPECTED_TOTAL_SKIPPED: usize = 34;
 
 #[derive(Default)]
 struct SuiteCounts {
@@ -150,6 +173,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     );
     totals.accumulate(retention_req);
 
+    let retention_doc = replay_retention_document(&root, &mut failures);
+    assert_eq!(
+        (retention_doc.replayed, retention_doc.skipped),
+        (10, 0),
+        "retention-document.json"
+    );
+    totals.accumulate(retention_doc);
+
     let http_headers = replay_http_headers(&root, &mut failures);
     assert_eq!(
         (http_headers.replayed, http_headers.skipped),
@@ -198,6 +229,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     );
     totals.accumulate(iam_ceiling);
 
+    let iam_mint = replay_iam_mint(&root, &mut failures);
+    assert_eq!(
+        (iam_mint.replayed, iam_mint.skipped),
+        (10, 0),
+        "iam-mint.json"
+    );
+    totals.accumulate(iam_mint);
+
     let retention_select = replay_retention_select(&root, &mut failures);
     assert_eq!(
         (retention_select.replayed, retention_select.skipped),
@@ -214,8 +253,16 @@ fn replays_all_hub_model_formal_conformance_vectors() {
     );
     totals.accumulate(route_match);
 
+    let oci_path = replay_oci_path(&root, &mut failures);
+    assert_eq!(
+        (oci_path.replayed, oci_path.skipped),
+        (1, 13),
+        "oci-path.json"
+    );
+    totals.accumulate(oci_path);
+
     let webhook = replay_webhook(&root, &mut failures);
-    assert_eq!((webhook.replayed, webhook.skipped), (1, 14), "webhook.json");
+    assert_eq!((webhook.replayed, webhook.skipped), (3, 12), "webhook.json");
     totals.accumulate(webhook);
 
     let endpoint_origin = replay_endpoint_origin(&root, &mut failures);
@@ -225,6 +272,14 @@ fn replays_all_hub_model_formal_conformance_vectors() {
         "endpoint-origin.json"
     );
     totals.accumulate(endpoint_origin);
+
+    let key_rotation = replay_key_rotation(&root, &mut failures);
+    assert_eq!(
+        (key_rotation.replayed, key_rotation.skipped),
+        (3, 0),
+        "key-rotation.json"
+    );
+    totals.accumulate(key_rotation);
 
     assert!(
         failures.is_empty(),
@@ -1493,6 +1548,7 @@ fn replay_route_match_case(input: &Value, surface: DeliverySurfaceKind) -> Value
         Ok(None) => json!({ "route": null }),
         Ok(Some(matched)) => {
             let capability = match classify_capability(surface, matched.relative_path) {
+                DeliveryCapability::Oci => "oci",
                 DeliveryCapability::Git => "git",
                 DeliveryCapability::NixCache => "nix_cache",
                 DeliveryCapability::Web => "web",
@@ -1537,32 +1593,91 @@ fn replay_webhook(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
         let input = &case["input"];
         let expected = &case["expected"];
 
-        if name != "backoff-schedule" {
-            // Delivery state-machine transitions and posting-window admission
-            // bounds belong to the worker/service runtime. The two signature
-            // vectors (`signature-replay` and
-            // `signed-bytes-cover-identity-timestamp-body`) are skipped
-            // because `aos_hub_model::webhook::sign_body` currently signs body
-            // bytes only (`CTL-16`).
-            counts.skipped += 1;
+        if name == "backoff-schedule" {
+            counts.replayed += 1;
+            let actual_schedule: Vec<i64> = input["backoff"]
+                .as_array()
+                .expect("backoff attempts")
+                .iter()
+                .map(|attempt| backoff_secs(attempt.as_i64().expect("attempt count")))
+                .collect();
+            let actual = json!(actual_schedule);
+            record_comparison(
+                failures,
+                "webhook",
+                name,
+                &expected["backoff_secs"],
+                &actual,
+            );
             continue;
         }
 
-        counts.replayed += 1;
-        let actual_schedule: Vec<i64> = input["backoff"]
-            .as_array()
-            .expect("backoff attempts")
-            .iter()
-            .map(|attempt| backoff_secs(attempt.as_i64().expect("attempt count")))
-            .collect();
-        let actual = json!(actual_schedule);
-        record_comparison(
-            failures,
-            "webhook",
-            name,
-            &expected["backoff_secs"],
-            &actual,
-        );
+        if name == "signature-replay" || name == "signed-bytes-cover-identity-timestamp-body" {
+            counts.replayed += 1;
+            let actual_verify: Vec<Value> = input["verify"]
+                .as_array()
+                .expect("verify array")
+                .iter()
+                .map(|item| {
+                    let secret = item["secret"].as_str().expect("secret");
+                    let tolerance = item["tolerance"].as_u64().expect("tolerance");
+                    let now = item["now"].as_u64().expect("now");
+                    let cap_id = item["captured"]["deliveryId"]
+                        .as_u64()
+                        .expect("captured id");
+                    let cap_ts = item["captured"]["timestamp"].as_u64().expect("captured ts");
+                    let cap_body = item["captured"]["body"].as_str().expect("captured body");
+                    let pres_id = item["presented"]["deliveryId"]
+                        .as_u64()
+                        .expect("presented id");
+                    let pres_ts = item["presented"]["timestamp"]
+                        .as_u64()
+                        .expect("presented ts");
+                    let pres_body = item["presented"]["body"].as_str().expect("presented body");
+
+                    let captured_bytes =
+                        encode_delivery_numeric(cap_id, cap_ts, cap_body.as_bytes());
+                    let presented_bytes =
+                        encode_delivery_numeric(pres_id, pres_ts, pres_body.as_bytes());
+                    let captured_tag = sign_delivery_numeric_bytes(
+                        secret.as_bytes(),
+                        cap_id,
+                        cap_ts,
+                        cap_body.as_bytes(),
+                    );
+                    let timestamped = verify_delivery_numeric_bytes(
+                        secret.as_bytes(),
+                        pres_id,
+                        pres_ts,
+                        pres_body.as_bytes(),
+                        &captured_tag,
+                        now,
+                        tolerance,
+                    );
+                    let body_only = sign_body(secret, cap_body.as_bytes())
+                        == sign_body(secret, pres_body.as_bytes());
+                    json!({
+                        "body_only": body_only,
+                        "body_only_signed_bytes": hex::encode(pres_body.as_bytes()),
+                        "captured_signed_bytes": hex::encode(captured_bytes),
+                        "signed_bytes": hex::encode(presented_bytes),
+                        "timestamped": timestamped,
+                    })
+                })
+                .collect();
+            record_comparison(
+                failures,
+                "webhook",
+                name,
+                &expected["verify"],
+                &json!(actual_verify),
+            );
+            continue;
+        }
+
+        // Delivery state-machine transitions and posting-window admission
+        // bounds belong to the worker/service runtime.
+        counts.skipped += 1;
     }
 
     counts
@@ -1756,4 +1871,369 @@ fn endpoint_origin_error_str(error: &EndpointOriginError) -> &'static str {
         EndpointOriginError::SniMismatch => "sni_mismatch",
         EndpointOriginError::IpSanMismatch => "ip_san_mismatch",
     }
+}
+
+// ---------------------------------------------------------------------------
+// 12. retention-document.json
+// ---------------------------------------------------------------------------
+
+fn replay_retention_document(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "retention-document.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let original = parse_retention_selector_doc(&input["selector"]);
+        let mut canonical = original.clone();
+        let actual = match canonical.canonicalize() {
+            Ok(()) => {
+                let canonical_json = canonical
+                    .to_canonical_json()
+                    .expect("valid canonical retention selector json");
+                let validated = validate_canonical_retention_selector_json(&canonical_json)
+                    .expect("canonicalized retention selector must pass DB-boundary validation");
+                assert_eq!(
+                    validated, canonical,
+                    "retention-document/{name}: round-tripped canonical selector must match"
+                );
+                json!({
+                    "canonical": canonical == original,
+                    "canonical_json": canonical_json,
+                    "document": retention_selector_doc_json(&canonical),
+                })
+            }
+            Err(RetentionSelectorError::InvalidRequirement(_)) => {
+                json!({ "error": "invalid_requirement" })
+            }
+            Err(other) => json!({ "error": format!("{other:?}") }),
+        };
+
+        record_comparison(failures, "retention-document", name, expected, &actual);
+    }
+
+    counts
+}
+
+fn parse_retention_selector_doc(value: &Value) -> RetentionSelectorDocument {
+    let channel_targets = value.get("channel_targets").and_then(|entry| {
+        if entry.is_null() {
+            return None;
+        }
+        let all = entry.get("all").and_then(Value::as_bool).unwrap_or(false);
+        let names = entry
+            .get("names")
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .map(|item| item.as_str().expect("channel name str").to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(ChannelTargetDocument { all, names })
+    });
+
+    let recent_releases = value.get("recent_releases").and_then(|entry| {
+        if entry.is_null() {
+            return None;
+        }
+        let count = u32::try_from(entry["count"].as_u64().expect("recent count"))
+            .expect("u32 recent count");
+        let include_prereleases = entry
+            .get("include_prereleases")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(RecentReleasesDocument {
+            count,
+            include_prereleases,
+        })
+    });
+
+    let release_tags = value
+        .get("release_tags")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| item.as_str().expect("release tag str").to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let semver = value.get("semver").and_then(|entry| {
+        if entry.is_null() {
+            return None;
+        }
+        let include_prereleases = entry
+            .get("include_prereleases")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let requirement = entry["requirement"]
+            .as_str()
+            .expect("semver requirement str")
+            .to_string();
+        Some(SemverSelectorDocument {
+            include_prereleases,
+            requirement,
+        })
+    });
+
+    RetentionSelectorDocument {
+        all_releases: value
+            .get("all_releases")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        channel_targets,
+        current_catalog: value
+            .get("current_catalog")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        recent_releases,
+        release_tags,
+        semver,
+    }
+}
+
+fn retention_selector_doc_json(doc: &RetentionSelectorDocument) -> Value {
+    let channel_targets = doc.channel_targets.as_ref().map(|channels| {
+        json!({
+            "all": channels.all,
+            "names": channels.names,
+        })
+    });
+    let recent_releases = doc.recent_releases.as_ref().map(|recent| {
+        json!({
+            "count": recent.count,
+            "include_prereleases": recent.include_prereleases,
+        })
+    });
+    let semver = doc.semver.as_ref().map(|spec| {
+        json!({
+            "include_prereleases": spec.include_prereleases,
+            "requirement": spec.requirement,
+        })
+    });
+
+    json!({
+        "all_releases": doc.all_releases,
+        "channel_targets": channel_targets,
+        "current_catalog": doc.current_catalog,
+        "recent_releases": recent_releases,
+        "release_tags": doc.release_tags,
+        "semver": semver,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// 13. iam-mint.json
+// ---------------------------------------------------------------------------
+
+fn replay_iam_mint(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "iam-mint.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let actual = match parse_iam_context(input) {
+            None => json!({ "context": "malformed" }),
+            Some(ctx) => {
+                let minter = parse_iam_grants(&input["minter"]);
+                let owner = parse_iam_grants(&input["owner"]);
+                let perms = parse_permissions_vec(&input["perms"]);
+
+                let controls = match input["whom"].as_str().expect("whom") {
+                    "self" => allow(&minter, Permission::TokensSelf, &ctx),
+                    "serviceAccount" => allow(&minter, Permission::TokensManage, &ctx),
+                    "otherUser" => false,
+                    other => panic!("unexpected iam-mint whom: {other}"),
+                };
+
+                let beyond_minter: Vec<&str> = perms
+                    .iter()
+                    .copied()
+                    .filter(|perm| !allow(&minter, *perm, &ctx))
+                    .map(Permission::as_str)
+                    .collect();
+                let beyond_owner: Vec<&str> = perms
+                    .iter()
+                    .copied()
+                    .filter(|perm| !allow(&owner, *perm, &ctx))
+                    .map(Permission::as_str)
+                    .collect();
+
+                let may_mint = controls && beyond_minter.is_empty() && beyond_owner.is_empty();
+                let owner_only_rule = controls && beyond_owner.is_empty();
+
+                json!({
+                    "beyondMinter": beyond_minter,
+                    "beyondOwner": beyond_owner,
+                    "context": "ok",
+                    "controls": controls,
+                    "mayMint": may_mint,
+                    "ownerOnlyRule": owner_only_rule,
+                })
+            }
+        };
+
+        record_comparison(failures, "iam-mint", name, expected, &actual);
+    }
+
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// 14. oci-path.json
+// ---------------------------------------------------------------------------
+
+fn replay_oci_path(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "oci-path.json");
+    let mut counts = SuiteCounts::default();
+
+    for case in &vectors {
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // `aos_hub_model::delivery::classify_capability` now classifies `/v2`
+        // paths as `DeliveryCapability::Oci`, while the full `oci-path.json`
+        // cases also assert OCI Distribution path grammar (`parse_oci_path`),
+        // route OCI admission, and method-to-action mapping owned by
+        // `aos-hub-service::oci`.
+        if expected.get("class").and_then(Value::as_str) == Some("oci") {
+            counts.skipped += 1;
+            continue;
+        }
+
+        counts.replayed += 1;
+        let surface = match input
+            .get("surface")
+            .and_then(Value::as_str)
+            .unwrap_or("registry")
+        {
+            "registry" => DeliverySurfaceKind::Registry,
+            "binary_cache" => DeliverySurfaceKind::BinaryCache,
+            other => panic!("unexpected oci-path surface: {other}"),
+        };
+        let path = input["path"].as_str().expect("oci-path path");
+        let class = match classify_capability(surface, path) {
+            DeliveryCapability::Oci => "oci",
+            DeliveryCapability::Git => "git",
+            DeliveryCapability::NixCache => "nix_cache",
+            DeliveryCapability::Web => "web",
+        };
+        let actual = json!({ "class": class });
+        record_comparison(failures, "oci-path", name, expected, &actual);
+    }
+
+    counts
+}
+
+// ---------------------------------------------------------------------------
+// 15. key-rotation.json — JwtKeys dual-key rotation conformance
+// ---------------------------------------------------------------------------
+
+fn derive_test_secret(label: &str) -> Vec<u8> {
+    format!("aos-hub-formal-key-rotation-secret-{label:0<32}").into_bytes()
+}
+
+fn replay_key_rotation(root: &Path, failures: &mut Vec<String>) -> SuiteCounts {
+    let vectors = load_vectors(root, "key-rotation.json");
+    let mut counts = SuiteCounts::default();
+    let sample_auth = TokenAuth {
+        token_id: "tok-key-rotation".to_string(),
+        owner: Principal::user(7),
+        owner_incarnation: None,
+        browser_session_id_hash: None,
+        scope: Scope::parse("instance"),
+        permissions: vec![Permission::Read],
+        expires_at: None,
+    };
+
+    for case in &vectors {
+        counts.replayed += 1;
+        let name = case["name"].as_str().expect("case name");
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        let mut active = input["initial"].as_str().expect("initial key").to_string();
+        let mut previous: Option<String> = None;
+        let mut retired: Vec<String> = Vec::new();
+        let mut retired_set: BTreeSet<String> = BTreeSet::new();
+
+        let build_keys = |active: &str, previous: &Option<String>| -> JwtKeys {
+            let mut keys = JwtKeys::from_secret(&derive_test_secret(active));
+            if let Some(prev) = previous {
+                keys = keys.with_previous_secret(&derive_test_secret(prev));
+            }
+            keys
+        };
+
+        let mut step_outputs = Vec::new();
+        for step in input["steps"].as_array().expect("steps array") {
+            let op = step["op"].as_str().expect("step op");
+            let output = match op {
+                "rotate" => {
+                    let next = step["next"].as_str().expect("next key").to_string();
+                    if previous.is_some() {
+                        json!({ "accepted": false, "reason": "overlapInProgress" })
+                    } else if next == active || retired_set.contains(&next) {
+                        json!({ "accepted": false, "reason": "keyReused" })
+                    } else {
+                        previous = Some(active.clone());
+                        active = next;
+                        json!({ "accepted": true })
+                    }
+                }
+                "retire" => {
+                    if let Some(prev) = previous.take() {
+                        retired_set.insert(prev.clone());
+                        retired.push(prev);
+                        json!({ "accepted": true })
+                    } else {
+                        json!({ "accepted": false, "reason": "noPreviousKey" })
+                    }
+                }
+                "sign" => {
+                    let keys = build_keys(&active, &previous);
+                    let minted = keys.mint(&sample_auth, 300).expect("mint jwt with active key");
+                    // Confirm the token minted by `keys` verifies under `active` alone.
+                    let active_only = JwtKeys::from_secret(&derive_test_secret(&active));
+                    assert!(
+                        active_only.verify(&minted).is_ok(),
+                        "key-rotation/{name}: JwtKeys::mint did not sign with active key {active}"
+                    );
+                    json!({ "signer": active })
+                }
+                "verify" => {
+                    let signer = step["signer"].as_str().expect("signer");
+                    let signer_keys = JwtKeys::from_secret(&derive_test_secret(signer));
+                    let token = signer_keys
+                        .mint(&sample_auth, 300)
+                        .expect("mint jwt with candidate signer");
+                    let verifier = build_keys(&active, &previous);
+                    json!({ "verified": verifier.verify(&token).is_ok() })
+                }
+                other => panic!("unexpected key-rotation op: {other}"),
+            };
+            step_outputs.push(output);
+        }
+
+        let actual = json!({
+            "steps": step_outputs,
+            "active": active,
+            "previous": previous,
+            "retired": retired,
+        });
+        record_comparison(failures, "key-rotation", name, expected, &actual);
+    }
+
+    counts
 }

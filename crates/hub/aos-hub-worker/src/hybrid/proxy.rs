@@ -7,7 +7,7 @@
 
 use aos_hub_db::hybrid_ingress::{
     HYBRID_DELIVERY_HEADER, HYBRID_INGRESS_HEADER, HYBRID_NATIVE_DURATION_HEADER,
-    HYBRID_UPLOAD_PHASE_HEADER, HybridDeliveryTarget, HybridIngressAssertion, HybridIngressKey,
+    HYBRID_UPLOAD_PHASE_HEADER, HybridDeliveryTarget, HybridIngressAssertion,
 };
 use futures_util::StreamExt as _;
 use sha2::{Digest as _, Sha256};
@@ -26,8 +26,12 @@ const MAX_CONTROL_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 ///
 /// Returns an error for invalid deployment configuration or a failed origin
 /// request. Unauthorized or oversized requests receive an HTTP response.
-pub async fn proxy(request: Request, env: &Env) -> Result<Response> {
-    proxy_with_upload_phase(request, env, None).await
+pub async fn proxy(request: Request, env: &Env, context: &worker::Context) -> Result<Response> {
+    crate::hybrid_front::proxy(request, env, Some(context), None).await
+}
+
+pub(super) async fn proxy_control(request: Request, env: &Env) -> Result<Response> {
+    crate::hybrid_front::proxy(request, env, None, None).await
 }
 
 pub(crate) async fn proxy_upload_phase(
@@ -49,12 +53,13 @@ pub(super) async fn proxy_with_upload_phase(
     env: &Env,
     upload_phase: Option<&str>,
 ) -> Result<Response> {
-    crate::hybrid_front::proxy(request, env, upload_phase).await
+    crate::hybrid_front::proxy(request, env, None, upload_phase).await
 }
 
 pub(crate) async fn proxy_origin(
     mut request: Request,
     env: &Env,
+    context: Option<&worker::Context>,
     upload_phase: Option<&str>,
 ) -> Result<Response> {
     let request_started_ms = js_sys::Date::now();
@@ -116,21 +121,28 @@ pub(crate) async fn proxy_origin(
         .map(|(_, authority)| authority)
         .ok_or_else(|| worker::Error::RustError("public authority is missing".into()))?;
     let deployment_id = env.var("HUB_DEPLOYMENT_ID")?.to_string();
-    let primary_ingress = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
-    let previous_ingress = env
-        .secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY")
-        .ok()
-        .map(|secret| secret.to_string())
-        .filter(|value| !value.is_empty());
-    let key = HybridIngressKey::from_primary_and_optional_previous(
-        primary_ingress.as_bytes(),
-        previous_ingress.as_deref().map(str::as_bytes),
-    )
-    .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    let deployment_incarnation = match env.var("HUB_DEPLOYMENT_INCARNATION") {
+        Ok(raw) => {
+            let trimmed = raw.to_string();
+            let trimmed = trimmed.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.parse::<u64>().map_err(|_| {
+                    worker::Error::RustError(
+                        "HUB_DEPLOYMENT_INCARNATION must be a non-negative integer".into(),
+                    )
+                })?)
+            }
+        }
+        Err(_) => None,
+    };
+    let key = super::load_hybrid_ingress_key(env)?;
     let now = aos_hub_model::clock::now_unix_secs();
     let assertion = HybridIngressAssertion {
         version: 1,
         deployment_id,
+        deployment_incarnation,
         issued_at: now,
         expires_at: now.saturating_add(30),
         request_id: uuid::Uuid::new_v4().to_string(),
@@ -174,7 +186,29 @@ pub(crate) async fn proxy_origin(
     }
     let upstream = Request::new_with_init(&target, &init)?;
     let origin_started_ms = js_sys::Date::now();
-    let response = Fetch::Request(upstream).send().await?;
+    let timeout = super::origin_fetch_timeout(env);
+    let controller = worker::web_sys::AbortController::new()
+        .map_err(|_| worker::Error::RustError("hybrid origin AbortController unavailable".into()))?;
+    let signal = worker::AbortSignal::from(controller.signal());
+    let fetch_req = Fetch::Request(upstream);
+    let response = {
+        let fetch = std::pin::pin!(fetch_req.send_with_signal(&signal));
+        let timer = std::pin::pin!(worker::Delay::from(timeout));
+        match futures_util::future::select(fetch, timer).await {
+            futures_util::future::Either::Left((result, _)) => result?,
+            futures_util::future::Either::Right(((), _)) => {
+                controller.abort();
+                worker::console_error!(
+                    "hybrid_origin_fetch_timeout id={} method={} phase={:?} timeout_secs={}",
+                    assertion.request_id,
+                    assertion.method,
+                    upload_phase,
+                    timeout.as_secs(),
+                );
+                return Response::error("hybrid origin timed out", 504);
+            }
+        }
+    };
     let origin_elapsed_ms = (js_sys::Date::now() - origin_started_ms).max(0.0) as u64;
     let headers = response.headers().clone();
     let native_elapsed_ms = headers
@@ -194,29 +228,6 @@ pub(crate) async fn proxy_origin(
     }
     headers.delete("x-aos-hybrid-origin")?;
     let status = response.status_code();
-    if let Some(compact) =
-        headers.get(aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER)?
-    {
-        if status != 200 || headers.has(HYBRID_DELIVERY_HEADER)? {
-            worker::console_error!("hybrid_origin_response_rejected reason=live_delivery_shape");
-            return Response::error("invalid live delivery response", 502);
-        }
-        if requested_range.is_some() {
-            return Response::error("fresh upstream range delivery is unsupported", 501);
-        }
-        return match crate::mirror_live::deliver(
-            env,
-            &key,
-            &compact,
-            &assertion,
-            request.inner().signal(),
-        )
-        .await
-        {
-            Ok(response) => Ok(response),
-            Err(_) => Response::error("fresh upstream delivery is unavailable", 503),
-        };
-    }
     if let Some(compact) = headers.get(HYBRID_DELIVERY_HEADER)? {
         if status != 200 || !matches!(request.method(), worker::Method::Get | worker::Method::Head)
         {
@@ -256,6 +267,7 @@ pub(crate) async fn proxy_origin(
         );
         return deliver_storage(
             env,
+            context,
             request.method(),
             requested_range.as_deref(),
             target,
@@ -313,6 +325,7 @@ pub(crate) async fn proxy_origin(
 
 async fn deliver_storage(
     env: &Env,
+    context: Option<&worker::Context>,
     method: worker::Method,
     range_header: Option<&str>,
     target: HybridDeliveryTarget,
@@ -427,7 +440,7 @@ async fn deliver_storage(
     let mut response = Response::from_bytes(bytes)?
         .with_status(status)
         .with_headers(headers);
-    crate::hybrid_front::store_response(&key, &mut response).await?;
+    crate::hybrid_front::store_response(&key, &mut response, context).await?;
     Ok(response)
 }
 

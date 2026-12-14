@@ -47,6 +47,7 @@ pub(super) async fn run_cron(
     state: Option<&State>,
     env: &Env,
     parent: &aos_hub_service::jobs::JobEnvelope,
+    parent_claim_token: Option<&str>,
 ) -> Result<()> {
     let now = now_for_worker();
     let db = Arc::new(aos_hub_db::db::Database::attach(job_backend(state, env)));
@@ -136,12 +137,18 @@ pub(super) async fn run_cron(
         })
         .collect::<anyhow::Result<Vec<_>>>()
         .map_err(|error| worker::Error::RustError(format!("build maintenance jobs: {error:#}")))?;
-    crate::workerqueue::WorkerQueue::from_env(env)?
-        .enqueue_envelopes(&envelopes)
-        .await
-        .map_err(|error| {
+    let queue = crate::workerqueue::WorkerQueue::from_env_with_db(env, Arc::clone(&db))?;
+    match parent_claim_token {
+        Some(claim_token) => queue
+            .enqueue_envelopes_under_claim(&parent.operation_id, claim_token, &envelopes)
+            .await
+            .map_err(|error| {
+                worker::Error::RustError(format!("enqueue maintenance jobs under claim: {error:#}"))
+            })?,
+        None => queue.enqueue_envelopes(&envelopes).await.map_err(|error| {
             worker::Error::RustError(format!("enqueue maintenance jobs: {error:#}"))
-        })?;
+        })?,
+    }
     worker::console_log!(
         "maintenance dispatch enqueued {} bounded jobs",
         envelopes.len()
@@ -198,8 +205,26 @@ async fn deliver_webhook(
         })?;
         return Ok(());
     }
+    let now_secs = now_for_worker();
+    // Enforce the per-item claim-expiry posting guard (`CTL-15`:
+    // `now + postTimeout + margin <= claim_expires_at`) before starting the POST.
+    let required_budget = crate::consoleports::WEBHOOK_POST_TIMEOUT_SECS.saturating_add(10);
+    if now_secs < 0
+        || delivery.claim_expires_at <= 0
+        || (now_secs as u64).saturating_add(required_budget) > delivery.claim_expires_at as u64
+    {
+        return Ok(());
+    }
+    let timestamp = u64::try_from(now_secs).unwrap_or(0);
+    let timestamp_header = timestamp.to_string();
     let signature =
         aos_hub_model::webhook::sign_body_bytes(secret.expose_bytes(), delivery.payload.as_bytes());
+    let signature_v1 = aos_hub_model::webhook::sign_delivery_bytes(
+        secret.expose_bytes(),
+        &delivery.delivery_id,
+        timestamp,
+        delivery.payload.as_bytes(),
+    );
     drop(secret);
     let egress = match worker_egress(env) {
         Ok(egress) => egress,
@@ -215,6 +240,8 @@ async fn deliver_webhook(
             &delivery.event,
             &signature,
             &delivery.delivery_id,
+            &timestamp_header,
+            &signature_v1,
         )
         .await
     {
@@ -271,6 +298,32 @@ pub(super) fn now_for_worker() -> i64 {
     aos_hub_model::clock::now_unix_secs()
 }
 
+/// Records a manual `/_internal/job` envelope in `worker_job_executions`
+/// before calling [`run_job_envelope`] so even direct administrative job
+/// triggers obey the `RUN-8` record-first contract.
+pub(super) async fn record_job_envelope(
+    envelope: &aos_hub_service::jobs::JobEnvelope,
+    state: Option<&State>,
+    env: &Env,
+) -> Result<()> {
+    envelope
+        .validate()
+        .map_err(|error| worker::Error::RustError(format!("invalid envelope: {error:#}")))?;
+    let payload_digest = envelope
+        .payload_digest()
+        .map_err(|error| worker::Error::RustError(format!("job payload digest: {error:#}")))?;
+    let db = aos_hub_db::db::Database::attach(job_backend(state, env));
+    db.record_worker_job(
+        &envelope.operation_id,
+        envelope.kind(),
+        &payload_digest,
+        now_for_worker(),
+    )
+    .await
+    .map_err(|error| worker::Error::RustError(format!("record job: {error:#}")))?;
+    Ok(())
+}
+
 /// Claims, executes, and durably completes one versioned queue operation.
 pub(super) async fn run_job_envelope(
     envelope: &aos_hub_service::jobs::JobEnvelope,
@@ -320,6 +373,25 @@ pub(super) async fn run_job_envelope(
                 envelope.operation_id
             )));
         }
+        WorkerJobClaim::NotRecorded => {
+            worker::console_error!(
+                "job operation={} kind={} refused: no durable worker_job_executions row",
+                envelope.operation_id,
+                envelope.kind()
+            );
+            return Err(worker::Error::RustError(format!(
+                "job operation {} was delivered without a durable record",
+                envelope.operation_id
+            )));
+        }
+        WorkerJobClaim::Exhausted => {
+            worker::console_error!(
+                "job operation={} kind={} lapsed after max claims",
+                envelope.operation_id,
+                envelope.kind()
+            );
+            return Ok(());
+        }
     };
     worker::console_log!(
         "job operation={} kind={} attempt={} started",
@@ -328,7 +400,13 @@ pub(super) async fn run_job_envelope(
         attempt
     );
 
-    match run_job(envelope, state, env).await {
+    let fence = WorkerJobEffectFence {
+        db: &db,
+        operation_id: &envelope.operation_id,
+        claim_token: &claim_token,
+    };
+
+    match run_job(envelope, &fence, state, env).await {
         Ok(()) => db
             .complete_worker_job(&envelope.operation_id, &claim_token, now_for_worker())
             .await
@@ -353,12 +431,42 @@ pub(super) async fn run_job_envelope(
     }
 }
 
+/// Durable lease fence verified and renewed before each Worker queue job side
+/// effect (`RUN-8`, `RUN-16`).
+struct WorkerJobEffectFence<'a> {
+    db: &'a aos_hub_db::db::Database,
+    operation_id: &'a str,
+    claim_token: &'a str,
+}
+
+impl WorkerJobEffectFence<'_> {
+    async fn assert_live(&self, stage: &str) -> Result<()> {
+        let alive = self
+            .db
+            .renew_worker_job_claim(self.operation_id, self.claim_token, now_for_worker(), 900)
+            .await
+            .map_err(|error| {
+                worker::Error::RustError(format!(
+                    "verify worker job claim before {stage}: {error:#}"
+                ))
+            })?;
+        if !alive {
+            return Err(worker::Error::RustError(format!(
+                "job operation {} lost its claim lease or was fenced before {stage}",
+                self.operation_id
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Runs one deferred [`Job`](aos_hub_service::jobs::Job) in its caller's isolate.
 ///
 /// Queue callers use the remote SQL backend; the retained internal endpoint
 /// uses colocated SQL for compatibility and runtime tests.
-pub(super) async fn run_job(
+async fn run_job(
     envelope: &aos_hub_service::jobs::JobEnvelope,
+    fence: &WorkerJobEffectFence<'_>,
     state: Option<&State>,
     env: &Env,
 ) -> Result<()> {
@@ -371,14 +479,17 @@ pub(super) async fn run_job(
         );
         return Ok(());
     }
+    fence.assert_live("job_dispatch").await?;
     let make = || job_backend(state, env);
     match &envelope.job {
-        Job::DispatchMaintenance => run_cron(state, env, envelope).await?,
+        Job::DispatchMaintenance => run_cron(state, env, envelope, Some(fence.claim_token)).await?,
         Job::RunTopologyProbes => {
             // Registry deletion and due full-mirror syncs do not depend on
             // domain-probe configuration, so a probe failure must not stall them.
             let probes = run_domain_probes(make(), env).await;
-            run_registry_deletions(make(), env, envelope).await?;
+            fence.assert_live("registry_deletions").await?;
+            run_registry_deletions(make(), env, envelope, fence).await?;
+            fence.assert_live("mirror_syncs").await?;
             run_due_mirror_syncs(make(), env).await;
             probes?;
         }
@@ -407,11 +518,13 @@ pub(super) async fn run_job(
             )
             .with_guard_env(env.clone());
             let now = now_for_worker();
+            fence.assert_live("reap_cache_tombstones").await?;
             aos_hub_service::cache_scan::reap_due_cache_tombstones(&db, now)
                 .await
                 .map_err(|error| {
                     worker::Error::RustError(format!("job recover cache tombstones: {error:#}"))
                 })?;
+            fence.assert_live("recover_expired_cache_writes").await?;
             aos_hub_service::cache_scan::recover_expired_cache_writes(
                 &db,
                 &provider,
@@ -496,14 +609,21 @@ pub(super) async fn run_job(
                 )
                 .with_guard_env(env.clone()),
             );
-            aos_hub_service::oci_gc_controller::OciGcDeletionController::new(db, surfaces, writes)
-                .run_due(
-                    &format!("worker:{}", envelope.operation_id),
-                    now_for_worker(),
-                    25,
-                )
-                .await
-                .map_err(|error| worker::Error::RustError(format!("job OCI GC: {error:#}")))?;
+            let report = crate::maintenance::run_oci_gc_and_repair(
+                db,
+                surfaces,
+                writes,
+                &envelope.operation_id,
+                now_for_worker(),
+                25,
+            )
+            .await;
+            if !report.errors.is_empty() {
+                return Err(worker::Error::RustError(format!(
+                    "job OCI GC: {}",
+                    report.errors.join("; ")
+                )));
+            }
         }
         Job::InventoryOciProviders => {
             let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
@@ -516,21 +636,17 @@ pub(super) async fn run_job(
             })?;
             let egress = worker_egress(env)?;
             let db = Arc::new(aos_hub_db::db::Database::attach(make()));
-            let legacy = crate::surface::R2SurfaceProvider::new(
-                bucket,
-                Arc::clone(&db),
-                secret_versions,
-                egress,
-            );
             let surfaces: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
-                Arc::new(crate::oci_inventory_surface::InventorySurfaceProvider::new(
-                    env.clone(),
+                Arc::new(crate::surface::R2SurfaceProvider::new(
+                    bucket,
                     Arc::clone(&db),
-                    legacy,
+                    secret_versions,
+                    egress,
                 ));
             let stats =
                 aos_hub_service::oci_inventory_controller::OciProviderInventoryController::new(
-                    db, surfaces,
+                    Arc::clone(&db),
+                    surfaces,
                 )
                 .run_due_bounded(
                     "worker-oci-inventory",
@@ -559,8 +675,15 @@ pub(super) async fn run_job(
                     ))
                 })?
             {
-                crate::workerqueue::WorkerQueue::from_env(env)?
-                    .enqueue_envelopes(&[next])
+                fence
+                    .assert_live("enqueue_oci_inventory_continuation")
+                    .await?;
+                crate::workerqueue::WorkerQueue::from_env_with_db(env, Arc::clone(&db))?
+                    .enqueue_envelopes_under_claim(
+                        &envelope.operation_id,
+                        fence.claim_token,
+                        &[next],
+                    )
                     .await
                     .map_err(|error| {
                         worker::Error::RustError(format!(
@@ -704,7 +827,7 @@ pub(super) async fn run_job(
                         }
                     };
                     let result = reindexer
-                        .index(&registry)
+                        .index_with_build_owner(&registry, Some((&build_id, &owner_token)))
                         .await
                         .and_then(crate::completed_index_outcome);
                     if let Err(error) = result {
@@ -741,6 +864,7 @@ pub(super) async fn run_job(
                                 "job reindex {registry_id} generation status disappeared"
                             ))
                         })?;
+                    fence.assert_live("complete_registry_index_build").await?;
                     db.complete_registry_index_build(
                         *registry_id,
                         &build_id,
@@ -757,6 +881,7 @@ pub(super) async fn run_job(
                             "job reindex {registry_id} generation completion: {error:#}"
                         ))
                     })?;
+                    fence.assert_live("post_reindex_cache_purge").await?;
                     rebuild_worker_directory(db.as_ref(), env).await?;
                     purge_registry_browse_cache(env, &registry.slug).await?;
                 }
@@ -783,8 +908,15 @@ pub(super) async fn run_job(
                 secret_versions,
                 egress,
             );
-            crate::cache_rescan::run_rescan_cache_job(env, db, &provider, envelope, *cache_id)
-                .await?;
+            crate::cache_rescan::run_rescan_cache_job(
+                env,
+                db,
+                &provider,
+                envelope,
+                fence.claim_token,
+                *cache_id,
+            )
+            .await?;
         }
         Job::ResetIndex { registry_id } => {
             let db = aos_hub_db::db::Database::attach(make());
@@ -962,8 +1094,9 @@ pub(super) async fn run_job(
             .map_err(|error| worker::Error::RustError(format!("run assessment scan: {error:#}")))?;
         }
         Job::DispatchAssessmentSchedules => {
-            let db = aos_hub_db::db::Database::attach(make());
-            let queue = crate::workerqueue::WorkerQueue::from_env(env)?;
+            let db = Arc::new(aos_hub_db::db::Database::attach(make()));
+            fence.assert_live("dispatch_assessment_schedules").await?;
+            let queue = crate::workerqueue::WorkerQueue::from_env_with_db(env, Arc::clone(&db))?;
             aos_hub_service::assessment::dispatch_due_assessment_schedules(
                 &db,
                 &queue,
@@ -992,6 +1125,7 @@ async fn run_registry_deletions(
     backend: Box<dyn aos_hub_db::backend::Backend>,
     env: &Env,
     envelope: &aos_hub_service::jobs::JobEnvelope,
+    fence: &WorkerJobEffectFence<'_>,
 ) -> Result<()> {
     let bucket = env.bucket(crate::handlers::bindings::R2).map_err(|error| {
         worker::Error::RustError(format!("registry deletions: R2 binding missing: {error}"))
@@ -1005,7 +1139,7 @@ async fn run_registry_deletions(
         crate::surface::R2SurfaceProvider::new(bucket, Arc::clone(&db), secret_versions, egress),
     );
     let stats = aos_hub_service::registry_delete_controller::RegistryDeletionController::new(
-        db,
+        Arc::clone(&db),
         surfaces,
         "worker-registry-delete",
         aos_hub_service::oci_inventory_controller::WORKER_OCI_INVENTORY_DISPATCH_BUDGET,
@@ -1018,8 +1152,11 @@ async fn run_registry_deletions(
             worker::Error::RustError(format!("build registry deletion follow-up: {error:#}"))
         })?
     {
-        crate::workerqueue::WorkerQueue::from_env(env)?
-            .enqueue_envelopes(&[next])
+        fence
+            .assert_live("enqueue_registry_deletion_follow_up")
+            .await?;
+        crate::workerqueue::WorkerQueue::from_env_with_db(env, db)?
+            .enqueue_envelopes_under_claim(&envelope.operation_id, fence.claim_token, &[next])
             .await
             .map_err(|error| {
                 worker::Error::RustError(format!("enqueue registry deletion follow-up: {error:#}"))

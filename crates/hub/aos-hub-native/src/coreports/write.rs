@@ -316,7 +316,58 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         // returned target is rebased onto the canonical parent.
         let contained = self.contained_target(&target).await?;
         let _guard = crate::local_fs_delete::lock_object(&contained).await;
-        write_atomic(&contained, bytes).await
+        write_atomic(&contained, bytes).await?;
+        crate::local_fs_delete::bump_incarnation(&contained);
+        Ok(())
+    }
+
+    fn supports_conditional_write(&self) -> bool {
+        true
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &core_sw::ConditionalWritePrecondition,
+    ) -> Result<core_sw::ConditionalWriteOutcome> {
+        let target = crate::fetch::safe_join(&self.root, path)
+            .with_context(|| format!("resolving surface path {path}"))?;
+        let contained = self.contained_target(&target).await?;
+        let _guard = crate::local_fs_delete::lock_object(&contained).await;
+        match precondition {
+            core_sw::ConditionalWritePrecondition::IfAbsent => {
+                if tokio::fs::try_exists(&contained)
+                    .await
+                    .with_context(|| format!("probing {}", contained.display()))?
+                {
+                    return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+                }
+            }
+            core_sw::ConditionalWritePrecondition::IfMatch(expected_etag) => {
+                let expected = core_sw::strong_if_match_etag(expected_etag)?;
+                let metadata = match tokio::fs::metadata(&contained).await {
+                    Ok(metadata) => metadata,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+                    }
+                    Err(err) => {
+                        return Err(err).with_context(|| {
+                            format!("reading identity for {}", contained.display())
+                        });
+                    }
+                };
+                let actual = core_sw::strong_if_match_etag(&crate::local_fs_delete::delete_etag(
+                    path, &metadata,
+                ))?;
+                if actual != expected {
+                    return Ok(core_sw::ConditionalWriteOutcome::PreconditionFailed);
+                }
+            }
+        }
+        write_atomic(&contained, bytes).await?;
+        crate::local_fs_delete::bump_incarnation(&contained);
+        Ok(core_sw::ConditionalWriteOutcome::Written)
     }
 
     async fn delete(&self, path: &str) -> Result<()> {
@@ -341,6 +392,7 @@ impl core_sw::SurfaceWrite for LocalFsWrite {
         match tokio::fs::remove_file(&canonical).await {
             Ok(()) => {
                 sync_parent_directory(&canonical).await?;
+                crate::local_fs_delete::bump_incarnation(&canonical);
                 Ok(())
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),

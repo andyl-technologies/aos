@@ -118,6 +118,12 @@ pub struct RetentionPruneReport {
     pub magic_links: u64,
     /// Expired `webauthn_challenges` rows deleted.
     pub webauthn_challenges: u64,
+    /// Revoked or expired `refresh_token_families` rows deleted.
+    #[serde(default)]
+    pub refresh_token_families: u64,
+    /// Revoked or expired `tokens` rows deleted.
+    #[serde(default)]
+    pub tokens: u64,
     /// Expired unapplied `topology_plans` rows deleted.
     pub topology_plans: u64,
     /// Terminal `topology_operations` rows deleted.
@@ -160,6 +166,8 @@ impl RetentionPruneReport {
             .saturating_add(self.device_codes)
             .saturating_add(self.magic_links)
             .saturating_add(self.webauthn_challenges)
+            .saturating_add(self.refresh_token_families)
+            .saturating_add(self.tokens)
             .saturating_add(self.topology_plans)
             .saturating_add(self.topology_operations)
             .saturating_add(self.webhook_deliveries)
@@ -190,6 +198,8 @@ impl RetentionPruneReport {
             self.device_codes,
             self.magic_links,
             self.webauthn_challenges,
+            self.refresh_token_families,
+            self.tokens,
             self.topology_plans,
             self.topology_operations,
             self.webhook_deliveries,
@@ -219,6 +229,10 @@ impl RetentionPruneReport {
         self.webauthn_challenges = self
             .webauthn_challenges
             .saturating_add(other.webauthn_challenges);
+        self.refresh_token_families = self
+            .refresh_token_families
+            .saturating_add(other.refresh_token_families);
+        self.tokens = self.tokens.saturating_add(other.tokens);
         self.topology_plans = self.topology_plans.saturating_add(other.topology_plans);
         self.topology_operations = self
             .topology_operations
@@ -284,20 +298,26 @@ impl Database {
         let gc_cutoff = now.saturating_sub(policy.gc_retention_secs);
         let abandoned_staged_cutoff = now.saturating_sub(policy.abandoned_staged_release_ttl_secs);
 
-        // 1. Expired authentication artifacts (pruned once expires_at <= now - skew grace).
+        // 1. Expired authentication artifacts (pruned once strictly past skew grace).
         let sessions = self.prune_expired_sessions(now, limit).await?;
         let device_codes = self.prune_expired_device_codes(now, limit).await?;
         let magic_links = self.prune_expired_magic_links(now, limit).await?;
         let webauthn_challenges = self.prune_expired_webauthn_challenges(now, limit).await?;
+        let (refresh_token_families, tokens) = self
+            .prune_expired_tokens_and_refresh_families(now, limit)
+            .await?;
 
         // 2. Operational logs, plans, outbox, and completed job executions.
+        let _reaped_plans = self.reap_expired_topology_plans(now, limit).await?;
         let topology_plans = self.prune_expired_topology_plans(op_cutoff, limit).await?;
-        let webhook_deliveries = self
+        let (paired_webhook_deliveries, topology_event_outbox) = self
+            .prune_materialized_topology_outbox_with_deliveries(op_cutoff, limit)
+            .await?;
+        let standalone_webhook_deliveries = self
             .prune_terminal_webhook_deliveries(op_cutoff, limit)
             .await?;
-        let topology_event_outbox = self
-            .prune_materialized_topology_outbox(op_cutoff, limit)
-            .await?;
+        let webhook_deliveries =
+            paired_webhook_deliveries.saturating_add(standalone_webhook_deliveries);
         let worker_job_executions = self.prune_completed_worker_jobs(op_cutoff, limit).await?;
 
         // 3. Superseded OCI provider inventory (entries first, then empty generations).
@@ -350,6 +370,8 @@ impl Database {
             device_codes,
             magic_links,
             webauthn_challenges,
+            refresh_token_families,
+            tokens,
             topology_plans,
             topology_operations,
             webhook_deliveries,
@@ -372,7 +394,8 @@ impl Database {
     /// Prunes up to `limit` expired, idle-dead, or absolute-lifetime-dead rows
     /// from `sessions`, leaving a clock-skew grace margin of
     /// [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before `now` per
-    /// `Hub.Iam.Session.prunable_dead`.
+    /// `Hub.Iam.Session.prunable_dead`, and atomically removes any WebAuthn
+    /// challenges bound to those pruned sessions (`IAM-33`).
     ///
     /// # Errors
     ///
@@ -384,27 +407,52 @@ impl Database {
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
         let idle_cutoff = cutoff.saturating_sub(IDLE_TIMEOUT_SECS);
         let absolute_cutoff = cutoff.saturating_sub(ABSOLUTE_LIFETIME_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM sessions
-                 WHERE id_hash IN (
-                   SELECT id_hash FROM (
-                     SELECT id_hash FROM sessions
-                     WHERE expires_at < ?1
-                        OR last_seen_at < ?2
-                        OR created_at < ?3
-                     ORDER BY expires_at, id_hash
-                     LIMIT ?4
-                   ) AS expired_sessions
-                 )",
+        let rows = self
+            .backend
+            .query(
+                "SELECT id_hash FROM sessions
+                  WHERE expires_at < ?1
+                     OR last_seen_at < ?2
+                     OR created_at < ?3
+                  ORDER BY expires_at, id_hash
+                  LIMIT ?4",
                 &vals![cutoff, idle_cutoff, absolute_cutoff, limit],
             )
-            .await
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len() * 2);
+        let mut pruned = 0_u64;
+        for row in rows {
+            let id_hash: String = row.get(0)?;
+            statements.push(
+                Statement::new(
+                    "DELETE FROM webauthn_challenges WHERE session_id_hash = ?1",
+                    vals![id_hash],
+                )
+                .unchecked(),
+            );
+            statements.push(
+                Statement::new(
+                    "DELETE FROM sessions
+                      WHERE id_hash = ?1
+                        AND (expires_at < ?2 OR last_seen_at < ?3 OR created_at < ?4)",
+                    vals![id_hash, cutoff, idle_cutoff, absolute_cutoff],
+                )
+                .unchecked(),
+            );
+            pruned += 1;
+        }
+        self.backend.checked_batch(&statements).await?;
+        Ok(pruned)
     }
 
     /// Prunes up to `limit` expired rows from `device_codes`, leaving a
     /// clock-skew grace margin of [`RETENTION_CLOCK_SKEW_GRACE_SECS`] before
-    /// `now`.
+    /// `now`, and atomically revokes any uncollected backing `tokens` (and
+    /// their `refresh_token_families`) belonging to expired uncollected grants
+    /// (`IAM-33`).
     ///
     /// # Errors
     ///
@@ -412,20 +460,70 @@ impl Database {
     pub async fn prune_expired_device_codes(&self, now: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
         let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
-        self.backend
-            .execute(
-                "DELETE FROM device_codes
-                 WHERE device_code_hash IN (
-                   SELECT device_code_hash FROM (
-                     SELECT device_code_hash FROM device_codes
-                     WHERE expires_at <= ?1
-                     ORDER BY expires_at, device_code_hash
-                     LIMIT ?2
-                   ) AS expired_device_codes
-                 )",
+        let rows = self
+            .backend
+            .query(
+                "SELECT device_code_hash, delivered_at, issued_token_id
+                   FROM device_codes
+                  WHERE expires_at <= ?1
+                  ORDER BY expires_at, device_code_hash
+                  LIMIT ?2",
                 &vals![cutoff, limit],
             )
-            .await
+            .await?;
+        if rows.is_empty() {
+            return Ok(0);
+        }
+        let mut statements = Vec::with_capacity(rows.len() * 3);
+        let mut pruned = 0_u64;
+        for row in rows {
+            let code_hash: String = row.get(0)?;
+            let delivered_at: Option<i64> = row.get(1)?;
+            let issued_token_id: Option<String> = row.get(2)?;
+            if delivered_at.is_none()
+                && let Some(token_id) = issued_token_id
+            {
+                statements.push(
+                    Statement::new(
+                        "UPDATE refresh_token_families SET revoked_at = ?2
+                          WHERE token_id = ?1 AND revoked_at IS NULL
+                            AND EXISTS (
+                              SELECT 1 FROM device_codes dc
+                               WHERE dc.device_code_hash = ?3
+                                 AND dc.delivered_at IS NULL
+                                 AND dc.expires_at <= ?4
+                            )",
+                        vals![token_id, now, code_hash, cutoff],
+                    )
+                    .unchecked(),
+                );
+                statements.push(
+                    Statement::new(
+                        "UPDATE tokens SET revoked_at = ?2
+                          WHERE id = ?1 AND revoked_at IS NULL
+                            AND EXISTS (
+                              SELECT 1 FROM device_codes dc
+                               WHERE dc.device_code_hash = ?3
+                                 AND dc.delivered_at IS NULL
+                                 AND dc.expires_at <= ?4
+                            )",
+                        vals![token_id, now, code_hash, cutoff],
+                    )
+                    .unchecked(),
+                );
+            }
+            statements.push(
+                Statement::new(
+                    "DELETE FROM device_codes
+                      WHERE device_code_hash = ?1 AND expires_at <= ?2",
+                    vals![code_hash, cutoff],
+                )
+                .unchecked(),
+            );
+            pruned += 1;
+        }
+        self.backend.checked_batch(&statements).await?;
+        Ok(pruned)
     }
 
     /// Prunes up to `limit` expired rows from `magic_links`, leaving a
@@ -480,12 +578,176 @@ impl Database {
             .await
     }
 
-    /// Prunes up to `limit` expired unapplied, unreserved rows from
+    /// Prunes up to `limit` dead `refresh_token_families` rows and up to `limit`
+    /// dead `tokens` rows strictly past the clock-skew grace boundary (`IAM-17`).
+    ///
+    /// Deletes dead child `refresh_token_families` (cascading to their
+    /// `refresh_tokens`) *before* parent `tokens`, and never deletes a consumed
+    /// refresh token of a live family or a token still referenced by any
+    /// surviving refresh family or live uncollected device code.
+    ///
+    /// Returns `(pruned_refresh_token_families, pruned_tokens)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database statement
+    /// fails.
+    pub async fn prune_expired_tokens_and_refresh_families(
+        &self,
+        now: i64,
+        limit: i64,
+    ) -> Result<(u64, u64)> {
+        use aos_hub_model::auth::token::REFRESH_TOKEN_IDLE_TTL_SECS;
+
+        ensure_batch_limit(limit)?;
+        let cutoff = now.saturating_sub(RETENTION_CLOCK_SKEW_GRACE_SECS);
+        let idle_cutoff = cutoff.saturating_sub(REFRESH_TOKEN_IDLE_TTL_SECS);
+        let rotation_cutoff = cutoff.saturating_sub(super::ROTATION_GRACE_SECS);
+
+        // Delete dead refresh families first (child `refresh_tokens` cascade on
+        // delete) and atomically revoke their backing `tokens` row when no
+        // surviving refresh family still uses that token (`IAM-33`). A family
+        // is prunable only when it cannot authorize on any replica within the
+        // skew bound: revoked past skew, absolute-expired past skew, or
+        // idle-expired with no live unconsumed refresh token.
+        let dead_family_rows = self
+            .backend
+            .query(
+                "SELECT f.id, f.token_id FROM refresh_token_families f
+                  WHERE (f.revoked_at IS NOT NULL AND f.revoked_at < ?1)
+                     OR f.absolute_expires_at < ?1
+                     OR (f.last_used_at < ?2
+                         AND NOT EXISTS (
+                           SELECT 1 FROM refresh_tokens rt
+                            WHERE rt.family_id = f.id
+                              AND rt.consumed_at IS NULL
+                              AND rt.expires_at >= ?1
+                         ))
+                  ORDER BY COALESCE(f.revoked_at, f.absolute_expires_at), f.id
+                  LIMIT ?3",
+                &vals![cutoff, idle_cutoff, limit],
+            )
+            .await?;
+        let families = if dead_family_rows.is_empty() {
+            0
+        } else {
+            let mut statements = Vec::with_capacity(dead_family_rows.len() * 2);
+            let mut count = 0_u64;
+            for row in dead_family_rows {
+                let family_id: String = row.get(0)?;
+                let token_id: String = row.get(1)?;
+                statements.push(
+                    Statement::new(
+                        "DELETE FROM refresh_token_families
+                          WHERE id = ?1
+                            AND ((revoked_at IS NOT NULL AND revoked_at < ?2)
+                              OR absolute_expires_at < ?2
+                              OR (last_used_at < ?3
+                                  AND NOT EXISTS (
+                                    SELECT 1 FROM refresh_tokens rt
+                                     WHERE rt.family_id = refresh_token_families.id
+                                       AND rt.consumed_at IS NULL
+                                       AND rt.expires_at >= ?2
+                                  )))",
+                        vals![family_id, cutoff, idle_cutoff],
+                    )
+                    .unchecked(),
+                );
+                statements.push(
+                    Statement::new(
+                        "UPDATE tokens SET revoked_at = ?2
+                          WHERE id = ?1 AND revoked_at IS NULL
+                            AND NOT EXISTS (
+                              SELECT 1 FROM refresh_token_families f
+                               WHERE f.token_id = ?1
+                            )",
+                        vals![token_id, now],
+                    )
+                    .unchecked(),
+                );
+                count += 1;
+            }
+            self.backend.checked_batch(&statements).await?;
+            count
+        };
+
+        // Delete dead parent tokens only after child refresh families are gone
+        // and no live uncollected device code still points at the token.
+        let tokens = self
+            .backend
+            .execute(
+                "DELETE FROM tokens
+                 WHERE id IN (
+                   SELECT id FROM (
+                     SELECT t.id FROM tokens t
+                     WHERE ((t.revoked_at IS NOT NULL AND t.revoked_at < ?1)
+                         OR (t.expires_at IS NOT NULL AND t.expires_at < ?1)
+                         OR (t.rotated_at IS NOT NULL AND t.rotated_at < ?2))
+                       AND NOT EXISTS (
+                         SELECT 1 FROM refresh_token_families f
+                         WHERE f.token_id = t.id
+                       )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM device_codes dc
+                         WHERE dc.issued_token_id = t.id
+                           AND dc.delivered_at IS NULL
+                           AND dc.denied = 0
+                           AND dc.expires_at >= ?1
+                       )
+                     ORDER BY COALESCE(t.revoked_at, t.expires_at, t.rotated_at), t.id
+                     LIMIT ?3
+                   ) AS expired_tokens
+                 )",
+                &vals![cutoff, rotation_cutoff, limit],
+            )
+            .await?;
+
+        Ok((families, tokens))
+    }
+
+    /// Transitions up to `limit` expired unapplied `topology_plans` rows to
+    /// their explicit terminal expired state by stamping `expired_at = now`
+    /// (`CTL-4`).
+    ///
+    /// Both unreserved expired plans and reserved-then-abandoned expired plans
+    /// are transitioned to terminal expired so neither can ever be reserved or
+    /// committed later. Retention deletion in
+    /// [`Self::prune_expired_topology_plans`] remains separate and continues to
+    /// preserve reserved rows for split-apply forensics.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn reap_expired_topology_plans(&self, now: i64, limit: i64) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "UPDATE topology_plans
+                    SET expired_at = ?1
+                  WHERE plan_id IN (
+                    SELECT plan_id FROM (
+                      SELECT p.plan_id FROM topology_plans p
+                       WHERE p.applied_at IS NULL
+                         AND p.expired_at IS NULL
+                         AND p.expires_at <= ?1
+                       ORDER BY p.expires_at, p.plan_id
+                       LIMIT ?2
+                    ) AS reapable_topology_plans
+                  )",
+                &vals![now, limit],
+            )
+            .await
+    }
+
+    /// Prunes up to `limit` terminal expired unapplied, unreserved rows from
     /// `topology_plans` that are not referenced by any storage-authority
     /// revision or attestation.
     ///
-    /// Reserved plans (`apply_idempotency_key IS NOT NULL`) are preserved so
-    /// split apply recovery never loses the record of a committed mutation.
+    /// First transitions any unreserved expired rows past `cutoff` to their
+    /// terminal `expired_at` state if not already reaped, then deletes only
+    /// terminal expired unreserved rows (`expired_at IS NOT NULL`). Reserved
+    /// plans (`apply_idempotency_key IS NOT NULL`) are preserved so split apply
+    /// recovery never loses the record of a committed mutation.
     ///
     /// # Errors
     ///
@@ -494,11 +756,30 @@ impl Database {
         ensure_batch_limit(limit)?;
         self.backend
             .execute(
+                "UPDATE topology_plans
+                    SET expired_at = expires_at
+                  WHERE plan_id IN (
+                    SELECT plan_id FROM (
+                      SELECT p.plan_id FROM topology_plans p
+                       WHERE p.applied_at IS NULL
+                         AND p.expired_at IS NULL
+                         AND p.apply_idempotency_key IS NULL
+                         AND p.expires_at <= ?1
+                       ORDER BY p.expires_at, p.plan_id
+                       LIMIT ?2
+                    ) AS unreeaped_expired_topology_plans
+                  )",
+                &vals![cutoff, limit],
+            )
+            .await?;
+        self.backend
+            .execute(
                 "DELETE FROM topology_plans
                  WHERE plan_id IN (
                    SELECT plan_id FROM (
                      SELECT p.plan_id FROM topology_plans p
                      WHERE p.applied_at IS NULL
+                       AND p.expired_at IS NOT NULL
                        AND p.apply_idempotency_key IS NULL
                        AND p.expires_at <= ?1
                        AND NOT EXISTS (
@@ -530,8 +811,14 @@ impl Database {
             .await
     }
 
-    /// Prunes up to `limit` terminal `webhook_deliveries` (`delivered` or
-    /// `failed`) older than `cutoff`.
+    /// Prunes up to `limit` standalone terminal `webhook_deliveries`
+    /// (`delivered` or `failed`) older than `cutoff` that are not still bound
+    /// to a surviving `topology_event_outbox` row.
+    ///
+    /// Deliveries linked to an existing outbox event are pruned atomically with
+    /// their event in [`Self::prune_materialized_topology_outbox_with_deliveries`]
+    /// so terminal delivery rows never outlive or detach from their outbox row
+    /// (`CTL-22`).
     ///
     /// # Errors
     ///
@@ -543,10 +830,15 @@ impl Database {
                 "DELETE FROM webhook_deliveries
                  WHERE id IN (
                    SELECT id FROM (
-                     SELECT id FROM webhook_deliveries
-                     WHERE status IN ('delivered', 'failed')
-                       AND COALESCE(delivered_at, created_at) <= ?1
-                     ORDER BY COALESCE(delivered_at, created_at), id
+                     SELECT d.id FROM webhook_deliveries d
+                     WHERE d.status IN ('delivered', 'failed')
+                       AND COALESCE(d.delivered_at, d.created_at) <= ?1
+                       AND (d.outbox_event_id IS NULL
+                         OR NOT EXISTS (
+                           SELECT 1 FROM topology_event_outbox o
+                           WHERE o.event_id = d.outbox_event_id
+                         ))
+                     ORDER BY COALESCE(d.delivered_at, d.created_at), d.id
                      LIMIT ?2
                    ) AS terminal_webhook_deliveries
                  )",
@@ -555,9 +847,141 @@ impl Database {
             .await
     }
 
+    /// Atomically prunes up to `limit` normally materialized
+    /// `topology_event_outbox` rows older than `cutoff` together with their
+    /// linked terminal `webhook_deliveries` in one checked batch per event
+    /// (`CTL-22`).
+    ///
+    /// Dead-lettered rows (marked with negative `materialized_at` or a
+    /// `topology.outbox.dead_lettered` audit record) and events with any open
+    /// (non-terminal) delivery are preserved. Returns
+    /// `(pruned_deliveries, pruned_outbox_events)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or any database statement
+    /// fails.
+    pub async fn prune_materialized_topology_outbox_with_deliveries(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<(u64, u64)> {
+        ensure_batch_limit(limit)?;
+        let rows = self
+            .backend
+            .query(
+                "SELECT o.event_id,
+                        (SELECT COUNT(*) FROM webhook_deliveries d
+                         WHERE d.outbox_event_id = o.event_id
+                           AND d.status IN ('delivered', 'failed'))
+                   FROM topology_event_outbox o
+                  WHERE o.materialized_at IS NOT NULL
+                    AND o.materialized_at > 0
+                    AND o.materialized_at <= ?1
+                    AND NOT EXISTS (
+                      SELECT 1 FROM audit_log a
+                      WHERE a.outbox_event_id = o.event_id
+                        AND a.action = 'topology.outbox.dead_lettered'
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM webhook_deliveries d
+                      WHERE d.outbox_event_id = o.event_id
+                        AND d.status NOT IN ('delivered', 'failed')
+                    )
+                  ORDER BY o.materialized_at, o.event_id
+                  LIMIT ?2",
+                &vals![cutoff, limit],
+            )
+            .await?;
+
+        let mut pruned_deliveries = 0_u64;
+        let mut pruned_outbox = 0_u64;
+        for row in rows {
+            let event_id: String = row.get(0)?;
+            let expected_deliveries: i64 = row.get(1)?;
+            let batch_result = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "DELETE FROM webhook_deliveries
+                          WHERE outbox_event_id = ?1
+                            AND status IN ('delivered', 'failed')
+                            AND EXISTS (
+                              SELECT 1 FROM topology_event_outbox o
+                              WHERE o.event_id = ?1
+                                AND o.materialized_at IS NOT NULL
+                                AND o.materialized_at > 0
+                                AND o.materialized_at <= ?2
+                                AND NOT EXISTS (
+                                  SELECT 1 FROM audit_log a
+                                  WHERE a.outbox_event_id = o.event_id
+                                    AND a.action = 'topology.outbox.dead_lettered'
+                                )
+                            )",
+                        vals![event_id, cutoff],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM topology_event_outbox
+                          WHERE event_id = ?1
+                            AND materialized_at IS NOT NULL
+                            AND materialized_at > 0
+                            AND materialized_at <= ?2
+                            AND NOT EXISTS (
+                              SELECT 1 FROM audit_log a
+                              WHERE a.outbox_event_id = topology_event_outbox.event_id
+                                AND a.action = 'topology.outbox.dead_lettered'
+                            )
+                            AND NOT EXISTS (
+                              SELECT 1 FROM webhook_deliveries d
+                              WHERE d.outbox_event_id = topology_event_outbox.event_id
+                            )",
+                        vals![event_id, cutoff],
+                    )
+                    .expecting(1),
+                ])
+                .await;
+            match batch_result {
+                Ok(()) => {
+                    pruned_outbox = pruned_outbox.saturating_add(1);
+                    pruned_deliveries = pruned_deliveries
+                        .saturating_add(u64::try_from(expected_deliveries.max(0))?);
+                }
+                Err(error) => {
+                    let still_eligible = self
+                        .backend
+                        .query_opt(
+                            "SELECT 1 FROM topology_event_outbox o
+                              WHERE o.event_id = ?1
+                                AND o.materialized_at IS NOT NULL
+                                AND o.materialized_at > 0
+                                AND o.materialized_at <= ?2
+                                AND NOT EXISTS (
+                                  SELECT 1 FROM audit_log a
+                                  WHERE a.outbox_event_id = o.event_id
+                                    AND a.action = 'topology.outbox.dead_lettered'
+                                )
+                                AND NOT EXISTS (
+                                  SELECT 1 FROM webhook_deliveries d
+                                  WHERE d.outbox_event_id = o.event_id
+                                    AND d.status NOT IN ('delivered', 'failed')
+                                )",
+                            &vals![event_id, cutoff],
+                        )
+                        .await?
+                        .is_some();
+                    if still_eligible {
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok((pruned_deliveries, pruned_outbox))
+    }
+
     /// Prunes up to `limit` normally materialized rows from
-    /// `topology_event_outbox` older than `cutoff` that have no remaining open
-    /// (non-terminal) `webhook_deliveries` rows.
+    /// `topology_event_outbox` older than `cutoff` together with their terminal
+    /// `webhook_deliveries` rows in one checked batch per event (`CTL-22`).
     ///
     /// Dead-lettered rows (marked with negative `materialized_at` or a
     /// `topology.outbox.dead_lettered` audit record) are never pruned
@@ -567,33 +991,10 @@ impl Database {
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_materialized_topology_outbox(&self, cutoff: i64, limit: i64) -> Result<u64> {
-        ensure_batch_limit(limit)?;
-        self.backend
-            .execute(
-                "DELETE FROM topology_event_outbox
-                 WHERE event_id IN (
-                   SELECT event_id FROM (
-                     SELECT o.event_id FROM topology_event_outbox o
-                     WHERE o.materialized_at IS NOT NULL
-                       AND o.materialized_at > 0
-                       AND o.materialized_at <= ?1
-                       AND NOT EXISTS (
-                         SELECT 1 FROM audit_log a
-                         WHERE a.outbox_event_id = o.event_id
-                           AND a.action = 'topology.outbox.dead_lettered'
-                       )
-                       AND NOT EXISTS (
-                         SELECT 1 FROM webhook_deliveries d
-                         WHERE d.outbox_event_id = o.event_id
-                           AND d.status NOT IN ('delivered', 'failed')
-                       )
-                     ORDER BY o.materialized_at, o.event_id
-                     LIMIT ?2
-                   ) AS materialized_topology_outbox
-                 )",
-                &vals![cutoff, limit],
-            )
-            .await
+        let (_deliveries, outbox) = self
+            .prune_materialized_topology_outbox_with_deliveries(cutoff, limit)
+            .await?;
+        Ok(outbox)
     }
 
     /// Prunes up to `limit` completed rows from `worker_job_executions` older
@@ -771,19 +1172,71 @@ impl Database {
         Ok(u64::try_from(rows.len())?)
     }
 
+    /// Prunes up to `limit` settled `cache_multipart_uploads` rows belonging to
+    /// terminal, covered/aborted/failed `cache_write_tickets` older than
+    /// `cutoff` whose create and complete requests have expired past skew.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `limit` is out of range or the query fails.
+    pub async fn prune_terminal_cache_multipart_uploads(
+        &self,
+        cutoff: i64,
+        limit: i64,
+    ) -> Result<u64> {
+        ensure_batch_limit(limit)?;
+        self.backend
+            .execute(
+                "DELETE FROM cache_multipart_uploads
+                 WHERE ticket_id IN (
+                   SELECT ticket_id FROM (
+                     SELECT u.ticket_id
+                     FROM cache_multipart_uploads u
+                     JOIN cache_write_tickets t ON t.ticket_id = u.ticket_id
+                     WHERE u.state IN ('completed', 'aborted', 'leaked')
+                       AND u.settled_at IS NOT NULL
+                       AND u.settled_at <= ?1
+                       AND (u.create_dispatched_at IS NULL
+                         OR u.create_closed_at IS NOT NULL
+                         OR (u.create_expires_at IS NOT NULL
+                           AND u.create_expires_at + ?3 <= ?1))
+                       AND (u.complete_dispatched_at IS NULL
+                         OR u.complete_closed_at IS NOT NULL
+                         OR (u.complete_expires_at IS NOT NULL
+                           AND u.complete_expires_at + ?3 <= ?1))
+                       AND (
+                         (t.state = 'completed' AND t.covered_inventory_generation IS NOT NULL)
+                         OR t.state IN ('aborted', 'failed')
+                       )
+                       AND COALESCE(t.finished_at, t.expires_at) <= ?1
+                     ORDER BY u.settled_at, u.ticket_id
+                     LIMIT ?2
+                   ) AS terminal_cache_multipart_uploads
+                 )",
+                &vals![cutoff, limit, super::CACHE_GC_CLOCK_SKEW_SECS],
+            )
+            .await
+    }
+
     /// Prunes up to `limit` terminal, unreferenced `cache_write_tickets` older
-    /// than `cutoff` whose part rows have already been drained.
+    /// than `cutoff` whose part and multipart-upload rows have already been
+    /// drained (`CACHE-4`, `CACHE-38`).
     ///
     /// Completed tickets are pruned only once covered by a published inventory
     /// generation (`covered_inventory_generation IS NOT NULL`); `aborted` and
-    /// `failed` tickets are pruned once past `cutoff`.
+    /// `failed` tickets are pruned once past `cutoff`. A ticket row is never
+    /// pruned while a `cache_multipart_uploads` row still references it.
     ///
     /// # Errors
     ///
     /// Returns an error if `limit` is out of range or the query fails.
     pub async fn prune_terminal_cache_write_tickets(&self, cutoff: i64, limit: i64) -> Result<u64> {
         ensure_batch_limit(limit)?;
-        self.backend
+        let _ = self
+            .prune_terminal_cache_multipart_uploads(cutoff, limit)
+            .await?;
+        let deleted = self
+            .backend
             .execute(
                 "DELETE FROM cache_write_tickets
                  WHERE ticket_id IN (
@@ -802,17 +1255,37 @@ impl Database {
                          SELECT 1 FROM cache_write_ticket_parts p
                          WHERE p.ticket_id = t.ticket_id
                        )
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_multipart_uploads u
+                         WHERE u.ticket_id = t.ticket_id
+                       )
                      ORDER BY COALESCE(t.finished_at, t.expires_at), t.ticket_id
                      LIMIT ?2
                    ) AS terminal_cache_write_tickets
                  )",
                 &vals![cutoff, limit],
             )
-            .await
+            .await?;
+        if deleted > 0 {
+            let _ = self
+                .backend
+                .execute(
+                    "DELETE FROM instance_config
+                     WHERE config_key LIKE 'cache_ticket_completed_attempt:%'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM cache_write_tickets t
+                         WHERE instance_config.config_key = 'cache_ticket_completed_attempt:' || t.ticket_id
+                       )",
+                    &[],
+                )
+                .await?;
+        }
+        Ok(deleted)
     }
 
-    /// Prunes up to `limit` finalized `object_deletion_attempt_receipts`
-    /// belonging to terminal `object_deletion_jobs` older than `cutoff`.
+    /// Prunes up to `limit` finalized and settled
+    /// `object_deletion_attempt_receipts` belonging to terminal
+    /// `object_deletion_jobs` older than `cutoff`.
     ///
     /// # Errors
     ///
@@ -835,6 +1308,9 @@ impl Database {
                      WHERE r.state = 'finalized'
                        AND r.finalized_at IS NOT NULL
                        AND r.finalized_at <= ?1
+                       AND (r.settled_at IS NOT NULL
+                         OR r.settlement_expires_at IS NULL
+                         OR r.settlement_expires_at <= ?1)
                        AND j.state IN ('succeeded', 'abandoned', 'cancelled')
                      ORDER BY r.finalized_at, r.request_id
                      LIMIT ?2
@@ -1166,24 +1642,145 @@ impl Database {
     ///
     /// Re-checking `state = 'draft' AND updated_at <= cutoff` at delete time
     /// prevents a TOCTOU race from deleting a stage that transitioned to
-    /// `ready`/`releasing` or was updated after candidate selection.
+    /// `releasing` or was updated after candidate selection. Any associated
+    /// `preparing` registry publication is atomically failed and its manifest
+    /// session deleted before the draft row is removed (`PUB-J5` / `PUB-M4`).
     pub(crate) async fn delete_abandoned_staged_release_candidates(
         &self,
         candidates: &[(i64, String)],
         cutoff: i64,
     ) -> Result<u64> {
+        let failed_at = cutoff.max(0);
         let mut deleted = 0_u64;
         for (registry_id, stage_id) in candidates {
-            deleted = deleted.saturating_add(
-                self.backend
-                    .execute(
-                        "DELETE FROM staged_releases
-                         WHERE registry_id = ?1 AND stage_id = ?2
-                           AND state = 'draft' AND updated_at <= ?3",
-                        &vals![*registry_id, stage_id.as_str(), cutoff],
+            let batch_result = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE staged_releases
+                            SET updated_at = updated_at
+                          WHERE registry_id = ?1 AND stage_id = ?2
+                            AND state = 'draft' AND updated_at <= ?3",
+                        vals![*registry_id, stage_id.as_str(), cutoff],
                     )
-                    .await?,
-            );
+                    .expecting(1),
+                    Statement::new(
+                        "UPDATE registry_publications
+                            SET state = 'failed', completed_at = ?3
+                          WHERE registry_id = ?1
+                            AND state = 'preparing'
+                            AND (
+                              publication_id IN (
+                                SELECT publication_id FROM staged_releases
+                                 WHERE registry_id = ?1 AND stage_id = ?2
+                                   AND publication_id IS NOT NULL
+                              )
+                              OR publication_id IN (
+                                SELECT publication_id FROM staged_release_revisions
+                                 WHERE registry_id = ?1 AND stage_id = ?2
+                                   AND publication_id IS NOT NULL
+                              )
+                            )",
+                        vals![*registry_id, stage_id.as_str(), failed_at],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "UPDATE registry_publication_placements
+                            SET state = 'failed', observed_at = ?3
+                          WHERE registry_id = ?1
+                            AND state NOT IN ('ready', 'failed')
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = registry_publication_placements.publication_id
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'failed'
+                                 AND (
+                                   pub.publication_id IN (
+                                     SELECT publication_id FROM staged_releases
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                   OR pub.publication_id IN (
+                                     SELECT publication_id FROM staged_release_revisions
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                 )
+                            )",
+                        vals![*registry_id, stage_id.as_str(), failed_at],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "UPDATE registry_placement_publication_watermarks
+                            SET pending_publication_id = NULL,
+                                observed_at = ?3,
+                                resource_version = resource_version + 1
+                          WHERE pending_publication_id IS NOT NULL
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = registry_placement_publication_watermarks.pending_publication_id
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'failed'
+                                 AND (
+                                   pub.publication_id IN (
+                                     SELECT publication_id FROM staged_releases
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                   OR pub.publication_id IN (
+                                     SELECT publication_id FROM staged_release_revisions
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                 )
+                            )",
+                        vals![*registry_id, stage_id.as_str(), failed_at],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM registry_publication_manifest_sessions
+                          WHERE registry_id = ?1
+                            AND EXISTS (
+                              SELECT 1 FROM registry_publications pub
+                               WHERE pub.publication_id = registry_publication_manifest_sessions.publication_id
+                                 AND pub.registry_id = ?1
+                                 AND pub.state = 'failed'
+                                 AND (
+                                   pub.publication_id IN (
+                                     SELECT publication_id FROM staged_releases
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                   OR pub.publication_id IN (
+                                     SELECT publication_id FROM staged_release_revisions
+                                      WHERE registry_id = ?1 AND stage_id = ?2
+                                        AND publication_id IS NOT NULL
+                                   )
+                                 )
+                            )",
+                        vals![*registry_id, stage_id.as_str()],
+                    )
+                    .unchecked(),
+                    Statement::new(
+                        "DELETE FROM staged_releases
+                          WHERE registry_id = ?1 AND stage_id = ?2
+                            AND state = 'draft' AND updated_at <= ?3",
+                        vals![*registry_id, stage_id.as_str(), cutoff],
+                    )
+                    .expecting(1),
+                ])
+                .await;
+            match batch_result {
+                Ok(()) => deleted = deleted.saturating_add(1),
+                Err(error) => {
+                    let message = format!("{error:#}");
+                    if !message.contains("checked batch expected")
+                        && !message.contains("checked lock group expected")
+                    {
+                        return Err(error);
+                    }
+                }
+            }
         }
         Ok(deleted)
     }
@@ -2313,5 +2910,245 @@ mod tests {
             .map(|row| row.get(0).unwrap())
             .collect();
         assert_eq!(surviving, vec!["ev-corrupt-dlq", "ev-legacy-dlq"]);
+    }
+
+    #[tokio::test]
+    async fn prune_expired_tokens_and_refresh_families_respects_skew_and_fk_order() {
+        let db = setup_db().await;
+        let now = 50_000_000_i64;
+        let skew = RETENTION_CLOCK_SKEW_GRACE_SECS;
+        let dead_ts = now - skew - 10;
+        let in_skew_ts = now - 10;
+        let future_ts = now + 86_400;
+        let user_id = db
+            .create_user("tok-prune@example.test", None)
+            .await
+            .unwrap();
+
+        // Seed tokens:
+        // 1. tok-revoked-old (dead past skew, has revoked family) -> prune family + token
+        // 2. tok-revoked-skew (revoked inside skew) -> keep
+        // 3. tok-expired-old (expired past skew) -> prune
+        // 4. tok-live-with-family (live token + live family) -> keep both
+        db.backend
+            .execute(
+                "INSERT INTO tokens
+                   (id, hash, owner_kind, owner_id, scope_key, permissions, created_at,
+                    expires_at, revoked_at, last_used_at, rotated_at)
+                 VALUES
+                   ('tok-revoked-old', 'h1', 'user', ?1, 'instance', '[]', ?2, ?4, ?2, NULL, NULL),
+                   ('tok-revoked-skew', 'h2', 'user', ?1, 'instance', '[]', ?2, ?4, ?3, NULL, NULL),
+                   ('tok-expired-old', 'h3', 'user', ?1, 'instance', '[]', ?2, ?2, NULL, NULL, NULL),
+                   ('tok-live', 'h4', 'user', ?1, 'instance', '[]', ?3, ?4, NULL, NULL, NULL)",
+                &vals![user_id, dead_ts, in_skew_ts, future_ts],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO refresh_token_families
+                   (id, token_id, created_at, last_used_at, absolute_expires_at, revoked_at)
+                 VALUES
+                   ('fam-revoked-old', 'tok-revoked-old', ?1, ?1, ?3, ?1),
+                   ('fam-revoked-skew', 'tok-revoked-skew', ?1, ?2, ?3, ?2),
+                   ('fam-live', 'tok-live', ?2, ?2, ?3, NULL)",
+                &vals![dead_ts, in_skew_ts, future_ts],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO refresh_tokens (hash, family_id, created_at, expires_at, consumed_at)
+                 VALUES
+                   ('rt-dead', 'fam-revoked-old', ?1, ?3, ?1),
+                   ('rt-live-consumed', 'fam-live', ?2, ?3, ?2),
+                   ('rt-live-active', 'fam-live', ?2, ?3, NULL)",
+                &vals![dead_ts, in_skew_ts, future_ts],
+            )
+            .await
+            .unwrap();
+
+        let report = db
+            .prune_retention_batch(now, &RetentionPrunePolicy::default())
+            .await
+            .unwrap();
+        assert_eq!(report.refresh_token_families, 1);
+        assert_eq!(report.tokens, 2);
+
+        let surviving_tokens: Vec<String> = db
+            .backend
+            .query("SELECT id FROM tokens ORDER BY id", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_tokens, vec!["tok-live", "tok-revoked-skew"]);
+
+        let surviving_rt: Vec<String> = db
+            .backend
+            .query("SELECT hash FROM refresh_tokens ORDER BY hash", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_rt, vec!["rt-live-active", "rt-live-consumed"]);
+    }
+
+    #[tokio::test]
+    async fn prune_materialized_topology_outbox_with_deliveries_deletes_atomically() {
+        let db = setup_db().await;
+        let org_id = db.create_org("atomic-ob", "Atomic OB").await.unwrap();
+        let webhook_id_1 = db
+            .seed_webhook_for_test(
+                org_id,
+                "https://hooks.example.test/atomic-1",
+                "native://atomic/webhook/v1",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                &[],
+            )
+            .await
+            .unwrap();
+        let webhook_id_2 = db
+            .seed_webhook_for_test(
+                org_id,
+                "https://hooks.example.test/atomic-2",
+                "native://atomic/webhook/v2",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                &[],
+            )
+            .await
+            .unwrap();
+        let old = 1_000_000_i64;
+        db.backend
+            .execute(
+                "INSERT INTO topology_event_outbox
+                   (event_id, event_name, owner_scope_key, resource_kind, resource_stable_id,
+                    actor_kind, actor_label, payload_json, occurred_at, materialized_at)
+                 VALUES
+                   ('ob-ready', 'registry.updated', 'instance', 'registry', 'r1', 'system', 'sys', '{}', ?1, ?1),
+                   ('ob-mixed', 'registry.updated', 'instance', 'registry', 'r2', 'system', 'sys', '{}', ?1, ?1)",
+                &vals![old],
+            )
+            .await
+            .unwrap();
+        db.backend
+            .execute(
+                "INSERT INTO webhook_deliveries
+                   (delivery_id, outbox_event_id, webhook_id, event, payload, status, attempts,
+                    created_at, delivered_at, next_attempt_at)
+                 VALUES
+                   ('d-ready-1', 'ob-ready', ?1, 'registry.updated', '{}', 'delivered', 1, ?3, ?3, NULL),
+                   ('d-ready-2', 'ob-ready', ?2, 'registry.updated', '{}', 'failed', 6, ?3, NULL, NULL),
+                   ('d-mixed-done', 'ob-mixed', ?1, 'registry.updated', '{}', 'delivered', 1, ?3, ?3, NULL),
+                   ('d-mixed-open', 'ob-mixed', ?2, 'registry.updated', '{}', 'pending', 1, ?3, NULL, ?4)",
+                &vals![webhook_id_1, webhook_id_2, old, old + 60],
+            )
+            .await
+            .unwrap();
+
+        let (pruned_deliveries, pruned_outbox) = db
+            .prune_materialized_topology_outbox_with_deliveries(old + 1, 100)
+            .await
+            .unwrap();
+        assert_eq!(pruned_outbox, 1);
+        assert_eq!(pruned_deliveries, 2);
+
+        // Both `ob-ready` and its two terminal deliveries are gone; `ob-mixed` and both its deliveries remain.
+        let surviving_deliveries: Vec<String> = db
+            .backend
+            .query(
+                "SELECT delivery_id FROM webhook_deliveries ORDER BY delivery_id",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0).unwrap())
+            .collect();
+        assert_eq!(surviving_deliveries, vec!["d-mixed-done", "d-mixed-open"]);
+    }
+
+    #[tokio::test]
+    async fn ctl4_reap_expired_topology_plans_marks_terminal_expired_and_blocks_apply() {
+        let db = setup_db().await;
+        let now = crate::db::unix_now();
+        let expired_at = now - 60;
+        let live_at = now + 3600;
+        for (plan_id, expires_at, apply_key) in [
+            ("plan-expired-open", expired_at, None),
+            ("plan-expired-reserved", expired_at, Some("apply-key-1")),
+            ("plan-live", live_at, None),
+        ] {
+            db.backend
+                .execute(
+                    "INSERT INTO topology_plans
+                       (plan_id, plan_kind, actor_kind, actor_id, actor_label, scope,
+                        input_versions_json, effects_json, warnings_json,
+                        apply_idempotency_key, created_at, expires_at)
+                     VALUES (?1, 'update_org', 'user', 1, 'op', 'instance',
+                             '{}', '[]', '[]', ?2, ?3, ?4)",
+                    &vals![plan_id, apply_key, now - 120, expires_at],
+                )
+                .await
+                .unwrap();
+        }
+
+        let reaped = db.reap_expired_topology_plans(now, 100).await.unwrap();
+        assert_eq!(reaped, 2);
+        assert_eq!(
+            db.topology_plan("plan-expired-open")
+                .await
+                .unwrap()
+                .unwrap()
+                .expired_at,
+            Some(now)
+        );
+        assert_eq!(
+            db.topology_plan("plan-expired-reserved")
+                .await
+                .unwrap()
+                .unwrap()
+                .expired_at,
+            Some(now)
+        );
+        assert_eq!(
+            db.topology_plan("plan-live")
+                .await
+                .unwrap()
+                .unwrap()
+                .expired_at,
+            None
+        );
+
+        // Both reserve and complete refuse terminal expired plans.
+        assert!(
+            db.begin_topology_plan_apply("plan-expired-open", "late-key")
+                .await
+                .is_err()
+        );
+        assert!(
+            db.complete_topology_plan_apply("plan-expired-reserved", "apply-key-1", "{}", now)
+                .await
+                .is_err()
+        );
+
+        // Retention pruning deletes only terminal unreserved expired plans.
+        let pruned = db.prune_expired_topology_plans(now + 1, 100).await.unwrap();
+        assert_eq!(pruned, 1);
+        assert!(
+            db.topology_plan("plan-expired-open")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            db.topology_plan("plan-expired-reserved")
+                .await
+                .unwrap()
+                .is_some()
+        );
+        assert!(db.topology_plan("plan-live").await.unwrap().is_some());
     }
 }

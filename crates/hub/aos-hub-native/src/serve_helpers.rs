@@ -12,69 +12,132 @@ use tokio_util::sync::CancellationToken;
 
 use aos_hub_native::db::Database;
 
-/// Maximum wall-clock duration spent retrying paired Worker console readiness
-/// during Hybrid startup before aborting.
-pub(crate) const CONSOLE_READY_MAX_WAIT: Duration = Duration::from_secs(30);
+/// Default listen address when neither `--listen`/`HUB_LISTEN` nor `PORT` is set.
+pub(crate) const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:8420";
 
-/// Initial retry delay between failed `check_console_ready` attempts.
-const CONSOLE_READY_INITIAL_BACKOFF: Duration = Duration::from_millis(250);
+/// Default DNS-over-HTTPS JSON endpoint for domain TXT verification.
+pub(crate) const DEFAULT_DNS_JSON_ENDPOINT: &str = "https://dns.google/resolve";
 
-/// Maximum retry delay between failed `check_console_ready` attempts.
-const CONSOLE_READY_MAX_BACKOFF: Duration = Duration::from_secs(4);
+/// Initial retry delay between background hybrid Worker capability probes.
+const CAPABILITIES_SYNC_INITIAL_BACKOFF: Duration = Duration::from_secs(2);
 
-/// Polls the paired hybrid Worker's console readiness endpoint with bounded
-/// exponential backoff up to `max_wait`.
+/// Maximum retry delay between background hybrid Worker capability probes
+/// before the paired Worker converges.
+const CAPABILITIES_SYNC_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Periodic re-check interval once the paired Worker is healthy and converged.
+const CAPABILITIES_SYNC_STEADY_INTERVAL: Duration = Duration::from_secs(300);
+
+/// Resolves the TCP listen address from explicit `--listen` / `HUB_LISTEN`,
+/// falling back to `0.0.0.0:$PORT` when `PORT` is set (standard container
+/// runtime contract), and finally `127.0.0.1:8420` for local serving.
 ///
-/// Retrying startup readiness avoids cold-start race conditions when Native
-/// and its paired Worker deploy or restart concurrently, while failing closed
-/// once `max_wait` elapses.
-pub(crate) async fn check_console_ready_with_retry(
-    work: &aos_hub_native::storage_work::RemoteStorageWorkClient,
-    max_wait: Duration,
-) -> Result<()> {
-    let deadline = tokio::time::Instant::now() + max_wait;
-    let backoff = aos_core::retry::ExponentialBackoff::new(
-        CONSOLE_READY_INITIAL_BACKOFF,
-        CONSOLE_READY_MAX_BACKOFF,
-    );
-    let mut attempt: u32 = 0;
+/// # Errors
+///
+/// Returns an error if `PORT` is set to a non-numeric or zero port number.
+pub(crate) fn resolve_listen_addr(
+    explicit_listen: Option<&str>,
+    port_env: Option<&str>,
+) -> Result<String> {
+    if let Some(listen) = explicit_listen
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        return Ok(listen.to_owned());
+    }
+    if let Some(raw_port) = port_env.map(str::trim).filter(|value| !value.is_empty()) {
+        let port = raw_port
+            .parse::<u16>()
+            .with_context(|| format!("PORT must be a valid TCP port (got '{raw_port}')"))?;
+        anyhow::ensure!(port > 0, "PORT must be greater than 0");
+        return Ok(format!("0.0.0.0:{port}"));
+    }
+    Ok(DEFAULT_LISTEN_ADDR.to_owned())
+}
 
-    loop {
-        attempt = attempt.saturating_add(1);
-        match work.check_console_ready().await {
-            Ok(()) => {
-                if attempt > 1 {
-                    tracing::info!(
-                        attempt,
-                        "hybrid Worker console readiness succeeded after retry"
-                    );
-                }
-                return Ok(());
-            }
-            Err(error) => {
-                let now = tokio::time::Instant::now();
-                if now >= deadline {
-                    return Err(error).with_context(|| {
-                        format!(
-                            "hybrid Worker console readiness failed after {attempt} attempts ({}s budget)",
-                            max_wait.as_secs()
-                        )
-                    });
-                }
-                let remaining = deadline.saturating_duration_since(now);
-                let sleep_for = backoff
-                    .delay_for_attempt(attempt.saturating_sub(1))
-                    .min(remaining);
-                tracing::warn!(
-                    attempt,
-                    retry_ms = sleep_for.as_millis() as u64,
-                    error = %format!("{error:#}"),
-                    "hybrid Worker console readiness check failed; retrying"
-                );
-                tokio::time::sleep(sleep_for).await;
-            }
+/// Trims accidental trailing `\r`/`\n` line endings from UTF-8 secret files
+/// (commonly added by secret-mount tooling) while preserving raw binary keys
+/// and any 32-byte key whose final byte happens to be `0x0a`/`0x0d`.
+pub(crate) fn trim_utf8_secret(raw: &[u8]) -> &[u8] {
+    if let Ok(text) = std::str::from_utf8(raw) {
+        let trimmed = text.trim_end_matches(['\r', '\n']);
+        if trimmed.len() >= 32 {
+            return trimmed.as_bytes();
         }
     }
+    raw
+}
+
+/// Continuously reconciles paired hybrid Worker capabilities in the background
+/// so Native becomes fully synced automatically once the Worker comes online or
+/// finishes a rolling deploy without requiring a process restart.
+pub(crate) fn spawn_hybrid_capabilities_sync(
+    supervisor: &aos_hub_native::supervisor::TaskSupervisor,
+    work: Arc<aos_hub_native::storage_work::RemoteStorageWorkClient>,
+) {
+    supervisor.spawn_supervised("hybrid-worker-capabilities-sync", 360, move |ctx| {
+        let work = Arc::clone(&work);
+        async move {
+            let backoff = aos_core::retry::ExponentialBackoff::new(
+                CAPABILITIES_SYNC_INITIAL_BACKOFF,
+                CAPABILITIES_SYNC_MAX_BACKOFF,
+            );
+            let mut attempt: u32 = 0;
+            let mut converged = false;
+
+            loop {
+                if ctx.is_cancelled() {
+                    break;
+                }
+                ctx.heartbeat();
+                let sleep_for = match work.probe_console_readiness().await {
+                    Ok(aos_hub_native::storage_work::ConsoleReadiness::Ready) => {
+                        if !converged {
+                            tracing::info!(
+                                attempts = attempt + 1,
+                                "hybrid Worker capabilities and console bundle converged"
+                            );
+                        }
+                        converged = true;
+                        attempt = 0;
+                        CAPABILITIES_SYNC_STEADY_INTERVAL
+                    }
+                    Ok(aos_hub_native::storage_work::ConsoleReadiness::AssetVersionSkew {
+                        expected,
+                        actual,
+                    }) => {
+                        converged = false;
+                        attempt = attempt.saturating_add(1);
+                        let delay = backoff.delay_for_attempt(attempt.saturating_sub(1));
+                        tracing::warn!(
+                            attempt,
+                            expected_asset_version = expected,
+                            actual_asset_version = actual.as_deref().unwrap_or("<missing>"),
+                            retry_secs = delay.as_secs(),
+                            "hybrid Worker console bundle version still differs from Native; retrying"
+                        );
+                        delay
+                    }
+                    Err(error) => {
+                        converged = false;
+                        attempt = attempt.saturating_add(1);
+                        let delay = backoff.delay_for_attempt(attempt.saturating_sub(1));
+                        tracing::warn!(
+                            attempt,
+                            retry_secs = delay.as_secs(),
+                            error = %format!("{error:#}"),
+                            "hybrid Worker capabilities sync failed; retrying"
+                        );
+                        delay
+                    }
+                };
+                ctx.heartbeat();
+                if !ctx.sleep(sleep_for).await {
+                    break;
+                }
+            }
+        }
+    });
 }
 
 /// Builds a reloadable file loader that computes a metadata+content fingerprint
@@ -422,5 +485,41 @@ pub(crate) async fn execute_maintenance_job(
                 "ignoring non-maintenance job on native maintenance queue"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_LISTEN_ADDR, resolve_listen_addr, trim_utf8_secret};
+
+    #[test]
+    fn resolve_listen_addr_prefers_explicit_then_port_then_default() {
+        assert_eq!(
+            resolve_listen_addr(Some("127.0.0.1:9999"), Some("8080")).unwrap(),
+            "127.0.0.1:9999"
+        );
+        assert_eq!(
+            resolve_listen_addr(None, Some("8080")).unwrap(),
+            "0.0.0.0:8080"
+        );
+        assert_eq!(
+            resolve_listen_addr(Some("   "), Some("9000")).unwrap(),
+            "0.0.0.0:9000"
+        );
+        assert_eq!(resolve_listen_addr(None, None).unwrap(), DEFAULT_LISTEN_ADDR);
+        assert!(resolve_listen_addr(None, Some("0")).is_err());
+        assert!(resolve_listen_addr(None, Some("not-a-port")).is_err());
+    }
+
+    #[test]
+    fn trim_utf8_secret_strips_trailing_newlines_without_shrinking_32_byte_raw_keys() {
+        let with_crlf = b"0123456789abcdef0123456789abcdef\r\n";
+        assert_eq!(
+            trim_utf8_secret(with_crlf),
+            b"0123456789abcdef0123456789abcdef"
+        );
+        // Exact 32-byte key ending in 0x0a stays intact at 32 bytes.
+        let exact_32 = b"0123456789abcdef0123456789abcde\n";
+        assert_eq!(trim_utf8_secret(exact_32), exact_32);
     }
 }

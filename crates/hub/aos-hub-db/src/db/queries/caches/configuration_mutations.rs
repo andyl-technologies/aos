@@ -142,6 +142,93 @@ impl Database {
         Ok(cache_id)
     }
 
+    /// Creates a binary cache with its authorization scope and initial GC
+    /// topology and atomically commits its reviewed control plan in one checked
+    /// SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid/duplicate slug, an expired or consumed
+    /// plan, or database failure.
+    pub async fn apply_create_binary_cache_plan(
+        &self,
+        cache: &BinaryCache,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        if cache.org_id.is_none() {
+            aos_hub_model::domain::iam::validate_org_slug(&cache.slug).map_err(|error| {
+                anyhow::anyhow!("invalid standalone cache slug '{}': {error}", cache.slug)
+            })?;
+        }
+        if self.binary_cache_by_slug(&cache.slug).await?.is_some() {
+            bail!("a cache already exists at '{}'", cache.slug);
+        }
+        if self.registry_by_slug(&cache.slug).await?.is_some() {
+            bail!(
+                "a registry already exists at '{}' (slugs are unique across registries and caches)",
+                cache.slug
+            );
+        }
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let mut statements = vec![
+            plan_commit,
+            Statement::new(
+                "INSERT INTO authorization_scopes
+                 (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                 VALUES (?1, 'binary_cache', ?2, ?3, ?1, ?4)",
+                vals![
+                    cache.stable_id,
+                    cache.org_id,
+                    cache.owner_scope_key,
+                    cache.created_at
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 VALUES (?1, ?1, 0)",
+                vals![cache.stable_id],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO authorization_scope_ancestors
+                 (descendant_scope_key, ancestor_scope_key, depth)
+                 SELECT ?1, ancestor_scope_key, depth + 1
+                   FROM authorization_scope_ancestors
+                  WHERE descendant_scope_key = ?2",
+                vals![cache.stable_id, cache.owner_scope_key],
+            )
+            .unchecked(),
+            Statement::new(
+                "INSERT INTO binary_caches
+                 (id, stable_id, org_id, slug, name, visibility,
+                  priority, compression, want_mass_query, created_at, scope_key,
+                  owner_scope_key)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?2, ?11)",
+                vals![
+                    cache.id,
+                    cache.stable_id,
+                    cache.org_id,
+                    cache.slug,
+                    cache.name,
+                    cache.visibility,
+                    cache.priority,
+                    cache.compression,
+                    cache.want_mass_query,
+                    cache.created_at,
+                    cache.owner_scope_key,
+                ],
+            )
+            .expecting(1),
+        ];
+        statements.extend(Self::new_cache_gc_topology_statements(
+            cache.id,
+            cache.created_at,
+        )?);
+        self.backend.checked_batch(&statements).await
+    }
+
     /// Update a cache's mutable fields. Returns `false` if no cache has `id`.
     ///
     /// # Errors
@@ -264,11 +351,13 @@ impl Database {
                        SELECT id FROM surface_placements WHERE cache_id = ?1)))"
         );
 
-        let mut statements = vec![Statement::new(
-            format!("UPDATE binary_caches SET updated_at = updated_at WHERE {cache_guard}"),
-            vals![id, scope_key],
-        )
-        .expecting(1)];
+        let mut statements = vec![
+            Statement::new(
+                format!("UPDATE binary_caches SET updated_at = updated_at WHERE {cache_guard}"),
+                vals![id, scope_key],
+            )
+            .expecting(1),
+        ];
         statements.extend(cleanup::delete_terminal_direct_upload_sessions_statements(
             cleanup::CACHE_SESSION_FILTER,
             None,

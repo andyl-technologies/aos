@@ -128,9 +128,9 @@ aos-module-format = { workspace = true }
 aos-registry-authoring = { workspace = true, features = ["test-support"] }
 aos-release-format = { workspace = true }
 aos-hub-native = { workspace = true }
-aos-hub-db = { workspace = true }
+aos-hub-db = { workspace = true, features = ["database"] }
 aos-hub-model = { workspace = true }
-aos-hub-service = { workspace = true, features = ["test-fixtures"] }
+aos-hub-service = { workspace = true, features = ["full-service", "embedded-assets", "test-fixtures"] }
 ed25519-dalek = { workspace = true }
 tar = { workspace = true }
 uuid = { workspace = true }

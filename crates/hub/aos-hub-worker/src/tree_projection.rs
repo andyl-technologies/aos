@@ -43,7 +43,7 @@ pub(crate) struct VerifiedSource {
 
 #[cfg_attr(not(target_arch = "wasm32"), async_trait::async_trait)]
 #[cfg_attr(target_arch = "wasm32", async_trait::async_trait(?Send))]
-pub(crate) trait SourceReader: aos_hub_db::backend::BackendBounds {
+pub(crate) trait SourceReader: aos_hub_service::fetch::BackendBounds {
     async fn read(&self, path: &str, maximum: usize) -> Result<Option<VerifiedSource>>;
 }
 

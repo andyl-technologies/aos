@@ -61,6 +61,9 @@ pub(crate) struct NativeDestination {
     pub copied_parts: Vec<DirectManifestPart>,
     /// Positive closure identity for the final object.
     pub final_object: Option<NativeObject>,
+    /// Monotonic per-key attempt stamp bound to this destination's final write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_attempt: Option<u64>,
     /// Current grants and positive client observations indexed by part number.
     pub parts: BTreeMap<u32, NativePartState>,
 }
@@ -89,6 +92,9 @@ pub(crate) struct NativeUploadState {
     /// Used to enforce a bounded `dispatch_lag` before read-back settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_dispatched_at: Option<i64>,
+    /// Monotonic guard attempt stamp attached to the in-flight `pending` final write.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_attempt: Option<u64>,
     /// Bounded parsed metadata produced only after full source verification.
     pub projection: Option<aos_hub_db::hybrid_ingress::HybridObjectProjection>,
     /// Full-object SHA-256 independently measured from a closed stage.
@@ -101,6 +107,11 @@ pub(crate) struct NativeUploadState {
     pub baseline: Option<NativeBaseline>,
     /// Permanent content mismatch, preventing repeated expensive verification.
     pub integrity_failed: bool,
+    /// Whether the underlying storage provider is qualified to refuse late
+    /// `UploadPart` requests after `CompleteMultipartUpload` or
+    /// `AbortMultipartUpload` (`UP-19`). Defaults to `false` (fail-closed wait).
+    #[serde(default)]
+    pub provider_refuses_late_parts: bool,
 }
 
 impl NativeUploadState {

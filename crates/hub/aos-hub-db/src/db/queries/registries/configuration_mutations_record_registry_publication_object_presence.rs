@@ -400,6 +400,135 @@ impl Database {
             .await
     }
 
+    /// Creates or replaces a registry mirror under CAS and atomically commits
+    /// its reviewed control plan in one checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unsafe URLs, invalid closed values, stale/missing
+    /// mirror state, an expired/consumed plan, or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_set_registry_mirror_plan(
+        &self,
+        registry_id: i64,
+        source_url: &str,
+        refspec: &str,
+        auth_secret_ref: &str,
+        mode: &str,
+        signature_policy: &str,
+        interval_seconds: i64,
+        expected_resource_version: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        aos_hub_model::url_guard::is_safe_remote_url(source_url)
+            .with_context(|| format!("rejecting mirror upstream '{source_url}'"))?;
+        if !matches!(mode, "full" | "pull_through") {
+            bail!("mirror mode must be full or pull_through");
+        }
+        if !matches!(signature_policy, "required" | "allow_unsigned") {
+            bail!("signature policy must be required or allow_unsigned");
+        }
+        if (mode == "full" && interval_seconds <= 0) || interval_seconds < 0 {
+            bail!("full mirrors require a positive interval");
+        }
+        let stored_mode = if mode == "pull_through" {
+            "pullthrough"
+        } else {
+            mode
+        };
+        let verify = signature_policy == "required";
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let mutation = if let Some(expected) = expected_resource_version {
+            Statement::new(
+                "UPDATE mirror_sources SET upstream_url = ?2, refspec = ?3,
+                 auth_secret_ref = ?4, mode = ?5, verify = ?6,
+                 schedule_secs = ?7, last_sync_status = NULL,
+                 last_sync_error = NULL, resource_version = resource_version + 1
+                 WHERE registry_id = ?1 AND resource_version = ?8",
+                vals![
+                    registry_id,
+                    source_url,
+                    refspec,
+                    auth_secret_ref,
+                    stored_mode,
+                    verify,
+                    interval_seconds,
+                    expected
+                ],
+            )
+            .expecting(1)
+        } else {
+            Statement::new(
+                "INSERT INTO mirror_sources
+                 (registry_id, upstream_url, refspec, auth_secret_ref, mode,
+                  verify, schedule_secs, resource_version)
+                 SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, 1
+                 WHERE EXISTS (SELECT 1 FROM registries WHERE id = ?1)
+                   AND NOT EXISTS (SELECT 1 FROM mirror_sources WHERE registry_id = ?1)",
+                vals![
+                    registry_id,
+                    source_url,
+                    refspec,
+                    auth_secret_ref,
+                    stored_mode,
+                    verify,
+                    interval_seconds
+                ],
+            )
+            .expecting(1)
+        };
+        self.backend.checked_batch(&[plan_commit, mutation]).await
+    }
+
+    /// Deletes a registry mirror under CAS, advances the parent registry
+    /// generation, and atomically commits its reviewed control plan in one
+    /// checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error while a mirror original is retained, for a stale mirror
+    /// or registry version, an expired/consumed plan, or database failure.
+    pub async fn apply_delete_registry_mirror_plan(
+        &self,
+        registry_id: i64,
+        expected_resource_version: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let registry = self
+            .registry_by_id(registry_id)
+            .await?
+            .context("mirror registry disappeared")?;
+        anyhow::ensure!(
+            self.backend
+                .query_opt(
+                    "SELECT 1 FROM mirror_import_objects WHERE registry_id = ?1 LIMIT 1",
+                    &vals![registry_id]
+                )
+                .await?
+                .is_none(),
+            "mirror configuration retains an unresolved or unacknowledged original"
+        );
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                CheckedStatement::exact(
+                    "UPDATE registries SET resource_version = resource_version + 1, updated_at = ?3
+                   WHERE id = ?1 AND resource_version = ?2
+                     AND NOT EXISTS (SELECT 1 FROM mirror_import_objects WHERE registry_id = ?1)",
+                    vals![registry_id, registry.resource_version, commit.applied_at],
+                    1,
+                ),
+                CheckedStatement::exact(
+                    "DELETE FROM mirror_sources WHERE registry_id = ?1 AND resource_version = ?2
+                   AND NOT EXISTS (SELECT 1 FROM mirror_import_objects WHERE registry_id = ?1)",
+                    vals![registry_id, expected_resource_version],
+                    1,
+                ),
+            ])
+            .await
+    }
+
     /// Begins a mutable-pointer advance by first clearing the placement watermark.
     ///
     /// A crash between the clear and progress transition is fail-closed: readers
@@ -460,7 +589,18 @@ impl Database {
                            ON pp.publication_id = pub.publication_id AND pp.placement_id = p.id
                          WHERE p.id = ?2 AND p.resource_version = ?3
                            AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
-                           AND pp.state = 'preparing')",
+                           AND pp.state = 'preparing'
+                           AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                             WHERE auth.registry_id = p.registry_id
+                               AND (auth.reconciliation_state <> 'ready'
+                                 OR auth.observed_generation IS NULL
+                                 OR auth.observed_generation <> auth.desired_generation
+                                 OR auth.observed_placement_id <> auth.desired_placement_id))
+                           AND NOT EXISTS (SELECT 1 FROM registry_publication_state ps
+                             WHERE ps.registry_id = p.registry_id
+                               AND NOT ((ps.current_publication_id IS NULL
+                                   AND pub.parent_publication_id IS NULL)
+                                 OR ps.current_publication_id = pub.parent_publication_id)))",
                     vals![
                         publication_id,
                         placement_id,
@@ -556,6 +696,17 @@ impl Database {
                          JOIN registry_publications pub ON pub.registry_id = p.registry_id
                          WHERE p.id = ?2 AND p.resource_version = ?3
                        AND pub.publication_id = ?1 AND pub.state = 'writing_pointers'
+                       AND NOT EXISTS (SELECT 1 FROM surface_write_authorities auth
+                         WHERE auth.registry_id = p.registry_id
+                           AND (auth.reconciliation_state <> 'ready'
+                             OR auth.observed_generation IS NULL
+                             OR auth.observed_generation <> auth.desired_generation
+                             OR auth.observed_placement_id <> auth.desired_placement_id))
+                       AND NOT EXISTS (SELECT 1 FROM registry_publication_state ps
+                         WHERE ps.registry_id = p.registry_id
+                           AND NOT ((ps.current_publication_id IS NULL
+                               AND pub.parent_publication_id IS NULL)
+                             OR ps.current_publication_id = pub.parent_publication_id))
                        AND EXISTS (SELECT 1 FROM registry_publication_placements pp
                          WHERE pp.publication_id = ?1 AND pp.placement_id = ?2
                            AND pp.state IN ('writing_pointers', 'ready'))
@@ -1076,6 +1227,241 @@ impl Database {
         Ok(true)
     }
 
+    /// Applies a reviewed registry configuration update, change-request
+    /// revision, audit record, outbox event, and plan completion in one atomic
+    /// checked SQL batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the registry version or route posture changed,
+    /// the plan is expired/consumed/invalid, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_update_registry_plan(
+        &self,
+        registry_id: i64,
+        expected_version: i64,
+        visibility: &str,
+        crawl_policy: &str,
+        llms_txt_body: Option<&str>,
+        trust_keys: &[String],
+        commit: &AtomicPlanCommit<'_>,
+        actor_label: &str,
+    ) -> Result<()> {
+        let current = self
+            .registry_by_id(registry_id)
+            .await?
+            .context("registry does not exist")?;
+        if current.resource_version != expected_version {
+            bail!("registry changed after planning");
+        }
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let now = commit.applied_at;
+        let next_version = expected_version + 1;
+        let old_json = serde_json::to_string(&serde_json::json!({
+            "stableId": &current.stable_id,
+            "slug": &current.slug,
+            "visibility": &current.visibility,
+            "crawlPolicy": &current.crawl_policy,
+            "llmsTxtBody": &current.llms_txt_body,
+            "trustKeys": &current.trust_keys,
+            "resourceVersion": expected_version,
+        }))?;
+        let new_json = serde_json::to_string(&serde_json::json!({
+            "stableId": &current.stable_id,
+            "slug": &current.slug,
+            "visibility": visibility,
+            "crawlPolicy": crawl_policy,
+            "llmsTxtBody": llms_txt_body,
+            "trustKeys": trust_keys,
+            "resourceVersion": next_version,
+        }))?;
+        let event_id = uuid::Uuid::new_v4().simple().to_string();
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "changeId": commit.plan_id,
+            "registryId": &current.stable_id,
+            "slug": &current.slug,
+            "resourceVersion": next_version,
+        }))?;
+        let event = NewTopologyEvent {
+            event_id: &event_id,
+            event_name: "registry.configuration.updated",
+            owner_scope_key: &current.scope_key,
+            resource_kind: "registry",
+            resource_stable_id: &current.stable_id,
+            resource_generation_key: next_version,
+            actor_kind: commit.actor_kind,
+            actor_id: commit.actor_id,
+            actor_label,
+            payload_json: &payload_json,
+            occurred_at: now,
+        };
+        let summary = format!("update registry '{}' configuration", current.slug);
+        self.backend
+            .checked_batch(&[
+                plan_commit,
+                Statement::new(
+                    "UPDATE registries SET visibility = ?3, crawl_policy = ?4,
+                     llms_txt_body = ?5, trust_keys = ?6,
+                     resource_version = resource_version + 1, updated_at = ?7
+                     WHERE id = ?1 AND resource_version = ?2
+                       AND (?3 = 'public' OR (
+                         NOT EXISTS (
+                           SELECT 1 FROM routes r
+                           WHERE r.registry_id = ?1 AND r.enabled = 1
+                             AND r.access_policy_kind = 'public')
+                         AND NOT EXISTS (
+                           SELECT 1 FROM instance_oci_routes ir
+                           WHERE ir.enabled = 1
+                             AND ir.access_policy_kind = 'public'
+                             AND (ir.default_registry_id = ?1
+                               OR EXISTS (
+                                 SELECT 1 FROM registry_oci_namespaces ns
+                                 WHERE ns.registry_id = ?1 AND ns.enabled = 1)))))
+                       AND (?3 <> 'private' OR NOT EXISTS (
+                         SELECT 1 FROM routes r
+                         WHERE r.registry_id = ?1 AND r.enabled = 1
+                           AND r.access_policy_kind IN ('external_provider', 'private_network')
+                           AND r.access_policy_json NOT LIKE '%\"restricted\":true%'))",
+                    vals![
+                        registry_id,
+                        expected_version,
+                        visibility,
+                        crawl_policy,
+                        llms_txt_body,
+                        serde_json::to_string(trust_keys)?,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO change_requests
+                     (change_id, actor_kind, actor_id, actor_label, scope, status,
+                      summary, created_at, applied_at)
+                     SELECT ?1, ?2, ?3, ?4, scope_key, 'applied', ?6, ?7, ?7
+                       FROM registries WHERE id = ?5 AND resource_version = ?8",
+                    vals![
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
+                        sanitize_log_text(actor_label),
+                        registry_id,
+                        summary,
+                        now,
+                        next_version
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO change_request_revisions
+                     (change_id, object_type, object_id, op, old_json, new_json, seq)
+                     VALUES (?1, 'registry', ?2, 'update', ?3, ?4, 0)",
+                    vals![commit.plan_id, current.stable_id, old_json, new_json],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO audit_log
+                     (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                      action, scope, detail, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5,
+                             'registry.configuration.updated', ?6, ?7, ?8)",
+                    vals![
+                        event_id,
+                        commit.plan_id,
+                        commit.actor_kind,
+                        commit.actor_id,
+                        sanitize_log_text(actor_label),
+                        current.scope_key,
+                        payload_json,
+                        now
+                    ],
+                )
+                .expecting(1),
+                Self::topology_event_statement(&event),
+            ])
+            .await
+    }
+
+    /// Atomically changes a registry's visibility and disables every enabled
+    /// route (both registry `routes` and `instance_oci_routes`) that the new
+    /// visibility does not admit (`Hub.Delivery.Access.lockDown`, `KER-4`).
+    ///
+    /// Compare-and-swaps `registries.resource_version` first inside the single
+    /// `checked_batch` so any concurrent route enable/update that observed the
+    /// prior visibility is serialized against the lockdown. Returns `Ok(true)`
+    /// when applied, or `Ok(false)` when the registry is missing or
+    /// `expected_version` is stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid visibility value or database failure.
+    pub async fn lock_down_registry_visibility(
+        &self,
+        registry_id: i64,
+        expected_version: i64,
+        visibility: &str,
+    ) -> Result<bool> {
+        if !matches!(visibility, "public" | "internal" | "private") {
+            bail!("invalid registry visibility");
+        }
+        let now = unix_now();
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE registries
+                    SET visibility = ?3,
+                        resource_version = resource_version + 1,
+                        updated_at = ?4
+                  WHERE id = ?1 AND resource_version = ?2",
+                vals![registry_id, expected_version, visibility, now],
+            )
+            .expecting(1),
+        ];
+        if visibility != "public" {
+            statements.push(
+                Statement::new(
+                    "UPDATE routes
+                        SET enabled = 0,
+                            resource_version = resource_version + 1,
+                            updated_at = ?2
+                      WHERE registry_id = ?1 AND enabled = 1
+                        AND (access_policy_kind = 'public'
+                          OR (?3 = 'private'
+                            AND access_policy_kind IN ('external_provider', 'private_network')
+                            AND access_policy_json NOT LIKE '%\"restricted\":true%'))",
+                    vals![registry_id, now, visibility],
+                )
+                .unchecked(),
+            );
+            statements.push(
+                Statement::new(
+                    "UPDATE instance_oci_routes
+                        SET enabled = 0,
+                            resource_version = resource_version + 1,
+                            updated_at = ?2
+                      WHERE enabled = 1
+                        AND access_policy_kind = 'public'
+                        AND (default_registry_id = ?1
+                          OR EXISTS (
+                            SELECT 1 FROM registry_oci_namespaces ns
+                             WHERE ns.registry_id = ?1 AND ns.enabled = 1
+                          ))",
+                    vals![registry_id, now],
+                )
+                .unchecked(),
+            );
+        }
+        if let Err(error) = self.backend.checked_batch(&statements).await {
+            if self
+                .registry_by_id(registry_id)
+                .await?
+                .is_none_or(|record| record.resource_version != expected_version)
+            {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+        Ok(true)
+    }
+
     /// Applies a registry configuration fixture through the production atomic path.
     ///
     /// This helper is absent from optimized production builds and exists only
@@ -1181,8 +1567,26 @@ impl Database {
             validate_key_bytes(parent, "parent publication id", 64)?;
         }
         let now = unix_now();
+        let pub_inc_key = crate::db::publication_restore::publication_incarnation_config_key(
+            &input.publication_id,
+        );
         self.backend
             .checked_batch(&[
+                // PUB-A2 / PUB-J1 / PUB-D1: Lock the owning `registries` row
+                // first so publication creation serializes against concurrent
+                // `surface_write_authorities` changes and refuses admission
+                // while post-restore quarantine is active.
+                Statement::new(
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )",
+                    vals![input.registry_id],
+                )
+                .expecting(1),
                 Statement::new(
                     "INSERT INTO registry_publication_state
                      (registry_id, current_publication_id, next_ordinal,
@@ -1204,6 +1608,11 @@ impl Database {
                      LEFT JOIN orgs org ON org.id = registry.org_id
                      WHERE state.registry_id = ?2
                        AND (registry.org_id IS NULL OR org.deleted_at IS NULL)
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_write_authorities auth
+                          WHERE auth.registry_id = state.registry_id
+                            AND auth.reconciliation_state <> 'ready'
+                       )
                        AND (state.current_publication_id = ?7 OR
                             (state.current_publication_id IS NULL AND CAST(?7 AS VARCHAR) IS NULL))",
                     vals![
@@ -1229,6 +1638,21 @@ impl Database {
                     vals![input.registry_id, input.publication_id, now],
                 )
                 .expecting(1),
+                // PUB-D1: Stamp the in-flight publication's creation
+                // incarnation atomically so pre-restore publications can never
+                // advance or commit after a database restore.
+                Statement::new(
+                    "INSERT INTO instance_config (config_key, value)
+                     SELECT ?1,
+                            COALESCE(
+                              (SELECT value FROM instance_config
+                                WHERE config_key = 'deployment_incarnation'),
+                              '0'
+                            )
+                     ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                    vals![pub_inc_key],
+                )
+                .unchecked(),
             ])
             .await?;
         self.registry_publication(&input.publication_id)
@@ -1238,26 +1662,50 @@ impl Database {
 
     /// Reopens an exact failed publication that has never become visible.
     ///
-    /// The registry head must still equal the publication's frozen parent.
+    /// The registry head must still equal the publication's frozen parent, and
+    /// no write-authority promotion may be in flight (`PUB-A2` / `PUB-J1`).
     /// Object identities remain immutable; admission replays their idempotent
     /// declarations after this state reset.
     ///
     /// # Errors
     ///
-    /// Returns an error for a malformed id, stale parent, non-failed state, or
-    /// database failure.
+    /// Returns an error for a malformed id, stale parent, in-flight write
+    /// authority promotion, non-failed state, or database failure.
     pub async fn retry_failed_registry_publication(
         &self,
         publication_id: &str,
         now: i64,
     ) -> Result<RegistryPublicationRecord> {
         validate_key_bytes(publication_id, "publication id", 64)?;
+        let publication = self
+            .registry_publication(publication_id)
+            .await?
+            .context("failed registry publication not found")?;
+        let pub_inc_key =
+            crate::db::publication_restore::publication_incarnation_config_key(publication_id);
         self.backend
             .checked_batch(&[
                 Statement::new(
+                    "UPDATE registries SET updated_at = updated_at
+                      WHERE id = ?1
+                        AND NOT EXISTS (
+                          SELECT 1 FROM instance_config
+                           WHERE config_key = 'restore_reconciliation_pending'
+                             AND value IN ('1', 'true', 'on')
+                        )",
+                    vals![publication.registry_id],
+                )
+                .expecting(1),
+                Statement::new(
                     "UPDATE registry_publications SET state = 'preparing',
-                       completed_at = NULL, retired_at = NULL
+                       completed_at = NULL, retired_at = NULL,
+                       mutation_version = mutation_version + 1
                      WHERE publication_id = ?1 AND state = 'failed'
+                       AND NOT EXISTS (
+                         SELECT 1 FROM surface_write_authorities auth
+                          WHERE auth.registry_id = registry_publications.registry_id
+                            AND auth.reconciliation_state <> 'ready'
+                       )
                        AND EXISTS (SELECT 1 FROM registry_publication_state state
                          WHERE state.registry_id = registry_publications.registry_id
                            AND (state.current_publication_id = registry_publications.parent_publication_id
@@ -1280,6 +1728,18 @@ impl Database {
                          resource_version = resource_version + 1
                      WHERE pending_publication_id = ?1",
                     vals![publication_id, now],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO instance_config (config_key, value)
+                     SELECT ?1,
+                            COALESCE(
+                              (SELECT value FROM instance_config
+                                WHERE config_key = 'deployment_incarnation'),
+                              '0'
+                            )
+                     ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                    vals![pub_inc_key],
                 )
                 .unchecked(),
             ])

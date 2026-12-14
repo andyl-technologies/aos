@@ -1,6 +1,6 @@
 //! Record types, input structs, validators, and shared SQL builders for cache GC topology.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::{CheckedStatement, Statement};
@@ -115,6 +115,93 @@ pub struct WriteObjectIdentity {
     pub sha256: String,
     /// Backend-issued strong entity tag, when available.
     pub strong_etag: Option<String>,
+}
+
+/// Source provenance attached to an active replication write ticket (`CACHE-31`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheReplicationCopyContext {
+    /// Originating placement-copy topology operation ID.
+    pub operation_id: String,
+    /// Source placement ID supplying the replicated bytes.
+    pub source_placement_id: i64,
+    /// Optional reviewed source strong ETag.
+    pub source_expected_etag: Option<String>,
+}
+
+/// Durable active replication-copy record coupled to an active write ticket
+/// (`CACHE-31`, `CACHE-36`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheReplicationCopyRecord {
+    /// Active replication write ticket ID (`repl:...`).
+    pub ticket_id: String,
+    /// Owning binary cache ID.
+    pub cache_id: i64,
+    /// Source placement ID.
+    pub source_placement_id: i64,
+    /// Destination placement ID.
+    pub destination_placement_id: i64,
+    /// Object key being replicated.
+    pub object_key: String,
+    /// Originating topology operation ID.
+    pub operation_id: String,
+    /// Expected byte length from the source.
+    pub declared_size: i64,
+    /// Optional expected SHA-256 hex digest from the source.
+    pub intended_object_hash: Option<String>,
+    /// Optional reviewed source strong ETag.
+    pub source_expected_etag: Option<String>,
+    /// Unix timestamp when the copy attempt began.
+    pub started_at: i64,
+}
+
+/// Default orphan-archive retention grace before reclamation (`CACHE-25`: 7 days).
+pub const CACHE_ORPHAN_ARCHIVE_GRACE_SECS: i64 = 7 * 86_400;
+
+/// One observed binary-cache archive (`nar/...`) not named by any catalogued
+/// `.narinfo` object (`CACHE-25`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CacheOrphanArchiveRecord {
+    /// Placement where the orphan archive was observed.
+    pub placement_id: i64,
+    /// Placement-relative archive key (`nar/...`).
+    pub object_key: String,
+    /// Earliest publication timestamp when this archive was observed orphaned.
+    pub first_seen_at: i64,
+    /// Most recent publication timestamp when this archive was still observed orphaned.
+    pub last_seen_at: i64,
+    /// Most recently observed SHA-256 hex digest.
+    pub observed_sha256: String,
+    /// Most recently observed byte length.
+    pub observed_size: i64,
+    /// Strong provider ETag when available.
+    pub etag: Option<String>,
+    /// Provider upload/object version when available.
+    pub provider_version: Option<String>,
+}
+
+/// Returns the `instance_config` key storing the active copy record for a replication ticket.
+pub(super) fn cache_replication_copy_config_key(ticket_id: &str) -> String {
+    format!("cache_replication_copy:{ticket_id}")
+}
+
+/// Returns the `instance_config` key storing the attempt number that began one inventory generation.
+pub(super) fn cache_inventory_gen_attempt_config_key(cache_id: i64, generation: i64) -> String {
+    format!("cache_inventory_gen_attempt:{cache_id}:{generation}")
+}
+
+/// Returns the `instance_config` key storing the cache inventory attempt counter when a ticket completed.
+pub(super) fn cache_ticket_completed_attempt_config_key(ticket_id: &str) -> String {
+    format!("cache_ticket_completed_attempt:{ticket_id}")
+}
+
+/// Returns the `instance_config` key storing frozen staged-release root object IDs for a mark generation.
+pub(super) fn cache_gc_gen_staged_roots_config_key(cache_id: i64, generation_id: &str) -> String {
+    format!("cache_gc_gen_staged_roots:{cache_id}:{generation_id}")
+}
+
+/// Returns the `instance_config` key storing observed orphan archives for a binary cache.
+pub(super) fn cache_orphan_archives_config_key(cache_id: i64) -> String {
+    format!("cache_orphan_archives:{cache_id}")
 }
 
 /// One active logical Nix cache object projected from the normalized object graph.
@@ -532,6 +619,14 @@ pub struct ObjectDeletionJobRecord {
     pub resource_version: i64,
     /// Provider upload incarnation frozen by the reviewed action.
     pub expected_provider_version: Option<String>,
+    /// Durable worker lease owner token while `state = 'running'`.
+    pub lease_owner: Option<String>,
+    /// Exclusive Unix-second lease deadline while `state = 'running'`.
+    pub lease_expires_at: Option<i64>,
+    /// Monotonic claim counter incremented on every worker claim and takeover.
+    pub claim_epoch: i64,
+    /// Upper bound on total claims before a repeatedly crashing job exits.
+    pub max_claims: i64,
 }
 
 /// Request fields and recorded backend response for one physical deletion attempt.
@@ -587,6 +682,100 @@ pub struct DeletionAttempt {
     pub responded_at: Option<i64>,
     /// Time the response was applied to the job.
     pub finalized_at: Option<i64>,
+    /// Earliest Unix time after which an unanswered or ambiguous delete request
+    /// can no longer land at the provider.
+    pub settlement_expires_at: Option<i64>,
+    /// Time the request was confirmed settled (either by definitive provider
+    /// reply or after `settlement_expires_at` elapsed).
+    pub settled_at: Option<i64>,
+}
+
+/// One open per-location leak record written when a deletion job dies or a
+/// multipart abort cannot be confirmed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheGcLeakRecord {
+    /// Owning binary cache.
+    pub cache_id: i64,
+    /// Placement holding potentially leaked bytes.
+    pub placement_id: i64,
+    /// Placement-relative object key.
+    pub object_key: String,
+    /// Owning organization whose quota holds the residual charge, if any.
+    pub org_id: Option<i64>,
+    /// Originating deletion job or multipart ticket identifier.
+    pub job_id: String,
+    /// Bytes recorded as potentially still stored at this location.
+    pub leaked_bytes: i64,
+    /// Stable failure or abandonment reason.
+    pub reason: String,
+    /// Unix timestamp when the leak record was recorded or last replaced.
+    pub recorded_at: i64,
+}
+
+/// One per-location committed quota charge entry for a binary-cache object.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheLocationQuotaChargeRecord {
+    /// Owning binary cache.
+    pub cache_id: i64,
+    /// Placement storing the charged bytes.
+    pub placement_id: i64,
+    /// Placement-relative object key.
+    pub object_key: String,
+    /// Organization charged for this location.
+    pub org_id: i64,
+    /// Exact bytes currently charged for this location.
+    pub charged_bytes: i64,
+    /// Last update timestamp in Unix seconds.
+    pub updated_at: i64,
+}
+
+/// Dedicated lifecycle row tracking a binary-cache multipart upload beside its
+/// write ticket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CacheMultipartUploadRecord {
+    /// Write ticket identifier shared with `cache_write_tickets`.
+    pub ticket_id: String,
+    /// Owning binary cache.
+    pub cache_id: i64,
+    /// Target write placement.
+    pub placement_id: i64,
+    /// Placement-relative object key.
+    pub object_key: String,
+    /// Lifecycle state: `creating`, `ready`, `completing`, `aborting`,
+    /// `completed`, `aborted`, or `leaked`.
+    pub state: String,
+    /// Provider multipart upload session identifier once attached.
+    pub backend_upload_id: Option<String>,
+    /// Exclusive create-request ownership token while create is in flight.
+    pub create_token: Option<String>,
+    /// Unix time the provider `create_multipart` request was dispatched.
+    pub create_dispatched_at: Option<i64>,
+    /// Exclusive Unix expiry of the signed `create_multipart` request.
+    pub create_expires_at: Option<i64>,
+    /// Unix time the `create_multipart` request was closed.
+    pub create_closed_at: Option<i64>,
+    /// Optional completion ownership token.
+    pub complete_token: Option<String>,
+    /// Unix time the provider `complete_multipart` request was dispatched.
+    pub complete_dispatched_at: Option<i64>,
+    /// Exclusive Unix expiry of the signed `complete_multipart` request.
+    pub complete_expires_at: Option<i64>,
+    /// Unix time the `complete_multipart` request was closed.
+    pub complete_closed_at: Option<i64>,
+    /// Total object size declared by the owning ticket.
+    pub declared_size: i64,
+    /// Count of declared/admitted parts.
+    pub declared_parts_count: i64,
+    /// Cumulative declared bytes across admitted parts (bounded by `declared_size`).
+    pub declared_parts_bytes: i64,
+    /// Bytes recorded as leaked when `state = 'leaked'`.
+    pub leaked_bytes: i64,
+    /// Optimistic concurrency version.
+    pub resource_version: i64,
+    /// Creation time in Unix seconds.
+    pub created_at: i64,
+    /// Settlement time in Unix seconds once `state` is terminal.
+    pub settled_at: Option<i64>,
 }
 
 /// Exact response persisted before a deletion job can become terminal.
@@ -1131,7 +1320,6 @@ pub(super) fn row_to_cache_gc_state(row: &Row) -> Result<CacheGcStateRecord> {
     })
 }
 
-
 /// Builds the quota half of an atomic quota-reservation/write-ticket batch.
 ///
 /// Every organization gets an `org_usage` row at creation. Keeping this update
@@ -1147,8 +1335,9 @@ pub(super) fn quota_reservation_statements(
     let Some(org_id) = org_id else {
         return Vec::new();
     };
-    vec![Statement::new(
-        "UPDATE org_usage
+    vec![
+        Statement::new(
+            "UPDATE org_usage
          SET used_bytes = CASE WHEN used_bytes + ?2 < 0 THEN 0
                ELSE used_bytes + ?2 END,
              object_count = CASE WHEN object_count + ?3 < 0 THEN 0
@@ -1161,11 +1350,11 @@ pub(super) fn quota_reservation_statements(
            AND ((SELECT max_objects FROM org_quotas WHERE org_id = ?1) IS NULL
              OR (CASE WHEN object_count + ?3 < 0 THEN 0 ELSE object_count + ?3 END)
                <= (SELECT max_objects FROM org_quotas WHERE org_id = ?1))",
-        vals![org_id, delta_bytes, delta_objects, now],
-    )
-    .expecting(1)]
+            vals![org_id, delta_bytes, delta_objects, now],
+        )
+        .expecting(1),
+    ]
 }
-
 
 /// Rechecks staged roots and their dependency closure inside a deletion fence.
 ///

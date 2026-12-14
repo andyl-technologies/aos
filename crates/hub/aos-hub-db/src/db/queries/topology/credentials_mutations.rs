@@ -3,7 +3,8 @@
 use super::*;
 
 impl Database {
-    /// Persist a newly-registered WebAuthn credential, returning its id.
+    /// Persist a newly-registered WebAuthn credential bound to the user's
+    /// current `owner_incarnation`, returning its id.
     ///
     /// `credential_id` is the base64url of the authenticator's raw credential
     /// id; `public_key` is the base64 of its COSE public key. `sign_count` is
@@ -11,8 +12,9 @@ impl Database {
     ///
     /// # Errors
     ///
-    /// Returns an error on database failure, including a `UNIQUE(credential_id)`
-    /// violation when the same credential is registered twice.
+    /// Returns an error if `sign_count` is negative, the user is not live, a
+    /// `UNIQUE(credential_id)` violation occurs (including against a retained
+    /// soft-deleted credential counter row), or on database failure.
     pub async fn add_webauthn_credential(
         &self,
         user_id: i64,
@@ -22,11 +24,17 @@ impl Database {
         transports: Option<&str>,
         label: Option<&str>,
     ) -> Result<i64> {
+        if sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        let owner_incarnation = self
+            .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+            .await?;
         self.backend
             .execute_insert(
                 "INSERT INTO webauthn_credentials
-             (user_id, credential_id, public_key, sign_count, transports, label, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+             (user_id, credential_id, public_key, sign_count, transports, label, created_at, owner_incarnation)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
                 &vals![
                     user_id,
                     credential_id,
@@ -34,17 +42,21 @@ impl Database {
                     sign_count,
                     transports,
                     label,
-                    unix_now()
+                    unix_now(),
+                    owner_incarnation
                 ],
             )
             .await
     }
 
-    /// Delete one of a user's passkeys by its row id.
+    /// Soft-deletes one of a user's passkeys by its row id while retaining its
+    /// `credential_id` reservation and monotonic `sign_count` floor (`IAM-36`).
     ///
     /// Scoped to `user_id` so a caller can only remove their own credential.
-    /// Returns `false` when no matching credential exists (already gone, or not
-    /// owned by the user).
+    /// Retaining the tombstone row prevents a removed credential identifier
+    /// from being re-registered from counter zero. Returns `false` when no
+    /// active matching credential exists (already removed, or not owned by the
+    /// user).
     ///
     /// # Errors
     ///
@@ -53,23 +65,25 @@ impl Database {
         let n = self
             .backend
             .execute(
-                "DELETE FROM webauthn_credentials WHERE id = ?1 AND user_id = ?2",
-                &vals![id, user_id],
+                "UPDATE webauthn_credentials
+                    SET deleted_at = ?3
+                  WHERE id = ?1 AND user_id = ?2 AND deleted_at IS NULL",
+                &vals![id, user_id, unix_now()],
             )
             .await?;
         Ok(n > 0)
     }
 
-    /// Atomically advances a credential's stored signature counter via
+    /// Atomically advances an active credential's stored signature counter via
     /// compare-and-swap.
     ///
     /// Called after a successful assertion to advance the monotonic counter
     /// the next assertion is checked against. Returns `Ok(true)` only when the
     /// new counter strictly exceeds the stored counter, or when both stored and
     /// asserted counters are `0` (for authenticators that do not implement a
-    /// signature counter). Returns `Ok(false)` when the credential is missing
-    /// or a concurrent login already advanced the counter to at least
-    /// `sign_count`.
+    /// signature counter). Returns `Ok(false)` when the credential is missing,
+    /// soft-deleted, or a concurrent login already advanced the counter to at
+    /// least `sign_count`.
     ///
     /// # Errors
     ///
@@ -83,6 +97,7 @@ impl Database {
             .execute(
                 "UPDATE webauthn_credentials SET sign_count = ?2
                  WHERE id = ?1
+                   AND deleted_at IS NULL
                    AND (sign_count < ?2 OR (sign_count = 0 AND ?2 = 0))",
                 &vals![id, sign_count],
             )
@@ -90,7 +105,7 @@ impl Database {
         Ok(updated == 1)
     }
 
-    /// Stamp a credential's `last_used_at` to now.
+    /// Stamp an active credential's `last_used_at` to now.
     ///
     /// # Errors
     ///
@@ -98,11 +113,436 @@ impl Database {
     pub async fn touch_credential(&self, id: i64) -> Result<()> {
         self.backend
             .execute(
-                "UPDATE webauthn_credentials SET last_used_at = ?2 WHERE id = ?1",
+                "UPDATE webauthn_credentials SET last_used_at = ?2
+                  WHERE id = ?1 AND deleted_at IS NULL",
                 &vals![id, unix_now()],
             )
             .await?;
         Ok(())
+    }
+
+    /// Atomically consumes a staged WebAuthn registration challenge and inserts
+    /// the newly attested passkey credential bound to the user's current
+    /// `owner_incarnation` in one checked batch (`IAM-36`).
+    ///
+    /// Returns `Ok(true)` when both statements committed, or `Ok(false)` when
+    /// the challenge was already consumed/expired or the user is no longer
+    /// live. Propagates unique-constraint failures (including attempts to
+    /// re-register a previously deleted `credential_id` whose counter tombstone
+    /// is retained) and other database failures.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `sign_count` is negative, the credential id is
+    /// already registered or retired, or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_webauthn_registration(
+        &self,
+        challenge: &str,
+        kind: &str,
+        user_id: i64,
+        credential_id: &str,
+        public_key: &str,
+        sign_count: i64,
+        transports: Option<&str>,
+        label: Option<&str>,
+    ) -> Result<bool> {
+        if sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        if !self.principal_is_live("user", user_id).await? {
+            return Ok(false);
+        }
+        let owner_incarnation = self
+            .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+            .await?;
+        let now = unix_now();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE challenge = ?1 AND kind = ?2 AND user_id = ?3
+                        AND expires_at > ?4",
+                    vals![challenge, kind, user_id, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO webauthn_credentials
+                       (user_id, credential_id, public_key, sign_count, transports, label,
+                        created_at, owner_incarnation)
+                     SELECT u.id, ?2, ?3, ?4, ?5, ?6, ?7, u.principal_incarnation
+                       FROM users u
+                      WHERE u.id = ?1 AND u.deleted_at IS NULL
+                        AND u.principal_incarnation = ?8",
+                    vals![
+                        user_id,
+                        credential_id,
+                        public_key,
+                        sign_count,
+                        transports,
+                        label,
+                        now,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let duplicate = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM webauthn_credentials WHERE credential_id = ?1",
+                        &vals![credential_id],
+                    )
+                    .await?
+                    .is_some();
+                if duplicate {
+                    return Err(error);
+                }
+                let challenge_live = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM webauthn_challenges
+                          WHERE challenge = ?1 AND kind = ?2 AND user_id = ?3
+                            AND expires_at > ?4",
+                        &vals![challenge, kind, user_id, now],
+                    )
+                    .await?
+                    .is_some();
+                let user_live = self.principal_is_live("user", user_id).await?;
+                if !challenge_live || !user_live {
+                    return Ok(false);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// Atomically consumes a staged WebAuthn assertion challenge, verifies
+    /// signature-counter monotonicity (`new_sign_count > stored` or `0 -> 0`),
+    /// active passkey state (`deleted_at IS NULL`), and matching live user
+    /// `owner_incarnation`, and updates `sign_count` and `last_used_at` in one
+    /// checked batch (`IAM-36`).
+    ///
+    /// Returns `Ok(true)` when the ceremony committed, or `Ok(false)` when the
+    /// challenge was missing/expired/replayed, the passkey was removed, the
+    /// user was deleted or recreated under a new incarnation, or the signature
+    /// counter regressed/raced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `new_sign_count` is negative or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_webauthn_assertion(
+        &self,
+        challenge: &str,
+        kind: &str,
+        credential_row_id: i64,
+        user_id: i64,
+        owner_incarnation: &str,
+        new_sign_count: i64,
+    ) -> Result<bool> {
+        if new_sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        let now = unix_now();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE challenge = ?1 AND kind = ?2 AND expires_at > ?3",
+                    vals![challenge, kind, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE webauthn_credentials
+                        SET sign_count = ?2, last_used_at = ?3
+                      WHERE id = ?1 AND user_id = ?4
+                        AND deleted_at IS NULL
+                        AND owner_incarnation = ?5
+                        AND (sign_count < ?2 OR (sign_count = 0 AND ?2 = 0))
+                        AND EXISTS (
+                          SELECT 1 FROM users u
+                           WHERE u.id = ?4 AND u.deleted_at IS NULL
+                             AND u.principal_incarnation = ?5
+                        )",
+                    vals![
+                        credential_row_id,
+                        new_sign_count,
+                        now,
+                        user_id,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(true),
+            Err(error) => {
+                let eligible = self
+                    .webauthn_assertion_eligible(
+                        challenge,
+                        kind,
+                        credential_row_id,
+                        user_id,
+                        owner_incarnation,
+                        now,
+                        new_sign_count,
+                    )
+                    .await?;
+                if eligible { Err(error) } else { Ok(false) }
+            }
+        }
+    }
+
+    /// Atomically consumes a staged WebAuthn assertion challenge, advances the
+    /// passkey's monotonic signature counter under an `owner_incarnation`
+    /// guard, and creates a [`SessionAuthentication::Passkey`] browser session
+    /// in a single checked SQL batch (`IAM-36`).
+    ///
+    /// Returns `Ok(Some(session_secret))` on commit, or `Ok(None)` when the
+    /// challenge was missing/expired/replayed, the passkey was removed, the
+    /// user was deleted or changed incarnation, or the signature counter
+    /// regressed/raced.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `new_sign_count` is negative or on database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn complete_webauthn_assertion_and_create_session(
+        &self,
+        challenge: &str,
+        kind: &str,
+        credential_row_id: i64,
+        user_id: i64,
+        owner_incarnation: &str,
+        new_sign_count: i64,
+        ttl_secs: i64,
+        auth_level: i64,
+    ) -> Result<Option<String>> {
+        if new_sign_count < 0 {
+            bail!("webauthn signature counter must be non-negative");
+        }
+        let session_secret = aos_hub_model::auth::session::new_session_secret();
+        let session_hash = aos_hub_model::auth::token::sha256_hex(&session_secret);
+        let now = unix_now();
+        let (method, provider) = SessionAuthentication::Passkey.database_values();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE challenge = ?1 AND kind = ?2 AND expires_at > ?3",
+                    vals![challenge, kind, now],
+                )
+                .expecting(1),
+                Statement::new(
+                    "UPDATE webauthn_credentials
+                        SET sign_count = ?2, last_used_at = ?3
+                      WHERE id = ?1 AND user_id = ?4
+                        AND deleted_at IS NULL
+                        AND owner_incarnation = ?5
+                        AND (sign_count < ?2 OR (sign_count = 0 AND ?2 = 0))
+                        AND EXISTS (
+                          SELECT 1 FROM users u
+                           WHERE u.id = ?4 AND u.deleted_at IS NULL
+                             AND u.principal_incarnation = ?5
+                        )",
+                    vals![
+                        credential_row_id,
+                        new_sign_count,
+                        now,
+                        user_id,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO sessions
+                       (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level,
+                        last_authenticated_at, authentication_method, authentication_provider,
+                        owner_incarnation)
+                     SELECT ?1, u.id, ?3, ?3, ?4, ?5, ?3, ?6, ?7, u.principal_incarnation
+                       FROM users u
+                      WHERE u.id = ?2 AND u.deleted_at IS NULL
+                        AND u.principal_incarnation = ?8",
+                    vals![
+                        session_hash,
+                        user_id,
+                        now,
+                        now + ttl_secs,
+                        auth_level,
+                        method,
+                        provider,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(Some(session_secret)),
+            Err(error) => {
+                let eligible = self
+                    .webauthn_assertion_eligible(
+                        challenge,
+                        kind,
+                        credential_row_id,
+                        user_id,
+                        owner_incarnation,
+                        now,
+                        new_sign_count,
+                    )
+                    .await?;
+                if eligible { Err(error) } else { Ok(None) }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn webauthn_assertion_eligible(
+        &self,
+        challenge: &str,
+        kind: &str,
+        credential_row_id: i64,
+        user_id: i64,
+        owner_incarnation: &str,
+        now: i64,
+        new_sign_count: i64,
+    ) -> Result<bool> {
+        Ok(self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM webauthn_challenges ch
+                   JOIN webauthn_credentials c ON c.id = ?3 AND c.user_id = ?4
+                   JOIN users u ON u.id = c.user_id
+                  WHERE ch.challenge = ?1 AND ch.kind = ?2 AND ch.expires_at > ?5
+                    AND c.deleted_at IS NULL
+                    AND c.owner_incarnation = ?7
+                    AND u.deleted_at IS NULL
+                    AND u.principal_incarnation = ?7
+                    AND (c.sign_count < ?6 OR (c.sign_count = 0 AND ?6 = 0))",
+                &vals![
+                    challenge,
+                    kind,
+                    credential_row_id,
+                    user_id,
+                    now,
+                    new_sign_count,
+                    owner_incarnation
+                ],
+            )
+            .await?
+            .is_some())
+    }
+
+    /// Atomically consumes a live email magic link and creates a
+    /// [`SessionAuthentication::MagicLink`] session for `user_id` in one
+    /// checked batch.
+    ///
+    /// Guarantees that consuming a magic link and creating its session cannot
+    /// split across a crash (`IAM-12`). Also verifies inside the batch that
+    /// `user_id` is live, matches `owner_incarnation`, and owns the link's
+    /// bound email address (primary email or verified mailbox). Returns
+    /// `Ok(Some(session_secret))` on commit, or `Ok(None)` when the link is
+    /// unknown, already consumed, expired, or bound to another account.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn consume_magic_link_and_create_session(
+        &self,
+        magic_secret: &str,
+        user_id: i64,
+        ttl_secs: i64,
+        auth_level: i64,
+    ) -> Result<Option<String>> {
+        if !self.principal_is_live("user", user_id).await? {
+            return Ok(None);
+        }
+        let owner_incarnation = self
+            .ensure_principal_incarnation(aos_hub_model::domain::Principal::user(user_id))
+            .await?;
+        let token_hash = aos_hub_model::auth::token::sha256_hex(magic_secret);
+        let session_secret = aos_hub_model::auth::session::new_session_secret();
+        let session_hash = aos_hub_model::auth::token::sha256_hex(&session_secret);
+        let now = unix_now();
+        let (method, provider) = SessionAuthentication::MagicLink.database_values();
+        let result = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE magic_links SET consumed_at = ?2
+                      WHERE token_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
+                        AND EXISTS (
+                          SELECT 1 FROM users u
+                           WHERE u.id = ?3 AND u.deleted_at IS NULL
+                             AND u.principal_incarnation = ?4
+                             AND (u.email = magic_links.email
+                               OR EXISTS (
+                                 SELECT 1 FROM user_mailboxes mb
+                                  WHERE mb.user_id = u.id
+                                    AND mb.email = magic_links.email
+                               ))
+                        )",
+                    vals![token_hash, now, user_id, owner_incarnation],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO sessions
+                       (id_hash, user_id, created_at, last_seen_at, expires_at, auth_level,
+                        last_authenticated_at, authentication_method, authentication_provider,
+                        owner_incarnation)
+                     SELECT ?1, u.id, ?3, ?3, ?4, ?5, ?3, ?6, ?7, u.principal_incarnation
+                       FROM users u
+                      WHERE u.id = ?2 AND u.deleted_at IS NULL
+                        AND u.principal_incarnation = ?8",
+                    vals![
+                        session_hash,
+                        user_id,
+                        now,
+                        now + ttl_secs,
+                        auth_level,
+                        method,
+                        provider,
+                        owner_incarnation
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+        match result {
+            Ok(()) => Ok(Some(session_secret)),
+            Err(error) => {
+                let link_usable = self
+                    .backend
+                    .query_opt(
+                        "SELECT 1 FROM magic_links
+                          WHERE token_hash = ?1 AND consumed_at IS NULL AND expires_at > ?2
+                            AND EXISTS (
+                              SELECT 1 FROM users u
+                               WHERE u.id = ?3 AND u.deleted_at IS NULL
+                                 AND u.principal_incarnation = ?4
+                                 AND (u.email = magic_links.email
+                                   OR EXISTS (
+                                     SELECT 1 FROM user_mailboxes mb
+                                      WHERE mb.user_id = u.id
+                                        AND mb.email = magic_links.email
+                                   ))
+                            )",
+                        &vals![token_hash, now, user_id, owner_incarnation],
+                    )
+                    .await?
+                    .is_some();
+                if link_usable { Err(error) } else { Ok(None) }
+            }
+        }
     }
 
     /// Lists storage-credential probes eligible for a controller claim.
@@ -118,16 +558,23 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let now = unix_now();
         self.backend
             .query(
                 &format!(
                     "SELECT {OPERATION_COLUMNS} FROM topology_operations o
                      WHERE o.operation_kind = 'storage_credential_probe'
                        AND (o.state = 'pending'
-                         OR (o.state = 'running' AND o.started_at <= ?1))
-                     ORDER BY o.created_at, o.operation_id LIMIT ?2"
+                         OR (o.state = 'running'
+                             AND ((EXISTS (SELECT 1 FROM placement_scan_claims c
+                                            WHERE c.operation_id = o.operation_id
+                                              AND c.lease_expires_at <= ?2))
+                                  OR (NOT EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                   WHERE c.operation_id = o.operation_id)
+                                      AND o.started_at <= ?1))))
+                     ORDER BY o.created_at, o.operation_id LIMIT ?3"
                 ),
-                &vals![stale_before, i64::try_from(limit)?],
+                &vals![stale_before, now, i64::try_from(limit)?],
             )
             .await?
             .iter()
@@ -135,11 +582,13 @@ impl Database {
             .collect()
     }
 
-    /// Claims a pending or stale-running storage-credential probe under CAS.
+    /// Claims a pending or stale-running storage-credential probe with a
+    /// durable owner lease and claim-limit enforcement (`CO-13`, `CO-15`).
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid lease or database failure.
+    /// Returns an error for an invalid lease, post-restore quarantine, or
+    /// database failure.
     pub async fn claim_storage_credential_probe_operation(
         &self,
         operation_id: &str,
@@ -149,22 +598,15 @@ impl Database {
         if lease_seconds <= 0 {
             bail!("storage-credential probe claim lease must be positive");
         }
-        let now = unix_now();
-        let changed = self
-            .backend
-            .execute(
-                "UPDATE topology_operations SET state = 'running', started_at = ?3,
-                   finished_at = NULL, error = NULL, resource_version = resource_version + 1
-                 WHERE operation_id = ?1 AND operation_kind = 'storage_credential_probe'
-                   AND resource_version = ?2
-                   AND (state = 'pending' OR (state = 'running' AND started_at <= ?4))",
-                &vals![operation_id, expected_version, now, now - lease_seconds],
+        Ok(self
+            .claim_topology_operation_with_owner(
+                operation_id,
+                "storage_credential_probe",
+                expected_version,
+                lease_seconds,
             )
-            .await?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        self.topology_operation(operation_id).await
+            .await?
+            .map(|(operation, _claim)| operation))
     }
 
     /// Returns one credential revision and its current-head resource version.
@@ -233,6 +675,8 @@ impl Database {
             credential_fingerprint,
             actor,
             None,
+            unix_now(),
+            None,
         )
         .await
     }
@@ -276,6 +720,8 @@ impl Database {
         credential_fingerprint: &str,
         actor: &str,
         binding: Option<&BindingRecord>,
+        now: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
     ) -> Result<BindingCredentialRevisionRecord> {
         if !matches!(purpose, "read" | "write" | "delete" | "list" | "presign") {
             bail!("invalid storage credential purpose '{purpose}'");
@@ -307,9 +753,13 @@ impl Database {
                 && current.as_ref().map(|head| head.generation) == Some(existing.generation)
                 && existing.generation == expected_current_generation + 1
             {
+                let mut statements = Vec::with_capacity(3);
+                if let Some(commit) = plan_commit {
+                    statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+                }
                 if let Some(binding) = binding {
-                    self.backend.checked_batch(&[
-                        credential_registration::binding_fence(binding),
+                    statements.push(credential_registration::binding_fence(binding));
+                    statements.push(
                         Statement::new(
                             "UPDATE binding_credential_heads SET updated_at = updated_at
                              WHERE binding_id = ?1 AND purpose = ?2 AND current_generation = ?3
@@ -317,11 +767,21 @@ impl Database {
                                AND EXISTS (SELECT 1 FROM binding_credential_revisions r
                                  WHERE r.binding_id = ?1 AND r.purpose = ?2 AND r.generation = ?3
                                    AND r.secret_version_ref = ?5 AND r.credential_fingerprint = ?6)",
-                            vals![binding_id, purpose, existing.generation,
-                                existing.head_resource_version, secret_version_ref,
-                                credential_fingerprint].to_vec(),
-                        ).expecting(1),
-                    ]).await?;
+                            vals![
+                                binding_id,
+                                purpose,
+                                existing.generation,
+                                existing.head_resource_version,
+                                secret_version_ref,
+                                credential_fingerprint
+                            ]
+                            .to_vec(),
+                        )
+                        .expecting(1),
+                    );
+                }
+                if !statements.is_empty() {
+                    self.backend.checked_batch(&statements).await?;
                 }
                 return Ok(existing);
             }
@@ -336,7 +796,6 @@ impl Database {
             bail!("credential head generation is stale");
         }
         let generation = current_generation + 1;
-        let now = unix_now();
         let insert_sql = if current_generation == 0 {
             "INSERT INTO binding_credential_revisions
              (binding_id, purpose, generation, secret_version_ref,
@@ -379,7 +838,10 @@ impl Database {
             ]
             .to_vec()
         };
-        let mut statements = Vec::new();
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
         if let Some(binding) = binding {
             statements.push(credential_registration::binding_fence(binding));
         }

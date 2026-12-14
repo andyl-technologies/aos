@@ -1,6 +1,6 @@
 //! Exact provider inventory and conditional-delete capability persistence.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use aos_oci_types::Sha256Digest;
 use serde::Serialize;
 use sha2::Digest as _;
@@ -11,8 +11,8 @@ use super::inventory_model::{
 };
 use super::{OCI_GC_INVENTORY_BATCH_SIZE, OCI_GC_MAX_INVENTORY_OBJECTS, OCI_GC_SCAN_PAGE_SIZE};
 use crate::backend::Statement;
-use crate::db::validate_key_bytes;
 use crate::db::Database;
+use crate::db::validate_key_bytes;
 
 /// Observed conditional-delete capability for one immutable binding revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1032,7 +1032,9 @@ impl Database {
             }
             for row in &page {
                 if object_count >= u64::try_from(OCI_GC_MAX_INVENTORY_OBJECTS)? {
-                    bail!("OCI provider inventory exceeds the {OCI_GC_MAX_INVENTORY_OBJECTS}-object bound");
+                    bail!(
+                        "OCI provider inventory exceeds the {OCI_GC_MAX_INVENTORY_OBJECTS}-object bound"
+                    );
                 }
                 let object_key: String = row.get(0)?;
                 let byte_size = u64::try_from(row.get::<i64>(3)?)
@@ -1086,6 +1088,24 @@ impl Database {
                        AND checkpoint_ordinal = ?10 AND provider_cursor IS NULL
                        AND object_progress IS NULL
                        AND object_count = ?4 AND byte_count = ?5
+                       AND (?4 > 0
+                         OR (NOT EXISTS (SELECT 1 FROM oci_blob_claims claim
+                               WHERE claim.registry_id =
+                                 oci_provider_inventory_generations.registry_id)
+                             AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions upload
+                               WHERE upload.registry_id =
+                                 oci_provider_inventory_generations.registry_id
+                                 AND (upload.state IN('active', 'completing')
+                                   OR upload.cleanup_state = 'pending'))
+                             AND NOT EXISTS (SELECT 1 FROM oci_upload_chunks chunk
+                               JOIN oci_upload_sessions upload ON upload.id = chunk.upload_id
+                               WHERE upload.registry_id =
+                                 oci_provider_inventory_generations.registry_id
+                                 AND upload.cleanup_state <> 'complete')
+                             AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions publication
+                               WHERE publication.registry_id =
+                                 oci_provider_inventory_generations.registry_id
+                                 AND publication.state IN('preparing', 'committing'))))
                        AND EXISTS (SELECT 1 FROM oci_registry_state registry_state
                          WHERE registry_state.registry_id =
                            oci_provider_inventory_generations.registry_id
@@ -1390,9 +1410,9 @@ impl Database {
             && (existing.placement_resource_version != input.expected_placement_resource_version
                 || existing.placement_observation_version
                     != input.expected_placement_observation_version)
-            {
-                bail!("OCI provider inventory begin idempotency conflict");
-            }
+        {
+            bail!("OCI provider inventory begin idempotency conflict");
+        }
         Ok(record)
     }
 

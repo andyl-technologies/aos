@@ -254,6 +254,20 @@ async fn session_satisfies_auth_policy(
     {
         return true;
     }
+    if matches!(
+        auth.authentication,
+        aos_hub_db::db::SessionAuthentication::MagicLink
+    ) {
+        let org_ids: Vec<i64> = providers.iter().map(|provider| provider.org_id).collect();
+        if svc
+            .db
+            .user_owns_all_orgs(auth.user_id, &org_ids)
+            .await
+            .unwrap_or(false)
+        {
+            return true;
+        }
+    }
     let first = &providers[0];
     let one_issuer = providers
         .iter()
@@ -288,23 +302,7 @@ async fn session_allows(
     let Ok(Some(context)) = svc.db.authorization_context(scope.as_str()).await else {
         return false;
     };
-    let allowed = iam::allow(&grants, permission, &context);
-    aos_hub_db::hybrid_ingress::observation::record_existing_outcome(
-        if permission == Permission::Read {
-            "browse_session_read"
-        } else {
-            "browse_session_permission"
-        },
-        allowed,
-        &(
-            auth.user_id,
-            &auth.owner_incarnation,
-            &auth.session_id_hash,
-            scope.as_str(),
-            aos_hub_db::hybrid_ingress::observation::grant_projection(&grants),
-        ),
-    );
-    allowed
+    iam::allow(&grants, permission, &context)
 }
 
 async fn session_allows_read(svc: &RpcService, headers: &HeaderMap, scope: &Scope) -> bool {
@@ -365,10 +363,9 @@ pub(crate) async fn can_read_registry(
     if let Some(org_id) = registry.org_id
         && !matches!(svc.db.org_is_active(org_id).await, Ok(true))
     {
-        observe_registry_read_policy(registry, false);
         return false;
     }
-    let allowed = match registry.visibility.as_str() {
+    match registry.visibility.as_str() {
         "public" => true,
         "internal" => match registry.org_id {
             None => true,
@@ -376,30 +373,13 @@ pub(crate) async fn can_read_registry(
         },
         _ => {
             let Ok(scope_key) = svc.db.registry_authorization_scope(registry.id).await else {
-                observe_registry_read_policy(registry, false);
                 return false;
             };
             let scope = Scope::parse(&scope_key);
             session_allows_read(svc, headers, &scope).await
                 || bearer_allows_read(svc, headers, &scope).await
         }
-    };
-    observe_registry_read_policy(registry, allowed);
-    allowed
-}
-
-fn observe_registry_read_policy(registry: &RegistryRecord, allowed: bool) {
-    aos_hub_db::hybrid_ingress::observation::record_existing_outcome(
-        "browse_registry_read_policy",
-        allowed,
-        &(
-            registry.id,
-            &registry.stable_id,
-            &registry.scope_key,
-            registry.org_id,
-            &registry.visibility,
-        ),
-    );
+    }
 }
 
 /// Load a registry by slug, enforcing visibility, plus its index status.

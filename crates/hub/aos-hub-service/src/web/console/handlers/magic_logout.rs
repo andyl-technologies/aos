@@ -46,46 +46,66 @@ pub(crate) async fn magic_consume(
         .unwrap_or_else(internal)
 }
 
+async fn invalid_magic_link_response(
+    deps: &ConsoleDeps,
+    headers: &HeaderMap,
+    started: aos_hub_model::clock::Instant,
+    next: Option<&str>,
+) -> Response {
+    let pw_enabled = password_login_enabled(deps).await;
+    let nonce = crate::auth::webauthn::new_challenge();
+    let session = match resolve_session_from_headers(&deps.db, headers).await {
+        Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
+        _ => console::SessionIndicator::anonymous(),
+    };
+    let html = console::login_page(
+        &console::LoginPageOptions {
+            error: Some("That sign-in link is invalid or expired. Request a new one."),
+            passkey_nonce: Some(&nonce),
+            next: safe_return_path(next),
+            password_login_enabled: pw_enabled,
+            magic_mode: false,
+            email_prefill: None,
+            session,
+        },
+        started,
+    );
+    passkey_html_response(html, &nonce)
+}
+
 async fn magic_consume_inner(
     deps: ConsoleDeps,
     headers: HeaderMap,
     started: aos_hub_model::clock::Instant,
     query: MagicQuery,
 ) -> anyhow::Result<Response> {
-    let Some(email) = deps.db.consume_magic_link(&query.token).await? else {
-        let pw_enabled = password_login_enabled(&deps).await;
-        let nonce = crate::auth::webauthn::new_challenge();
-        let session = match resolve_session_from_headers(&deps.db, &headers).await {
-            Ok(Some(resolved)) => console::SessionIndicator::signed_in(resolved.email),
-            _ => console::SessionIndicator::anonymous(),
-        };
-        let html = console::login_page(
-            &console::LoginPageOptions {
-                error: Some("That sign-in link is invalid or expired. Request a new one."),
-                passkey_nonce: Some(&nonce),
-                next: safe_return_path(query.next.as_deref()),
-                password_login_enabled: pw_enabled,
-                magic_mode: false,
-                email_prefill: None,
-                session,
-            },
-            started,
+    let Some(email) = deps.db.peek_magic_link(&query.token).await? else {
+        return Ok(
+            invalid_magic_link_response(&deps, &headers, started, query.next.as_deref()).await,
         );
-        return Ok(passkey_html_response(html, &nonce));
     };
-    let user_id = deps.db.find_or_create_user(&email).await?;
-    let policy = current_authentication_policy(&deps, &email, Some(user_id)).await?;
+    let existing_user_id = deps.db.user_by_email(&email).await?;
+    let policy = current_authentication_policy(&deps, &email, existing_user_id).await?;
     if let Some(response) = authentication_policy_response(
         policy.decide(&SessionAuthentication::MagicLink),
         safe_return_path(query.next.as_deref()),
     ) {
         return Ok(response);
     }
+    let user_id = match existing_user_id {
+        Some(user_id) => user_id,
+        None => deps.db.find_or_create_user(&email).await?,
+    };
     let lifetime = effective_session_lifetime(&deps).await;
-    let secret = deps
+    let Some(secret) = deps
         .db
-        .create_session_with_authentication(user_id, lifetime, 1, &SessionAuthentication::MagicLink)
-        .await?;
+        .consume_magic_link_and_create_session(&query.token, user_id, lifetime, 1)
+        .await?
+    else {
+        return Ok(
+            invalid_magic_link_response(&deps, &headers, started, query.next.as_deref()).await,
+        );
+    };
     let cookie = set_cookie_header(&secret, lifetime);
     let target = safe_return_path(query.next.as_deref()).unwrap_or("/");
     Ok(([(header::SET_COOKIE, cookie)], Redirect::to(target)).into_response())

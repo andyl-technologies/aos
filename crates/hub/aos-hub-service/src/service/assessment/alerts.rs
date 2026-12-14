@@ -3,7 +3,7 @@
 use aos_hub_db::db::{AssessmentAlertRecord, AssessmentAlertState};
 use serde::{Deserialize, Serialize};
 
-use super::super::{clock, pb, Permission, RpcError, RpcService};
+use super::super::{Permission, RpcError, RpcService, clock, pb};
 use super::plan_hash;
 
 const PLAN_ACK_ALERT: &str = "acknowledge_assessment_alert";
@@ -75,23 +75,44 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanAcknowledgeAssessmentAlertRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let registry = self.registry_or_not_found(&req.registry_slug).await?;
-        let claims = self
-            .authorize_assessment(auth, &registry, Permission::AssessmentAlertAcknowledge)
-            .await?;
+        let claims = self.require_claims(auth)?;
         let expected_revision: i64 = req.expected_resource_version.parse().map_err(|_| {
             RpcError::invalid("expected_resource_version must be an alert revision integer")
         })?;
         if req.alert_id.trim().is_empty() {
             return Err(RpcError::invalid("alert_id is required"));
         }
+        let note = (!req.note.trim().is_empty()).then(|| req.note.clone());
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<AckAlertPlan>(
+                &claims,
+                PLAN_ACK_ALERT,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.slug != req.registry_slug
+                || stored.alert_id != req.alert_id
+                || stored.expected_revision != expected_revision
+                || stored.note != note
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let registry = self.registry_or_not_found(&req.registry_slug).await?;
+        let claims = self
+            .authorize_assessment(auth, &registry, Permission::AssessmentAlertAcknowledge)
+            .await?;
 
         let input = AckAlertPlan {
             registry_id: registry.id,
             slug: registry.slug.clone(),
             alert_id: req.alert_id.clone(),
             expected_revision,
-            note: (!req.note.trim().is_empty()).then(|| req.note.clone()),
+            note,
         };
         let confirmation_hash = plan_hash(&input)?;
         self.create_control_plan(
@@ -158,24 +179,9 @@ impl RpcService {
         let claims = self
             .authorize_assessment(auth, &registry, Permission::AssessmentAlertAcknowledge)
             .await?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_ACK_ALERT,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
-        let updated = self
+        let current = self
             .db
-            .acknowledge_assessment_alert(
-                registry.id,
-                &input.alert_id,
-                input.expected_revision,
-                &claims.sub,
-                input.note.as_deref(),
-                clock::now_unix_secs(),
-            )
+            .get_assessment_alert(registry.id, &input.alert_id)
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| {
@@ -183,23 +189,93 @@ impl RpcService {
                     "alert was not found, already resolved, or its revision changed".into(),
                 )
             })?;
-
-        self.record_assessment_audit(
-            &claims,
-            &registry,
-            Some(&plan.plan_id),
-            "assessment.alert.acknowledge",
-            &format!(
-                "alert_id={} revision={}",
-                updated.alert_id, updated.revision
-            ),
-        )
-        .await;
+        if current.revision != input.expected_revision
+            || !matches!(
+                current.state,
+                AssessmentAlertState::Open | AssessmentAlertState::Acknowledged
+            )
+        {
+            return Err(RpcError::FailedPrecondition(
+                "alert was not found, already resolved, or its revision changed".into(),
+            ));
+        }
+        let now = clock::now_unix_secs();
+        let bounded_note = input.note.as_deref().map(|raw| {
+            raw.chars()
+                .filter(|c| !c.is_control())
+                .take(1024)
+                .collect::<String>()
+        });
+        let updated = AssessmentAlertRecord {
+            state: AssessmentAlertState::Acknowledged,
+            acknowledged_by: Some(claims.sub.clone()),
+            acknowledged_at: Some(now),
+            acknowledgement_note: bounded_note,
+            revision: input.expected_revision + 1,
+            ..current
+        };
+        let detail = format!(
+            "alert_id={} revision={}",
+            updated.alert_id, updated.revision
+        );
         let response = pb::AssessmentAlertResponse {
             alert: Some(alert_to_pb(&registry.slug, updated)),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let scope = self.assessment_audit_scope(&registry).await;
+        let actor_id = super::super::claims_principal(&claims).map(|principal| principal.id);
+        let audit = aos_hub_db::db::NewAuditLogEntry {
+            actor_kind: &claims.owner_kind,
+            actor_id,
+            actor_label: &claims.sub,
+            action: "assessment.alert.acknowledge",
+            scope: &scope,
+            change_id: Some(&plan.plan_id),
+            result_commit: None,
+            result_tag: None,
+            detail: Some(&detail),
+            created_at: now,
+        };
+        let commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            now,
+            &scope,
+            Permission::AssessmentAlertAcknowledge,
+        )?;
+        if let Err(error) = self
+            .db
+            .acknowledge_assessment_alert_with_plan(
+                registry.id,
+                &input.alert_id,
+                input.expected_revision,
+                &claims.sub,
+                input.note.as_deref(),
+                now,
+                &audit,
+                &commit,
+            )
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_ACK_ALERT,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "alert was not found, already resolved, or its revision changed: {error:#}"
+            )));
+        }
         Ok(response)
     }
 }

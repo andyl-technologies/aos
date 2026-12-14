@@ -132,7 +132,7 @@ impl Database {
         let Some(row) = self
             .backend
             .query_opt(
-                "SELECT u.email, s.user_id, s.owner_incarnation
+                "SELECT u.email, s.user_id, s.owner_incarnation, s.created_at
                  FROM sessions s JOIN users u ON u.id = s.user_id
                  WHERE s.id_hash = ?1
                    AND s.expires_at > ?2
@@ -150,6 +150,14 @@ impl Database {
         };
         let user_id: i64 = row.get(1)?;
         let owner_incarnation: String = row.get(2)?;
+        let created_at: i64 = row.get(3)?;
+        let restore_rev = self.restore_revocation_state().await?;
+        if restore_rev
+            .floor_at
+            .is_some_and(|floor| created_at <= floor)
+        {
+            return Ok(None);
+        }
         if direct_identity::validate_actor_incarnation(
             aos_hub_model::domain::Principal::user(user_id),
             &owner_incarnation,
@@ -161,7 +169,8 @@ impl Database {
         Ok(Some(row.get(0)?))
     }
 
-    /// Revoke a single session by its cookie secret.
+    /// Revoke a single session by its cookie secret, atomically clearing any
+    /// WebAuthn reauthentication challenges bound to that session (`IAM-33`).
     ///
     /// A no-op when the secret is unknown.
     ///
@@ -171,19 +180,38 @@ impl Database {
     pub async fn revoke_session(&self, secret: &str) -> Result<()> {
         let hash = aos_hub_model::auth::token::sha256_hex(secret);
         self.backend
-            .execute("DELETE FROM sessions WHERE id_hash = ?1", &vals![hash])
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges WHERE session_id_hash = ?1",
+                    vals![hash],
+                )
+                .unchecked(),
+                Statement::new("DELETE FROM sessions WHERE id_hash = ?1", vals![hash]).unchecked(),
+            ])
             .await?;
         Ok(())
     }
 
-    /// Revoke every session belonging to a user ("sign out everywhere").
+    /// Revoke every session belonging to a user ("sign out everywhere"),
+    /// atomically clearing any session-bound WebAuthn challenges (`IAM-33`).
     ///
     /// # Errors
     ///
     /// Returns an error on database failure.
     pub async fn revoke_all_user_sessions(&self, user_id: i64) -> Result<()> {
         self.backend
-            .execute("DELETE FROM sessions WHERE user_id = ?1", &vals![user_id])
+            .checked_batch(&[
+                Statement::new(
+                    "DELETE FROM webauthn_challenges
+                      WHERE session_id_hash IN (
+                        SELECT id_hash FROM sessions WHERE user_id = ?1
+                      )",
+                    vals![user_id],
+                )
+                .unchecked(),
+                Statement::new("DELETE FROM sessions WHERE user_id = ?1", vals![user_id])
+                    .unchecked(),
+            ])
             .await?;
         Ok(())
     }

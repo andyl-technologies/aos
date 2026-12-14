@@ -123,20 +123,10 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
             let request = pb::CommitRegistryPublicationRequest {
                 publication_id: publication_id.into(),
             };
-            let (refused, sql, summary) =
-                aos_hub_db::application_body_observation::observe_with_publication_phases(
-                    service.commit_registry_publication(Some(&auth), request.clone()),
-                )
+            let refused = service
+                .commit_registry_publication(Some(&auth), request)
                 .await;
             assert!(matches!(refused, Err(RpcError::FailedPrecondition(_))));
-            assert!(sql.is_none());
-            let summary = summary.unwrap();
-            summary.validate_original(&request).unwrap();
-            assert_eq!(summary.terminal_outcome(),
-                    aos_hub_db::application_body_observation::publication::TerminalOutcome::ReturnedError);
-            let encoded = serde_json::to_value(summary).unwrap();
-            assert_eq!(encoded["phases"].as_array().unwrap().len(), 1);
-            assert_eq!(encoded["phases"][0]["phase"], "authorized");
             assert!(
                 db.registry_publication(publication_id)
                     .await
@@ -197,27 +187,10 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
     let request = pb::CommitRegistryPublicationRequest {
         publication_id: publication_id.into(),
     };
-    let (committed, sql, summary) =
-        aos_hub_db::application_body_observation::observe_with_publication_phases(
-            service.commit_registry_publication(Some(&auth), request.clone()),
-        )
-        .await;
-    let committed = committed.unwrap();
-    assert!(sql.is_none());
-    let summary = summary.unwrap();
-    summary.validate_original(&request).unwrap();
-    assert_eq!(
-        summary.terminal_outcome(),
-        aos_hub_db::application_body_observation::publication::TerminalOutcome::ReturnedSuccess
-    );
-    let encoded = serde_json::to_value(summary).unwrap();
-    let phases = encoded["phases"].as_array().unwrap();
-    assert!(phases.iter().any(
-        |phase| phase["phase"] == "mutable_objects_promoted" && phase["completedItems"] == "1"
-    ));
-    assert!(phases
-        .iter()
-        .any(|phase| phase["phase"] == "response_materialized"));
+    let committed = service
+        .commit_registry_publication(Some(&auth), request)
+        .await
+        .unwrap();
 
     let usage = db.org_usage(org_id).await.unwrap();
     assert_eq!((usage.used_bytes, usage.object_count), (16, 2));
@@ -244,43 +217,12 @@ async fn commit_advances_a_fully_reused_publication_without_uploads() {
     let request = pb::GetRegistryPublicationRequest {
         publication_id: publication_id.into(),
     };
-    let raw = serde_json::to_vec(&request).unwrap();
-    let (shown, projection) =
-        aos_hub_db::application_body_observation::observe_with_sql_projection(async {
-            let encoder = aos_hub_db::application_body_observation::rpc::request::<
-                pb::GetRegistryPublicationRequest,
-                pb::RegistryPublication,
-            >(&request, &raw);
-            let shown = service
-                .get_registry_publication(Some(&auth), request.clone())
-                .await
-                .unwrap();
-            let evidence =
-                aos_hub_db::application_body_observation::rpc::reply(encoder, &shown).unwrap();
-            assert_eq!(evidence.constructor, "publication_get");
-            shown
-        })
-        .await;
-    let projection = serde_json::to_value(projection.unwrap()).unwrap();
-    let checkpoints = projection["checkpoints"].as_array().unwrap();
-    assert_eq!(checkpoints.len(), 1);
-    let observed = &checkpoints[0]["observation"];
-    assert_eq!(observed["operation"], "publication_get");
-    assert_eq!(observed["publicationId"], publication_id);
-    assert_eq!(observed["state"], "ready");
-    assert_eq!(
-        observed["reply"]["sha256"],
-        aos_hub_db::application_body_observation::image(&serde_json::to_vec(&shown).unwrap())
-            .sha256
-    );
-
-    let (refused, refused_projection) =
-        aos_hub_db::application_body_observation::observe_with_sql_projection(async {
-            service.get_registry_publication(None, request).await
-        })
-        .await;
+    let shown = service
+        .get_registry_publication(Some(&auth), request.clone())
+        .await
+        .unwrap();
+    let refused = service.get_registry_publication(None, request).await;
     assert!(refused.is_err());
-    assert!(refused_projection.is_none());
     assert_eq!(shown.objects.len(), 2);
     assert_eq!(
         db.registry_publication_state(registry_id)
@@ -320,10 +262,12 @@ async fn cache_upload_batch_returns_replayable_proxy_tickets_in_input_order() {
     assert_eq!(first.uploads.len(), 2);
     assert_eq!(first.uploads[0].path, "nar/bulk-one.nar");
     assert_eq!(first.uploads[1].path, "nar/bulk-two.nar");
-    assert!(first
-        .uploads
-        .iter()
-        .all(|upload| upload.expires_at == 0 && !upload.upload_url.is_empty()));
+    assert!(
+        first
+            .uploads
+            .iter()
+            .all(|upload| upload.expires_at == 0 && !upload.upload_url.is_empty())
+    );
     assert_eq!(
         first
             .uploads
@@ -369,16 +313,19 @@ async fn presigned_preflight_failure_never_creates_a_ticket() {
         .await
         .unwrap()
         .unwrap();
-    assert!(service
-        .mint_presigned_cache_write(&cache, "nar/direct-preflight.nar", 4, 9)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(db
-        .test_cache_write_ticket_for_key("nar/direct-preflight.nar")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        service
+            .mint_presigned_cache_write(&cache, "nar/direct-preflight.nar", 4, 9)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        db.test_cache_write_ticket_for_key("nar/direct-preflight.nar")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]
@@ -717,11 +664,12 @@ async fn narinfo_batch_rejects_uninspectable_hash_before_writing() {
         .unwrap_err();
 
     assert!(matches!(error, RpcError::InvalidArgument(_)));
-    assert!(db
-        .surface_object_named(SurfaceTarget::BinaryCache(cache.id), "fleetgc.narinfo")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(
+        db.surface_object_named(SurfaceTarget::BinaryCache(cache.id), "fleetgc.narinfo")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]
@@ -834,10 +782,11 @@ async fn commit_registry_publication_replay_promotes_stranded_ready_head_and_rel
     // `ready`, but `registry_publication_state.current_publication_id` was
     // never flipped.
     lease.acquire(registry_id, pub1, 4).await.unwrap();
-    assert!(db
-        .advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub1, "preparing", "writing_pointers", 4)
+            .await
+            .unwrap()
+    );
     let begun = db
         .begin_registry_pointer_advance(
             pub1,
@@ -860,10 +809,11 @@ async fn commit_registry_publication_replay_promotes_stranded_ready_head_and_rel
     db.promote_registry_publication_mutable_objects(pub1)
         .await
         .unwrap();
-    assert!(db
-        .advance_registry_publication(pub1, "writing_pointers", "ready", 7)
-        .await
-        .unwrap());
+    assert!(
+        db.advance_registry_publication(pub1, "writing_pointers", "ready", 7)
+            .await
+            .unwrap()
+    );
     assert_eq!(
         db.registry_publication_state(registry_id)
             .await
@@ -1435,6 +1385,10 @@ async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed(
         vec![
             // Case 1: uninitialized (no backend_upload_id -> writer fetched, abort_multipart skipped)
             WriteBehavior::Success,
+            // Case 1b: in-flight create before expiry+skew (refuses early confirm)
+            WriteBehavior::Success,
+            // Case 1b retry: after create expiry+skew (confirms aborted cleanly)
+            WriteBehavior::Success,
             // Case 2: PossiblyCompleted -> Missing
             WriteBehavior::AbortPossiblyCompleted,
             // Case 3: PossiblyCompleted -> matching bytes
@@ -1655,6 +1609,96 @@ async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed(
         "aborted"
     );
 
+    // Case 1b (CACHE-38 / CACHE-39): uninitialized ticket with an in-flight
+    // `create_multipart` request enters `aborting` and waits until signed-create
+    // expiry + clock skew before confirming `aborted`.
+    seed_ticket("cache-mp-creating", "nar/creating.nar.zst", None, 0).await;
+    let now = aos_hub_model::clock::now_unix_secs();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO cache_multipart_uploads
+               (ticket_id, cache_id, placement_id, object_key, state,
+                create_token, create_dispatched_at, create_expires_at,
+                declared_size, created_at)
+             VALUES ('cache-mp-creating', ?1, ?2, 'nar/creating.nar.zst', 'creating',
+                     'tok-create', ?3, ?4, ?5, ?3)",
+            &[
+                aos_hub_db::value::Value::Int(cache_id),
+                aos_hub_db::value::Value::Int(placement.id),
+                aos_hub_db::value::Value::Int(now),
+                aos_hub_db::value::Value::Int(now + 120),
+                aos_hub_db::value::Value::Int(payload_size),
+            ],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/creating.nar.zst",
+                "cache-mp-creating"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::NotWritable(_)
+    ));
+    assert_eq!(
+        db.cache_multipart_upload("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborting"
+    );
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+    // Once create_expires_at + clock skew has elapsed, abort confirms cleanly.
+    db.fixture_backend()
+        .execute(
+            "UPDATE cache_multipart_uploads
+             SET create_expires_at = ?1
+             WHERE ticket_id = 'cache-mp-creating'",
+            &[aos_hub_db::value::Value::Int(
+                now - aos_hub_db::db::CACHE_GC_CLOCK_SKEW_SECS - 1,
+            )],
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        service
+            .abort_upload(
+                Some(&auth),
+                "cabort/cache",
+                "nar/creating.nar.zst",
+                "cache-mp-creating"
+            )
+            .await,
+        crate::service::SurfaceWriteOutcome::Created
+    ));
+    assert_eq!(
+        db.cache_multipart_upload("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+    assert_eq!(
+        db.cache_write_ticket("cache-mp-creating")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
     // Case 2 (CACHE-40): PossiblyCompleted + absent -> settles aborted and refunds quota.
     seed_ticket(
         "cache-mp-absent",
@@ -1735,6 +1779,444 @@ async fn binary_cache_abort_upload_handles_uninitialized_and_possibly_completed(
     ));
     assert_eq!(
         db.cache_write_ticket("cache-mp-bad")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "active"
+    );
+}
+
+#[tokio::test]
+async fn client_uploads_refuse_replication_tickets_and_missing_narinfo_dependencies() {
+    let (service, db, _lease, auth) = injected_service(vec![], vec![]).await;
+    let cache = db
+        .binary_cache_by_slug("failure/cache")
+        .await
+        .unwrap()
+        .unwrap();
+    let placement = db
+        .reconciled_surface_writer(SurfaceTarget::BinaryCache(cache.id))
+        .await
+        .unwrap();
+    let now = aos_hub_model::clock::now_unix_secs();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO binding_write_state
+               (binding_id, current_write_revision, resource_version, updated_at)
+             VALUES (?1, 1, 1, ?2)
+             ON CONFLICT(binding_id) DO UPDATE SET current_write_revision = 1",
+            &[
+                aos_hub_db::value::Value::Int(placement.binding_id),
+                aos_hub_db::value::Value::Int(now),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Create a real active replication write ticket on the cache placement.
+    let repl_ticket = db
+        .begin_cache_replication_write_ticket(
+            "repl:service-isolation-test",
+            cache.id,
+            placement.id,
+            placement.resource_version,
+            "nar/replicated.nar.zst",
+            16,
+            cache.org_id,
+            16,
+            0,
+            now + 600,
+            now,
+            None,
+            None,
+            &[],
+            None,
+        )
+        .await
+        .unwrap();
+
+    // CACHE-35: resolve_cache_upload_ticket must refuse replication tickets.
+    let resolved = service
+        .resolve_cache_upload_ticket(
+            Some(&auth),
+            &cache.slug,
+            "nar/replicated.nar.zst",
+            &repl_ticket.ticket_id,
+            true,
+        )
+        .await;
+    assert!(
+        matches!(
+            resolved,
+            Err(crate::service::SurfaceWriteOutcome::NotWritable(_))
+        ),
+        "resolve_cache_upload_ticket must refuse replication write tickets"
+    );
+
+    // CACHE-35: upload_cache_object must refuse replication tickets.
+    let encoded_path =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode("nar/replicated.nar.zst");
+    let upload_err = service
+        .upload_cache_object(
+            Some(&auth),
+            &cache.stable_id,
+            &repl_ticket.ticket_id,
+            &encoded_path,
+            b"0123456789abcdef",
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(upload_err, RpcError::FailedPrecondition(_)),
+        "upload_cache_object must refuse replication write tickets: {upload_err:?}"
+    );
+
+    // CACHE-35: write_cache_object with a replication ticket admission must refuse.
+    let direct_outcome = service
+        .write_cache_object(
+            Some(&auth),
+            &cache,
+            "nar/replicated.nar.zst",
+            b"0123456789abcdef",
+            Some(repl_ticket.clone()),
+        )
+        .await;
+    assert!(
+        matches!(
+            direct_outcome,
+            crate::service::SurfaceWriteOutcome::NotWritable(_)
+        ),
+        "write_cache_object must refuse replication write tickets"
+    );
+
+    // CACHE-9 & CACHE-20: uploading a `.narinfo` whose NAR or References are absent must fail.
+    let missing_nar_body = "\
+StorePath: /nix/store/0000000000000000000000000000009a-pkg\n\
+URL: nar/missing-on-placement.nar.zst\n\
+Compression: zstd\n\
+FileHash: sha256:aaa\n\
+FileSize: 10\n\
+NarHash: sha256:bbb\n\
+NarSize: 20\n\
+References: 0000000000000000000000000000009b-dep\n";
+    let narinfo_outcome = service
+        .write_cache_object_authorized(
+            &cache,
+            "0000000000000000000000000000009a.narinfo",
+            missing_nar_body.as_bytes(),
+            None,
+        )
+        .await;
+    assert!(
+        !matches!(
+            narinfo_outcome,
+            crate::service::SurfaceWriteOutcome::Created
+                | crate::service::SurfaceWriteOutcome::Overwritten
+        ),
+        "narinfo upload must fail when declared NAR or referenced narinfo is missing on placement: {narinfo_outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn mutable_pointer_possibly_completed_abort_settles_completed_aborted_or_fails_closed() {
+    let parent_body = b"ref: refs/heads/old\n".to_vec();
+    let parent_hash = hex::encode(Sha256::digest(&parent_body));
+    let parent_size = i64::try_from(parent_body.len()).unwrap();
+
+    let target_body = b"ref: refs/heads/main\n".to_vec();
+    let target_hash = hex::encode(Sha256::digest(&target_body));
+    let target_size = i64::try_from(target_body.len()).unwrap();
+
+    let rogue_body = b"ref: refs/heads/unexpected\n".to_vec();
+
+    let (service, db, _lease, auth) = injected_service(
+        vec![
+            // Upload 1: PossiblyCompleted -> readback sees parent head -> settles aborted
+            FetchBehavior::Evidence {
+                bytes: parent_body.clone(),
+                strong_etag: "\"etag-parent\"".into(),
+            },
+            // Upload 2: PossiblyCompleted -> readback sees new target bytes -> settles completed
+            FetchBehavior::Evidence {
+                bytes: target_body.clone(),
+                strong_etag: "\"etag-target\"".into(),
+            },
+            // Upload 3: PossiblyCompleted -> readback sees unexpected bytes -> fails closed
+            FetchBehavior::Evidence {
+                bytes: rogue_body,
+                strong_etag: "\"etag-rogue\"".into(),
+            },
+        ],
+        vec![
+            WriteBehavior::AbortPossiblyCompleted,
+            WriteBehavior::AbortPossiblyCompleted,
+            WriteBehavior::AbortPossiblyCompleted,
+        ],
+    )
+    .await;
+
+    let org_id = db.create_org("mpptr", "Mutable Pointer Org").await.unwrap();
+    let registry_id = db
+        .create_managed_registry(org_id, "", "main", "private", &[], false)
+        .await
+        .unwrap();
+    let org = db.org_by_id(org_id).await.unwrap().unwrap();
+    let binding_id = db
+        .create_topology_binding(
+            Some(org_id),
+            "mpptr-binding",
+            &org.stable_id,
+            "registry",
+            "r2",
+            None,
+            Some("mpptr"),
+            Some("registry"),
+            Some("https"),
+            Some("dns"),
+            Some(b"storage.example.invalid"),
+            Some(443),
+            Some("auto"),
+            Some("private"),
+        )
+        .await
+        .unwrap();
+    let placement = db
+        .create_surface_placement(&NewSurfacePlacementSpec {
+            surface: SurfaceTarget::Registry(registry_id),
+            name: "primary".into(),
+            binding_id,
+            prefix: "p1".into(),
+            kind: "complete".into(),
+            desired_state: "active".into(),
+            hash_range: None,
+            desired_read_enabled: true,
+            read_order: 0,
+            requires_conditional_writes: false,
+        })
+        .await
+        .unwrap();
+    let now = aos_hub_model::clock::now_unix_secs();
+
+    // Seed an already-ready parent publication with `HEAD` = parent_body.
+    let parent_pub = "mpptrparentpub00000000000000000001";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: parent_pub.into(),
+        registry_id,
+        generation: "parent-gen".into(),
+        manifest_digest: "1".repeat(64),
+        refs_digest: "2".repeat(64),
+        default_commit: Some("3".repeat(64)),
+        parent_publication_id: None,
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: parent_pub.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: now - 120,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        parent_pub,
+        &[aos_hub_db::db::RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: parent_hash.clone(),
+            expected_size: parent_size,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    let head_obj = db
+        .surface_object_named(SurfaceTarget::Registry(registry_id), "HEAD")
+        .await
+        .unwrap()
+        .unwrap();
+    db.record_registry_publication_object_presence(
+        parent_pub,
+        head_obj.id,
+        placement.id,
+        &parent_hash,
+        parent_size,
+        Some("\"etag-parent\""),
+        now - 110,
+    )
+    .await
+    .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_publications SET state = 'ready', completed_at = ?1 WHERE publication_id = ?2",
+            &[
+                aos_hub_db::value::Value::Int(now - 100),
+                aos_hub_db::value::Value::Text(parent_pub.into()),
+            ],
+        )
+        .await
+        .unwrap();
+    db.fixture_backend()
+        .execute(
+            "INSERT INTO registry_publication_state (registry_id, current_publication_id, next_ordinal, resource_version, updated_at)
+             VALUES (?1, ?2, 2, 1, ?3)
+             ON CONFLICT(registry_id) DO UPDATE SET
+               current_publication_id = excluded.current_publication_id,
+               next_ordinal = excluded.next_ordinal,
+               updated_at = excluded.updated_at",
+            &[
+                aos_hub_db::value::Value::Int(registry_id),
+                aos_hub_db::value::Value::Text(parent_pub.into()),
+                aos_hub_db::value::Value::Int(now - 100),
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Begin child publication advancing `HEAD` to `target_body`.
+    let child_pub = "mpptrchildpub000000000000000000002";
+    db.create_registry_publication(&NewRegistryPublication {
+        publication_id: child_pub.into(),
+        registry_id,
+        generation: "child-gen".into(),
+        manifest_digest: "4".repeat(64),
+        refs_digest: "5".repeat(64),
+        default_commit: Some("6".repeat(64)),
+        parent_publication_id: Some(parent_pub.into()),
+    })
+    .await
+    .unwrap();
+    db.set_registry_publication_placement(&SetRegistryPublicationPlacement {
+        publication_id: child_pub.into(),
+        placement_id: placement.id,
+        required: true,
+        state: "preparing".into(),
+        observed_at: now - 30,
+    })
+    .await
+    .unwrap();
+    db.admit_registry_publication_manifest_objects(
+        registry_id,
+        child_pub,
+        &[aos_hub_db::db::RegistryPublicationManifestObject {
+            object_key: "HEAD".into(),
+            expected_hash: target_hash.clone(),
+            expected_size: target_size,
+            object_kind: "mutable_pointer".into(),
+        }],
+    )
+    .await
+    .unwrap();
+    db.fixture_backend()
+        .execute(
+            "UPDATE registry_publications SET state = 'writing_pointers' WHERE publication_id = ?1",
+            &[aos_hub_db::value::Value::Text(child_pub.into())],
+        )
+        .await
+        .unwrap();
+
+    let seed_upload = |upload_id: &'static str| {
+        let db = Arc::clone(&db);
+        let p_id = placement.id;
+        let p_ver = placement.resource_version;
+        let obj_id = head_obj.id;
+        async move {
+            db.fixture_backend()
+                .execute(
+                    "INSERT INTO registry_publication_multipart_uploads
+                       (upload_id, publication_id, registry_id, surface_object_id,
+                        state, active_object_slot, expires_at, created_at)
+                     VALUES (?1, ?2, ?3, ?4, 'active', 1, ?5, ?6)",
+                    &[
+                        aos_hub_db::value::Value::Text(upload_id.into()),
+                        aos_hub_db::value::Value::Text(child_pub.into()),
+                        aos_hub_db::value::Value::Int(registry_id),
+                        aos_hub_db::value::Value::Int(obj_id),
+                        aos_hub_db::value::Value::Int(now + 3600),
+                        aos_hub_db::value::Value::Int(now - 20),
+                    ],
+                )
+                .await
+                .unwrap();
+            db.fixture_backend()
+                .execute(
+                    "INSERT INTO registry_publication_multipart_backends
+                       (upload_id, placement_id, placement_resource_version,
+                        backend_upload_id, state)
+                     VALUES (?1, ?2, ?3, ?4, 'ready')",
+                    &[
+                        aos_hub_db::value::Value::Text(upload_id.into()),
+                        aos_hub_db::value::Value::Int(p_id),
+                        aos_hub_db::value::Value::Int(p_ver),
+                        aos_hub_db::value::Value::Text(format!("backend-{upload_id}")),
+                    ],
+                )
+                .await
+                .unwrap();
+            db.registry_publication_multipart_upload(upload_id)
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    // Case 1: PossiblyCompleted + parent head still intact -> settles cleanly as aborted.
+    let parent_intact = seed_upload("mp-ptr-parent-intact").await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), parent_intact)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-ptr-parent-intact")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "aborted"
+    );
+
+    // Case 2: PossiblyCompleted + new target bytes materialized -> verifies
+    // pointer fence, records presence, and settles cleanly as completed.
+    let landed = seed_upload("mp-ptr-landed").await;
+    service
+        .abort_registry_publication_multipart_record(Some(&auth), landed)
+        .await
+        .unwrap();
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-ptr-landed")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "completed"
+    );
+    let recorded_hash: Option<String> = db
+        .fixture_backend()
+        .query_opt(
+            "SELECT observed_hash FROM registry_publication_object_evidence
+             WHERE publication_id = ?1 AND surface_object_id = ?2 AND placement_id = ?3",
+            &[
+                aos_hub_db::value::Value::Text(child_pub.into()),
+                aos_hub_db::value::Value::Int(head_obj.id),
+                aos_hub_db::value::Value::Int(placement.id),
+            ],
+        )
+        .await
+        .unwrap()
+        .map(|row| row.get(0).unwrap());
+    assert_eq!(recorded_hash.as_deref(), Some(target_hash.as_str()));
+
+    // Case 3: PossiblyCompleted + unrelated unexpected bytes -> fails closed.
+    let unexpected = seed_upload("mp-ptr-unexpected").await;
+    let err = service
+        .abort_registry_publication_multipart_record(Some(&auth), unexpected)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, RpcError::FailedPrecondition(_)));
+    assert_eq!(
+        db.registry_publication_multipart_upload("mp-ptr-unexpected")
             .await
             .unwrap()
             .unwrap()

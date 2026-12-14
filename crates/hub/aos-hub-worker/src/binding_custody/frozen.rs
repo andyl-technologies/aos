@@ -1,11 +1,10 @@
 //! Exact archival delete material for frozen metadata and conditional cleanup.
 
 use super::{
-    runtime::{credential_key, read, write, Outcome},
+    runtime::{Outcome, credential_key, read, write},
     state::HeldCredential,
 };
-use anyhow::{ensure, Result};
-use aos_hub_db::storage_work::binding_custody::*;
+use anyhow::{Result, ensure};
 use aos_hub_db::storage_work::StorageBindingPublication;
 use aos_hub_db::storage_work::StorageCredentialMaterial;
 use aos_hub_db::storage_work::StorageCredentialSelector;
@@ -15,6 +14,7 @@ use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkPlan;
+use aos_hub_db::storage_work::binding_custody::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use worker::{Env, Method, Request, RequestInit, RequestRedirect, Storage};
@@ -126,21 +126,8 @@ pub(super) async fn handle(
         "frozen custody address or operation differs"
     );
     fence(storage, &challenge).await?;
-    if let Some(request) = &deletion {
-        // Positive historical receipt lookup precedes material retention and
-        // renewal. A held unknown original never receives another permit.
-        let plan = delete_plan(request)?;
-        let publication = StorageBindingPublication {
-            snapshot: challenge.snapshot.clone(),
-            materials: Vec::new(),
-        };
-        if let Some(result) =
-            crate::external_object::lookup_delete_plan(env, &plan, &publication).await?
-        {
-            return delete_reply(storage, &key, request, result.outcome).await;
-        }
-    } else {
-        crate::external_object::check_cleanup_ready(env, &challenge).await?;
+    if deletion.is_some() {
+        anyhow::bail!("external frozen delete custody is unavailable");
     }
     let record_key = credential_key(&challenge.snapshot, &challenge.snapshot.credentials[0])?;
     refuse_revoked(storage, &record_key).await?;
@@ -179,17 +166,6 @@ pub(super) async fn handle(
         }
     };
     let physical = challenge.with_material(material, now)?;
-    if let Some(request) = &deletion {
-        let plan = delete_plan(request)?;
-        let result = crate::external_object::execute_delete_plan(
-            env,
-            &plan,
-            &physical.publication,
-            Some(signal.clone()),
-        )
-        .await?;
-        return delete_reply(storage, &key, request, result.outcome).await;
-    }
     let encoded = zeroize::Zeroizing::new(serde_json::to_vec(&physical)?);
     let signature = key.sign_frozen_cleanup_body(&encoded)?;
     let grant = crate::hybrid_frozen_cleanup::FrozenCleanupHead::authorize(
@@ -207,36 +183,15 @@ pub(super) async fn handle(
     // The existing binding gate retains exact archival material throughout I/O.
     // Fresh claim expiry is checked after all awaited preparation and before Fetch.
     challenge.validate(&deployment, aos_hub_model::clock::now_unix_secs())?;
-    let fresh = || {
-        challenge
-            .validate(&deployment, aos_hub_model::clock::now_unix_secs())
-            .map_err(anyhow::Error::from)
-    };
-    // This archival grant uses its existing UTC expiry, not an issuer clock
-    // qualification. The binding gate remains held through response ownership.
-    let result: StorageFrozenCleanupHeadResult =
-        crate::external_object::configured_provider_response(
-            env,
-            request,
-            challenge.expires_at,
-            0,
-            Some(signal),
-            crate::direct_upload::provider_capacity::Class::Metadata,
-            None,
-            &fresh,
-            &|| {},
-            true,
-            |response| async move {
-                let length = response.headers().get("content-length")?;
-                let etag = response.headers().get("etag")?;
-                Ok(serde_json::from_slice(&grant.result(
-                    response.status_code(),
-                    length.as_deref(),
-                    etag.as_deref(),
-                )?)?)
-            },
-        )
-        .await?;
+    let _ = signal;
+    let response = worker::Fetch::Request(request).send().await?;
+    let length = response.headers().get("content-length")?;
+    let etag = response.headers().get("etag")?;
+    let result: StorageFrozenCleanupHeadResult = serde_json::from_slice(&grant.result(
+        response.status_code(),
+        length.as_deref(),
+        etag.as_deref(),
+    )?)?;
     let observed_at = aos_hub_model::clock::now_unix_secs();
     challenge.validate(&deployment, observed_at)?;
     write(storage, "credential-custody/clock/v1", &observed_at).await?;
@@ -282,6 +237,7 @@ fn delete_plan(request: &StorageFrozenDeleteCustodyRequest) -> Result<StorageWor
             expected_hash: Some(claim.expected_hash.to_string()),
             expected_provider_version: Some(request.expected_provider_version.clone()),
             delete_binding_write_revision: Some(claim.access.binding_write_revision),
+            expected_incarnation: None,
         },
     };
     plan.validate(

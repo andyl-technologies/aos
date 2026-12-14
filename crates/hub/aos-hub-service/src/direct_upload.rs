@@ -189,7 +189,6 @@ impl DirectUploadService {
                     .iter()
                     .enumerate()
                     .map(|(index, session)| async move {
-                        let observation = aos_hub_db::application_body_observation::sql_projection::dynamic::Started::new();
                         let result = async {
                             let mut record = if *action == DirectLogicalAction::Abort
                                 || *complete_step == Some(DirectCompleteStep::Freeze)
@@ -197,8 +196,11 @@ impl DirectUploadService {
                                 let loaded = self
                                     .load_owned_for_settlement(context, &session.session, actor)
                                     .await?;
-                                let post_permit = loaded.state == DirectSessionState::StagedVerified
-                                    && loaded.complete_intent.is_some()
+                                let post_permit = matches!(
+                                    loaded.state,
+                                    DirectSessionState::Promoting
+                                        | DirectSessionState::StagedVerified
+                                ) && loaded.complete_intent.is_some()
                                     && loaded.baselines.len() == loaded.admission.placements.len();
                                 if *action != DirectLogicalAction::Abort
                                     && !post_permit
@@ -241,7 +243,11 @@ impl DirectUploadService {
                                         .as_ref()
                                         .context("direct Complete original absent")?;
                                     record = if *complete_step == Some(DirectCompleteStep::Freeze)
-                                        && record.state == DirectSessionState::StagedVerified
+                                        && matches!(
+                                            record.state,
+                                            DirectSessionState::Promoting
+                                                | DirectSessionState::StagedVerified
+                                        )
                                         && record.baselines.len()
                                             == record.admission.placements.len()
                                     {
@@ -402,7 +408,7 @@ impl DirectUploadService {
                             Ok((record, None))
                         }
                         .await;
-                        (session, result, observation)
+                        (session, result)
                     })
                     .collect::<Vec<_>>();
                 let results = stream::iter(work)
@@ -410,19 +416,9 @@ impl DirectUploadService {
                     .collect::<Vec<_>>()
                     .await;
                 let results = retain_prepared_baselines(authority.as_ref(), context, results).await;
-                for (session, result, observation) in results {
+                for (session, result) in results {
                     match result {
                         Ok((record, permissions)) => {
-                            if let Some(observation) = observation {
-                                observation.direct_authorize(
-                                    context,
-                                    session,
-                                    *action,
-                                    *complete_step,
-                                    &record,
-                                    &permissions,
-                                );
-                            }
                             // Freeze returns retained originals. Later complete phases
                             // acknowledge exact authorizations without repeating those
                             // bounded but large admission and manifest snapshots.
@@ -843,15 +839,15 @@ type Authorization = Result<(
 /// transaction, its dependency locks and its pointer barrier. A refused item
 /// keeps its own error without refusing its neighbors. Items without a
 /// preparation pass through unchanged. Results keep their input order.
-async fn retain_prepared_baselines<S, O>(
+async fn retain_prepared_baselines<S>(
     authority: &dyn DirectUploadAuthority,
     context: &DirectRequestContext,
-    results: Vec<(S, PreparedAuthorization, O)>,
-) -> Vec<(S, Authorization, O)> {
+    results: Vec<(S, PreparedAuthorization)>,
+) -> Vec<(S, Authorization)> {
     let outcomes = {
         let items: Vec<_> = results
             .iter()
-            .filter_map(|(_, result, _)| match result {
+            .filter_map(|(_, result)| match result {
                 Ok((record, Some(preparation))) => Some((record, preparation)),
                 _ => None,
             })
@@ -866,7 +862,7 @@ async fn retain_prepared_baselines<S, O>(
     let mut outcomes = outcomes.into_iter();
     results
         .into_iter()
-        .map(|(session, result, observation)| {
+        .map(|(session, result)| {
             let result = match result {
                 Ok((record, Some(preparation))) => match outcomes.next() {
                     Some(Ok(())) => Ok((record, preparation.permissions)),
@@ -876,7 +872,7 @@ async fn retain_prepared_baselines<S, O>(
                 Ok((record, None)) => Ok((record, Vec::new())),
                 Err(error) => Err(error),
             };
-            (session, result, observation)
+            (session, result)
         })
         .collect()
 }

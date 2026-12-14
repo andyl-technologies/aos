@@ -26,7 +26,6 @@ use aos_hub_native::db::Database;
 mod database_input;
 mod indexing;
 mod logging;
-mod mirror_live_install;
 mod password_input;
 mod serve_helpers;
 mod signing_input;
@@ -63,68 +62,6 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Snapshot(_) => anyhow::bail!("snapshot dispatch failed"),
-        Command::AuthorityControlSync {
-            authority_id,
-            guard_namespace_id,
-            executor_identity,
-            worker_url,
-            deployment_id,
-            storage_work_key_file,
-            issuer_url,
-            issuer_installation_file,
-            issuer_publisher_key_file,
-            issuer_key_id,
-            issuer_public_key_file,
-            issuer_clock_uncertainty_secs,
-        } => {
-            let authority =
-                aos_hub_db::storage_authority::PhysicalStorageAuthorityId::parse(&authority_id)?;
-            let db = open_db(&cli.root, &cli.target, cli.database_url.as_deref()).await?;
-            let key = aos_hub_native::auth::seal::read_secret_file(&storage_work_key_file)?;
-            let client = aos_hub_native::storage_work::RemoteStorageWorkClient::new(
-                &worker_url,
-                deployment_id,
-                &key,
-            )?;
-            let result = if let Some(endpoint) = issuer_url {
-                let installation_file = issuer_installation_file
-                    .context("issuer installation file is required when --issuer-url is set")?;
-                let publisher_key_file = issuer_publisher_key_file
-                    .context("issuer publisher key file is required when --issuer-url is set")?;
-                let key_id =
-                    issuer_key_id.context("issuer key ID is required when --issuer-url is set")?;
-                let public_key_file = issuer_public_key_file
-                    .context("issuer public key file is required when --issuer-url is set")?;
-                let issuer =
-                    aos_hub_native::storage_work::StorageAuthorityIssuerTarget::from_files(
-                        endpoint,
-                        &installation_file,
-                        &publisher_key_file,
-                        key_id,
-                        &public_key_file,
-                        issuer_clock_uncertainty_secs,
-                    )?;
-                client
-                    .synchronize_storage_authority_with_issuer(
-                        &db,
-                        &authority,
-                        &guard_namespace_id,
-                        &executor_identity,
-                        &issuer,
-                    )
-                    .await?
-            } else {
-                client
-                    .synchronize_storage_authority(
-                        &db,
-                        &authority,
-                        &guard_namespace_id,
-                        &executor_identity,
-                    )
-                    .await?
-            };
-            println!("{}", serde_json::to_string(&result)?);
-        }
         Command::Serve(args) => {
             serve_cmd::run_serve(cli.root, cli.database_url, *args).await?;
         }
@@ -180,6 +117,11 @@ async fn main() -> Result<()> {
             root_password_stdin,
             root_password_file,
         } => {
+            validate_init_database_target(
+                cli.root.as_deref(),
+                cli.database_url.as_deref(),
+                std::env::var("HUB_TOPOLOGY").ok().as_deref(),
+            )?;
             // `open_db` opens and migrates the local database. Worker HubDb
             // bootstrap is handled by the Worker command family.
             let db = open_db(&cli.root, &cli.target, cli.database_url.as_deref()).await?;
@@ -255,6 +197,35 @@ async fn ensure_root(db: &Database, email: &str, plaintext: &str) -> Result<(Str
     Ok((email, user_id))
 }
 
+fn validate_init_database_target(
+    root: Option<&std::path::Path>,
+    database_url: Option<&str>,
+    topology_env: Option<&str>,
+) -> Result<()> {
+    if database_url.is_some() {
+        return Ok(());
+    }
+    if topology_env.is_some_and(|value| value.trim().eq_ignore_ascii_case("hybrid")) {
+        anyhow::bail!(
+            "aos-hub init requires HUB_DATABASE_URL or HUB_DATABASE_URL_FILE when HUB_TOPOLOGY=hybrid; refusing to initialize a local SQLite database"
+        );
+    }
+    let Some(root) = root else {
+        anyhow::bail!(
+            "aos-hub init requires HUB_DATABASE_URL / HUB_DATABASE_URL_FILE, or an explicit --root / HUB_ROOT for local SQLite"
+        );
+    };
+    if root == std::path::Path::new("/tmp/aos-hub") {
+        anyhow::bail!(
+            "refusing to initialize an ephemeral SQLite database under /tmp/aos-hub; configure HUB_DATABASE_URL / HUB_DATABASE_URL_FILE or specify a persistent --root"
+        );
+    }
+    Ok(())
+}
+
+fn now_secs() -> i64 {
+    aos_hub_model::clock::now_unix_secs()
+}
 /// Generates a unique per-instance `(collector_id, idempotency_prefix)` pair
 
 fn resolve_root(root: Option<PathBuf>, dev: bool) -> Result<PathBuf> {
@@ -320,62 +291,6 @@ mod production_vm_coverage {
     use clap::{Command as ClapCommand, CommandFactory as _, Parser as _};
 
     use super::{Cli, Command, WorkerCommand};
-
-    fn mirror_activation_arguments() -> Vec<&'static str> {
-        vec![
-            "aos-hub",
-            "worker",
-            "activate-hybrid-mirror",
-            "--name",
-            "storage-executor",
-            "--bucket",
-            "registry-private",
-            "--deployment-id",
-            "deployment-1",
-            "--external-url",
-            "https://hub.example.test",
-            "--native-origin-url",
-            "https://native.example.test",
-            "--direct-upload-guard-key-file",
-            "guard.key",
-            "--mirror-acceptance-file",
-            "reviewed-mirror.json",
-            "--mirror-qualification-public-key-file",
-            "reviewer.pub",
-            "--mirror-acceptance-namespace-id",
-            "mirror-review-registry",
-        ]
-    }
-
-    #[test]
-    fn mirror_activation_selects_reviewed_files_and_optional_pack_purpose() {
-        let mut arguments = mirror_activation_arguments();
-        arguments.extend(["--mirror-pack-acceptance-file", "reviewed-pack.json"]);
-
-        let parsed = Cli::try_parse_from(arguments).unwrap();
-        let Command::Worker {
-            command: WorkerCommand::ActivateHybridMirror(args),
-        } = parsed.command
-        else {
-            panic!("expected explicit mirror activation");
-        };
-        assert_eq!(
-            args.mirror_acceptance_file,
-            Path::new("reviewed-mirror.json")
-        );
-        assert_eq!(
-            args.mirror_pack_acceptance_file.as_deref(),
-            Some(Path::new("reviewed-pack.json"))
-        );
-        assert_eq!(args.direct_upload_guard_key_file, Path::new("guard.key"));
-    }
-
-    #[test]
-    fn mirror_trust_selection_requires_both_public_key_and_namespace() {
-        let mut arguments = mirror_activation_arguments();
-        arguments.truncate(arguments.len() - 2);
-        assert!(Cli::try_parse_from(arguments).is_err());
-    }
 
     fn parsed_container_capabilities(arguments: &[&str]) -> [bool; 5] {
         match Cli::try_parse_from(arguments).unwrap().command {
@@ -705,5 +620,43 @@ mod production_vm_coverage {
         assert!(hybrid_seed_a.starts_with("hybrid-inventory-"));
         assert_ne!(hybrid_a, hybrid_b);
         assert_ne!(hybrid_seed_a, hybrid_seed_b);
+    }
+
+    #[test]
+    fn init_guards_against_silent_ephemeral_sqlite_fallback() {
+        // Explicit database URL is always allowed.
+        assert!(
+            super::validate_init_database_target(
+                None,
+                Some("postgres://hub@db.internal/aos"),
+                Some("hybrid"),
+            )
+            .is_ok()
+        );
+        // Hybrid mode without database URL must fail closed even with --root.
+        assert!(
+            super::validate_init_database_target(
+                Some(Path::new("/state")),
+                None,
+                Some("hybrid"),
+            )
+            .is_err()
+        );
+        // Ephemeral /tmp/aos-hub without database URL must fail closed.
+        assert!(
+            super::validate_init_database_target(
+                Some(Path::new("/tmp/aos-hub")),
+                None,
+                None,
+            )
+            .is_err()
+        );
+        // Missing both database URL and --root fails closed.
+        assert!(super::validate_init_database_target(None, None, None).is_err());
+        // Persistent native --root is allowed for local SQLite init.
+        assert!(
+            super::validate_init_database_target(Some(Path::new("/var/lib/aos-hub")), None, None)
+                .is_ok()
+        );
     }
 }

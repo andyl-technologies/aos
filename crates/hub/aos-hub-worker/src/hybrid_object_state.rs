@@ -87,6 +87,120 @@ impl Mutation {
 /// may conclude that an unobserved mutation was not performed.
 pub(crate) const DEFAULT_DISPATCH_LAG_SECS: i64 = 15;
 
+/// Default caller-to-guard request delivery bound (seconds), strictly shorter
+/// than receipt retirement windows (`EFF-13`).
+pub(crate) const DEFAULT_DELIVERY_DEADLINE_SECS: i64 = 300;
+
+/// Validates an optional caller-to-guard `delivery_deadline` against the
+/// guard's current Unix clock `now`, refusing malformed or stale requests
+/// (`now > delivery_deadline`) before touching guard storage (`EFF-13`).
+///
+/// # Errors
+///
+/// Returns an error if `delivery_deadline` is non-positive or if
+/// `now > delivery_deadline`.
+pub(crate) fn check_delivery_deadline(delivery_deadline: Option<i64>, now: i64) -> Result<()> {
+    let Some(deadline) = delivery_deadline else {
+        return Ok(());
+    };
+    if deadline <= 0 {
+        bail!("guard delivery deadline must be positive");
+    }
+    if now > deadline {
+        bail!("guard request delivery deadline expired");
+    }
+    Ok(())
+}
+
+/// Terminal disposition stored in a `HybridObjectGuard` closure record (`UP-21`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SessionClosureOutcome {
+    /// Upload session committed cleanly and was acknowledged.
+    Committed,
+    /// Upload session aborted cleanly without final publication.
+    Aborted,
+    /// Orphaned guard book closed during post-restore reconciliation.
+    Orphaned,
+    /// General object-guard key lease closed.
+    LeaseClosed,
+}
+
+/// Durable closure record persisted in `HybridObjectGuard` when a session or
+/// key lease closes so delayed or replayed requests are deterministically
+/// rejected as closed rather than treated as fresh (`UP-21`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionClosureRecord {
+    /// Session or lease identifier that was closed.
+    pub session_id: String,
+    /// Terminal outcome recorded when closing the session/lease.
+    pub outcome: SessionClosureOutcome,
+    /// Guard Unix timestamp (seconds) when the closure record was persisted.
+    pub closed_at: i64,
+    /// Monotonic guard incarnation observed at closure time (`EFF-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
+    /// Optional fixed static reason label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Computes the durable DO storage key for a closed session/lease record (`UP-21`).
+pub(crate) fn session_closure_storage_key(session_id: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"aos.hybrid-object-guard.session-closure.v1\0");
+    hasher.update(session_id.as_bytes());
+    format!("session-closure:{}", hex::encode(hasher.finalize()))
+}
+
+/// Rejects delayed or replayed operations targeting a closed session (`UP-21`).
+///
+/// # Errors
+///
+/// Returns an error if `closure` is `Some(_)`.
+pub(crate) fn check_session_not_closed(closure: Option<&SessionClosureRecord>) -> Result<()> {
+    if let Some(record) = closure {
+        bail!(
+            "guard session '{}' already closed ({:?})",
+            record.session_id,
+            record.outcome
+        );
+    }
+    Ok(())
+}
+
+/// Validates that persisting `candidate` does not conflict with an already
+/// recorded closure for the same session (`UP-21`).
+///
+/// # Errors
+///
+/// Returns an error if `existing` recorded a different outcome for the same session.
+pub(crate) fn validate_session_closure_write(
+    existing: Option<&SessionClosureRecord>,
+    candidate: &SessionClosureRecord,
+) -> Result<()> {
+    if candidate.session_id.is_empty() || candidate.session_id.len() > 128 {
+        bail!("invalid guard closure session identifier");
+    }
+    if let Some(prior) = existing
+        && (prior.session_id != candidate.session_id || prior.outcome != candidate.outcome)
+    {
+        bail!("guard session closure conflicts with prior outcome");
+    }
+    Ok(())
+}
+
+/// Reports whether a promotion/mutation receipt may be retired (`UP-21`):
+/// requires both a persisted closure record AND a terminal caller record.
+#[must_use]
+pub(crate) fn can_retire_receipt(
+    closure: Option<&SessionClosureRecord>,
+    caller_marked_terminal: bool,
+) -> bool {
+    closure.is_some() && caller_marked_terminal
+}
+
 /// Retains the provider acknowledgement needed to replay a visible effect.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -111,6 +225,12 @@ pub(crate) struct MutationReceipt {
     pub mutation: Mutation,
     /// Result stored only after the provider's mutation promise resolved.
     pub outcome: MutationOutcome,
+    /// Monotonic guard attempt number allocated when this mutation began (`EFF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    /// Monotonic guard incarnation observed after committing this mutation (`EFF-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
 }
 
 /// Rejects provider observations while any dispatched mutation may still finish.
@@ -192,6 +312,10 @@ pub(crate) struct DeleteClaim {
     pub expected_hash: Option<String>,
     #[serde(default)]
     pub expected_provider_version: Option<String>,
+    /// Optional reviewed guard incarnation; when supplied, deletion is refused
+    /// if the guard's monotonic incarnation counter has moved past it (`EFF-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_incarnation: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +335,20 @@ pub(crate) enum DeleteOutcome {
 pub(crate) struct DeleteReceipt {
     pub claim: DeleteClaim,
     pub outcome: DeleteOutcome,
+    /// Monotonic guard attempt number allocated when this delete began (`EFF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
+    /// Monotonic guard incarnation observed after committing this delete (`EFF-6`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incarnation: Option<u64>,
+}
+
+/// Checks whether `claim.expected_incarnation` (when supplied) still matches
+/// the guard's current monotonic `incarnation` counter (`EFF-6`).
+pub(crate) fn check_delete_incarnation(claim: &DeleteClaim, current_incarnation: u64) -> bool {
+    claim
+        .expected_incarnation
+        .is_none_or(|expected| expected == current_incarnation)
 }
 
 /// Chooses a terminal replay or admits the first dispatch of a deletion.
@@ -280,6 +418,9 @@ pub(crate) struct PendingIntent<T> {
     /// Optional expected object length for bounded read-back settlement.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_size: Option<u64>,
+    /// Monotonic guard attempt number stamped onto guarded provider writes (`EFF-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt: Option<u64>,
 }
 
 impl<T> PendingIntent<T> {
@@ -291,6 +432,7 @@ impl<T> PendingIntent<T> {
             dispatched_at: None,
             expected_sha256: None,
             expected_size: None,
+            attempt: None,
         }
     }
 
@@ -303,6 +445,13 @@ impl<T> PendingIntent<T> {
     ) -> Self {
         self.expected_sha256 = sha256;
         self.expected_size = size;
+        self
+    }
+
+    /// Attaches the guard's monotonic attempt number to this intent (`EFF-3`).
+    #[must_use]
+    pub(crate) fn with_attempt(mut self, attempt: u64) -> Self {
+        self.attempt = Some(attempt);
         self
     }
 
@@ -359,6 +508,7 @@ impl<T> StoredPending<T> {
                 dispatched_at: None,
                 expected_sha256: None,
                 expected_size: None,
+                attempt: None,
             },
         }
     }
@@ -375,6 +525,8 @@ pub(crate) struct ReadbackObservation {
     pub version: String,
     /// Complete streamed SHA-256 hex digest when verified from full object bytes.
     pub verified_sha256: Option<String>,
+    /// Monotonic guard attempt stamp observed on `x-aos-guard-attempt` metadata (`EFF-3`).
+    pub guard_attempt: Option<u64>,
 }
 
 /// Outcome of a bounded read-back settlement probe for an unknown intent.
@@ -410,9 +562,32 @@ pub(crate) fn settle_unknown_mutation(
     expected_size: Option<u64>,
     observed: Option<&ReadbackObservation>,
 ) -> Result<ReadbackSettlement<MutationOutcome>> {
+    settle_unknown_mutation_with_attempt(pending, expected_sha256, expected_size, None, observed)
+}
+
+/// Attempts to settle an unknown `pending-mutation` from verified read-back
+/// evidence while enforcing an optional monotonic guard `expected_attempt`
+/// stamp (`EFF-3`) so identical-byte re-uploads from an earlier attempt cannot
+/// be mistaken for the pending attempt.
+///
+/// # Errors
+///
+/// Returns an error if the observed strong ETag is malformed.
+pub(crate) fn settle_unknown_mutation_with_attempt(
+    pending: &Mutation,
+    expected_sha256: Option<&str>,
+    expected_size: Option<u64>,
+    expected_attempt: Option<u64>,
+    observed: Option<&ReadbackObservation>,
+) -> Result<ReadbackSettlement<MutationOutcome>> {
     let Some(observed) = observed else {
         return Ok(ReadbackSettlement::RemainsUnknown);
     };
+    if let Some(expected_attempt) = expected_attempt
+        && observed.guard_attempt != Some(expected_attempt)
+    {
+        return Ok(ReadbackSettlement::RemainsUnknown);
+    }
     match pending.kind {
         MutationKind::EmptyPut => {
             if observed.size != 0 {
@@ -453,6 +628,11 @@ pub(crate) fn settle_unknown_mutation(
 /// [`MutationOutcome::NotPerformed`] and enforcing `dispatch_lag_secs` before
 /// concluding absence (`NotPerformed` / `Acknowledged`) for `Dispatched` intents.
 ///
+/// When `pending.attempt` is stamped (`EFF-3`), positive settlement requires
+/// the observed object's `x-aos-guard-attempt` metadata to match `pending.attempt`,
+/// and observing a strictly older attempt stamp after `dispatch_lag_secs`
+/// conclusively proves this attempt was `NotPerformed`.
+///
 /// # Errors
 ///
 /// Returns an error if the observed strong ETag is malformed.
@@ -465,10 +645,11 @@ pub(crate) fn settle_unknown_pending_mutation(
     if pending.can_clear_undispatched() {
         return Ok(ReadbackSettlement::Settled(MutationOutcome::NotPerformed));
     }
-    let positive = settle_unknown_mutation(
+    let positive = settle_unknown_mutation_with_attempt(
         &pending.intent,
         pending.expected_sha256.as_deref(),
         pending.expected_size,
+        pending.attempt,
         observed,
     )?;
     if matches!(positive, ReadbackSettlement::Settled(_)) {
@@ -487,6 +668,18 @@ pub(crate) fn settle_unknown_pending_mutation(
             }
             MutationKind::Mirror => ReadbackSettlement::RemainsUnknown,
         });
+    }
+    // If an older attempt stamp is still at the key past `dispatch_lag`,
+    // this attempt never landed and can settle as `NotPerformed`.
+    if let (Some(expected_attempt), Some(obs)) = (pending.attempt, observed)
+        && let Some(observed_attempt) = obs.guard_attempt
+        && observed_attempt < expected_attempt
+        && matches!(
+            pending.intent.kind,
+            MutationKind::EmptyPut | MutationKind::MultipartCompletion
+        )
+    {
+        return Ok(ReadbackSettlement::Settled(MutationOutcome::NotPerformed));
     }
     Ok(ReadbackSettlement::RemainsUnknown)
 }
@@ -540,6 +733,7 @@ mod tests {
             expected_size: 42,
             expected_hash: None,
             expected_provider_version: Some("original-upload-version".into()),
+            expected_incarnation: None,
         }
     }
 
@@ -571,6 +765,8 @@ mod tests {
             outcome: DeleteOutcome::Deleted {
                 etag: original.expected_etag.clone(),
             },
+            attempt: None,
+            incarnation: None,
         };
         let persisted = serde_json::to_vec(&receipt).unwrap();
         let restored: DeleteReceipt = serde_json::from_slice(&persisted).unwrap();
@@ -596,6 +792,8 @@ mod tests {
             outcome: DeleteOutcome::Deleted {
                 etag: legacy.expected_etag.clone(),
             },
+            attempt: None,
+            incarnation: None,
         })
         .unwrap();
         let restored: DeleteReceipt = serde_json::from_slice(&persisted).unwrap();
@@ -657,6 +855,8 @@ mod tests {
             size: original.expected_size,
             etag: original.expected_etag.clone(),
             version: original.expected_provider_version.clone().unwrap(),
+            guard_attempt: None,
+            guard_incarnation: None,
         };
         assert!(matches_delete_observation(&original, &provider));
 
@@ -675,6 +875,8 @@ mod tests {
         let receipt = DeleteReceipt {
             claim: original.clone(),
             outcome: DeleteOutcome::NotFound,
+            attempt: None,
+            incarnation: None,
         };
         let mut changed = original;
         changed.expected_provider_version = Some("replacement-upload-version".into());
@@ -748,6 +950,8 @@ mod tests {
             let receipt = MutationReceipt {
                 mutation: original.clone(),
                 outcome: outcome(&kind),
+                attempt: None,
+                incarnation: None,
             };
             let stored = serde_json::to_vec(&(Some(&original), &receipt)).unwrap();
             let (pending, restored): (Option<Mutation>, MutationReceipt) =
@@ -776,6 +980,8 @@ mod tests {
         let receipt = MutationReceipt {
             mutation: original.clone(),
             outcome: outcome(&original.kind),
+            attempt: None,
+            incarnation: None,
         };
         let changes = [
             Mutation::new(
@@ -814,6 +1020,8 @@ mod tests {
         let incompatible = MutationReceipt {
             mutation: original.clone(),
             outcome: MutationOutcome::Acknowledged,
+            attempt: None,
+            incarnation: None,
         };
         assert!(recover_mutation(&original, Some(&incompatible), None, None).is_err());
     }
@@ -829,6 +1037,8 @@ mod tests {
         let receipt = MutationReceipt {
             mutation: current.clone(),
             outcome: outcome(&current.kind),
+            attempt: None,
+            incarnation: None,
         };
         assert_eq!(
             recover_mutation(&current, Some(&receipt), None, Some(&legacy)).unwrap(),
@@ -841,6 +1051,8 @@ mod tests {
         let old_receipt = DeleteReceipt {
             claim: legacy.clone(),
             outcome: DeleteOutcome::NotFound,
+            attempt: None,
+            incarnation: None,
         };
         assert_eq!(
             recover_delete(&legacy, Some(&old_receipt), None).unwrap(),
@@ -922,6 +1134,7 @@ mod tests {
             etag: "\"empty-etag\"".into(),
             version: "v1".into(),
             verified_sha256: Some(super::EMPTY_SHA256.into()),
+            guard_attempt: None,
         };
         assert_eq!(
             super::settle_unknown_mutation(&empty, None, Some(0), Some(&empty_obs)).unwrap(),
@@ -939,6 +1152,7 @@ mod tests {
             etag: "\"mp-etag-1\"".into(),
             version: "v2".into(),
             verified_sha256: Some(expected_sha.clone()),
+            guard_attempt: None,
         };
         assert_eq!(
             super::settle_unknown_mutation(
@@ -1065,6 +1279,8 @@ mod tests {
             size: del_claim.expected_size,
             etag: del_claim.expected_etag.clone(),
             version: del_claim.expected_provider_version.clone().unwrap(),
+            guard_attempt: None,
+            guard_incarnation: None,
         };
         assert_eq!(
             settle_unknown_pending_delete(
@@ -1079,6 +1295,8 @@ mod tests {
             size: del_claim.expected_size,
             etag: del_claim.expected_etag,
             version: "newer-upload-version".into(),
+            guard_attempt: None,
+            guard_incarnation: None,
         };
         assert_eq!(
             settle_unknown_pending_delete(
@@ -1089,5 +1307,117 @@ mod tests {
             ),
             ReadbackSettlement::RemainsUnknown
         );
+    }
+
+    #[test]
+    fn attempt_stamp_disambiguates_identical_byte_reuploads_and_checks_incarnation_and_deadline() {
+        use super::{
+            DEFAULT_DISPATCH_LAG_SECS, PendingIntent, ReadbackObservation, ReadbackSettlement,
+            check_delete_incarnation, check_delivery_deadline, settle_unknown_pending_mutation,
+        };
+
+        let expected_sha = "a".repeat(64);
+        let mut pending = PendingIntent::reserved(mutation(
+            MutationKind::MultipartCompletion,
+            "reupload-attempt-2",
+        ))
+        .with_expected_content(Some(expected_sha.clone()), Some(1024))
+        .with_attempt(2);
+        pending.mark_dispatched_at(100);
+
+        // Identical bytes from attempt 1 MUST NOT settle attempt 2 positively.
+        // Before dispatch_lag it stays unknown; after dispatch_lag an older
+        // attempt stamp proves attempt 2 was NotPerformed.
+        let older_obs = ReadbackObservation {
+            size: 1024,
+            etag: "\"identical-etag\"".into(),
+            version: "v1".into(),
+            verified_sha256: Some(expected_sha.clone()),
+            guard_attempt: Some(1),
+        };
+        assert_eq!(
+            settle_unknown_pending_mutation(
+                &pending,
+                Some(&older_obs),
+                100 + DEFAULT_DISPATCH_LAG_SECS - 1,
+                DEFAULT_DISPATCH_LAG_SECS,
+            )
+            .unwrap(),
+            ReadbackSettlement::RemainsUnknown
+        );
+        assert_eq!(
+            settle_unknown_pending_mutation(
+                &pending,
+                Some(&older_obs),
+                100 + DEFAULT_DISPATCH_LAG_SECS,
+                DEFAULT_DISPATCH_LAG_SECS,
+            )
+            .unwrap(),
+            ReadbackSettlement::Settled(MutationOutcome::NotPerformed)
+        );
+
+        // Matching attempt 2 settles positively immediately.
+        let matching_obs = ReadbackObservation {
+            guard_attempt: Some(2),
+            ..older_obs
+        };
+        assert_eq!(
+            settle_unknown_pending_mutation(
+                &pending,
+                Some(&matching_obs),
+                101,
+                DEFAULT_DISPATCH_LAG_SECS,
+            )
+            .unwrap(),
+            ReadbackSettlement::Settled(MutationOutcome::MultipartCompleted {
+                etag: "\"identical-etag\"".into(),
+            })
+        );
+
+        // EFF-6: expected_incarnation refuses stale reviewed incarnations.
+        let mut inc_claim = claim("inc-delete");
+        inc_claim.expected_incarnation = Some(3);
+        assert!(check_delete_incarnation(&inc_claim, 3));
+        assert!(!check_delete_incarnation(&inc_claim, 4));
+        assert!(!check_delete_incarnation(&inc_claim, 2));
+
+        // EFF-13: delivery deadline enforces `now <= delivery_deadline`.
+        assert!(check_delivery_deadline(None, 500).is_ok());
+        assert!(check_delivery_deadline(Some(500), 500).is_ok());
+        assert!(check_delivery_deadline(Some(500), 499).is_ok());
+        assert!(check_delivery_deadline(Some(500), 501).is_err());
+        assert!(check_delivery_deadline(Some(0), 1).is_err());
+    }
+
+    #[test]
+    fn up21_hybrid_object_guard_closure_records_reject_replay_and_gate_retirement() {
+        use super::{
+            SessionClosureOutcome, SessionClosureRecord, can_retire_receipt,
+            check_session_not_closed, session_closure_storage_key, validate_session_closure_write,
+        };
+
+        assert!(check_session_not_closed(None).is_ok());
+        assert!(!can_retire_receipt(None, true));
+        assert!(!can_retire_receipt(None, false));
+
+        let committed = SessionClosureRecord {
+            session_id: "sess-1".into(),
+            outcome: SessionClosureOutcome::Committed,
+            closed_at: 1_000,
+            incarnation: Some(4),
+            reason: None,
+        };
+        assert!(check_session_not_closed(Some(&committed)).is_err());
+        assert!(!can_retire_receipt(Some(&committed), false));
+        assert!(can_retire_receipt(Some(&committed), true));
+
+        // Idempotent closure write succeeds; conflicting outcome fails closed.
+        validate_session_closure_write(Some(&committed), &committed).unwrap();
+        let conflicting = SessionClosureRecord {
+            outcome: SessionClosureOutcome::Aborted,
+            ..committed.clone()
+        };
+        assert!(validate_session_closure_write(Some(&committed), &conflicting).is_err());
+        assert!(session_closure_storage_key("sess-1").starts_with("session-closure:"));
     }
 }

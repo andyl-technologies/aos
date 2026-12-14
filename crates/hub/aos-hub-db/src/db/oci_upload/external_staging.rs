@@ -143,12 +143,13 @@ impl Database {
             "external OCI current writer differs"
         );
         Ok(vec![
-            Statement::new("UPDATE oci_registry_state SET updated_at = updated_at
+            Statement::new("UPDATE oci_registry_state
+                SET mutation_epoch = mutation_epoch + 1, updated_at = updated_at
                 WHERE registry_id = ?1
-                  AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks lock
-                    WHERE lock.registry_id = ?1)
-                  AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences fence
-                    WHERE fence.registry_id = ?1 AND fence.state = 'collecting')",
+                  AND NOT EXISTS (SELECT 1 FROM oci_gc_registry_locks registry_lock
+                    WHERE registry_lock.registry_id = ?1)
+                  AND NOT EXISTS (SELECT 1 FROM oci_registry_purge_fences purge_fence
+                    WHERE purge_fence.registry_id = ?1 AND purge_fence.state = 'collecting')",
                 vals![registry_id]).expecting(1),
             Statement::new("UPDATE bindings SET resource_version = resource_version
                 WHERE id = ?1 AND stable_id = ?2 AND resource_version = ?3

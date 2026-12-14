@@ -263,4 +263,116 @@ impl Database {
         // first successful surface read after a publish moves it to `fresh`.
         Ok(id)
     }
+
+    /// Creates a managed registry under the org's `max_registries` quota lock
+    /// and atomically commits its reviewed control plan in one checked SQL
+    /// batch (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a duplicate slug, exceeded quota, stale/expired
+    /// plan, missing owner scope, or database failure.
+    pub async fn apply_create_registry_plan(
+        &self,
+        record: &RegistryRecord,
+        org_id: i64,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        if self.registry_by_slug(&record.slug).await?.is_some() {
+            bail!("a registry already exists at '{}'", record.slug);
+        }
+        if self.binary_cache_by_slug(&record.slug).await?.is_some() {
+            bail!(
+                "a cache already exists at '{}' (slugs are unique across registries and caches)",
+                record.slug
+            );
+        }
+        let plan_commit = Self::atomic_commit_topology_plan_statement(commit)?;
+        let batch_result = self
+            .backend
+            .checked_batch(&[
+                CheckedStatement::row_lock(
+                    "orgs",
+                    "updated_at",
+                    "id = ?1 AND deleted_at IS NULL",
+                    vals![org_id],
+                    1,
+                ),
+                plan_commit,
+                Statement::new(
+                    "INSERT INTO authorization_scopes
+                     (scope_key, kind, org_id, parent_scope_key, resource_stable_id, created_at)
+                     VALUES (?1, 'registry', ?2, ?3, ?1, ?4)",
+                    vals![
+                        record.stable_id,
+                        org_id,
+                        record.owner_scope_key,
+                        commit.applied_at
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO authorization_scope_ancestors
+                     (descendant_scope_key, ancestor_scope_key, depth)
+                     VALUES (?1, ?1, 0)",
+                    vals![record.stable_id],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO authorization_scope_ancestors
+                     (descendant_scope_key, ancestor_scope_key, depth)
+                     SELECT ?1, ancestor_scope_key, depth + 1
+                       FROM authorization_scope_ancestors
+                      WHERE descendant_scope_key = ?2",
+                    vals![record.stable_id, record.owner_scope_key],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO registries
+                     (id, stable_id, slug, trust_keys, require_signatures, created_at,
+                      org_id, project_path, visibility, scope_key, owner_scope_key,
+                      crawl_policy, creation_plan_id)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, o.id, ?8, ?9, ?2, ?10, ?11, ?12
+                     FROM orgs o
+                     WHERE o.id = ?7 AND o.deleted_at IS NULL
+                       AND NOT EXISTS (
+                         SELECT 1 FROM org_quotas q
+                         WHERE q.org_id = o.id
+                           AND q.max_registries IS NOT NULL
+                           AND (SELECT COUNT(*) FROM registries r WHERE r.org_id = o.id)
+                               >= q.max_registries
+                       )",
+                    vals![
+                        record.id,
+                        record.stable_id,
+                        record.slug,
+                        serde_json::to_string(&record.trust_keys)?,
+                        record.require_signatures,
+                        commit.applied_at,
+                        org_id,
+                        record.project_path,
+                        record.visibility,
+                        record.owner_scope_key,
+                        record.crawl_policy,
+                        commit.plan_id,
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO registry_index (registry_id, state) VALUES (?1, 'empty')",
+                    vals![record.id],
+                )
+                .expecting(1),
+            ])
+            .await;
+        if let Err(error) = batch_result {
+            if let Some(max_registries) = self.org_quota(org_id).await?.max_registries
+                && self.org_registry_count(org_id).await? >= max_registries
+            {
+                bail!("org registry quota of {max_registries} reached");
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
 }

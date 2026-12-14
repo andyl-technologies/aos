@@ -5,14 +5,6 @@ edition.workspace = true
 license.workspace = true
 description = "Shared Hub navigation, routes, and presentation values"
 
-# Contract tests inspect the implementation and stylesheet they constrain.
-[package.metadata.aos]
-test_source_inputs = [
-    "crates/hub/aos-hub-console/src",
-    "crates/hub/aos-hub-service/src/web/static_assets/style.css",
-    "crates/hub/aos-hub-api/contracts",
-]
-
 [lints]
 workspace = true
 

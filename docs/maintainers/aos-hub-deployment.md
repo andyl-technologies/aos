@@ -247,20 +247,20 @@ The schema contract is:
 
 | Ledger | Current value | Subsequent changes |
 | --- | --- | --- |
-| SQL lineage / identity | `aos-hub/canonical-serving/27` | Preserve the lineage for compatible forward migrations. |
-| SQL version | `27` ordered entries in `MIGRATIONS` (`crates/hub/aos-hub-db/src/db/mod.rs`, starting from `schema.sql`) | Append a new entry to `MIGRATIONS`; preserve all applied scripts. |
+| SQL lineage / identity | `aos-hub/canonical-serving/29` | Preserve the lineage for compatible forward migrations. |
+| SQL version | `29` ordered entries in `MIGRATIONS` (`crates/hub/aos-hub-db/src/db/mod.rs`, starting from `schema.sql`) | Append a new entry to `MIGRATIONS`; preserve all applied scripts. |
 | Durable Object classes | `production-base-v1` | Append a unique Wrangler migration tag; preserve prior tags. |
 
 The baseline (`schema.sql`, version 1) contains the initial tables,
 constraints, indexes, and seed data, followed by forward migrations `2` through
-`27` (covering per-train release channel advances, direct upload sessions,
+`29` (covering per-train release channel advances, direct upload sessions,
 OCI container GC, hybrid storage authority, and canonical serving surfaces).
 A frozen-digest test guards the baseline against edits. Native and Worker
 startup reject negative or future versions and unsupported identities rather
 than serving an uncertain schema.
 
 A Hub binary opening an older compatible schema version applies pending
-migrations in order up to version `27` at startup. A Hub binary built against
+migrations in order up to version `29` at startup. A Hub binary built against
 an older schema version refuses a newer database as ahead of what it supports,
 so a rollback across a schema migration requires a reviewed restore rather than
 redeploying the older build.

@@ -5,11 +5,11 @@
 //! lease identity and generation; after expiry, a different lease identity may
 //! take over with exactly the next generation.
 
-use anyhow::{bail, Result};
+use anyhow::{Result, bail};
 
 use crate::backend::{CheckedStatement, Statement};
 
-use super::{unix_now, Database};
+use super::{Database, unix_now};
 
 /// Lifetime granted to an active controller lease.
 pub const CONTROLLER_LEASE_TTL_SECONDS: i64 = 300;
@@ -43,6 +43,7 @@ impl Database {
     /// or a database failure.
     pub async fn claim_controller_lease(&self, fence: &ControllerLeaseFence<'_>) -> Result<()> {
         validate_controller_fence(fence)?;
+        self.require_not_restore_quarantined().await?;
         let now = unix_now();
         let expires_at = now
             .checked_add(CONTROLLER_LEASE_TTL_SECONDS)
@@ -56,6 +57,11 @@ impl Database {
                        owner_service_account_id, expires_at, serial, created_at, updated_at)
                      SELECT ?1, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?7
                      WHERE ?4 = 1
+                       AND NOT EXISTS (
+                         SELECT 1 FROM instance_config
+                          WHERE config_key = 'restore_reconciliation_pending'
+                            AND value IN ('1', 'true', 'on')
+                       )
                      ON CONFLICT(target_kind, target_id) DO NOTHING",
                     vals![
                         fence.target_kind,
@@ -252,14 +258,18 @@ mod tests {
             .await
             .unwrap();
 
-        assert!(database
-            .claim_controller_lease(&fence("lease-one", 1, first))
-            .await
-            .is_err());
-        assert!(database
-            .claim_controller_lease(&fence("lease-two", 3, second))
-            .await
-            .is_err());
+        assert!(
+            database
+                .claim_controller_lease(&fence("lease-one", 1, first))
+                .await
+                .is_err()
+        );
+        assert!(
+            database
+                .claim_controller_lease(&fence("lease-two", 3, second))
+                .await
+                .is_err()
+        );
         database
             .claim_controller_lease(&fence("lease-two", 2, second))
             .await
@@ -286,10 +296,12 @@ mod tests {
             owner_service_account_id: first,
         };
 
-        assert!(database
-            .claim_controller_lease(&other_target)
-            .await
-            .is_err());
+        assert!(
+            database
+                .claim_controller_lease(&other_target)
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -308,11 +320,13 @@ mod tests {
         let current = fence("lease-two", 2, second);
         database.claim_controller_lease(&current).await.unwrap();
 
-        assert!(database
-            .backend
-            .checked_batch(&[Database::controller_lease_guard_statement(&old).unwrap()])
-            .await
-            .is_err());
+        assert!(
+            database
+                .backend
+                .checked_batch(&[Database::controller_lease_guard_statement(&old).unwrap()])
+                .await
+                .is_err()
+        );
         database
             .backend
             .checked_batch(&[Database::controller_lease_guard_statement(&current).unwrap()])

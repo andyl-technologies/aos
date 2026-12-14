@@ -425,11 +425,44 @@ async fn migrate_held(
                 "forward HubDb migration version did not settle"
             );
         }
+        backend
+            .execute(
+                "INSERT INTO instance_config(config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO NOTHING",
+                &[
+                    Value::Text(
+                        aos_hub_db::backend::schema_lineage::MINIMUM_SERVING_GENERATION_CONFIG_KEY
+                            .into(),
+                    ),
+                    Value::Text(window.min_serving_version.to_string()),
+                ],
+            )
+            .await?;
     }
     let current = inspect_held(backend, window).await?;
     anyhow::ensure!(
         window.admits_settled(current.applied),
         "HubDb canonical migration did not settle"
+    );
+    Ok(())
+}
+
+/// Re-verifies that the Durable Object's schema lineage, migration version,
+/// and persisted `minimum_serving_generation` remain inside `window` without
+/// executing migrations (`LIFE-4`).
+///
+/// # Errors
+///
+/// Returns an error if the schema identity, applied version, or
+/// `minimum_serving_generation` drifted outside `window`.
+pub(crate) async fn verify_schema_identity_window(
+    backend: &SqlDoBackend,
+    window: aos_hub_db::backend::schema_lineage::ServingVersionWindow,
+) -> Result<()> {
+    let current = inspect_held(backend, window).await?;
+    anyhow::ensure!(
+        window.admits_settled(current.applied),
+        "HubDb schema drifted outside binary ServingVersionWindow"
     );
     Ok(())
 }
@@ -442,10 +475,12 @@ async fn inspect_held(
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_DEFINITION_BYTES;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_IDENTIFIER_BYTES;
     use aos_hub_db::backend::schema_lineage::MAX_SCHEMA_OBJECTS;
+    use aos_hub_db::backend::schema_lineage::MINIMUM_SERVING_GENERATION_CONFIG_KEY;
     use aos_hub_db::backend::schema_lineage::RESET_REQUIRED;
     use aos_hub_db::backend::schema_lineage::SqliteMigrationLedger;
     use aos_hub_db::backend::schema_lineage::SqliteSchemaObject;
-    use aos_hub_db::backend::schema_lineage::admit_sqlite_window;
+    use aos_hub_db::backend::schema_lineage::admit_sqlite_window_with_floor;
+    use aos_hub_db::backend::schema_lineage::parse_minimum_serving_generation;
 
     let totals = backend.query(
         "SELECT COUNT(*),COALESCE(SUM(length(CAST(type AS BLOB))+length(CAST(name AS BLOB))+length(CAST(tbl_name AS BLOB))+COALESCE(length(CAST(sql AS BLOB)),0)),0) FROM sqlite_schema",
@@ -519,12 +554,31 @@ async fn inspect_held(
             identity.push(row.get::<String>(0)?);
         }
     }
-    admit_sqlite_window(
+    let mut min_serving_generation = None;
+    if objects
+        .iter()
+        .any(|object| object.kind == "table" && object.name == "instance_config")
+    {
+        let rows = backend
+            .query(
+                "SELECT value FROM instance_config WHERE config_key = ?1",
+                &[Value::Text(MINIMUM_SERVING_GENERATION_CONFIG_KEY.into())],
+            )
+            .await?;
+        if let Some(row) = rows.first() {
+            let raw: String = row.get(0)?;
+            min_serving_generation = Some(
+                parse_minimum_serving_generation(&raw).map_err(|_| anyhow!("{RESET_REQUIRED}"))?,
+            );
+        }
+    }
+    admit_sqlite_window_with_floor(
         &objects,
         SqliteMigrationLedger::Worker,
         &versions,
         &ids,
         &identity,
+        min_serving_generation,
         window,
     )
 }

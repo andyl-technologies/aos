@@ -608,7 +608,7 @@ mod tests {
 
     #[test]
     fn preseed_symlink_wrong_winner_and_failed_temp_are_rejected_and_cleaned() {
-        use std::os::unix::fs::{symlink, PermissionsExt as _};
+        use std::os::unix::fs::{PermissionsExt as _, symlink};
 
         let hub = tempfile::tempdir().unwrap();
         let store = ImageSnapshotStore::open(hub.path()).unwrap();
@@ -626,11 +626,13 @@ mod tests {
         assert!(store.publish(source(bytes), &digest).is_err());
         fs::remove_file(directory.join(&digest)).unwrap();
         assert!(store.publish(source(b"wrong"), &digest).is_err());
-        assert!(fs::read_dir(directory).unwrap().all(|entry| !entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .ends_with(".tmp")));
+        assert!(fs::read_dir(directory).unwrap().all(|entry| {
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        }));
     }
 
     #[tokio::test]
@@ -703,7 +705,12 @@ mod tests {
         db.observe_surface_placement(replica.id, "ready", "complete", 1)
             .await
             .unwrap();
-        db.apply_snapshot_from_placement(
+        let initial_generation = db
+            .index_status(registry_id)
+            .await
+            .unwrap()
+            .map(|status| status.generation);
+        db.apply_snapshot_from_placement_at_generation(
             registry_id,
             &IndexSnapshot {
                 commit: "c".repeat(64),
@@ -712,13 +719,23 @@ mod tests {
                 ..Default::default()
             },
             Some(primary.id),
+            initial_generation,
         )
         .await
         .unwrap();
 
-        db.mark_index_empty_from_placement(registry_id, primary.id)
+        let post_snapshot_generation = db
+            .index_status(registry_id)
             .await
-            .unwrap();
+            .unwrap()
+            .map(|status| status.generation);
+        db.mark_index_empty_from_placement_at_generation(
+            registry_id,
+            primary.id,
+            post_snapshot_generation,
+        )
+        .await
+        .unwrap();
         assert_eq!(fs::read(primary_bytes).unwrap(), b"primary-image");
         assert_eq!(fs::read(replica_bytes).unwrap(), b"replica-image");
     }

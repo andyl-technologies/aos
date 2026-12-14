@@ -102,6 +102,37 @@ pub struct OidcFlowRecord {
     pub expires_at: i64,
 }
 
+/// Parameters for minting an authenticated browser session inside an atomic
+/// OIDC flow completion batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OidcSessionSpec {
+    /// Absolute session lifetime in seconds.
+    pub ttl_secs: i64,
+    /// Authentication level (`1` for a fresh re-authentication / sudo-capable
+    /// session, `0` otherwise).
+    pub auth_level: i64,
+}
+
+/// Outcome of [`Database::complete_oidc_flow_atomic`].
+#[derive(Debug, Clone)]
+pub enum OidcFlowCompletion {
+    /// The OIDC flow row was consumed, the user/identity was linked or
+    /// provisioned, and any requested session was inserted in one atomic batch.
+    Completed {
+        /// How the verified OIDC subject resolved to a hub user.
+        link: IdentityLink,
+        /// Newly minted opaque session cookie secret when a session was
+        /// requested.
+        session_secret: Option<String>,
+    },
+    /// The OIDC flow was unknown, expired, already consumed, or did not match
+    /// the expected browser binding, organization, or verifier.
+    FlowUnavailable,
+    /// Just-in-time provisioning is disabled and no existing user matches the
+    /// verified OIDC identity; the flow was not consumed for a session.
+    JitDisabled,
+}
+
 /// A registered passkey / WebAuthn credential (system-of-record row).
 ///
 /// Created at the service WebAuthn registration flow and looked up by
@@ -132,6 +163,8 @@ pub struct WebauthnCredentialRecord {
     pub created_at: i64,
     /// Unix time the credential last authenticated a login, or `None`.
     pub last_used_at: Option<i64>,
+    /// Owner principal incarnation bound when the credential was registered.
+    pub owner_incarnation: String,
 }
 
 /// An in-flight WebAuthn ceremony challenge (system-of-record row).
@@ -266,7 +299,6 @@ pub enum SessionAuthentication {
     /// An OpenID Connect token from the named issuer was verified.
     Oidc(String),
 }
-
 
 impl SessionAuthentication {
     /// Converts authentication evidence into its persisted columns.

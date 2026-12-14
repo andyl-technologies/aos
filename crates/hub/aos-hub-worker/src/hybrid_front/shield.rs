@@ -19,14 +19,29 @@ pub(crate) struct ShieldLimits {
     pub control_per_minute: u32,
 }
 
+/// Default active origin concurrency per Worker isolate.
+pub(crate) const DEFAULT_SHIELD_MAX_ACTIVE: usize = 64;
+const MAX_SHIELD_ACTIVE: usize = 512;
+
 impl Default for ShieldLimits {
     fn default() -> Self {
         Self {
-            active: 16,
+            active: DEFAULT_SHIELD_MAX_ACTIVE,
             clients: 4096,
             browse_per_minute: 120,
             control_per_minute: 2400,
         }
+    }
+}
+
+impl ShieldLimits {
+    /// Builds default limits with an optional clamped `HUB_ORIGIN_SHIELD_MAX_ACTIVE` override.
+    pub(crate) fn from_max_active(max_active: Option<usize>) -> Self {
+        let mut limits = Self::default();
+        if let Some(active) = max_active.filter(|value| *value > 0) {
+            limits.active = active.min(MAX_SHIELD_ACTIVE);
+        }
+        limits
     }
 }
 

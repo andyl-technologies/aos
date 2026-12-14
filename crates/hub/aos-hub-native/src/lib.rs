@@ -74,8 +74,6 @@ compile_error!("the aos-hub test-support feature must never be enabled in a rele
 
 pub mod assessment;
 pub mod auth;
-pub mod authority_journal;
-pub mod authority_server;
 pub mod cloudflare;
 /// The crawl-policy value type, re-exported from [`aos_hub_model::crawl`]; keeps
 /// `crate::crawl::…` stable for the CLI.
@@ -90,13 +88,7 @@ pub mod coreports;
 pub mod db;
 /// Bounded signed Native logical direct-upload transport.
 pub mod direct_upload;
-/// Independent measured direct-upload review preparation and explicit signing.
-pub mod direct_upload_review;
 pub mod egress_gateway;
-pub mod external_mirror_review;
-pub mod oci_sdk_review;
-/// Default-off remote-storage dispatch inventory without body images.
-pub mod outbound_inventory;
 /// The tenancy/IAM domain model, re-exported from [`aos_hub_model::domain`]
 /// so the Worker shares it; keeps `crate::domain::…` stable.
 pub use aos_hub_model::domain;
@@ -114,14 +106,12 @@ pub mod mirror;
 pub mod nar_verification;
 pub mod narlist;
 pub mod native_tls;
-pub mod provider_conformance;
 pub mod ratelimit;
 pub mod seed;
 pub mod server;
 /// Registry artifact signing primitives, re-exported from
 /// [`aos_hub_service::signing`]; keeps `crate::signing::…` stable.
 pub use aos_hub_service::signing;
-pub mod oci_sdk_emulation;
 pub mod snapshot;
 pub mod storage_work;
 pub mod supervisor;

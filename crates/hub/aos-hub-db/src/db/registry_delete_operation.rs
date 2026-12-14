@@ -15,11 +15,11 @@
 //! blocked. A fence acquired through the separate purge-fence review is reused
 //! but never released here.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 
 use super::{
-    row_to_topology_operation, unix_now, validate_json_value, validate_key_bytes, Database,
-    TopologyOperationRecord, OPERATION_COLUMNS,
+    Database, OPERATION_COLUMNS, TopologyOperationRecord, row_to_topology_operation, unix_now,
+    validate_json_value, validate_key_bytes,
 };
 use crate::backend::Statement;
 
@@ -358,18 +358,28 @@ impl Database {
             .map(|row| Ok((row.get::<String>(0)?, row.get::<i64>(1)?)))
             .collect::<Result<Vec<_>>>()?;
         let abandon_reason = format!("abandoned by registry deletion {}", input.operation_id);
-        let mut statements = planned_runs
-            .iter()
-            .map(|(run_id, version)| {
+        let mut statements = Vec::with_capacity(planned_runs.len() * 2 + 7);
+        for (run_id, version) in &planned_runs {
+            statements.push(
                 Statement::new(
                     "UPDATE oci_gc_runs SET state = 'aborted', finished_at = ?3,
                          last_error = ?4, resource_version = resource_version + 1
                      WHERE id = ?1 AND resource_version = ?2 AND state = 'planned'",
-                    vals![run_id, *version, input.now, abandon_reason],
+                    vals![run_id.as_str(), *version, input.now, abandon_reason],
                 )
-                .expecting(1)
-            })
-            .collect::<Vec<_>>();
+                .expecting(1),
+            );
+            // Retire never-claimable pending placement actions in the same
+            // transaction so abandoned plans never leak pending rows (OCI-19).
+            statements.push(
+                Statement::new(
+                    "DELETE FROM oci_gc_placement_actions
+                     WHERE run_id = ?1 AND state = 'pending'",
+                    vals![run_id.as_str()],
+                )
+                .unchecked(),
+            );
+        }
 
         let fence_held = self
             .backend
@@ -415,7 +425,7 @@ impl Database {
 fn fence_statements(
     input: &PrepareRegistryDeletion<'_>,
     captured_mutation_epoch: i64,
-) -> [crate::backend::CheckedStatement; 6] {
+) -> [crate::backend::CheckedStatement; 7] {
     let next_mutation_epoch = captured_mutation_epoch.saturating_add(1);
     [
         Statement::new(
@@ -461,7 +471,13 @@ fn fence_statements(
                    AND (staged_revision.retire_after IS NULL
                      OR staged_revision.retire_after > ?4))
                AND NOT EXISTS (SELECT 1 FROM oci_upload_sessions
-                 WHERE registry_id = ?1 AND state IN('active', 'completing'))
+                 WHERE registry_id = ?1
+                   AND (state IN('active', 'completing')
+                     OR cleanup_state = 'pending'))
+               AND NOT EXISTS (SELECT 1 FROM oci_upload_chunks chunk
+                 JOIN oci_upload_sessions upload ON upload.id = chunk.upload_id
+                 WHERE upload.registry_id = ?1
+                   AND upload.cleanup_state <> 'complete')
                AND NOT EXISTS (SELECT 1 FROM oci_publication_sessions
                  WHERE registry_id = ?1 AND state IN('preparing', 'committing'))
                AND NOT EXISTS (SELECT 1 FROM oci_leases
@@ -494,6 +510,15 @@ fn fence_statements(
                  resource_version = resource_version + 1
              WHERE registry_id = ?1 AND state = 'planned' AND expires_at <= ?2",
             vals![input.registry_id, input.now],
+        )
+        .unchecked(),
+        Statement::new(
+            "DELETE FROM oci_gc_placement_actions
+             WHERE registry_id = ?1 AND state = 'pending'
+               AND EXISTS (SELECT 1 FROM oci_gc_runs run
+                 WHERE run.id = oci_gc_placement_actions.run_id
+                   AND run.registry_id = ?1 AND run.state = 'aborted')",
+            vals![input.registry_id],
         )
         .unchecked(),
         Statement::new(

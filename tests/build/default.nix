@@ -115,9 +115,6 @@
   linux-workerd = import ./linux-workerd.nix {
     pkgs = buildPackages;
   };
-  hub-authority-issuer = import ./hub-authority-issuer.nix {
-    pkgs = buildPackages;
-  };
   package-platform-support = import ./package-platform-support.nix {
     pkgs = buildPackages;
   };
@@ -253,7 +250,6 @@ in
       linux-hosted-llvm
       linux-hosted-rust
       linux-workerd
-      hub-authority-issuer
       package-platform-declarations
       package-platform-support
       propagated-dependency-closure
@@ -306,7 +302,6 @@ in
           rootfs-kernel-modules
           linux-hosted-toolchain
           linux-workerd
-          hub-authority-issuer
           package-platform-declarations
           package-platform-support
           propagated-dependency-closure

@@ -39,7 +39,8 @@ impl Database {
                stage.operation_id, stage.logical_fingerprint, stage.evidence_digest, stage.evidence_json, stage.verified_at,
                receipt.operation_id, receipt.logical_fingerprint, receipt.evidence_digest, receipt.evidence_json,
                receipt.committed_at, receipt.resulting_resource_version, receipt.final_guards_json,
-               complete.session_id, abort.session_id, stage.session_id, receipt.session_id
+               complete.session_id, abort.session_id, stage.session_id, receipt.session_id,
+               session.promotion_state, session.promotion_deadline
              FROM direct_upload_sessions session
              LEFT JOIN direct_upload_completion_intents complete
                ON complete.deployment_id = session.deployment_id AND complete.session_id = session.session_id
@@ -74,13 +75,27 @@ impl Database {
             "retained direct admission scalar mismatch"
         );
         let owner = load_owner(&row, &admission.intent.target)?;
-        let state = match row.get::<String>(21)?.as_str() {
-            "admitted" => DirectSessionState::Creating,
-            "staged_verified" => DirectSessionState::StagedVerified,
-            "committed" => DirectSessionState::Committed,
-            "abort_pending" => DirectSessionState::Aborting,
-            "abort_unknown" => DirectSessionState::BlockedUnknown,
-            "aborted" => DirectSessionState::Aborted,
+        let promotion_state = row.get::<String>(56)?;
+        ensure!(
+            matches!(
+                promotion_state.as_str(),
+                "none" | "promoting" | "committed" | "rolled_back"
+            ),
+            "invalid retained direct promotion state"
+        );
+        let promotion_deadline: Option<i64> = row.get(57)?;
+        ensure!(
+            promotion_deadline.is_none_or(|deadline| deadline >= 0),
+            "invalid retained direct promotion deadline"
+        );
+        let state = match (row.get::<String>(21)?.as_str(), promotion_state.as_str()) {
+            ("admitted", _) => DirectSessionState::Creating,
+            ("staged_verified", "promoting") => DirectSessionState::Promoting,
+            ("staged_verified", _) => DirectSessionState::StagedVerified,
+            ("committed", _) => DirectSessionState::Committed,
+            ("abort_pending", _) => DirectSessionState::Aborting,
+            ("abort_unknown", _) => DirectSessionState::BlockedUnknown,
+            ("aborted", _) => DirectSessionState::Aborted,
             _ => anyhow::bail!("invalid retained direct state"),
         };
         let created: i64 = row.get(23)?;
@@ -171,7 +186,11 @@ impl Database {
             );
         }
         ensure!(
-            (state != DirectSessionState::StagedVerified || stage_evidence.is_some())
+            (!matches!(
+                state,
+                DirectSessionState::StagedVerified | DirectSessionState::Promoting
+            ) || stage_evidence.is_some())
+                && (state != DirectSessionState::Promoting || !baselines.is_empty())
                 && (state != DirectSessionState::Committed || completion_evidence.is_some()),
             "retained direct progress has no original receipt"
         );
@@ -210,6 +229,7 @@ impl Database {
             stage_evidence,
             completion_evidence,
             final_guards,
+            promotion_deadline,
         }))
     }
 }

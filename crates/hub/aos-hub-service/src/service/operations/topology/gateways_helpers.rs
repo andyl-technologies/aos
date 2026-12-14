@@ -178,6 +178,35 @@ impl RpcService {
         update: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if update {
+            "update_gateway"
+        } else {
+            "create_gateway"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<GatewayMutationPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.request.stable_id == req.stable_id
+                && (req.owner_scope_key.is_empty()
+                    || existing.request.owner_scope_key == req.owner_scope_key)
+                && existing.request.expected_resource_version == req.expected_resource_version
+                && existing.request.update_mask == req.update_mask
+                && existing.request.carry_forward_consumer_scopes
+                    == req.carry_forward_consumer_scopes
+                && (update || existing.request.revision == req.revision)
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let (org_id, expected_resource_version, owner_grant, carried_grants, scope) = if update {
             let current = self
                 .authorized_gateway(auth, &req.stable_id, Permission::GatewayManage)
@@ -483,14 +512,16 @@ impl RpcService {
                 .await?;
             }
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &input.request.owner_scope_key,
+            Permission::GatewayManage,
+        )?;
         let record = if update {
             let owner = input.owner_grant.ok_or_else(|| {
                 RpcError::internal(anyhow::anyhow!("gateway update plan has no owner grant"))
@@ -510,7 +541,7 @@ impl RpcService {
                 })
                 .collect::<Vec<_>>();
             self.db
-                .revise_gateway(
+                .revise_gateway_with_plan(
                     &input.request.stable_id,
                     &revision,
                     &owner,
@@ -522,16 +553,18 @@ impl RpcService {
                     })?,
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         } else {
             self.db
-                .create_gateway(
+                .create_gateway_with_plan(
                     &input.request.stable_id,
                     &input.request.owner_scope_key,
                     input.org_id,
                     &revision,
                     &claims.sub,
+                    &pending_commit,
                 )
                 .await
         }
@@ -539,7 +572,7 @@ impl RpcService {
         let response = pb::GatewayResponse {
             gateway: Some(self.gateway_message(record).await?),
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -551,6 +584,29 @@ impl RpcService {
         revoke: bool,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = if revoke {
+            "revoke_gateway_scope"
+        } else {
+            "grant_gateway_scope"
+        };
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<GatewayScopeGrantPlanInput>(
+                &claims,
+                plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         if req.resource_kind != "gateway" || req.consumer_scope_key.is_empty() {
             return Err(RpcError::invalid(
                 "resourceKind must be gateway and consumerScopeKey is required",
@@ -677,14 +733,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, GatewayScopeGrantPlanInput) = self
             .load_control_plan(auth, &req.plan_id, plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -713,6 +761,16 @@ impl RpcService {
             &parse_authorization_scope(&input.request.consumer_scope_key)?,
         )
         .await?;
+        let pending_commit = Self::atomic_plan_commit_with_permission(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+            clock::now_unix_secs(),
+            &gateway.owner_scope_key,
+            Permission::GatewayGrant,
+        )?;
         if revoke && !input.pin_resolutions.is_empty() {
             let record = self
                 .db
@@ -721,7 +779,7 @@ impl RpcService {
                 .map_err(RpcError::internal)?
                 .ok_or_else(|| RpcError::not_found("gateway consumer grant"))?;
             let coordination_operation = self
-                .schedule_grant_revocation(
+                .schedule_grant_revocation_with_plan(
                     &plan.plan_id,
                     "gateway",
                     &gateway.id,
@@ -734,19 +792,20 @@ impl RpcService {
                     &claims.sub,
                     &req.idempotency_key,
                     Permission::GatewayGrant,
+                    &pending_commit,
                 )
                 .await?;
             let response = pb::ConsumerScopeGrantResponse {
                 grant: Some(self.topology_grant_message(record, resource).await?),
                 coordination_operation: Some(coordination_operation),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+            self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
                 .await?;
             return Ok(response);
         }
         let record = if revoke {
             self.db
-                .revoke_consumer_scope(
+                .revoke_consumer_scope_with_plan(
                     resource,
                     &input.request.consumer_scope_key,
                     input.baseline_grant_resource_version.ok_or_else(|| {
@@ -754,16 +813,18 @@ impl RpcService {
                     })?,
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         } else {
             self.db
-                .grant_consumer_scope(
+                .grant_consumer_scope_with_plan(
                     resource,
                     &input.request.consumer_scope_key,
                     "explicit",
                     &claims.sub,
                     &req.idempotency_key,
+                    &pending_commit,
                 )
                 .await
         }
@@ -772,7 +833,7 @@ impl RpcService {
             grant: Some(self.topology_grant_message(record, resource).await?),
             coordination_operation: None,
         };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+        self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
             .await?;
         Ok(response)
     }
@@ -784,6 +845,25 @@ impl RpcService {
         operation: &str,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        let plan_kind = format!("{operation}_gateway");
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<GatewayLifecyclePlanInput>(
+                &claims,
+                &plan_kind,
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
         let gateway = self
             .authorized_gateway(auth, &req.stable_id, Permission::GatewayManage)
             .await?;
@@ -816,7 +896,6 @@ impl RpcService {
             owner_scope_key: gateway.owner_scope_key.clone(),
             expected_resource_version: expected,
         };
-        let plan_kind = format!("{operation}_gateway");
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&input).map_err(RpcError::internal)?,
         ));
@@ -840,14 +919,6 @@ impl RpcService {
         operation: &str,
     ) -> Result<Result<pb::GatewayResponse, pb::DeleteTopologyResourceResponse>, RpcError> {
         let plan_kind = format!("{operation}_gateway");
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            &plan_kind,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, GatewayLifecyclePlanInput) = self
             .load_control_plan(auth, &req.plan_id, &plan_kind, Some(&req.confirmation_hash))
             .await?;
@@ -860,44 +931,66 @@ impl RpcService {
             ));
         }
         let claims = self.require_claims(auth)?;
+        let now = clock::now_unix_secs();
         if operation == "delete" {
+            let response = pb::DeleteTopologyResourceResponse { deleted: true };
+            let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+            let commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                &result_json,
+                now,
+                &gateway.owner_scope_key,
+                Permission::GatewayManage,
+            )?;
             let deleted = self
                 .db
-                .delete_gateway(
+                .delete_gateway_with_plan(
                     &gateway.id,
                     input.expected_resource_version,
                     &claims.owner_kind,
                     Some(claims.owner_id),
                     &claims.sub,
+                    &commit,
                 )
                 .await
-                .map_err(RpcError::internal)?;
+                .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             if !deleted {
                 return Err(RpcError::FailedPrecondition(
                     "gateway is stale, enabled, or still referenced".to_string(),
                 ));
             }
-            let response = pb::DeleteTopologyResourceResponse { deleted: true };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-                .await?;
             Ok(Err(response))
         } else {
+            let pending_commit = Self::atomic_plan_commit_with_permission(
+                &plan,
+                &claims,
+                &req.idempotency_key,
+                Some(&req.confirmation_hash),
+                aos_hub_db::db::ATOMIC_PLAN_PENDING_RESULT_JSON,
+                now,
+                &gateway.owner_scope_key,
+                Permission::GatewayManage,
+            )?;
             let record = self
                 .db
-                .set_gateway_enabled(
+                .set_gateway_enabled_with_plan(
                     &gateway.id,
                     operation == "enable",
                     input.expected_resource_version,
                     &claims.owner_kind,
                     Some(claims.owner_id),
                     &claims.sub,
+                    &pending_commit,
                 )
                 .await
                 .map_err(|error| RpcError::FailedPrecondition(format!("{error:#}")))?;
             let response = pb::GatewayResponse {
                 gateway: Some(self.gateway_message(record).await?),
             };
-            self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
+            self.store_atomic_plan_replay_result(&plan.plan_id, &req.idempotency_key, &response)
                 .await?;
             Ok(Ok(response))
         }

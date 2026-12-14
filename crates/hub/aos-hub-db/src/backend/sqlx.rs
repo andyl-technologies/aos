@@ -306,6 +306,27 @@ impl super::Backend for SqlxBackend {
         })
     }
 
+    async fn close_and_checkpoint(&self) -> Result<()> {
+        match self {
+            Self::Sqlite(pool) => {
+                // Close all pooled connections deterministically so callers can
+                // run an exclusive WAL checkpoint before file-level publication.
+                pool.close().await;
+                Ok(())
+            }
+            #[cfg(feature = "postgres")]
+            Self::Postgres(pool) => {
+                pool.close().await;
+                Ok(())
+            }
+            #[cfg(feature = "mysql")]
+            Self::Mysql(pool) => {
+                pool.close().await;
+                Ok(())
+            }
+        }
+    }
+
     async fn execute(&self, sql: &str, params: &[Value]) -> Result<u64> {
         match self {
             Self::Sqlite(pool) => sqlite::execute(pool, sql, params).await,

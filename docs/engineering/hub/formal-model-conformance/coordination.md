@@ -7,22 +7,27 @@ the code and the model, not reproduced on a running system.
 
 ## Leases
 
-### CO-1 Leases that gate admission only
+### CO-1 Worker queue job external effects still run outside the fenced completion transaction
 
 - **Requires.** Every lease write is fenced by token in the transaction of
   the write it protects.
-- **Code today.** The controller lease does this
-  (`crates/hub/aos-hub-db/src/db/controller_leases.rs:79-107`, confirmed) and
-  is the model's template, and registry index install now compares its
-  starting generation (`PUB-I1`). However, `publish_leases` still gates
-  admission only (zero publication transitions check it,
-  [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition)),
-  and Worker queue job effects still execute outside `complete_worker_job`
-  without the claim token
-  ([RUN-8](runtime.md#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced)).
+- **Code today.** The controller lease
+  (`crates/hub/aos-hub-db/src/db/controller_leases.rs:79-107`, confirmed),
+  registry index install (formerly `PUB-I1`, now conforming in
+  [publication.md](publication.md#already-conforming)), `publish_leases`
+  (formerly `PUB-P1`, now conforming in
+  [publication.md](publication.md#already-conforming)), and Worker queue job
+  record-first persistence, single-statement claiming, and follow-up job
+  recording (`complete_worker_job_with_follow_ups` at
+  `crates/hub/aos-hub-db/src/db/worker_jobs.rs:505`) all fence their SQL
+  transitions. The remaining gap is that Worker queue job external side
+  effects (provider/HTTP calls) verify and renew their claim before dispatch
+  via `WorkerJobEffectFence::assert_live`, but still execute outside
+  `complete_worker_job`
+  ([RUN-8](runtime.md#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction)).
 - **Status.** confirmed.
-- **Consequence.** A holder that stalls past its expiry and resumes writes
-  alongside its successor.
+- **Consequence.** A stalled Worker queue consumer whose claim expires can
+  still duplicate external side effects after takeover.
 - **Support.** `admission_only_double_write`; `fenced_out`,
   `one_writer_per_generation`; `lease/takeover-fences-old-holder`,
   `lease-timed/stalled-holder-fenced-after-takeover`.
@@ -50,26 +55,6 @@ the code and the model, not reproduced on a running system.
 
 ## Epochs
 
-### CO-8 Mutations that can invalidate a collection without advancing the epoch
-
-- **Requires.** Every mutation that can invalidate a collection advances the
-  epoch in its own transaction. A mutation class may skip the advance only
-  with a proof that it cannot invalidate any valid plan.
-- **Code today.** `docs/engineering/hub/retention-and-gc.md`, "Portable cache
-  epoch", lists the mutation classes that advance the epoch and includes the
-  creation, completion, or cancellation of an object-mutation fence
-  (confirmed). Ticket begin still does not advance the epoch (PostgreSQL
-  apply now serializes against it via lock-first on both PostgreSQL and MySQL;
-  see [sql.md](sql.md#conforming)).
-  Ticket activate and abort are reported not to advance it.
-- **Status.** reported.
-- **Consequence.** A plan captured before a writer starts to depend on an
-  object is applied after it and deletes the object.
-- **Support.** `Sweep.quiet_ref_deletes_referenced`; `applied_plans_valid`,
-  `Sweep.referenced_stored`, `Sweep.ref_not_harmless`;
-  `epoch/quiet-ref-must-bump`, `epoch/apply-stale-epoch-refused`.
-- **Kind.** correctness.
-
 ### CO-11 No fairness rule for collectors
 
 - **Requires.** A collector keeps the window from capture to apply short,
@@ -87,65 +72,65 @@ the code and the model, not reproduced on a running system.
 
 ## Jobs
 
-### CO-13 Claimed rows without an owner or renewal
+### CO-13 Topology operation probe claims persist owner leases in SQL, while probe callers still do not thread claim tokens for renewal or fenced completion
 
 - **Requires.** Every claimed job records an owner and an expiry, is
   reclaimable, and fences the previous owner by its claim counter.
-- **Code today.** Pin-resolution stale reclaim is now implemented
-  ([control.md](control.md#conforming), formerly `CTL-7`), and
-  `reclaim_stale_cache_gc_deletion_jobs` reclaims timed-out `running`
-  deletion jobs while hiding fresh running jobs from peer replicas
-  (`crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs`). However,
-  `object_deletion_jobs` (`crates/hub/aos-hub-db/src/db/schema.sql:3390-3425`)
-  still lacks explicit owner, claim-token, and `lease_expires_at` columns,
-  and topology operations (`domains_mutations.rs:265-269`, 120 seconds at
-  `topology_probe.rs:1701`) still record no owner and have no renewal.
+- **Code today.** Pin-resolution stale reclaim (`CTL-7`, now conforming in
+  [control.md](control.md#conforming)) and owner-fenced durable leases on
+  `object_deletion_jobs` (`CACHE-7`, now conforming in
+  [cache.md](cache.md#conforming)) are implemented, and all four
+  `topology_operations` probe claim methods (`claim_domain_probe_operation`
+  at `domains_mutations.rs:260`, `claim_route_probe_operation` at
+  `routes_mutations.rs:51`, `claim_credential_probe_operation` at
+  `credentials_mutations.rs:593`, `claim_network_policy_probe_operation` at
+  `networks_mutations.rs:51`) now delegate to
+  `claim_topology_operation_with_owner` (`operations_mutations.rs:1104`),
+  recording an incarnation-bound owner lease (`TopologyOperationClaim` in
+  `placement_scan_claims`, `records/topology.rs:990`) with
+  `renew_topology_operation_claim` (`operations_mutations.rs:1297`),
+  `update_topology_operation_fenced` (`:1352`), and
+  `MAX_TOPOLOGY_OPERATION_CLAIMS = 18` lapse enforcement (formerly `CO-15`,
+  now under [Conforming](#conforming)). The remaining gap is that the four
+  probe wrappers discard the returned `TopologyOperationClaim` so
+  `topology_probe.rs` does not yet thread `claim_token` through heartbeats
+  or `update_topology_operation_fenced` (see also
+  [CTL-6](control.md#ctl-6-operation-leases-are-start-times-and-child-writes-carry-no-claim)).
 - **Status.** confirmed.
-- **Consequence.** Stale pin and cache deletion jobs are now reclaimable,
-  but without an owner token and claim counter a reclaimed worker is not
-  uniformly fenced on external effects.
+- **Consequence.** Durable owner leases, claim counting, and fenced
+  completion primitives now exist in SQL for `topology_operations`, while
+  `topology_probe.rs` callers still need to thread `claim_token` to fence
+  concurrent completions after reclaim.
 - **Support.** `Ownerless.ownerless_dilemma`; `claimed_can_exit`,
   `reclaim_fences_old_owner`; `job/crash-reclaim-same-request`,
   `job/stale-owner-completion-refused`,
   `job-timed/crashed-owner-reclaimed-after-lease`.
 - **Kind.** lifetime.
 
-### CO-14 Request identity is per delivery, not per attempt, and deletion reclaim burns attempt count
+### CO-14 Webhook request identity is per delivery rather than per attempt
 
 - **Requires.** Request identity is the pair of job and attempt. A reclaim
   re-issues the same request; only a recorded failure starts a new one. An
   owner records a failure only for an attempt it knows had no effect or is
   safe to repeat, and otherwise lets the claim expire.
-- **Code today.** Webhook `attempts` increments when a failure is recorded
+- **Code today.** Cache deletion job crash reclaim now preserves
+  `attempt_count` and `request_id` under `max_claims`
+  (`reclaim_stale_cache_gc_deletion_jobs`,
+  `crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs:1847`; see
+  [cache.md](cache.md#conforming), formerly `CACHE-7`). The remaining gap is
+  that webhook `attempts` increments when a failure is recorded
   (`crates/hub/aos-hub-native/src/webhook.rs:185-196`, confirmed), while the
   delivery identifier sent to the receiver is stable per delivery rather than
-  per `(job, attempt)`. Similarly, `reclaim_stale_cache_gc_deletion_jobs`
-  (`crates/hub/aos-hub-db/src/db/gc_topology/deletion_jobs.rs`) increments
-  `attempt_count` on crash reclaim and mints a fresh `request_id` on next
-  claim instead of re-issuing the same request under a separate `maxClaims`
-  bound.
+  per `(job, attempt)`.
 - **Status.** confirmed for cache deletion reclaim and webhook attempts;
   reported for the webhook delivery identifier.
-- **Consequence.** A receiver or guard cannot distinguish a crash-reclaim
-  repeat of one attempt from a new attempt, and crash reclaims burn the
-  deletion job's retry budget.
+- **Consequence.** Cache deletion crash reclaims no longer burn retry budget
+  or mint a new `request_id`, while a webhook receiver still sees one
+  delivery identifier across distinct retry attempts.
 - **Support.** `claim_keeps_request`, `heartbeat_keeps_request`,
   `fail_new_request`; `job/crash-reclaim-same-request`,
   `job/fail-backoff-retry`.
 - **Kind.** design change.
-
-### CO-15 No bound on claims
-
-- **Requires.** A second bound, `maxClaims`, and a `lapse` step end a job
-  whose workers crash before recording a failure.
-- **Code today.** Not in the code. The value 18, three claims per attempt,
-  is a proposal.
-- **Status.** reported.
-- **Consequence.** A job that stops every worker that touches it never
-  records a failure and is reclaimed forever.
-- **Support.** `attempts_bounded`, `claimed_can_exit`, `lapse_settles`;
-  `job/claims-exhausted-lapse`, `job-timed/claims-exhausted-job-lapses`.
-- **Kind.** lifetime.
 
 ### CO-17 No generic dependency rule
 
@@ -292,4 +277,22 @@ cancellation (`cancel_stalled_applying_oci_gc_run`,
 `crates/hub/aos-hub-db/src/db/oci_gc/worker.rs:1340-1451`,
 `crates/hub/aos-hub-service/src/oci_gc_controller.rs:157`, confirmed),
 releasing `oci_gc_registry_locks` cleanly without route-change epoch
-wedging.
+wedging. Cache write-ticket lifecycle transitions (formerly `CO-8`, confirmed)
+now advance `cache_gc_state.epoch` in their own committing transactions across
+`begin_cache_write_ticket`, `activate_cache_write_ticket_statements`,
+`begin_presigned_cache_write_ticket`, `abort_cache_write_ticket_statements`,
+`begin_cache_replication_write_ticket`, `complete_cache_replication_write_ticket`,
+and expired-ticket recovery/reap
+(`crates/hub/aos-hub-db/src/db/gc_topology/write_tickets.rs:218`, `:428`,
+`:496`, `:896`, `:941`, `:985`, `:1719`, `:1808`, `:1865`, `:2057`, `:2222`,
+`applied_plans_valid`). Bounded claim-lapse caps (formerly `CO-15`,
+confirmed) are now enforced across all four durable job tables:
+`object_deletion_jobs` (`max_claims = 30`, `migration-0022`,
+`deletion_jobs.rs:1847`), `topology_operations`
+(`MAX_TOPOLOGY_OPERATION_CLAIMS = 18`, `records/topology.rs:988`,
+`operations_mutations.rs:1104`, `:1146`), `worker_job_executions`
+(`MAX_WORKER_JOB_CLAIMS = 18`, `worker_jobs.rs:22`, `:56`, `:244`), and
+`webhook_deliveries` (`MAX_WEBHOOK_DELIVERY_CLAIMS = 18`,
+`records/webhooks.rs:5`, `coordination_mutations.rs:1191`,
+`coordination_reads.rs:688`, `attempts_bounded`, `lapse_settles`,
+`job/claims-exhausted-lapse`).

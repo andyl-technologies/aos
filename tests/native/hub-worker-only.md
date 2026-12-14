@@ -5,7 +5,7 @@ Miniflare runner. It uses real HTTPS and persistent SQLite Durable Objects, KV
 and local R2. It shares the Native settings fixture's HTTP, password login,
 session-token and reviewed API client without changing that fixture.
 
-Select the ordinary `pkgs.aos-hub-worker-dist`, Native `pkgs.aos-hub`, and
+Select the standalone `pkgs.aos-hub-worker-dist.passthru.workerOnly`, Native `pkgs.aos-hub`, and
 `pkgs.aos-hub-console-dist` outputs from one independently verified source
 capture. A distribution built with `do-e2e` is not an ordinary smoke input.
 Use the AOS-built Python, Node, OpenSSL and `pkgs.miniflare` outputs.

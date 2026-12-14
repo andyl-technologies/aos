@@ -342,6 +342,12 @@ pub enum StorageWorkOperation {
         /// Deterministic abort operation identifier for the reap pass.
         abort_operation_id: String,
     },
+    /// Inspects the `HybridDirectUpload` DO journal for an unknown `create-stage`
+    /// outcome before SQL reaping claims the session (`UP-18`).
+    CheckDirectUploadReapFence {
+        /// Exact frozen admission record from Native SQL.
+        admission: crate::direct_upload::DirectUploadAdmission,
+    },
     /// Removes one SQL-reviewed object only while its provider identity matches.
     DeleteIfMatches {
         /// Exact surface-relative object path frozen by the deletion claim.
@@ -362,6 +368,11 @@ pub enum StorageWorkOperation {
         expected_provider_version: Option<String>,
         /// Reviewed content hash, when the inventory records one.
         expected_hash: Option<String>,
+        /// Optional reviewed guard incarnation (`EFF-6`); when supplied,
+        /// `HybridObjectGuard` refuses deletion if its monotonic incarnation
+        /// counter has moved past this value.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_incarnation: Option<u64>,
     },
     /// Writes one bounded cache narinfo beside storage.
     PutMetadata {
@@ -428,6 +439,146 @@ pub enum StorageWorkOperation {
 }
 
 impl StorageWorkOperation {
+    /// Derives a deterministic, cross-retry business `operation_id` for
+    /// mutating storage-work operations so reissued plans with fresh `plan_id`s
+    /// still hit the Worker per-key guard's receipt cache (`RUN-7`).
+    ///
+    /// Returns `None` for read-only operations and `CreateMultipart` (which
+    /// intentionally allocates a fresh multipart upload per invocation).
+    #[must_use]
+    pub fn deterministic_operation_id(&self, placement_id: i64, binding_id: i64) -> Option<String> {
+        let digest = |domain: &str, parts: &[&[u8]]| -> String {
+            let mut hasher = sha2::Sha256::new();
+            hasher.update(domain.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(placement_id.to_be_bytes());
+            hasher.update(binding_id.to_be_bytes());
+            for part in parts {
+                hasher.update(b"\0");
+                hasher.update(part);
+            }
+            hex::encode(hasher.finalize())
+        };
+        match self {
+            Self::DeleteIfMatches { claim_id, .. } => Some(claim_id.clone()),
+            Self::ReapDirectUpload {
+                abort_operation_id, ..
+            } => Some(format!("reap-direct:{abort_operation_id}")),
+            Self::CopyObject {
+                source_placement_id,
+                source_placement_resource_version,
+                path,
+                expected_size,
+                expected_etag,
+                ..
+            } => Some(format!(
+                "copy:{}",
+                digest(
+                    "aos-storage-work-copy-v1",
+                    &[
+                        &source_placement_id.to_be_bytes(),
+                        &source_placement_resource_version.to_be_bytes(),
+                        path.as_bytes(),
+                        &expected_size.to_be_bytes(),
+                        expected_etag.as_bytes(),
+                    ],
+                )
+            )),
+            Self::ComposeOciBlob {
+                path,
+                expected_size,
+                expected_sha256,
+                ..
+            } => Some(format!(
+                "compose-oci:{}",
+                digest(
+                    "aos-storage-work-compose-oci-v1",
+                    &[
+                        path.as_bytes(),
+                        &expected_size.to_be_bytes(),
+                        expected_sha256.as_bytes(),
+                    ],
+                )
+            )),
+            Self::DeleteOciStaging { path } => Some(format!(
+                "del-oci-stage:{}",
+                digest("aos-storage-work-del-oci-stage-v1", &[path.as_bytes()])
+            )),
+            Self::DeleteDirectStaging { path } => Some(format!(
+                "direct-stage-del:{}",
+                digest("aos-storage-work-direct-stage-del-v1", &[path.as_bytes()])
+            )),
+            Self::PutMetadata { path, sha256, .. } => Some(format!(
+                "put-meta:{}",
+                digest(
+                    "aos-storage-work-put-meta-v1",
+                    &[path.as_bytes(), sha256.as_bytes()],
+                )
+            )),
+            Self::PutPreparedControl { path, sha256, size } => Some(format!(
+                "put-ctrl:{}",
+                digest(
+                    "aos-storage-work-put-ctrl-v1",
+                    &[path.as_bytes(), sha256.as_bytes(), &size.to_be_bytes()],
+                )
+            )),
+            Self::PutProbe {
+                path,
+                content_base64,
+            } => Some(format!(
+                "probe-put:{}",
+                digest(
+                    "aos-storage-work-probe-put-v1",
+                    &[path.as_bytes(), content_base64.as_bytes()],
+                )
+            )),
+            Self::DeleteProbe { path } => Some(format!(
+                "probe-del:{}",
+                digest("aos-storage-work-probe-del-v1", &[path.as_bytes()])
+            )),
+            Self::CompleteMultipart {
+                path, upload_id, ..
+            } => Some(format!(
+                "complete-mp:{}",
+                digest(
+                    "aos-storage-work-complete-mp-v1",
+                    &[path.as_bytes(), upload_id.as_bytes()],
+                )
+            )),
+            Self::AbortMultipart { path, upload_id } => Some(format!(
+                "abort-mp:{}",
+                digest(
+                    "aos-storage-work-abort-mp-v1",
+                    &[path.as_bytes(), upload_id.as_bytes()],
+                )
+            )),
+            Self::Head { .. }
+            | Self::ListPage { .. }
+            | Self::InspectSha256 { .. }
+            | Self::InspectMetadata { .. }
+            | Self::InspectMetadataObjects { .. }
+            | Self::InspectGitObject { .. }
+            | Self::InspectGitObjects { .. }
+            | Self::InspectStoredGitPack { .. }
+            | Self::FilterGitTreeEntries { .. }
+            | Self::InspectMirrorPack { .. }
+            | Self::InspectMirrorLiveMetadata { .. }
+            | Self::InspectMirrorLiveMetadataBatch { .. }
+            | Self::InspectMirrorMembership { .. }
+            | Self::InspectMirrorTreeInventory { .. }
+            | Self::FilterStoredGitPackTree { .. }
+            | Self::MirrorTransfer { .. }
+            | Self::MirrorTransferBatch { .. }
+            | Self::InspectDocumentation { .. }
+            | Self::InspectDocumentationContent { .. }
+            | Self::InspectOciRange { .. }
+            | Self::HashOciRange { .. }
+            | Self::VerifyPreparedGitIndex { .. }
+            | Self::CreateMultipart { .. }
+            | Self::CheckDirectUploadReapFence { .. } => None,
+        }
+    }
+
     /// Returns the response limit for this exact admitted query.
     #[must_use]
     pub const fn maximum_result_bytes(&self) -> usize {
@@ -479,6 +630,7 @@ impl StorageWorkOperation {
             | Self::DeleteDirectStaging { .. }
             | Self::DeleteProbe { .. }
             | Self::ReapDirectUpload { .. } => &["delete"],
+            Self::CheckDirectUploadReapFence { .. } => &["read"],
         }
     }
 
@@ -512,6 +664,7 @@ impl StorageWorkOperation {
             Self::DeleteOciStaging { .. } => "delete_oci_staging",
             Self::DeleteDirectStaging { .. } => "delete_direct_staging",
             Self::ReapDirectUpload { .. } => "reap_direct_upload",
+            Self::CheckDirectUploadReapFence { .. } => "check_direct_upload_reap_fence",
             Self::DeleteIfMatches { .. } => "delete_if_matches",
             Self::PutMetadata { .. } => "put_metadata",
             Self::VerifyPreparedGitIndex { .. } => "verify_prepared_git_index_v1",
@@ -712,6 +865,9 @@ pub enum StorageWorkOutcome {
         /// Existing immutable closure, when selected by the protected executor.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         guarded_source: Option<protected_inspection::ProtectedInspectionSource>,
+        /// Monotonic guard incarnation observed alongside this HEAD (`EFF-6`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        guard_incarnation: Option<u64>,
     },
     /// One ordered provider listing page.
     ListPage {
@@ -833,6 +989,11 @@ pub enum StorageWorkOutcome {
         #[serde(default)]
         external_open_uploads: Vec<(u64, String)>,
     },
+    /// Worker inspected a direct-upload DO journal's `create-stage` reap fence (`UP-18`).
+    DirectUploadReapFence {
+        /// Whether SQL reaping is allowed to claim and abort this session now.
+        status: DirectUploadReapFenceStatus,
+    },
     /// The object guard removed the exact reviewed provider identity.
     ObjectDeleted {
         /// Strong ETag matched before the serialized deletion.
@@ -858,6 +1019,24 @@ pub enum StorageWorkOutcome {
     MultipartAborted {
         /// Whether staging was removed, absent, or possibly already completed.
         outcome: aos_hub_model::storage::MultipartAbortOutcome,
+    },
+}
+
+/// Result of inspecting a hybrid `HybridDirectUpload` DO journal for an
+/// unknown `create-stage` outcome before SQL reaping claims the session (`UP-18`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DirectUploadReapFenceStatus {
+    /// No unknown `create-stage` effect blocks SQL reaping (either settled,
+    /// confirmed absent past its arrival window, or never admitted).
+    Allowed,
+    /// At least one placement's `create-stage` outcome remains unknown; SQL
+    /// reaping must NOT claim or abort the session until settled.
+    FencedUnknownCreate {
+        /// Earliest Unix timestamp when positive absence may settle the create,
+        /// if a dispatch timestamp was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_after_unix: Option<u64>,
     },
 }
 
@@ -911,9 +1090,14 @@ pub enum StorageWorkError {
 }
 
 /// HMAC key for the Native-to-Worker storage work trust domain.
+///
+/// Supports zero-downtime key rotation: outbound plans are signed with the
+/// active key, while verification tries the active key first and falls back to
+/// any configured previous verification keys.
 #[derive(Clone)]
 pub struct StorageWorkKey {
     bytes: Vec<u8>,
+    previous: Vec<Vec<u8>>,
 }
 
 impl std::fmt::Debug for StorageWorkKey {
@@ -921,6 +1105,7 @@ impl std::fmt::Debug for StorageWorkKey {
         formatter
             .debug_struct("StorageWorkKey")
             .field("bytes", &"[REDACTED]")
+            .field("previous_count", &self.previous.len())
             .finish()
     }
 }
@@ -938,7 +1123,41 @@ impl StorageWorkKey {
         }
         Ok(Self {
             bytes: bytes.to_vec(),
+            previous: Vec::new(),
         })
+    }
+
+    /// Creates a signer and verifier from a UTF-8 secret, trimming accidental
+    /// trailing CR/LF line endings consistently across Native and Worker.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the trimmed secret contains fewer than 32 bytes.
+    pub fn from_utf8_secret(raw: &str) -> Result<Self, StorageWorkError> {
+        Self::new(raw.trim_end_matches(['\r', '\n']).as_bytes())
+    }
+
+    /// Adds a previous verification-only key for zero-downtime secret rotation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the previous key contains fewer than 32 bytes.
+    pub fn with_previous(mut self, previous: impl AsRef<[u8]>) -> Result<Self, StorageWorkError> {
+        let previous = previous.as_ref();
+        if previous.len() < 32 {
+            return Err(StorageWorkError::WeakKey);
+        }
+        self.previous.push(previous.to_vec());
+        Ok(self)
+    }
+
+    /// Adds a previous UTF-8 verification-only key, trimming trailing CR/LF.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the trimmed key contains fewer than 32 bytes.
+    pub fn with_previous_utf8(self, raw: &str) -> Result<Self, StorageWorkError> {
+        self.with_previous(raw.trim_end_matches(['\r', '\n']).as_bytes())
     }
 
     /// Signs the exact JSON body sent to the Worker.
@@ -986,15 +1205,25 @@ impl StorageWorkKey {
             return Err(StorageWorkError::InvalidPlan);
         }
         let signature = hex::decode(signature).map_err(|_| StorageWorkError::InvalidSignature)?;
-        aos_crypto::envelope::verify_hmac_sha256_parts(
-            &self.bytes,
-            &[b"aos-storage-work-v1\0", body],
-            &signature,
-        )
-        .map_err(|err| match err {
-            aos_crypto::EnvelopeError::InvalidKey => StorageWorkError::WeakKey,
-            _ => StorageWorkError::InvalidSignature,
-        })
+        let mut last_error = StorageWorkError::InvalidSignature;
+        for candidate in std::iter::once(self.bytes.as_slice())
+            .chain(self.previous.iter().map(Vec::as_slice))
+        {
+            match aos_crypto::envelope::verify_hmac_sha256_parts(
+                candidate,
+                &[b"aos-storage-work-v1\0", body],
+                &signature,
+            ) {
+                Ok(()) => return Ok(()),
+                Err(aos_crypto::EnvelopeError::InvalidKey) => {
+                    return Err(StorageWorkError::WeakKey);
+                }
+                Err(_) => {
+                    last_error = StorageWorkError::InvalidSignature;
+                }
+            }
+        }
+        Err(last_error)
     }
 }
 
@@ -1393,6 +1622,11 @@ impl StorageWorkPlan {
                     return Err(StorageWorkError::InvalidPlan);
                 }
             }
+            StorageWorkOperation::CheckDirectUploadReapFence { admission } => {
+                if admission.validate(&self.deployment_id).is_err() {
+                    return Err(StorageWorkError::InvalidPlan);
+                }
+            }
             StorageWorkOperation::DeleteIfMatches {
                 path,
                 claim_id,
@@ -1400,6 +1634,7 @@ impl StorageWorkPlan {
                 expected_size,
                 expected_hash,
                 expected_provider_version,
+                expected_incarnation,
                 delete_binding_write_revision,
             } => {
                 if !valid_relative_path(path, false)
@@ -1410,6 +1645,7 @@ impl StorageWorkPlan {
                     })
                     || aos_hub_model::delivery_http::strong_if_match_etag(expected_etag).is_err()
                     || *expected_size > MAX_VERIFY_SOURCE_BYTES
+                    || expected_incarnation.is_some_and(|incarnation| incarnation == 0)
                     || delete_binding_write_revision.is_some_and(|revision| revision <= 0)
                     || (delete_binding_write_revision.is_some()
                         && (!matches!(self.binding_kind.as_str(), "s3" | "r2")
@@ -1867,6 +2103,7 @@ mod tests {
             expected_hash: None,
             expected_provider_version: Some("provider-version".into()),
             delete_binding_write_revision: Some(1),
+            expected_incarnation: None,
         };
         assert!(scoped.validate("deployment-1", 101).is_err());
 
@@ -2669,8 +2906,101 @@ mod tests {
             decoded_version,
             StorageWorkOperation::DeleteIfMatches {
                 expected_provider_version: Some(ref v),
+                expected_incarnation: None,
                 ..
             } if v == "upload-v1"
         ));
+
+        let with_incarnation = r#"{
+            "kind": "delete_if_matches",
+            "path": "nar/example.nar",
+            "claim_id": "0123456789abcdef0123456789abcdef",
+            "expected_etag": "\"etag-1\"",
+            "expected_size": 128,
+            "expected_provider_version": "upload-v1",
+            "expected_hash": null,
+            "expected_incarnation": 42
+        }"#;
+        let decoded_inc: StorageWorkOperation = serde_json::from_str(with_incarnation).unwrap();
+        assert!(matches!(
+            decoded_inc,
+            StorageWorkOperation::DeleteIfMatches {
+                expected_incarnation: Some(42),
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn deterministic_operation_id_covers_mutations_and_stays_stable_across_reissues() {
+        let mutating = vec![
+            StorageWorkOperation::PutPreparedControl {
+                path: "nix-cache-info".into(),
+                sha256: "a".repeat(64),
+                size: 20,
+            },
+            StorageWorkOperation::PutMetadata {
+                path: "abc.narinfo".into(),
+                content_base64: "YQ==".into(),
+                sha256: "b".repeat(64),
+            },
+            StorageWorkOperation::DeleteOciStaging {
+                path: "oci/staging/1".into(),
+            },
+            StorageWorkOperation::DeleteProbe {
+                path: ".aos-internal/conditional-delete-probes/p1".into(),
+            },
+            StorageWorkOperation::CompleteMultipart {
+                path: "nar/a.nar".into(),
+                upload_id: "upload-42".into(),
+                parts: Vec::new(),
+            },
+        ];
+        for op in mutating {
+            let first = op
+                .deterministic_operation_id(7, 9)
+                .expect("mutating op must produce deterministic operation_id");
+            let second = op
+                .deterministic_operation_id(7, 9)
+                .expect("reissued op must produce same operation_id");
+            assert_eq!(first, second);
+            assert!(first.len() <= 128);
+            assert_ne!(
+                first,
+                op.deterministic_operation_id(8, 9).unwrap(),
+                "different placement must produce distinct operation_id"
+            );
+        }
+        assert!(
+            StorageWorkOperation::Head {
+                path: "nar/a.nar".into(),
+            }
+            .deterministic_operation_id(7, 9)
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn dual_key_rotation_and_utf8_newline_trimming() {
+        let old_secret = "old-storage-work-secret-material-0001";
+        let new_secret = "new-storage-work-secret-material-0002";
+        let old_key = StorageWorkKey::from_utf8_secret(&format!("{old_secret}\r\n")).unwrap();
+        let rotated = StorageWorkKey::from_utf8_secret(&format!("{new_secret}\n"))
+            .unwrap()
+            .with_previous_utf8(&format!("{old_secret}\n"))
+            .unwrap();
+        let stranger = StorageWorkKey::new([9; 32]).unwrap();
+
+        let body = b"{\"plan\":\"ok\"}";
+        let old_sig = old_key.sign_body(body).unwrap();
+        let new_sig = rotated.sign_body(body).unwrap();
+        let stranger_sig = stranger.sign_body(body).unwrap();
+
+        assert!(rotated.verify_body(&old_sig, body).is_ok());
+        assert!(rotated.verify_body(&new_sig, body).is_ok());
+        assert_eq!(
+            rotated.verify_body(&stranger_sig, body),
+            Err(StorageWorkError::InvalidSignature)
+        );
     }
 }

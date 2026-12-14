@@ -96,8 +96,24 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanCreateConsumerCacheChangesetRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
-        let registry = self.registry_or_not_found(&req.registry_id).await?;
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<PlannedConsumerCacheChange>(
+                &claims,
+                "consumer_cache_change",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.request == req {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
+
+        let registry = self.registry_or_not_found(&req.registry_id).await?;
         self.require_permission(
             &claims,
             Permission::RegistryConfigure,

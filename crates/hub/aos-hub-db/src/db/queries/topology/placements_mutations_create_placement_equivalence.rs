@@ -24,6 +24,80 @@ impl Database {
         evidence_digest: &str,
         actor: &str,
     ) -> Result<PlacementEquivalenceRecord> {
+        self.create_placement_equivalence_inner(
+            stable_id,
+            creation_token,
+            placement_a_id,
+            placement_a_version,
+            placement_a_observation_version,
+            placement_b_id,
+            placement_b_version,
+            placement_b_observation_version,
+            physical_identity_fingerprint,
+            evidence_digest,
+            actor,
+            None,
+        )
+        .await
+    }
+
+    /// Confirms equivalence of two exact ready, complete placements and
+    /// atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for stale/cross-surface/incomplete placements, a
+    /// duplicate pair or identity, malformed evidence, plan commit failure,
+    /// or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_placement_equivalence_with_plan(
+        &self,
+        stable_id: &str,
+        creation_token: &str,
+        placement_a_id: i64,
+        placement_a_version: i64,
+        placement_a_observation_version: i64,
+        placement_b_id: i64,
+        placement_b_version: i64,
+        placement_b_observation_version: i64,
+        physical_identity_fingerprint: &str,
+        evidence_digest: &str,
+        actor: &str,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<PlacementEquivalenceRecord> {
+        self.create_placement_equivalence_inner(
+            stable_id,
+            creation_token,
+            placement_a_id,
+            placement_a_version,
+            placement_a_observation_version,
+            placement_b_id,
+            placement_b_version,
+            placement_b_observation_version,
+            physical_identity_fingerprint,
+            evidence_digest,
+            actor,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn create_placement_equivalence_inner(
+        &self,
+        stable_id: &str,
+        creation_token: &str,
+        placement_a_id: i64,
+        placement_a_version: i64,
+        placement_a_observation_version: i64,
+        placement_b_id: i64,
+        placement_b_version: i64,
+        placement_b_observation_version: i64,
+        physical_identity_fingerprint: &str,
+        evidence_digest: &str,
+        actor: &str,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<PlacementEquivalenceRecord> {
         validate_key_bytes(stable_id, "placement equivalence id", 64)?;
         validate_key_bytes(creation_token, "placement equivalence creation token", 64)?;
         validate_key_bytes(
@@ -57,9 +131,12 @@ impl Database {
                 )
             };
         let now = unix_now();
-        let affected = self
-            .backend
-            .execute(
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.push(
+            Statement::new(
                 "INSERT INTO placement_equivalences
                  (id, placement_a_id, placement_b_id, physical_identity_fingerprint,
                   evidence_digest, state, creation_token, confirmed_by, confirmed_at,
@@ -76,7 +153,7 @@ impl Database {
                    AND (a.registry_id = b.registry_id OR a.cache_id = b.cache_id)
                    AND ao.state = 'ready' AND ao.completeness = 'complete'
                    AND bo.state = 'ready' AND bo.completeness = 'complete'",
-                &vals![
+                vals![
                     stable_id,
                     a_id,
                     a_version,
@@ -91,10 +168,13 @@ impl Database {
                     now
                 ],
             )
-            .await?;
-        if affected != 1 {
-            bail!("equivalence placements are missing, stale, cross-surface, or incomplete");
-        }
+            .expecting(1),
+        );
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!(
+                "equivalence placements are missing, stale, cross-surface, or incomplete"
+            )
+        })?;
         self.placement_equivalence(stable_id)
             .await?
             .context("created placement equivalence disappeared")
@@ -119,6 +199,31 @@ impl Database {
             )
             .await?
             == 1)
+    }
+
+    /// Deletes one placement equivalence under resource-version CAS and
+    /// atomically commits its reviewed topology plan (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the equivalence is stale/missing, the plan commit
+    /// check fails, or on database failure.
+    pub async fn delete_placement_equivalence_with_plan(
+        &self,
+        stable_id: &str,
+        expected_resource_version: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let statements = vec![
+            Self::atomic_commit_topology_plan_statement(plan_commit)?,
+            Statement::new(
+                "DELETE FROM placement_equivalences
+                 WHERE id = ?1 AND resource_version = ?2",
+                vals![stable_id, expected_resource_version],
+            )
+            .expecting(1),
+        ];
+        self.backend.checked_batch(&statements).await
     }
 
     /// Lists physical placement operations eligible for a controller claim.
@@ -148,6 +253,14 @@ impl Database {
         lease_seconds: i64,
     ) -> Result<Option<TopologyOperationRecord>> {
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?;
+        let current_incarnation = self.deployment_incarnation().await?;
+        if claim_incarnation != current_incarnation {
+            bail!(
+                "placement scan claim token incarnation {claim_incarnation} does not match deployment incarnation {current_incarnation}"
+            );
+        }
+        self.require_not_restore_quarantined().await?;
         if lease_seconds <= 0 {
             bail!("placement scan claim lease must be positive");
         }
@@ -158,6 +271,7 @@ impl Database {
         let claimed_version = expected_version
             .checked_add(1)
             .context("placement scan claim version overflowed")?;
+        let incarnation_str = claim_incarnation.to_string();
         let result = self
             .backend
             .checked_batch(&[
@@ -170,13 +284,23 @@ impl Database {
                      WHERE operation_id = ?1 AND operation_kind IN
                        ('scan_placement', 'replicate_placement', 'repair_placement')
                        AND resource_version = ?2
+                       AND NOT EXISTS (
+                         SELECT 1 FROM instance_config
+                          WHERE config_key = 'restore_reconciliation_pending'
+                            AND value IN ('1', 'true', 'on')
+                       )
+                       AND COALESCE(
+                         (SELECT value FROM instance_config
+                           WHERE config_key = 'deployment_incarnation'),
+                         '0'
+                       ) = ?4
                        AND (state = 'pending' OR (state = 'running' AND (
                          NOT EXISTS (SELECT 1 FROM placement_scan_claims claim
                            WHERE claim.operation_id = topology_operations.operation_id)
                          OR EXISTS (SELECT 1 FROM placement_scan_claims claim
                            WHERE claim.operation_id = topology_operations.operation_id
                              AND claim.lease_expires_at <= ?3))))",
-                    vals![operation_id, expected_version, now],
+                    vals![operation_id, expected_version, now, incarnation_str],
                 )
                 .expecting(1),
                 Statement::new(
@@ -252,6 +376,7 @@ impl Database {
         lease_seconds: i64,
     ) -> Result<()> {
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if lease_seconds <= 0 {
             bail!("placement scan claim lease must be positive");
         }
@@ -267,6 +392,11 @@ impl Database {
                  SET heartbeat_at = ?4, lease_expires_at = ?5
                  WHERE operation_id = ?1 AND operation_resource_version = ?2
                    AND claim_token = ?3 AND lease_expires_at > ?4
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?6
                    AND EXISTS (SELECT 1 FROM topology_operations operation
                      WHERE operation.operation_id = ?1
                        AND operation.resource_version = ?2
@@ -276,11 +406,62 @@ impl Database {
                     expected_version,
                     claim_token,
                     heartbeat_at,
-                    lease_expires_at
+                    lease_expires_at,
+                    claim_incarnation
                 ],
             )
             .expecting(1)])
             .await
+    }
+
+    /// Checks whether a placement scan claim is still live at `now` and bound
+    /// to the current durable deployment incarnation (`RUN-9`, `RUN-14`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed inputs or database failure.
+    pub async fn verify_surface_placement_scan_claim(
+        &self,
+        operation_id: &str,
+        expected_version: i64,
+        claim_token: &str,
+        now: i64,
+    ) -> Result<bool> {
+        validate_key_bytes(operation_id, "placement scan operation id", 64)?;
+        validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
+        let row = self
+            .backend
+            .query_opt(
+                "SELECT 1 FROM placement_scan_claims claim
+                  JOIN topology_operations operation
+                    ON operation.operation_id = claim.operation_id
+                 WHERE claim.operation_id = ?1
+                   AND claim.operation_resource_version = ?2
+                   AND claim.claim_token = ?3
+                   AND claim.lease_expires_at > ?4
+                   AND operation.resource_version = ?2
+                   AND operation.state = 'running'
+                   AND NOT EXISTS (
+                     SELECT 1 FROM instance_config
+                      WHERE config_key = 'restore_reconciliation_pending'
+                        AND value IN ('1', 'true', 'on')
+                   )
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?5",
+                &vals![
+                    operation_id,
+                    expected_version,
+                    claim_token,
+                    now,
+                    claim_incarnation
+                ],
+            )
+            .await?;
+        Ok(row.is_some())
     }
 
     /// Terminalizes one live physical-placement operation under its exact claim.
@@ -306,6 +487,7 @@ impl Database {
     ) -> Result<bool> {
         validate_key_bytes(operation_id, "placement scan operation id", 64)?;
         validate_key_bytes(claim_token, "placement scan claim token", 64)?;
+        let claim_incarnation = crate::db::claim_token_incarnation(claim_token)?.to_string();
         if !matches!((state, error), ("succeeded", None) | ("failed", Some(_))) {
             bail!("placement scan terminal state and error are inconsistent");
         }
@@ -328,6 +510,11 @@ impl Database {
                    AND operation_kind IN
                      ('scan_placement', 'replicate_placement', 'repair_placement')
                    AND state = 'running'
+                   AND COALESCE(
+                     (SELECT value FROM instance_config
+                       WHERE config_key = 'deployment_incarnation'),
+                     '0'
+                   ) = ?10
                    AND EXISTS (SELECT 1 FROM placement_scan_claims claim
                      WHERE claim.operation_id = topology_operations.operation_id
                        AND claim.operation_resource_version = ?2
@@ -342,7 +529,8 @@ impl Database {
                     progress_total,
                     detail_json,
                     error,
-                    finished_at
+                    finished_at,
+                    claim_incarnation
                 ],
             )
             .await?;

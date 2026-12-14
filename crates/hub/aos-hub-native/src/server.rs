@@ -18,22 +18,7 @@ use axum::routing::get;
 use base64::Engine as _;
 use tower_http::catch_panic::CatchPanicLayer;
 
-mod body_frames;
-mod body_inventory;
 mod hybrid_body;
-mod hybrid_observation;
-
-#[cfg(test)]
-pub(crate) use body_inventory::sql_log_fixture::emit_fixture_child;
-
-/// Installs optional all-route application frame inventory on the final router.
-///
-/// # Errors
-///
-/// Returns an error if the explicitly selected observation window is invalid.
-pub fn with_optional_body_inventory(app: Router) -> anyhow::Result<Router> {
-    body_inventory::optional(app)
-}
 
 /// Maximum inbound request-body size for the shared RPC surface (8 MiB).
 ///
@@ -227,18 +212,24 @@ pub async fn router_with_hybrid_ingress_and_direct(
     .await
 }
 
-/// Builds a paired Native origin with an explicitly selected upload transport.
+/// Builds a paired Native origin with an explicitly selected upload transport,
+/// failing fast if router configuration is invalid.
 ///
 /// Worker proxy mode changes client discovery only. Signed ingress, remote
 /// storage execution, and rejection of bulk bodies at Native remain enforced.
-pub async fn router_with_hybrid_upload_mode(
+///
+/// # Errors
+///
+/// Returns an error if `state.deployment_id` is invalid or the direct-upload
+/// transport factory cannot be constructed.
+pub async fn try_router_with_hybrid_upload_mode(
     state: Arc<AppState>,
     key: Arc<aos_hub_db::hybrid_ingress::HybridIngressKey>,
     deployment_id: String,
     work: Arc<crate::storage_work::RemoteStorageWorkClient>,
     direct: Option<Arc<dyn crate::direct_upload::DirectUploadTransportFactory>>,
     upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
-) -> Router {
+) -> anyhow::Result<Router> {
     let surface: Arc<dyn aos_hub_service::fetch::SurfaceProvider> = Arc::new(
         crate::storage_work::HybridSurfaceProvider::new(Arc::clone(&state.db), Arc::clone(&work)),
     );
@@ -255,8 +246,8 @@ pub async fn router_with_hybrid_upload_mode(
         direct,
         upload_mode,
     )
-    .await;
-    Router::new()
+    .await?;
+    Ok(Router::new()
         .fallback_service(app)
         .layer(axum::middleware::from_fn(move |request, next| {
             let key = Arc::clone(&key);
@@ -274,19 +265,30 @@ pub async fn router_with_hybrid_upload_mode(
                 )
                 .await
             }
-        }))
+        })))
 }
 
-fn observed_status_response(status: StatusCode) -> Response {
-    let mut response = status.into_response();
-    aos_hub_db::application_body_observation::produced(
-        &mut response,
-        b"",
-        "native_status_only",
-        include_bytes!("server.rs"),
-        "actual_refusal_branch_and_transport_context",
-    );
-    response
+/// Builds a paired Native origin with an explicitly selected upload transport.
+///
+/// Worker proxy mode changes client discovery only. Signed ingress, remote
+/// storage execution, and rejection of bulk bodies at Native remain enforced.
+pub async fn router_with_hybrid_upload_mode(
+    state: Arc<AppState>,
+    key: Arc<aos_hub_db::hybrid_ingress::HybridIngressKey>,
+    deployment_id: String,
+    work: Arc<crate::storage_work::RemoteStorageWorkClient>,
+    direct: Option<Arc<dyn crate::direct_upload::DirectUploadTransportFactory>>,
+    upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
+) -> Router {
+    match try_router_with_hybrid_upload_mode(state, key, deployment_id, work, direct, upload_mode)
+        .await
+    {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "hybrid router configuration is invalid");
+            Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+        }
+    }
 }
 
 async fn verify_hybrid_ingress(
@@ -300,15 +302,6 @@ async fn verify_hybrid_ingress(
     use aos_hub_db::hybrid_ingress::HYBRID_INGRESS_HEADER;
 
     let started_at = Instant::now();
-    let observation = hybrid_observation::IngressObservation::new(
-        request.headers(),
-        request.method().as_str(),
-        request
-            .uri()
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or(request.uri().path()),
-    );
 
     let values = request
         .headers()
@@ -316,16 +309,10 @@ async fn verify_hybrid_ingress(
         .iter()
         .collect::<Vec<_>>();
     if values.len() != 1 {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "envelope_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     }
     let Ok(compact) = values[0].to_str() else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "envelope_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let compact = compact.to_owned();
     let method = request.method().as_str().to_owned();
@@ -346,13 +333,9 @@ async fn verify_hybrid_ingress(
     ) {
         Ok(assertion) => assertion,
         Err(_) => {
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "envelope_refused",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         }
     };
-    observation.authenticated_envelope(&assertion);
     let limit = match hybrid_body::body_limit(
         ingress_db.as_deref(),
         &control_url,
@@ -365,15 +348,12 @@ async fn verify_hybrid_ingress(
     {
         Ok(limit) => limit,
         Err(status) => {
-            return observation.response(observed_status_response(status), "body_limit_refused");
+            return status.into_response();
         }
     };
     let (mut parts, body) = request.into_parts();
-    let Ok(body) = axum::body::to_bytes(observation.request_body(body), limit).await else {
-        return observation.response(
-            observed_status_response(StatusCode::PAYLOAD_TOO_LARGE),
-            "request_body_failed",
-        );
+    let Ok(body) = axum::body::to_bytes(body, limit).await else {
+        return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let now = aos_hub_model::clock::now_unix_secs();
     let assertion = match key.verify(
@@ -387,21 +367,59 @@ async fn verify_hybrid_ingress(
         Ok(assertion) => assertion,
         Err(error) => {
             tracing::warn!(error = %error, "rejecting hybrid ingress assertion");
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "body_mac_refused",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         }
     };
-    observation.authenticated_body();
+
+    // RUN-14 / LIFE-13: reject envelopes from stale deployment incarnations on
+    // every hybrid request, and refuse mutating hybrid requests while the
+    // database is quarantined pending post-restore reconciliation.
+    if let Some(db) = ingress_db.as_deref() {
+        let current_incarnation = match db.deployment_incarnation().await {
+            Ok(incarnation) => incarnation,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "failed to read durable deployment incarnation for hybrid ingress"
+                );
+                return StatusCode::UNAUTHORIZED.into_response();
+            }
+        };
+        if assertion.effective_incarnation() != current_incarnation {
+            tracing::warn!(
+                request_id = %assertion.request_id,
+                envelope_incarnation = assertion.effective_incarnation(),
+                current_incarnation,
+                "rejecting hybrid ingress envelope from mismatched deployment incarnation"
+            );
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
+            match db.is_restore_reconciliation_pending().await {
+                Ok(true) => {
+                    tracing::warn!(
+                        request_id = %assertion.request_id,
+                        method = %assertion.method,
+                        "rejecting mutating hybrid ingress request while post-restore quarantine is active"
+                    );
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(
+                        error = %error,
+                        "failed to read post-restore quarantine status for hybrid ingress"
+                    );
+                    return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                }
+            }
+        }
+    }
 
     if aos_hub_db::hybrid_ingress::is_mutating_method(&assertion.method) {
         let Some(db) = ingress_db.as_deref() else {
             tracing::warn!("rejecting mutating hybrid ingress request without replay database");
-            return observation.response(
-                observed_status_response(StatusCode::UNAUTHORIZED),
-                "ingress_replay_db_missing",
-            );
+            return StatusCode::UNAUTHORIZED.into_response();
         };
         match db.admit_hybrid_ingress_request(&assertion, now).await {
             Ok(true) => {}
@@ -411,20 +429,14 @@ async fn verify_hybrid_ingress(
                     method = %assertion.method,
                     "rejecting replayed mutating hybrid ingress envelope"
                 );
-                return observation.response(
-                    observed_status_response(StatusCode::UNAUTHORIZED),
-                    "ingress_replay_refused",
-                );
+                return StatusCode::UNAUTHORIZED.into_response();
             }
             Err(error) => {
                 tracing::warn!(
                     error = %error,
                     "hybrid ingress replay-nonce admission failed"
                 );
-                return observation.response(
-                    observed_status_response(StatusCode::UNAUTHORIZED),
-                    "ingress_replay_check_failed",
-                );
+                return StatusCode::UNAUTHORIZED.into_response();
             }
         }
     }
@@ -441,16 +453,10 @@ async fn verify_hybrid_ingress(
         parts.headers.remove(name);
     }
     let Ok(authority) = HeaderValue::from_str(&assertion.authority) else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     let Ok(client_ip) = HeaderValue::from_str(&assertion.client_ip) else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     parts.headers.insert(header::HOST, authority);
     parts.headers.insert("x-forwarded-for", client_ip);
@@ -458,10 +464,7 @@ async fn verify_hybrid_ingress(
         .headers
         .insert("x-forwarded-proto", HeaderValue::from_static("https"));
     let Ok(client_ip) = assertion.client_ip.parse() else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     parts
         .extensions
@@ -472,10 +475,7 @@ async fn verify_hybrid_ingress(
     parts.extensions.insert(assertion.clone());
     let Ok(public_host) = aos_hub_service::connect::attested_authority_host(&assertion.authority)
     else {
-        return observation.response(
-            observed_status_response(StatusCode::UNAUTHORIZED),
-            "transport_context_refused",
-        );
+        return StatusCode::UNAUTHORIZED.into_response();
     };
     // The public Worker terminates the layer-7 endpoint; Native is its origin.
     parts
@@ -486,12 +486,9 @@ async fn verify_hybrid_ingress(
             tls_identity: Some(public_host),
         });
 
-    let (mut response, checked_contexts) =
-        aos_hub_db::hybrid_ingress::observation::observe_handler(
-            next.run(axum::http::Request::from_parts(parts, body.into())),
-        )
+    let mut response = next
+        .run(axum::http::Request::from_parts(parts, body.into()))
         .await;
-    observation.handler_complete(response.status(), checked_contexts);
     if let Some(target) = response
         .headers_mut()
         .remove(aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER)
@@ -502,10 +499,7 @@ async fn verify_hybrid_ingress(
                 .headers()
                 .contains_key(aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER)
         {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         }
         let signed = target
             .to_str()
@@ -520,10 +514,7 @@ async fn verify_hybrid_ingress(
             .and_then(|target| key.sign_live_delivery(&assertion, target).ok())
             .and_then(|value| HeaderValue::from_str(&value).ok());
         let Some(signed) = signed else {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         };
         response.headers_mut().insert(
             aos_hub_db::hybrid_ingress::live::HYBRID_LIVE_DELIVERY_HEADER,
@@ -535,10 +526,7 @@ async fn verify_hybrid_ingress(
         .remove(aos_hub_db::hybrid_ingress::HYBRID_DELIVERY_HEADER)
     {
         if response.status() != StatusCode::OK || !matches!(method.as_str(), "GET" | "HEAD") {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         }
         let signed = target
             .to_str()
@@ -552,10 +540,7 @@ async fn verify_hybrid_ingress(
             .and_then(|value| serde_json::from_slice(&value).ok())
             .and_then(|target| key.sign_delivery(&assertion, target).ok());
         let Some(signed) = signed.and_then(|value| HeaderValue::from_str(&value).ok()) else {
-            return observation.response(
-                observed_status_response(StatusCode::BAD_GATEWAY),
-                "delivery_signing_refused",
-            );
+            return StatusCode::BAD_GATEWAY.into_response();
         };
         response
             .headers_mut()
@@ -572,7 +557,30 @@ async fn verify_hybrid_ingress(
             duration,
         );
     }
-    observation.response(response, "handler_completed")
+    response
+}
+
+/// Builds the native router with optional listener-authenticated transport
+/// evidence, failing fast when configuration is invalid.
+///
+/// # Errors
+///
+/// Returns an error if `state.deployment_id` is invalid,
+/// `HUB_NATIVE_VERIFY_CONCURRENCY` cannot be parsed or is zero, or
+/// direct-upload runtime initialization fails.
+pub async fn try_router_with_transport(
+    state: Arc<AppState>,
+    transport: Option<aos_hub_service::connect::VerifiedTransport>,
+) -> anyhow::Result<Router> {
+    router_with_ports(
+        state,
+        transport,
+        None,
+        None,
+        None,
+        aos_hub_db::hybrid_upload::HybridUploadMode::default(),
+    )
+    .await
 }
 
 /// Builds the native router with optional listener-authenticated transport evidence.
@@ -591,15 +599,13 @@ pub async fn router_with_transport(
     state: Arc<AppState>,
     transport: Option<aos_hub_service::connect::VerifiedTransport>,
 ) -> Router {
-    router_with_ports(
-        state,
-        transport,
-        None,
-        None,
-        None,
-        aos_hub_db::hybrid_upload::HybridUploadMode::default(),
-    )
-    .await
+    match try_router_with_transport(state, transport).await {
+        Ok(app) => app,
+        Err(error) => {
+            tracing::error!(error = %format!("{error:#}"), "native router configuration is invalid");
+            Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE })
+        }
+    }
 }
 
 async fn router_with_ports(
@@ -609,7 +615,7 @@ async fn router_with_ports(
     write_override: Option<Arc<dyn aos_hub_service::surface_write::SurfaceWriteProvider>>,
     direct_factory: Option<Arc<dyn crate::direct_upload::DirectUploadTransportFactory>>,
     upload_mode: aos_hub_db::hybrid_upload::HybridUploadMode,
-) -> Router {
+) -> anyhow::Result<Router> {
     let hybrid_delivery = surface_override.is_some();
     let surface: Arc<dyn aos_hub_service::fetch::SurfaceProvider> =
         surface_override.clone().unwrap_or_else(|| {
@@ -678,18 +684,9 @@ async fn router_with_ports(
     .with_origin_fetch(Arc::new(crate::coreports::ReqwestOriginFetch::new(
         state.http.clone(),
     )));
-    rpc_service = match rpc_service.with_deployment_id(state.deployment_id.clone()) {
-        Ok(service) => service,
-        Err(_) => {
-            tracing::error!("configured deployment identity is invalid");
-            return Router::new().fallback(|| async {
-                (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "deployment identity configuration is invalid",
-                )
-            });
-        }
-    };
+    rpc_service = rpc_service
+        .with_deployment_id(state.deployment_id.clone())
+        .map_err(|error| anyhow::anyhow!("configured deployment identity is invalid: {error}"))?;
     if hybrid_delivery {
         // This branch is reached only with the actual paired RemoteStorageWorkClient.
         rpc_service = rpc_service
@@ -716,45 +713,45 @@ async fn router_with_ports(
     let native_direct = if !hybrid_delivery {
         let maximum_parallel = std::env::var("HUB_NATIVE_VERIFY_CONCURRENCY")
             .ok()
-            .map(|value| value.parse::<usize>())
-            .transpose()
-            .map_err(|_| ());
-        match maximum_parallel.and_then(|value| {
-            crate::direct_upload::native::NativeDirectUpload::new(
-                Arc::clone(&state.db),
-                Arc::clone(&rpc_service),
-                state.auth.jwt_keys.clone(),
-                state.deployment_id.clone(),
-                Arc::clone(&state.secret_versions),
-                state.http.clone(),
-                value.unwrap_or(4),
-            )
-            .map_err(|_| ())
-        }) {
-            Ok(runtime) => Some(runtime),
-            Err(_) => {
-                tracing::error!("Native direct upload configuration is invalid");
-                return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
-            }
-        }
+            .filter(|value| !value.trim().is_empty())
+            .map(|value| {
+                value.trim().parse::<usize>().map_err(|error| {
+                    anyhow::anyhow!("HUB_NATIVE_VERIFY_CONCURRENCY must be an integer: {error}")
+                })
+            })
+            .transpose()?
+            .unwrap_or(4);
+        let runtime = crate::direct_upload::native::NativeDirectUpload::new(
+            Arc::clone(&state.db),
+            Arc::clone(&rpc_service),
+            state.auth.jwt_keys.clone(),
+            state.deployment_id.clone(),
+            Arc::clone(&state.secret_versions),
+            state.http.clone(),
+            maximum_parallel,
+        )
+        .map_err(|error| {
+            anyhow::anyhow!("native direct upload configuration is invalid: {error:#}")
+        })?;
+        Some(runtime)
     } else {
         None
     };
     let direct = match (direct_factory, state.deployment_id.as_deref()) {
-        (Some(factory), Some(deployment)) => match factory.build(
-            Arc::clone(&state.db),
-            Arc::clone(&rpc_service),
-            state.auth.jwt_keys.clone(),
-            deployment,
-        ) {
-            Ok(transport) => Some(transport),
-            Err(_) => {
-                tracing::error!("direct upload runtime configuration is invalid");
-                return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
-            }
-        },
+        (Some(factory), Some(deployment)) => Some(
+            factory
+                .build(
+                    Arc::clone(&state.db),
+                    Arc::clone(&rpc_service),
+                    state.auth.jwt_keys.clone(),
+                    deployment,
+                )
+                .map_err(|error| {
+                    anyhow::anyhow!("direct upload runtime configuration is invalid: {error:#}")
+                })?,
+        ),
         (Some(_), None) => {
-            return Router::new().fallback(|| async { StatusCode::SERVICE_UNAVAILABLE });
+            anyhow::bail!("direct upload runtime requires a configured HUB_DEPLOYMENT_ID");
         }
         (None, _) => None,
     };
@@ -850,7 +847,7 @@ async fn router_with_ports(
         ));
     // Typed domain/IP endpoints select the most-specific route before
     // any internal handler matches. Outermost so it runs first on the way in.
-    match transport {
+    let routed = match transport {
         Some(transport) => aos_hub_service::connect::with_route_dispatch_transport(
             app,
             dispatch_service,
@@ -862,7 +859,8 @@ async fn router_with_ports(
             dispatch_service,
             state.delivery_attestation_verifier.clone(),
         ),
-    }
+    };
+    Ok(routed)
 }
 
 /// Dispatches a nested registry console request ahead of browse wildcards.
@@ -1014,30 +1012,50 @@ async fn healthz(State(state): State<Arc<AppState>>) -> Response {
     if let Err(err) = state.db.ping().await {
         return internal(err);
     }
+    if let Err(err) = state.db.require_schema_identity().await {
+        tracing::warn!(
+            error = %format!("{err:#}"),
+            "readiness probe detected schema identity or serving-window drift"
+        );
+        let mut response =
+            (StatusCode::SERVICE_UNAVAILABLE, "degraded (schema drift)\n").into_response();
+        response
+            .headers_mut()
+            .insert("x-aos-schema-drift", HeaderValue::from_static("1"));
+        response.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store, max-age=0"),
+        );
+        return response;
+    }
     let body = if let Some(supervisor) = &state.supervisor {
         let report = supervisor.health(aos_hub_model::clock::now_unix_secs());
         if !report.healthy {
-            let body = format!(
-                "degraded (unhealthy tasks: {})\n",
-                report.unhealthy_tasks.join(", ")
+            let body = if report.schema_drifted {
+                "degraded (schema drift)\n".to_string()
+            } else {
+                format!(
+                    "degraded (unhealthy tasks: {})\n",
+                    report.unhealthy_tasks.join(", ")
+                )
+            };
+            let mut response = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+            if report.schema_drifted {
+                response
+                    .headers_mut()
+                    .insert("x-aos-schema-drift", HeaderValue::from_static("1"));
+            }
+            response.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store, max-age=0"),
             );
-            return (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+            return response;
         }
         format!("ok ({} tasks)\n", report.total_tasks)
     } else {
         "ok\n".to_string()
     };
-    let evidence = aos_hub_db::application_body_observation::produced_evidence(
-        body.as_bytes(),
-        "health_db_ping",
-        include_bytes!("server.rs"),
-        "lightweight_sql_ping_and_supervisor_liveness",
-    );
-    let mut response = (StatusCode::OK, body).into_response();
-    if let Some(evidence) = evidence {
-        response.extensions_mut().insert(evidence);
-    }
-    response
+    (StatusCode::OK, body).into_response()
 }
 
 async fn deployment_identity(State(state): State<Arc<AppState>>) -> Response {
@@ -1431,6 +1449,7 @@ mod hybrid_ingress_tests {
             let assertion = HybridIngressAssertion {
                 version: 1,
                 deployment_id: "deployment-1".into(),
+                deployment_incarnation: None,
                 issued_at: now,
                 expires_at: now + 30,
                 request_id: "bulk-body-refusal".into(),
@@ -1511,6 +1530,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "console-header-request".into(),
@@ -1563,6 +1583,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "canonical-health-request".into(),
@@ -1652,6 +1673,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "request-1".into(),
@@ -1775,6 +1797,7 @@ mod hybrid_ingress_tests {
         let assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "delivery-request-1".into(),
@@ -1851,6 +1874,7 @@ mod hybrid_ingress_tests {
         let original = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "live-origin-1".into(),
@@ -1942,6 +1966,7 @@ mod hybrid_ingress_tests {
         let post_assertion = HybridIngressAssertion {
             version: 1,
             deployment_id: "deployment-1".into(),
+            deployment_incarnation: None,
             issued_at: now,
             expires_at: now + 30,
             request_id: "mutating-req-001".into(),
@@ -1984,7 +2009,7 @@ mod hybrid_ingress_tests {
             method: "GET".into(),
             body_sha256: aos_hub_db::hybrid_ingress::body_sha256(&[]),
             request_id: "safe-get-001".into(),
-            ..post_assertion
+            ..post_assertion.clone()
         };
         let signed_get = key.sign(&get_assertion).unwrap();
         for _ in 0..2 {
@@ -1998,6 +2023,143 @@ mod hybrid_ingress_tests {
                 app.clone().oneshot(req).await.unwrap().status(),
                 StatusCode::OK
             );
+        }
+
+        // RUN-14 / LIFE-13: after snapshot restore bumps deployment_incarnation
+        // and enters quarantine, pre-restore envelopes (incarnation 0) are
+        // rejected even for fresh request IDs, mutating requests at the new
+        // incarnation are refused with 503 while quarantined, and once
+        // reconciliation completes, new-incarnation requests succeed cleanly.
+        let fenced = db
+            .apply_post_restore_fencing(&aos_hub_db::db::RestoreFencingOptions {
+                restore_now: now,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(fenced.deployment_incarnation, 1);
+
+        let mut stale_incarnation = post_assertion.clone();
+        stale_incarnation.request_id = "pre-restore-001".into();
+        let stale_signed = key.sign(&stale_incarnation).unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&stale_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut quarantined_new = post_assertion.clone();
+        quarantined_new.request_id = "post-restore-quarantined-001".into();
+        quarantined_new.deployment_incarnation = Some(1);
+        let quarantined_signed = key.sign(&quarantined_new).unwrap();
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&quarantined_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        db.reconcile_post_restore(&aos_hub_db::db::PostRestoreReconciliationEvidence {
+            expected_incarnation: 1,
+            reconciled_at: now + 1,
+            revocation_log: Some(aos_hub_db::db::RestoreRevocationLog::default()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&quarantined_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        // Replaying the same post-restore envelope is still rejected.
+        assert_eq!(
+            app.clone()
+                .oneshot(make_post(&quarantined_signed))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[tokio::test]
+    async fn try_router_fails_fast_on_invalid_deployment_id() {
+        let db = Arc::new(Database::open_in_memory().await.unwrap());
+        let mut state = AppState::new(db, "https://hub.example.test".into()).await;
+        // Empty deployment_id is rejected by RpcService::with_deployment_id.
+        state.deployment_id = Some(String::new());
+        let err = try_router_with_transport(Arc::new(state), None)
+            .await
+            .err()
+            .expect("empty deployment_id must fail fast instead of serving 503");
+        assert!(
+            format!("{err:#}").contains("deployment identity"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[tokio::test]
+    async fn healthz_fails_readiness_with_503_on_schema_identity_or_floor_drift() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("healthz-drift.sqlite");
+        let db = Arc::new(Database::open(&db_path).await.unwrap());
+        let state = Arc::new(AppState::new(Arc::clone(&db), "http://127.0.0.1:8080".into()).await);
+        let app = router(state).await;
+
+        let make_health_req = |path: &str| {
+            axum::http::Request::builder()
+                .uri(path)
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        for path in ["/healthz", "/-/health"] {
+            let resp = app.clone().oneshot(make_health_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+
+        // Raise minimum_serving_generation above this binary's generation -> immediate 503.
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "INSERT INTO instance_config (config_key, value) VALUES ('minimum_serving_generation', '999999')
+             ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+            [],
+        )
+        .unwrap();
+        for path in ["/healthz", "/-/health"] {
+            let resp = app.clone().oneshot(make_health_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()["x-aos-schema-drift"], "1");
+        }
+
+        // Restore floor, then drift hub_schema_identity -> immediate 503.
+        conn.execute(
+            "DELETE FROM instance_config WHERE config_key = 'minimum_serving_generation'",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE hub_schema_identity SET identity = 'aos-hub/canonical-serving/999999'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        for path in ["/healthz", "/-/health"] {
+            let resp = app.clone().oneshot(make_health_req(path)).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(resp.headers()["x-aos-schema-drift"], "1");
         }
     }
 }

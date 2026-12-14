@@ -11,9 +11,26 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         let scope = parse_authorization_scope(&req.scope_key)?;
+        normalize_signing_key_mutation(&mut req)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<SigningKeyMutationPlanInput>(
+                &claims,
+                "enroll_signing_key",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut comparable = req.clone();
+            comparable.idempotency_key.clear();
+            if stored.request != comparable {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         self.require_permission(&claims, Permission::KeysManage, &scope)
             .await?;
-        normalize_signing_key_mutation(&mut req)?;
         require_absent_resource_version(&req.expected_resource_version)?;
         if self
             .db
@@ -54,9 +71,26 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         let scope = parse_authorization_scope(&req.scope_key)?;
+        normalize_signing_key_mutation(&mut req)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<SigningKeyMutationPlanInput>(
+                &claims,
+                "rotate_signing_key",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut comparable = req.clone();
+            comparable.idempotency_key.clear();
+            if stored.request != comparable {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         self.require_permission(&claims, Permission::KeysManage, &scope)
             .await?;
-        normalize_signing_key_mutation(&mut req)?;
         let baseline = self
             .db
             .signing_key(scope.as_str(), &req.name)
@@ -101,9 +135,26 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         let scope = parse_authorization_scope(&req.scope_key)?;
+        req.name = req.name.trim().to_string();
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<SigningKeyRetirementPlanInput>(
+                &claims,
+                "retire_signing_key",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut comparable = req.clone();
+            comparable.idempotency_key.clear();
+            if stored.request != comparable {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         self.require_permission(&claims, Permission::KeysManage, &scope)
             .await?;
-        req.name = req.name.trim().to_string();
         let baseline = self
             .db
             .signing_key(scope.as_str(), &req.name)
@@ -148,6 +199,23 @@ impl RpcService {
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
         validate_signing_usage_request(&req)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<SigningKeyUsagePlanInput>(
+                &claims,
+                "set_signing_key_usage",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut comparable = req.clone();
+            comparable.idempotency_key.clear();
+            if stored.request != comparable {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let consumer = self
             .db
             .resolve_signing_key_consumer(&req.consumer_stable_id, &req.purpose)

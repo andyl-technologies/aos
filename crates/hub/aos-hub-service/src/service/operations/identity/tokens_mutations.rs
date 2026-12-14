@@ -52,6 +52,46 @@ impl RpcService {
         self.db.revalidate_token(&auth.token_id).await
     }
 
+    /// Validates an API-token secret using the KV secret-to-id cache and
+    /// authoritatively filters its live permissions against `target_scope`
+    /// (`IAM-3`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on a KV read or database failure.
+    pub async fn validate_token_cached_for_target(
+        &self,
+        secret: &str,
+        target_scope: &str,
+    ) -> anyhow::Result<Option<aos_hub_db::db::TokenAuth>> {
+        let Some(kv) = &self.kv else {
+            return self
+                .db
+                .validate_token_for_target(secret, target_scope)
+                .await;
+        };
+        let key = format!("tok:{}", aos_hub_model::auth::token::sha256_hex(secret));
+        let db = &self.db;
+        let cached: Option<aos_hub_db::db::TokenAuth> = crate::cache::read_through(
+            kv.as_ref(),
+            &key,
+            Some(crate::cache::HOT_TTL_SECS),
+            || async move { db.validate_token(secret).await },
+        )
+        .await?;
+        let Some(auth) = cached else {
+            return Ok(None);
+        };
+        let tomb = format!("tokrev:{}", auth.token_id);
+        if kv.get(&tomb).await?.is_some() {
+            return Ok(None);
+        }
+
+        self.db
+            .revalidate_token_for_target(&auth.token_id, target_scope)
+            .await
+    }
+
     /// Applies one reviewed access-token issuance plan exactly once.
     pub async fn apply_issue_access_token(
         &self,
@@ -127,19 +167,32 @@ impl RpcService {
             .await
             .map_err(RpcError::internal)?
             .ok_or_else(|| RpcError::FailedPrecondition("token minter is no longer live".into()))?;
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
+        let now = clock::now_unix_secs();
+        let expires_at = (input.ttl_secs > 0).then_some(now.saturating_add(input.ttl_secs));
+        let token_id = uuid::Uuid::new_v4().to_string();
+        let (secret, secret_hash) = aos_hub_model::auth::token::generate_token();
+        let response = pb::AccessTokenResponse {
+            token_id: token_id.clone(),
+            secret,
+        };
+        let persisted = pb::AccessTokenResponse {
+            token_id: token_id.clone(),
+            secret: String::new(),
+        };
+        let result_json = serde_json::to_string(&persisted).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
             &req.idempotency_key,
             Some(&req.confirmation_hash),
-        )
-        .await?;
-        let expires_at =
-            (input.ttl_secs > 0).then_some(clock::now_unix_secs().saturating_add(input.ttl_secs));
-        let (token_id, secret) = self
+            &result_json,
+            now,
+        )?;
+        if let Err(error) = self
             .db
-            .create_token_fenced_with_minter(
+            .create_token_fenced_with_plan(
+                &token_id,
+                &secret_hash,
                 owner,
                 &input.scope,
                 &permissions,
@@ -147,25 +200,36 @@ impl RpcService {
                 expires_at,
                 &guard_versions,
                 Some((actor, &minter_incarnation)),
+                &commit,
             )
             .await
-            .map_err(|error| {
-                let message = format!("{error:#}");
-                if message.contains("org token quota") {
-                    RpcError::ResourceExhausted(message)
-                } else {
-                    RpcError::FailedPrecondition(format!(
-                        "token issuance authority changed after planning: {message}"
-                    ))
+        {
+            if let Some(replayed) = self
+                .replayed_control_result::<pb::AccessTokenResponse>(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                if replayed.secret.is_empty() {
+                    return Err(RpcError::FailedPrecondition(
+                        "access token secret was delivered once and cannot be replayed; retire the token if delivery was interrupted"
+                            .to_string(),
+                    ));
                 }
-            })?;
-        let response = pb::AccessTokenResponse { token_id, secret };
-        let persisted = pb::AccessTokenResponse {
-            token_id: response.token_id.clone(),
-            secret: String::new(),
-        };
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &persisted)
-            .await?;
+                return Ok(replayed);
+            }
+            let message = format!("{error:#}");
+            if message.contains("org token quota") {
+                return Err(RpcError::ResourceExhausted(message));
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "token issuance authority changed after planning: {message}"
+            )));
+        }
         Ok(response)
     }
 
@@ -204,14 +268,6 @@ impl RpcService {
         {
             return Ok(response);
         }
-        self.begin_control_plan_apply(
-            auth,
-            &req.plan_id,
-            PLAN_KIND,
-            &req.idempotency_key,
-            Some(&req.confirmation_hash),
-        )
-        .await?;
         let (plan, input): (_, AccessTokenRetirementPlanInput) = self
             .load_control_plan(auth, &req.plan_id, PLAN_KIND, Some(&req.confirmation_hash))
             .await?;
@@ -227,13 +283,37 @@ impl RpcService {
                 "access token changed after planning".into(),
             ));
         }
-        self.db
-            .revoke_token(&input.token_id)
-            .await
-            .map_err(RpcError::internal)?;
         let response = pb::AccessTokenRetirementResponse {};
-        self.complete_control_plan(&plan.plan_id, &req.idempotency_key, &response)
-            .await?;
+        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+        let commit = Self::atomic_plan_commit(
+            &plan,
+            &claims,
+            &req.idempotency_key,
+            Some(&req.confirmation_hash),
+            &result_json,
+            clock::now_unix_secs(),
+        )?;
+        if let Err(error) = self
+            .db
+            .revoke_token_with_plan(&input.token_id, &commit)
+            .await
+        {
+            if let Some(replayed) = self
+                .replayed_control_result(
+                    auth,
+                    &req.plan_id,
+                    PLAN_KIND,
+                    Some(&req.confirmation_hash),
+                    &req.idempotency_key,
+                )
+                .await?
+            {
+                return Ok(replayed);
+            }
+            return Err(RpcError::FailedPrecondition(format!(
+                "access token changed after planning: {error:#}"
+            )));
+        }
         Ok(response)
     }
 }

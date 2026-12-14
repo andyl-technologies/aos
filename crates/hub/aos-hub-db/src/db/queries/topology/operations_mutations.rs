@@ -219,14 +219,16 @@ impl Database {
 
     /// Atomically consumes a plan and records its replayable response.
     ///
-    /// Repeating the same key and response is successful. Reusing the plan
-    /// with another key or result is rejected, so an apply retry can never
-    /// silently become a different mutation.
+    /// Enforces `expires_at > applied_at` directly in SQL (`CTL-4`) so an
+    /// expired plan can never commit even if the service-layer check was
+    /// stale. Repeating the same key and response after completion remains
+    /// idempotent. Reusing the plan with another key or result is rejected, so
+    /// an apply retry can never silently become a different mutation.
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty key, malformed response JSON, a conflicting
-    /// replay, an unknown plan, or database failure.
+    /// Returns an error for an empty key, malformed response JSON, an expired
+    /// plan, a conflicting replay, an unknown plan, or database failure.
     pub async fn complete_topology_plan_apply(
         &self,
         plan_id: &str,
@@ -241,7 +243,9 @@ impl Database {
             .execute(
                 "UPDATE topology_plans SET applied_at = ?4,
                  apply_idempotency_key = ?2, apply_result_json = ?3
-                 WHERE plan_id = ?1 AND apply_idempotency_key = ?2 AND applied_at IS NULL",
+                 WHERE plan_id = ?1 AND apply_idempotency_key = ?2
+                   AND applied_at IS NULL AND expired_at IS NULL
+                   AND expires_at > ?4",
                 &vals![plan_id, idempotency_key, result_json, applied_at],
             )
             .await?;
@@ -258,36 +262,223 @@ impl Database {
         {
             return Ok(());
         }
+        if current.applied_at.is_none()
+            && (current.expired_at.is_some() || current.expires_at <= applied_at)
+        {
+            bail!("topology plan has expired");
+        }
         bail!(
             "topology plan is unreserved, reserved by another key, or already applied with a different result"
         )
     }
 
-    /// Durably reserves one plan for an idempotent apply attempt.
+    /// Builds a checked SQL statement that atomically reserves (if unreserved)
+    /// and completes a `topology_plans` row inside the same committing
+    /// `checked_batch` as its domain mutation (`CTL-2`, `CTL-4`, `CTL-5`).
     ///
-    /// The reservation is written before the domain mutation and is strictly
-    /// non-reentrant: a second concurrent attempt with the same
-    /// `idempotency_key` while the first is in flight is rejected rather than
-    /// allowed to double-mutate. Callers may inspect the terminal outcome via
-    /// [`Self::topology_plan`] when a retry races with completion.
+    /// Enforces all commit invariants inside the committing transaction:
+    /// - matching `plan_id`, `plan_kind`, and `confirmation_hash`
+    /// - unapplied and unexpired (`applied_at IS NULL`, `expired_at IS NULL`,
+    ///   `expires_at > applied_at`)
+    /// - unreserved or reserved by the exact same `apply_idempotency_key`
+    /// - matching `actor_kind`, `actor_id`, `actor_incarnation`, and live
+    ///   principal incarnation in `users` or `service_accounts`
     ///
     /// # Errors
     ///
-    /// Returns an error for an empty key, unknown/consumed plan, an already
-    /// in-flight reservation, a conflicting reservation, or database failure.
+    /// Returns an error for invalid key bytes, malformed response JSON, or an
+    /// invalid actor kind.
+    pub(in crate::db) fn atomic_commit_topology_plan_statement(
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<CheckedStatement> {
+        validate_key_bytes(commit.plan_id, "topology plan id", 64)?;
+        validate_key_bytes(commit.plan_kind, "topology plan kind", 64)?;
+        validate_key_bytes(commit.apply_idempotency_key, "apply idempotency key", 128)?;
+        validate_key_bytes(commit.actor_kind, "topology plan actor kind", 32)?;
+        validate_json_value(commit.result_json, "apply result")?;
+        if let Some(hash) = commit.confirmation_hash {
+            validate_key_bytes(hash, "confirmation hash", 128)?;
+        }
+
+        let mut sql = String::from(
+            "UPDATE topology_plans
+                SET applied_at = ?2,
+                    apply_idempotency_key = ?3,
+                    apply_result_json = ?4
+              WHERE plan_id = ?1
+                AND plan_kind = ?5
+                AND applied_at IS NULL
+                AND expired_at IS NULL
+                AND apply_idempotency_key IS NULL
+                AND expires_at > ?2
+                AND actor_kind = ?6",
+        );
+        let mut params = vals![
+            commit.plan_id,
+            commit.applied_at,
+            commit.apply_idempotency_key,
+            commit.result_json,
+            commit.plan_kind,
+            commit.actor_kind
+        ]
+        .to_vec();
+
+        if let Some(actor_id) = commit.actor_id {
+            params.push(crate::value::Value::Int(actor_id));
+            let idx = params.len();
+            sql.push_str(&format!(" AND actor_id = ?{idx}"));
+        } else {
+            sql.push_str(" AND actor_id IS NULL");
+        }
+
+        if let Some(incarnation) = commit.actor_incarnation {
+            params.push(crate::value::Value::Text(incarnation.to_string()));
+            let inc_idx = params.len();
+            sql.push_str(&format!(" AND actor_incarnation = ?{inc_idx}"));
+            match (commit.actor_kind, commit.actor_id) {
+                ("user", Some(actor_id)) => {
+                    params.push(crate::value::Value::Int(actor_id));
+                    let uid_idx = params.len();
+                    sql.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM users u WHERE u.id = ?{uid_idx} \
+                           AND u.deleted_at IS NULL AND u.principal_incarnation = ?{inc_idx})"
+                    ));
+                }
+                ("service_account", Some(actor_id)) => {
+                    params.push(crate::value::Value::Int(actor_id));
+                    let sid_idx = params.len();
+                    sql.push_str(&format!(
+                        " AND EXISTS (SELECT 1 FROM service_accounts s \
+                           JOIN orgs o ON o.id = s.org_id \
+                          WHERE s.id = ?{sid_idx} AND o.deleted_at IS NULL \
+                            AND s.principal_incarnation = ?{inc_idx})"
+                    ));
+                }
+                _ => {
+                    bail!(
+                        "pinned topology plan actor incarnation requires a user or service account actor"
+                    );
+                }
+            }
+        } else {
+            sql.push_str(" AND actor_incarnation IS NULL");
+        }
+
+        if let Some(confirmation_hash) = commit.confirmation_hash {
+            params.push(crate::value::Value::Text(confirmation_hash.to_string()));
+            let hash_idx = params.len();
+            sql.push_str(&format!(" AND confirmation_hash = ?{hash_idx}"));
+        } else {
+            sql.push_str(" AND confirmation_hash IS NULL");
+        }
+
+        if let Some((target_scope, permission)) = commit.required_permission {
+            validate_key_bytes(target_scope, "required authorization scope", 128)?;
+            let Some(actor_id) = commit.actor_id else {
+                bail!("SQL RBAC plan commit predicate requires an actor id");
+            };
+            let roles = [
+                aos_hub_model::domain::Role::Owner,
+                aos_hub_model::domain::Role::Admin,
+                aos_hub_model::domain::Role::Maintainer,
+                aos_hub_model::domain::Role::Developer,
+                aos_hub_model::domain::Role::Viewer,
+            ]
+            .into_iter()
+            .filter(|role| aos_hub_model::domain::role_grants(*role).contains(&permission))
+            .map(|role| format!("'{}'", role.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ");
+            if roles.is_empty() {
+                bail!("no role grants permission '{}'", permission.as_str());
+            }
+            params.push(crate::value::Value::Text(target_scope.to_string()));
+            let scope_idx = params.len();
+            params.push(crate::value::Value::Text(commit.actor_kind.to_string()));
+            let kind_idx = params.len();
+            params.push(crate::value::Value::Int(actor_id));
+            let id_idx = params.len();
+            sql.push_str(&format!(
+                " AND EXISTS (
+                    SELECT 1 FROM memberships m
+                    JOIN authorization_scope_ancestors a
+                      ON a.ancestor_scope_key = m.scope_key
+                    JOIN authorization_scopes granted
+                      ON granted.scope_key = m.scope_key
+                    LEFT JOIN orgs granted_org
+                      ON granted_org.id = granted.org_id
+                    JOIN authorization_scopes target_scope
+                      ON target_scope.scope_key = a.descendant_scope_key
+                    LEFT JOIN orgs target_org
+                      ON target_org.id = target_scope.org_id
+                    WHERE a.descendant_scope_key = ?{scope_idx}
+                      AND m.principal_kind = ?{kind_idx}
+                      AND m.principal_id = ?{id_idx}
+                      AND m.role IN ({roles})
+                      AND granted.retired_at IS NULL
+                      AND (granted.org_id IS NULL OR granted_org.deleted_at IS NULL)
+                      AND target_scope.retired_at IS NULL
+                      AND (target_scope.org_id IS NULL OR target_org.deleted_at IS NULL)
+                  )"
+            ));
+        }
+
+        Ok(Statement::new(sql, params).expecting(1))
+    }
+
+    /// Atomically commits a `topology_plans` row (and optional `audit_log` row)
+    /// when the planned target state is already satisfied (idempotent no-op
+    /// apply branches) without falling back to split reserve/complete calls
+    /// (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plan commit predicates fail or on database error.
+    pub async fn commit_topology_plan_only(
+        &self,
+        commit: &AtomicPlanCommit<'_>,
+        audit: Option<&NewAuditLogEntry<'_>>,
+    ) -> Result<()> {
+        let mut statements = Vec::with_capacity(2);
+        statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        if let Some(entry) = audit {
+            statements.push(Self::audit_log_statement(entry));
+        }
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Durably reserves one unexpired plan for an idempotent apply attempt.
+    ///
+    /// Enforces `expires_at > now` and `expired_at IS NULL` directly in SQL
+    /// (`CTL-4`) so an expired or reaped plan can never be reserved even if the
+    /// service-layer check raced with expiry. The reservation is written before
+    /// the domain mutation and is strictly non-reentrant: a second concurrent
+    /// attempt with the same `idempotency_key` while the first is in flight is
+    /// rejected rather than allowed to double-mutate. Callers may inspect the
+    /// terminal outcome via [`Self::topology_plan`] when a retry races with
+    /// completion.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an empty key, unknown/expired/consumed plan, an
+    /// already in-flight reservation, a conflicting reservation, or database
+    /// failure.
     pub async fn begin_topology_plan_apply(
         &self,
         plan_id: &str,
         idempotency_key: &str,
     ) -> Result<()> {
         validate_key_bytes(idempotency_key, "apply idempotency key", 128)?;
+        let now = unix_now();
         let changed = self
             .backend
             .execute(
                 "UPDATE topology_plans SET apply_idempotency_key = ?2
                  WHERE plan_id = ?1 AND applied_at IS NULL
-                   AND apply_idempotency_key IS NULL",
-                &vals![plan_id, idempotency_key],
+                   AND expired_at IS NULL
+                   AND apply_idempotency_key IS NULL
+                   AND expires_at > ?3",
+                &vals![plan_id, idempotency_key, now],
             )
             .await?;
         if changed == 1 {
@@ -297,6 +488,11 @@ impl Database {
             .topology_plan(plan_id)
             .await?
             .context("topology plan does not exist")?;
+        if current.applied_at.is_none()
+            && (current.expired_at.is_some() || current.expires_at <= now)
+        {
+            bail!("topology plan has expired");
+        }
         if current.applied_at.is_none()
             && current.apply_idempotency_key.as_deref() == Some(idempotency_key)
         {
@@ -310,6 +506,43 @@ impl Database {
         bail!("topology plan is consumed or reserved by another idempotency key")
     }
 
+    /// Replaces the pending-projection sentinel on an already-committed
+    /// topology plan with its projected replayable JSON response.
+    ///
+    /// This never modifies `applied_at` or `apply_idempotency_key`; those
+    /// fields were already committed atomically inside the domain mutation's
+    /// `checked_batch`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed JSON, empty keys, or database failure.
+    pub async fn store_topology_plan_replay_result(
+        &self,
+        plan_id: &str,
+        idempotency_key: &str,
+        result_json: &str,
+    ) -> Result<()> {
+        validate_key_bytes(idempotency_key, "apply idempotency key", 128)?;
+        validate_json_value(result_json, "apply result")?;
+        self.backend
+            .execute(
+                "UPDATE topology_plans
+                 SET apply_result_json = ?3
+                 WHERE plan_id = ?1
+                   AND apply_idempotency_key = ?2
+                   AND applied_at IS NOT NULL
+                   AND apply_result_json = ?4",
+                &vals![
+                    plan_id,
+                    idempotency_key,
+                    result_json,
+                    ATOMIC_PLAN_PENDING_RESULT_JSON
+                ],
+            )
+            .await?;
+        Ok(())
+    }
+
     /// Creates a durable topology operation after validating its target tuple.
     ///
     /// # Errors
@@ -320,6 +553,68 @@ impl Database {
         &self,
         input: &NewTopologyOperation,
     ) -> Result<TopologyOperationRecord> {
+        self.create_topology_operation_inner(input, unix_now(), None, None)
+            .await
+    }
+
+    /// Creates a topology operation and atomically commits its reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// When `expected_registry_version` is provided, any primary or secondary
+    /// `Registry(id)` target matching that registry id additionally guards on
+    /// `resource_version` inside the committing batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for malformed detail, an incompatible surface and
+    /// placement, a missing target, stale version, control-plan commit
+    /// mismatch, duplicate id, or database failure.
+    pub async fn create_topology_operation_with_plan(
+        &self,
+        input: &NewTopologyOperation,
+        created_at: i64,
+        expected_registry_version: Option<(i64, i64)>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<TopologyOperationRecord> {
+        self.create_topology_operation_inner(
+            input,
+            created_at,
+            expected_registry_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn create_topology_operation_inner(
+        &self,
+        input: &NewTopologyOperation,
+        now: i64,
+        expected_registry_version: Option<(i64, i64)>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<TopologyOperationRecord> {
+        let mut statements = Vec::new();
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend(
+            self.build_create_topology_operation_statements(input, now, expected_registry_version)
+                .await?,
+        );
+        self.backend.checked_batch(&statements).await?;
+        self.topology_operation(&input.operation_id)
+            .await?
+            .context("created topology operation disappeared")
+    }
+
+    /// Builds the checked SQL statements that insert a new topology operation
+    /// and its target rows so callers can embed them inside a larger atomic
+    /// checked batch.
+    pub(crate) async fn build_create_topology_operation_statements(
+        &self,
+        input: &NewTopologyOperation,
+        now: i64,
+        expected_registry_version: Option<(i64, i64)>,
+    ) -> Result<Vec<CheckedStatement>> {
         validate_key_bytes(&input.operation_id, "topology operation id", 64)?;
         validate_key_bytes(&input.operation_kind, "topology operation kind", 64)?;
         validate_json_value(&input.detail_json, "operation detail")?;
@@ -358,14 +653,22 @@ impl Database {
         if identities.len() != resolved.len() {
             bail!("an operation cannot repeat the same target identity");
         }
-        let now = unix_now();
-        let mut statements = Vec::with_capacity(resolved.len() + 1);
+        let mut statements = Vec::with_capacity(resolved.len() * 2 + 1);
         for ((target, _, _, _), requested) in resolved.iter().zip(&input.targets) {
             let guard = match target {
-                NewTopologyOperationTargetRef::Registry(id) => Some(Statement::new(
-                    "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
-                    vals![id],
-                )),
+                NewTopologyOperationTargetRef::Registry(id) => match expected_registry_version {
+                    Some((expected_id, expected_version)) if expected_id == *id => {
+                        Some(Statement::new(
+                            "UPDATE registries SET updated_at = updated_at
+                             WHERE id = ?1 AND resource_version = ?2",
+                            vals![id, expected_version],
+                        ))
+                    }
+                    _ => Some(Statement::new(
+                        "UPDATE registries SET updated_at = updated_at WHERE id = ?1",
+                        vals![id],
+                    )),
+                },
                 NewTopologyOperationTargetRef::Placement(id) => Some(Statement::new(
                     "UPDATE surface_placements SET updated_at = updated_at
                      WHERE id = ?1 AND resource_version = ?2",
@@ -503,10 +806,7 @@ impl Database {
                 .expecting(1),
             );
         }
-        self.backend.checked_batch(&statements).await?;
-        self.topology_operation(&input.operation_id)
-            .await?
-            .context("created topology operation disappeared")
+        Ok(statements)
     }
 
     /// Returns a topology operation by opaque id.
@@ -729,9 +1029,12 @@ impl Database {
 
         // A claimed controller may checkpoint evidence while staying running;
         // the version and monotonic-progress predicates still fence stale writers.
-        let affected = self
-            .backend
-            .execute(
+        let is_terminal = matches!(state, "succeeded" | "failed" | "cancelled");
+        let next_version = expected_version
+            .checked_add(1)
+            .context("topology operation resource version overflowed")?;
+        let mut statements = vec![
+            Statement::new(
                 "UPDATE topology_operations SET state = ?3, progress_current = ?4,
                 progress_total = COALESCE(?5, progress_total), detail_json = ?6, error = ?7,
                 started_at = ?8, finished_at = ?9,
@@ -743,7 +1046,7 @@ impl Database {
                     OR ?4 = COALESCE(?5, progress_total))
                AND ((state = 'pending' AND ?3 IN ('running', 'cancelled'))
                  OR (state = 'running' AND ?3 IN ('running', 'succeeded', 'failed', 'cancelled'))) ",
-                &vals![
+                vals![
                     operation_id,
                     expected_version,
                     state,
@@ -755,10 +1058,399 @@ impl Database {
                     finished_at
                 ],
             )
-            .await?;
-        if affected != 1 {
+            .expecting(1),
+        ];
+        if is_terminal {
+            statements.push(
+                Statement::new(
+                    "DELETE FROM placement_scan_claims WHERE operation_id = ?1",
+                    vals![operation_id],
+                )
+                .unchecked(),
+            );
+        } else if state == "running" {
+            statements.push(
+                Statement::new(
+                    "UPDATE placement_scan_claims
+                        SET operation_resource_version = ?3
+                      WHERE operation_id = ?1
+                        AND operation_resource_version = ?2",
+                    vals![operation_id, expected_version, next_version],
+                )
+                .unchecked(),
+            );
+        }
+        if self.backend.checked_batch(&statements).await.is_err() {
             bail!("topology operation is missing or its resource version is stale");
         }
+        self.topology_operation(operation_id)
+            .await?
+            .context("updated topology operation disappeared")
+    }
+
+    /// Claims a pending or stale-running `topology_operations` row with a
+    /// durable incarnation- and claim-counter-bound owner lease in
+    /// `placement_scan_claims` (`CO-13`, `CO-15`).
+    ///
+    /// If reclaiming an expired row would exceed
+    /// [`MAX_TOPOLOGY_OPERATION_CLAIMS`], the operation is atomically lapsed to
+    /// `state = 'failed'` and `Ok(None)` is returned so a crashing worker
+    /// cannot reclaim the job forever.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid lease, post-restore quarantine, or
+    /// database failure.
+    pub async fn claim_topology_operation_with_owner(
+        &self,
+        operation_id: &str,
+        operation_kind: &str,
+        expected_version: i64,
+        lease_seconds: i64,
+    ) -> Result<Option<(TopologyOperationRecord, TopologyOperationClaim)>> {
+        if lease_seconds <= 0 {
+            bail!("topology operation claim lease must be positive");
+        }
+        self.require_not_restore_quarantined().await?;
+        let now = unix_now();
+        let lease_expires_at = now
+            .checked_add(lease_seconds)
+            .context("topology operation claim expiry overflowed")?;
+        let claimed_version = expected_version
+            .checked_add(1)
+            .context("topology operation claim version overflowed")?;
+
+        // Inspect any existing owner claim row to prevent stealing an active
+        // lease and to enforce the monotonic `max_claims` lapse cap (`CO-15`).
+        let existing_claim = self
+            .backend
+            .query_opt(
+                "SELECT claim_token, lease_expires_at
+                   FROM placement_scan_claims
+                  WHERE operation_id = ?1",
+                &vals![operation_id],
+            )
+            .await?;
+        let prior_claims = if let Some(row) = existing_claim {
+            let existing_token: String = row.get(0)?;
+            let existing_expiry: i64 = row.get(1)?;
+            if existing_expiry > now {
+                return Ok(None);
+            }
+            parse_topology_claim_count(&existing_token)
+        } else {
+            0
+        };
+
+        let next_claims = prior_claims.saturating_add(1);
+        if next_claims > MAX_TOPOLOGY_OPERATION_CLAIMS {
+            let _ = self
+                .backend
+                .checked_batch(&[
+                    Statement::new(
+                        "UPDATE topology_operations
+                            SET state = 'failed',
+                                error = 'topology operation claim limit exhausted',
+                                finished_at = ?3,
+                                resource_version = resource_version + 1
+                          WHERE operation_id = ?1
+                            AND operation_kind = ?4
+                            AND resource_version = ?2
+                            AND state = 'running'",
+                        vals![operation_id, expected_version, now, operation_kind],
+                    )
+                    .expecting(1),
+                    Statement::new(
+                        "DELETE FROM placement_scan_claims WHERE operation_id = ?1",
+                        vals![operation_id],
+                    )
+                    .unchecked(),
+                ])
+                .await;
+            return Ok(None);
+        }
+
+        let incarnation = self.deployment_incarnation().await?;
+        let nonce = uuid::Uuid::new_v4().simple().to_string();
+        let claim_token = format_topology_claim_token(incarnation, next_claims, &nonce)?;
+        let stale_before = now.saturating_sub(lease_seconds);
+
+        let batch = self
+            .backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE topology_operations
+                        SET state = 'running',
+                            started_at = ?3,
+                            finished_at = NULL,
+                            error = NULL,
+                            resource_version = resource_version + 1
+                      WHERE operation_id = ?1
+                        AND operation_kind = ?5
+                        AND resource_version = ?2
+                        AND (state = 'pending'
+                             OR (state = 'running'
+                                 AND ((EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                WHERE c.operation_id = topology_operations.operation_id
+                                                  AND c.lease_expires_at <= ?3))
+                                      OR (NOT EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                       WHERE c.operation_id = topology_operations.operation_id)
+                                          AND started_at <= ?4))))",
+                    vals![
+                        operation_id,
+                        expected_version,
+                        now,
+                        stale_before,
+                        operation_kind
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "DELETE FROM placement_scan_claims WHERE operation_id = ?1",
+                    vals![operation_id],
+                )
+                .unchecked(),
+                Statement::new(
+                    "INSERT INTO placement_scan_claims
+                       (operation_id, claim_token, operation_resource_version,
+                        heartbeat_at, lease_expires_at)
+                     SELECT operation_id, ?3, resource_version, ?4, ?5
+                       FROM topology_operations
+                      WHERE operation_id = ?1
+                        AND resource_version = ?2
+                        AND state = 'running'",
+                    vals![
+                        operation_id,
+                        claimed_version,
+                        claim_token,
+                        now,
+                        lease_expires_at
+                    ],
+                )
+                .expecting(1),
+            ])
+            .await;
+
+        if batch.is_err() {
+            return Ok(None);
+        }
+
+        let Some(operation) = self.topology_operation(operation_id).await? else {
+            return Ok(None);
+        };
+        let claim = TopologyOperationClaim {
+            operation_id: operation_id.to_owned(),
+            claim_token,
+            claim_count: next_claims,
+            operation_resource_version: claimed_version,
+            heartbeat_at: now,
+            lease_expires_at,
+        };
+        Ok(Some((operation, claim)))
+    }
+
+    /// Reads the current owner claim record for a running `topology_operations`
+    /// row, if one is held (`CO-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn topology_operation_claim(
+        &self,
+        operation_id: &str,
+    ) -> Result<Option<TopologyOperationClaim>> {
+        let Some(row) = self
+            .backend
+            .query_opt(
+                "SELECT claim_token, operation_resource_version, heartbeat_at, lease_expires_at
+                   FROM placement_scan_claims
+                  WHERE operation_id = ?1",
+                &vals![operation_id],
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let claim_token: String = row.get(0)?;
+        let claim_count = parse_topology_claim_count(&claim_token);
+        Ok(Some(TopologyOperationClaim {
+            operation_id: operation_id.to_owned(),
+            claim_token,
+            claim_count,
+            operation_resource_version: row.get(1)?,
+            heartbeat_at: row.get(2)?,
+            lease_expires_at: row.get(3)?,
+        }))
+    }
+
+    /// Renews a live `topology_operations` owner lease under its exact
+    /// `claim_token`, `operation_resource_version`, and active deployment
+    /// incarnation (`CO-13`).
+    ///
+    /// Returns `Ok(true)` if the lease was extended, or `Ok(false)` if the
+    /// claim expired, was reclaimed by another owner, or was fenced by a
+    /// restore.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid lease duration or database failure.
+    pub async fn renew_topology_operation_claim(
+        &self,
+        operation_id: &str,
+        expected_version: i64,
+        claim_token: &str,
+        lease_seconds: i64,
+    ) -> Result<bool> {
+        if lease_seconds <= 0 {
+            bail!("topology operation renewal lease must be positive");
+        }
+        let now = unix_now();
+        let next_expiry = now
+            .checked_add(lease_seconds)
+            .context("topology operation renewal expiry overflowed")?;
+        let incarnation_str = super::claim_token_incarnation(claim_token)?.to_string();
+        let updated = self
+            .backend
+            .execute(
+                "UPDATE placement_scan_claims
+                    SET heartbeat_at = ?4, lease_expires_at = ?5
+                  WHERE operation_id = ?1
+                    AND claim_token = ?2
+                    AND operation_resource_version = ?3
+                    AND lease_expires_at > ?4
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?6",
+                &vals![
+                    operation_id,
+                    claim_token,
+                    expected_version,
+                    now,
+                    next_expiry,
+                    incarnation_str
+                ],
+            )
+            .await?;
+        Ok(updated == 1)
+    }
+
+    /// Commits a `topology_operations` state transition fenced by the caller's
+    /// active owner `claim_token` and unexpired lease (`CO-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the owner claim is missing, expired, superseded by
+    /// another worker, or if the state transition is invalid.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_topology_operation_fenced(
+        &self,
+        operation_id: &str,
+        expected_version: i64,
+        claim_token: &str,
+        state: &str,
+        progress_current: i64,
+        progress_total: Option<i64>,
+        detail_json: &str,
+        error: Option<&str>,
+        started_at: Option<i64>,
+        finished_at: Option<i64>,
+    ) -> Result<TopologyOperationRecord> {
+        if expected_version <= 0 {
+            bail!("operation resource version must be positive");
+        }
+        if !matches!(state, "running" | "succeeded" | "failed" | "cancelled") {
+            bail!("invalid topology operation state '{state}'");
+        }
+        validate_json_value(detail_json, "operation detail")?;
+        let now = unix_now();
+        let incarnation_str = super::claim_token_incarnation(claim_token)?.to_string();
+        let next_version = expected_version
+            .checked_add(1)
+            .context("topology operation resource version overflowed")?;
+        let is_terminal = matches!(state, "succeeded" | "failed" | "cancelled");
+
+        let mut statements = vec![
+            Statement::new(
+                "UPDATE topology_operations
+                    SET state = ?3, progress_current = ?4,
+                        progress_total = COALESCE(?5, progress_total),
+                        detail_json = ?6, error = ?7,
+                        started_at = ?8, finished_at = ?9,
+                        resource_version = resource_version + 1
+                  WHERE operation_id = ?1
+                    AND resource_version = ?2
+                    AND state = 'running'
+                    AND progress_current <= ?4
+                    AND (progress_total IS NULL OR CAST(?5 AS BIGINT) IS NULL OR progress_total = ?5)
+                    AND (?3 <> 'succeeded' OR COALESCE(?5, progress_total) IS NULL
+                         OR ?4 = COALESCE(?5, progress_total))
+                    AND EXISTS (
+                      SELECT 1 FROM placement_scan_claims claim
+                       WHERE claim.operation_id = ?1
+                         AND claim.claim_token = ?10
+                         AND claim.operation_resource_version = ?2
+                         AND claim.lease_expires_at > ?11
+                    )
+                    AND NOT EXISTS (
+                      SELECT 1 FROM instance_config
+                       WHERE config_key = 'restore_reconciliation_pending'
+                         AND value IN ('1', 'true', 'on')
+                    )
+                    AND COALESCE(
+                      (SELECT value FROM instance_config
+                        WHERE config_key = 'deployment_incarnation'),
+                      '0'
+                    ) = ?12",
+                vals![
+                    operation_id,
+                    expected_version,
+                    state,
+                    progress_current,
+                    progress_total,
+                    detail_json,
+                    error,
+                    started_at,
+                    finished_at,
+                    claim_token,
+                    now,
+                    incarnation_str
+                ],
+            )
+            .expecting(1),
+        ];
+        if is_terminal {
+            statements.push(
+                Statement::new(
+                    "DELETE FROM placement_scan_claims
+                      WHERE operation_id = ?1 AND claim_token = ?2",
+                    vals![operation_id, claim_token],
+                )
+                .expecting(1),
+            );
+        } else {
+            statements.push(
+                Statement::new(
+                    "UPDATE placement_scan_claims
+                        SET operation_resource_version = ?3
+                      WHERE operation_id = ?1
+                        AND claim_token = ?2
+                        AND operation_resource_version = ?4",
+                    vals![operation_id, claim_token, next_version, expected_version],
+                )
+                .expecting(1),
+            );
+        }
+        self.backend
+            .checked_batch(&statements)
+            .await
+            .context("topology operation owner claim is stale or expired")?;
         self.topology_operation(operation_id)
             .await?
             .context("updated topology operation disappeared")
@@ -947,6 +1639,75 @@ impl Database {
         gateway_generation: Option<i64>,
         expected_resource_version: Option<i64>,
     ) -> Result<StableTopologyDefaultsRecord> {
+        self.set_stable_topology_defaults_inner(
+            scope_kind,
+            org_id,
+            scope_key,
+            binding_stable_id,
+            domain_stable_id,
+            endpoint_id,
+            endpoint_generation,
+            gateway_id,
+            gateway_generation,
+            expected_resource_version,
+            None,
+        )
+        .await
+    }
+
+    /// Replaces stable topology defaults and atomically commits the reviewing
+    /// control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same errors as [`Self::set_stable_topology_defaults`], plus
+    /// control-plan commit failures.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn set_stable_topology_defaults_with_plan(
+        &self,
+        scope_kind: &str,
+        org_id: Option<i64>,
+        scope_key: &str,
+        binding_stable_id: Option<&str>,
+        domain_stable_id: Option<&str>,
+        endpoint_id: Option<&str>,
+        endpoint_generation: Option<i64>,
+        gateway_id: Option<&str>,
+        gateway_generation: Option<i64>,
+        expected_resource_version: Option<i64>,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<StableTopologyDefaultsRecord> {
+        self.set_stable_topology_defaults_inner(
+            scope_kind,
+            org_id,
+            scope_key,
+            binding_stable_id,
+            domain_stable_id,
+            endpoint_id,
+            endpoint_generation,
+            gateway_id,
+            gateway_generation,
+            expected_resource_version,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn set_stable_topology_defaults_inner(
+        &self,
+        scope_kind: &str,
+        org_id: Option<i64>,
+        scope_key: &str,
+        binding_stable_id: Option<&str>,
+        domain_stable_id: Option<&str>,
+        endpoint_id: Option<&str>,
+        endpoint_generation: Option<i64>,
+        gateway_id: Option<&str>,
+        gateway_generation: Option<i64>,
+        expected_resource_version: Option<i64>,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<StableTopologyDefaultsRecord> {
         let valid_scope_shape = match (scope_kind, org_id) {
             ("instance", None) => scope_key == "instance",
             ("organization", Some(_)) => {
@@ -1034,44 +1795,47 @@ impl Database {
             now,
             expected_resource_version
         ];
-        let affected = if expected_resource_version.is_some() {
-            self.backend
-                .execute(
-                    &format!(
-                        "UPDATE topology_defaults
-                         SET binding_id = ?4, domain_id = ?5,
-                             endpoint_id = ?6,
-                             endpoint_generation = ?7,
-                             gateway_id = ?8,
-                             gateway_generation = ?9,
-                             resource_version = resource_version + 1, updated_at = ?10
-                         WHERE scope_kind = ?1 AND {defaults_identity_guard} AND scope_key = ?3
-                           AND resource_version = ?11 AND {guard}"
-                    ),
-                    &values,
-                )
-                .await?
+        let write = if expected_resource_version.is_some() {
+            Statement::new(
+                format!(
+                    "UPDATE topology_defaults
+                     SET binding_id = ?4, domain_id = ?5,
+                         endpoint_id = ?6,
+                         endpoint_generation = ?7,
+                         gateway_id = ?8,
+                         gateway_generation = ?9,
+                         resource_version = resource_version + 1, updated_at = ?10
+                     WHERE scope_kind = ?1 AND {defaults_identity_guard} AND scope_key = ?3
+                       AND resource_version = ?11 AND {guard}"
+                ),
+                values,
+            )
+            .expecting(1)
         } else {
-            self.backend
-                .execute(
-                    &format!(
-                        "INSERT INTO topology_defaults
-                         (scope_kind, org_id, scope_key, binding_id, domain_id,
-                          endpoint_id, endpoint_generation,
-                          gateway_id, gateway_generation,
-                          resource_version, created_at, updated_at)
-                         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10
-                         WHERE {guard}"
-                    ),
-                    &values,
-                )
-                .await?
+            Statement::new(
+                format!(
+                    "INSERT INTO topology_defaults
+                     (scope_kind, org_id, scope_key, binding_id, domain_id,
+                      endpoint_id, endpoint_generation,
+                      gateway_id, gateway_generation,
+                      resource_version, created_at, updated_at)
+                     SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10
+                     WHERE {guard}"
+                ),
+                values,
+            )
+            .expecting(1)
         };
-        if affected != 1 {
-            bail!(
-                "topology defaults are missing, stale, duplicated, or reference inaccessible resources"
-            );
+        let mut statements = Vec::with_capacity(2);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
         }
+        statements.push(write);
+        self.backend.checked_batch(&statements).await.map_err(|_| {
+            anyhow::anyhow!(
+                "topology defaults are missing, stale, duplicated, or reference inaccessible resources"
+            )
+        })?;
         self.stable_topology_defaults(scope_key)
             .await?
             .context("topology defaults disappeared after write")
@@ -1293,4 +2057,21 @@ impl Database {
         }
         Ok((materialized, delivery_ids))
     }
+}
+
+fn format_topology_claim_token(incarnation: u64, claim_count: u32, nonce: &str) -> Result<String> {
+    let suffix = format!("c{claim_count}-{nonce}");
+    super::format_incarnation_claim_token(incarnation, &suffix)
+}
+
+fn parse_topology_claim_count(claim_token: &str) -> u32 {
+    if let Some((_, suffix)) = super::parse_incarnation_claim_token(claim_token)
+        && let Some(rest) = suffix.strip_prefix('c')
+        && let Some((count_str, _nonce)) = rest.split_once('-')
+        && let Ok(count) = count_str.parse::<u32>()
+        && count > 0
+    {
+        return count;
+    }
+    1
 }

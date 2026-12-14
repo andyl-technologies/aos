@@ -6,7 +6,8 @@ use anyhow::{ensure, Result};
 use aos_hub_db::direct_upload::DirectManifestPart;
 use futures_util::future::join_all;
 
-use crate::external_object::MAX_PENDING_DESTINATION_PARTS;
+/// Maximum destination parts pipelined in a single copy wave.
+pub(super) const MAX_PENDING_DESTINATION_PARTS: usize = 64;
 
 /// Copies independent original parts without canceling dispatched neighbors.
 ///

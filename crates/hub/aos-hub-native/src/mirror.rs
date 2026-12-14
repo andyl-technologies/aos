@@ -44,17 +44,16 @@
 //! `apm` work and is mirrored in full; the nix-cache files are mirrored when
 //! the upstream serves them.
 
-pub mod hybrid;
 pub mod scheduler;
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context, Result};
-use aos_registry_client::registry::verify::TagTarget;
+use anyhow::{Context, Result, bail};
+use aos_registry_format::tagobject::TagTarget;
 
 use crate::db::{Database, RegistryRecord};
-use crate::fetch::{fetch_mirror_upstream, safe_join, SurfaceFetch};
-use crate::surface::load::{load_registry_tree, ObjectReader};
+use crate::fetch::{SurfaceFetch, fetch_mirror_upstream, safe_join};
+use crate::surface::load::{ObjectReader, load_registry_tree};
 use crate::surface::object::{ObjectKind, Oid};
 use crate::surface::refs::{parse_head, parse_info_refs};
 use crate::surface::sshsig;
@@ -134,6 +133,56 @@ pub async fn sync_full_mirror(
     db: &Database,
     registry: &RegistryRecord,
 ) -> Result<MirrorSyncResult> {
+    let now = aos_hub_model::clock::now_unix_secs();
+    let lease_token = db
+        .incarnation_publish_lease_token(&format!(
+            "mirror-sync:{}:{}",
+            registry.id,
+            uuid::Uuid::new_v4().simple()
+        ))
+        .await?;
+    if let Some(holder) = db
+        .acquire_publish_lease(registry.id, &lease_token, now)
+        .await?
+    {
+        bail!("mirror publish lease is held by {holder}");
+    }
+    let result = sync_full_mirror_with_lease(db, registry, &lease_token, now).await;
+    if let Err(error) = db.release_publish_lease(registry.id, &lease_token).await {
+        tracing::warn!(
+            registry_id = registry.id,
+            lease_token = %lease_token,
+            error = %format!("{error:#}"),
+            "releasing local mirror publish lease failed"
+        );
+    }
+    result
+}
+
+/// Syncs one local full mirror while fenced by an already-acquired durable
+/// `publish_leases` lease (`PUB-X1`).
+///
+/// Heartbeats and verifies the lease before writing immutable objects, before
+/// writing mutable pointers, and before recording sync completion so a lapsed
+/// worker never overlaps a successor replica.
+///
+/// # Errors
+///
+/// Returns an error when the lease is lost or expired, the registry has no
+/// `mirror_sources` row or writable local binding, upstream verification fails,
+/// or a copy/re-index fails.
+pub async fn sync_full_mirror_with_lease(
+    db: &Database,
+    registry: &RegistryRecord,
+    lease_token: &str,
+    lease_now: i64,
+) -> Result<MirrorSyncResult> {
+    if !db
+        .renew_publish_lease(registry.id, lease_token, lease_now)
+        .await?
+    {
+        bail!("mirror publish lease is not held by this worker");
+    }
     let source = db
         .mirror_source(registry.id)
         .await?
@@ -181,8 +230,14 @@ pub async fn sync_full_mirror(
         Ok(verified) => verified,
         Err(err) => {
             let detail = format!("{err:#}");
-            db.update_mirror_sync(registry.id, now, "failed", Some(&detail), None)
-                .await?;
+            if db
+                .verify_publish_lease(registry.id, lease_token, lease_now)
+                .await
+                .unwrap_or(false)
+            {
+                db.update_mirror_sync(registry.id, now, "failed", Some(&detail), None)
+                    .await?;
+            }
             return Err(err).with_context(|| {
                 format!(
                     "verifying upstream '{}' for mirror '{}'",
@@ -195,15 +250,9 @@ pub async fn sync_full_mirror(
     // Copy immutable-first: content-addressed payloads land before any pointer
     // that references them, so a concurrent reader never sees a dangling
     // pointer. Pointers (HEAD, info/refs, channels, nix-cache-info) are written
-    // last.
+    // last after re-verifying the publish lease (`PUB-X1`).
     let mut files_copied = 0usize;
-    for path in verified.immutable.iter().chain(verified.mutable.iter()) {
-        // For the narinfo/NAR class, write the EXACT bytes that passed
-        // verification in `verify_surface` rather than re-fetching — re-fetching
-        // would reopen a verify-then-copy TOCTOU (sec H-1), since the post-copy
-        // re-index does not re-validate the narinfo/NAR surface. The git
-        // loose-object/pointer classes are re-fetched (and self-heal via the
-        // re-index).
+    for path in &verified.immutable {
         let copied = match verified.verified_bytes.get(path) {
             Some(bytes) => write_verified(&root, path, bytes).await?,
             None => copy_path(fetch.as_ref(), &root, path).await?,
@@ -211,6 +260,28 @@ pub async fn sync_full_mirror(
         if copied {
             files_copied += 1;
         }
+    }
+    if !db
+        .renew_publish_lease(registry.id, lease_token, lease_now)
+        .await?
+    {
+        bail!("mirror publish lease was lost before writing pointers");
+    }
+    for path in &verified.mutable {
+        let copied = match verified.verified_bytes.get(path) {
+            Some(bytes) => write_verified(&root, path, bytes).await?,
+            None => copy_path(fetch.as_ref(), &root, path).await?,
+        };
+        if copied {
+            files_copied += 1;
+        }
+    }
+
+    if !db
+        .renew_publish_lease(registry.id, lease_token, lease_now)
+        .await?
+    {
+        bail!("mirror publish lease was lost before indexing and completing sync");
     }
 
     // Re-index the local mirror so it serves the freshly synced state.
@@ -395,9 +466,10 @@ async fn verify_surface_inner(
     // needed. Use the release set as the bound.
     for (semver_str, _) in &releases {
         if let Ok(version) = semver::Version::parse(semver_str)
-            && frontier.as_ref().is_none_or(|f| version > *f) {
-                frontier = Some(version);
-            }
+            && frontier.as_ref().is_none_or(|f| version > *f)
+        {
+            frontier = Some(version);
+        }
     }
 
     // Per-release pack files (best effort): mirror the per-release
@@ -664,11 +736,8 @@ async fn collect_nix_cache(
                 // The NAR path is the narinfo's URL field (relative to root),
                 // constrained to the conventional `nar/` location.
                 if let Some(url) = narinfo_nar_url(narinfo) {
-                    if storage_local {
-                        let parsed = aos_nar::info::parse(narinfo)?;
-                        let proof = hybrid::nar_proof(&parsed)?;
-                        nar_proofs.insert(url.clone(), proof);
-                    } else if verify {
+                    let _ = (storage_local, &nar_proofs);
+                    if verify {
                         let nar_bytes = fetch.fetch(&url).await?.with_context(|| {
                             format!("NAR {url} named by {narinfo_path} is missing upstream")
                         })?;
@@ -780,7 +849,7 @@ async fn write_atomic(target: &std::path::Path, bytes: &[u8]) -> Result<()> {
 /// off).
 fn lenient_tag(payload: &[u8], expected_name: &str) -> Result<crate::surface::tag::SignedTag> {
     let signed = parse_signed_tag(payload)?;
-    aos_registry_client::registry::verify::verify_name_binding(&signed.tag, expected_name)?;
+    aos_registry_format::tagobject::verify_name_binding(&signed.tag, expected_name)?;
     Ok(signed)
 }
 
@@ -1169,7 +1238,7 @@ mod tests {
         // over-limit error rather than accumulating without bound. A closure
         // that fits is collected fine.
         use crate::fetch::LocalFsFetch;
-        use crate::surface::object::{encode_tree, TreeEntry};
+        use crate::surface::object::{TreeEntry, encode_tree};
 
         let upstream = tempfile::tempdir().unwrap();
         let root = upstream.path();

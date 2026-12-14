@@ -27,6 +27,27 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::PlanReplaceRouteRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
+        let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RouteMutationPlanInput>(
+                &claims,
+                "replace_route",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if existing.predecessor_route_id.as_deref() == Some(req.predecessor_route_id.as_str())
+                && existing.request.stable_id == req.stable_id
+                && existing.request.spec == req.spec
+                && parse_resource_version(&req.expected_resource_version, 0).ok()
+                    == existing.predecessor_resource_version
+            {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let predecessor = self
             .authorized_route(auth, &req.predecessor_route_id, Permission::RouteManage)
             .await?;
@@ -92,6 +113,23 @@ impl RpcService {
         mut req: pb::PlanRouteAdvertisementRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, existing)) = self
+            .try_replayed_control_plan_input::<RouteAdvertisementPlanInput>(
+                &claims,
+                "set_route_advertisement",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            let mut normalized = req.clone();
+            normalized.idempotency_key.clear();
+            if existing.request == normalized {
+                return Self::control_plan_response(plan);
+            }
+            return Err(RpcError::FailedPrecondition(
+                "plan idempotency key was already used for different input".to_string(),
+            ));
+        }
         let (surface, owner_scope_key) = self
             .managed_route_surface(auth, req.surface.clone())
             .await?;

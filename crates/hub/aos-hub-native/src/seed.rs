@@ -96,8 +96,19 @@ const DEMO_LOGICAL_RAW: &[u8] = b"AOS demo raw disk image bytes\n";
 const SEED_WHEN: i64 = 1_770_000_000;
 
 /// Produces the exact compressed raw object referenced by the seeded catalog.
+///
+/// Emits a valid RFC 8878 single-segment raw-block Zstandard frame so the
+/// production server binary needs no native C `libzstd` runtime dependency.
 fn demo_raw_delivery() -> Result<Vec<u8>> {
-    zstd::stream::encode_all(DEMO_LOGICAL_RAW, 1).context("compressing seeded raw image")
+    let len = u8::try_from(DEMO_LOGICAL_RAW.len()).context("seeded raw image exceeds 1-byte FCS")?;
+    let block_header = (u32::from(len) << 3) | 1;
+    let mut frame = Vec::with_capacity(9 + DEMO_LOGICAL_RAW.len());
+    // RFC 8878 magic number (0xFD2FB528 LE), Single_Segment_Flag=1 with 1-byte FCS.
+    frame.extend_from_slice(&[0x28, 0xb5, 0x2f, 0xfd, 0x20, len]);
+    // Final Raw_Block header (3 bytes LE): Last_Block=1, Block_Type=0, Block_Size=len.
+    frame.extend_from_slice(&block_header.to_le_bytes()[..3]);
+    frame.extend_from_slice(DEMO_LOGICAL_RAW);
+    Ok(frame)
 }
 
 /// The outcome of a [`seed_dev`] run.
@@ -200,8 +211,10 @@ pub async fn seed_dev_with_snapshots(
     let hash = crate::auth::password::hash_password(DEMO_PASSWORD)?;
     db.set_user_password(user_id, &hash).await?;
 
-    // Org + org-root project, with the demo user as Owner.
-    let org_id = db.create_org(DEMO_ORG, "Demo Org").await?;
+    // Org + founder owner membership in one atomic transaction, then org-root project.
+    let org_id = db
+        .create_org_with_owner(DEMO_ORG, "Demo Org", user_id)
+        .await?;
     db.create_project(org_id, "", "Demo Org root").await?;
     let principal = Principal::user(user_id);
     let org_scope = db
@@ -209,13 +222,6 @@ pub async fn seed_dev_with_snapshots(
         .await?
         .context("seed organization disappeared")?
         .stable_id;
-    db.grant_membership(
-        principal.kind.as_str(),
-        principal.id,
-        Scope::parse(&org_scope).as_str(),
-        Role::Owner.as_str(),
-    )
-    .await?;
 
     // Development storage uses the deployment-owned default local binding.
     // Seeding must not redefine that binding to point at a seed-only root;

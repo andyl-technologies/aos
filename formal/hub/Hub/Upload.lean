@@ -25,16 +25,6 @@ import Hub.Upload.Token
 import Hub.Upload.TokenInvariant
 import Hub.Upload.TokenLiveness
 import Hub.Upload.TokenRefusal
-import Hub.Upload.Whole
-import Hub.Upload.WholeBook
-import Hub.Upload.WholeDesk
-import Hub.Upload.WholeInvariant
-import Hub.Upload.WholeLiveness
-import Hub.Upload.WholeNative
-import Hub.Upload.WholeRefine
-import Hub.Upload.WholeRestore
-import Hub.Upload.WholeSafety
-import Hub.Upload.WholeTokens
 
 /-!
 # Direct uploads
@@ -99,26 +89,6 @@ capability can write a final key.
   book.
 * `Hub.Upload.Native`, `Hub.Upload.Runtimes`: the hybrid and the standalone
   native runtime as one protocol.
-
-## The whole protocol
-
-* `Hub.Upload.Whole`: one protocol for everything above: any number of
-  sessions on any final keys, each key's guard as `Hub.Effect` has it, each
-  session's staging upload and journal, tokens, the slot pool, backups, and
-  database restores.
-* `Hub.Upload.WholeBook`, `Hub.Upload.WholeDesk`, `Hub.Upload.WholeTokens`:
-  each session's book read from the guard, what every guard keeps true, and
-  who may write a key.
-* `Hub.Upload.WholeInvariant`: the invariant, which every step keeps, a
-  restore included.
-* `Hub.Upload.WholeSafety`, `Hub.Upload.WholeLiveness`: the headlines over
-  the whole protocol, the counterexamples to its two weaker rules, and the
-  run by which every session ends from every reachable state.
-* `Hub.Upload.WholeRefine`, `Hub.Upload.WholeRestore`: how the smaller
-  models relate to the whole: which it refines, and why the others are not
-  projections.
-* `Hub.Upload.WholeNative`: the standalone native runtime of the whole
-  protocol.
 
 ## What today's code does
 

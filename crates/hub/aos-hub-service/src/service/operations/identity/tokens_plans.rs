@@ -19,14 +19,6 @@ impl RpcService {
         let (kind, principal_ref) = req.owner.split_once(':').ok_or_else(|| {
             RpcError::invalid("owner must be 'user:<email>' or 'service_account:<org>/<name>'")
         })?;
-        let owner_id = self
-            .resolve_existing_principal_id(kind, principal_ref)
-            .await?;
-        let owner = match kind {
-            "user" => aos_hub_model::domain::Principal::user(owner_id),
-            "service_account" => aos_hub_model::domain::Principal::service_account(owner_id),
-            other => return Err(RpcError::invalid(format!("unknown owner kind '{other}'"))),
-        };
         let mut perms = Vec::new();
         for verb in &req.permissions {
             let perm = Permission::parse(verb)
@@ -38,16 +30,51 @@ impl RpcService {
                 "at least one token permission is required",
             ));
         }
-        let grants = self
-            .authorize_access_token_issue(&claims, owner, &scope, &perms)
-            .await?;
-        self.require_token_quota_available(owner, &scope).await?;
         let mut permissions = perms
             .iter()
             .map(|permission| permission.as_str().to_string())
             .collect::<Vec<_>>();
         permissions.sort();
         permissions.dedup();
+        let effective_ttl = if req.ttl_secs == 0 {
+            ACCESS_TOKEN_DEFAULT_TTL_SECS
+        } else {
+            req.ttl_secs
+        };
+        let comment = (!req.comment.trim().is_empty()).then(|| req.comment.trim().to_string());
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<AccessTokenIssuePlanInput>(
+                &claims,
+                "issue_access_token",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.owner_kind != kind
+                || stored.owner_ref != principal_ref
+                || stored.scope != scope.as_str()
+                || stored.permissions != permissions
+                || stored.ttl_secs != effective_ttl
+                || stored.comment != comment
+            {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
+        let owner_id = self
+            .resolve_existing_principal_id(kind, principal_ref)
+            .await?;
+        let owner = match kind {
+            "user" => aos_hub_model::domain::Principal::user(owner_id),
+            "service_account" => aos_hub_model::domain::Principal::service_account(owner_id),
+            other => return Err(RpcError::invalid(format!("unknown owner kind '{other}'"))),
+        };
+        let grants = self
+            .authorize_access_token_issue(&claims, owner, &scope, &perms)
+            .await?;
+        self.require_token_quota_available(owner, &scope).await?;
         let canonical_grants = grants
             .iter()
             .map(|(scope, role)| (scope.as_str(), role.as_str()))
@@ -68,12 +95,8 @@ impl RpcService {
             owner_id,
             scope: scope.as_str().to_string(),
             permissions,
-            ttl_secs: if req.ttl_secs == 0 {
-                ACCESS_TOKEN_DEFAULT_TTL_SECS
-            } else {
-                req.ttl_secs
-            },
-            comment: (!req.comment.trim().is_empty()).then(|| req.comment.trim().to_string()),
+            ttl_secs: effective_ttl,
+            comment,
         };
         let confirmation_hash = hex::encode(Sha256::digest(
             serde_json::to_vec(&input).map_err(RpcError::internal)?,
@@ -101,6 +124,21 @@ impl RpcService {
         req: pb::PlanRetireAccessTokenRequest,
     ) -> Result<pb::TopologyPlanResponse, RpcError> {
         let claims = self.require_claims(auth)?;
+        if let Some((plan, stored)) = self
+            .try_replayed_control_plan_input::<AccessTokenRetirementPlanInput>(
+                &claims,
+                "retire_access_token",
+                &req.idempotency_key,
+            )
+            .await?
+        {
+            if stored.token_id != req.token_id || req.expected_resource_version != "active" {
+                return Err(RpcError::FailedPrecondition(
+                    "plan idempotency key was already used for different input".into(),
+                ));
+            }
+            return Self::control_plan_response(plan);
+        }
         let (token_scope, current) = self
             .db
             .token_scope_and_lifecycle(&req.token_id)

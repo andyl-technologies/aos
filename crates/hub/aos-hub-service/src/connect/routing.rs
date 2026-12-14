@@ -68,6 +68,8 @@ pub struct VerifiedAccess {
 /// Capability selected by the shared path classifier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryAudience {
+    /// OCI Distribution API protocol (`v2` and `v2/...`).
+    Oci,
     /// Registry Git protocol, immutable releases, and signed image objects.
     Git,
     /// Nix binary-cache protocol.
@@ -415,6 +417,7 @@ pub(super) fn delivery_audience(
         }
     };
     match aos_hub_model::delivery::classify_capability(surface_kind, path) {
+        aos_hub_model::delivery::DeliveryCapability::Oci => DeliveryAudience::Oci,
         aos_hub_model::delivery::DeliveryCapability::Git => DeliveryAudience::Git,
         aos_hub_model::delivery::DeliveryCapability::NixCache => DeliveryAudience::NixCache,
         aos_hub_model::delivery::DeliveryCapability::Web => DeliveryAudience::Web,
@@ -833,7 +836,8 @@ pub async fn rewrite_for_route(
             Err(StatusCode::MISDIRECTED_REQUEST.into_response())
         };
     };
-    if surface_path == "v2" || surface_path.starts_with("v2/") {
+    let audience = delivery_audience(route.surface, surface_path);
+    if audience == DeliveryAudience::Oci {
         let head = *request.method() == Method::HEAD;
         if !route.serves_oci {
             return Err(crate::oci::distribution_error_response(
@@ -984,8 +988,8 @@ pub async fn rewrite_for_route(
         )
             .into_response());
     }
-    let audience = delivery_audience(route.surface, surface_path);
     let serves = match audience {
+        DeliveryAudience::Oci => route.serves_oci,
         DeliveryAudience::Git => route.serves_git,
         DeliveryAudience::NixCache => route.serves_cache,
         DeliveryAudience::Web => route.serves_web,

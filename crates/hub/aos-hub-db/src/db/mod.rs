@@ -456,8 +456,30 @@ mod external_copy;
 mod mirror_imports;
 mod mirror_publication;
 mod native_direct_upload;
+mod publication_restore;
+pub(crate) use publication_restore::write_authority_fenced_generation_config_key;
+pub use publication_restore::{
+    PUBLICATION_INCARNATION_CONFIG_PREFIX, RegistryPostRestoreEvidence, RegistryPostRestoreReport,
+    WRITE_AUTHORITY_FENCED_GENERATION_CONFIG_PREFIX, format_incarnation_publish_lease_token,
+};
 mod publish_lease;
+pub use publish_lease::DEFAULT_ABANDONED_PUBLICATION_TTL_SECS;
 mod registry_accounting;
+mod restore_fencing;
+pub use restore_fencing::{
+    DEPLOYMENT_INCARNATION_CONFIG_KEY, PostRestoreReconciliationEvidence,
+    PostRestoreReconciliationReport, RESTORE_RECONCILIATION_PENDING_CONFIG_KEY,
+    RESTORE_REVOCATION_FLOOR_AT_CONFIG_KEY, RESTORE_REVOCATION_HORIZON_AT_CONFIG_KEY,
+    RESTORE_REVOCATION_SYNC_PENDING_CONFIG_KEY, RestoreFencingOptions, RestoreFencingReport,
+    RestoreRevocationLog, RestoreRevocationState, claim_token_incarnation,
+    format_incarnation_claim_token, parse_incarnation_claim_token,
+};
+mod sealing_rotation;
+pub use sealing_rotation::{
+    BACKUP_RETENTION_CATALOGUE_CONFIG_KEY, BackupRetentionCatalogue,
+    DEFAULT_BACKUP_RETENTION_HORIZON_SECS, ReplicaKeyringAck, RetainedBackupArchive,
+    SEALING_KEY_ROTATION_STATE_CONFIG_KEY, SealingKeyRotationPhase, SealingKeyRotationRecord,
+};
 mod session_identity;
 mod storage_authority;
 
@@ -560,6 +582,16 @@ pub fn portable_relational_id(incarnation: uuid::Uuid) -> i64 {
 /// Version 28 appends retained inline Visibility pointer originals.
 /// Version 29 appends normalized package assessment inventories, scans, heads,
 /// alerts, schedules, and dispositions.
+/// Version 30 appends passkey `owner_incarnation` and soft-delete counter
+/// retention columns on `webauthn_credentials`, plus terminal `expired_at` on
+/// `topology_plans`.
+/// Version 31 appends durable cache GC deletion leases, receipt settlement
+/// deadlines, per-location quota charges, leak ledger rows, and cache multipart
+/// upload lifecycle rows.
+/// Version 32 appends direct-upload promotion tracking (`promotion_state`,
+/// `promotion_deadline`) and durable reaper claim leases (`reaper_owner`,
+/// `reaper_lease_expires_at`) on `direct_upload_sessions` and
+/// `native_direct_uploads`.
 pub const MIGRATIONS: &[&str] = &[
     include_str!("schema.sql"),
     include_str!("002-r2-gc-incarnation.sql"),
@@ -590,6 +622,9 @@ pub const MIGRATIONS: &[&str] = &[
     include_str!("migration-0019-oci-deletion-evidence-fields.sql"),
     include_str!("migration-0020-direct-inline-objects.sql"),
     include_str!("migration-0020-package-assessment.sql"),
+    include_str!("migration-0021-iam-passkey-incarnation.sql"),
+    include_str!("migration-0022-cache-gc-leases-leaks-multipart.sql"),
+    include_str!("migration-0023-direct-upload-reaper-leases-promoting.sql"),
 ];
 
 /// Immutable lineage prefix shared across all canonical serving schema versions.
@@ -608,7 +643,7 @@ pub const MIN_SERVING_SCHEMA_VERSION: usize = 1;
 ///
 /// Historical development ledgers are incompatible even when their integer
 /// version happens to match a production migration.
-pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/29";
+pub const SCHEMA_IDENTITY: &str = "aos-hub/canonical-serving/32";
 
 /// Returns every migration's individual SQL statements, in order.
 ///
@@ -782,6 +817,28 @@ pub fn surface_write_authority_mutation_failure(
 /// The bound matches the Worker surface-list page so one provider page maps to
 /// one database round trip without allowing an unbounded transaction.
 pub const MAX_PLACEMENT_SCAN_PRESENCE_BATCH: usize = 256;
+
+/// Maximum age (seconds, 7 days) of another active placement's `observed_at`
+/// verification timestamp that may justify deleting a placement holding a live
+/// object (`RUN-17`). Presence rows older than this window are treated as stale
+/// and cannot prove redundancy.
+pub const MAX_COPY_VERIFICATION_AGE_SECS: i64 = 7 * 24 * 60 * 60;
+
+/// Live object on a draining placement that currently lacks a fresh verified
+/// `present` copy on any active sibling placement (`RUN-9`, `RUN-17`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreplicatedPlacementObject {
+    /// Catalog `surface_objects.id`.
+    pub surface_object_id: i64,
+    /// Relative object key within the owning surface.
+    pub object_key: String,
+    /// Expected content SHA-256 hex digest, when catalogued.
+    pub content_hash: Option<String>,
+    /// Expected byte size, when catalogued.
+    pub size: Option<i64>,
+    /// Catalog `surface_objects.resource_version` to record on copy presence.
+    pub catalog_object_resource_version: i64,
+}
 
 // Durable Object SQLite accepts at most 100 bound parameters per statement.
 // The placement occupies one slot in each bulk delete.
@@ -1067,7 +1124,7 @@ const POPULATION_COLUMNS: &str = "id, cache_id, registry_id, trigger_kind, requi
 const PLAN_COLUMNS: &str = "plan_id, plan_kind, actor_kind, actor_id, actor_label,
     scope, input_versions_json, effects_json, warnings_json, confirmation_hash,
     request_idempotency_key, request_digest, apply_idempotency_key, apply_result_json,
-    created_at, expires_at, applied_at, actor_incarnation";
+    created_at, expires_at, applied_at, actor_incarnation, expired_at";
 const OPERATION_COLUMNS: &str = "operation_id, operation_kind, authorization_scope_key,
     control_permission, primary_target_kind, primary_target_stable_id,
     primary_target_generation_key, primary_target_configuration_digest,
@@ -1237,6 +1294,7 @@ fn row_to_topology_plan(row: &Row) -> Result<TopologyPlanRecord> {
         expires_at: row.get(15)?,
         applied_at: row.get(16)?,
         actor_incarnation: row.get(17)?,
+        expired_at: row.get(18)?,
     })
 }
 
@@ -1354,6 +1412,7 @@ fn row_to_webauthn_credential(row: &Row) -> Result<WebauthnCredentialRecord> {
         label: row.get(6)?,
         created_at: row.get(7)?,
         last_used_at: row.get(8)?,
+        owner_incarnation: row.get(9)?,
     })
 }
 
@@ -1424,7 +1483,7 @@ fn row_to_binding_read_summary(row: &Row) -> Result<BindingReadSummary> {
 /// `"{org}/{project_path}/{name}"`, collapsing to `"{org}/{name}"` when
 /// `project_path` is empty. The `project_path` is normalized of leading
 /// and trailing slashes so `"infra/"` and `"/infra"` build identically.
-fn canonical_slug(org_slug: &str, project_path: &str, name: &str) -> String {
+pub fn canonical_slug(org_slug: &str, project_path: &str, name: &str) -> String {
     let project_path = project_path.trim_matches('/');
     if project_path.is_empty() {
         format!("{org_slug}/{name}")
@@ -2160,7 +2219,10 @@ pub fn snapshot_schema_identity(generation: usize) -> Result<&'static str> {
         25 => Ok("aos-hub/canonical-serving/25"),
         27 => Ok("aos-hub/canonical-serving/27"),
         28 => Ok("aos-hub/canonical-serving/28"),
-        29 => Ok(SCHEMA_IDENTITY),
+        29 => Ok("aos-hub/canonical-serving/29"),
+        30 => Ok("aos-hub/canonical-serving/30"),
+        31 => Ok("aos-hub/canonical-serving/31"),
+        32 => Ok(SCHEMA_IDENTITY),
         _ => anyhow::bail!("unsupported snapshot schema generation"),
     }
 }

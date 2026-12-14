@@ -380,6 +380,194 @@ impl Database {
         }
     }
 
+    /// Computes the resulting [`InstanceSettings`] produced by applying
+    /// `writes` to the current persisted `instance_config` key/value table
+    /// without mutating storage.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on database failure.
+    pub async fn preview_instance_settings(
+        &self,
+        writes: &[(String, Option<String>)],
+    ) -> Result<InstanceSettings> {
+        let rows = self
+            .backend
+            .query("SELECT config_key, value FROM instance_config", &[])
+            .await
+            .context("loading instance_config")?;
+        let mut values: std::collections::HashMap<String, String> =
+            std::collections::HashMap::with_capacity(rows.len() + writes.len());
+        for row in rows {
+            values.insert(row.get(0)?, row.get(1)?);
+        }
+        for (key, value) in writes {
+            match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(v) => {
+                    values.insert(key.clone(), v.to_string());
+                }
+                None => {
+                    values.remove(key);
+                }
+            }
+        }
+        let get = |key: &str| values.get(key).cloned();
+        Ok(InstanceSettings {
+            site_title: get("site_title"),
+            tagline: get("tagline"),
+            announcement: get("announcement"),
+            tos_url: get("tos_url"),
+            privacy_url: get("privacy_url"),
+            support_url: get("support_url"),
+            signup_policy: SignupPolicy::parse(
+                get("signup_policy").as_deref().unwrap_or("invite_only"),
+            ),
+            signup_domains: get("signup_domains")
+                .map(|v| {
+                    v.split(|c: char| c == ',' || c.is_whitespace())
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.to_lowercase())
+                        .collect()
+                })
+                .unwrap_or_default(),
+            password_login: get("password_login")
+                .is_none_or(|v| v != "off" && v != "false" && v != "0"),
+            caches_public: get("caches_public")
+                .is_some_and(|v| v == "on" || v == "true" || v == "1"),
+            session_lifetime_secs: get("session_lifetime_secs").and_then(|v| v.parse().ok()),
+            default_crawl_policy: get("default_crawl_policy")
+                .unwrap_or_else(|| "allow_all".to_string()),
+            max_upload_bytes: get("max_upload_bytes").and_then(|v| v.parse().ok()),
+        })
+    }
+
+    /// Atomically applies one reviewed instance-settings plan, writes its
+    /// `audit_log` row, and commits the `topology_plans` row in one checked SQL
+    /// batch (`CTL-2`, `CTL-5`, `CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the plan commit predicates fail or on database error.
+    pub async fn apply_instance_settings_plan(
+        &self,
+        writes: &[(String, Option<String>)],
+        audit: &NewAuditLogEntry<'_>,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        let mut statements = Vec::with_capacity(writes.len() + 2);
+        statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        for (key, value) in writes {
+            match value.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(v) => {
+                    statements.push(
+                        Statement::new(
+                            "INSERT INTO instance_config (config_key, value)
+                             VALUES (?1, ?2)
+                             ON CONFLICT(config_key) DO UPDATE SET
+                               value = excluded.value",
+                            vals![key, v],
+                        )
+                        .unchecked(),
+                    );
+                }
+                None => {
+                    statements.push(
+                        Statement::new(
+                            "DELETE FROM instance_config WHERE config_key = ?1",
+                            vals![key],
+                        )
+                        .unchecked(),
+                    );
+                }
+            }
+        }
+        statements.push(Self::audit_log_statement(audit));
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Marks a change-set applied and appends its `audit_log` entry atomically
+    /// in one checked SQL batch (`CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the change-set is not in `draft` status or on
+    /// database failure.
+    pub async fn mark_changeset_applied_with_audit(
+        &self,
+        change_id: &str,
+        audit: &NewAuditLogEntry<'_>,
+    ) -> Result<()> {
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "UPDATE change_requests SET status = 'applied', applied_at = ?2
+                      WHERE change_id = ?1 AND status = 'draft'",
+                    vals![change_id, audit.created_at],
+                )
+                .expecting(1),
+                Self::audit_log_statement(audit),
+            ])
+            .await
+    }
+
+    /// Creates a draft change-set, stages one revision, and appends its
+    /// preparation `audit_log` row atomically in one checked SQL batch
+    /// (`CTL-13`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid/inactive scope or database failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn open_and_stage_changeset_with_audit(
+        &self,
+        change_id: &str,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        scope: &str,
+        summary: Option<&str>,
+        object_type: &str,
+        object_id: &str,
+        op: &str,
+        old_json: Option<&str>,
+        new_json: Option<&str>,
+        audit: &NewAuditLogEntry<'_>,
+    ) -> Result<()> {
+        if !aos_hub_model::domain::Scope::is_canonical(scope) {
+            bail!("configuration change-set scope is not canonical");
+        }
+        self.backend
+            .checked_batch(&[
+                Statement::new(
+                    "INSERT INTO change_requests
+                     (change_id, actor_kind, actor_id, actor_label, scope, status,
+                      summary, created_at, applied_at, reverted_by_change_id)
+                     SELECT ?1, ?2, ?3, ?4, a.scope_key, 'draft', ?6, ?7, NULL, NULL
+                       FROM authorization_scopes a LEFT JOIN orgs o ON o.id = a.org_id
+                      WHERE a.scope_key = ?5 AND (a.org_id IS NULL OR o.deleted_at IS NULL)",
+                    vals![
+                        change_id,
+                        actor_kind,
+                        actor_id,
+                        actor_label,
+                        scope,
+                        summary,
+                        audit.created_at,
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO change_request_revisions
+                     (change_id, object_type, object_id, op, old_json, new_json, seq)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)",
+                    vals![change_id, object_type, object_id, op, old_json, new_json],
+                )
+                .expecting(1),
+                Self::audit_log_statement(audit),
+            ])
+            .await
+    }
+
     // -- configuration change-sets ------------------------------------------
 
     /// Create a change-set in `draft` status; returns nothing (the caller

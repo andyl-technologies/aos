@@ -214,6 +214,146 @@ impl Database {
         Ok(id)
     }
 
+    /// Atomically creates a caller-allocated webhook under the per-org
+    /// cardinality guard, records its change-request, audit log, and outbox
+    /// event, and commits its `topology_plans` row in one checked SQL batch
+    /// (`CTL-2`, `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if validation fails, the org webhook cap is reached,
+    /// the plan commit predicates fail, or on database error.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_create_webhook_plan(
+        &self,
+        id: i64,
+        org_id: i64,
+        org_scope: &str,
+        url: &str,
+        secret_version_ref: &str,
+        credential_fingerprint: &str,
+        events: &[String],
+        created_at: i64,
+        plan_id: &str,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        aos_hub_model::url_guard::is_safe_remote_url(url)
+            .with_context(|| format!("rejecting unsafe webhook url '{url}'"))?;
+        aos_hub_model::secret_version::validate_secret_version_ref(secret_version_ref)
+            .context("invalid webhook secret_version_ref")?;
+        anyhow::ensure!(
+            credential_fingerprint.len() == 64
+                && credential_fingerprint
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "webhook credential_fingerprint must be a 64-character SHA-256 hex digest"
+        );
+        let stable_id = format!("webhook:{id}");
+        let event_id = uuid::Uuid::new_v4().simple().to_string();
+        let new_json = serde_json::to_string(&serde_json::json!({
+            "id": id,
+            "url": url,
+            "events": events,
+            "secretVersionRef": secret_version_ref,
+            "credentialFingerprint": credential_fingerprint,
+            "active": true,
+            "resourceVersion": 1,
+        }))?;
+        let payload_json = serde_json::to_string(&serde_json::json!({
+            "changeId": plan_id,
+            "webhookId": id,
+            "resourceVersion": 1,
+        }))?;
+        self.backend
+            .checked_batch(&[
+                Self::atomic_commit_topology_plan_statement(commit)?,
+                Statement::new(
+                    "UPDATE orgs SET updated_at = updated_at
+                      WHERE id = ?1 AND deleted_at IS NULL",
+                    vals![org_id],
+                )
+                .expecting(1),
+                Statement::new(
+                    format!(
+                        "INSERT INTO webhooks
+                         (id, org_id, url, secret_version_ref, credential_fingerprint,
+                          events, active, created_at, updated_at, creation_plan_id)
+                         SELECT ?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?7, ?8
+                          WHERE (SELECT COUNT(*) FROM webhooks WHERE org_id = ?2) < {}",
+                        MAX_WEBHOOKS_PER_ORG
+                    ),
+                    vals![
+                        id,
+                        org_id,
+                        url,
+                        secret_version_ref,
+                        credential_fingerprint,
+                        serde_json::to_string(events)?,
+                        created_at,
+                        plan_id
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO change_requests
+                     (change_id, actor_kind, actor_id, actor_label, scope, status,
+                      summary, created_at, applied_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'applied', ?6, ?7, ?7)",
+                    vals![
+                        plan_id,
+                        actor_kind,
+                        actor_id,
+                        sanitize_log_text(actor_label),
+                        org_scope,
+                        format!("create webhook subscription {id}"),
+                        created_at
+                    ],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO change_request_revisions
+                     (change_id, object_type, object_id, op, old_json, new_json, seq)
+                     VALUES (?1, 'webhook', ?2, 'create', NULL, ?3, 0)",
+                    vals![plan_id, stable_id, new_json],
+                )
+                .expecting(1),
+                Statement::new(
+                    "INSERT INTO audit_log
+                     (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                      action, scope, detail, created_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 'webhook.created', ?6, ?7, ?8)",
+                    vals![
+                        event_id,
+                        plan_id,
+                        actor_kind,
+                        actor_id,
+                        sanitize_log_text(actor_label),
+                        org_scope,
+                        payload_json,
+                        created_at
+                    ],
+                )
+                .expecting(1),
+                Self::topology_event_statement(&NewTopologyEvent {
+                    event_id: &event_id,
+                    event_name: "webhook.created",
+                    owner_scope_key: org_scope,
+                    resource_kind: "webhook",
+                    resource_stable_id: &stable_id,
+                    resource_generation_key: 1,
+                    actor_kind,
+                    actor_id,
+                    actor_label,
+                    payload_json: &payload_json,
+                    occurred_at: created_at,
+                }),
+            ])
+            .await
+    }
+
     /// Load one webhook by id, regardless of org.
     ///
     /// # Errors
@@ -281,13 +421,71 @@ impl Database {
         actor_id: Option<i64>,
         actor_label: &str,
     ) -> Result<bool> {
+        self.delete_webhook_at_version_inner(
+            id,
+            expected_version,
+            change_id,
+            owner_scope_key,
+            actor_kind,
+            actor_id,
+            actor_label,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically deletes one webhook under an exact resource version and
+    /// commits its `topology_plans` row in one checked SQL batch (`CTL-2`,
+    /// `CTL-5`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error on plan commit predicate failure, serialization error,
+    /// or checked transaction failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn delete_webhook_at_version_with_plan(
+        &self,
+        id: i64,
+        expected_version: i64,
+        change_id: &str,
+        owner_scope_key: &str,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        commit: &AtomicPlanCommit<'_>,
+    ) -> Result<bool> {
+        self.delete_webhook_at_version_inner(
+            id,
+            expected_version,
+            change_id,
+            owner_scope_key,
+            actor_kind,
+            actor_id,
+            actor_label,
+            Some(commit),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn delete_webhook_at_version_inner(
+        &self,
+        id: i64,
+        expected_version: i64,
+        change_id: &str,
+        owner_scope_key: &str,
+        actor_kind: &str,
+        actor_id: Option<i64>,
+        actor_label: &str,
+        commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<bool> {
         let Some(webhook) = self.webhook(id).await? else {
             return Ok(false);
         };
         if webhook.resource_version != expected_version {
             return Ok(false);
         }
-        let now = unix_now();
+        let now = commit.map_or_else(unix_now, |c| c.applied_at);
         let stable_id = format!("webhook:{id}");
         let event_id = uuid::Uuid::new_v4().simple().to_string();
         let old_json = serde_json::to_string(&serde_json::json!({
@@ -304,68 +502,71 @@ impl Database {
             "webhookId": id,
             "resourceVersion": expected_version,
         }))?;
-        self.backend
-            .checked_batch(&[
-                Statement::new(
-                    "INSERT INTO change_requests
-                     (change_id, actor_kind, actor_id, actor_label, scope, status,
-                      summary, created_at, applied_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'applied', ?6, ?7, ?7)",
-                    vals![
-                        change_id,
-                        actor_kind,
-                        actor_id,
-                        sanitize_log_text(actor_label),
-                        owner_scope_key,
-                        format!("delete webhook subscription {id}"),
-                        now
-                    ],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO change_request_revisions
-                     (change_id, object_type, object_id, op, old_json, new_json, seq)
-                     VALUES (?1, 'webhook', ?2, 'delete', ?3, NULL, 0)",
-                    vals![change_id, stable_id, old_json],
-                )
-                .expecting(1),
-                Statement::new(
-                    "INSERT INTO audit_log
-                     (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
-                      action, scope, detail, created_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, 'webhook.deleted', ?6, ?7, ?8)",
-                    vals![
-                        event_id,
-                        change_id,
-                        actor_kind,
-                        actor_id,
-                        sanitize_log_text(actor_label),
-                        owner_scope_key,
-                        payload_json,
-                        now
-                    ],
-                )
-                .expecting(1),
-                Self::topology_event_statement(&NewTopologyEvent {
-                    event_id: &event_id,
-                    event_name: "webhook.deleted",
-                    owner_scope_key,
-                    resource_kind: "webhook",
-                    resource_stable_id: &stable_id,
-                    resource_generation_key: expected_version,
+        let mut statements = Vec::with_capacity(6);
+        if let Some(commit) = commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
+            Statement::new(
+                "INSERT INTO change_requests
+                 (change_id, actor_kind, actor_id, actor_label, scope, status,
+                  summary, created_at, applied_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'applied', ?6, ?7, ?7)",
+                vals![
+                    change_id,
                     actor_kind,
                     actor_id,
-                    actor_label,
-                    payload_json: &payload_json,
-                    occurred_at: now,
-                }),
-                Statement::new(
-                    "DELETE FROM webhooks WHERE id = ?1 AND resource_version = ?2",
-                    vals![id, expected_version],
-                )
-                .expecting(1),
-            ])
-            .await?;
+                    sanitize_log_text(actor_label),
+                    owner_scope_key,
+                    format!("delete webhook subscription {id}"),
+                    now
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO change_request_revisions
+                 (change_id, object_type, object_id, op, old_json, new_json, seq)
+                 VALUES (?1, 'webhook', ?2, 'delete', ?3, NULL, 0)",
+                vals![change_id, stable_id, old_json],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO audit_log
+                 (outbox_event_id, change_id, actor_kind, actor_id, actor_label,
+                  action, scope, detail, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, 'webhook.deleted', ?6, ?7, ?8)",
+                vals![
+                    event_id,
+                    change_id,
+                    actor_kind,
+                    actor_id,
+                    sanitize_log_text(actor_label),
+                    owner_scope_key,
+                    payload_json,
+                    now
+                ],
+            )
+            .expecting(1),
+            Self::topology_event_statement(&NewTopologyEvent {
+                event_id: &event_id,
+                event_name: "webhook.deleted",
+                owner_scope_key,
+                resource_kind: "webhook",
+                resource_stable_id: &stable_id,
+                resource_generation_key: expected_version,
+                actor_kind,
+                actor_id,
+                actor_label,
+                payload_json: &payload_json,
+                occurred_at: now,
+            }),
+            Statement::new(
+                "DELETE FROM webhooks WHERE id = ?1 AND resource_version = ?2",
+                vals![id, expected_version],
+            )
+            .expecting(1),
+        ]);
+        self.backend.checked_batch(&statements).await?;
         Ok(true)
     }
 

@@ -222,16 +222,23 @@ impl Database {
         if limit == 0 {
             return Ok(Vec::new());
         }
+        let now = unix_now();
         self.backend
             .query(
                 &format!(
                     "SELECT {OPERATION_COLUMNS} FROM topology_operations o
                      WHERE o.operation_kind = 'domain_probe'
                        AND (o.state = 'pending'
-                         OR (o.state = 'running' AND o.started_at <= ?1))
-                     ORDER BY o.created_at, o.operation_id LIMIT ?2"
+                         OR (o.state = 'running'
+                             AND ((EXISTS (SELECT 1 FROM placement_scan_claims c
+                                            WHERE c.operation_id = o.operation_id
+                                              AND c.lease_expires_at <= ?2))
+                                  OR (NOT EXISTS (SELECT 1 FROM placement_scan_claims c
+                                                   WHERE c.operation_id = o.operation_id)
+                                      AND o.started_at <= ?1))))
+                     ORDER BY o.created_at, o.operation_id LIMIT ?3"
                 ),
-                &vals![stale_before, i64::try_from(limit)?],
+                &vals![stale_before, now, i64::try_from(limit)?],
             )
             .await?
             .iter()
@@ -239,16 +246,17 @@ impl Database {
             .collect()
     }
 
-    /// Claims a pending or stale-running domain probe under operation CAS.
+    /// Claims a pending or stale-running domain probe with a durable owner
+    /// lease and claim-limit enforcement (`CO-13`, `CO-15`).
     ///
-    /// A running claim becomes stealable after `lease_seconds`, allowing a
-    /// request terminated during external I/O to be retried without leaving the
-    /// operation permanently stuck. A fresh running claim is left untouched.
+    /// A running claim becomes stealable after `lease_seconds` unless renewed
+    /// via [`Database::renew_topology_operation_claim`]. A fresh running claim
+    /// is left untouched.
     ///
     /// # Errors
     ///
-    /// Returns an error for an invalid lease, database failure, or malformed
-    /// operation state.
+    /// Returns an error for an invalid lease, post-restore quarantine, database
+    /// failure, or malformed operation state.
     pub async fn claim_domain_probe_operation(
         &self,
         operation_id: &str,
@@ -258,22 +266,15 @@ impl Database {
         if lease_seconds <= 0 {
             bail!("domain probe claim lease must be positive");
         }
-        let now = unix_now();
-        let changed = self
-            .backend
-            .execute(
-                "UPDATE topology_operations SET state = 'running', started_at = ?3,
-               finished_at = NULL, error = NULL, resource_version = resource_version + 1
-             WHERE operation_id = ?1 AND operation_kind = 'domain_probe'
-               AND resource_version = ?2
-               AND (state = 'pending' OR (state = 'running' AND started_at <= ?4))",
-                &vals![operation_id, expected_version, now, now - lease_seconds],
+        Ok(self
+            .claim_topology_operation_with_owner(
+                operation_id,
+                "domain_probe",
+                expected_version,
+                lease_seconds,
             )
-            .await?;
-        if changed == 0 {
-            return Ok(None);
-        }
-        self.topology_operation(operation_id).await
+            .await?
+            .map(|(operation, _claim)| operation))
     }
 
     /// Seeds a domain claim with a fresh DNS-TXT challenge for a test fixture.
@@ -464,17 +465,10 @@ impl Database {
         baseline_resource_version: Option<i64>,
         baseline_incarnation_id: Option<&str>,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
-        validate_key_bytes(apply_idempotency_key, "apply idempotency key", 128)?;
-        validate_key_bytes(audit_event_id, "audit event id", 64)?;
-        validate_json_value(result_json, "apply result")?;
         let mutation = match baseline_resource_version {
             Some(version) => Statement::new(
                 "UPDATE org_domains SET txt_challenge = ?3, verified_at = NULL,
@@ -488,7 +482,7 @@ impl Database {
                     record.org_id,
                     record.txt_challenge,
                     record.incarnation_id,
-                    plan_id,
+                    commit.plan_id,
                     version,
                     baseline_incarnation_id
                 ],
@@ -504,7 +498,7 @@ impl Database {
                     record.org_id,
                     record.txt_challenge,
                     record.incarnation_id,
-                    plan_id
+                    commit.plan_id
                 ],
             )
             .expecting(1),
@@ -514,11 +508,7 @@ impl Database {
             "domain.claim",
             &record.domain,
             scope,
-            plan_id,
-            apply_idempotency_key,
-            result_json,
-            actor_kind,
-            actor_id,
+            commit,
             actor_label,
             audit_event_id,
         )
@@ -537,11 +527,7 @@ impl Database {
         incarnation_id: &str,
         verified_at: i64,
         scope: &str,
-        plan_id: &str,
-        apply_idempotency_key: &str,
-        result_json: &str,
-        actor_kind: &str,
-        actor_id: Option<i64>,
+        commit: &AtomicPlanCommit<'_>,
         actor_label: &str,
         audit_event_id: &str,
     ) -> Result<()> {
@@ -558,7 +544,7 @@ impl Database {
                 record.org_id,
                 record.txt_challenge,
                 incarnation_id,
-                plan_id,
+                commit.plan_id,
                 verified_at,
                 record.resource_version,
                 record.incarnation_id
@@ -570,11 +556,7 @@ impl Database {
             "domain.verify",
             &record.domain,
             scope,
-            plan_id,
-            apply_idempotency_key,
-            result_json,
-            actor_kind,
-            actor_id,
+            commit,
             actor_label,
             audit_event_id,
         )

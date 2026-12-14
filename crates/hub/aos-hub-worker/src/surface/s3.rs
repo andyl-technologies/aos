@@ -6,18 +6,21 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use worker::Env;
 
+#[cfg(feature = "worker-only")]
 use aos_hub_db::db::{BindingWriteRevisionRecord, Database, SurfacePlacementRecord};
 use aos_hub_db::hybrid_ingress::HybridDeliveryTarget;
 use aos_hub_db::storage_work::StorageCredentialSelector;
-use aos_hub_service::fetch::{
-    OriginFetch, StreamedRead, SurfaceDeliveryHead, SurfaceFetch, SurfaceListPage,
-};
+#[cfg(feature = "worker-only")]
+use aos_hub_service::fetch::OriginFetch;
+use aos_hub_service::fetch::{StreamedRead, SurfaceDeliveryHead, SurfaceFetch, SurfaceListPage};
 use aos_hub_service::s3surface::{Method as S3Method, S3Surface};
+#[cfg(feature = "worker-only")]
 use aos_hub_service::storage_credential::StorageCredentialResolver;
 use aos_hub_service::surface_write::SurfaceWrite;
 
 use crate::consoleports::WorkerEgressClient;
 
+#[cfg(feature = "worker-only")]
 pub(super) async fn placement_s3_surface(
     db: &Database,
     credentials: &dyn StorageCredentialResolver,
@@ -79,6 +82,7 @@ pub(super) async fn placement_s3_surface(
 }
 
 /// Resolves physical conditional-delete access without consulting write authority.
+#[cfg(feature = "worker-only")]
 pub(super) async fn placement_s3_delete_surface(
     db: &Database,
     credentials: &dyn StorageCredentialResolver,
@@ -524,10 +528,12 @@ impl SurfaceFetch for S3SurfaceFetch {
 /// origin's `Content-Range`/`Content-Length` response headers. The body is the
 /// `worker::Response` `ByteStream`, `SendWrapper`-wrapped into the axum body
 /// exactly like the R2 read path, so a large NAR never buffers in the isolate.
+#[cfg(feature = "worker-only")]
 pub struct WorkerOriginFetch {
     pub(super) egress: Arc<WorkerEgressClient>,
 }
 
+#[cfg(feature = "worker-only")]
 impl WorkerOriginFetch {
     /// Creates an origin reader over the fixed authenticated gateway.
     #[must_use]
@@ -536,6 +542,7 @@ impl WorkerOriginFetch {
     }
 }
 
+#[cfg(feature = "worker-only")]
 #[async_trait(?Send)]
 impl OriginFetch for WorkerOriginFetch {
     async fn get_stream(
@@ -652,6 +659,60 @@ impl SurfaceWrite for S3Write {
             anyhow::bail!("s3 PUT {}: status {status}", self.surface.describe());
         }
         Ok(())
+    }
+
+    fn supports_conditional_write(&self) -> bool {
+        self.egress.supports_if_none_match()
+    }
+
+    async fn write_conditional(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        precondition: &aos_hub_service::surface_write::ConditionalWritePrecondition,
+    ) -> Result<aos_hub_service::surface_write::ConditionalWriteOutcome> {
+        use aos_hub_service::surface_write::{
+            ConditionalWriteOutcome, ConditionalWritePrecondition,
+        };
+        let now = aos_hub_model::clock::now_unix_secs();
+        let url = self.surface.object_url(S3Method::Put, path, now)?;
+        let response = match precondition {
+            ConditionalWritePrecondition::IfAbsent => self
+                .egress
+                .send_conditional_put(&url, bytes.to_vec(), "application/octet-stream", "*")
+                .await
+                .map_err(|err| {
+                    anyhow::anyhow!("s3 conditional PUT {}: {err}", self.surface.describe())
+                })?,
+            ConditionalWritePrecondition::IfMatch(etag) => {
+                let normalized = aos_hub_model::delivery_http::strong_if_match_etag(etag)?;
+                self.egress
+                    .send(
+                        &url,
+                        "PUT",
+                        Some(bytes.to_vec()),
+                        None,
+                        None,
+                        Some(&normalized),
+                        None,
+                    )
+                    .await
+                    .map_err(|err| {
+                        anyhow::anyhow!("s3 conditional PUT {}: {err}", self.surface.describe())
+                    })?
+            }
+        };
+        let status = response.status_code();
+        if (200..300).contains(&status) {
+            return Ok(ConditionalWriteOutcome::Written);
+        }
+        if status == 412 || status == 409 {
+            return Ok(ConditionalWriteOutcome::PreconditionFailed);
+        }
+        anyhow::bail!(
+            "s3 conditional PUT {}: status {status}",
+            self.surface.describe()
+        );
     }
 
     async fn delete(&self, path: &str) -> Result<()> {

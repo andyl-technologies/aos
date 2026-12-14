@@ -39,7 +39,6 @@ use aos_hub_db::storage_work::StorageCapabilities;
 use aos_hub_db::storage_work::StorageCredentialMaterial;
 use aos_hub_db::storage_work::StorageCredentialSelector;
 use aos_hub_db::storage_work::StorageGitObjectProjection;
-#[cfg(test)]
 use aos_hub_db::storage_work::StorageOciChunkSource;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
@@ -74,35 +73,14 @@ use sha2::Digest as _;
 use tokio::sync::{Mutex, Semaphore};
 use zeroize::Zeroizing;
 
-mod authority;
 mod binding_cohorts;
 mod binding_custody;
-
-pub use authority::{StorageAuthorityControlSynchronization, StorageAuthorityIssuerTarget};
 mod control;
-mod external_delete;
-mod external_oci;
-pub use external_oci::ExternalOciRuntime;
-mod execute_observation;
-mod external_control;
-mod external_copy;
-mod external_observation;
 mod fetch;
 mod frozen;
 mod frozen_head;
 #[cfg(test)]
 mod live_metadata_batch_fixture;
-#[cfg(test)]
-mod mirror_candidate;
-mod mirror_external;
-mod mirror_guard;
-mod mirror_inspection;
-mod mirror_membership;
-mod oci_cleanup;
-mod oci_document_effect;
-mod oci_projection;
-#[cfg(test)]
-mod outbound_window_tests;
 mod protected_inspection;
 mod read_retry;
 #[cfg(test)]
@@ -114,11 +92,166 @@ mod tree_projection;
 
 // Limit each index walk's simultaneous cross-cloud inspection requests.
 const MAX_PARALLEL_GIT_INSPECTION_BATCHES: usize = 8;
-// Indexing, inventory, and replication can run together while uploads use the
-// same Worker. Keep their combined request pressure below the executor's
-// capacity, including time spent reading each response.
-const MAX_IN_FLIGHT_STORAGE_PLANS: usize = 4;
+// Background indexing, inventory, cleanup, and mirror passes share a bounded
+// controller pool so they never starve interactive user traffic.
+const MAX_BACKGROUND_IN_FLIGHT_STORAGE_PLANS: usize = 4;
+// Interactive reads, uploads, and OCI range operations run on a dedicated
+// higher-concurrency semaphore.
+const MAX_INTERACTIVE_IN_FLIGHT_STORAGE_PLANS: usize = 16;
+const DEFAULT_STORAGE_WORK_TIMEOUT_SECS: u64 = 60;
+const MIN_STORAGE_WORK_TIMEOUT_SECS: u64 = 5;
+const MAX_STORAGE_WORK_TIMEOUT_SECS: u64 = 600;
+const DEFAULT_STORAGE_WORK_LONG_TIMEOUT_SECS: u64 = 10 * 60;
+const MIN_STORAGE_WORK_LONG_TIMEOUT_SECS: u64 = 60;
+const MAX_STORAGE_WORK_LONG_TIMEOUT_SECS: u64 = 30 * 60;
 const MAX_READ_WORK_ATTEMPTS: usize = 3;
+
+/// Result of probing the paired hybrid Worker's capabilities and console bundle.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConsoleReadiness {
+    /// Worker capabilities and console asset bundle version match Native.
+    Ready,
+    /// Worker capabilities match this deployment, but its console asset bundle
+    /// differs from Native (expected briefly during rolling deploys).
+    AssetVersionSkew {
+        /// Console asset version compiled into this Native binary.
+        expected: &'static str,
+        /// Console asset version reported by the Worker, if any.
+        actual: Option<String>,
+    },
+}
+
+/// Configurable concurrency and HTTP timeout policy for [`RemoteStorageWorkClient`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageWorkClientConfig {
+    /// Maximum simultaneous interactive storage-work requests.
+    pub interactive_concurrency: usize,
+    /// Maximum simultaneous background/controller storage-work requests.
+    pub background_concurrency: usize,
+    /// Base HTTP timeout for standard storage-work requests.
+    pub request_timeout: Duration,
+    /// Extended HTTP timeout for large `InspectSha256`, `ComposeOciBlob`, and
+    /// mirror/pack verification operations.
+    pub long_request_timeout: Duration,
+}
+
+impl Default for StorageWorkClientConfig {
+    fn default() -> Self {
+        Self {
+            interactive_concurrency: MAX_INTERACTIVE_IN_FLIGHT_STORAGE_PLANS,
+            background_concurrency: MAX_BACKGROUND_IN_FLIGHT_STORAGE_PLANS,
+            request_timeout: Duration::from_secs(DEFAULT_STORAGE_WORK_TIMEOUT_SECS),
+            long_request_timeout: Duration::from_secs(DEFAULT_STORAGE_WORK_LONG_TIMEOUT_SECS),
+        }
+    }
+}
+
+impl StorageWorkClientConfig {
+    /// Reads client timeouts and concurrency limits from process environment variables.
+    ///
+    /// Supported variables:
+    /// - `HUB_STORAGE_WORK_TIMEOUT_SECS` (default `60`, range `5..=600`)
+    /// - `HUB_STORAGE_WORK_LONG_TIMEOUT_SECS` (default `600`, range `60..=1800`)
+    /// - `HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY` (default `16`, range `1..=128`)
+    /// - `HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY` (default `4`, range `1..=64`)
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if any configured variable cannot be parsed or is outside its valid range.
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    pub(crate) fn from_lookup<F>(lookup: F) -> Result<Self>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let mut config = Self::default();
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_TIMEOUT_SECS")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let secs = raw
+                .trim()
+                .parse::<u64>()
+                .context("HUB_STORAGE_WORK_TIMEOUT_SECS must be an integer")?;
+            anyhow::ensure!(
+                (MIN_STORAGE_WORK_TIMEOUT_SECS..=MAX_STORAGE_WORK_TIMEOUT_SECS).contains(&secs),
+                "HUB_STORAGE_WORK_TIMEOUT_SECS must be between {MIN_STORAGE_WORK_TIMEOUT_SECS} and {MAX_STORAGE_WORK_TIMEOUT_SECS}"
+            );
+            config.request_timeout = Duration::from_secs(secs);
+        }
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_LONG_TIMEOUT_SECS")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let secs = raw
+                .trim()
+                .parse::<u64>()
+                .context("HUB_STORAGE_WORK_LONG_TIMEOUT_SECS must be an integer")?;
+            anyhow::ensure!(
+                (MIN_STORAGE_WORK_LONG_TIMEOUT_SECS..=MAX_STORAGE_WORK_LONG_TIMEOUT_SECS)
+                    .contains(&secs),
+                "HUB_STORAGE_WORK_LONG_TIMEOUT_SECS must be between {MIN_STORAGE_WORK_LONG_TIMEOUT_SECS} and {MAX_STORAGE_WORK_LONG_TIMEOUT_SECS}"
+            );
+            config.long_request_timeout = Duration::from_secs(secs);
+        }
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let count = raw
+                .trim()
+                .parse::<usize>()
+                .context("HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY must be an integer")?;
+            anyhow::ensure!(
+                (1..=128).contains(&count),
+                "HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY must be between 1 and 128"
+            );
+            config.interactive_concurrency = count;
+        }
+        if let Some(raw) = lookup("HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY")
+            .filter(|value| !value.trim().is_empty())
+        {
+            let count = raw
+                .trim()
+                .parse::<usize>()
+                .context("HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY must be an integer")?;
+            anyhow::ensure!(
+                (1..=64).contains(&count),
+                "HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY must be between 1 and 64"
+            );
+            config.background_concurrency = count;
+        }
+        if config.long_request_timeout < config.request_timeout {
+            config.long_request_timeout = config.request_timeout;
+        }
+        Ok(config)
+    }
+}
+
+pub(crate) fn is_background_storage_operation(operation: &StorageWorkOperation) -> bool {
+    long_running_storage_operation(operation)
+        || matches!(
+            operation,
+            StorageWorkOperation::ListPage { .. }
+                | StorageWorkOperation::InspectMirrorMembership { .. }
+                | StorageWorkOperation::InspectMirrorTreeInventory { .. }
+                | StorageWorkOperation::InspectMirrorLiveMetadata { .. }
+                | StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
+                | StorageWorkOperation::MirrorTransfer { .. }
+                | StorageWorkOperation::MirrorTransferBatch { .. }
+                | StorageWorkOperation::DeleteIfMatches { .. }
+                | StorageWorkOperation::DeleteOciStaging { .. }
+                | StorageWorkOperation::DeleteProbe { .. }
+                | StorageWorkOperation::InspectGitObject { .. }
+                | StorageWorkOperation::InspectGitObjects { .. }
+                | StorageWorkOperation::FilterGitTreeEntries { .. }
+                | StorageWorkOperation::InspectMetadata { .. }
+                | StorageWorkOperation::InspectMetadataObjects { .. }
+                | StorageWorkOperation::InspectDocumentation { .. }
+                | StorageWorkOperation::InspectDocumentationContent { .. }
+                | StorageWorkOperation::VerifyPreparedGitIndex { .. }
+                | StorageWorkOperation::PutPreparedControl { .. }
+        )
+}
 
 fn retryable_read_operation(operation: &StorageWorkOperation) -> bool {
     if let StorageWorkOperation::MirrorTransferBatch { items } = operation {
@@ -180,33 +313,43 @@ pub struct RemoteStorageWorkClient {
     frozen_cleanup_endpoint: String,
     deployment_id: String,
     key: StorageWorkKey,
-    mirror_profiles: Option<crate::direct_upload::authority::NativeDirectUploadAcceptances>,
-    mirror_guard_key: Option<StorageWorkKey>,
-    #[cfg(test)]
-    controlled_managed_cleanup: Option<oci_cleanup::ControlledCleanup>,
-    external_oci: Option<Arc<ExternalOciRuntime>>,
-    oci_sdk_emulation: Option<crate::oci_sdk_emulation::NativeOciSdkEmulation>,
-    #[cfg(test)]
-    controlled_mirror: Option<mirror_candidate::ControlledMirrorAuthority>,
-    #[cfg(test)]
-    controlled_external_mirror: Option<mirror_external::controlled::FunctionalAuthority>,
     http: reqwest::Client,
     semantic_observation_http: reqwest::Client,
+    long_request_timeout: Duration,
+    /// Bounded semaphore for background controller work (inventory, GC, mirrors).
     in_flight: Semaphore,
+    /// Dedicated higher-concurrency semaphore for interactive user-facing work.
+    interactive_in_flight: Semaphore,
     binding_publication_gate: Mutex<()>,
     binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts,
     published_bindings: RwLock<BTreeMap<i64, StorageBindingSnapshot>>,
-    authority_issuer: Option<StorageAuthorityIssuerTarget>,
-    issuer_clock_floor: std::sync::atomic::AtomicI64,
 }
 
 impl RemoteStorageWorkClient {
-    /// Creates a client for one explicit HTTPS Worker authority.
+    /// Creates a client for one explicit HTTPS Worker authority using
+    /// [`StorageWorkClientConfig::from_env`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an invalid URL, weak key, invalid timeout/concurrency
+    /// environment variables, or HTTP client setup.
+    pub fn new(worker_origin: &str, deployment_id: String, key: &[u8]) -> Result<Self> {
+        let config = StorageWorkClientConfig::from_env()?;
+        Self::new_with_config(worker_origin, deployment_id, key, config)
+    }
+
+    /// Creates a client for one explicit HTTPS Worker authority with explicit
+    /// timeout and concurrency limits.
     ///
     /// # Errors
     ///
     /// Returns an error for an invalid URL, weak key, or HTTP client setup.
-    pub fn new(worker_origin: &str, deployment_id: String, key: &[u8]) -> Result<Self> {
+    pub fn new_with_config(
+        worker_origin: &str,
+        deployment_id: String,
+        key: &[u8],
+        config: StorageWorkClientConfig,
+    ) -> Result<Self> {
         let origin = url::Url::parse(worker_origin).context("parsing storage Worker origin")?;
         anyhow::ensure!(
             origin.scheme() == "https"
@@ -244,7 +387,7 @@ impl RemoteStorageWorkClient {
                 // Retire idle connections before workerd's five-second server
                 // timeout, even when a busy executor delays reading its close.
                 .with_pool_idle_timeout(Some(Duration::from_secs(3)))
-                .with_timeout(Some(Duration::from_secs(30))),
+                .with_timeout(Some(config.request_timeout)),
         )
         .context("building storage Worker client")?;
         Ok(Self {
@@ -254,129 +397,42 @@ impl RemoteStorageWorkClient {
             frozen_cleanup_endpoint,
             deployment_id,
             key: StorageWorkKey::new(key)?,
-            mirror_profiles: None,
-            mirror_guard_key: None,
-            #[cfg(test)]
-            controlled_managed_cleanup: None,
-            external_oci: None,
-            oci_sdk_emulation: None,
-            #[cfg(test)]
-            controlled_mirror: None,
-            #[cfg(test)]
-            controlled_external_mirror: None,
             http,
-            semantic_observation_http: external_observation::http_client()?,
-            in_flight: Semaphore::new(MAX_IN_FLIGHT_STORAGE_PLANS),
+            semantic_observation_http: single_attempt_http_client(config.request_timeout)?,
+            long_request_timeout: config.long_request_timeout,
+            in_flight: Semaphore::new(config.background_concurrency.max(1)),
+            interactive_in_flight: Semaphore::new(config.interactive_concurrency.max(1)),
             binding_publication_gate: Mutex::new(()),
             binding_custody_cohorts: binding_cohorts::BindingCustodyCohorts::default(),
             published_bindings: RwLock::new(BTreeMap::new()),
-            authority_issuer: None,
-            issuer_clock_floor: std::sync::atomic::AtomicI64::new(0),
         })
     }
 
-    /// Attaches a live authority issuer target so authority synchronization
-    /// enforces the ordered Ledger -> Issuer -> SQL acknowledgement pipeline.
-    #[must_use]
-    pub fn with_authority_issuer(mut self, issuer: StorageAuthorityIssuerTarget) -> Self {
-        self.authority_issuer = Some(issuer);
-        self
+    /// Registers a previous storage-work key for overlap-window verification
+    /// and role-separation checks during zero-downtime key rotation.
+    ///
+    /// Outbound plans are always signed with the active key.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the previous key is shorter than 32 bytes.
+    pub fn with_previous_key(mut self, previous: &[u8]) -> Result<Self> {
+        self.key = self.key.with_previous(previous)?;
+        Ok(self)
+    }
+
+    fn semaphore_for_operation(&self, operation: &StorageWorkOperation) -> &Semaphore {
+        if is_background_storage_operation(operation) {
+            &self.in_flight
+        } else {
+            &self.interactive_in_flight
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn with_controlled_http(mut self, http: reqwest::Client) -> Self {
         self.http = http;
         self
-    }
-
-    /// Installs independently verified prerequisite provider/runtime profiles.
-    ///
-    /// Mirror producer acceptance is checked separately for each workflow;
-    /// direct acceptance alone never grants mirror effect authority.
-    pub fn with_mirror_profiles(
-        mut self,
-        profiles: crate::direct_upload::authority::NativeDirectUploadAcceptances,
-    ) -> Self {
-        self.mirror_profiles = Some(profiles);
-        self
-    }
-
-    /// Installs explicit independently reviewed emulator-only OCI SDK permission.
-    ///
-    /// This option creates no Direct profiles, mirror or presigning eligibility.
-    ///
-    /// # Errors
-    /// Rejects weak/reused guard material or a conflicting already installed role.
-    pub fn with_oci_sdk_emulation(
-        mut self,
-        acceptance: crate::oci_sdk_emulation::NativeOciSdkEmulation,
-        key: &[u8],
-    ) -> Result<Self> {
-        let guard = StorageWorkKey::new(key)?;
-        let challenge = b"aos.hub.oci-sdk-guard-role-consistency.v1";
-        if let Some(existing) = &self.mirror_guard_key {
-            anyhow::ensure!(
-                existing
-                    .verify_body(&guard.sign_body(challenge)?, challenge)
-                    .is_ok(),
-                "OCI SDK guard differs from already installed role"
-            );
-        }
-        self = self.with_mirror_guard_key(key)?;
-        self.oci_sdk_emulation = Some(acceptance);
-        Ok(self)
-    }
-
-    /// Installs the independent metadata readback role for mirror final guards.
-    ///
-    /// # Errors
-    /// Returns an error for a weak key or reuse of the producer work key.
-    pub fn with_mirror_guard_key(mut self, key: &[u8]) -> Result<Self> {
-        let guard = StorageWorkKey::new(key)?;
-        let separation = b"aos.hub.mirror-guard-role-separation.v1";
-        anyhow::ensure!(
-            self.key
-                .verify_body(&guard.sign_body(separation)?, separation)
-                .is_err(),
-            "mirror guard role must differ from producer work authority"
-        );
-        self.mirror_guard_key = Some(guard);
-        Ok(self)
-    }
-
-    /// Resolves the exact current managed prerequisite profile commitment.
-    ///
-    /// # Errors
-    /// Returns an error for missing, expired or ambiguous managed acceptance.
-    pub(crate) fn mirror_managed_profile_digest(&self) -> Result<String> {
-        #[cfg(test)]
-        if let Some(candidate) = &self.controlled_mirror {
-            return Ok(candidate.profile_digest.clone());
-        }
-
-        let profiles = self
-            .mirror_profiles
-            .as_ref()
-            .context("mirror requires independently accepted managed provider/runtime evidence")?
-            .profiles(
-                &self.deployment_id,
-                &self.executor_origin()?,
-                u64::try_from(aos_hub_model::clock::now_unix_secs())?,
-            )?;
-        let managed = profiles
-            .iter()
-            .filter(|profile| {
-                matches!(
-                    profile,
-                    aos_hub_db::direct_upload::DirectProtectedProfile::Managed { .. }
-                )
-            })
-            .collect::<Vec<_>>();
-        anyhow::ensure!(
-            managed.len() == 1,
-            "mirror requires exactly one accepted managed profile"
-        );
-        managed[0].digest()
     }
 
     /// Confirms that the paired Worker has the expected deployment and R2 contract.
@@ -389,6 +445,28 @@ impl RemoteStorageWorkClient {
         self.capabilities().await.map(|_| ())
     }
 
+    /// Probes storage capabilities and compares the Worker's console bundle
+    /// version against this Native binary.
+    ///
+    /// Unlike [`Self::check_console_ready`], a console asset version mismatch
+    /// returns `Ok(ConsoleReadiness::AssetVersionSkew { .. })` so rolling
+    /// deploys can log a clear warning while waiting for the paired Worker to
+    /// converge. Storage contract or deployment-identity mismatches still fail
+    /// closed with `Err`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Worker is unreachable, unauthenticated, or
+    /// fails deployment/protocol capability validation.
+    pub async fn probe_console_readiness(&self) -> Result<ConsoleReadiness> {
+        let capabilities = self.capabilities().await?;
+        evaluate_console_readiness(
+            &self.deployment_id,
+            aos_hub_service::web::assets::asset_version(),
+            &capabilities,
+        )
+    }
+
     /// Confirms storage readiness and the console bundle used by Native pages.
     ///
     /// Hybrid serving requires this probe because the Worker serves console
@@ -399,17 +477,16 @@ impl RemoteStorageWorkClient {
     /// Returns an error for a failed storage probe or a missing or different
     /// Worker console bundle identity.
     pub async fn check_console_ready(&self) -> Result<()> {
-        let capabilities = self.capabilities().await?;
-        validate_console_asset_version(&capabilities)
+        match self.probe_console_readiness().await? {
+            ConsoleReadiness::Ready => Ok(()),
+            ConsoleReadiness::AssetVersionSkew { .. } => {
+                bail!("hybrid Worker console bundle is missing or differs from the Native bundle")
+            }
+        }
     }
 
     async fn capabilities(&self) -> Result<StorageCapabilities> {
         let signature = self.key.sign_body(STORAGE_CAPABILITIES_CHALLENGE)?;
-        let mut outbound = crate::outbound_inventory::Observation::start(
-            crate::outbound_inventory::Owner::Capabilities,
-            crate::outbound_inventory::Image::Nonsecret(STORAGE_CAPABILITIES_CHALLENGE),
-            None,
-        );
         let response = self
             .http
             .post(&self.capabilities_endpoint)
@@ -418,13 +495,12 @@ impl RemoteStorageWorkClient {
             .send()
             .await
             .context("probing the hybrid storage Worker")?;
-        outbound.response(response.status().as_u16());
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK,
             "hybrid storage Worker returned HTTP {} during readiness probe",
             response.status()
         );
-        let body = read_inventory_response(response, 4096, &mut outbound).await?;
+        let body = read_bounded_response(response, 4096).await?;
         let capabilities: StorageCapabilities =
             serde_json::from_slice(&body).context("decoding storage Worker capabilities")?;
         validate_capabilities(&self.deployment_id, &capabilities)?;
@@ -737,11 +813,6 @@ impl RemoteStorageWorkClient {
             "binding control body exceeds its limit"
         );
         let signature = self.key.sign_body(body.as_slice())?;
-        let mut outbound = crate::outbound_inventory::Observation::start(
-            crate::outbound_inventory::Owner::BindingControl,
-            crate::outbound_inventory::Image::SecretLength(body.len()),
-            None,
-        );
         let response = self
             .http
             .post(&self.binding_control_endpoint)
@@ -751,13 +822,12 @@ impl RemoteStorageWorkClient {
             .send()
             .await
             .context("sending binding control to storage Worker")?;
-        outbound.response(response.status().as_u16());
         anyhow::ensure!(
             response.status() == reqwest::StatusCode::OK,
             "storage Worker rejected binding control with HTTP {}",
             response.status()
         );
-        let response_body = read_inventory_response(response, 4096, &mut outbound).await?;
+        let response_body = read_bounded_response(response, 4096).await?;
         let acknowledgement: StorageBindingAcknowledgement =
             serde_json::from_slice(&response_body).context("decoding binding acknowledgement")?;
         anyhow::ensure!(
@@ -846,10 +916,8 @@ impl RemoteStorageWorkClient {
         } else {
             Vec::new()
         };
-        let resolved_operation_id = operation_id.or_else(|| match &operation {
-            StorageWorkOperation::DeleteIfMatches { claim_id, .. } => Some(claim_id.clone()),
-            _ => None,
-        });
+        let resolved_operation_id =
+            operation_id.or_else(|| operation.deterministic_operation_id(placement.id, binding.id));
         let plan = StorageWorkPlan {
             version: 1,
             plan_id: uuid::Uuid::new_v4().simple().to_string(),
@@ -889,17 +957,7 @@ impl RemoteStorageWorkClient {
     /// Returns an error for a stale plan, Worker failure, oversized response,
     /// malformed result, or mismatched placement and object identity.
     pub async fn execute(&self, plan: &StorageWorkPlan) -> Result<StorageWorkResult> {
-        self.execute_observed(plan).await.map(|(result, _)| result)
-    }
-
-    async fn execute_observed(
-        &self,
-        plan: &StorageWorkPlan,
-    ) -> Result<(
-        StorageWorkResult,
-        Option<execute_observation::CheckedObservation>,
-    )> {
-        self.execute_observed_with_control(plan, None).await
+        self.execute_with_control(plan, None).await
     }
 
     /// Executes exact prepared registry control bytes bound by a signed plan.
@@ -911,21 +969,16 @@ impl RemoteStorageWorkClient {
         plan: &StorageWorkPlan,
         control: &[u8],
     ) -> Result<StorageWorkResult> {
-        self.execute_observed_with_control(plan, Some(control))
-            .await
-            .map(|(result, _)| result)
+        self.execute_with_control(plan, Some(control)).await
     }
 
-    async fn execute_observed_with_control(
+    async fn execute_with_control(
         &self,
         plan: &StorageWorkPlan,
         control: Option<&[u8]>,
-    ) -> Result<(
-        StorageWorkResult,
-        Option<execute_observation::CheckedObservation>,
-    )> {
+    ) -> Result<StorageWorkResult> {
         let _permit = self
-            .in_flight
+            .semaphore_for_operation(&plan.operation)
             .acquire()
             .await
             .context("hybrid storage work executor closed")?;
@@ -957,44 +1010,7 @@ impl RemoteStorageWorkClient {
             }
         };
         let endpoint = self.endpoint.clone();
-        #[cfg(test)]
-        let (signature, endpoint) = match &self.controlled_mirror {
-            Some(candidate) => {
-                if matches!(
-                    &plan.operation,
-                    StorageWorkOperation::InspectMirrorMembership { .. }
-                ) {
-                    let signature =
-                        aos_hub_db::mirror_candidate::query::sign(&candidate.key, plan)?;
-                    let origin = self.executor_origin()?;
-                    (
-                        signature,
-                        format!(
-                            "{origin}{}",
-                            aos_hub_db::mirror_candidate::query::MIRROR_CANDIDATE_QUERY_PATH
-                        ),
-                    )
-                } else {
-                    let signature = aos_hub_db::mirror_candidate::sign_mirror_candidate_plan(
-                        &candidate.key,
-                        plan,
-                    )?;
-                    let origin = self.executor_origin()?;
-                    (
-                        signature,
-                        format!(
-                            "{origin}{}",
-                            aos_hub_db::mirror_candidate::MIRROR_CANDIDATE_PATH
-                        ),
-                    )
-                }
-            }
-            None => (signature, endpoint.clone()),
-        };
-
         let request_bytes = body.len();
-        #[cfg(test)]
-        let candidate_request_hash = hex::encode(sha2::Sha256::digest(&body));
         let started = Instant::now();
         let mut exchange = telemetry::ExchangeTelemetry::new(plan);
 
@@ -1006,7 +1022,7 @@ impl RemoteStorageWorkClient {
         };
         let mut attempt = 0;
         let mut last_read_failure: Option<anyhow::Error> = None;
-        let (response, mut observed_attempt, mut outbound) = loop {
+        let response = loop {
             attempt += 1;
             let now = aos_hub_model::clock::now_unix_secs();
             if let Err(error) = plan.validate(&self.deployment_id, now) {
@@ -1021,13 +1037,6 @@ impl RemoteStorageWorkClient {
                 }
                 return Err(error.into());
             }
-            let mut observed_attempt = execute_observation::AttemptObservation::new(
-                plan,
-                exchange.transport_call_id(),
-                attempt,
-                &body,
-                &endpoint,
-            );
             let mut request = self
                 .http
                 .post(&endpoint)
@@ -1035,7 +1044,7 @@ impl RemoteStorageWorkClient {
                 .header(STORAGE_WORK_SIGNATURE_HEADER, signature.clone())
                 .header(
                     telemetry::STORAGE_CALL_ID_HEADER,
-                    observed_attempt.call_id(),
+                    exchange.transport_call_id(),
                 )
                 .body(body.clone());
             if matches!(
@@ -1044,19 +1053,12 @@ impl RemoteStorageWorkClient {
                     | StorageWorkOperation::InspectMirrorTreeInventory { .. }
             ) || long_running_storage_operation(&plan.operation)
             {
-                request = request.timeout(Duration::from_secs(10 * 60));
+                request = request.timeout(self.long_request_timeout);
             }
             exchange.offer_plan(request_bytes);
-            observed_attempt.offer(request_bytes);
-            let mut outbound = crate::outbound_inventory::Observation::start(
-                crate::outbound_inventory::Owner::Execute,
-                crate::outbound_inventory::Image::Nonsecret(&body),
-                Some(observed_attempt.call_id()),
-            );
             let response = match request.send().await {
                 Ok(response) => response,
                 Err(error) if attempt < max_attempts => {
-                    observed_attempt.finish("transport_retry");
                     tracing::warn!(
                         plan_id = %plan.plan_id,
                         operation = plan.operation.kind(),
@@ -1072,7 +1074,6 @@ impl RemoteStorageWorkClient {
                 }
                 Err(error) => {
                     exchange.finish("transport_failed");
-                    observed_attempt.finish("transport_failed");
                     tracing::warn!(
                         plan_id = %plan.plan_id,
                         operation = plan.operation.kind(),
@@ -1085,10 +1086,7 @@ impl RemoteStorageWorkClient {
                     return Err(error).context("sending storage work plan");
                 }
             };
-            observed_attempt.response(response.status().as_u16());
-            outbound.response(response.status().as_u16());
             if attempt < max_attempts && retryable_worker_status(response.status()) {
-                observed_attempt.finish("http_status_retry");
                 exchange.discard_status_response();
                 tracing::warn!(
                     plan_id = %plan.plan_id,
@@ -1104,7 +1102,7 @@ impl RemoteStorageWorkClient {
                 tokio::time::sleep(Duration::from_millis(100 * attempt as u64)).await;
                 continue;
             }
-            break (response, observed_attempt, outbound);
+            break response;
         };
         let status = response.status();
         if status != reqwest::StatusCode::OK {
@@ -1121,69 +1119,37 @@ impl RemoteStorageWorkClient {
         if status == reqwest::StatusCode::PAYLOAD_TOO_LARGE {
             exchange.discard_status_response();
             exchange.finish("response_too_large");
-            observed_attempt.finish("response_too_large");
             return Err(StorageWorkResultTooLarge.into());
         }
         if status != reqwest::StatusCode::OK {
             exchange.discard_status_response();
             exchange.finish("http_rejected");
-            observed_attempt.finish("http_rejected");
             bail!("storage Worker returned HTTP {status}");
         }
-        #[cfg(test)]
-        let candidate_buffer_header = self
-            .controlled_mirror
-            .as_ref()
-            .and_then(|candidate| candidate.buffer_capture.as_ref())
-            .map(|_| mirror_candidate::buffer_capture::response_header(response.headers()));
         let body = read_observed_response_chunks(
             response,
             plan.operation.maximum_result_bytes(),
             |chunk| {
                 exchange.observe_body(chunk.len());
-                observed_attempt.exposed(chunk);
-                outbound.exposed(chunk);
             },
         )
         .await
         .inspect_err(|_| {
             exchange.finish("response_read_failed");
-            observed_attempt.finish("response_read_failed");
         })?;
-        observed_attempt.eof();
-        outbound.eof();
         let response_bytes = body.len();
         let result: StorageWorkResult = serde_json::from_slice(&body)
             .context("decoding storage work result")
             .inspect_err(|_| {
                 exchange.finish("malformed_result");
-                observed_attempt.finish("malformed_result");
             })?;
         validate_result(plan, &result).inspect_err(|_| {
             exchange.finish("invalid_result");
-            observed_attempt.finish("invalid_result");
         })?;
         validate_result_acceptance_at(plan, &result, aos_hub_model::clock::now_unix_secs())
             .inspect_err(|_| {
                 exchange.finish("expired_result");
-                observed_attempt.finish("expired_result");
             })?;
-        #[cfg(test)]
-        if let (Some(capture), Some(header)) = (
-            self.controlled_mirror
-                .as_ref()
-                .and_then(|candidate| candidate.buffer_capture.as_ref()),
-            candidate_buffer_header,
-        ) {
-            capture.observe(
-                plan,
-                observed_attempt.call_id(),
-                header,
-                &candidate_request_hash,
-                request_bytes,
-                &body,
-            );
-        }
         exchange.finish("success");
         tracing::info!(
             plan_id = %plan.plan_id,
@@ -1195,8 +1161,7 @@ impl RemoteStorageWorkClient {
             elapsed_ms = started.elapsed().as_millis() as u64,
             "hybrid storage boundary"
         );
-        let checked = observed_attempt.checked();
-        Ok((result, checked))
+        Ok(result)
     }
 }
 
@@ -1271,31 +1236,26 @@ impl StorageCredentialProbeProvider for HybridStorageCredentialProbeProvider {
 #[error("storage Worker result exceeds its limit")]
 struct StorageWorkResultTooLarge;
 
-// The existing consumer still owns the stream and its original bound. Observe
-// only chunks it exposes, including the overflow chunk before refusal.
-async fn read_inventory_response(
-    response: reqwest::Response,
-    maximum: usize,
-    outbound: &mut crate::outbound_inventory::Observation,
-) -> Result<Vec<u8>> {
-    read_inventory_observed_response(response, maximum, outbound, |_| {}).await
+fn single_attempt_http_client(timeout: Duration) -> Result<reqwest::Client> {
+    aos_http::client::build_client(
+        &aos_http::client::HttpClientConfig::default()
+            .with_redirect_policy(aos_http::client::RedirectPolicy::None)
+            .with_disable_reqwest_retry(true)
+            .with_timeout(Some(timeout)),
+    )
+    .context("building single-attempt external storage client")
 }
 
-async fn read_inventory_observed_response(
+async fn read_bounded_response(response: reqwest::Response, maximum: usize) -> Result<Vec<u8>> {
+    read_observed_response(response, maximum, |_| {}).await
+}
+
+async fn read_observed_response(
     response: reqwest::Response,
     maximum: usize,
-    outbound: &mut crate::outbound_inventory::Observation,
     mut observe_chunk: impl FnMut(usize),
 ) -> Result<Vec<u8>> {
-    let result = read_observed_response_chunks(response, maximum, |chunk| {
-        outbound.exposed(chunk);
-        observe_chunk(chunk.len());
-    })
-    .await;
-    if result.is_ok() {
-        outbound.eof();
-    }
-    result
+    read_observed_response_chunks(response, maximum, |chunk| observe_chunk(chunk.len())).await
 }
 
 async fn read_observed_response_chunks(
@@ -1313,6 +1273,7 @@ async fn read_observed_response_chunks(
         })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_console_asset_version(capabilities: &StorageCapabilities) -> Result<()> {
     anyhow::ensure!(
         capabilities.console_asset_version.as_deref()
@@ -1331,6 +1292,26 @@ fn validate_console_asset_version(capabilities: &StorageCapabilities) -> Result<
 /// # Errors
 /// Returns an error for changed deployment, protocol, limits, required operations
 /// or the console asset version compiled into Native.
+/// Evaluates Worker capabilities and console asset compatibility for rolling
+/// deploys: deployment identity and storage-work protocol checks fail closed
+/// with `Err`, while a temporary `console_asset_version` mismatch returns
+/// `Ok(ConsoleReadiness::AssetVersionSkew { .. })`.
+pub(crate) fn evaluate_console_readiness(
+    deployment_id: &str,
+    expected_console_asset: &'static str,
+    capabilities: &StorageCapabilities,
+) -> Result<ConsoleReadiness> {
+    validate_capabilities(deployment_id, capabilities)?;
+    if capabilities.console_asset_version.as_deref() == Some(expected_console_asset) {
+        Ok(ConsoleReadiness::Ready)
+    } else {
+        Ok(ConsoleReadiness::AssetVersionSkew {
+            expected: expected_console_asset,
+            actual: capabilities.console_asset_version.clone(),
+        })
+    }
+}
+
 #[cfg(feature = "test-support")]
 pub fn validate_capabilities_for_test(
     deployment_id: &str,
@@ -1421,7 +1402,7 @@ fn long_running_storage_operation(operation: &StorageWorkOperation) -> bool {
     ) || matches!(
         operation,
         StorageWorkOperation::InspectSha256 { max_source_bytes, .. }
-            if *max_source_bytes > 64 * 1024 * 1024
+            if *max_source_bytes > 16 * 1024 * 1024
     )
 }
 
@@ -1672,6 +1653,7 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
             StorageWorkOutcome::Head {
                 object,
                 guarded_source,
+                ..
             },
         ) => {
             protected_inspection::validate_source_shape(path, object, guarded_source.as_ref())?;
@@ -1787,6 +1769,10 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
         | (
             StorageWorkOperation::ReapDirectUpload { .. },
             StorageWorkOutcome::DirectUploadReaped { .. },
+        )
+        | (
+            StorageWorkOperation::CheckDirectUploadReapFence { .. },
+            StorageWorkOutcome::DirectUploadReapFence { .. },
         ) => {
             anyhow::ensure!(
                 result.source_bytes == 0,
@@ -2281,13 +2267,6 @@ impl HybridSurfaceFetch {
                 _ => bail!("storage Worker returned an unexpected Git batch result"),
             }
         }
-        let missing = decoded
-            .iter()
-            .filter_map(|(oid, value)| value.is_none().then_some(*oid))
-            .collect::<Vec<_>>();
-        if !missing.is_empty() {
-            decoded.extend(self.inspect_packed_git(&missing).await?);
-        }
         Ok(decoded)
     }
 
@@ -2301,8 +2280,8 @@ impl HybridSurfaceFetch {
         control: Option<&[u8]>,
     ) -> Result<StorageWorkResult> {
         let mut current_plan = Cow::Borrowed(plan);
-        let attempt = self.work.execute_observed_with_control(plan, control).await;
-        let (result, observation) = match attempt {
+        let attempt = self.work.execute_with_control(plan, control).await;
+        let result = match attempt {
             Ok(result) => result,
             Err(error) => {
                 let Some(reissued) = self.reissue_expired_managed_read(plan, &error).await? else {
@@ -2310,7 +2289,7 @@ impl HybridSurfaceFetch {
                 };
                 current_plan = Cow::Owned(reissued);
                 self.work
-                    .execute_observed_with_control(current_plan.as_ref(), control)
+                    .execute_with_control(current_plan.as_ref(), control)
                     .await?
             }
         };
@@ -2333,7 +2312,6 @@ impl HybridSurfaceFetch {
                 && binding.kind == plan.binding_kind,
             "storage placement or binding changed during Worker execution"
         );
-        let mut commitments = BTreeMap::new();
         if let Some(expected_revision) = &plan.binding_snapshot_revision {
             let credentials = self.db.list_current_binding_credentials(binding.id).await?;
             self.work.validate_published_binding_snapshot(
@@ -2341,45 +2319,8 @@ impl HybridSurfaceFetch {
                 &credentials,
                 expected_revision,
             )?;
-            if let Some(digest) = telemetry::context::fact_digest(&(
-                expected_revision,
-                credentials
-                    .iter()
-                    .map(|credential| {
-                        (
-                            &credential.purpose,
-                            credential.generation,
-                            &credential.credential_fingerprint,
-                            &credential.validation_state,
-                            credential.validated_at,
-                            credential.head_resource_version,
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            )) {
-                commitments.insert("credentialSnapshotSha256", digest);
-            }
         }
         protected_inspection::validate_current(self, plan, &result, &binding).await?;
-        if let Some(observation) = observation
-            && let (Some(placement_digest), Some(binding_digest)) = (
-                telemetry::context::fact_digest(&(
-                    placement.id,
-                    placement.resource_version,
-                    placement.binding_id,
-                    &placement.prefix,
-                )),
-                telemetry::context::fact_digest(&(
-                    binding.id,
-                    binding.resource_version,
-                    &binding.kind,
-                )),
-            )
-        {
-            commitments.insert("placementStateSha256", placement_digest);
-            commitments.insert("bindingStateSha256", binding_digest);
-            observation.after_sql(commitments);
-        }
         Ok(result)
     }
 
@@ -2407,37 +2348,11 @@ impl HybridSurfaceFetch {
         )?;
         let result = self.execute(&plan).await?;
         match result.outcome {
-            StorageWorkOutcome::NotFound => {
-                // Live pointers and release packs are delivered fresh by the
-                // public Worker; they cannot acquire a persisted mirror HEAD.
-                if aos_hub_db::hybrid_ingress::live::live_path(path) {
-                    return Ok(None);
-                }
-                if let Some(registry_id) = self.placement.registry_id
-                    && crate::mirror::hybrid::fetch_through(&self.db, &self.work, registry_id, path)
-                        .await?
-                {
-                    let refreshed = self.work.plan_for_placement(
-                        &self.placement,
-                        &self.binding,
-                        StorageWorkOperation::Head { path: path.into() },
-                        aos_hub_model::clock::now_unix_secs(),
-                    )?;
-                    return match self.execute(&refreshed).await?.outcome {
-                        StorageWorkOutcome::Head {
-                            object,
-                            guarded_source,
-                        } => Ok(Some((object, guarded_source))),
-                        _ => {
-                            anyhow::bail!("positive pull-through import has no exact delivery HEAD")
-                        }
-                    };
-                }
-                Ok(None)
-            }
+            StorageWorkOutcome::NotFound => Ok(None),
             StorageWorkOutcome::Head {
                 object,
                 guarded_source,
+                ..
             } => Ok(Some((object, guarded_source))),
             _ => bail!("storage Worker returned an unexpected head result"),
         }
@@ -2470,25 +2385,6 @@ impl SurfaceFetch for HybridSurfaceFetch {
         }))
     }
 
-    async fn live_delivery(
-        &self,
-        path: &str,
-    ) -> Result<Option<aos_hub_db::hybrid_ingress::live::HybridLiveDeliveryTarget>> {
-        let Some(registry_id) = self.placement.registry_id else {
-            return Ok(None);
-        };
-        let target =
-            crate::mirror::hybrid::live_delivery(&self.db, &self.work, registry_id, path).await?;
-        Ok(target.filter(|target| {
-            target.placement_id == self.placement.id
-                && target.placement_resource_version == self.placement.resource_version
-                && target.binding_id == self.binding.id
-                && target.binding_resource_version == self.binding.resource_version
-                && target.write_spec_version == self.placement.write_spec_version
-                && target.placement_prefix == self.placement.prefix
-        }))
-    }
-
     async fn fetch(&self, path: &str) -> Result<Option<Vec<u8>>> {
         anyhow::ensure!(
             aos_hub_db::storage_work::admitted_metadata_path(path),
@@ -2502,38 +2398,7 @@ impl SurfaceFetch for HybridSurfaceFetch {
         )?;
         let result = self.execute(&plan).await?;
         match result.outcome {
-            StorageWorkOutcome::NotFound => {
-                if let Some(registry_id) = self.placement.registry_id {
-                    if aos_hub_db::hybrid_ingress::live::live_path(path) {
-                        return crate::mirror::hybrid::live_metadata(
-                            &self.db,
-                            &self.work,
-                            registry_id,
-                            path,
-                        )
-                        .await;
-                    }
-                    if crate::mirror::hybrid::fetch_through(&self.db, &self.work, registry_id, path)
-                        .await?
-                    {
-                        let refreshed = self.work.plan_for_placement(
-                            &self.placement,
-                            &self.binding,
-                            StorageWorkOperation::InspectMetadata { path: path.into() },
-                            aos_hub_model::clock::now_unix_secs(),
-                        )?;
-                        let StorageWorkOutcome::Metadata { content_base64, .. } =
-                            self.execute(&refreshed).await?.outcome
-                        else {
-                            anyhow::bail!("positive pull-through import lacks bounded metadata");
-                        };
-                        return Ok(Some(
-                            base64::engine::general_purpose::STANDARD.decode(content_base64)?,
-                        ));
-                    }
-                }
-                Ok(None)
-            }
+            StorageWorkOutcome::NotFound => Ok(None),
             StorageWorkOutcome::Metadata { content_base64, .. } => Ok(Some(
                 base64::engine::general_purpose::STANDARD
                     .decode(content_base64)
@@ -2581,30 +2446,6 @@ impl SurfaceFetch for HybridSurfaceFetch {
                 cursor = next;
             }
         }
-        // Stored observations retain their batch transport. Only missing live
-        // metadata gets a fresh bounded query; bulk sources never enter this port.
-        let missing_live: Vec<_> = requested
-            .iter()
-            .filter(|path| {
-                observations.get(*path).is_some_and(Option::is_none)
-                    && aos_hub_db::hybrid_ingress::live::live_path(path)
-            })
-            .cloned()
-            .collect();
-        if let Some(registry_id) = self.placement.registry_id
-            && !missing_live.is_empty()
-        {
-            let returned = crate::mirror::hybrid::live_metadata_batch(
-                &self.db,
-                &self.work,
-                registry_id,
-                &missing_live,
-            )
-            .await?;
-            for (path, bytes) in missing_live.into_iter().zip(returned) {
-                observations.insert(path, bytes);
-            }
-        }
         paths
             .iter()
             .map(|path| {
@@ -2618,15 +2459,6 @@ impl SurfaceFetch for HybridSurfaceFetch {
 
     async fn fetch_bounded(&self, path: &str, max_bytes: usize) -> Result<Option<Vec<u8>>> {
         control::fetch_bounded(self, path, max_bytes).await
-    }
-
-    async fn oci_document_projection(
-        &self,
-        path: &str,
-        descriptor: &aos_oci_types::Descriptor,
-        admission: Option<&aos_hub_db::hybrid_ingress::HybridOciManifestAdmission>,
-    ) -> Result<Option<aos_hub_db::oci_projection::guard::VerifiedOciProjection>> {
-        self.read_oci_projection(path, descriptor, admission).await
     }
 
     fn storage_local_git_inspection(&self) -> bool {
@@ -2754,11 +2586,7 @@ impl SurfaceFetch for HybridSurfaceFetch {
         )?;
         let result = self.execute(&plan).await?;
         match result.outcome {
-            StorageWorkOutcome::NotFound => Ok(self
-                .inspect_packed_git(&[oid])
-                .await?
-                .remove(&oid)
-                .flatten()),
+            StorageWorkOutcome::NotFound => Ok(None),
             StorageWorkOutcome::GitObject {
                 object_kind,
                 content_base64,
@@ -2957,6 +2785,7 @@ impl SurfaceFetch for HybridSurfaceFetch {
                 Err(error) => return Err(error),
             }
         };
+        let requested_cursor = cursor;
         let StorageWorkOutcome::ListPage { objects, cursor } = result.outcome else {
             bail!("storage Worker returned an unexpected listing result");
         };
@@ -2977,12 +2806,9 @@ impl SurfaceFetch for HybridSurfaceFetch {
                 },
             ));
         }
-        let paths = entries.iter().map(|(path, _)| path.clone()).collect();
+        let paths: Vec<String> = entries.iter().map(|(path, _)| path.clone()).collect();
+        fetch::validate_list_page_ordering(prefix, requested_cursor, &paths, cursor.as_deref())?;
         let evidence: std::collections::BTreeMap<_, _> = entries.into_iter().collect();
-        anyhow::ensure!(
-            cursor.is_none() || !evidence.is_empty(),
-            "storage Worker returned an empty non-terminal page"
-        );
         Ok(SurfaceListPage {
             paths,
             evidence,
@@ -3124,7 +2950,7 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
         claim_token: &str,
         source: &SurfacePlacementRecord,
         destination: &SurfacePlacementRecord,
-        path: &str,
+        _path: &str,
     ) -> Result<Option<aos_hub_service::surface_write::PlacementCopyPolicy>> {
         let binding = self
             .db
@@ -3134,16 +2960,13 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
         if binding.kind == "deployment_r2" && binding.is_instance_default {
             return Ok(None);
         }
-        Ok(Some(
-            self.external_copy_policy(operation, claim_token, source, destination, path)
-                .await?,
-        ))
+        bail!("external placement copy is unavailable on this runtime")
     }
 
     async fn copy_placement_object_with_policy(
         &self,
-        operation: &aos_hub_db::db::TopologyOperationRecord,
-        claim_token: &str,
+        _operation: &aos_hub_db::db::TopologyOperationRecord,
+        _claim_token: &str,
         source: &SurfacePlacementRecord,
         destination: &SurfacePlacementRecord,
         path: &str,
@@ -3161,22 +2984,13 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
                 .copy_placement_object(source, destination, path, listed_source)
                 .await;
         }
-        self.copy_external_with_policy(
-            operation,
-            claim_token,
-            source,
-            destination,
-            path,
-            listed_source,
-            policy,
-        )
-        .await
+        bail!("external placement copy is unavailable on this runtime")
     }
 
     async fn copy_placement_object_claimed(
         &self,
-        operation: &aos_hub_db::db::TopologyOperationRecord,
-        claim_token: &str,
+        _operation: &aos_hub_db::db::TopologyOperationRecord,
+        _claim_token: &str,
         source: &SurfacePlacementRecord,
         destination: &SurfacePlacementRecord,
         path: &str,
@@ -3192,38 +3006,7 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
                 .copy_placement_object(source, destination, path, listed_source)
                 .await;
         }
-        self.copy_external_claimed(
-            operation,
-            claim_token,
-            source,
-            destination,
-            path,
-            listed_source,
-        )
-        .await
-    }
-
-    async fn prepare_external_oci_stage(
-        &self,
-        preparation: &aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePreparation,
-    ) -> Result<
-        aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePermit,
-    > {
-        self.prepare_external_stage(preparation).await
-    }
-    async fn external_oci_stage_readback(
-        &self,
-        permit: &aos_hub_db::storage_authority::external_object::oci::admission::ExternalOciStagePermit,
-    ) -> Result<aos_hub_db::storage_authority::external_object::oci::reply::VerifiedExternalOciReply>
-    {
-        self.read_external_stage(permit).await
-    }
-
-    async fn materialize_external_oci(
-        &self,
-        selected: &aos_hub_db::storage_authority::external_object::oci::materialization::ExternalOciMaterialization,
-    ) -> Result<SurfaceObjectEvidence> {
-        self.compose_external_oci(selected).await
+        bail!("external placement copy is unavailable on this runtime")
     }
 
     async fn copy_placement_object(
@@ -3309,98 +3092,65 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
         expected_digest: aos_oci_types::Sha256Digest,
         expected_size: u64,
     ) -> Result<Option<SurfaceObjectEvidence>> {
-        self.compose_managed_oci(
-            destination,
-            revision,
-            staging,
-            path,
-            chunks,
-            expected_digest,
-            expected_size,
-            None,
-        )
-        .await
-    }
-
-    async fn oci_document_effect(
-        &self,
-        placement: &SurfacePlacementRecord,
-        expires_at: Option<u64>,
-    ) -> Result<Option<aos_hub_db::hybrid_ingress::OciDocumentEffect>> {
+        anyhow::ensure!(
+            destination.binding_id == revision.binding_id,
+            "OCI destination differs from its frozen write revision"
+        );
+        let staging_prefix = match staging {
+            Some(staging) => {
+                anyhow::ensure!(
+                    staging.binding_id == destination.binding_id,
+                    "OCI staging and destination use different R2 bindings"
+                );
+                staging.prefix.clone()
+            }
+            None if chunks.is_empty() && expected_size == 0 => String::new(),
+            None => bail!("OCI staging placement is missing"),
+        };
         let binding = self
             .db
-            .binding(placement.binding_id)
+            .binding(destination.binding_id)
             .await?
-            .context("OCI effect binding disappeared")?;
-        if !binding.is_instance_default || binding.kind != "deployment_r2" {
-            return Ok(None);
-        }
-        let origin = self.work.executor_origin()?;
-        let mut effect = if let Some(acceptance) = &self.work.oci_sdk_emulation {
-            acceptance.check(
-                &self.work.deployment_id,
-                &origin,
-                u64::try_from(aos_hub_model::clock::now_unix_secs())?,
-            )?;
-            acceptance.document_effect()?
-        } else {
-            let profile = self.work.mirror_managed_profile_digest()?;
-            self.work
-                .mirror_profiles
-                .as_ref()
-                .context("OCI document acceptance is not installed")?
-                .oci_document_effect(&self.work.deployment_id, &origin, &profile)?
-        };
-        if let Some(expires_at) = expires_at {
-            anyhow::ensure!(
-                expires_at <= effect.expires_at,
-                "OCI original cutoff was extended"
-            );
-            effect.expires_at = expires_at;
-        }
-        effect.check(u64::try_from(aos_hub_model::clock::now_unix_secs())?)?;
-        Ok(Some(effect))
-    }
-
-    async fn compose_oci_document(
-        &self,
-        destination: &SurfacePlacementRecord,
-        revision: &BindingWriteRevisionRecord,
-        staging: Option<&SurfacePlacementRecord>,
-        path: &str,
-        chunks: &[OciUploadChunkRecord],
-        expected_digest: aos_oci_types::Sha256Digest,
-        expected_size: u64,
-        effect: &aos_hub_db::hybrid_ingress::OciDocumentEffect,
-    ) -> Result<Option<SurfaceObjectEvidence>> {
-        anyhow::ensure!(
-            self.oci_document_effect(destination, Some(effect.expires_at))
-                .await?
-                .as_ref()
-                == Some(effect),
-            "OCI document original acceptance changed"
-        );
-        self.compose_managed_oci(
+            .context("OCI destination binding is missing")?;
+        let chunks = chunks
+            .iter()
+            .map(|chunk| StorageOciChunkSource {
+                path: chunk.staging_object_key.clone(),
+                size: chunk.byte_size,
+                sha256: chunk.digest.encoded(),
+            })
+            .collect();
+        let plan = self.work.plan_for_placement(
             destination,
-            revision,
-            staging,
-            path,
-            chunks,
-            expected_digest,
-            expected_size,
-            Some(effect),
-        )
-        .await
-    }
-
-    async fn cleanup_oci_upload_chunk(
-        &self,
-        claim: &aos_hub_db::db::OciTerminalChunkCleanupClaim,
-    ) -> Result<bool> {
-        if self.cleanup_external_oci_chunk(claim).await? {
-            return Ok(true);
-        }
-        self.cleanup_managed_oci_chunk(claim).await
+            &binding,
+            StorageWorkOperation::ComposeOciBlob {
+                managed_effect: None,
+                path: path.to_string(),
+                staging_prefix,
+                chunks,
+                expected_size,
+                expected_sha256: expected_digest.encoded(),
+            },
+            aos_hub_model::clock::now_unix_secs(),
+        )?;
+        let result = self.work.execute(&plan).await?;
+        let StorageWorkOutcome::OciBlobComposed { object, sha256 } = result.outcome else {
+            bail!("storage Worker returned no OCI composition evidence");
+        };
+        anyhow::ensure!(
+            sha256 == expected_digest.encoded(),
+            "storage Worker composed a different OCI digest"
+        );
+        let digest = hex::decode(sha256)?;
+        let digest: [u8; 32] = digest
+            .try_into()
+            .map_err(|_| anyhow::anyhow!("storage Worker returned an invalid OCI digest"))?;
+        Ok(Some(SurfaceObjectEvidence {
+            provider_version: object.provider_version,
+            sha256: digest,
+            size: i64::try_from(object.size)?,
+            strong_etag: Some(object.etag),
+        }))
     }
 
     async fn placement_writer(
@@ -3417,17 +3167,6 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
             .binding(placement.binding_id)
             .await?
             .context("hybrid multipart binding is missing")?;
-        if matches!(binding.kind.as_str(), "s3" | "r2") && !binding.is_instance_default {
-            return Ok(Box::new(
-                external_control::ExternalRegistryControlWriter::open(
-                    Arc::clone(&self.db),
-                    Arc::clone(&self.work),
-                    placement,
-                    &binding,
-                )
-                .await?,
-            ));
-        }
         anyhow::ensure!(
             binding.kind == "deployment_r2" && binding.is_instance_default,
             "hybrid multipart requires deployment R2"
@@ -3462,18 +3201,6 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
             .binding(placement.binding_id)
             .await?
             .context("hybrid staging binding is missing")?;
-        if matches!(binding.kind.as_str(), "s3" | "r2") && !binding.is_instance_default {
-            return Ok(Box::new(
-                external_delete::ExternalProbeWriter::open(
-                    Arc::clone(&self.db),
-                    Arc::clone(&self.work),
-                    placement,
-                    &binding,
-                    revision,
-                )
-                .await?,
-            ));
-        }
         anyhow::ensure!(
             binding.kind == "deployment_r2" && binding.is_instance_default,
             "hybrid staging cleanup requires deployment R2"
@@ -3496,18 +3223,10 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
             .binding(placement.binding_id)
             .await?
             .context("hybrid delete binding disappeared")?;
-        if !binding.is_instance_default {
-            return Ok(Box::new(
-                external_delete::ExternalCurrentDeleter::open(
-                    Arc::clone(&self.db),
-                    Arc::clone(&self.work),
-                    placement,
-                    expected_binding_resource_version,
-                    delete_credential_generation,
-                )
-                .await?,
-            ));
-        }
+        anyhow::ensure!(
+            binding.kind == "deployment_r2" && binding.is_instance_default,
+            "hybrid deletion requires deployment R2"
+        );
         anyhow::ensure!(
             delete_credential_generation == 1,
             "invalid deployment R2 delete generation"
@@ -3568,15 +3287,7 @@ impl SurfaceWriteProvider for HybridSurfaceWrites {
         if binding.kind == "deployment_r2" {
             return self.frozen_placement_deleter(access).await;
         }
-        Ok(Box::new(
-            external_delete::ExternalClaimDeleter::open(
-                Arc::clone(&self.db),
-                Arc::clone(&self.work),
-                access,
-                claim,
-            )
-            .await?,
-        ))
+        bail!("external claimed deletion is unavailable on this runtime")
     }
 }
 
@@ -3668,6 +3379,7 @@ impl SurfaceWrite for HybridR2MultipartWriter {
                 delete_binding_write_revision: None,
                 expected_hash: expected.content_hash.clone(),
                 expected_provider_version: expected.expected_provider_version.clone(),
+                expected_incarnation: expected.expected_incarnation,
             },
             aos_hub_model::clock::now_unix_secs(),
         )?;
@@ -3899,6 +3611,33 @@ impl RemoteStorageWorkClient {
             bail!("storage Worker did not acknowledge direct upload reap");
         };
         Ok(external_open_uploads)
+    }
+
+    /// Inspects the hybrid `HybridDirectUpload` DO journal for an unknown
+    /// `create-stage` outcome before SQL reaping claims the session (`UP-18`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the Worker refuses the plan or fails to inspect the
+    /// session's journal.
+    pub async fn check_direct_upload_reap_fence(
+        &self,
+        placement: &SurfacePlacementRecord,
+        binding: &BindingRecord,
+        admission: aos_hub_db::direct_upload::DirectUploadAdmission,
+        now: i64,
+    ) -> Result<aos_hub_db::storage_work::DirectUploadReapFenceStatus> {
+        let plan = self.plan_for_placement(
+            placement,
+            binding,
+            StorageWorkOperation::CheckDirectUploadReapFence { admission },
+            now,
+        )?;
+        let result = self.execute(&plan).await?;
+        let StorageWorkOutcome::DirectUploadReapFence { status } = result.outcome else {
+            bail!("storage Worker did not return direct upload reap fence status");
+        };
+        Ok(status)
     }
 }
 
@@ -4556,6 +4295,7 @@ mod tests {
             source_bytes: 0,
             outcome: StorageWorkOutcome::Head {
                 guarded_source: None,
+                guard_incarnation: None,
                 object: StorageObjectIdentity {
                     provider_version: None,
                     key: "registry/HEAD".into(),
@@ -4929,5 +4669,182 @@ mod tests {
             source.etag = "\"another-etag\"".into();
         }
         assert!(validate_result(&plan, &result).is_err());
+    }
+
+    #[test]
+    fn storage_work_client_config_and_operation_classification() {
+        let defaults = StorageWorkClientConfig::from_lookup(|_| None).unwrap();
+        assert_eq!(defaults.interactive_concurrency, 16);
+        assert_eq!(defaults.background_concurrency, 4);
+        assert_eq!(defaults.request_timeout, Duration::from_secs(60));
+        assert_eq!(defaults.long_request_timeout, Duration::from_secs(600));
+
+        let custom = StorageWorkClientConfig::from_lookup(|name| match name {
+            "HUB_STORAGE_WORK_TIMEOUT_SECS" => Some("90".into()),
+            "HUB_STORAGE_WORK_LONG_TIMEOUT_SECS" => Some("900".into()),
+            "HUB_STORAGE_WORK_INTERACTIVE_CONCURRENCY" => Some("32".into()),
+            "HUB_STORAGE_WORK_BACKGROUND_CONCURRENCY" => Some("6".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(custom.interactive_concurrency, 32);
+        assert_eq!(custom.background_concurrency, 6);
+        assert_eq!(custom.request_timeout, Duration::from_secs(90));
+        assert_eq!(custom.long_request_timeout, Duration::from_secs(900));
+
+        assert!(StorageWorkClientConfig::from_lookup(|name| {
+            (name == "HUB_STORAGE_WORK_TIMEOUT_SECS").then(|| "1".into())
+        })
+        .is_err());
+
+        // Interactive head/small-hash stay on the interactive pool while
+        // background listing/GC/large-compose stay on the background pool.
+        assert!(!is_background_storage_operation(&StorageWorkOperation::Head {
+            path: "nar/a.nar".into(),
+        }));
+        assert!(!is_background_storage_operation(
+            &StorageWorkOperation::InspectSha256 {
+                path: "nar/a.nar".into(),
+                expected_sha256: None,
+                max_source_bytes: 1024,
+            }
+        ));
+        assert!(is_background_storage_operation(
+            &StorageWorkOperation::InspectSha256 {
+                path: "nar/huge.nar".into(),
+                expected_sha256: None,
+                max_source_bytes: 32 * 1024 * 1024,
+            }
+        ));
+        assert!(is_background_storage_operation(
+            &StorageWorkOperation::ListPage {
+                prefix: "nar/".into(),
+                cursor: None,
+                limit: 100,
+            }
+        ));
+    }
+
+    #[test]
+    fn storage_work_client_separates_interactive_and_background_semaphores() {
+        let client = RemoteStorageWorkClient::new_with_config(
+            "https://worker.example.test",
+            "deploy-1".into(),
+            &[7_u8; 32],
+            StorageWorkClientConfig {
+                interactive_concurrency: 8,
+                background_concurrency: 2,
+                request_timeout: Duration::from_secs(60),
+                long_request_timeout: Duration::from_secs(600),
+            },
+        )
+        .unwrap()
+        .with_previous_key(&[8_u8; 32])
+        .unwrap();
+
+        assert_eq!(client.interactive_in_flight.available_permits(), 8);
+        assert_eq!(client.in_flight.available_permits(), 2);
+
+        // Exhausting the background semaphore must not block interactive ops.
+        let _bg1 = client.in_flight.try_acquire().unwrap();
+        let _bg2 = client.in_flight.try_acquire().unwrap();
+        assert!(client.in_flight.try_acquire().is_err());
+        assert!(client.interactive_in_flight.try_acquire().is_ok());
+    }
+
+    #[test]
+    fn replays_rolling_deploy_formal_conformance_vectors() {
+        let runfiles_dir = std::path::PathBuf::from("formal/hub/vectors");
+        let root = if runfiles_dir.is_dir() {
+            runfiles_dir
+        } else {
+            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../formal/hub/vectors")
+        };
+        let path = root.join("rolling-deploy.json");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()));
+        let vectors: Vec<serde_json::Value> = serde_json::from_str(&text)
+            .unwrap_or_else(|err| panic!("failed to parse {}: {err}", path.display()));
+        assert_eq!(vectors.len(), 6, "expected 6 rolling-deploy vectors");
+
+        let required_ops: Vec<String> = [
+            "head",
+            "list_page",
+            "inspect_sha256",
+            "inspect_git_object",
+            "inspect_git_objects",
+            "filter_git_tree_entries_v1",
+            "inspect_metadata",
+            "inspect_metadata_objects",
+            "inspect_documentation",
+            "inspect_documentation_content",
+            "inspect_oci_range",
+            "hash_oci_range",
+            "copy_object",
+            "compose_oci_blob",
+            "stage_oci_manifest",
+            "delete_oci_staging",
+            "delete_if_matches",
+            "put_metadata",
+            "verify_prepared_git_index_v1",
+            "put_prepared_control_v1",
+            "put_probe",
+            "delete_probe",
+            "create_multipart",
+            "complete_multipart",
+            "abort_multipart",
+            "credential_probe",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+        for case in &vectors {
+            let name = case["name"].as_str().unwrap();
+            let input = &case["input"];
+            let expected = &case["expected"];
+
+            let native_asset: &'static str = match input["nativeAsset"].as_u64().unwrap() {
+                10 => "v10",
+                11 => "v11",
+                other => panic!("unexpected nativeAsset {other}"),
+            };
+            let worker_asset = input["workerAsset"].as_u64().map(|n| format!("v{n}"));
+            let deployment_matches = input["deploymentMatches"].as_bool().unwrap();
+            let protocol_matches = input["storageProtocolMatches"].as_bool().unwrap();
+
+            let caps = StorageCapabilities {
+                version: if protocol_matches { 1 } else { 99 },
+                deployment_id: if deployment_matches {
+                    "deploy-1".to_string()
+                } else {
+                    "deploy-other".to_string()
+                },
+                binding_kind: "deployment_r2".to_string(),
+                console_asset_version: worker_asset,
+                r2_gc_incarnation_v1: true,
+                operations: required_ops.clone(),
+                max_result_bytes: MAX_RESULT_BYTES,
+                max_verify_source_bytes: MAX_VERIFY_SOURCE_BYTES,
+            };
+
+            let (actual_outcome, storage_work_allowed) =
+                match evaluate_console_readiness("deploy-1", native_asset, &caps) {
+                    Ok(ConsoleReadiness::Ready) => ("ready", true),
+                    Ok(ConsoleReadiness::AssetVersionSkew { .. }) => ("assetVersionSkew", true),
+                    Err(_) => ("storageMismatch", false),
+                };
+
+            assert_eq!(
+                actual_outcome,
+                expected["outcome"].as_str().unwrap(),
+                "rolling-deploy/{name}: outcome mismatch"
+            );
+            assert_eq!(
+                storage_work_allowed,
+                expected["storageWorkAllowed"].as_bool().unwrap(),
+                "rolling-deploy/{name}: storageWorkAllowed mismatch"
+            );
+        }
     }
 }

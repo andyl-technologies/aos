@@ -9,33 +9,6 @@ the code and the model, not reproduced on a running system.
 to be. A path given without its crate directory is cited as the survey
 recorded it.
 
-### RUN-1 Multi-process modes still have unfenced publish leases and no startup admissibility check
-
-- **Requires.** In replicated, Worker-only, and hybrid deployments every
-  exclusion mechanism in play is decided by durable state checked in the
-  statement that commits the protected write. Optimizations may be
-  process-local. Startup refuses otherwise and reports the mechanisms.
-- **Code today.** `acquire_publish_lease` is now atomic and wired for both
-  PostgreSQL and MySQL (`crates/hub/aos-hub-db/src/db/publish_lease.rs:28-109`,
-  `crates/hub/aos-hub-native/src/serve_cmd.rs`), and hybrid ingress nonces
-  are durable (formerly `RUN-3`, now conforming). The remaining gaps are that
-  `publish_leases` still gates admission only (no publication commit reads
-  it, [PUB-P1](publication.md#pub-p1-the-publish-lease-fences-no-publication-transition)),
-  `server.rs:152` defaults to `InMemoryLease`, Worker queue effects run
-  unfenced outside `complete_worker_job` ([RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced)),
-  and no startup check verifies deployment-mode mechanism admissibility.
-- **Status.** confirmed.
-- **Consequence.** A publication whose lease was taken over can still commit,
-  and Worker queue executions can duplicate effects after takeover.
-- **Support.** `admissible_multi_fenced`, `exclusion_transfers`,
-  `reported_replicated_postgres_offenders`, `reported_hybrid_offenders`,
-  `reported_worker_only_offenders`; counterexample
-  `LocalLease.two_replicas_both_inside`; vectors
-  `deployment/reported-replicated-refused`,
-  `deployment/reported-hybrid-refused`,
-  `deployment/process-local-rate-limiter-tolerated`.
-- **Kind.** correctness.
-
 ### RUN-2 Hybrid startup does not negotiate with the Worker
 
 - **Requires.** A hybrid native pairs with its Worker before it listens: the
@@ -56,7 +29,7 @@ recorded it.
   `deployment/hybrid-peer-unreachable`.
 - **Kind.** design change.
 
-### RUN-6 Results are not accepted against current fences
+### RUN-6 List-page cursor ordering and plan expiry are validated, while commit-time SQL fence re-reads remain unsurveyed
 
 - **Requires.** Native accepts a Worker result only for the outstanding plan,
   with the echoed identity, with the plan's fences equal to the current ones
@@ -64,21 +37,22 @@ recorded it.
   native's clock, and, for a list, at the exact next cursor with exactly the
   targets in order.
 - **Code today.** `validate_result_acceptance_at`
-  (`crates/hub/aos-hub-native/src/storage_work.rs:1444-1494`) now enforces a
+  (`crates/hub/aos-hub-native/src/storage_work.rs:1444-1494`) enforces a
   finite plan-expiry horizon on Native's clock across every storage-work
-  operation (`now < plan.expires_at`, or `plan.issued_at + 600` for
-  long-running operations), and `validate_result` (`:1496-1505`) checks
-  plan, placement, and binding identity and version against the issued plan.
-  The remaining gap is that list pages still only require cursors not to
-  repeat (`crates/hub/aos-hub-native/src/storage_work/fetch.rs:116-165`),
-  and whether every committing transaction re-reads current placement,
+  operation, `validate_result` (`:1496-1505`) checks plan, placement, and
+  binding identity and version against the issued plan, and
+  `crates/hub/aos-hub-native/src/storage_work/fetch.rs:65-135` now validates
+  strict list-page cursor ordering (strictly increasing keys,
+  `first_key > requested_cursor`, and non-empty strictly advancing
+  `next_cursor > last_key` for key cursors). The remaining gap is that
+  whether every committing SQL transaction re-reads current placement,
   binding, snapshot, authority term, and job-claim fences is not established.
-- **Status.** confirmed for `validate_result_acceptance_at` and
-  `validate_result`.
-- **Consequence.** Expired storage-work replies are now refused across all
-  operations, but a result computed against a superseded placement or binding
-  can still be committed if the committing transaction does not re-check the
-  current fence rows.
+- **Status.** confirmed for `validate_result_acceptance_at`,
+  `validate_result`, and `fetch.rs`; reported for remaining SQL commit sites.
+- **Consequence.** Expired storage-work replies and out-of-order or stalled
+  list pages are refused, while a result computed against a superseded
+  placement or binding can still commit if its committing SQL transaction
+  omits fence re-checks.
 - **Support.** `accepted_exact`, `stale_refused`, `committed_once`;
   counterexample `unfenced_result_commits_stale`; vectors
   `work-result/stale-after-placement-change-refused`,
@@ -86,48 +60,34 @@ recorded it.
   `work-result/bad-cursor-refused`.
 - **Kind.** correctness.
 
-### RUN-7 Mutations are deduplicated by plan identifier
-
-- **Requires.** One durable operation identifier per mutation, the same
-  across reissued plans; the per-key guard keys its receipt by it; native
-  sends a mutating plan once and then asks under the same identifier.
-- **Code today.** `StorageWorkPlan` now carries an optional `operation_id`
-  with `effective_operation_id()` fallback to `plan_id`
-  (`crates/hub/aos-hub-db/src/storage_work.rs:512`, `:971-973`), and the
-  Worker external-object paths pass `plan.effective_operation_id()`
-  (`crates/hub/aos-hub-worker/src/external_object/executor.rs:343`,
-  `crates/hub/aos-hub-worker/src/external_object/prepared_control.rs:82`) to
-  the guard receipts keyed `mutation-receipt:{operation_id}`. The remaining
-  gap is that Native plan builders still emit `operation_id: None` (falling
-  back to per-attempt `plan_id`) and empty puts use a fresh UUID (`:672`), so
-  reissued plans do not yet carry one stable durable operation identifier
-  end-to-end. Mutations get one attempt (`storage_work.rs:960-965`).
-- **Status.** confirmed.
-- **Consequence.** Once a caller supplies `operation_id`, the Worker guard
-  deduplicates across reissued plans; while Native builders leave
-  `operation_id` unset, a reissued mutation still falls back to a new
-  `plan_id` and is treated as new work.
-- **Support.** `resend_is_replay`, `effect_once`, `commit_once`,
-  `mutation_never_resent`.
-- **Kind.** correctness.
-
-### RUN-8 Queue claim is atomic, but rows are still created on delivery and effects run unfenced
+### RUN-8 Worker queue jobs enforce record-first claiming and fenced follow-ups, while external effects still run outside the completion transaction
 
 - **Requires.** A job row exists before any message for it. A delivery claims
   an existing row in one statement and never creates one. The effect and its
   follow-up rows are written in the transaction that completes the row under
   its claim number.
-- **Code today.** `claim_worker_job` (`crates/hub/aos-hub-db/src/db/worker_jobs.rs:58-97`)
-  is now atomic, but still creates rows on delivery, has a 900-second lease
-  with no heartbeat, executes effects and follow-up rows outside
-  `complete_worker_job` without carrying the claim token
-  (`crates/hub/aos-hub-worker/src/entry/jobs.rs:294-354`), and prunes
-  completed rows on a fixed 14-day horizon
-  (`crates/hub/aos-hub-db/src/db/retention_prune.rs:540-562`).
+- **Code today.** Queue producers now persist `worker_job_executions` rows
+  before enqueueing Cloudflare Queue messages (`record_worker_job` /
+  `record_worker_jobs` / `record_worker_jobs_under_claim` at
+  `crates/hub/aos-hub-db/src/db/worker_jobs.rs:71`, `:114`, `:158`, wired
+  through `crates/hub/aos-hub-worker/src/workerqueue.rs:28`, `:73`, `:92`
+  and `crates/hub/aos-hub-worker/src/entry/jobs.rs:303`), `claim_worker_job`
+  (`worker_jobs.rs:244-295`) claims an existing row in a single `UPDATE`
+  statement refusing unrecorded deliveries (`WorkerJobClaim::Unrecorded`,
+  `:53`) and enforcing `MAX_WORKER_JOB_CLAIMS = 18` (`:22`, `:56`),
+  `WorkerJobEffectFence::assert_live` (`entry/jobs.rs:435`) verifies and
+  renews the incarnation-bound claim before effects, and
+  `complete_worker_job_with_follow_ups` (`worker_jobs.rs:505`) writes
+  follow-up job rows atomically inside the fenced completion transaction.
+  The remaining gaps are that external side effects (provider/HTTP calls)
+  still execute between `assert_live` and `complete_worker_job` rather than
+  inside the committing SQL transaction, and completed rows prune on a fixed
+  14-day horizon (`crates/hub/aos-hub-db/src/db/retention_prune.rs:540-562`).
 - **Status.** confirmed.
-- **Consequence.** A slow consumer taken over at 900 seconds can run its
-  effect a second time, and a message redelivered after its row was pruned
-  can rerun finished work.
+- **Consequence.** Unrecorded queue deliveries can no longer be executed and
+  follow-up jobs commit atomically with claim-fenced completion, while a
+  stall during an already-dispatched external call or redelivery after
+  14-day pruning remains outside `complete_worker_job`.
 - **Support.** `applied_once`, `serial_execution`,
   `redelivery_after_done_refused`, `delivery_without_record_refused`,
   `takeover_fences_completion`; counterexamples
@@ -137,35 +97,6 @@ recorded it.
   `queue-job/redelivery-after-finish-refused`,
   `queue-job/takeover-fences-late-finish`.
 - **Kind.** correctness.
-
-### RUN-9 Sole-copy deletion is now locked and guarded, while placement copies remain unfenced and no drain controller exists
-
-- **Requires.** A placement is marked complete only by the scan that owns the
-  claim, with evidence for every live object. A copy goes through the per-key
-  guard and can only write catalogued bytes. Evict and remove are refused
-  while the placement holds the last verified copy. A drain is executed by a
-  controller.
-- **Code today.** `delete_surface_placement`
-  (`crates/hub/aos-hub-db/src/db/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:1547`)
-  now locks the owning surface row first before evaluating
-  `SOLE_LIVE_COPY_DRAIN_GUARD`, removes the `desired_state = 'offline'`
-  bypass, and protects objects of pinned `'retired'` publications. The
-  remaining gaps are that the placement scan copy phase is still unfenced
-  (`crates/hub/aos-hub-service/src/placement_scan.rs:248-452`), direct
-  deletion of `'active'` placements is still permitted when another copy
-  exists, and no drain controller executes draining placements.
-- **Status.** confirmed.
-- **Consequence.** Concurrent deletion of the last two placements can no
-  longer destroy every copy, while unfenced copies, direct active deletion,
-  and missing drain execution remain open (see also
-  [RUN-17](#run-17-nothing-requires-fresh-evidence-before-a-placement-leaves-service)).
-- **Support.** `complete_serves_live`, `last_copy_kept`,
-  `remove_needs_other_copies`, `copy_keeps_content`,
-  `drained_can_be_removed`; counterexample `raw_copy_corrupts_complete`;
-  vectors `placement-scan/drain-keeps-last-copy`,
-  `placement-scan/copy-writes-only-catalogued-bytes`,
-  `placement-scan/takeover-refuses-late-evidence`.
-- **Kind.** correctness and lifetime.
 
 ### RUN-10 Edge cache keys now carry trusted server-side revisions, while multi-edge adoption gating remains open
 
@@ -201,7 +132,7 @@ recorded it.
   explicitly, so that the redelivery bound plus the skew is at most the
   retention of completed execution records and the inequality is a property
   of the deployment. With record-first executions
-  ([RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced))
+  ([RUN-8](#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction))
   safety does not depend on the bound; it keeps a pruned row from having a
   message left.
 - **Code today.** Both checked-in `crates/hub/aos-hub-worker/wrangler.toml`
@@ -220,7 +151,7 @@ recorded it.
   `queue-job/prune-only-after-retention`.
 - **Kind.** design change.
 
-### RUN-12 No build declares the evidence for its mechanisms
+### RUN-12 Native and Worker startups validate shared mechanism manifests, while mechanical build-time guard verification remains open
 
 - **Requires.** Each coordination mechanism declares whether its state is
   durable, the guards of the transaction that performs its protected write
@@ -228,20 +159,24 @@ recorded it.
   mechanism counts as fenced only with all of: durable, at least one guard,
   no guard backed by observation alone, token carried. Startup evaluates the
   admissibility rule on the classification derived from the declaration.
-- **Code today.** No such declaration exists. The specification carries the
-  survey of the code as data (`Manifest.surveyed`): the publish lease is
-  durable on PostgreSQL but its token is not carried by the commit; the
-  queue execution claim is durable but its effects carry no token; no store
-  remembers ingress envelopes.
-- **Status.** reported. The two remaining facts in the surveyed manifest are
-  those of
-  [RUN-1](#run-1-multi-process-modes-still-have-unfenced-publish-leases-and-no-startup-admissibility-check)
-  and
-  [RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced);
-  `RUN-3` is now conforming.
-- **Consequence.** A mechanism's strength is a label somebody assigns. A
-  lease that is only read when work starts can be called fenced, and a
-  change that drops the token from a protected write passes review.
+- **Code today.** Shared startup coordination-mechanism manifest evaluation
+  now lives in `crates/hub/aos-hub-db/src/coordination_manifest.rs:24-120`
+  (`DeploymentTopologyMode`, `CoordinationMechanismDeclaration`,
+  `MechanismGuardEvidence`, `validate_startup_mechanism_manifest`) and is
+  wired fail-closed into both Native startup
+  (`crates/hub/aos-hub-native/src/serve_cmd.rs:1633`, covering
+  `publish_lease`, `controller_leases`, `placement_scan_claims`,
+  `worker_job_executions`, `request_rate_limiter`, and
+  `hybrid_ingress_replay`) and Worker-only / Hybrid startup
+  (`crates/hub/aos-hub-worker/src/runtime_gate.rs:124-305`, enforced in
+  `crates/hub/aos-hub-worker/src/entry/router.rs:414`). The remaining gap is
+  that manifest declarations are still hand-authored rather than mechanically
+  verified against SQL commit statements at build time (see also
+  [RUN-8](#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction)).
+- **Status.** confirmed.
+- **Consequence.** Both Native and Worker startups now fail closed from
+  shared derived mechanism evidence, while automated build-time verification
+  of declared guards against SQL statements remains open.
 - **Support.** `classify_fenced_iff`, `derived_surveyed`,
   `surveyed_offenders`, `derived_start_refuses`, `dropping_token_refused`;
   vectors `mechanism-evidence/surveyed-replicated-publish-lease-observed`,
@@ -274,31 +209,6 @@ recorded it.
   `work-plan/unsupported-version-refused`.
 - **Kind.** design change.
 
-### RUN-14 The scan claim token and the ingress envelope name no incarnation
-
-- **Requires.** A placement scan's claim token is the pair of the deployment
-  incarnation and the claim number, and a fenced evidence write compares
-  both. The ingress envelope carries the incarnation and the origin refuses
-  any other. A restored database serves nothing in this area until it is
-  reconciled.
-- **Code today.** The claim token is a counter in the row, and the envelope
-  names the deployment but no incarnation.
-- **Status.** reported.
-- **Consequence.** After a database restore the counter is granted again,
-  and a scan that held a claim before the restore writes evidence under it.
-  The restored nonce table (see
-  [Conforming](#conforming), formerly `RUN-3`)
-  has forgotten an envelope that is still inside its window, and
-  the mutation is accepted a second time.
-- **Support.** `tokens_never_repeat`, `restore_fences_earlier_claims`,
-  `earlier_envelope_refused`, `reconciling_admits_nothing`; counterexamples
-  `counter_only_token_admits_old_holder`, `unbound_envelope_replays`;
-  vectors `runtime-restore/prerestore-claim-fenced`,
-  `runtime-restore/prerestore-envelope-refused`,
-  `runtime-restore/counter-only-token-admits-old-holder`,
-  `runtime-restore/unbound-envelope-replays`.
-- **Kind.** correctness.
-
 ### RUN-15 No targeted purge is sent
 
 - **Requires.** On a publication commit and on a route change the origin
@@ -329,12 +239,15 @@ recorded it.
   transaction. A loop writes no progress outside that transaction. Where two
   versions' bodies cannot both be right for an item, the newer behavior is
   gated on schema admission, not on which binary holds the claim.
-- **Code today.** Effects are written outside the fenced completion, as in
-  [RUN-8](#run-8-queue-claim-is-atomic-but-rows-are-still-created-on-delivery-and-effects-run-unfenced).
-- **Status.** reported; it rests on the code confirmed for RUN-8, and no
-  loop was examined across two binary versions.
-- **Consequence.** During a rolling deploy an item taken over by a worker of
-  the other version can receive both versions' effects.
+- **Code today.** Effects verify and renew claims via
+  `WorkerJobEffectFence::assert_live` before dispatch, but still execute
+  outside `complete_worker_job`, as in
+  [RUN-8](#run-8-worker-queue-jobs-enforce-record-first-claiming-and-fenced-follow-ups-while-external-effects-still-run-outside-the-completion-transaction).
+- **Status.** confirmed for `WorkerJobEffectFence`; reported across two
+  binary versions.
+- **Consequence.** During a rolling deploy an item whose external side effect
+  stalls after `assert_live` and is taken over by another binary version can
+  still receive both versions' effects.
 - **Support.** `one_version_per_item`, `mixed_versions_serial`,
   `claim_decides_version`, `interrupted_item_recoverable`; counterexample
   `Eager.eager_body_applies_both_versions`; vectors
@@ -342,43 +255,57 @@ recorded it.
   `loop-rollout/eager-body-applies-both-versions`.
 - **Kind.** correctness.
 
-### RUN-17 Nothing requires fresh evidence before a placement leaves service
-
-- **Requires.** The policy names the placements wanted, and a controller
-  operation (a job row whose claim number is compared on every step)
-  executes a drain. Starting a drain needs the policy to have dropped the
-  placement and every live object to have a presence row, verified within
-  the durability window, on another placement in service. A placement is
-  deleted only after it is draining; there is no direct delete. A live
-  object is evicted only from a draining placement. A presence row is
-  refuted only when the bytes are absent. A publication needs a fresh
-  verified copy in service. Repair copies through the per-key guard and then
-  verifies. A surface's only placement cannot be drained.
-- **Code today.** As
-  [RUN-9](#run-9-sole-copy-deletion-is-now-locked-and-guarded-while-placement-copies-remain-unfenced-and-no-drain-controller-exists):
-  no controller executes a drain, `delete_surface_placement` deletes an
-  in-service placement with no check of other copies, and the copy phase is
-  unfenced. No guard on drain exists, so none evaluates the age of a
-  presence row.
-- **Status.** confirmed for the code cited in RUN-9 (the missing controller
-  by absence). The freshness rule is a requirement on a guard the code does
-  not have.
-- **Consequence.** Today a placement holding the last copy can be deleted
-  directly. A drain guard written as "every live object has a presence row
-  on another active placement" would still lose data: a provider can lose an
-  object after its row was written, and the drain that row justifies removes
-  the copy that exists.
-- **Support.** `live_object_has_verified_copy`, `drain_needs_fresh_copies`,
-  `delete_only_after_drain`, `serving_copy_not_evicted`, `repair_finishes`,
-  `drain_finishes`; counterexample
-  `StaleRow.stale_row_drain_loses_last_copy`; vectors
-  `placement-drain/stale-row-drain-loses-last-copy`,
-  `placement-drain/stale-row-drain-refused`,
-  `placement-drain/delete-in-service-placement-refused`,
-  `placement-drain/only-placement-cannot-drain`.
-- **Kind.** correctness.
-
 ## Conforming
+
+- **Manifest-driven coordination mechanism admissibility at Native startup
+  (formerly `RUN-1`, confirmed).** `build_startup_mechanism_manifest` and
+  `validate_startup_mechanism_manifest`
+  (`crates/hub/aos-hub-native/src/serve_cmd.rs:330`, `:336`, `:1606-1607`,
+  `:1642-1842`) evaluate durability, non-observation guards, and commit-time
+  token carriage across `publish_lease`, `controller_leases`,
+  `placement_scan_claims`, `worker_job_executions`, `request_rate_limiter`,
+  and `hybrid_ingress_replay` at Native startup, refusing unfenced exclusion
+  mechanisms in replicated and hybrid topologies (`admissible_multi_fenced`,
+  `exclusion_transfers`).
+- **Drain-first placement deletion and fenced scan/drain object copy commits
+  (formerly `RUN-9` and `RUN-17`, confirmed).** `delete_surface_placement`
+  (`crates/hub/aos-hub-db/src/db/queries/topology/placements_mutations_apply_snapshot_from_placement.rs:1547`,
+  `:2096`) and control-plane plans/applies
+  (`crates/hub/aos-hub-service/src/service/operations/topology/placements_plans.rs:723`,
+  `placements_mutations.rs:962`) forbid direct deletion of `'active'`
+  placements (requiring a `'draining'` transition first), enforce
+  `SOLE_LIVE_COPY_DRAIN_GUARD` with `MAX_COPY_VERIFICATION_AGE_SECS` sibling
+  freshness under the surface row lock, and protect pinned `'retired'`
+  publications; `PlacementDrainController` and `placement_scan.rs:413-445`,
+  `:1294-1460` fence every scan/drain physical copy against claim
+  takeover/expiry, post-restore incarnation bumps, concurrent source/destination
+  placement state/version changes, and catalog digest mismatches
+  (`live_object_has_verified_copy`, `delete_only_after_drain`,
+  `drained_can_be_removed`).
+- **Deployment incarnation binding in scan claims, worker job claims, and
+  hybrid ingress envelopes (formerly `RUN-14`, confirmed).**
+  `format_incarnation_claim_token`, `parse_incarnation_claim_token`, and
+  `claim_token_incarnation`
+  (`crates/hub/aos-hub-db/src/db/restore_fencing.rs:75-121`) bind
+  `placement_scan_claims`
+  (`placements_mutations_create_placement_equivalence.rs:313`,
+  `placement_scan.rs:413`) and `worker_job_executions` (`worker_jobs.rs:62`,
+  `:93-97`, `:166`, `:212`) to durable `deployment_incarnation`;
+  `HybridIngressAssertion` (`hybrid_ingress.rs:147`, `:555`, `:809-830`,
+  `server.rs:398`, `egress_nonce.rs:122`, `hub-worker/src/hybrid.rs`) carries
+  and enforces `deployment_incarnation`; and post-restore quarantine refuses
+  mutating scan, job, and ingress operations until `reconcile_post_restore`
+  (`tokens_never_repeat`, `restore_fences_earlier_claims`,
+  `earlier_envelope_refused`).
+
+- **Deterministic business operation IDs on Native storage-work mutation
+  plans (formerly `RUN-7`, confirmed).**
+  `StorageWorkOperation::deterministic_operation_id`
+  (`crates/hub/aos-hub-db/src/storage_work.rs:438-460`, wired into Native
+  plan construction in `crates/hub/aos-hub-native/src/storage_work.rs`)
+  populates stable cross-retry `operation_id`s on mutating plans, consumed by
+  Worker per-key guard receipts via `effective_operation_id()`
+  (`storage_work.rs:1146`, `resend_is_replay`, `effect_once`).
 
 - **Durable hybrid ingress replay protection and multi-key rotation (formerly
   `RUN-3`, confirmed).** All mutating hybrid ingress requests record

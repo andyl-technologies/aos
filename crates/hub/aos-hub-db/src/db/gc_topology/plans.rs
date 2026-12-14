@@ -2,20 +2,20 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result, bail};
 use sha2::{Digest as _, Sha256};
 
 use crate::backend::{CheckedStatement, Statement};
-use crate::db::Database;
+use crate::db::{AtomicPlanCommit, Database};
 
 use super::types::{
+    ApplyCacheGcPlan, BeginCacheGcGeneration, CacheGcActionDependencyInput, CacheGcCoverageError,
+    CacheGcPlanActionInput, CacheGcPlanActionView, CacheGcPlanObjectActionInput,
+    CacheGcPlanObjectInput, CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord,
+    CreateCacheGcPlan, DELETE_CAPABILITY_MAX_AGE_SECS, cache_gc_gen_staged_roots_config_key,
     cache_gc_manifest_digest, digest_text, epoch_assertion_statement, epoch_update_statement,
-    staged_cache_seeds, staged_store_closure, validate_gc_policy, validate_optional_provider_version,
-    validate_stable_key, validate_store_hash, ApplyCacheGcPlan, BeginCacheGcGeneration,
-    CacheGcActionDependencyInput, CacheGcCoverageError, CacheGcPlanActionInput,
-    CacheGcPlanActionView, CacheGcPlanObjectActionInput, CacheGcPlanObjectInput,
-    CacheGcPlanObjectView, CacheGcPlanView, CacheGcPolicyRecord, CreateCacheGcPlan,
-    DELETE_CAPABILITY_MAX_AGE_SECS,
+    staged_cache_seeds, staged_store_closure, validate_gc_policy,
+    validate_optional_provider_version, validate_stable_key, validate_store_hash,
 };
 
 impl Database {
@@ -34,12 +34,27 @@ impl Database {
         cache_id: i64,
         created_at: i64,
     ) -> Result<()> {
+        let statements = Self::new_cache_gc_topology_statements(cache_id, created_at)?;
+        self.backend.checked_batch(&statements).await
+    }
+
+    /// Builds the checked SQL statements that initialize GC topology rows for a
+    /// newly created binary cache so creation and GC initialization can commit
+    /// in one atomic batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `cache_id` is not positive.
+    pub(in crate::db) fn new_cache_gc_topology_statements(
+        cache_id: i64,
+        created_at: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         if cache_id <= 0 {
             bail!("cache GC initialization requires a positive cache id");
         }
         let epoch_owner_token = uuid::Uuid::new_v4().simple().to_string();
         let empty_inventory_digest = hex::encode(Sha256::digest([]));
-        let statements = vec![
+        Ok(vec![
             Statement::new(
                 "INSERT INTO cache_inventory_generations
                  (cache_id, generation, owner_token, lease_expires_at,
@@ -86,8 +101,7 @@ impl Database {
                 vals![cache_id, created_at],
             )
             .expecting(1),
-        ];
-        self.backend.checked_batch(&statements).await
+        ])
     }
 
     async fn cache_gc_generation_topology_digest(
@@ -292,6 +306,231 @@ impl Database {
         confirmation_hash: &str,
         acknowledged_by: &str,
         acknowledged_at: i64,
+    ) -> Result<String> {
+        self.apply_cache_gc_first_sweep_acknowledgement_inner(
+            acknowledgement_id,
+            claim_id,
+            actor_scope_digest,
+            confirmation_hash,
+            acknowledged_by,
+            acknowledged_at,
+            None,
+        )
+        .await
+    }
+
+    /// Atomically creates (when not already present) and applies a first-sweep
+    /// acknowledgement together with its reviewing control-plan commit in one
+    /// checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a stale, expired, or mismatched acknowledgement or
+    /// plan, invalid identities, control-plan commit failure, or database
+    /// failure.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn acknowledge_cache_gc_first_sweep_with_plan(
+        &self,
+        acknowledgement_id: &str,
+        cache_id: i64,
+        gc_plan_id: &str,
+        expected_cache_epoch: i64,
+        expected_gc_policy_version: i64,
+        gc_manifest_digest: &str,
+        confirmation_hash: &str,
+        claim_id: &str,
+        actor_scope_digest: &str,
+        actor: &str,
+        now: i64,
+        expires_at: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<String> {
+        validate_stable_key(acknowledgement_id, "first-sweep acknowledgement id")?;
+        validate_stable_key(gc_plan_id, "cache GC plan id")?;
+        validate_stable_key(claim_id, "first-sweep epoch claim id")?;
+        if actor_scope_digest.is_empty()
+            || gc_manifest_digest.is_empty()
+            || confirmation_hash.is_empty()
+            || actor.trim().is_empty()
+            || expires_at <= now
+        {
+            bail!("first-sweep acknowledgement input is invalid");
+        }
+        // Check delete-capability precondition before opening the batch.
+        if self
+            .backend
+            .query_opt(
+                "SELECT placement.name
+                 FROM surface_placement_effective placement
+                 LEFT JOIN bindings binding ON binding.id = placement.binding_id
+                 LEFT JOIN binding_write_revisions revision
+                   ON revision.binding_id = placement.binding_id
+                  AND revision.revision = placement.authority_observed_binding_write_revision
+                 LEFT JOIN binding_write_state write_state
+                   ON write_state.binding_id = placement.binding_id
+                 LEFT JOIN oci_conditional_delete_capabilities capability
+                   ON capability.binding_id = placement.binding_id
+                  AND capability.binding_write_revision =
+                    write_state.current_write_revision
+                 WHERE placement.cache_id = ?1
+                   AND (COALESCE(binding.kind, '') = 'r2'
+                     OR (COALESCE(binding.kind, '') <> 'deployment_r2'
+                       AND (placement.requires_conditional_writes <> 1
+                         OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
+                     OR (binding.kind = 'deployment_r2'
+                       AND (COALESCE(capability.state, '') <> 'valid'
+                         OR capability.binding_resource_version <>
+                           binding.resource_version
+                         OR capability.observed_at < ?2)))
+                 LIMIT 1",
+                &vals![cache_id, now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS)],
+            )
+            .await?
+            .is_some()
+        {
+            bail!("cache has a placement without a validated identity-checked deletion capability");
+        }
+        let statements = [
+            Self::atomic_commit_topology_plan_statement(plan_commit)?,
+            Statement::new(
+                "INSERT INTO cache_gc_first_sweep_acknowledgements
+                 (acknowledgement_id, cache_id, gc_plan_id, state,
+                  expected_cache_epoch, expected_gc_policy_version,
+                  gc_manifest_digest, confirmation_hash, created_by,
+                  created_at, expires_at, acknowledged_by, acknowledged_at)
+                 SELECT ?1, plan.cache_id, plan.plan_id, 'applied', ?4, ?5,
+                        ?6, ?7, ?8, ?9, ?10, ?8, ?9
+                 FROM cache_gc_plans plan
+                 JOIN cache_gc_state state ON state.cache_id = plan.cache_id
+                 JOIN cache_gc_heads head ON head.cache_id = state.cache_id
+                 JOIN cache_gc_policies policy ON policy.cache_id = plan.cache_id
+                 WHERE plan.cache_id = ?2 AND plan.plan_id = ?3
+                   AND plan.expected_epoch = ?4 AND plan.manifest_digest = ?6
+                   AND plan.confirmation_hash = ?7
+                   AND plan.actor_scope_digest = ?11
+                   AND plan.created_at <= ?9 AND plan.expires_at > ?9
+                   AND plan.applied_at IS NULL
+                   AND EXISTS (SELECT 1 FROM cache_gc_plan_build_assertions assertion
+                     WHERE assertion.cache_id = plan.cache_id
+                       AND assertion.plan_id = plan.plan_id AND assertion.ok = 1)
+                   AND state.epoch = ?4 AND state.destructive_enabled = 0
+                   AND head.first_sweep_acknowledgement_id IS NULL
+                   AND head.current_mark_generation_id = plan.generation_id
+                   AND policy.resource_version = ?5",
+                vals![
+                    acknowledgement_id,
+                    cache_id,
+                    gc_plan_id,
+                    expected_cache_epoch,
+                    expected_gc_policy_version,
+                    gc_manifest_digest,
+                    confirmation_hash,
+                    actor,
+                    now,
+                    expires_at,
+                    actor_scope_digest
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_state
+                 SET epoch = epoch + 1, epoch_owner_token = ?3,
+                     topology_generation = topology_generation + 1,
+                     destructive_enabled = 1,
+                     resource_version = resource_version + 1
+                 WHERE cache_id = ?1 AND epoch = ?2
+                   AND destructive_enabled = 0
+                   AND NOT EXISTS (
+                     SELECT 1 FROM surface_placement_effective placement
+                     LEFT JOIN bindings binding
+                       ON binding.id = placement.binding_id
+                     LEFT JOIN binding_write_revisions revision
+                       ON revision.binding_id = placement.binding_id
+                      AND revision.revision = placement.authority_observed_binding_write_revision
+                     LEFT JOIN binding_write_state write_state
+                       ON write_state.binding_id = placement.binding_id
+                     LEFT JOIN oci_conditional_delete_capabilities capability
+                       ON capability.binding_id = placement.binding_id
+                      AND capability.binding_write_revision =
+                        write_state.current_write_revision
+                     WHERE placement.cache_id = ?1
+                       AND (COALESCE(binding.kind, '') = 'r2'
+                         OR (COALESCE(binding.kind, '') <> 'deployment_r2'
+                           AND (placement.requires_conditional_writes <> 1
+                             OR COALESCE(revision.conditional_writes_supported, 0) <> 1))
+                         OR (binding.kind = 'deployment_r2'
+                           AND (COALESCE(capability.state, '') <> 'valid'
+                             OR capability.binding_resource_version <>
+                               binding.resource_version
+                             OR capability.observed_at < ?5))))
+                   AND EXISTS (SELECT 1
+                     FROM cache_gc_first_sweep_acknowledgements acknowledgement
+                     WHERE acknowledgement.acknowledgement_id = ?4
+                       AND acknowledgement.cache_id = ?1
+                       AND acknowledgement.state = 'applied')",
+                vals![
+                    cache_id,
+                    expected_cache_epoch,
+                    claim_id,
+                    acknowledgement_id,
+                    now.saturating_sub(DELETE_CAPABILITY_MAX_AGE_SECS)
+                ],
+            )
+            .expecting(1),
+            Statement::new(
+                "UPDATE cache_gc_heads
+                 SET first_sweep_acknowledgement_id = ?2,
+                     first_sweep_acknowledgement_state = 'applied',
+                     first_sweep_acknowledged_at = ?3,
+                     resource_version = resource_version + 1,
+                     updated_at = ?3
+                 WHERE cache_id = ?1
+                   AND first_sweep_acknowledgement_id IS NULL
+                   AND EXISTS (SELECT 1
+                     FROM cache_gc_first_sweep_acknowledgements acknowledgement
+                     WHERE acknowledgement.acknowledgement_id = ?2
+                       AND acknowledgement.cache_id = ?1
+                       AND acknowledgement.state = 'applied')",
+                vals![cache_id, acknowledgement_id, now],
+            )
+            .expecting(1),
+            Statement::new(
+                "INSERT INTO cache_gc_epoch_assertions
+                 (mutation_id, cache_id, expected_epoch, resulting_epoch,
+                  epoch_owner_token, mutation_kind, ok, asserted_at)
+                 VALUES (?1, ?2, ?3, ?3 + 1, ?1, 'topology',
+                   CASE WHEN EXISTS (SELECT 1 FROM cache_gc_state
+                     WHERE cache_id = ?2 AND epoch = ?3 + 1
+                       AND epoch_owner_token = ?1 AND destructive_enabled = 1)
+                     AND EXISTS (SELECT 1 FROM cache_gc_heads
+                       WHERE cache_id = ?2
+                         AND first_sweep_acknowledgement_id = ?4
+                         AND first_sweep_acknowledgement_state = 'applied')
+                   THEN 1 ELSE 0 END, ?5)",
+                vals![
+                    claim_id,
+                    cache_id,
+                    expected_cache_epoch,
+                    acknowledgement_id,
+                    now
+                ],
+            )
+            .expecting(1),
+        ];
+        self.backend.checked_batch(&statements).await?;
+        Ok(acknowledgement_id.to_string())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn apply_cache_gc_first_sweep_acknowledgement_inner(
+        &self,
+        acknowledgement_id: &str,
+        claim_id: &str,
+        actor_scope_digest: &str,
+        confirmation_hash: &str,
+        acknowledged_by: &str,
+        acknowledged_at: i64,
+        _unused: Option<()>,
     ) -> Result<String> {
         validate_stable_key(acknowledgement_id, "first-sweep acknowledgement id")?;
         validate_stable_key(claim_id, "first-sweep epoch claim id")?;
@@ -577,12 +816,59 @@ impl Database {
         mutation_id: &str,
         updated_at: i64,
     ) -> Result<()> {
+        self.set_cache_gc_policy_topology_inner(
+            policy,
+            expected_epoch,
+            mutation_id,
+            updated_at,
+            None,
+        )
+        .await
+    }
+
+    /// Replaces cache-global sweep mechanics under policy-version and epoch CAS
+    /// and atomically commits the reviewing control plan in one checked SQL batch.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for invalid policy, stale versions, control-plan commit
+    /// failure, or database failure.
+    pub async fn set_cache_gc_policy_topology_with_plan(
+        &self,
+        policy: &CacheGcPolicyRecord,
+        expected_epoch: i64,
+        mutation_id: &str,
+        updated_at: i64,
+        plan_commit: &AtomicPlanCommit<'_>,
+    ) -> Result<()> {
+        self.set_cache_gc_policy_topology_inner(
+            policy,
+            expected_epoch,
+            mutation_id,
+            updated_at,
+            Some(plan_commit),
+        )
+        .await
+    }
+
+    async fn set_cache_gc_policy_topology_inner(
+        &self,
+        policy: &CacheGcPolicyRecord,
+        expected_epoch: i64,
+        mutation_id: &str,
+        updated_at: i64,
+        plan_commit: Option<&AtomicPlanCommit<'_>>,
+    ) -> Result<()> {
         validate_gc_policy(policy)?;
         validate_stable_key(mutation_id, "cache GC policy mutation id")?;
         if expected_epoch < 0 || policy.resource_version <= 0 {
             bail!("expected cache epoch and policy version are invalid");
         }
-        let statements = vec![
+        let mut statements = Vec::with_capacity(4);
+        if let Some(commit) = plan_commit {
+            statements.push(Self::atomic_commit_topology_plan_statement(commit)?);
+        }
+        statements.extend([
             Statement::new(
                 "UPDATE cache_gc_policies SET unreferenced_grace_secs = ?2,
                    soft_max_bytes = ?3, soft_max_objects = ?4,
@@ -624,7 +910,7 @@ impl Database {
                     policy.resource_version + 1
                 ),
             ),
-        ];
+        ]);
         self.backend.checked_batch(&statements).await
     }
 
@@ -646,8 +932,23 @@ impl Database {
         mutation_id: &str,
         changed_at: i64,
     ) -> Result<()> {
+        let statements = Self::advance_cache_gc_topology_generation_statements(
+            cache_id,
+            expected_epoch,
+            mutation_id,
+            changed_at,
+        )?;
+        self.backend.checked_batch(&statements).await
+    }
+
+    pub(crate) fn advance_cache_gc_topology_generation_statements(
+        cache_id: i64,
+        expected_epoch: i64,
+        mutation_id: &str,
+        changed_at: i64,
+    ) -> Result<Vec<CheckedStatement>> {
         validate_stable_key(mutation_id, "cache topology mutation id")?;
-        let statements = vec![
+        Ok(vec![
             epoch_update_statement(
                 cache_id,
                 expected_epoch,
@@ -662,8 +963,7 @@ impl Database {
                 changed_at,
                 "1 = 1",
             ),
-        ];
-        self.backend.checked_batch(&statements).await
+        ])
     }
 
     /// Persists a complete immutable relational GC plan.
@@ -761,8 +1061,9 @@ impl Database {
         {
             bail!("cache GC plan digests do not match their canonical relational inputs");
         }
-        let mut statements = vec![Statement::new(
-            "INSERT INTO cache_gc_plans
+        let mut statements = vec![
+            Statement::new(
+                "INSERT INTO cache_gc_plans
                  (plan_id, cache_id, generation_id, expected_epoch,
                   input_versions_digest, manifest_digest, actor_scope_digest,
                   confirmation_hash, created_by, request_idempotency_key,
@@ -779,23 +1080,24 @@ impl Database {
                    AND generation.expected_epoch = ?4
                    AND state.epoch = ?4
                    AND head.current_mark_generation_id = generation.generation_id",
-            vals![
-                input.plan_id,
-                input.cache_id,
-                input.generation_id,
-                input.expected_epoch,
-                input.input_versions_digest,
-                input.manifest_digest,
-                input.actor_scope_digest,
-                input.confirmation_hash,
-                input.created_by,
-                input.request_idempotency_key,
-                input.request_digest,
-                input.created_at,
-                input.expires_at
-            ],
-        )
-        .expecting(1)];
+                vals![
+                    input.plan_id,
+                    input.cache_id,
+                    input.generation_id,
+                    input.expected_epoch,
+                    input.input_versions_digest,
+                    input.manifest_digest,
+                    input.actor_scope_digest,
+                    input.confirmation_hash,
+                    input.created_by,
+                    input.request_idempotency_key,
+                    input.request_digest,
+                    input.created_at,
+                    input.expires_at
+                ],
+            )
+            .expecting(1),
+        ];
         // The v1 GC schema requires a delete-credential foreign key. R2 uses
         // a separate validated capability, so its marker stays invalid and
         // headless; no storage secret can be resolved through this row.
@@ -1277,6 +1579,29 @@ impl Database {
         if input.cache_id <= 0 || input.expected_epoch < 0 {
             bail!("cache GC generation has invalid cache or epoch");
         }
+        // CACHE-6: freeze staged-release store roots at mark begin (under the
+        // expected epoch) so completion checks begin-time roots rather than
+        // querying live staged tables.
+        let staged_seed_rows = self
+            .backend
+            .query(
+                &format!(
+                    "SELECT DISTINCT staged_seed.cache_object_id
+                     FROM ({staged_seeds}) staged_seed
+                     ORDER BY staged_seed.cache_object_id",
+                    staged_seeds = staged_cache_seeds("?1", "?2"),
+                ),
+                &vals![input.cache_id, input.cutoff_at],
+            )
+            .await?;
+        let mut frozen_staged_roots = Vec::with_capacity(staged_seed_rows.len());
+        for row in staged_seed_rows {
+            frozen_staged_roots.push(row.get::<i64>(0)?);
+        }
+        let frozen_staged_roots_json = serde_json::to_string(&frozen_staged_roots)
+            .context("encoding frozen staged roots for cache GC generation")?;
+        let staged_roots_key =
+            cache_gc_gen_staged_roots_config_key(input.cache_id, &input.generation_id);
         let statements = vec![
             Statement::new(
                 "INSERT INTO cache_gc_generations
@@ -1297,12 +1622,7 @@ impl Database {
                ON inventory.cache_id = state.cache_id
               AND inventory.generation = state.inventory_generation
              WHERE state.cache_id = ?2 AND state.epoch = ?4
-               AND inventory.state = 'published'
-               AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                 WHERE ticket.cache_id = state.cache_id AND (
-                   ticket.active_cache_slot = 1 OR
-                   (ticket.state = 'completed'
-                     AND ticket.covered_inventory_generation IS NULL)))",
+               AND inventory.state = 'published'",
                 vals![
                     input.generation_id,
                     input.cache_id,
@@ -1395,6 +1715,12 @@ impl Database {
                 vals![input.cache_id, input.generation_id],
             )
             .unchecked(),
+            Statement::new(
+                "INSERT INTO instance_config (config_key, value) VALUES (?1, ?2)
+                 ON CONFLICT(config_key) DO UPDATE SET value = excluded.value",
+                vals![staged_roots_key, frozen_staged_roots_json],
+            )
+            .unchecked(),
         ];
         self.backend.checked_batch(&statements).await
     }
@@ -1478,14 +1804,19 @@ impl Database {
 
     /// Publishes a mark generation if its captured cache inputs remain current.
     ///
-    /// Coverage failures remain attached and make destructive plan apply
-    /// impossible. Unmarked objects receive their first-unreferenced time once;
-    /// marked objects clear it.
+    /// Clean marks verify the frozen begin-time roots (including frozen staged
+    /// roots) and reference closure, stamp `unreferenced_since` on unmarked
+    /// objects, clear it on marked objects, and advance `cache_gc_heads`.
+    ///
+    /// Marks with recorded coverage errors (`cache_gc_generation_coverage_errors`)
+    /// complete in an unclean state under the same epoch guard without stamping
+    /// `unreferenced_since` or advancing `cache_gc_heads`, so they can never
+    /// support a GC plan or apply (`CACHE-6`).
     ///
     /// # Errors
     ///
-    /// Returns an error for a stale epoch/input generation, a terminal mark, or
-    /// database failure.
+    /// Returns an error for a stale epoch/input generation, missing marks when
+    /// no coverage errors are recorded, a terminal mark, or database failure.
     pub async fn complete_cache_gc_generation(
         &self,
         cache_id: i64,
@@ -1496,7 +1827,11 @@ impl Database {
         let Some(row) = self
             .backend
             .query_opt(
-                "SELECT cutoff_at FROM cache_gc_generations
+                "SELECT cutoff_at,
+                        (SELECT COUNT(*) FROM cache_gc_generation_coverage_errors coverage
+                         WHERE coverage.cache_id = cache_gc_generations.cache_id
+                           AND coverage.generation_id = cache_gc_generations.generation_id)
+                 FROM cache_gc_generations
                  WHERE cache_id = ?1 AND generation_id = ?2",
                 &vals![cache_id, generation_id],
             )
@@ -1505,15 +1840,65 @@ impl Database {
             bail!("cache GC generation not found");
         };
         let cutoff_at: i64 = row.get(0)?;
-        let statements = vec![
-            Statement::new(
-                format!(
-                    "UPDATE cache_gc_generations SET state = 'complete',
+        let staged_coverage_errors: i64 = row.get(1)?;
+        let frozen_staged_roots = self
+            .frozen_cache_gc_generation_staged_roots(cache_id, generation_id)
+            .await?;
+        let frozen_staged_count = i64::try_from(frozen_staged_roots.len())?;
+
+        // CACHE-6: when coverage errors were recorded on this mark generation,
+        // allow unclean completion under the begin-time epoch guard, but stamp
+        // nothing on `cache_objects` and do NOT advance `cache_gc_heads` so no
+        // plan or apply may consume this mark.
+        if staged_coverage_errors > 0 {
+            let unclean_statement = Statement::new(
+                "UPDATE cache_gc_generations SET state = 'complete',
                    scanned_object_count = (SELECT COUNT(*) FROM cache_objects
                      WHERE cache_id = ?1 AND lifecycle_state = 'active'),
                    root_count = (SELECT COUNT(*) FROM cache_gc_generation_roots
-                     WHERE cache_id = ?1 AND generation_id = ?2)
-                     + (SELECT COUNT(*) FROM ({staged_seeds}) staged_seed),
+                     WHERE cache_id = ?1 AND generation_id = ?2) + ?5,
+                   marked_object_count = (SELECT COUNT(*) FROM cache_gc_marks
+                     WHERE cache_id = ?1 AND generation_id = ?2),
+                   coverage_error_count = (SELECT COUNT(*)
+                     FROM cache_gc_generation_coverage_errors
+                     WHERE cache_id = ?1 AND generation_id = ?2),
+                   completed_at = ?3
+                 WHERE cache_id = ?1 AND generation_id = ?2 AND state = 'building'
+                   AND cutoff_at = ?4
+                   AND EXISTS (SELECT 1 FROM cache_gc_state state
+                     JOIN cache_gc_policies policy ON policy.cache_id = state.cache_id
+                     WHERE state.cache_id = ?1
+                       AND state.epoch = expected_epoch
+                       AND state.root_generation = root_generation
+                       AND state.object_graph_generation = object_graph_generation
+                       AND state.inventory_generation = inventory_generation
+                       AND state.topology_generation = topology_version
+                       AND policy.resource_version = gc_policy_version)
+                   AND EXISTS (SELECT 1
+                     FROM cache_gc_generation_coverage_errors coverage
+                     WHERE coverage.cache_id = ?1
+                       AND coverage.generation_id = ?2)
+                   AND NOT EXISTS (SELECT 1
+                     FROM cache_object_mutation_fences fence
+                     WHERE fence.cache_id = ?1 AND fence.state = 'active')",
+                vals![
+                    cache_id,
+                    generation_id,
+                    completed_at,
+                    cutoff_at,
+                    frozen_staged_count
+                ],
+            )
+            .expecting(1);
+            return self.backend.checked_batch(&[unclean_statement]).await;
+        }
+
+        let mut complete_sql = String::from(
+            "UPDATE cache_gc_generations SET state = 'complete',
+                   scanned_object_count = (SELECT COUNT(*) FROM cache_objects
+                     WHERE cache_id = ?1 AND lifecycle_state = 'active'),
+                   root_count = (SELECT COUNT(*) FROM cache_gc_generation_roots
+                     WHERE cache_id = ?1 AND generation_id = ?2) + ?5,
                    marked_object_count = (SELECT COUNT(*) FROM cache_gc_marks
                      WHERE cache_id = ?1 AND generation_id = ?2),
                    coverage_error_count = (SELECT COUNT(*)
@@ -1607,11 +1992,6 @@ impl Database {
                       AND mark.cache_object_id = object.id
                      WHERE root.cache_id = ?1 AND root.generation_id = ?2
                        AND (object.id IS NULL OR mark.cache_object_id IS NULL))
-                   AND NOT EXISTS ({staged_closure}
-                     SELECT 1 FROM retained
-                     WHERE NOT EXISTS (SELECT 1 FROM cache_gc_marks staged_mark
-                       WHERE staged_mark.cache_id = ?1 AND staged_mark.generation_id = ?2
-                         AND staged_mark.cache_object_id = retained.cache_object_id))
                    AND NOT EXISTS (
                      SELECT 1 FROM cache_gc_marks mark
                      JOIN cache_objects object ON object.id = mark.cache_object_id
@@ -1637,12 +2017,33 @@ impl Database {
                      WHERE mark.cache_id = ?1 AND mark.generation_id = ?2
                        AND (referenced.id IS NULL
                          OR referenced_mark.cache_object_id IS NULL))",
-                    staged_seeds = staged_cache_seeds("?1", "?4"),
-                    staged_closure = staged_store_closure("?1", "?4"),
-                ),
-                vals![cache_id, generation_id, completed_at, cutoff_at],
-            )
-            .expecting(1),
+        );
+        let mut complete_values = vals![
+            cache_id,
+            generation_id,
+            completed_at,
+            cutoff_at,
+            frozen_staged_count
+        ];
+        // Verify every begin-time frozen staged root is active and marked
+        // (reference closure over all marks is already verified above).
+        for (offset, staged_object_id) in frozen_staged_roots.iter().enumerate() {
+            let param = 6 + offset;
+            complete_sql.push_str(&format!(
+                " AND EXISTS (SELECT 1 FROM cache_objects staged_obj
+                    JOIN cache_gc_marks staged_mark
+                      ON staged_mark.cache_id = staged_obj.cache_id
+                     AND staged_mark.generation_id = ?2
+                     AND staged_mark.cache_object_id = staged_obj.id
+                    WHERE staged_obj.cache_id = ?1
+                      AND staged_obj.id = ?{param}
+                      AND staged_obj.lifecycle_state = 'active')"
+            ));
+            complete_values.push(crate::value::Value::Int(*staged_object_id));
+        }
+
+        let statements = vec![
+            Statement::new(complete_sql, complete_values).expecting(1),
             Statement::new(
                 "UPDATE cache_objects SET unreferenced_since = COALESCE(
                      unreferenced_since, (SELECT cutoff_at FROM cache_gc_generations
@@ -1682,12 +2083,29 @@ impl Database {
                        ON generation.cache_id = state.cache_id
                       AND generation.generation_id = ?2
                      WHERE state.cache_id = ?1 AND generation.state = 'complete'
+                       AND generation.coverage_error_count = 0
                        AND state.epoch = generation.expected_epoch)",
                 vals![cache_id, generation_id],
             )
             .expecting(1),
         ];
         self.backend.checked_batch(&statements).await
+    }
+
+    /// Reads the frozen begin-time staged-release root object IDs captured by
+    /// [`Self::begin_cache_gc_generation`] (`CACHE-6`).
+    async fn frozen_cache_gc_generation_staged_roots(
+        &self,
+        cache_id: i64,
+        generation_id: &str,
+    ) -> Result<Vec<i64>> {
+        let key = cache_gc_gen_staged_roots_config_key(cache_id, generation_id);
+        let Some(raw) = self.instance_config_get(&key).await? else {
+            return Ok(Vec::new());
+        };
+        let ids: Vec<i64> = serde_json::from_str(&raw)
+            .context("decoding frozen staged roots for cache GC generation")?;
+        Ok(ids)
     }
 
     /// Terminates an incomplete mark generation without publishing eligibility.
@@ -1821,7 +2239,49 @@ impl Database {
                    (SELECT COUNT(*) FROM cache_gc_action_dependencies dependency
                      WHERE dependency.cache_id = action.cache_id
                        AND dependency.plan_id = action.plan_id
-                       AND dependency.action_id = action.action_id),
+                       AND dependency.action_id = action.action_id)
+                   + CASE
+                       WHEN action.phase = 'narinfo' THEN (
+                         SELECT COUNT(*) FROM cache_objects target
+                         JOIN cache_object_references ref_edge
+                           ON ref_edge.cache_id = target.cache_id
+                          AND (ref_edge.referenced_cache_object_id = target.id
+                            OR ref_edge.referenced_store_hash = target.store_hash)
+                         JOIN cache_objects referrer
+                           ON referrer.id = ref_edge.cache_object_id
+                          AND referrer.cache_id = ref_edge.cache_id
+                         WHERE target.cache_id = action.cache_id
+                           AND target.narinfo_surface_object_id = action.surface_object_id
+                           AND referrer.id <> target.id
+                           AND (EXISTS (
+                             SELECT 1 FROM object_deletion_jobs prior_job
+                             WHERE prior_job.cache_id = action.cache_id
+                               AND prior_job.surface_object_id
+                                 = referrer.narinfo_surface_object_id
+                               AND prior_job.placement_id = action.placement_id
+                               AND prior_job.active_slot = 1)
+                             OR EXISTS (
+                               SELECT 1 FROM object_placements ref_presence
+                               WHERE ref_presence.cache_id = action.cache_id
+                                 AND ref_presence.surface_object_id
+                                   = referrer.narinfo_surface_object_id
+                                 AND ref_presence.placement_id = action.placement_id
+                                 AND ref_presence.state <> 'missing'))
+                       )
+                       WHEN action.phase = 'nar' THEN (
+                         SELECT COUNT(*) FROM cache_objects sharer
+                         WHERE sharer.cache_id = action.cache_id
+                           AND sharer.nar_surface_object_id = action.surface_object_id
+                           AND EXISTS (
+                             SELECT 1 FROM object_deletion_jobs prior_job
+                             WHERE prior_job.cache_id = action.cache_id
+                               AND prior_job.surface_object_id
+                                 = sharer.narinfo_surface_object_id
+                               AND prior_job.placement_id = action.placement_id
+                               AND prior_job.active_slot = 1)
+                       )
+                       ELSE 0
+                     END,
                    action.expected_provider_version
                  FROM cache_gc_plan_actions action
                  WHERE cache_id = ?1 AND plan_id = ?2
@@ -2006,6 +2466,34 @@ impl Database {
                 vals![cache_id, input.plan_id, input.now],
             )
             .expecting(expected_object_rows),
+            Statement::new(
+                "UPDATE surface_placement_observations
+                 SET completeness = 'partial',
+                     observed_at = ?3,
+                     observation_version = observation_version + 1
+                 WHERE completeness = 'complete'
+                   AND placement_id IN (
+                     SELECT DISTINCT action.placement_id
+                     FROM cache_gc_plan_actions action
+                     WHERE action.cache_id = ?1
+                       AND action.plan_id = ?2
+                       AND action.phase = 'narinfo'
+                     UNION
+                     SELECT DISTINCT presence.placement_id
+                     FROM cache_gc_plan_objects candidate
+                     JOIN cache_objects object
+                       ON object.id = candidate.cache_object_id
+                      AND object.cache_id = candidate.cache_id
+                     JOIN object_placements presence
+                       ON presence.cache_id = object.cache_id
+                      AND presence.surface_object_id = object.narinfo_surface_object_id
+                     WHERE candidate.cache_id = ?1
+                       AND candidate.plan_id = ?2
+                       AND presence.state <> 'missing'
+                   )",
+                vals![cache_id, input.plan_id, input.now],
+            )
+            .unchecked(),
             Statement::new(
                 "UPDATE surface_objects SET lifecycle_state = 'tombstoned',
                    tombstoned_at = ?3, resource_version = resource_version + 1,
@@ -2572,6 +3060,20 @@ impl Database {
             bail!("idempotent cache GC mark generation previously failed");
         }
         if generation_state.as_deref() != Some("complete") {
+            let frozen_staged_roots = self
+                .frozen_cache_gc_generation_staged_roots(cache_id, &generation_id)
+                .await?;
+            let mut closure_values = vals![cache_id, generation_id];
+            let mut staged_seed_union = String::new();
+            for (offset, staged_object_id) in frozen_staged_roots.iter().enumerate() {
+                let param = 3 + offset;
+                staged_seed_union.push_str(&format!(
+                    " UNION SELECT object.id FROM cache_objects object \
+                      WHERE object.cache_id = ?1 AND object.id = ?{param} \
+                        AND object.lifecycle_state = 'active'"
+                ));
+                closure_values.push(crate::value::Value::Int(*staged_object_id));
+            }
             let closure = Statement::new(
                 format!(
                     "INSERT INTO cache_gc_marks
@@ -2583,8 +3085,7 @@ impl Database {
                  AND object.store_hash = root.store_hash
                  AND object.lifecycle_state = 'active'
                WHERE root.cache_id = ?1 AND root.generation_id = ?2
-               UNION
-               {staged_seeds}
+               {staged_seed_union}
                UNION
                SELECT edge.referenced_cache_object_id
                FROM closure reachable
@@ -2599,13 +3100,9 @@ impl Database {
              SELECT ?1, ?2, closure.cache_object_id FROM closure
              WHERE NOT EXISTS (SELECT 1 FROM cache_gc_marks existing
                WHERE existing.cache_id = ?1 AND existing.generation_id = ?2
-                 AND existing.cache_object_id = closure.cache_object_id)",
-                    staged_seeds = staged_cache_seeds(
-                        "?1",
-                        "(SELECT cutoff_at FROM cache_gc_generations WHERE cache_id = ?1 AND generation_id = ?2)",
-                    ),
+                 AND existing.cache_object_id = closure.cache_object_id)"
                 ),
-                vals![cache_id, generation_id],
+                closure_values,
             )
             .unchecked();
             self.backend.checked_batch(&[closure]).await?;
@@ -3190,10 +3687,65 @@ pub(super) fn cache_gc_plan_apply_prefix_statements(
                        AND inventory.state = 'building'
                        AND inventory.lease_expires_at > ?5)
                    AND NOT EXISTS (SELECT 1 FROM cache_write_tickets ticket
-                     WHERE ticket.cache_id = plan.cache_id AND (
-                       ticket.active_cache_slot = 1 OR
-                       (ticket.state = 'completed'
-                         AND ticket.covered_inventory_generation IS NULL)))
+                     WHERE ticket.cache_id = plan.cache_id
+                       AND (ticket.active_cache_slot = 1 OR (
+                         ticket.state = 'completed'
+                         AND ticket.covered_inventory_generation IS NULL))
+                       AND (
+                         EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                           JOIN cache_objects candidate_obj
+                             ON candidate_obj.id = candidate.cache_object_id
+                            AND candidate_obj.cache_id = candidate.cache_id
+                           JOIN surface_objects surface
+                             ON surface.cache_id = candidate_obj.cache_id
+                            AND (surface.id = candidate_obj.narinfo_surface_object_id
+                              OR surface.id = candidate_obj.nar_surface_object_id)
+                           WHERE candidate.cache_id = plan.cache_id
+                             AND candidate.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)
+                         OR EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                           JOIN cache_objects candidate_obj
+                             ON candidate_obj.id = candidate.cache_object_id
+                            AND candidate_obj.cache_id = candidate.cache_id
+                           JOIN cache_object_references ref_edge
+                             ON ref_edge.cache_id = candidate_obj.cache_id
+                            AND (ref_edge.referenced_cache_object_id = candidate_obj.id
+                              OR ref_edge.referenced_store_hash = candidate_obj.store_hash)
+                           JOIN cache_objects referrer
+                             ON referrer.id = ref_edge.cache_object_id
+                            AND referrer.cache_id = ref_edge.cache_id
+                           JOIN surface_objects surface
+                             ON surface.cache_id = referrer.cache_id
+                            AND (surface.id = referrer.narinfo_surface_object_id
+                              OR surface.id = referrer.nar_surface_object_id)
+                           WHERE candidate.cache_id = plan.cache_id
+                             AND candidate.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)
+                         OR EXISTS (SELECT 1 FROM cache_gc_plan_objects candidate
+                           JOIN cache_objects candidate_obj
+                             ON candidate_obj.id = candidate.cache_object_id
+                            AND candidate_obj.cache_id = candidate.cache_id
+                           JOIN cache_object_references ref_edge
+                             ON ref_edge.cache_id = candidate_obj.cache_id
+                            AND ref_edge.cache_object_id = candidate_obj.id
+                           JOIN cache_objects dep
+                             ON dep.cache_id = ref_edge.cache_id
+                            AND (dep.id = ref_edge.referenced_cache_object_id
+                              OR dep.store_hash = ref_edge.referenced_store_hash)
+                           JOIN surface_objects surface
+                             ON surface.cache_id = dep.cache_id
+                            AND (surface.id = dep.narinfo_surface_object_id
+                              OR surface.id = dep.nar_surface_object_id)
+                           WHERE candidate.cache_id = plan.cache_id
+                             AND candidate.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)
+                         OR EXISTS (SELECT 1 FROM cache_gc_plan_actions action
+                           JOIN surface_objects surface
+                             ON surface.id = action.surface_object_id
+                            AND surface.cache_id = action.cache_id
+                           WHERE action.cache_id = plan.cache_id
+                             AND action.plan_id = plan.plan_id
+                             AND surface.object_key = ticket.object_key)))
                    AND NOT EXISTS (
                      SELECT 1 FROM cache_retention_subscriptions subscription
                      LEFT JOIN registry_index registry
@@ -3379,4 +3931,3 @@ pub(super) fn cache_gc_plan_apply_prefix_statements(
         .expecting(1),
     ]
 }
-

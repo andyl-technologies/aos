@@ -5,13 +5,13 @@ use std::sync::Arc;
 use aos_hub_db::db::Database;
 use aos_hub_db::db::NewSurfacePlacementSpec;
 use aos_hub_db::db::SurfaceTarget;
+use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_db::storage_work::StorageBindingSnapshot;
 use aos_hub_db::storage_work::StorageObjectIdentity;
 use aos_hub_db::storage_work::StorageWorkKey;
 use aos_hub_db::storage_work::StorageWorkOperation;
 use aos_hub_db::storage_work::StorageWorkOutcome;
 use aos_hub_db::storage_work::StorageWorkResult;
-use aos_hub_db::storage_work::STORAGE_WORK_SIGNATURE_HEADER;
 use aos_hub_service::fetch::SurfaceFetch as _;
 use axum::body::Bytes;
 use axum::http::HeaderMap;
@@ -127,6 +127,7 @@ async fn surface_with_binding(
                         0,
                         StorageWorkOutcome::Head {
                             guarded_source: None,
+                            guard_incarnation: None,
                             object: StorageObjectIdentity {
                                 provider_version,
                                 key: plan.object_key(path).unwrap(),

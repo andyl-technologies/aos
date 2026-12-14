@@ -140,6 +140,23 @@ async fn read_bounded_native_with_limit(
     }
 }
 
+/// Verifies exact streamed bytes using native bounded-memory hashing.
+///
+/// The caller must retain immutable closed-stage proof and admission around the
+/// actual provider GET. Failed observation may retry that same immutable source;
+/// this helper never changes provider/session/guard state.
+///
+/// # Errors
+/// Returns a value-free error for unavailable native/BYOB interfaces, failed
+/// input, incorrect size/full SHA/part identity, or malformed manifest geometry.
+pub(crate) async fn verify_response(
+    response: Response,
+    intent: &DirectUploadIntent,
+    parts: &[DirectManifestPart],
+) -> Result<VerifiedStreamDigest> {
+    verify_response_observed(response, intent, parts, &|_| {}).await
+}
+
 /// Observes each actual native read before integrity checks accept its bytes.
 pub(crate) async fn verify_response_observed(
     response: Response,

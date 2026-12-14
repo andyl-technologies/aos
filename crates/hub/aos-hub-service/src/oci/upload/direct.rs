@@ -72,7 +72,7 @@ impl RpcService {
                         return unavailable_response(
                             "repository could not be created for push",
                             false,
-                        )
+                        );
                     }
                 }
             }
@@ -182,7 +182,7 @@ impl RpcService {
                     StatusCode::CONFLICT,
                     DistributionErrorCode::BlobUploadInvalid,
                     "direct OCI operation changed or its retained allocation is unavailable",
-                )
+                );
             }
         };
         // A committed reservation stays occupied even if authority expires,
@@ -255,9 +255,14 @@ impl RpcService {
             .strip_prefix("token:")
             .or_else(|| claims.sub.strip_prefix("hub:"))
             .ok_or_else(direct_unauthorized)?;
+        let target_scope = self
+            .db
+            .registry_authorization_scope(registry.id)
+            .await
+            .map_err(|_| direct_unauthorized())?;
         let auth = self
             .db
-            .current_token_authority(underlying)
+            .current_token_authority_for_target(underlying, &target_scope)
             .await
             .map_err(|_| direct_unauthorized())?
             .ok_or_else(direct_unauthorized)?;
@@ -298,7 +303,7 @@ impl RpcService {
         // owner pin after that work rather than returning a pre-await identity.
         let final_auth = self
             .db
-            .current_token_authority(underlying)
+            .current_token_authority_for_target(underlying, &target_scope)
             .await
             .map_err(|_| direct_unauthorized())?
             .ok_or_else(direct_unauthorized)?;
@@ -310,17 +315,6 @@ impl RpcService {
         {
             return Err(direct_unauthorized());
         }
-        aos_hub_db::hybrid_ingress::observation::record_existing_check(
-            "oci_actor_current",
-            &(
-                &actor,
-                &auth.token_id,
-                claims.exp,
-                registry.id,
-                &registry.stable_id,
-                repository,
-            ),
-        );
         Ok((actor, auth.token_id, claims.exp))
     }
 }

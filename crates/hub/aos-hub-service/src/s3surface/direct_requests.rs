@@ -1,6 +1,6 @@
 //! Narrow direct multipart signing using the surface's private parsed credentials.
 
-use anyhow::{ensure, Result};
+use anyhow::{Result, ensure};
 
 use crate::sigv4::DirectPartCopySource;
 use crate::sigv4::DirectSignedProviderRequest;
@@ -39,8 +39,41 @@ impl S3Surface {
         path: &str,
         now: i64,
     ) -> Result<DirectSignedProviderRequest> {
+        self.external_oci_empty_put_request_with_attempt(path, None, now)
+    }
+
+    /// Signs a conditional empty PUT carrying an optional monotonic guard
+    /// attempt stamp (`EFF-3`).
+    ///
+    /// # Errors
+    /// Refuses zero attempt, public or unsafe coordinates, expiry, and invalid
+    /// signing inputs.
+    pub fn external_oci_empty_put_request_with_attempt(
+        &self,
+        path: &str,
+        attempt: Option<u64>,
+        now: i64,
+    ) -> Result<DirectSignedProviderRequest> {
         self.with_direct_params(path, now, 30, |parameters| {
-            crate::sigv4::presign_external_oci_empty_put(parameters, 30)
+            crate::sigv4::presign_external_oci_empty_put_with_attempt(parameters, attempt, 30)
+        })
+    }
+
+    /// Signs a standalone native conditional zero-byte PUT carrying an optional
+    /// monotonic guard attempt stamp (`EFF-3`).
+    ///
+    /// # Errors
+    /// Refuses zero attempt, weak ETag, public or unsafe coordinates, or
+    /// signing failure.
+    pub fn native_empty_put_request_with_attempt(
+        &self,
+        path: &str,
+        prior_etag: Option<&str>,
+        attempt: Option<u64>,
+        now: i64,
+    ) -> Result<DirectSignedProviderRequest> {
+        self.with_direct_params(path, now, 30, |parameters| {
+            crate::sigv4::presign_native_empty_put_with_attempt(parameters, prior_etag, attempt, 30)
         })
     }
 
@@ -209,8 +242,30 @@ impl S3Surface {
         now: i64,
         maximum_ttl: u32,
     ) -> Result<DirectSignedProviderRequest> {
+        self.direct_create_multipart_request_with_attempt(path, checksum, None, now, maximum_ttl)
+    }
+
+    /// Signs multipart creation with exact checksum negotiation and an optional
+    /// monotonic guard attempt stamp (`EFF-3`).
+    ///
+    /// # Errors
+    /// Returns an error for zero attempt, invalid surface, checksum
+    /// negotiation, clock/TTL, or signing failure.
+    pub fn direct_create_multipart_request_with_attempt(
+        &self,
+        path: &str,
+        checksum: DirectChecksumAlgorithm,
+        attempt: Option<u64>,
+        now: i64,
+        maximum_ttl: u32,
+    ) -> Result<DirectSignedProviderRequest> {
         self.with_direct_params(path, now, maximum_ttl, |params| {
-            crate::sigv4::presign_direct_create_multipart(params, checksum, maximum_ttl)
+            crate::sigv4::presign_direct_create_multipart_with_attempt(
+                params,
+                checksum,
+                attempt,
+                maximum_ttl,
+            )
         })
     }
 
@@ -332,9 +387,11 @@ mod tests {
             )
             .unwrap();
 
-        assert!(signed
-            .url
-            .starts_with("https://objects.example/bucket/tenant/refs/heads/main?"));
+        assert!(
+            signed
+                .url
+                .starts_with("https://objects.example/bucket/tenant/refs/heads/main?")
+        );
         assert!(signed.url.contains(
             "X-Amz-SignedHeaders=content-length%3Bhost%3Bif-match%3Bx-amz-checksum-sha256"
         ));
@@ -347,12 +404,16 @@ mod tests {
             .direct_checksum_head_request("refs/heads/main", 1_700_000_000, 30)
             .unwrap();
 
-        assert!(signed
-            .url
-            .starts_with("https://objects.example/bucket/tenant/refs/heads/main?"));
-        assert!(signed
-            .url
-            .contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-mode"));
+        assert!(
+            signed
+                .url
+                .starts_with("https://objects.example/bucket/tenant/refs/heads/main?")
+        );
+        assert!(
+            signed
+                .url
+                .contains("X-Amz-SignedHeaders=host%3Bx-amz-checksum-mode")
+        );
     }
 
     #[test]
@@ -362,18 +423,22 @@ mod tests {
             ..surface()
         };
 
-        assert!(public
-            .direct_conditional_put_request(
-                "refs/heads/main",
-                DirectWriteCondition::Absent,
-                1,
-                CHECKSUM,
-                1_700_000_000,
-                30,
-            )
-            .is_err());
-        assert!(public
-            .direct_checksum_head_request("refs/heads/main", 1_700_000_000, 30)
-            .is_err());
+        assert!(
+            public
+                .direct_conditional_put_request(
+                    "refs/heads/main",
+                    DirectWriteCondition::Absent,
+                    1,
+                    CHECKSUM,
+                    1_700_000_000,
+                    30,
+                )
+                .is_err()
+        );
+        assert!(
+            public
+                .direct_checksum_head_request("refs/heads/main", 1_700_000_000, 30)
+                .is_err()
+        );
     }
 }

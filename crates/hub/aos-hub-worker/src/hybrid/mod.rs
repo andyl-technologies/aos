@@ -25,15 +25,13 @@ mod proxy;
 mod storage_work;
 mod uploads;
 
-use std::cell::Cell;
-use std::sync::Arc;
 use std::time::Duration;
 
+use aos_hub_db::hybrid_ingress::HybridIngressKey;
 use aos_hub_db::storage_work::{
     STORAGE_BINDING_CONTROL_PATH, STORAGE_CAPABILITIES_PATH, STORAGE_CREDENTIAL_PROBE_PATH,
-    STORAGE_FROZEN_CLEANUP_PATH, STORAGE_WORK_PATH,
+    STORAGE_FROZEN_CLEANUP_PATH, STORAGE_WORK_PATH, StorageWorkKey,
 };
-use futures_util::lock::{Mutex, OwnedMutexGuard};
 use worker::{Env, Request, Response, Result};
 
 // Re-export the public and crate-internal hybrid proxy and body helpers so
@@ -46,34 +44,74 @@ pub(crate) use proxy::{
 use proxy::is_forwarded_header;
 
 const MAX_CONTROL_BODY_BYTES: usize = aos_hub_service::connect::CONNECT_REQUEST_BODY_LIMIT_BYTES;
+const DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 30;
+const MIN_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 5;
+const MAX_ORIGIN_FETCH_TIMEOUT_SECS: u64 = 120;
 
 thread_local! {
     // Buffered upload bodies share one isolate's memory. Cloudflare can run
     // other isolates in parallel, while a local workerd cannot absorb an
     // unbounded burst of large bodies in one instance.
-    static UPLOAD_GATES: [Arc<Mutex<()>>; 2] = [
-        Arc::new(Mutex::new(())),
-        Arc::new(Mutex::new(())),
-    ];
-    static NEXT_UPLOAD_GATE: Cell<usize> = const { Cell::new(0) };
+    static UPLOAD_GATE: crate::upload_gate::UploadGate = crate::upload_gate::UploadGate::new(2);
 }
 
-async fn acquire_upload_permit() -> OwnedMutexGuard<()> {
-    let gate = UPLOAD_GATES.with(|gates| {
-        NEXT_UPLOAD_GATE.with(|next| {
-            let index = next.get();
-            next.set((index + 1) % gates.len());
-            Arc::clone(&gates[index])
-        })
-    });
+async fn acquire_upload_permit() -> crate::upload_gate::UploadPermit {
+    let acquire = UPLOAD_GATE.with(crate::upload_gate::UploadGate::acquire);
+    let mut acquire = std::pin::pin!(acquire);
     loop {
-        if let Some(permit) = gate.try_lock_owned() {
-            return permit;
+        // Wake immediately in FIFO order when a permit drops; keep a coarse 1s
+        // runtime timer only while waiting so workerd's IoContext does not
+        // cancel a request queued behind another isolate turn.
+        let keepalive = std::pin::pin!(worker::Delay::from(Duration::from_secs(1)));
+        match futures_util::future::select(acquire.as_mut(), keepalive).await {
+            futures_util::future::Either::Left((permit, _)) => return permit,
+            futures_util::future::Either::Right(((), _)) => {}
         }
-        // Workerd cancels a request that only waits on an in-isolate future.
-        // A runtime timer keeps the queued request alive until a slot opens.
-        worker::Delay::from(Duration::from_millis(50)).await;
     }
+}
+
+/// Loads the active `HUB_HYBRID_INGRESS_KEY` plus an optional
+/// `HUB_HYBRID_INGRESS_PREVIOUS_KEY` for zero-downtime key rotation.
+pub(crate) fn load_hybrid_ingress_key(env: &Env) -> Result<HybridIngressKey> {
+    let active = env.secret("HUB_HYBRID_INGRESS_KEY")?.to_string();
+    let mut key = HybridIngressKey::from_utf8_secret(&active)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if let Ok(previous) = env.secret("HUB_HYBRID_INGRESS_PREVIOUS_KEY") {
+        let previous = previous.to_string();
+        if !previous.trim().is_empty() {
+            key = key
+                .with_previous_utf8(&previous)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        }
+    }
+    Ok(key)
+}
+
+/// Loads the active `HUB_STORAGE_WORK_KEY` plus an optional
+/// `HUB_STORAGE_WORK_PREVIOUS_KEY` for zero-downtime key rotation.
+pub(crate) fn load_storage_work_key(env: &Env) -> Result<StorageWorkKey> {
+    let active = env.secret("HUB_STORAGE_WORK_KEY")?.to_string();
+    let mut key = StorageWorkKey::from_utf8_secret(&active)
+        .map_err(|error| worker::Error::RustError(error.to_string()))?;
+    if let Ok(previous) = env.secret("HUB_STORAGE_WORK_PREVIOUS_KEY") {
+        let previous = previous.to_string();
+        if !previous.trim().is_empty() {
+            key = key
+                .with_previous_utf8(&previous)
+                .map_err(|error| worker::Error::RustError(error.to_string()))?;
+        }
+    }
+    Ok(key)
+}
+
+pub(super) fn origin_fetch_timeout(env: &Env) -> Duration {
+    let secs = env
+        .var("HUB_ORIGIN_FETCH_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.to_string().trim().parse::<u64>().ok())
+        .map(|secs| secs.clamp(MIN_ORIGIN_FETCH_TIMEOUT_SECS, MAX_ORIGIN_FETCH_TIMEOUT_SECS))
+        .unwrap_or(DEFAULT_ORIGIN_FETCH_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 /// Dispatches hybrid control and authenticated storage-work requests.
@@ -84,125 +122,11 @@ async fn acquire_upload_permit() -> OwnedMutexGuard<()> {
 /// object-store operation.
 pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Result<Response> {
     let path = request.url()?.path().to_owned();
-    if let Some(response) = serve_static_asset(&request, &path).await? {
-        return Ok(response);
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::cleanup::OCI_CLEANUP_PATH {
-        return crate::external_object::fetch_oci_cleanup(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::source::OCI_SOURCE_PATH {
-        return crate::external_object::fetch_oci_source(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::oci::control::EXTERNAL_OCI_PATH {
-        return crate::external_object::fetch_oci(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::stage::EXTERNAL_STAGE_PATH {
-        return crate::external_object::fetch_stage(request, env).await;
-    }
-    if path
-        == aos_hub_db::storage_authority::external_object::observation::EXTERNAL_OBSERVATION_PATH
-    {
-        return crate::external_object::fetch_observation(request, env).await;
-    }
-    if path
-        == aos_hub_db::storage_authority::external_object::observation::semantic::SEMANTIC_OBSERVATION_PATH
-    {
-        return crate::external_object::fetch_semantic_observation(request, env).await;
-    }
-    if path == crate::external_object::PATH {
-        return crate::external_object::fetch(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::external_object::copy::control::EXTERNAL_COPY_PATH {
-        return crate::external_object::fetch_copy(request, env).await;
-    }
-    if path
-        == aos_hub_db::storage_authority::external_object::copy::metadata::EXTERNAL_COPY_METADATA_PATH
-    {
-        return crate::external_object::fetch_copy_metadata(request, env).await;
-    }
-    if path == "/__hub/lease-scale-acquire" {
-        #[cfg(feature = "do-e2e")]
-        return crate::external_object::fetch_lease_scale(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
     if path == STORAGE_WORK_PATH {
         return storage_work::execute_storage_work(request, env, context).await;
     }
-    if path == aos_hub_db::oci_projection::guard::OCI_PROJECTION_PATH {
-        return crate::oci_projection::fetch(request, env).await;
-    }
-    if path == aos_hub_db::oci_cleanup::MANAGED_OCI_CLEANUP_PATH {
-        return crate::oci_cleanup::fetch(request, env).await;
-    }
-    if path == aos_hub_db::hybrid_ingress::live::candidate::query::LIVE_QUERY_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_live::candidate::query::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::hybrid_ingress::live::candidate::LIVE_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_live::candidate::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_candidate::MIRROR_CANDIDATE_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::candidate::fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_candidate::query::MIRROR_CANDIDATE_QUERY_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::membership::candidate_fetch(request, env).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::fetch(request, env, false).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_EXTERNAL_FUNCTIONAL_GUARD_BATCH_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, false).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_GUARD_LOOKUP_PATH {
-        return crate::mirror_import::guard_proof::fetch(request, env, false).await;
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_GUARD_BATCH_LOOKUP_PATH {
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, false).await;
-    }
-    if path == aos_hub_db::mirror_guard::batch::MIRROR_CANDIDATE_GUARD_BATCH_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::batch::fetch(request, env, true).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
-    if path == aos_hub_db::mirror_guard::MIRROR_CANDIDATE_GUARD_LOOKUP_PATH {
-        #[cfg(feature = "do-e2e")]
-        return crate::mirror_import::guard_proof::fetch(request, env, true).await;
-
-        #[cfg(not(feature = "do-e2e"))]
-        return Response::error("not found", 404);
-    }
     if path == STORAGE_CAPABILITIES_PATH {
         return storage_work::storage_capabilities(request, env).await;
-    }
-    if path == aos_hub_db::storage_authority::control::STORAGE_AUTHORITY_CONTROL_PATH {
-        return crate::hybrid_authority::control(request, env).await;
     }
     if path == STORAGE_BINDING_CONTROL_PATH {
         return storage_work::control_storage_binding(request, env).await;
@@ -220,15 +144,6 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
         || path == aos_hub_db::direct_upload::DIRECT_AUTHORITY_LOOKUP_PATH
     {
         return crate::direct_guard::fetch(request, env).await;
-    }
-    if path == crate::direct_upload::conformance::PATH {
-        return crate::direct_upload::conformance::fetch(request, env).await;
-    }
-    if path == crate::direct_upload::qualification::QUALIFICATION_PATH {
-        return crate::direct_upload::qualification::fetch(request, env).await;
-    }
-    if path == aos_hub_db::direct_upload::DIRECT_WORKER_DEPLOYMENT_PATH {
-        return crate::direct_upload::deployment::fetch(request, env).await;
     }
     if path.starts_with("/_internal/storage/") {
         return Response::error("not found", 404);
@@ -263,44 +178,5 @@ pub async fn fetch(request: Request, env: &Env, context: &worker::Context) -> Re
     if oci_upload::is_unrouted_oci_upload(&request.method(), &path) {
         return Response::error("hybrid storage upload is unavailable", 503);
     }
-    proxy(request, env).await
-}
-
-async fn serve_static_asset(request: &Request, path: &str) -> Result<Option<Response>> {
-    use aos_hub_service::web::assets;
-    use axum::body::Body;
-    use axum::extract::Path;
-
-    if !matches!(request.method(), worker::Method::Get | worker::Method::Head) {
-        return Ok(None);
-    }
-
-    let response = match path {
-        "/_assets/style.css" => assets::stylesheet().await,
-        "/_assets/app.js" => assets::app_js().await,
-        "/_assets/theme.js" => assets::theme_js().await,
-        "/_assets/runtime-documentation.js" => {
-            aos_hub_service::web::runtime_documentation::script().await
-        }
-        "/_assets/geist-sans-variable.woff2" => assets::font_sans().await,
-        "/_assets/geist-mono-variable.woff2" => assets::font_mono().await,
-        "/_assets/OFL.txt" => assets::font_license().await,
-        _ => {
-            let Some(asset) = path.strip_prefix("/_assets/") else {
-                return Ok(None);
-            };
-            if asset.is_empty() || asset.contains('/') || asset.contains('%') {
-                return Ok(None);
-            }
-            assets::console_asset(Path(asset.to_owned())).await
-        }
-    };
-    let response = crate::bridge_dispatch::stamp_security_headers(response);
-    let response = if request.method() == worker::Method::Head {
-        let (parts, _) = response.into_parts();
-        http::Response::from_parts(parts, Body::empty())
-    } else {
-        response
-    };
-    crate::bridge::to_worker(response).await.map(Some)
+    proxy(request, env, context).await
 }
