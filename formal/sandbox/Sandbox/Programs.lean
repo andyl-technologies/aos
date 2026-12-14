@@ -117,8 +117,8 @@ structure Program where
 after its directory under `vectors/`. -/
 def modelCommands : List String :=
   ["activation", "admit", "attach", "audit", "caches", "cli", "commands", "confine", "disclosure",
-   "environment", "exports", "firewall", "frame", "ids", "layers", "layout", "nesting", "netsteps",
-   "network", "ports", "procedure", "quota", "reply", "report", "request",
+   "environment", "exports", "firewall", "frame", "ids", "layers", "layout", "net-proxy",
+   "nesting", "netsteps", "network", "ports", "procedure", "quota", "reply", "report", "request",
    "requests", "secrets", "spec", "tree", "unit", "update", "values"]
 
 /-- The command that prints this table; checked by `tests/formal`, not a
@@ -250,9 +250,35 @@ def logs : Program where
     [.nftablesWrite, .storeMount, .bindMount, .rootfsWrite, .secretRead, .auditWrite, .unitControl,
      .nixDaemon, .network]
 
+/-- The shared multi-tenant host network proxy (`CONNECT` + content-addressed fetch). -/
+def netProxy : Program where
+  name := "aos-net-proxy"
+  role := "Shared unprivileged host network trust boundary: authenticates sandboxes via " ++
+    "nftables SO_MARK or UDS SO_PEERCRED/SO_PEERPIDFD, enforces hostname/SNI/IP-pinned " ++
+    "CONNECT egress and hash-verified content-addressed fetches."
+  identity := .system "aos-net-proxy"
+  modules := ["Sandbox.NetProxy"]
+  vectors := ["net-proxy"]
+  denied :=
+    [.hostRoot, .nftablesWrite, .storeMount, .bindMount, .rootfsWrite, .secretRead, .auditWrite,
+     .unitControl, .nixDaemon]
+
+/-- The per-sandbox attenuated Nix worker and REAPI v2 execution build broker. -/
+def buildBroker : Program where
+  name := "aos-build-broker"
+  role := "Per-sandbox attenuated Nix worker and REAPI v2 execution broker: enforces immutable " ++
+    "BuildScope and taint lattice, delegates live fetches to aos-net-proxy, spawns ephemeral " ++
+    "workers via aos-sandboxd, and promotes outputs under openat2."
+  identity := .root
+  modules := ["Sandbox.NetProxy", "Sandbox.Nesting", "Sandbox.Layout"]
+  vectors := ["net-proxy", "nesting", "layout"]
+  denied :=
+    [.nftablesWrite, .storeMount, .bindMount, .rootfsWrite, .secretRead, .auditWrite,
+     .unitControl, .nixDaemon, .network]
+
 /-- Every program of the AOS local sandbox. -/
 def programs : List Program :=
-  [cli, daemon, init, rootfs, tree, net, store, bind, exec, logs]
+  [cli, daemon, init, rootfs, tree, net, store, bind, exec, logs, netProxy, buildBroker]
 
 /-- Without repeats, keeping the first occurrence of each name. -/
 def unique : List String → List String
@@ -356,5 +382,34 @@ theorem logs_read_only :
       logs.mayHold .bindMount = false ∧ logs.mayHold .rootfsWrite = false ∧
       logs.mayHold .secretRead = false ∧ logs.mayHold .auditWrite = false ∧
       logs.mayHold .unitControl = false ∧ logs.mayHold .network = false := by decide
+
+/-- `aos-net-proxy` runs unprivileged as `aos-net-proxy` and holds only outbound
+network capability (no host root, firewall, mount, secret, audit, or unit control). -/
+theorem netProxy_unprivileged_network_only :
+    netProxy.identity = .system "aos-net-proxy" ∧
+      netProxy.mayHold .network = true ∧
+      netProxy.mayHold .hostRoot = false ∧
+      netProxy.mayHold .nftablesWrite = false ∧
+      netProxy.mayHold .storeMount = false ∧
+      netProxy.mayHold .bindMount = false ∧
+      netProxy.mayHold .rootfsWrite = false ∧
+      netProxy.mayHold .secretRead = false ∧
+      netProxy.mayHold .auditWrite = false ∧
+      netProxy.mayHold .unitControl = false ∧
+      netProxy.mayHold .nixDaemon = false := by decide
+
+/-- `aos-build-broker` never opens external network sockets directly (delegating
+all live fetches to `aos-net-proxy`) and holds no direct firewall, mount,
+rootfs, secret, audit, unit-control, or host nix-daemon capability. -/
+theorem buildBroker_no_external_network :
+    buildBroker.mayHold .network = false ∧
+      buildBroker.mayHold .nftablesWrite = false ∧
+      buildBroker.mayHold .storeMount = false ∧
+      buildBroker.mayHold .bindMount = false ∧
+      buildBroker.mayHold .rootfsWrite = false ∧
+      buildBroker.mayHold .secretRead = false ∧
+      buildBroker.mayHold .auditWrite = false ∧
+      buildBroker.mayHold .unitControl = false ∧
+      buildBroker.mayHold .nixDaemon = false := by decide
 
 end Sandbox.Programs

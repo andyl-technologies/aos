@@ -1,0 +1,4 @@
+{"matches":
+ [{"parentMatches": false, "host": "api.github.com", "childMatches": true},
+  {"parentMatches": true, "host": "github.com", "childMatches": false}],
+ "attenuated": false}

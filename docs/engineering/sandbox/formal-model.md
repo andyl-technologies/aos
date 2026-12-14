@@ -63,9 +63,10 @@ dependencies, so building it never reaches the network.
 | `Sandbox.Report` | Phase observation, status fields, journals, and the audit record's fields. |
 | `Sandbox.Disclosure` | Multi-tenant observational non-interference (`listView`, `statusView`), cross-owner firewall isolation, and secret-value non-disclosure. |
 | `Sandbox.Nesting` | Hierarchical sandbox nesting: monotonic depth/child/disk/resource/network/domain attenuation, zero host authority on child sockets, strict subtree visibility, and bottom-up cascade teardown ordering. |
-| `Sandbox.Programs` | Table of all 10 binaries, their identities, specifying modules, vector commands, and capability-separation theorems (mechanically checked against the tree). |
+| `Sandbox.NetProxy` | Shared host network proxy (`aos-net-proxy`): `SO_MARK` attribution encoding/decoding, hostname allowlists & attenuation, IPv4/IPv4-mapped-IPv6/IPv6 SSRF exclusion, gated `CONNECT` + TLS SNI verification, monotonic proxy network attenuation, and domain-scoped CAS/singleflight non-interference. |
+| `Sandbox.Programs` | Table of all 12 binaries, their identities, specifying modules, vector commands, and capability-separation theorems (mechanically checked against the tree). |
 | `SandboxAudit` | Fails the build when any `Sandbox` declaration (including `_private` helpers) depends on a nonstandard axiom. |
-| `Reference` | The JSON schemas of the spec and policy, and the 33 reference commands. Translation only; not audited. |
+| `Reference` | The JSON schemas of the spec and policy, and the 34 reference commands. Translation only; not audited. |
 | `Main` | `sandbox-model`, the executable reference model. |
 
 ## What is proved
@@ -152,6 +153,9 @@ lists the rest.
 | `render_peer`, `render_resolver` | A sandbox reaches another only by its own rule and only while both have the same owner; the resolver is reachable only with `dns` set. |
 | `run_inv` | At every step of bringing the network up, down, or changing its rules, an existing interface has a chain and the chain allows nothing the spec on disk does not. |
 | `publish_unique`, `publish_frame`, `mayPublish_plain` | No host endpoint is published by two sandboxes, publishing changes no verdict, and a non-admin publishes only on loopback and an unprivileged port. |
+| `NetProxy.soMark_roundtrip`, `soMark_unmarked_denied`, `soMark_decode_injective` | `SO_MARK` encodes monotonic sandbox IDs injectively with high-bit sentinel `0x8000_0000`, rejecting unmarked (`0`) host sockets. |
+| `NetProxy.ipv4Mapped_equiv`, `internet_excludes_reserved_v4`, `internet_excludes_reserved_mapped`, `ipv6_disabled_denies_native_v6` | `Target.internet` excludes all nine `Addr.reserved` IPv4 ranges both directly and as IPv4-mapped IPv6 (`::ffff:a.b.c.d`); native IPv6 fails closed when disabled. |
+| `NetProxy.attenuateProxyNetwork_refines_parent`, `tainted_strips_internet`, `connect_requires_sni_match`, `no_https_to_http_downgrade`, `cas_domain_non_interference` | Proxy networking refines the parent sandbox's `Network`, strips `Target.internet` for `private/*` domains, enforces TLS SNI == `CONNECT` host, forbids `https -> http` redirect downgrades, and isolates CAS/singleflight across domains. |
 
 **Audit**
 

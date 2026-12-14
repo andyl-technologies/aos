@@ -1,0 +1,67 @@
+{
+  "op": "ipCheck",
+  "network": {
+    "dns": true,
+    "allow": [
+      {
+        "to": "internet",
+        "port": 443,
+        "proto": "tcp"
+      }
+    ],
+    "publish": []
+  },
+  "domain": "public",
+  "allowIpv6": false,
+  "cases": [
+    {
+      "ip": {
+        "family": "v4",
+        "addr": "93.184.216.34"
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v4",
+        "addr": "127.0.0.1"
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v4",
+        "addr": "169.254.169.254"
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v4",
+        "addr": "10.0.0.5"
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v4mapped",
+        "addr": "127.0.0.1"
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v4mapped",
+        "addr": "169.254.169.254"
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v4mapped",
+        "addr": "93.184.216.34"
+      },
+      "port": 443
+    }
+  ]
+}

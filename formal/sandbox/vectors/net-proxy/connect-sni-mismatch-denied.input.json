@@ -1,0 +1,28 @@
+{
+  "op": "connect",
+  "connectAllowed": true,
+  "requireSniMatch": true,
+  "hosts": [
+    {
+      "kind": "exact",
+      "value": "github.com"
+    }
+  ],
+  "network": {
+    "dns": true,
+    "allow": [
+      {
+        "to": "internet",
+        "port": 443,
+        "proto": "tcp"
+      }
+    ],
+    "publish": []
+  },
+  "domain": "public",
+  "allowTaintedExplicitCidr": false,
+  "host": "github.com",
+  "port": 443,
+  "isIpLiteral": false,
+  "observedSni": "evil.example"
+}
