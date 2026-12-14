@@ -1,0 +1,7 @@
+{"matches":
+ [{"parentMatches": true, "host": "static.crates.io", "childMatches": true},
+  {"parentMatches": true, "host": "a.cdn.crates.io", "childMatches": true},
+  {"parentMatches": true, "host": "github.com", "childMatches": false},
+  {"parentMatches": false, "host": "evil.com", "childMatches": false},
+  {"parentMatches": false, "host": "crates.io", "childMatches": false}],
+ "attenuated": true}

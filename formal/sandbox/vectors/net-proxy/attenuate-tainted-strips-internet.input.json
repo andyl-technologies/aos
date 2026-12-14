@@ -1,0 +1,35 @@
+{
+  "op": "attenuate",
+  "parentNetwork": {
+    "dns": true,
+    "allow": [
+      {
+        "to": "internet",
+        "port": 443,
+        "proto": "tcp"
+      },
+      {
+        "to": "cidr",
+        "range": "10.50.1.0/24",
+        "port": 443,
+        "proto": "tcp"
+      },
+      {
+        "to": "sandbox",
+        "sandbox": 7,
+        "port": 8080,
+        "proto": "tcp"
+      }
+    ],
+    "publish": [
+      {
+        "hostAddress": "127.0.0.1",
+        "hostPort": 8080,
+        "sandboxPort": 80
+      }
+    ]
+  },
+  "allowNet": true,
+  "isEligible": true,
+  "domain": "private/team-a"
+}

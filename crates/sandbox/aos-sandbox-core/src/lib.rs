@@ -37,6 +37,7 @@ pub mod init_proto;
 pub mod layout;
 pub mod lifecycle;
 pub mod nesting;
+pub mod net_proxy;
 pub mod report;
 pub mod spec;
 pub mod store_plan;

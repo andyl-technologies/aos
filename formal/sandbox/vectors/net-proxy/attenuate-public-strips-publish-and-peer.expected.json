@@ -1,0 +1,7 @@
+{"refinesParent": true,
+ "network":
+ {"publishCount": 0,
+  "hasInternet": true,
+  "hasCidr": true,
+  "dns": true,
+  "allowCount": 2}}
