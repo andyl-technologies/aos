@@ -264,6 +264,13 @@ pub struct ReleaseRequest<'a> {
     pub from_stage: Option<&'a str>,
 }
 
+enum ExistingStageOutcome {
+    Handled,
+    Continue {
+        expected_stage_revision: Option<u64>,
+    },
+}
+
 /// `apr release <SEMVER>` — runs the end-to-end registry release workflow.
 ///
 /// When `--store-path` is given, first publishes that store path into the
@@ -284,13 +291,6 @@ pub struct ReleaseRequest<'a> {
 /// an aggregate root does not directly retain its required corresponding
 /// source, the publish step fails, or any delegated release step fails (see
 /// [`release_registry_tree`]).
-enum ExistingStageOutcome {
-    Handled,
-    Continue {
-        expected_stage_revision: Option<u64>,
-    },
-}
-
 pub async fn release(
     config: &ApmConfig,
     request: &ReleaseRequest<'_>,

@@ -1,0 +1,284 @@
+//! Bounded concurrent uploads for immutable publication objects and mutable pointers.
+
+use std::collections::BTreeMap;
+use std::os::fd::OwnedFd;
+use std::sync::Arc;
+
+use anyhow::{Context as _, Result};
+use aos_cli_ui::output::Printer;
+use aos_hub_client::hub_types;
+use aos_transfer::retry::{RetryConfig, compute_retry_delay};
+use aos_transfer::{TransferEngine, TransferEngineConfig};
+use futures_util::stream::{self, StreamExt as _, TryStreamExt as _};
+use tokio::sync::Semaphore;
+
+use super::super::inventory::snapshot_publication_object;
+use super::super::multipart::upload_publication_multipart;
+use super::super::{MAX_PUBLICATION_PART_BYTES, PublicationAccess, publication_client};
+
+const CONCURRENT_IMMUTABLE_UPLOADS: usize = 32;
+// The first pointer upload opens the durable pointer phase and each placement's
+// pointer advance, so it runs alone. Later pointers refresh the same
+// publication lease and write independent per-object evidence; watermarks move
+// only at commit, which re-verifies every object. Each pointer request costs
+// many sequential Hub database round trips, so a few concurrent requests hide
+// that latency without crowding the Hub.
+const CONCURRENT_POINTER_UPLOADS: usize = 8;
+const SNAPSHOT_PERMIT_BYTES: u64 = 1024 * 1024;
+// Cloudflare Durable Objects have a 128 MiB isolate limit. A request body
+// exists in both the Worker stream and the verified Rust buffer while R2
+// accepts it, so bounding client-side snapshots to 32 MiB leaves room for
+// the router, database transport, and provider SDK. Request count is also
+// bounded independently: even tiny uploads retain a Wasm request context
+// until R2 and the publication coordinator confirm the write. The keyed
+// publication-object lookup keeps each remote-SQL response constant-sized;
+// near-limit objects naturally serialize through the byte budget.
+const SNAPSHOT_BUDGET_PERMITS: u32 = 32;
+// Each multipart object sends one part at a time, so its Hub-side body is
+// one part. Four lanes keep the accounted bytes within the snapshot budget
+// while hiding most of the per-part request latency.
+const CONCURRENT_MULTIPART_UPLOADS: usize = 4;
+
+struct ObjectClassUploadContext<'a> {
+    access: &'a PublicationAccess,
+    publication_id: &'a str,
+    root: &'a OwnedFd,
+    snapshot_budget: Arc<Semaphore>,
+    multipart_budget: Arc<Semaphore>,
+    progress: &'a aos_cli_ui::output::TransferProgress,
+    transfer_manager: Arc<TransferEngine>,
+}
+
+/// Uploads one publication class with bounded request concurrency.
+pub(super) async fn upload_publication_object_class(
+    access: &PublicationAccess,
+    publication_id: &str,
+    root: &OwnedFd,
+    inputs: &[hub_types::RegistryPublicationObjectInput],
+    objects: &[&hub_types::RegistryPublicationObject],
+    printer: &Printer,
+    label: &str,
+) -> Result<()> {
+    let total_bytes = unverified_byte_total(objects)?;
+    let progress = printer.transfer(label, total_bytes);
+    let (request_concurrency, leading) = select_object_class_schedule(objects);
+
+    let ctx = ObjectClassUploadContext {
+        access,
+        publication_id,
+        root,
+        snapshot_budget: Arc::new(Semaphore::new(SNAPSHOT_BUDGET_PERMITS as usize)),
+        multipart_budget: Arc::new(Semaphore::new(CONCURRENT_MULTIPART_UPLOADS)),
+        progress: &progress,
+        transfer_manager: Arc::new(TransferEngine::new(TransferEngineConfig::default())),
+    };
+    let inputs_by_path = inputs
+        .iter()
+        .map(|input| (input.path.as_str(), input))
+        .collect::<BTreeMap<_, _>>();
+
+    let result = async {
+        if let Some(index) = leading {
+            let object = objects[index];
+            let declared = inputs_by_path.get(object.path.as_str()).copied();
+            upload_scheduled_publication_object(&ctx, declared, object).await?;
+        }
+        stream::iter(
+            objects
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| Some(*index) != leading)
+                .map(|(_, object)| {
+                    let declared = inputs_by_path.get(object.path.as_str()).copied();
+                    upload_scheduled_publication_object(&ctx, declared, object)
+                }),
+        )
+        .buffer_unordered(request_concurrency)
+        .try_collect::<Vec<()>>()
+        .await
+    }
+    .await;
+
+    progress.finish();
+    result.map(|_| ())
+}
+
+fn unverified_byte_total(objects: &[&hub_types::RegistryPublicationObject]) -> Result<u64> {
+    objects
+        .iter()
+        .filter(|object| !object.verified)
+        .try_fold(0_u64, |total, object| {
+            let size = u64::try_from(object.byte_size)
+                .context("Hub publication response returned a negative object size")?;
+            total
+                .checked_add(size)
+                .context("publication byte total overflow")
+        })
+}
+
+fn select_object_class_schedule(
+    objects: &[&hub_types::RegistryPublicationObject],
+) -> (usize, Option<usize>) {
+    let pointers = objects
+        .iter()
+        .any(|object| object.kind == "mutable_pointer");
+    let concurrency = if pointers {
+        CONCURRENT_POINTER_UPLOADS
+    } else {
+        CONCURRENT_IMMUTABLE_UPLOADS
+    };
+    let leading = if pointers {
+        objects.iter().position(|object| !object.verified)
+    } else {
+        None
+    };
+    (concurrency, leading)
+}
+
+fn verify_declared_object<'a>(
+    declared: Option<&'a hub_types::RegistryPublicationObjectInput>,
+    object: &hub_types::RegistryPublicationObject,
+) -> Result<&'a hub_types::RegistryPublicationObjectInput> {
+    let declared = declared.context("Hub publication response introduced an undeclared path")?;
+    anyhow::ensure!(
+        declared.sha256 == object.sha256
+            && declared.byte_size == object.byte_size
+            && declared.kind == object.kind
+            && declared.media_type == object.media_type,
+        "Hub publication response changed the identity of {}",
+        object.path
+    );
+    Ok(declared)
+}
+
+fn required_snapshot_permits(object: &hub_types::RegistryPublicationObject) -> Result<u32> {
+    let byte_size = u64::try_from(object.byte_size)
+        .context("Hub publication response returned a negative object size")?;
+    // Multipart snapshots remain on disk. Reserve the one part body a multipart
+    // object has in flight at the Hub; its parts are sequential, and the
+    // client-side transport copy is local memory.
+    let resident_bytes = if object.upload_url.is_empty() {
+        byte_size.min(MAX_PUBLICATION_PART_BYTES)
+    } else {
+        byte_size
+    };
+    u32::try_from(
+        resident_bytes
+            .div_ceil(SNAPSHOT_PERMIT_BYTES)
+            .max(1)
+            .min(u64::from(SNAPSHOT_BUDGET_PERMITS)),
+    )
+    .context("publication snapshot permit count overflowed")
+}
+
+async fn upload_scheduled_publication_object(
+    ctx: &ObjectClassUploadContext<'_>,
+    declared: Option<&hub_types::RegistryPublicationObjectInput>,
+    object: &hub_types::RegistryPublicationObject,
+) -> Result<()> {
+    let declared = verify_declared_object(declared, object)?;
+    if object.verified {
+        return Ok(());
+    }
+
+    let snapshot_permits = required_snapshot_permits(object)?;
+    // Hold the permit across snapshotting and upload so active request buffers
+    // remain within the aggregate byte budget.
+    let _snapshot_permit = Arc::clone(&ctx.snapshot_budget)
+        .acquire_many_owned(snapshot_permits)
+        .await
+        .context("publication snapshot budget closed unexpectedly")?;
+    // Bound independent multipart objects as well as their buffers. Each
+    // object's parts remain sequential for its SHA-256 state.
+    let _multipart_permit = if object.upload_url.is_empty() {
+        Some(
+            Arc::clone(&ctx.multipart_budget)
+                .acquire_owned()
+                .await
+                .context("publication multipart budget closed unexpectedly")?,
+        )
+    } else {
+        None
+    };
+
+    upload_declared_publication_object(
+        ctx.access,
+        ctx.publication_id,
+        ctx.root,
+        declared,
+        object,
+        ctx.progress,
+        ctx.transfer_manager.as_ref(),
+    )
+    .await
+}
+
+async fn upload_declared_publication_object(
+    access: &PublicationAccess,
+    publication_id: &str,
+    root: &OwnedFd,
+    declared: &hub_types::RegistryPublicationObjectInput,
+    object: &hub_types::RegistryPublicationObject,
+    progress: &aos_cli_ui::output::TransferProgress,
+    transfer_manager: &TransferEngine,
+) -> Result<()> {
+    if object.upload_url.is_empty() {
+        let file = snapshot_publication_object(root, declared)?;
+        upload_publication_multipart(
+            transfer_manager,
+            access,
+            publication_id,
+            object,
+            file,
+            progress,
+        )
+        .await
+        .with_context(|| format!("uploading publication path {}", object.path))
+    } else {
+        upload_publication_single_object(access, root, declared, object)
+            .await
+            .with_context(|| format!("uploading publication path {}", object.path))?;
+        progress.inc(u64::try_from(object.byte_size)?);
+        Ok(())
+    }
+}
+
+/// Retries transport failures without changing a declared object's bytes.
+async fn upload_publication_single_object(
+    access: &PublicationAccess,
+    root: &OwnedFd,
+    declared: &hub_types::RegistryPublicationObjectInput,
+    object: &hub_types::RegistryPublicationObject,
+) -> Result<()> {
+    let retry = RetryConfig::default();
+    let mut attempt = 0;
+
+    loop {
+        // Each request owns an independent snapshot and resolves the current
+        // profile, so retries neither share stream offsets nor reuse old tokens.
+        let file = snapshot_publication_object(root, declared)?;
+        let result = publication_client(access)
+            .await?
+            .upload_publication_object(&object.upload_url, file, &object.path)
+            .await;
+
+        match result {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                attempt += 1;
+                let transport_failure = error.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<reqwest::Error>()
+                        .is_some_and(|error| error.is_connect() || error.is_timeout())
+                });
+                if !transport_failure || attempt >= retry.max_attempts {
+                    return Err(error);
+                }
+
+                // The declared object endpoint is idempotent even if the
+                // previous request stored its bytes before the connection failed.
+                tokio::time::sleep(compute_retry_delay(&retry, attempt - 1)).await;
+            }
+        }
+    }
+}

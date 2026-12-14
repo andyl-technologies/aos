@@ -59,47 +59,34 @@ pub async fn validate(
         bail!("--jobs must be greater than zero");
     }
 
+    let request = CacheValidationRequest {
+        package,
+        platform,
+        fix,
+        jobs,
+        caches: mirrors.len(),
+    };
+
     if mirrors.is_empty() {
-        if printer.mode() == OutputMode::Json {
-            printer.json(&serde_json::json!({
-                "status": "no_caches",
-                "package": package,
-                "platform": platform,
-                "fix": fix,
-                "jobs": jobs,
-                "caches": 0,
-                "checked": 0,
-                "found": 0,
-                "missing": 0,
-                "missing_entries": [],
-                "removed": 0,
-            }));
-            return Ok(());
-        }
-        printer.warning("No caches configured in registry.toml. Cannot validate.");
+        emit_empty_validation_report(
+            "no_caches",
+            "No caches configured in registry.toml. Cannot validate.",
+            true,
+            &request,
+            printer,
+        );
         return Ok(());
     }
 
     let entries = collect_cache_validation_entries(&dir, package, platform)?;
-
     if entries.is_empty() {
-        if printer.mode() == OutputMode::Json {
-            printer.json(&serde_json::json!({
-                "status": "no_entries",
-                "package": package,
-                "platform": platform,
-                "fix": fix,
-                "jobs": jobs,
-                "caches": mirrors.len(),
-                "checked": 0,
-                "found": 0,
-                "missing": 0,
-                "missing_entries": [],
-                "removed": 0,
-            }));
-            return Ok(());
-        }
-        printer.info("No entries to validate.");
+        emit_empty_validation_report(
+            "no_entries",
+            "No entries to validate.",
+            false,
+            &request,
+            printer,
+        );
         return Ok(());
     }
 
@@ -110,29 +97,91 @@ pub async fn validate(
         jobs,
     ));
 
+    let results = probe_entries_in_parallel(entries, mirrors, jobs).await?;
+    let (ok, missing, missing_store_paths) = tally_validation_results(&results, printer);
+    report_validation_outcome(
+        &dir,
+        &request,
+        ok,
+        missing,
+        &missing_store_paths,
+        &results,
+        printer,
+    )
+}
+
+struct CacheValidationRequest<'a> {
+    package: Option<&'a str>,
+    platform: Option<&'a str>,
+    fix: bool,
+    jobs: u32,
+    caches: usize,
+}
+
+fn emit_empty_validation_report(
+    status: &str,
+    message: &str,
+    is_warning: bool,
+    request: &CacheValidationRequest<'_>,
+    printer: &Printer,
+) {
+    if printer.mode() == OutputMode::Json {
+        printer.json(&cache_validation_summary_json(&CacheValidationSummary {
+            status,
+            package: request.package,
+            platform: request.platform,
+            fix: request.fix,
+            jobs: request.jobs,
+            caches: request.caches,
+            found: 0,
+            missing: 0,
+            removed: 0,
+            results: &[],
+        }));
+    } else if is_warning {
+        printer.warning(message);
+    } else {
+        printer.info(message);
+    }
+}
+
+async fn probe_entries_in_parallel(
+    entries: Vec<CacheValidationEntry>,
+    mirrors: Vec<aos_registry_format::consumer::CacheEntry>,
+    jobs: u32,
+) -> Result<Vec<CacheValidationResult>> {
     let client = aos_transfer::http_client::default_client()?;
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(jobs as usize));
-    let mut handles = Vec::new();
+    let mut handles = Vec::with_capacity(entries.len());
 
     for entry in entries {
         let client = client.clone();
         let mirrors = mirrors.clone();
         let permit = semaphore.clone().acquire_owned().await?;
 
-        let handle = tokio::spawn(async move {
+        handles.push(tokio::spawn(async move {
             let result = validate_cache_entry(&client, &mirrors, entry).await;
             drop(permit);
             result
-        });
-        handles.push(handle);
+        }));
     }
 
-    let mut missing = 0u32;
-    let mut ok = 0u32;
-    let mut missing_store_paths = HashSet::new();
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(handles.len());
     for handle in handles {
-        let result = handle.await?;
+        results.push(handle.await?);
+    }
+    Ok(results)
+}
+
+fn tally_validation_results(
+    results: &[CacheValidationResult],
+    printer: &Printer,
+) -> (u32, u32, HashSet<String>) {
+    let mut ok = 0u32;
+    let mut missing = 0u32;
+    let mut missing_store_paths = HashSet::new();
+
+    for result in results {
         if result.found {
             ok += 1;
         } else {
@@ -148,63 +197,76 @@ pub async fn validate(
                 result.entry.name, result.entry.store_path, detail
             ));
         }
-        results.push(result);
     }
 
+    (ok, missing, missing_store_paths)
+}
+
+fn report_validation_outcome(
+    dir: &std::path::Path,
+    request: &CacheValidationRequest<'_>,
+    ok: u32,
+    missing: u32,
+    missing_store_paths: &HashSet<String>,
+    results: &[CacheValidationResult],
+    printer: &Printer,
+) -> Result<()> {
     if missing == 0 {
         if printer.mode() == OutputMode::Json {
             printer.json(&cache_validation_summary_json(&CacheValidationSummary {
                 status: "ok",
-                package,
-                platform,
-                fix,
-                jobs,
-                caches: mirrors.len(),
+                package: request.package,
+                platform: request.platform,
+                fix: request.fix,
+                jobs: request.jobs,
+                caches: request.caches,
                 found: ok,
                 missing,
                 removed: 0,
-                results: &results,
+                results,
             }));
             return Ok(());
         }
         printer.success(&format!("All {ok} entries found in caches."));
-    } else if fix {
-        let removed = remove_missing_cache_entries(&dir, &missing_store_paths)?;
-        if removed == 0 {
-            if printer.mode() == OutputMode::Json {
-                bail!(
-                    "{}; no matching registry entries removed.",
-                    cache_validation_missing_error(ok, missing, &results)
-                );
-            }
-            bail!("{ok} found, {missing} missing; no matching registry entries removed.");
-        }
+        return Ok(());
+    }
+
+    if !request.fix {
         if printer.mode() == OutputMode::Json {
-            printer.json(&cache_validation_summary_json(&CacheValidationSummary {
-                status: "fixed",
-                package,
-                platform,
-                fix,
-                jobs,
-                caches: mirrors.len(),
-                found: ok,
-                missing,
-                removed,
-                results: &results,
-            }));
-            return Ok(());
-        }
-        let noun = if removed == 1 { "entry" } else { "entries" };
-        printer.success(&format!(
-            "Removed {removed} missing cache {noun} from registry metadata."
-        ));
-    } else {
-        if printer.mode() == OutputMode::Json {
-            bail!("{}", cache_validation_missing_error(ok, missing, &results));
+            bail!("{}", cache_validation_missing_error(ok, missing, results));
         }
         bail!("{ok} found, {missing} missing.");
     }
 
+    let removed = remove_missing_cache_entries(dir, missing_store_paths)?;
+    if removed == 0 {
+        if printer.mode() == OutputMode::Json {
+            bail!(
+                "{}; no matching registry entries removed.",
+                cache_validation_missing_error(ok, missing, results)
+            );
+        }
+        bail!("{ok} found, {missing} missing; no matching registry entries removed.");
+    }
+    if printer.mode() == OutputMode::Json {
+        printer.json(&cache_validation_summary_json(&CacheValidationSummary {
+            status: "fixed",
+            package: request.package,
+            platform: request.platform,
+            fix: request.fix,
+            jobs: request.jobs,
+            caches: request.caches,
+            found: ok,
+            missing,
+            removed,
+            results,
+        }));
+        return Ok(());
+    }
+    let noun = if removed == 1 { "entry" } else { "entries" };
+    printer.success(&format!(
+        "Removed {removed} missing cache {noun} from registry metadata."
+    ));
     Ok(())
 }
 
