@@ -5,9 +5,10 @@
   fetchurl,
   buildPackages,
 }: let
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
   version = "1.3.0";
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinAnyCpuPublic;
     pname = "virglrenderer-headers";
     inherit version;
@@ -20,46 +21,34 @@ in
     buildDeps = [buildPackages.python3];
     runtimeDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd virglrenderer-${version}
-        '';
-      }
-      {
-        name = "generate";
-        script = ''
-          # Match upstream's configuration_data substitutions using the
-          # version declared by the source project itself.
-          ${buildPackages.python3}/bin/python3 - <<'PY'
-          from pathlib import Path
-          import re
+    sourceRoot = "virglrenderer-${version}";
 
-          project = Path("meson.build").read_text()
-          match = re.search(r"version:\s*'([0-9]+\.[0-9]+\.[0-9]+)'", project)
-          if match is None or match.group(1) != "${version}":
-              raise SystemExit("unexpected virglrenderer source version")
+    generatePhase = ''
+      # Match upstream's configuration_data substitutions using the
+      # version declared by the source project itself.
+      ${buildPackages.python3}/bin/python3 - <<'PY'
+      from pathlib import Path
+      import re
 
-          header = Path("src/virgl-version.h.meson").read_text()
-          for name, value in zip(("MAJOR", "MINOR", "MICRO"), match.group(1).split(".")):
-              header = header.replace("@VIRGL_" + name + "_VERSION@", value)
-          if "@" in header:
-              raise SystemExit("unresolved version header substitution")
-          Path("src/virgl-version.h").write_text(header)
-          PY
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/include/virgl" "$out/share/licenses/virglrenderer-headers"
-          cp src/virglrenderer.h src/virgl-version.h "$out/include/virgl/"
-          cp COPYING "$out/share/licenses/virglrenderer-headers/"
-        '';
-      }
-    ];
+      project = Path("meson.build").read_text()
+      match = re.search(r"version:\s*'([0-9]+\.[0-9]+\.[0-9]+)'", project)
+      if match is None or match.group(1) != "${version}":
+          raise SystemExit("unexpected virglrenderer source version")
+
+      header = Path("src/virgl-version.h.meson").read_text()
+      for name, value in zip(("MAJOR", "MINOR", "MICRO"), match.group(1).split(".")):
+          header = header.replace("@VIRGL_" + name + "_VERSION@", value)
+      if "@" in header:
+          raise SystemExit("unresolved version header substitution")
+      Path("src/virgl-version.h").write_text(header)
+      PY
+    '';
+
+    installPhase = ''
+      mkdir -p "$out/include/virgl" "$out/share/licenses/virglrenderer-headers"
+      cp src/virglrenderer.h src/virgl-version.h "$out/include/virgl/"
+      cp COPYING "$out/share/licenses/virglrenderer-headers/"
+    '';
 
     meta = {
       description = "Public virglrenderer headers generated from its source release";

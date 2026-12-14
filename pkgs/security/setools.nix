@@ -11,9 +11,10 @@
   libsepol,
   libselinux,
 }: let
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
   version = "4.7.1";
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "setools";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -61,58 +62,38 @@ in
     ];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          if [ -d setools-${version} ]; then
-            cd setools-${version}
-          elif [ -d setools ]; then
-            cd setools
-          else
-            cd "$(ls -d */ | head -1)"
-          fi
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          export PYTHONPATH=$(echo ${setuptools}/lib/python3.*/site-packages):$(echo ${cython}/lib/python3.*/site-packages)
-          export SEPOL="${libsepol}/lib/libsepol.a"
-          export CFLAGS="-I${libsepol}/include -I${libselinux}/include"
-          export LDFLAGS="-L${libsepol}/lib -L${libselinux}/lib -Wl,-rpath,${libsepol}/lib -Wl,-rpath,${libselinux}/lib"
-          ${python3}/bin/python3 setup.py build_ext -i
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          # Manual install — setup.py install fails on Python 3.12 because
-          # its egg byte-compilation subprocess can't find distutils (removed
-          # in 3.12). nixpkgs uses pyproject mode; we do a direct copy instead.
-          SITE=$out/lib/python3/site-packages
-          mkdir -p $SITE $out/bin $out/share/man/man1
+    buildPhase = ''
+      export PYTHONPATH=$(echo ${setuptools}/lib/python3.*/site-packages):$(echo ${cython}/lib/python3.*/site-packages)
+      export SEPOL="${libsepol}/lib/libsepol.a"
+      export CFLAGS="-I${libsepol}/include -I${libselinux}/include"
+      export LDFLAGS="-L${libsepol}/lib -L${libselinux}/lib -Wl,-rpath,${libsepol}/lib -Wl,-rpath,${libselinux}/lib"
+      ${python3}/bin/python3 setup.py build_ext -i
+    '';
 
-          # Python packages (setools has the .so built in-place)
-          cp -r setools $SITE/
-          cp -r setoolsgui $SITE/
+    installPhase = ''
+      # Manual install — setup.py install fails on Python 3.12 because
+      # its egg byte-compilation subprocess can't find distutils (removed
+      # in 3.12). nixpkgs uses pyproject mode; we do a direct copy instead.
+      SITE=$out/lib/python3/site-packages
+      mkdir -p $SITE $out/bin $out/share/man/man1
 
-          # CLI scripts
-          for script in apol sediff seinfo seinfoflow sesearch sedta sechecker; do
-            if [ -f "$script" ]; then
-              install -m 755 "$script" $out/bin/
-              sed -i "1s|.*|#!${python3}/bin/python3|" $out/bin/$script
-            fi
-          done
+      # Python packages (setools has the .so built in-place)
+      cp -r setools $SITE/
+      cp -r setoolsgui $SITE/
 
-          # Man pages
-          for f in man/*.1; do
-            install -m 644 "$f" $out/share/man/man1/ 2>/dev/null || true
-          done
-        '';
-      }
-    ];
+      # CLI scripts
+      for script in apol sediff seinfo seinfoflow sesearch sedta sechecker; do
+        if [ -f "$script" ]; then
+          install -m 755 "$script" $out/bin/
+          sed -i "1s|.*|#!${python3}/bin/python3|" $out/bin/$script
+        fi
+      done
+
+      # Man pages
+      for f in man/*.1; do
+        install -m 644 "$f" $out/share/man/man1/ 2>/dev/null || true
+      done
+    '';
 
     checks = {
       testing,

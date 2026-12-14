@@ -7,6 +7,8 @@
 {
   cgoEnabled ? false,
   goFlags ? "",
+  gopath ? "$TMPDIR/go",
+  createGopath ? (gopath == "$TMPDIR/go"),
   gopathImportPath ? null,
 }: let
   cgoValue =
@@ -15,7 +17,7 @@
     else "0";
 in
   ''
-    export GOPATH="$TMPDIR/go"
+    export GOPATH="${gopath}"
     export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
     export GOPROXY=off
     export CGO_ENABLED=${cgoValue}
@@ -39,7 +41,11 @@ in
       mkdir -p "$GOPATH/src/${builtins.dirOf gopathImportPath}" "$GOCACHE"
       ln -sfn "$PWD" "$GOPATH/src/${gopathImportPath}"
     ''
-    else ''
+    else if createGopath
+    then ''
       mkdir -p "$GOPATH" "$GOCACHE"
+    ''
+    else ''
+      mkdir -p "$GOCACHE"
     ''
   )
