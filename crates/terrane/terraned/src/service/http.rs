@@ -36,6 +36,7 @@ use super::persist::{
     MAX_SURFACE_WAL_RETRIES, apply_effects_to_state, build_access_touch_effect,
     build_surface_wal_effects, persist_effects,
 };
+use super::reapi_unix::LocalUnixReapiPeer;
 use super::state::{DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces};
 use super::{TerranedService, TerranedState};
 
@@ -160,6 +161,7 @@ async fn handle_surface_request(
     headers: &HeaderMap,
     body: &[u8],
     now: u64,
+    local_unix_peer: Option<LocalUnixReapiPeer>,
 ) -> Response<Body> {
     let maybe_surface = if raw_path == "/reapi/v2/capabilities" {
         Some(SurfaceId::Reapi)
@@ -168,6 +170,23 @@ async fn handle_surface_request(
     };
     let Some(surface_hint) = maybe_surface else {
         return empty_error_response(Outcome::Absent, None, now);
+    };
+
+    let unix_preverified_writer = if surface_hint == SurfaceId::Reapi
+        && !headers.contains_key(header::AUTHORIZATION)
+        && let Some(peer) = local_unix_peer
+    {
+        let tag = format!("terraned-local-unix-uid:{}", peer.uid);
+        Some(SurfaceWriter {
+            token_id: terrane_core::ident::object_id(
+                terrane_core::base::Kind::Chunk,
+                tag.as_bytes(),
+            ),
+            author: format!("unix-uid-{}", peer.uid),
+            origin_claims: Vec::new(),
+        })
+    } else {
+        None
     };
 
     let needs_persist_lock =
@@ -193,7 +212,7 @@ async fn handle_surface_request(
                 active_recalls: &active_recalls,
                 now,
                 nonce,
-                preverified_writer: None,
+                preverified_writer: unix_preverified_writer,
             };
             surfaces.try_handle_detailed(
                 method, raw_target, raw_path, raw_query, headers, body, &mut auth,
@@ -208,7 +227,7 @@ async fn handle_surface_request(
 
     let _persist_guard = service.inner.persist_mutex.lock().await;
     let catalog_id = service.inner.config.catalog_id();
-    let mut preverified_writer: Option<SurfaceWriter> = None;
+    let mut preverified_writer: Option<SurfaceWriter> = unix_preverified_writer;
 
     for attempt in 0..MAX_SURFACE_WAL_RETRIES {
         let Ok(nonce) = service.inner.nonces.next_nonce() else {
@@ -522,6 +541,7 @@ async fn handle_raw_http(
     let now = service.inner.clock.realtime_secs();
     let method = request.method().clone();
     let headers = request.headers().clone();
+    let local_unix_peer = request.extensions().get::<LocalUnixReapiPeer>().copied();
 
     let raw_target = uri
         .path_and_query()
@@ -570,6 +590,7 @@ async fn handle_raw_http(
             &headers,
             &body,
             now,
+            local_unix_peer,
         )
         .await;
     }

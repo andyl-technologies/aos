@@ -64,6 +64,17 @@ pub fn bind_reapi_unix_listener(socket_path: &Path, mode: u32) -> Result<UnixLis
     Ok(listener)
 }
 
+/// Kernel-authenticated local Unix-domain peer identity attached exclusively
+/// to requests accepted on `--reapi-unix-socket` (`SO_PEERCRED`).
+///
+/// Remote TCP HTTP requests never carry this extension and always undergo full
+/// Ed25519 `Authorization` + `terrane-proof` verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct LocalUnixReapiPeer {
+    /// Effective host UID of the local peer process.
+    pub(super) uid: u32,
+}
+
 /// Serves `app` over `listener` using [`UnixH2Stream`] until `shutdown` signals
 /// `true` or is closed.
 ///
@@ -104,7 +115,13 @@ pub async fn serve_reapi_unix(
             }
         };
 
-        let app_clone = app.clone();
+        let peer_uid = stream.peer_cred().ok().map(|c| c.uid());
+        let app_clone = match peer_uid {
+            Some(uid) => app
+                .clone()
+                .layer(axum::Extension(LocalUnixReapiPeer { uid })),
+            None => app.clone(),
+        };
         let mut rx = conn_shutdown_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;

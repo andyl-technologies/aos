@@ -524,6 +524,9 @@
     ++ lib.optionals (cfg.storeKind == "directory") [
       "d ${localStorePath} 2770 terraned terraned - -"
     ]
+    ++ lib.optionals (cfg.gateway.reapiUnixSocket != null && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run") [
+      "d ${builtins.dirOf cfg.gateway.reapiUnixSocket} 0755 terraned terraned - -"
+    ]
     ++ lib.optionals cfg.cache.enable [
       # Keep the domain cache root empty until `terrane-cache-setup.service`
       # runs `terrane-cached --setup-root`, which requires an empty root on
@@ -1523,9 +1526,11 @@ in {
               Restart = "on-failure";
               RestartSec = 2;
             }
-            // lib.optionalAttrs (cfg.storeKind == "directory") {
+            // lib.optionalAttrs (cfg.storeKind == "directory" || cfg.gateway.reapiUnixSocket != null) {
               UMask = "0007";
-              ReadWritePaths = [localStorePath];
+              ReadWritePaths =
+                lib.optional (cfg.storeKind == "directory") localStorePath
+                ++ lib.optional (cfg.gateway.reapiUnixSocket != null) (builtins.dirOf cfg.gateway.reapiUnixSocket);
             };
           script = ''
             exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml${lib.optionalString (cfg.gateway.reapiUnixSocket != null) " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"}

@@ -62,6 +62,9 @@ pub(super) fn check_auth(
     writer_out: &mut Option<SurfaceWriter>,
 ) -> Result<(), AuthCheckError> {
     if let Some(verified) = &auth.preverified_writer {
+        if !policy.enabled {
+            return Err(AuthCheckError::Forbidden);
+        }
         if verb == Verb::Commit && !policy.writable {
             return Err(AuthCheckError::Forbidden);
         }
