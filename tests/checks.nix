@@ -429,6 +429,7 @@ in rec {
       sandbox-terrane = mkFixtureVmCheck ./vm/sandbox-terrane.nix;
       sandbox-nested-build = mkFixtureVmCheck ./vm/sandbox-nested-build.nix;
       sandbox-net-proxy = mkFixtureVmCheck ./vm/sandbox-net-proxy.nix;
+      sandbox-reapi-terrane = mkFixtureVmCheck ./vm/sandbox-reapi-terrane.nix;
       terrane-kernel-primitives = import ./vm/terrane-kernel-primitives.nix {inherit pkgs testing;};
       terrane-end-to-end-services = import ./vm/terrane-end-to-end-services.nix {inherit pkgs testing;};
       terrane-systemd-stack = mkFixtureVmCheck ./vm/terrane-systemd-stack.nix;
