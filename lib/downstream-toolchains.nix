@@ -8,8 +8,9 @@
 ##! as `lib.<system>.toolchains`; `toolchain-cache-check` verifies that a
 ##! machine would download, not build, every member.
 [
-  # Bazel and the JDK it runs on.
+  # Bazel, its Rust dependency generator, and the JDK it runs on.
   "bazel"
+  "cargo-bazel"
   "openjdk-21"
 
   # C and C++: the compiler wrapper AOS builders use, its GCC, binutils, and
@@ -23,6 +24,7 @@
   # Language toolchains.
   "rust"
   "go"
+  "lean4"
   "nodejs"
   "pnpm"
   "python3"
