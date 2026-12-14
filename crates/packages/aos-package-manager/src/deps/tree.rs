@@ -2,11 +2,6 @@
 
 use super::*;
 
-/// Load enabled registries from config.
-pub(super) fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    crate::install::load_registries(config)
-}
-
 /// Collect the store-path hashes identifying the rdepends target: every
 /// installed version's hash, or (when not installed) the registry
 /// candidate's hash. Also returns a display string of the version(s).
@@ -489,9 +484,10 @@ pub(super) fn closure_contains_any_inner(
                 registries,
                 target_hashes,
                 visited,
-            ) {
-                return true;
-            }
+            )
+        {
+            return true;
+        }
     }
     false
 }
@@ -517,6 +513,4 @@ pub(super) fn walk_dir(root: &Path, current: &Path, files: &mut Vec<String>) -> 
     Ok(())
 }
 
-
 // Tests
-

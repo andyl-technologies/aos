@@ -20,11 +20,24 @@
 //! under an input-addressed name.
 
 use std::process::Stdio;
+use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 pub use aos_nar::pack::PackPath;
 use aos_nix::aos_nix_env;
+
+/// Maximum wall-clock time permitted for importing a single pack entry.
+const PACK_ENTRY_IMPORT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Grace period between `SIGTERM` and `SIGKILL` when a pack entry import times out.
+const PACK_IMPORT_KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// Maximum stdout bytes captured from `nix-store --import` (64 KiB).
+const MAX_IMPORT_STDOUT_BYTES: usize = 64 * 1024;
+
+/// Maximum stderr bytes retained from `nix-store --import` for diagnostics (256 KiB).
+const MAX_IMPORT_STDERR_BYTES: usize = 256 * 1024;
 
 /// Parses a pack from its wire format into its entries using [`aos_nar::pack::parse_pack`].
 ///
@@ -128,6 +141,106 @@ pub async fn validate_imported_path(store_path: &str) -> Result<(), String> {
     }
 }
 
+/// Runs one bounded `nix-store --import`-style command, streaming `nar_data` to
+/// stdin concurrently with bounded stdout/stderr capture under a hard timeout.
+///
+/// Fails closed if the child times out, exits non-zero, rejects stdin before
+/// EOF, or exceeds the stdout capture bound. When the child exits non-zero and
+/// stdin writing also fails (for example `BrokenPipe`), the child's stderr
+/// diagnostic is preserved.
+async fn run_import_entry(
+    mut command: Command,
+    nar_data: &[u8],
+    timeout: Duration,
+    kill_grace: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<String, String> {
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut guard = aos_proc::AsyncProcessGroupGuard::spawn(&mut command)
+        .map_err(|e| format!("failed to spawn nix-store --import: {e}"))?;
+    let pgid = guard.id();
+
+    let mut stdin = guard
+        .take_stdin()
+        .ok_or_else(|| "no stdin on child process".to_string())?;
+    let stdout = guard
+        .take_stdout()
+        .ok_or_else(|| "no stdout on child process".to_string())?;
+    let stderr = guard
+        .take_stderr()
+        .ok_or_else(|| "no stderr on child process".to_string())?;
+
+    let run_future = async {
+        let write_stdin = async {
+            stdin.write_all(nar_data).await?;
+            stdin.shutdown().await?;
+            drop(stdin);
+            Ok::<(), std::io::Error>(())
+        };
+        let read_stdout = aos_proc::read_async_bounded_draining(stdout, max_stdout_bytes);
+        let read_stderr = aos_proc::read_async_bounded_draining(stderr, max_stderr_bytes);
+        let wait_child = async {
+            let child = guard
+                .child_mut()
+                .ok_or_else(|| std::io::Error::other("guarded child missing"))?;
+            let status = child.wait().await?;
+            // Kill any surviving grandchildren holding pipes open so stdout/stderr
+            // readers observe EOF cleanly.
+            if let Some(pgid) = pgid {
+                aos_proc::terminate_pgid_immediately(pgid);
+            }
+            Ok::<std::process::ExitStatus, std::io::Error>(status)
+        };
+
+        tokio::join!(write_stdin, read_stdout, read_stderr, wait_child)
+    };
+
+    let (stdin_result, stdout_result, stderr_result, status_result) =
+        match tokio::time::timeout(timeout, run_future).await {
+            Ok(results) => results,
+            Err(_) => {
+                let _ = guard.terminate(kill_grace).await;
+                return Err(format!("nix-store --import timed out after {timeout:?}"));
+            }
+        };
+
+    let status = status_result.map_err(|e| format!("waiting for nix-store --import: {e}"))?;
+    let (stdout_bytes, stdout_truncated) =
+        stdout_result.map_err(|e| format!("reading nix-store --import stdout: {e}"))?;
+    let (stderr_bytes, _stderr_truncated) =
+        stderr_result.map_err(|e| format!("reading nix-store --import stderr: {e}"))?;
+
+    if !status.success() {
+        let stderr_text = String::from_utf8_lossy(&stderr_bytes);
+        if let Err(stdin_error) = &stdin_result {
+            tracing::error!(
+                stderr = %stderr_text,
+                stdin_error = %stdin_error,
+                "nix-store --import failed with stdin error"
+            );
+        }
+        return Err(format!("nix-store --import failed: {stderr_text}"));
+    }
+
+    if let Err(error) = stdin_result {
+        return Err(format!("writing NAR to nix-store --import failed: {error}"));
+    }
+
+    if stdout_truncated {
+        return Err(format!(
+            "nix-store --import stdout exceeded {max_stdout_bytes} bytes"
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&stdout_bytes).into_owned())
+}
+
 /// Imports pack entries into the Nix store via `nix-store --import`.
 ///
 /// Entries are imported sequentially; every resulting store path is vetted
@@ -138,53 +251,30 @@ pub async fn validate_imported_path(store_path: &str) -> Result<(), String> {
 /// # Errors
 ///
 /// Returns a reason string if spawning or waiting on `nix-store --import`
-/// fails, the import exits non-zero, or an imported path fails validation.
+/// fails, the import times out or exits non-zero, stdin streaming fails,
+/// stdout exceeds the capture cap, or an imported path fails validation.
 pub async fn import_pack(entries: &[PackPath]) -> Result<Vec<String>, String> {
     tracing::info!(count = entries.len(), "importing pack entries");
     let mut paths = Vec::with_capacity(entries.len());
 
     for (i, entry) in entries.iter().enumerate() {
-        let mut child = Command::new("nix-store")
-            .envs(aos_nix_env())
-            .arg("--import")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()
-            .map_err(|e| format!("entry {i}: failed to spawn nix-store --import: {e}"))?;
+        let mut command = Command::new("nix-store");
+        command.envs(aos_nix_env()).arg("--import");
 
-        let mut stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("entry {i}: no stdin on child process"))?;
+        let stdout = run_import_entry(
+            command,
+            &entry.nar_data,
+            PACK_ENTRY_IMPORT_TIMEOUT,
+            PACK_IMPORT_KILL_GRACE,
+            MAX_IMPORT_STDOUT_BYTES,
+            MAX_IMPORT_STDERR_BYTES,
+        )
+        .await
+        .map_err(|reason| {
+            tracing::error!(entry = i, hash = %entry.hash, %reason, "pack entry import failed");
+            format!("entry {i} ({}): {reason}", entry.hash)
+        })?;
 
-        let nar_data = entry.nar_data.clone();
-        let write_stdin = async move {
-            stdin.write_all(&nar_data).await?;
-            stdin.shutdown().await?;
-            Ok::<(), std::io::Error>(())
-        };
-
-        let wait_for_output = child.wait_with_output();
-        let (stdin_result, output_result) = tokio::join!(write_stdin, wait_for_output);
-        let output =
-            output_result.map_err(|e| format!("entry {i}: waiting for nix-store --import: {e}"))?;
-
-        if let Err(e) = stdin_result {
-            tracing::warn!(entry = i, hash = %entry.hash, error = %e, "stdin write error during pack import");
-        }
-
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            tracing::error!(entry = i, hash = %entry.hash, stderr = %stderr, "pack entry import failed");
-            return Err(format!(
-                "entry {i} ({}): nix-store --import failed: {stderr}",
-                entry.hash
-            ));
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
         for line in stdout.lines() {
             let trimmed = line.trim();
             if !trimmed.is_empty() {
@@ -198,4 +288,113 @@ pub async fn import_pack(entries: &[PackPath]) -> Result<Vec<String>, String> {
     }
 
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    fn sh_command(script: &str) -> Option<Command> {
+        let shell = find_bin("sh")?;
+        let mut cmd = Command::new(shell);
+        cmd.args(["-c", script]);
+        Some(cmd)
+    }
+
+    #[tokio::test]
+    async fn import_entry_fails_closed_on_stdin_error_even_when_child_exits_zero() {
+        // Exit immediately without reading stdin so writing a large payload hits BrokenPipe.
+        let Some(cmd) = sh_command("exit 0") else {
+            return;
+        };
+        let large_payload = vec![b'x'; 512 * 1024];
+
+        let err = run_import_entry(
+            cmd,
+            &large_payload,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            MAX_IMPORT_STDOUT_BYTES,
+            MAX_IMPORT_STDERR_BYTES,
+        )
+        .await;
+
+        assert!(
+            matches!(&err, Err(msg) if msg.contains("writing NAR to nix-store --import failed")),
+            "expected fail-closed stdin error, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_entry_preserves_stderr_diagnostic_when_child_exits_nonzero() {
+        let Some(cmd) = sh_command("printf 'corrupt NAR stream\\n' >&2; exit 1") else {
+            return;
+        };
+        let large_payload = vec![b'x'; 512 * 1024];
+
+        let err = run_import_entry(
+            cmd,
+            &large_payload,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            MAX_IMPORT_STDOUT_BYTES,
+            MAX_IMPORT_STDERR_BYTES,
+        )
+        .await;
+
+        assert!(
+            matches!(&err, Err(msg) if msg.contains("corrupt NAR stream")),
+            "expected child stderr diagnostic to be preserved, got: {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn import_entry_enforces_timeout_and_bounds_stdout() {
+        if let Some(sleep) = find_bin("sleep")
+            && let Some(cmd) = sh_command(&format!("{} 30", sleep.display()))
+        {
+            let err = run_import_entry(
+                cmd,
+                b"payload",
+                Duration::from_millis(120),
+                Duration::from_millis(50),
+                MAX_IMPORT_STDOUT_BYTES,
+                MAX_IMPORT_STDERR_BYTES,
+            )
+            .await;
+            assert!(
+                matches!(&err, Err(msg) if msg.contains("timed out")),
+                "expected timeout error, got: {err:?}"
+            );
+        }
+
+        // Write more stdout than cap while consuming stdin concurrently.
+        let Some(cmd) = sh_command("dd if=/dev/zero bs=1024 count=4 2>/dev/null; cat >/dev/null")
+        else {
+            return;
+        };
+        let payload = vec![b'a'; 128 * 1024];
+        let err = run_import_entry(
+            cmd,
+            &payload,
+            Duration::from_secs(5),
+            Duration::from_millis(50),
+            1024,
+            MAX_IMPORT_STDERR_BYTES,
+        )
+        .await;
+        assert!(
+            matches!(&err, Err(msg) if msg.contains("stdout exceeded 1024 bytes")),
+            "expected stdout overflow error, got: {err:?}"
+        );
+    }
 }

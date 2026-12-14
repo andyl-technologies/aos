@@ -204,7 +204,7 @@ pub async fn run(
     let target_by_hash = roots_by_hash(&target_roots);
 
     if json_mode && dry_run {
-        let registries = load_registries(config)?;
+        let registries = crate::install::load_registries(config)?;
         printer.json(&rollback_result_json(&RollbackResultSummary {
             status: "planned",
             requested_generation: generation,
@@ -238,7 +238,7 @@ pub async fn run(
     }
 
     let profile = Profile::open(config.scope)?;
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     let published = crate::install::native::rollback_locked(&profile, target, printer)?;
     if json_mode {
         printer.json(&rollback_result_json(&RollbackResultSummary {
@@ -368,11 +368,6 @@ fn root_json(hash: &str, path: &std::path::Path, registries: &RegistrySet) -> se
         "registry": null,
         "package": null,
     })
-}
-
-/// Load the enabled registries' caches for root resolution.
-fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    crate::install::load_registries(config)
 }
 
 /// Number of system generations to surface as a `--system` hint, or `None`.

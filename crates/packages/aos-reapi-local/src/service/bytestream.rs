@@ -1,6 +1,7 @@
 //! `google.bytestream.ByteStream` RPC handlers (`Read`, `Write`, `QueryWriteStatus`).
 
 use std::io::SeekFrom;
+use std::path::Path;
 
 use bytes::Bytes;
 use h2::server::SendResponse;
@@ -15,6 +16,7 @@ use crate::proto::{
     Digest, QueryWriteStatusRequest, QueryWriteStatusResponse, ReadRequest, ReadResponse,
     WriteRequest, WriteResponse, parse_read_resource, parse_write_resource,
 };
+use crate::store::{OpenedBlob, StreamingBlobWriter};
 
 use super::{ReapiService, map_store_error};
 
@@ -27,79 +29,15 @@ impl ReapiService {
         reader: &mut GrpcFrameReader,
         respond: SendResponse<Bytes>,
     ) {
-        let req: ReadRequest = match reader.read_unary().await {
-            Ok(req) => req,
+        let (digest, opened, offset, remaining) = match self.prepare_read(reader).await {
+            Ok(prepared) => prepared,
             Err(err) => {
                 send_error(respond, err);
                 return;
             }
         };
-        let digest = match parse_read_resource(&req.resource_name) {
-            Ok(digest) => digest,
-            Err(err) => {
-                send_error(
-                    respond,
-                    GrpcError::new(GrpcCode::InvalidArgument, err.to_string()),
-                );
-                return;
-            }
-        };
-        if req.read_offset < 0 || req.read_limit < 0 {
-            send_error(
-                respond,
-                GrpcError::new(GrpcCode::InvalidArgument, "negative read offset or limit"),
-            );
-            return;
-        }
-        let store = self.store.clone();
-        let open_digest = digest.clone();
-        let mut opened =
-            match tokio::task::spawn_blocking(move || store.open_blob(&open_digest)).await {
-                Ok(Ok(Some(opened))) => opened,
-                Ok(Ok(None)) => {
-                    send_error(
-                        respond,
-                        GrpcError::new(
-                            GrpcCode::NotFound,
-                            format!("blob not found: {}", digest.hash),
-                        ),
-                    );
-                    return;
-                }
-                Ok(Err(err)) => {
-                    send_error(respond, map_store_error(err));
-                    return;
-                }
-                Err(err) => {
-                    send_error(
-                        respond,
-                        GrpcError::new(
-                            GrpcCode::Internal,
-                            format!("opening blob task failed: {err}"),
-                        ),
-                    );
-                    return;
-                }
-            };
 
-        let mut async_file = opened.file.take().map(tokio::fs::File::from_std);
-
-        let offset = u64::try_from(req.read_offset).unwrap_or(u64::MAX);
-        if offset > opened.size_bytes {
-            send_error(
-                respond,
-                GrpcError::new(GrpcCode::InvalidArgument, "read_offset exceeds blob size"),
-            );
-            return;
-        }
-        let available = opened.size_bytes.saturating_sub(offset);
-        let mut remaining = if req.read_limit > 0 {
-            let limit = u64::try_from(req.read_limit).unwrap_or(available);
-            limit.min(available)
-        } else {
-            available
-        };
-
+        let mut async_file = opened.file.map(tokio::fs::File::from_std);
         if let Some(file) = async_file.as_mut()
             && offset > 0
             && let Err(err) = file.seek(SeekFrom::Start(offset)).await
@@ -123,67 +61,68 @@ impl ReapiService {
         }
 
         let verify_full_hash = offset == 0 && remaining == opened.size_bytes;
-        let mut hasher = verify_full_hash.then(Sha256::new);
-        let mut buf = vec![0u8; READ_CHUNK_BYTES];
-
-        if let Some(file) = async_file.as_mut() {
-            while remaining > 0 {
-                let to_read = usize::try_from(remaining)
-                    .unwrap_or(READ_CHUNK_BYTES)
-                    .min(READ_CHUNK_BYTES);
-                match file.read(&mut buf[..to_read]).await {
-                    Ok(0) => {
-                        if let Some(path) = &opened.path {
-                            let _ = tokio::fs::remove_file(path).await;
-                        }
-                        finish_server_stream(
-                            &mut stream,
-                            GrpcCode::Internal,
-                            Some("unexpected EOF while streaming blob"),
-                        );
-                        return;
-                    }
-                    Ok(n) => {
-                        if let Some(h) = hasher.as_mut() {
-                            h.update(&buf[..n]);
-                        }
-                        remaining = remaining.saturating_sub(n as u64);
-                        let msg = ReadResponse {
-                            data: buf[..n].to_vec(),
-                        };
-                        if let Err(err) = send_stream_message(&mut stream, &msg).await {
-                            finish_server_stream(&mut stream, err.code, Some(&err.message));
-                            return;
-                        }
-                    }
-                    Err(err) => {
-                        finish_server_stream(
-                            &mut stream,
-                            GrpcCode::Internal,
-                            Some(&format!("reading blob: {err}")),
-                        );
-                        return;
-                    }
-                }
-            }
-        }
-
-        if let Some(h) = hasher {
-            let actual_hash = hex::encode(h.finalize());
-            if actual_hash != digest.hash {
-                if let Some(path) = &opened.path {
-                    let _ = tokio::fs::remove_file(path).await;
-                }
-                finish_server_stream(
-                    &mut stream,
-                    GrpcCode::Internal,
-                    Some("corrupted CAS blob detected during streaming read"),
-                );
+        let hasher = match stream_blob_chunks(
+            async_file.as_mut(),
+            opened.path.as_deref(),
+            remaining,
+            verify_full_hash,
+            &mut stream,
+        )
+        .await
+        {
+            Ok(hasher) => hasher,
+            Err((code, message)) => {
+                finish_server_stream(&mut stream, code, Some(&message));
                 return;
             }
+        };
+
+        if let Some(hasher) = hasher
+            && let Err(message) =
+                verify_streamed_hash(hasher, &digest, opened.path.as_deref()).await
+        {
+            finish_server_stream(&mut stream, GrpcCode::Internal, Some(&message));
+            return;
         }
 
         finish_server_stream(&mut stream, GrpcCode::Ok, None);
+    }
+
+    async fn prepare_read(
+        &self,
+        reader: &mut GrpcFrameReader,
+    ) -> Result<(Digest, OpenedBlob, u64, u64), GrpcError> {
+        let req: ReadRequest = reader.read_unary().await?;
+        let digest = parse_read_resource(&req.resource_name)
+            .map_err(|err| GrpcError::new(GrpcCode::InvalidArgument, err.to_string()))?;
+        if req.read_offset < 0 || req.read_limit < 0 {
+            return Err(GrpcError::new(
+                GrpcCode::InvalidArgument,
+                "negative read offset or limit",
+            ));
+        }
+
+        let opened = self.open_blob_for_read(&digest).await?;
+        let (offset, remaining) =
+            compute_read_window(opened.size_bytes, req.read_offset, req.read_limit)?;
+        Ok((digest, opened, offset, remaining))
+    }
+
+    async fn open_blob_for_read(&self, digest: &Digest) -> Result<OpenedBlob, GrpcError> {
+        let store = self.store.clone();
+        let open_digest = digest.clone();
+        match tokio::task::spawn_blocking(move || store.open_blob(&open_digest)).await {
+            Ok(Ok(Some(opened))) => Ok(opened),
+            Ok(Ok(None)) => Err(GrpcError::new(
+                GrpcCode::NotFound,
+                format!("blob not found: {}", digest.hash),
+            )),
+            Ok(Err(err)) => Err(map_store_error(err)),
+            Err(err) => Err(GrpcError::new(
+                GrpcCode::Internal,
+                format!("opening blob task failed: {err}"),
+            )),
+        }
     }
 
     pub(super) async fn bytestream_write(
@@ -191,46 +130,21 @@ impl ReapiService {
         reader: &mut GrpcFrameReader,
     ) -> Result<WriteResponse, GrpcError> {
         let mut expected_digest: Option<Digest> = None;
-        let mut writer: Option<crate::store::StreamingBlobWriter> = None;
+        let mut writer: Option<StreamingBlobWriter> = None;
         let mut finished = false;
 
         while let Some(chunk) = reader.next_message::<WriteRequest>().await? {
             if expected_digest.is_none() {
-                if chunk.resource_name.is_empty() {
-                    return Err(GrpcError::new(
-                        GrpcCode::InvalidArgument,
-                        "first WriteRequest must include resource_name",
-                    ));
-                }
-                let digest = parse_write_resource(&chunk.resource_name)
-                    .map_err(|err| GrpcError::new(GrpcCode::InvalidArgument, err.to_string()))?;
-                let blob_writer = self
-                    .store
-                    .begin_blob_write(&digest)
-                    .map_err(map_store_error)?;
+                let (digest, blob_writer) = self.begin_write_session(&chunk.resource_name)?;
                 expected_digest = Some(digest);
                 writer = Some(blob_writer);
             }
 
-            let Some(blob_writer) = writer.as_mut() else {
-                return Err(GrpcError::new(
-                    GrpcCode::Internal,
-                    "missing streaming blob writer",
-                ));
-            };
-            let expected_offset = i64::try_from(blob_writer.written()).unwrap_or(i64::MAX);
-            if chunk.write_offset != expected_offset {
-                return Err(GrpcError::new(
-                    GrpcCode::InvalidArgument,
-                    format!(
-                        "non-contiguous write_offset: expected {expected_offset}, got {}",
-                        chunk.write_offset
-                    ),
-                ));
-            }
-            blob_writer
-                .write_chunk(&chunk.data)
-                .map_err(map_store_error)?;
+            let blob_writer = writer.as_mut().ok_or_else(|| {
+                GrpcError::new(GrpcCode::Internal, "missing streaming blob writer")
+            })?;
+            append_write_chunk(blob_writer, &chunk)?;
+
             if chunk.finish_write {
                 finished = true;
                 break;
@@ -256,6 +170,25 @@ impl ReapiService {
         })
     }
 
+    fn begin_write_session(
+        &self,
+        resource_name: &str,
+    ) -> Result<(Digest, StreamingBlobWriter), GrpcError> {
+        if resource_name.is_empty() {
+            return Err(GrpcError::new(
+                GrpcCode::InvalidArgument,
+                "first WriteRequest must include resource_name",
+            ));
+        }
+        let digest = parse_write_resource(resource_name)
+            .map_err(|err| GrpcError::new(GrpcCode::InvalidArgument, err.to_string()))?;
+        let blob_writer = self
+            .store
+            .begin_blob_write(&digest)
+            .map_err(map_store_error)?;
+        Ok((digest, blob_writer))
+    }
+
     pub(super) async fn bytestream_query_write_status(
         &self,
         reader: &mut GrpcFrameReader,
@@ -275,4 +208,114 @@ impl ReapiService {
             })
         }
     }
+}
+
+/// Validates `read_offset` against `size_bytes` and returns `(offset, remaining)`.
+fn compute_read_window(
+    size_bytes: u64,
+    read_offset: i64,
+    read_limit: i64,
+) -> Result<(u64, u64), GrpcError> {
+    let offset = u64::try_from(read_offset).unwrap_or(u64::MAX);
+    if offset > size_bytes {
+        return Err(GrpcError::new(
+            GrpcCode::InvalidArgument,
+            "read_offset exceeds blob size",
+        ));
+    }
+    let available = size_bytes.saturating_sub(offset);
+    let remaining = if read_limit > 0 {
+        let limit = u64::try_from(read_limit).unwrap_or(available);
+        limit.min(available)
+    } else {
+        available
+    };
+    Ok((offset, remaining))
+}
+
+/// Streams `remaining` bytes from `file` onto `stream`, optionally accumulating
+/// a SHA-256 digest when reading the entire blob from byte 0.
+async fn stream_blob_chunks(
+    file: Option<&mut tokio::fs::File>,
+    blob_path: Option<&Path>,
+    mut remaining: u64,
+    verify_full_hash: bool,
+    stream: &mut h2::SendStream<Bytes>,
+) -> Result<Option<Sha256>, (GrpcCode, String)> {
+    let mut hasher = verify_full_hash.then(Sha256::new);
+    let Some(file) = file else {
+        return Ok(hasher);
+    };
+
+    let mut buf = vec![0u8; READ_CHUNK_BYTES];
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining)
+            .unwrap_or(READ_CHUNK_BYTES)
+            .min(READ_CHUNK_BYTES);
+        match file.read(&mut buf[..to_read]).await {
+            Ok(0) => {
+                if let Some(path) = blob_path {
+                    let _ = tokio::fs::remove_file(path).await;
+                }
+                return Err((
+                    GrpcCode::Internal,
+                    "unexpected EOF while streaming blob".to_string(),
+                ));
+            }
+            Ok(n) => {
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&buf[..n]);
+                }
+                remaining = remaining.saturating_sub(n as u64);
+                let msg = ReadResponse {
+                    data: buf[..n].to_vec(),
+                };
+                if let Err(err) = send_stream_message(stream, &msg).await {
+                    return Err((err.code, err.message));
+                }
+            }
+            Err(err) => {
+                return Err((GrpcCode::Internal, format!("reading blob: {err}")));
+            }
+        }
+    }
+
+    Ok(hasher)
+}
+
+/// Compares the full-blob SHA-256 digest observed during streaming against
+/// `digest`, deleting the corrupted CAS entry on mismatch.
+async fn verify_streamed_hash(
+    hasher: Sha256,
+    digest: &Digest,
+    blob_path: Option<&Path>,
+) -> Result<(), String> {
+    let actual_hash = hex::encode(hasher.finalize());
+    if actual_hash != digest.hash {
+        if let Some(path) = blob_path {
+            let _ = tokio::fs::remove_file(path).await;
+        }
+        return Err("corrupted CAS blob detected during streaming read".to_string());
+    }
+    Ok(())
+}
+
+/// Validates contiguous write offset and appends one `WriteRequest` chunk.
+fn append_write_chunk(
+    blob_writer: &mut StreamingBlobWriter,
+    chunk: &WriteRequest,
+) -> Result<(), GrpcError> {
+    let expected_offset = i64::try_from(blob_writer.written()).unwrap_or(i64::MAX);
+    if chunk.write_offset != expected_offset {
+        return Err(GrpcError::new(
+            GrpcCode::InvalidArgument,
+            format!(
+                "non-contiguous write_offset: expected {expected_offset}, got {}",
+                chunk.write_offset
+            ),
+        ));
+    }
+    blob_writer
+        .write_chunk(&chunk.data)
+        .map_err(map_store_error)
 }

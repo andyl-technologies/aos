@@ -5,7 +5,7 @@
 //! bearer credential alone does not identify a server as a Hub.
 
 use std::fs::File;
-use std::io::{Read as _, Seek as _, Write as _};
+use std::io::Read as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -16,6 +16,7 @@ use aos_transfer::direct_upload::{AdmittedSource, open_regular_source_file};
 use sha2::{Digest as _, Sha256};
 
 use super::HttpBackend;
+use crate::backend::spool_bytes_blocking;
 
 impl HttpBackend {
     pub(super) async fn discover_direct(
@@ -84,11 +85,16 @@ impl HttpBackend {
         let Some(coordinator) = self.discover_direct(32, 0).await? else {
             return Ok(false);
         };
-        let mut file = tempfile::tempfile().context("creating direct metadata snapshot")?;
-        file.write_all(bytes)?;
-        file.rewind()?;
-        let sha = hex::encode(Sha256::digest(bytes));
-        stage_file(&coordinator, path, file, bytes.len() as u64, &sha, phase).await?;
+        let spooled = spool_bytes_blocking(bytes.to_vec(), "direct metadata snapshot").await?;
+        stage_file(
+            &coordinator,
+            path,
+            spooled.file,
+            spooled.size,
+            &spooled.sha256,
+            phase,
+        )
+        .await?;
         Ok(true)
     }
 

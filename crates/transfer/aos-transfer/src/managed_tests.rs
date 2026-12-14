@@ -1,5 +1,7 @@
 //! Unit tests for managed resumable downloads and hash-only streaming.
 
+use std::ffi::OsString;
+
 use super::*;
 use crate::transfer::TransferEngineConfig;
 
@@ -118,4 +120,41 @@ fn sibling_paths_preserve_non_utf8_names() {
         partial.file_name().unwrap().as_encoded_bytes(),
         &[b'.', b'f', 0x80, b'.', b'p', b'a', b'r', b't']
     );
+}
+
+#[test]
+fn normalize_hash_and_hashes_equal_handle_case_insensitive_prefixes() {
+    assert_eq!(normalize_hash("SHA256:ABCDEF"), "abcdef");
+    assert_eq!(normalize_hash("Sha512:0123AB"), "0123ab");
+    assert_eq!(normalize_hash("sha256:deadbeef"), "deadbeef");
+    assert_eq!(normalize_hash("DEADBEEF"), "deadbeef");
+
+    assert!(hashes_equal(
+        HELLO_SHA256,
+        &format!("SHA256:{}", HELLO_SHA256.to_ascii_uppercase())
+    ));
+    assert!(hashes_equal(
+        &HELLO_SHA256.to_ascii_uppercase(),
+        &format!("sha256:{HELLO_SHA256}")
+    ));
+    assert!(!hashes_equal(HELLO_SHA256, "sha256:0000"));
+}
+
+#[tokio::test]
+async fn validate_regular_or_absent_and_existing_length_reject_symlinks() {
+    let directory = tempfile::TempDir::new().unwrap();
+    let target = directory.path().join("target");
+    let link = directory.path().join("link");
+    let missing = directory.path().join("missing");
+
+    std::fs::write(&target, b"hello").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    assert!(validate_regular_or_absent(&missing).await.is_ok());
+    assert!(validate_regular_or_absent(&target).await.is_ok());
+    assert!(validate_regular_or_absent(&link).await.is_err());
+
+    assert_eq!(existing_length(&missing).await.unwrap(), 0);
+    assert_eq!(existing_length(&target).await.unwrap(), 5);
+    assert!(existing_length(&link).await.is_err());
 }
