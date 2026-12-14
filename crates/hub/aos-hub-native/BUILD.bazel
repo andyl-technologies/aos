@@ -182,10 +182,12 @@ rust_binary(
     deps = [
         ":aos_hub_native",
         "//crates/hub/aos-hub-db:aos_hub_db",
+        "//crates/hub/aos-hub-model:aos_hub_model",
         "@aos_crates//:anyhow",
         "@aos_crates//:axum",
         "@aos_crates//:clap",
         "@aos_crates//:tokio",
+        "@aos_crates//:tracing",
     ],
 )
 
@@ -209,10 +211,12 @@ rust_binary(
     deps = [
         ":aos_hub_native_postgres",
         "//crates/hub/aos-hub-db:aos_hub_db_postgres",
+        "//crates/hub/aos-hub-model:aos_hub_model",
         "@aos_crates//:anyhow",
         "@aos_crates//:axum",
         "@aos_crates//:clap",
         "@aos_crates//:tokio",
+        "@aos_crates//:tracing",
     ],
 )
 

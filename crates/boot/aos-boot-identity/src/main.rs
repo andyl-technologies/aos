@@ -5,7 +5,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, Read as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -45,9 +45,16 @@ fn main() -> ExitCode {
 }
 
 fn read_cmdline_bounded(path: &Path) -> Result<String, String> {
-    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
-    let bytes =
-        aos_fs::read_bounded(&mut file, MAX_CMDLINE_BYTES).map_err(|error| error.to_string())?;
+    let file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_CMDLINE_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| error.to_string())?;
+    if bytes.len() > MAX_CMDLINE_BYTES {
+        return Err(format!(
+            "boot command line exceeds {MAX_CMDLINE_BYTES} bytes"
+        ));
+    }
     String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 

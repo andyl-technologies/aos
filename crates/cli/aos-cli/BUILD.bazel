@@ -56,7 +56,7 @@ AOS_CLI_COMMON_DEPS = [
     "//crates/packages/aos-package-docs-lsp:aos_package_docs_lsp",
     "//crates/packages/aos-package-manager:aos_package_manager",
     "//crates/registry/aos-registry-authoring:aos_registry_authoring",
-    "//crates/registry/aos-registry-client:aos_registry_client",
+    "//crates/registry/aos-registry-client:aos_registry_client_signing_cli",
     "//crates/registry/aos-registry-format:aos_registry_format",
     "//crates/release/aos-maintain-engine:aos_maintain_engine_clap",
     "//crates/release/aos-package-maintenance:aos_package_maintenance",

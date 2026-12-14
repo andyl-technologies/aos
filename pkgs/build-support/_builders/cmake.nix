@@ -18,6 +18,7 @@
     "buildDir"
     "sourceRoot"
     "postUnpack"
+    "unpackCmd"
     "extraBuildDeps"
     "doBuild"
     "doCheck"
@@ -65,6 +66,7 @@
         (mkUnpackPhase {
           sourceRoot = args.sourceRoot or null;
           postUnpack = args.postUnpack or "";
+          unpackCmd = args.unpackCmd or null;
         })
         {
           name = "configure";
