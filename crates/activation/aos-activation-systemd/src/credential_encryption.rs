@@ -6,12 +6,14 @@
 
 use std::ffi::OsString;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use aos_core::io::read_bounded;
 
 use aos_nix::executable::validate_store_executable;
 
@@ -19,6 +21,9 @@ const DEFAULT_PCR_PUBLIC_KEY: &str = "/etc/aos/pcr-sign.pem";
 const MAX_CREDENTIAL_BYTES: u64 = 1024 * 1024;
 const MAX_CREDENTIAL_STDOUT_BYTES: usize = 2 * 1024 * 1024;
 const MAX_CREDENTIAL_STDERR_BYTES: usize = 64 * 1024;
+const CREDENTIAL_ENCRYPT_TIMEOUT: Duration = Duration::from_secs(60);
+const POLL_INTERVAL: Duration = Duration::from_millis(10);
+const IO_CHUNK_BYTES: usize = 8 * 1024;
 
 /// Encrypts one named credential using its pinned backend and PCR policy.
 ///
@@ -39,50 +44,24 @@ pub fn run(arguments: &[OsString]) -> Result<()> {
 }
 
 /// Executes `systemd-creds` while capturing stdout and stderr concurrently
-/// within strict byte bounds.
+/// within strict byte and time bounds.
 fn run_systemd_creds(request: &EncryptionRequest) -> Result<Vec<u8>> {
-    let mut child = Command::new(&request.systemd_creds)
-        .args(request.systemd_creds_arguments())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .context("running the systemd credential encryption backend")?;
+    let mut command = Command::new(&request.systemd_creds);
+    command.args(request.systemd_creds_arguments());
 
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .context("capturing systemd-creds stdout")?;
-    let stderr_pipe = child
-        .stderr
-        .take()
-        .context("capturing systemd-creds stderr")?;
+    let output = run_bounded_command(
+        &mut command,
+        CREDENTIAL_ENCRYPT_TIMEOUT,
+        MAX_CREDENTIAL_STDOUT_BYTES,
+        MAX_CREDENTIAL_STDERR_BYTES,
+    )
+    .context("running the systemd credential encryption backend")?;
 
-    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let stdout_handle =
-            scope.spawn(move || read_bounded(stdout_pipe, MAX_CREDENTIAL_STDOUT_BYTES));
-        let stderr_handle =
-            scope.spawn(move || read_bounded(stderr_pipe, MAX_CREDENTIAL_STDERR_BYTES));
-        (stdout_handle.join(), stderr_handle.join())
-    });
-
-    let stdout_res =
-        stdout_res.map_err(|_| anyhow::anyhow!("systemd-creds stdout reader panicked"))?;
-    let stderr_res =
-        stderr_res.map_err(|_| anyhow::anyhow!("systemd-creds stderr reader panicked"))?;
-
-    if stdout_res.is_err() || stderr_res.is_err() {
-        let _ = child.kill();
-    }
-    let status = child
-        .wait()
-        .context("waiting for the systemd credential encryption backend")?;
-
-    let stderr_bytes = stderr_res.context("reading systemd-creds stderr")?;
-    if !status.success() {
-        let stderr = String::from_utf8_lossy(&stderr_bytes);
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
         bail!(
             "systemd credential encryption failed with {}{}",
-            status,
+            output.status,
             if stderr.trim().is_empty() {
                 String::new()
             } else {
@@ -91,7 +70,142 @@ fn run_systemd_creds(request: &EncryptionRequest) -> Result<Vec<u8>> {
         );
     }
 
-    stdout_res.context("reading systemd-creds stdout")
+    Ok(output.stdout)
+}
+
+enum WaitOutcome {
+    Exited(ExitStatus),
+    TimedOut,
+    Overflow,
+}
+
+/// Runs `command` with `/dev/null` stdin, bounded concurrent stdout/stderr
+/// draining, and an active polling timeout that kills and reaps on overflow or
+/// expiry so an oversized pipe cannot deadlock the peer reader thread.
+fn run_bounded_command(
+    command: &mut Command,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+) -> io::Result<Output> {
+    let mut child = command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("subprocess stdout pipe was not created"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("subprocess stderr pipe was not created"))?;
+
+    let overflow = AtomicBool::new(false);
+
+    let (wait_outcome, stdout_result, stderr_result) = thread::scope(|scope| {
+        let stdout_handle =
+            scope.spawn(|| drain_pipe(stdout_pipe, max_stdout, &overflow, "stdout"));
+        let stderr_handle =
+            scope.spawn(|| drain_pipe(stderr_pipe, max_stderr, &overflow, "stderr"));
+
+        let wait_outcome = wait_with_timeout(&mut child, timeout, &overflow);
+
+        let stdout_result = stdout_handle
+            .join()
+            .map_err(|_| io::Error::other("subprocess stdout reader thread panicked"))
+            .and_then(|inner| inner);
+        let stderr_result = stderr_handle
+            .join()
+            .map_err(|_| io::Error::other("subprocess stderr reader thread panicked"))
+            .and_then(|inner| inner);
+
+        (wait_outcome, stdout_result, stderr_result)
+    });
+
+    let status = match wait_outcome? {
+        WaitOutcome::Exited(status) => status,
+        WaitOutcome::TimedOut => {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("subprocess timed out after {} ms", timeout.as_millis()),
+            ));
+        }
+        WaitOutcome::Overflow => {
+            let _ = stdout_result?;
+            let _ = stderr_result?;
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                "subprocess output exceeded byte limit",
+            ));
+        }
+    };
+
+    let stdout = stdout_result?;
+    let stderr = stderr_result?;
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn wait_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    overflow: &AtomicBool,
+) -> io::Result<WaitOutcome> {
+    let mut remaining = timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(WaitOutcome::Exited(status));
+        }
+        if overflow.load(Ordering::Acquire) {
+            kill_and_reap(child);
+            return Ok(WaitOutcome::Overflow);
+        }
+        if remaining.is_zero() {
+            kill_and_reap(child);
+            return Ok(WaitOutcome::TimedOut);
+        }
+        let step = POLL_INTERVAL.min(remaining);
+        thread::sleep(step);
+        remaining = remaining.saturating_sub(step);
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn drain_pipe(
+    mut pipe: impl io::Read,
+    max_bytes: usize,
+    overflow: &AtomicBool,
+    stream_name: &'static str,
+) -> io::Result<Vec<u8>> {
+    let mut buffer = Vec::new();
+    let mut chunk = [0_u8; IO_CHUNK_BYTES];
+    loop {
+        let read = match pipe.read(&mut chunk) {
+            Ok(0) => return Ok(buffer),
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let remaining = max_bytes.saturating_sub(buffer.len());
+        if read > remaining {
+            overflow.store(true, Ordering::Release);
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("subprocess {stream_name} exceeded {max_bytes}-byte limit"),
+            ));
+        }
+        buffer.extend_from_slice(&chunk[..read]);
+    }
 }
 
 struct EncryptionRequest {
@@ -286,5 +400,53 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn find_bin(name: &str) -> Option<PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    fn sh_command(script: &str) -> Option<Command> {
+        let shell = find_bin("sh")?;
+        let mut command = Command::new(shell);
+        command.args(["-c", script]);
+        Some(command)
+    }
+
+    #[test]
+    fn bounded_command_kills_sleeping_child_on_timeout() {
+        let Some(sleep) = find_bin("sleep") else {
+            return;
+        };
+        let mut command = Command::new(sleep);
+        command.arg("30");
+
+        let error = run_bounded_command(&mut command, Duration::from_millis(120), 64, 64)
+            .expect_err("sleeping subprocess must time out");
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn bounded_command_kills_immediately_on_stdout_or_stderr_overflow_without_deadlock() {
+        // Child emits oversized stdout then sleeps with stderr still open:
+        // must kill immediately rather than deadlocking waiting for stderr EOF.
+        let Some(mut loud_stdout) = sh_command("printf '0123456789abcdef'; sleep 30") else {
+            return;
+        };
+        let error = run_bounded_command(&mut loud_stdout, Duration::from_secs(5), 8, 64)
+            .expect_err("oversized stdout must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+
+        // Symmetric check for stderr overflow with stdout still open.
+        let Some(mut loud_stderr) = sh_command("printf '0123456789abcdef' >&2; sleep 30") else {
+            return;
+        };
+        let error = run_bounded_command(&mut loud_stderr, Duration::from_secs(5), 64, 8)
+            .expect_err("oversized stderr must fail closed");
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
     }
 }

@@ -1,11 +1,22 @@
 //! `PinnedSystemdManager` — a typed async client for `org.freedesktop.systemd1`
 //! pinned to a single D-Bus service owner incarnation.
+//!
+//! - [`types`] defines the public job result, active state, and incarnation types.
+//! - [`jobs`] tracks bounded in-flight job submissions and early signal completions.
+//! - [`units`] handles unit property inspection, revision verification, and
+//!   connection helpers.
 
+mod jobs;
+#[cfg(test)]
+mod pinned_tests;
+mod types;
+mod units;
+
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use futures_util::StreamExt;
-use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use zbus::proxy::CacheProperties;
 use zbus::zvariant::OwnedObjectPath;
@@ -13,287 +24,12 @@ use zbus::zvariant::OwnedObjectPath;
 use crate::error::{Error, Result, is_no_such_unit};
 use crate::manager_proxy::{ManagerProxy, ServiceProxy, UnitProxy};
 
+pub use types::{JobOutcome, JobResult, ManagerIncarnation, UnitActiveState};
+
+use jobs::*;
+use units::*;
+
 const SYSTEMD_ALREADY_SUBSCRIBED: &str = "org.freedesktop.systemd1.AlreadySubscribed";
-const PINNED_COMPLETION_LIMIT: usize = 1_024;
-
-/// Classification of a systemd job's terminal `result`, per the `job_result`
-/// table in systemd's `src/core/job.h`. We name only the four cases
-/// switch-to-configuration-ng classifies explicitly; everything else
-/// (`canceled`, `skipped`, `assert`, `frozen`, …) lands in `Unknown` with the
-/// raw label preserved.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum JobResult {
-    /// The job completed successfully (`"done"`).
-    Done,
-    /// The job failed (`"failed"`).
-    Failed,
-    /// The job hit its timeout (`"timeout"`).
-    Timeout,
-    /// A dependency of the job failed (`"dependency"`).
-    Dependency,
-    /// Any other terminal result, with the raw systemd label preserved.
-    Unknown(String),
-}
-
-impl JobResult {
-    /// Parse a systemd `result` string.
-    pub fn from_systemd(s: &str) -> Self {
-        match s {
-            "done" => Self::Done,
-            "failed" => Self::Failed,
-            "timeout" => Self::Timeout,
-            "dependency" => Self::Dependency,
-            other => Self::Unknown(other.to_string()),
-        }
-    }
-
-    /// The systemd label for this result (round-trips `from_systemd`).
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Done => "done",
-            Self::Failed => "failed",
-            Self::Timeout => "timeout",
-            Self::Dependency => "dependency",
-            Self::Unknown(s) => s,
-        }
-    }
-
-    /// Whether the job completed successfully.
-    pub fn is_done(&self) -> bool {
-        matches!(self, Self::Done)
-    }
-}
-
-impl serde::Serialize for JobResult {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.label())
-    }
-}
-
-/// The outcome of a unit lifecycle operation: the submitted job's object path
-/// plus its classified terminal result.
-#[derive(Debug, Clone)]
-pub struct JobOutcome {
-    /// Object path of the job systemd enqueued for the operation.
-    pub job_path: OwnedObjectPath,
-    /// Classified terminal result from the job's `JobRemoved` signal.
-    pub result: JobResult,
-}
-
-/// Classifies a unit's exact systemd `ActiveState` while preserving new labels.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum UnitActiveState {
-    /// The unit is fully active.
-    Active,
-    /// The unit is active while reloading its configuration.
-    Reloading,
-    /// The unit is fully inactive.
-    Inactive,
-    /// The unit entered a failed state.
-    Failed,
-    /// The unit is still activating.
-    Activating,
-    /// The unit is still deactivating.
-    Deactivating,
-    /// The unit is in systemd's maintenance state.
-    Maintenance,
-    /// The unit is refreshing its state.
-    Refreshing,
-    /// The manager returned an unrecognized future state.
-    Unknown(String),
-}
-
-impl UnitActiveState {
-    /// Classifies one raw systemd `ActiveState` label without discarding it.
-    #[must_use]
-    pub fn from_systemd(state: &str) -> Self {
-        match state {
-            "active" => Self::Active,
-            "reloading" => Self::Reloading,
-            "inactive" => Self::Inactive,
-            "failed" => Self::Failed,
-            "activating" => Self::Activating,
-            "deactivating" => Self::Deactivating,
-            "maintenance" => Self::Maintenance,
-            "refreshing" => Self::Refreshing,
-            other => Self::Unknown(other.to_string()),
-        }
-    }
-
-    /// Returns the exact systemd label represented by this state.
-    #[must_use]
-    pub fn label(&self) -> &str {
-        match self {
-            Self::Active => "active",
-            Self::Reloading => "reloading",
-            Self::Inactive => "inactive",
-            Self::Failed => "failed",
-            Self::Activating => "activating",
-            Self::Deactivating => "deactivating",
-            Self::Maintenance => "maintenance",
-            Self::Refreshing => "refreshing",
-            Self::Unknown(state) => state,
-        }
-    }
-
-    /// Reports whether the unit is fully active.
-    #[must_use]
-    pub const fn is_active(&self) -> bool {
-        matches!(self, Self::Active)
-    }
-}
-
-/// Identifies one system bus lifetime and the exact systemd service owner.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct ManagerIncarnation {
-    bus_id: String,
-    owner: String,
-}
-
-impl ManagerIncarnation {
-    /// Returns the D-Bus GUID identifying this bus lifetime.
-    #[must_use]
-    pub fn bus_id(&self) -> &str {
-        &self.bus_id
-    }
-
-    /// Returns systemd's unique service owner within the bus lifetime.
-    #[must_use]
-    pub fn owner(&self) -> &str {
-        &self.owner
-    }
-
-    /// Returns an opaque durable token suitable for provider assignment identity.
-    #[must_use]
-    pub fn token(&self) -> String {
-        format!("bus:{};owner:{}", self.bus_id, self.owner)
-    }
-}
-
-#[derive(Default)]
-struct PinnedJobRegistry {
-    /// Awaiters grouped by job path. systemd may merge concurrent requests and
-    /// return the same path to each caller, so one completion wakes the group.
-    waiters: BTreeMap<String, BTreeMap<u64, oneshot::Sender<JobResult>>>,
-    /// Results that raced ahead of one or more outstanding method replies.
-    completed: BTreeMap<String, JobResult>,
-    /// Calls whose method reply has not exposed the job path yet.
-    active_submissions: usize,
-    /// Total lifecycle calls holding one bounded registry reservation.
-    pending_calls: usize,
-    next_waiter_id: u64,
-    closed: bool,
-    /// Set when unrelated signals exhaust the bounded early-completion map.
-    overflowed: bool,
-}
-
-struct PinnedSubmission {
-    jobs: Arc<Mutex<PinnedJobRegistry>>,
-    before_reply: bool,
-    waiter: Option<(String, u64)>,
-    pending: bool,
-}
-
-enum PinnedRegistration {
-    Completed(JobResult),
-    Pending(oneshot::Receiver<JobResult>),
-}
-
-impl PinnedSubmission {
-    fn begin(jobs: &Arc<Mutex<PinnedJobRegistry>>) -> Result<Self> {
-        let mut registry = lock_pinned_registry(jobs);
-        if registry.overflowed {
-            return Err(Error::JobCompletionOverflow);
-        }
-        if registry.closed {
-            return Err(Error::JobSenderDropped("manager signal stream".to_string()));
-        }
-        if registry.pending_calls >= PINNED_COMPLETION_LIMIT {
-            return Err(Error::JobCompletionOverflow);
-        }
-        registry.pending_calls += 1;
-        registry.active_submissions += 1;
-
-        Ok(Self {
-            jobs: Arc::clone(jobs),
-            before_reply: true,
-            waiter: None,
-            pending: true,
-        })
-    }
-
-    fn register(&mut self, path_key: &str) -> Result<PinnedRegistration> {
-        let mut registry = lock_pinned_registry(&self.jobs);
-        registry.active_submissions = registry.active_submissions.saturating_sub(1);
-        self.before_reply = false;
-
-        if registry.overflowed {
-            return Err(Error::JobCompletionOverflow);
-        }
-        if let Some(result) = registry.completed.get(path_key).cloned() {
-            if registry.active_submissions == 0 {
-                registry.completed.clear();
-            }
-            registry.pending_calls = registry.pending_calls.saturating_sub(1);
-            self.pending = false;
-            return Ok(PinnedRegistration::Completed(result));
-        }
-        if registry.closed {
-            return Err(Error::JobSenderDropped(path_key.to_string()));
-        }
-        if registry.active_submissions == 0 {
-            registry.completed.clear();
-        }
-
-        let waiter_id = registry.next_waiter_id;
-        registry.next_waiter_id = registry
-            .next_waiter_id
-            .checked_add(1)
-            .ok_or(Error::JobCompletionOverflow)?;
-        let (sender, receiver) = oneshot::channel();
-        registry
-            .waiters
-            .entry(path_key.to_string())
-            .or_default()
-            .insert(waiter_id, sender);
-        self.waiter = Some((path_key.to_string(), waiter_id));
-
-        Ok(PinnedRegistration::Pending(receiver))
-    }
-
-    fn finish(&mut self) {
-        let mut registry = lock_pinned_registry(&self.jobs);
-        registry.pending_calls = registry.pending_calls.saturating_sub(1);
-        self.waiter = None;
-        self.pending = false;
-    }
-}
-
-impl Drop for PinnedSubmission {
-    fn drop(&mut self) {
-        if self.pending {
-            let mut registry = lock_pinned_registry(&self.jobs);
-            if self.before_reply {
-                registry.active_submissions = registry.active_submissions.saturating_sub(1);
-            }
-            if let Some((path, waiter_id)) = self.waiter.take()
-                && let Some(waiters) = registry.waiters.get_mut(&path)
-            {
-                waiters.remove(&waiter_id);
-                if waiters.is_empty() {
-                    registry.waiters.remove(&path);
-                }
-            }
-            registry.pending_calls = registry.pending_calls.saturating_sub(1);
-            if registry.active_submissions == 0 {
-                registry.completed.clear();
-            }
-        }
-    }
-}
 
 /// A listener-free capability for one caller-selected systemd bus.
 ///
@@ -659,11 +395,4 @@ impl PinnedSystemdManager {
         let path = unit.reload("replace").await?;
         self.await_submission(submission, path).await
     }
-
 }
-
-mod units;
-#[cfg(test)]
-mod pinned_tests;
-
-use units::*;

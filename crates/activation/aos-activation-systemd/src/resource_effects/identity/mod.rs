@@ -28,13 +28,13 @@ pub use restore::restore;
 
 use account::{Account, desired_account, principal_row};
 use db::{check_rows, database, install_rows, lookup, members, name, remove_rows, write_database};
+#[cfg(test)]
+use membership::managed_group_current;
 use membership::{
     Membership, MembershipReplacement, desired_membership, membership_snapshot,
     memberships_current, reconcile_members, replacement_state_current, replacement_target,
     require_managed_group, validate_replacement_state, write_membership_snapshot,
 };
-#[cfg(test)]
-use membership::managed_group_current;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -117,6 +117,28 @@ fn execute_at(
     operation: &str,
     shells: Option<(&str, &str)>,
 ) -> Result<Value> {
+    let _lock = lock_password_database(root)?;
+    let path = state_path(invocation, "identity");
+    let prior = load_and_validate_prior(root, &path, invocation, action, operation)?;
+
+    if action == "remove" {
+        return execute_remove(root, &path, prior);
+    }
+    if action == "observe" && prior.is_none() && invocation.action == Action::Remove {
+        return Ok(Observation::Absent.into_wire_json());
+    }
+
+    let next = prepare_desired_state(root, &path, invocation, operation, prior.as_ref(), shells)?;
+    let outputs = build_outputs(invocation, operation)?;
+
+    if action == "observe" {
+        return execute_observe(root, invocation, prior.as_ref(), &next, outputs);
+    }
+
+    execute_apply(root, &path, prior.as_ref(), next, outputs)
+}
+
+fn lock_password_database(root: &Path) -> Result<fs::File> {
     let lock = OpenOptions::new()
         .read(true)
         .write(true)
@@ -126,8 +148,17 @@ fn execute_at(
         .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
         .open(root.join(".pwd.lock"))?;
     rustix::fs::fcntl_lock(&lock, rustix::fs::FlockOperation::LockExclusive)?;
-    let path = state_path(invocation, "identity");
-    let prior: Option<OwnedState> = read_regular(&path, 1_048_576)?
+    Ok(lock)
+}
+
+fn load_and_validate_prior(
+    root: &Path,
+    path: &Path,
+    invocation: &Invocation,
+    action: &str,
+    operation: &str,
+) -> Result<Option<OwnedState>> {
+    let prior: Option<OwnedState> = read_regular(path, 1_048_576)?
         .map(|bytes| serde_json::from_slice(&bytes))
         .transpose()?;
     if let Some(old) = &prior {
@@ -154,41 +185,50 @@ fn execute_at(
             );
         }
     }
-    if action == "remove" {
-        if let Some(mut old) = prior {
-            if let Some(replacement) = &mut old.replacement {
-                require_managed_group(
-                    root,
-                    path.parent().context("identity state lacks parent")?,
-                    &replacement.group,
-                )?;
-                // Teardown can be interrupted between group and gshadow writes.
-                // Persist authority for both the owned target and original rows.
-                replacement.restoring = true;
-                atomic_write(&path, &serde_json::to_vec(&old)?, 0o600)?;
-                let replacement = old
-                    .replacement
-                    .as_ref()
-                    .context("missing restoration ownership record")?;
-                write_membership_snapshot(root, &replacement.group, &replacement.original_members)?;
-            } else {
-                reconcile_members(root, &BTreeSet::new(), &old.additions)?;
-            }
-            remove_rows(root, &old)?;
-            fs::remove_file(path)?;
+    Ok(prior)
+}
+
+fn execute_remove(root: &Path, path: &Path, prior: Option<OwnedState>) -> Result<Value> {
+    if let Some(mut old) = prior {
+        if let Some(replacement) = &mut old.replacement {
+            require_managed_group(
+                root,
+                path.parent().context("identity state lacks parent")?,
+                &replacement.group,
+            )?;
+            // Teardown can be interrupted between group and gshadow writes.
+            // Persist authority for both the owned target and original rows.
+            replacement.restoring = true;
+            atomic_write(path, &serde_json::to_vec(&old)?, 0o600)?;
+            let replacement = old
+                .replacement
+                .as_ref()
+                .context("missing restoration ownership record")?;
+            write_membership_snapshot(root, &replacement.group, &replacement.original_members)?;
+        } else {
+            reconcile_members(root, &BTreeSet::new(), &old.additions)?;
         }
-        return Ok(json!({}));
+        remove_rows(root, &old)?;
+        fs::remove_file(path)?;
     }
-    if action == "observe" && prior.is_none() && invocation.action == Action::Remove {
-        return Ok(Observation::Absent.into_wire_json());
-    }
-    let mut next = desired(root, &invocation.input, operation, prior.as_ref(), shells)?;
+    Ok(json!({}))
+}
+
+fn prepare_desired_state(
+    root: &Path,
+    path: &Path,
+    invocation: &Invocation,
+    operation: &str,
+    prior: Option<&OwnedState>,
+    shells: Option<(&str, &str)>,
+) -> Result<OwnedState> {
+    let mut next = desired(root, &invocation.input, operation, prior, shells)?;
     next.owner = invocation.id.clone();
     next.revision = invocation.revision.clone();
     if operation == "membership" {
         let input: Membership = serde_json::from_value(invocation.input.clone())?;
         let replacing = input.mode == "replace";
-        if let Some(old) = &prior {
+        if let Some(old) = prior {
             ensure!(
                 old.replacement.is_some() == replacing,
                 "membership mode cannot change under an owned lease"
@@ -201,7 +241,7 @@ fn execute_at(
                 &input.group,
             )?;
             next.replacement = Some(
-                if let Some(old) = prior.as_ref().and_then(|old| old.replacement.as_ref()) {
+                if let Some(old) = prior.and_then(|old| old.replacement.as_ref()) {
                     ensure!(
                         old.group == input.group,
                         "replacement group cannot change under an owned lease"
@@ -221,33 +261,50 @@ fn execute_at(
             );
         }
     }
-    let outputs = if operation == "membership" {
-        json!({"resource": format!("identity:membership:{}", super::key(&invocation.id))})
+    Ok(next)
+}
+
+fn build_outputs(invocation: &Invocation, operation: &str) -> Result<Value> {
+    if operation == "membership" {
+        Ok(json!({"resource": format!("identity:membership:{}", super::key(&invocation.id))}))
     } else {
         let value: Account = serde_json::from_value(invocation.input.clone())?;
-        json!({"name": value.name, "resource": format!("identity:{operation}:{}", value.name)})
-    };
-    if action == "observe" {
-        let current = prior.as_ref().is_some_and(|old| {
-            old.complete && old.revision == invocation.revision && old.input == invocation.input
-        }) && check_rows(root, &next)?
-            && memberships_current(root, &next.additions)?
-            && replacement_state_current(root, &next)?;
-        let observation = if current {
-            Observation::Current(outputs)
-        } else {
-            Observation::RetrySafe
-        };
-        return Ok(observation.into_wire_json());
+        Ok(json!({"name": value.name, "resource": format!("identity:{operation}:{}", value.name)}))
     }
+}
+
+fn execute_observe(
+    root: &Path,
+    invocation: &Invocation,
+    prior: Option<&OwnedState>,
+    next: &OwnedState,
+    outputs: Value,
+) -> Result<Value> {
+    let current = prior.is_some_and(|old| {
+        old.complete && old.revision == invocation.revision && old.input == invocation.input
+    }) && check_rows(root, next)?
+        && memberships_current(root, &next.additions)?
+        && replacement_state_current(root, next)?;
+    let observation = if current {
+        Observation::Current(outputs)
+    } else {
+        Observation::RetrySafe
+    };
+    Ok(observation.into_wire_json())
+}
+
+fn execute_apply(
+    root: &Path,
+    path: &Path,
+    prior: Option<&OwnedState>,
+    mut next: OwnedState,
+    outputs: Value,
+) -> Result<Value> {
     // Preserve all prior additions until both database writes have completed;
     // an interrupted replacement can therefore remove the old owned delta.
-    let previous = prior
-        .as_ref()
-        .map(|old| old.additions.clone())
-        .unwrap_or_default();
+    let previous = prior.map(|old| old.additions.clone()).unwrap_or_default();
     let desired_additions = next.additions.clone();
-    if let Some(old) = &prior {
+    if let Some(old) = prior {
         next.previous_rows = if old.complete {
             old.rows.clone()
         } else {
@@ -255,7 +312,7 @@ fn execute_at(
         };
     }
     next.additions.extend(previous.iter().cloned());
-    atomic_write(&path, &serde_json::to_vec(&next)?, 0o600)?;
+    atomic_write(path, &serde_json::to_vec(&next)?, 0o600)?;
     install_rows(root, &next)?;
     if let Some(replacement) = &next.replacement {
         let target = replacement_target(&next)?;
@@ -274,6 +331,6 @@ fn execute_at(
     if let Some(replacement) = &mut next.replacement {
         replacement.previous_members.clear();
     }
-    atomic_write(&path, &serde_json::to_vec(&next)?, 0o600)?;
+    atomic_write(path, &serde_json::to_vec(&next)?, 0o600)?;
     Ok(outputs)
 }

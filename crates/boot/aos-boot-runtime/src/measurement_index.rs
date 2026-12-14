@@ -131,24 +131,25 @@ fn verified_evidence(public_key: &Path, openssl: &Path) -> Result<Value> {
     let measurement_bytes = crate::read_bounded(&measurement, 4096, "boot evidence")?;
     // Verify the exact buffered document that is parsed below. Re-reading the
     // mutable payload path after verification would introduce a substitution race.
-    let mut verifier = Command::new(openssl)
+    let mut verifier = Command::new(openssl);
+    verifier
         .env_clear()
         .args(["dgst", "-sha256", "-verify"])
         .arg(public_key)
         .arg("-signature")
-        .arg(&signature)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::inherit())
-        .spawn()?;
-    verifier
-        .stdin
-        .take()
-        .context("signature verifier input is absent")?
-        .write_all(&measurement_bytes)?;
+        .arg(&signature);
+    let output = aos_boot_media::process::run_bounded_with_stdin(
+        &mut verifier,
+        measurement_bytes.as_slice(),
+        aos_boot_media::process::DEFAULT_TIMEOUT,
+        4096,
+        aos_boot_media::process::DEFAULT_MAX_STDERR,
+    )
+    .context("running signed boot measurement verifier")?;
     ensure!(
-        verifier.wait()?.success(),
-        "signed boot measurement verification failed"
+        output.status.success(),
+        "signed boot measurement verification failed: {}",
+        aos_boot_media::stderr_reason(&output)
     );
     let parsed = parse_measurement(std::str::from_utf8(&measurement_bytes)?)?;
     // Capture the UKI once before checking its signature-bound digest and

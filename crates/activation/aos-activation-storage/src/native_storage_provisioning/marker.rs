@@ -59,7 +59,11 @@ pub(super) fn checked_marker(
     })
 }
 
-pub(super) fn validate_marker_identity(identity: &str, disk: &str, expected_uuid: &str) -> Result<()> {
+pub(super) fn validate_marker_identity(
+    identity: &str,
+    disk: &str,
+    expected_uuid: &str,
+) -> Result<()> {
     let fields = identity.split_ascii_whitespace().collect::<Vec<_>>();
     ensure!(
         fields.len() == 3,
@@ -150,12 +154,16 @@ pub(super) fn wait_for_label(label: &str, deadline: Deadline) -> Result<PathBuf>
     }
 }
 
+const MAX_SYSFS_PARTITION_BYTES: u64 = 4096;
+
 pub(super) fn partition_number(device: &Path) -> Result<String> {
     let name = device
         .file_name()
         .context("pending marker has no device name")?;
-    let value = fs::read_to_string(Path::new("/sys/class/block").join(name).join("partition"))
+    let path = Path::new("/sys/class/block").join(name).join("partition");
+    let bytes = aos_boot_media::read_bounded_file(&path, MAX_SYSFS_PARTITION_BYTES)
         .context("reading pending marker partition number")?;
+    let value = String::from_utf8(bytes).context("decoding pending marker partition number")?;
     let value = value.trim();
     ensure!(
         !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()),
@@ -167,4 +175,3 @@ pub(super) fn partition_number(device: &Path) -> Result<String> {
     );
     Ok(value.into())
 }
-
