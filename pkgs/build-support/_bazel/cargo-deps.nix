@@ -4,7 +4,7 @@
   lib,
   defaultCargoVendor,
 }: let
-  cargoBazel = pkgs.buildPackages.callPackage ../../tools/workerd/_cargo-bazel.nix {};
+  cargoBazel = pkgs.buildPackages.cargo-bazel;
   sourceOnlyCargoVendor = pkgs.buildPackages.callPackage ../_cargo-source-vendor.nix {};
 in
   {

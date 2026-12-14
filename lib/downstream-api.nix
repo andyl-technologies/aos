@@ -48,7 +48,7 @@ in {
   # Bump the minor version for additions and the major version for removals
   # or incompatible changes. The documentation check compares this value with
   # the version stated in the contract.
-  apiVersion = "1.0";
+  apiVersion = "1.1";
 
   inherit
     (pkgs)
