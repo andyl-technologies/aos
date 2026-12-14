@@ -1268,6 +1268,303 @@ fn paused_phase_round_trips_and_rejects_promoted_with_promotion_basis() {
     assert!(decode_attempt_state(&encode_attempt_state(key, invalid_promoted)).is_err());
 }
 
+#[test]
+fn concurrent_read_retries_atomic_record_replacement_under_authentic_authority() {
+    let directory = tempfile::tempdir().expect("ledger tempdir");
+    let mut ledger = DirectoryAssignmentLedger::open(directory.path()).expect("open ledger");
+    let req = request(0x3b, 0x5b, 1);
+    let key = AttemptExecutionKey::new(req.lineage(), req.attempt());
+    let running = AttemptRuntimeState::Running {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7b),
+    };
+    let publishing = AttemptRuntimeState::Publishing {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7b),
+        observation: observation(0x8b),
+        finding_candidate: None,
+    };
+    let completed = AttemptRuntimeState::Completed {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7b),
+        observation: observation(0x8b),
+        finding_candidate: CompletedFindingCandidate::None,
+    };
+    ledger
+        .compare_exchange_attempt(key, None, Some(running))
+        .expect("publish running state");
+
+    let record_path = ledger.attempt_path(key);
+    let shard_path = record_path.parent().expect("attempt shard").to_path_buf();
+    let root_authority =
+        crate::anchored_fs::AnchoredDirectory::open(directory.path().to_path_buf())
+            .expect("open root authority");
+    let shard_authority = root_authority
+        .open_directory(&shard_path, "open-shard")
+        .expect("open shard authority");
+
+    let mut attempts_observed = 0_usize;
+    let bytes = directory::read_optional_with_mode_hook(
+        &shard_authority,
+        &record_path,
+        MAX_LEDGER_RECORD_BYTES,
+        "record-size",
+        directory::RecordReadMode::ConcurrentReadOnly,
+        |attempt| {
+            attempts_observed += 1;
+            if attempt == 0 {
+                ledger
+                    .compare_exchange_attempt(key, Some(running), Some(publishing))
+                    .expect("atomically replace attempt record mid-read");
+            }
+        },
+    )
+    .expect("concurrent read must retry after atomic leaf replacement")
+    .expect("attempt record bytes");
+
+    assert_eq!(attempts_observed, 2);
+    assert_eq!(
+        decode_attempt_state(&bytes).expect("decode retried attempt state"),
+        (key, publishing)
+    );
+
+    let writer_locked_error = directory::read_optional_with_mode_hook(
+        &shard_authority,
+        &record_path,
+        MAX_LEDGER_RECORD_BYTES,
+        "record-size",
+        directory::RecordReadMode::WriterLocked,
+        |attempt| {
+            if attempt == 0 {
+                ledger
+                    .compare_exchange_attempt(key, Some(publishing), Some(completed))
+                    .expect("replace record behind writer-locked read");
+            }
+        },
+    )
+    .expect_err("writer-locked read must fail closed on leaf replacement");
+
+    assert!(matches!(
+        writer_locked_error,
+        AssignmentLedgerError::Io {
+            operation: "verify-record",
+            ref source,
+            ..
+        } if source.kind() == std::io::ErrorKind::InvalidData
+    ));
+}
+
+#[test]
+fn concurrent_read_fails_closed_when_ledger_root_or_shard_is_replaced() {
+    for target in ["root", "shard"] {
+        let parent = tempfile::tempdir().expect("ledger parent");
+        let root = parent.path().join("ledger");
+        fs::create_dir(&root).expect("ledger root");
+        let mut ledger = DirectoryAssignmentLedger::open(&root).expect("open ledger");
+        let req = request(0x3c, 0x5c, 1);
+        let key = AttemptExecutionKey::new(req.lineage(), req.attempt());
+        let running = AttemptRuntimeState::Running {
+            execution_basis: req.execution_basis_digest(),
+            origin: AttemptExecutionOrigin::Initial,
+            daemon_epoch: req.daemon_epoch(),
+            execution: execution(0x7c),
+        };
+        ledger
+            .compare_exchange_attempt(key, None, Some(running))
+            .expect("publish running state");
+
+        let record_path = ledger.attempt_path(key);
+        let shard_path = record_path.parent().expect("attempt shard").to_path_buf();
+        let record_bytes = fs::read(&record_path).expect("record bytes");
+        let root_authority =
+            crate::anchored_fs::AnchoredDirectory::open(root.clone()).expect("open root authority");
+        let shard_authority = root_authority
+            .open_directory(&shard_path, "open-shard")
+            .expect("open shard authority");
+        let detached = parent.path().join(format!("detached-{target}"));
+
+        let mut attempts_observed = 0_usize;
+        let error = directory::read_optional_with_mode_hook(
+            &shard_authority,
+            &record_path,
+            MAX_LEDGER_RECORD_BYTES,
+            "record-size",
+            directory::RecordReadMode::ConcurrentReadOnly,
+            |_attempt| {
+                attempts_observed += 1;
+                if target == "root" {
+                    fs::rename(&root, &detached).expect("detach ledger root");
+                    fs::create_dir_all(&shard_path).expect("recreate replacement root and shard");
+                    fs::write(&record_path, &record_bytes).expect("write replacement record");
+                } else {
+                    fs::rename(&shard_path, &detached).expect("detach shard directory");
+                    fs::create_dir(&shard_path).expect("recreate replacement shard");
+                    fs::write(&record_path, &record_bytes).expect("write replacement record");
+                }
+            },
+        )
+        .expect_err("directory authority replacement must fail closed");
+
+        assert_eq!(
+            attempts_observed, 1,
+            "directory replacement for {target} must fail closed without retrying"
+        );
+        assert!(matches!(
+            error,
+            AssignmentLedgerError::Io { ref source, .. }
+                if source.kind() == std::io::ErrorKind::InvalidData
+        ));
+    }
+}
+
+#[test]
+fn concurrent_read_fails_closed_when_replacement_retries_exhaust() {
+    let directory = tempfile::tempdir().expect("ledger tempdir");
+    let mut ledger = DirectoryAssignmentLedger::open(directory.path()).expect("open ledger");
+    let req = request(0x3d, 0x5d, 1);
+    let key = AttemptExecutionKey::new(req.lineage(), req.attempt());
+    let running = AttemptRuntimeState::Running {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7d),
+    };
+    let publishing = AttemptRuntimeState::Publishing {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7d),
+        observation: observation(0x8d),
+        finding_candidate: None,
+    };
+    ledger
+        .compare_exchange_attempt(key, None, Some(running))
+        .expect("publish initial running state");
+
+    let record_path = ledger.attempt_path(key);
+    let shard_path = record_path.parent().expect("attempt shard").to_path_buf();
+    let root_authority =
+        crate::anchored_fs::AnchoredDirectory::open(directory.path().to_path_buf())
+            .expect("open root authority");
+    let shard_authority = root_authority
+        .open_directory(&shard_path, "open-shard")
+        .expect("open shard authority");
+
+    let mut current = running;
+    let mut attempts_observed = 0_usize;
+    let error = directory::read_optional_with_mode_hook(
+        &shard_authority,
+        &record_path,
+        MAX_LEDGER_RECORD_BYTES,
+        "record-size",
+        directory::RecordReadMode::ConcurrentReadOnly,
+        |_attempt| {
+            attempts_observed += 1;
+            let next = if current == running {
+                publishing
+            } else {
+                running
+            };
+            ledger
+                .compare_exchange_attempt(key, Some(current), Some(next))
+                .expect("replace attempt state on every read");
+            current = next;
+        },
+    )
+    .expect_err("exhausted concurrent retries must fail closed");
+
+    assert_eq!(
+        attempts_observed,
+        directory::MAX_CONCURRENT_READ_RETRIES + 1
+    );
+    assert!(matches!(
+        error,
+        AssignmentLedgerError::Io {
+            operation: "verify-record",
+            ref source,
+            ..
+        } if source.kind() == std::io::ErrorKind::InvalidData
+    ));
+}
+
+#[test]
+fn concurrent_unlocked_inventory_and_generation_reads_survive_live_attempt_transitions() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+
+    let directory = tempfile::tempdir().expect("ledger tempdir");
+    let root = directory.path().to_path_buf();
+    let mut ledger = DirectoryAssignmentLedger::open(&root).expect("open ledger");
+    let req = request(0x3e, 0x5e, 1);
+    let key = AttemptExecutionKey::new(req.lineage(), req.attempt());
+    let running = AttemptRuntimeState::Running {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7e),
+    };
+    let publishing = AttemptRuntimeState::Publishing {
+        execution_basis: req.execution_basis_digest(),
+        origin: AttemptExecutionOrigin::Initial,
+        daemon_epoch: req.daemon_epoch(),
+        execution: execution(0x7e),
+        observation: observation(0x8e),
+        finding_candidate: None,
+    };
+    ledger
+        .compare_exchange_attempt(key, None, Some(running))
+        .expect("publish initial running state");
+
+    let start = Arc::new(Barrier::new(2));
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_start = Arc::clone(&start);
+    let writer_done = Arc::clone(&done);
+
+    let writer = std::thread::spawn(move || {
+        writer_start.wait();
+        let mut current = running;
+        for _ in 0..150 {
+            let next = if current == running {
+                publishing
+            } else {
+                running
+            };
+            let cas = ledger
+                .compare_exchange_attempt(key, Some(current), Some(next))
+                .expect("concurrent writer state transition");
+            assert_eq!(cas, AttemptStateCas::Advanced);
+            current = next;
+        }
+        writer_done.store(true, Ordering::Release);
+    });
+
+    start.wait();
+    let mut scans = 0_usize;
+    while !done.load(Ordering::Acquire) || scans < 10 {
+        let _generation = directory_assignment_retention_generation(&root)
+            .expect("concurrent retention generation read must succeed");
+        let mut observed = Vec::new();
+        let complete = visit_directory_attempt_states_bounded(&root, 64, &mut |k, state| {
+            observed.push((k, state));
+        })
+        .expect("concurrent attempt inventory scan must succeed");
+        assert!(complete);
+        assert_eq!(observed.len(), 1);
+        assert_eq!(observed[0].0, key);
+        assert!(observed[0].1 == running || observed[0].1 == publishing);
+        scans += 1;
+    }
+
+    writer.join().expect("writer thread");
+    assert!(scans >= 10);
+}
+
 fn execution(byte: u8) -> ExecutionId {
     ExecutionId::from_bytes([byte; 16]).expect("execution")
 }
