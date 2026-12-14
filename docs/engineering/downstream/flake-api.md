@@ -1,6 +1,6 @@
 # Downstream flake API
 
-**API version:** 1.0
+**API version:** 1.1
 
 This page is the contract between AOS and flakes that take AOS as their only
 input. It names the builders, package attributes, and flake outputs that
@@ -100,6 +100,7 @@ format: one name per row in backticks, a kind (`function`, `namespace`, or
 | `ociTools.mkDockerArchive` | function | 1.0 | stable | Convert an image layout into a `docker load` archive. |
 | `toolchains` | namespace | 1.0 | stable | Toolchain packages that every release publishes to the binary cache. |
 | `toolchains.bazel` | value | 1.0 | stable | The `bazel` package attribute. |
+| `toolchains.cargo-bazel` | value | 1.1 | stable | The `cargo-bazel` package attribute. |
 | `toolchains.openjdk-21` | value | 1.0 | stable | The `openjdk-21` package attribute. |
 | `toolchains.cc` | value | 1.0 | stable | The `cc` package attribute. |
 | `toolchains.gcc` | value | 1.0 | stable | The `gcc` package attribute. |
@@ -108,6 +109,7 @@ format: one name per row in backticks, a kind (`function`, `namespace`, or
 | `toolchains.llvm` | value | 1.0 | stable | The `llvm` package attribute. |
 | `toolchains.rust` | value | 1.0 | stable | The `rust` package attribute. |
 | `toolchains.go` | value | 1.0 | stable | The `go` package attribute. |
+| `toolchains.lean4` | value | 1.1 | stable | The `lean4` package attribute. |
 | `toolchains.nodejs` | value | 1.0 | stable | The `nodejs` package attribute. |
 | `toolchains.pnpm` | value | 1.0 | stable | The `pnpm` package attribute. |
 | `toolchains.python3` | value | 1.0 | stable | The `python3` package attribute. |
@@ -141,12 +143,14 @@ name is missing from the package set.
 | `pkg-config` | 1.0 | pkg-config. |
 | `rust` | 1.0 | Rust compiler and Cargo; the `dev` output adds Clippy, rustfmt, rust-analyzer, and the standard library source. |
 | `go` | 1.0 | Go toolchain. |
+| `lean4` | 1.1 | Lean 4 theorem prover and Lake build tool. |
 | `nodejs` | 1.0 | Node.js. |
 | `pnpm` | 1.0 | pnpm. |
 | `python3` | 1.0 | CPython 3. |
 | `protobuf` | 1.0 | Protocol Buffers compiler `protoc` and libraries. |
 | `openjdk-21` | 1.0 | OpenJDK 21, the JDK Bazel runs on. |
 | `bazel` | 1.0 | Bazel. |
+| `cargo-bazel` | 1.1 | Cargo dependency generator for Bazel's `rules_rust`. |
 <!-- downstream-api:packages:end -->
 
 ## Builder arguments
@@ -303,12 +307,12 @@ against its deployment artifact and closure audit.
 ## Toolchain set
 
 `lib.<system>.toolchains` names the packages a downstream workspace uses as
-compilers and build tools: Bazel and the JDK it runs on, the AOS C and C++
-compiler wrapper with GCC, binutils, and glibc, LLVM, Rust, Go, Node.js, pnpm,
-Python, and `protoc`. Every AOS release publishes the complete runtime
-closure of each member, with all of its outputs, to the binary cache for both
-Linux platforms, so machines that use the same AOS revision download
-identical store paths instead of building them.
+compilers and build tools: Bazel, `cargo-bazel`, and the JDK Bazel runs on,
+the AOS C and C++ compiler wrapper with GCC, binutils, and glibc, LLVM, Rust,
+Go, Lean 4, Node.js, pnpm, Python, and `protoc`. Every AOS release publishes
+the complete runtime closure of each member, with all of its outputs, to the
+binary cache for both Linux platforms, so machines that use the same AOS
+revision download identical store paths instead of building them.
 
 `apps.<system>.toolchain-cache-check` is a command that fails when realizing
 the set would build anything locally. It embeds the toolchain derivations of
