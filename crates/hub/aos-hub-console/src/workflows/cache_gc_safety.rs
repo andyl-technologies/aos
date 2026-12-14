@@ -9,9 +9,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::cache_models::{GC_PLAN_PREVIEW_LIMIT, format_plan_candidates_summary};
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::{format_bytes, format_utc_timestamp};
-use crate::mutation::{PendingPlan, idempotency_key};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key};
 use crate::transport::ApiClient;
 
 /// Renders immutable plan inspection and first-sweep acknowledgement controls.
@@ -235,44 +235,20 @@ fn FirstSweepAcknowledgement(
         };
         let client = plan_client.clone();
         error.set(None);
-        pending.set(None);
-        busy.set(true);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::BINARY_CACHE_SERVICE_PLAN_ACKNOWLEDGE_CACHE_GC_FIRST_SWEEP_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::BINARY_CACHE_SERVICE_PLAN_ACKNOWLEDGE_CACHE_GC_FIRST_SWEEP_PATH,
+            request,
+            key,
+            None,
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::CacheGcGenerationResponse>(
-                    aos_hub_api::BINARY_CACHE_SERVICE_ACKNOWLEDGE_CACHE_GC_FIRST_SWEEP_PATH,
-                    &reviewed.cache_plan_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::CacheGcGenerationResponse>(
+        client.clone(),
+        aos_hub_api::BINARY_CACHE_SERVICE_ACKNOWLEDGE_CACHE_GC_FIRST_SWEEP_PATH,
+        PendingPlan::cache_plan_apply,
+    );
 
     view! {
         <section class="panel resource-panel danger-subworkflow">
@@ -287,10 +263,7 @@ fn FirstSweepAcknowledgement(
                 <div class="compact-list-row"><span>"Bound GC resource version"</span><code>{generation_version}</code></div>
                 <div class="form-actions"><button class="danger-button" type="submit" disabled=move || busy.get()>"Review first-sweep acknowledgement"</button></div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }

@@ -66,136 +66,129 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyRegistryMutationRequest,
     ) -> Result<pb::RegistryResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "create_registry",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (plan, input): (_, RegistryCreatePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "create_registry",
-                Some(&req.confirmation_hash),
-            )
-            .await?;
-        let claims = self.require_claims(auth)?;
-        let org = self.org_or_not_found(&input.request.org_slug).await?;
-        self.require_permission(
-            &claims,
-            Permission::RegistryConfigure,
-            &Scope::parse(&org.stable_id),
-        )
-        .await?;
-        if org.id != input.org_id {
-            return Err(RpcError::FailedPrecondition(
-                "registry owner identity changed after planning".to_string(),
-            ));
-        }
-        if input.request.name.is_empty() {
-            return Err(RpcError::invalid("registry name is required"));
-        }
-        let visibility = match input.request.visibility.as_str() {
-            "" => "private",
-            v @ ("public" | "internal" | "private") => v,
-            other => return Err(RpcError::invalid(format!("invalid visibility '{other}'"))),
-        };
-        let crawl_policy = self
-            .db
-            .instance_config_get("default_crawl_policy")
-            .await
-            .map_err(RpcError::internal)?
-            .as_deref()
-            .and_then(|value| aos_hub_model::crawl::CrawlPolicy::parse(value).ok())
-            .unwrap_or_default();
-        let owner_scope_key = if input.request.project_path.is_empty() {
-            org.stable_id.clone()
-        } else {
-            self.db
-                .project_scope_by_path(org.id, &input.request.project_path)
-                .await
-                .map_err(RpcError::internal)?
-                .ok_or_else(|| RpcError::not_found("project"))?
-        };
-        let slug = aos_hub_db::db::canonical_slug(
-            &org.slug,
-            &input.request.project_path,
-            &input.request.name,
-        );
-        let incarnation = uuid::Uuid::new_v4();
-        let id = aos_hub_db::db::portable_relational_id(incarnation);
-        let stable_id = format!("registry:{}", incarnation.simple());
-        let now = clock::now_unix_secs();
-        let record = RegistryRecord {
-            id,
-            stable_id: stable_id.clone(),
-            scope_key: stable_id,
-            owner_scope_key,
-            slug,
-            trust_keys: input.request.trust_keys.clone(),
-            require_signatures: true,
-            org_id: Some(org.id),
-            project_path: input.request.project_path.clone(),
-            visibility: visibility.to_string(),
-            crawl_policy: crawl_policy.as_str().to_string(),
-            llms_txt_body: None,
-            resource_version: 1,
-            updated_at: 0,
-        };
-        let response = pb::RegistryResponse {
-            registry: Some(self.registry_message(&record, None).await?),
-        };
-        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
-        let commit = Self::atomic_plan_commit(
-            &plan,
-            &claims,
-            &req.idempotency_key,
+        let req = &req;
+        self.apply_atomic_control_plan(
+            auth,
+            &req.plan_id,
+            "create_registry",
             Some(&req.confirmation_hash),
-            &result_json,
-            now,
-        )?;
-        if let Err(error) = self
-            .db
-            .apply_create_registry_plan(&record, org.id, &commit)
-            .await
-        {
-            if let Some(replayed) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    "create_registry",
-                    Some(&req.confirmation_hash),
-                    &req.idempotency_key,
+            &req.idempotency_key,
+            |plan, input: RegistryCreatePlanInput| async move {
+                let claims = self.require_claims(auth)?;
+                let org = self.org_or_not_found(&input.request.org_slug).await?;
+                self.require_permission(
+                    &claims,
+                    Permission::RegistryConfigure,
+                    &Scope::parse(&org.stable_id),
                 )
-                .await?
-            {
-                return Ok(replayed);
-            }
-            if self
-                .db
-                .registry_by_slug(&record.slug)
-                .await
-                .map_err(RpcError::internal)?
-                .is_some()
-                || self
+                .await?;
+                if org.id != input.org_id {
+                    return Err(RpcError::FailedPrecondition(
+                        "registry owner identity changed after planning".to_string(),
+                    ));
+                }
+                if input.request.name.is_empty() {
+                    return Err(RpcError::invalid("registry name is required"));
+                }
+                let visibility = match input.request.visibility.as_str() {
+                    "" => "private",
+                    v @ ("public" | "internal" | "private") => v,
+                    other => {
+                        return Err(RpcError::invalid(format!("invalid visibility '{other}'")));
+                    }
+                };
+                let crawl_policy = self
                     .db
-                    .binary_cache_by_slug(&record.slug)
+                    .instance_config_get("default_crawl_policy")
                     .await
                     .map_err(RpcError::internal)?
-                    .is_some()
-            {
-                return Err(RpcError::AlreadyExists(format!("{error:#}")));
-            }
-            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
-        }
-        Ok(response)
+                    .as_deref()
+                    .and_then(|value| aos_hub_model::crawl::CrawlPolicy::parse(value).ok())
+                    .unwrap_or_default();
+                let owner_scope_key = if input.request.project_path.is_empty() {
+                    org.stable_id.clone()
+                } else {
+                    self.db
+                        .project_scope_by_path(org.id, &input.request.project_path)
+                        .await
+                        .map_err(RpcError::internal)?
+                        .ok_or_else(|| RpcError::not_found("project"))?
+                };
+                let slug = aos_hub_db::db::canonical_slug(
+                    &org.slug,
+                    &input.request.project_path,
+                    &input.request.name,
+                );
+                let incarnation = uuid::Uuid::new_v4();
+                let id = aos_hub_db::db::portable_relational_id(incarnation);
+                let stable_id = format!("registry:{}", incarnation.simple());
+                let now = clock::now_unix_secs();
+                let record = RegistryRecord {
+                    id,
+                    stable_id: stable_id.clone(),
+                    scope_key: stable_id,
+                    owner_scope_key,
+                    slug,
+                    trust_keys: input.request.trust_keys.clone(),
+                    require_signatures: true,
+                    org_id: Some(org.id),
+                    project_path: input.request.project_path.clone(),
+                    visibility: visibility.to_string(),
+                    crawl_policy: crawl_policy.as_str().to_string(),
+                    llms_txt_body: None,
+                    resource_version: 1,
+                    updated_at: 0,
+                };
+                let response = pb::RegistryResponse {
+                    registry: Some(self.registry_message(&record, None).await?),
+                };
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
+                    &req.idempotency_key,
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    now,
+                )?;
+                if let Err(error) = self
+                    .db
+                    .apply_create_registry_plan(&record, org.id, &commit)
+                    .await
+                {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            "create_registry",
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    if self
+                        .db
+                        .registry_by_slug(&record.slug)
+                        .await
+                        .map_err(RpcError::internal)?
+                        .is_some()
+                        || self
+                            .db
+                            .binary_cache_by_slug(&record.slug)
+                            .await
+                            .map_err(RpcError::internal)?
+                            .is_some()
+                    {
+                        return Err(RpcError::AlreadyExists(format!("{error:#}")));
+                    }
+                    return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+                }
+                Ok(response)
+            },
+        )
+        .await
     }
 
     /// Applies one registry configuration plan exactly once.
@@ -204,116 +197,108 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyRegistryMutationRequest,
     ) -> Result<pb::RegistryResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "update_registry",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (plan, input): (_, RegistryUpdatePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "update_registry",
-                Some(&req.confirmation_hash),
-            )
-            .await?;
-        let claims = self.require_claims(auth)?;
-        let mut record = self.registry_or_not_found(&input.request.slug).await?;
-        self.require_permission(
-            &claims,
-            Permission::RegistryConfigure,
-            &self.registry_scope(&record).await?,
-        )
-        .await?;
-        if record.id != input.registry_id || record.owner_scope_key != input.owner_scope_key {
-            return Err(RpcError::FailedPrecondition(
-                "registry identity changed after planning".to_string(),
-            ));
-        }
-        if record.resource_version != input.expected_resource_version {
-            return Err(RpcError::FailedPrecondition(
-                "registry changed after planning".to_string(),
-            ));
-        }
-        let now = clock::now_unix_secs();
-        let llms_txt_body = (!input.request.llms_txt_body.is_empty())
-            .then_some(input.request.llms_txt_body.clone());
-        record.visibility = input.request.visibility.clone();
-        record.crawl_policy = input.request.crawl_policy.clone();
-        record.llms_txt_body = llms_txt_body.clone();
-        record.trust_keys = input.request.trust_keys.clone();
-        record.resource_version += 1;
-        record.updated_at = now;
-        let status = self
-            .db
-            .index_status(record.id)
-            .await
-            .map_err(RpcError::internal)?;
-        let response = pb::RegistryResponse {
-            registry: Some(self.registry_message(&record, status).await?),
-        };
-        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
-        let commit = Self::atomic_plan_commit(
-            &plan,
-            &claims,
-            &req.idempotency_key,
+        let req = &req;
+        self.apply_atomic_control_plan(
+            auth,
+            &req.plan_id,
+            "update_registry",
             Some(&req.confirmation_hash),
-            &result_json,
-            now,
-        )?;
-        if let Err(error) = self
-            .db
-            .apply_update_registry_plan(
-                record.id,
-                input.expected_resource_version,
-                &input.request.visibility,
-                &input.request.crawl_policy,
-                llms_txt_body.as_deref(),
-                &input.request.trust_keys,
-                &commit,
-                &claims.sub,
-            )
-            .await
-        {
-            if let Some(replayed) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    "update_registry",
-                    Some(&req.confirmation_hash),
-                    &req.idempotency_key,
+            &req.idempotency_key,
+            |plan, input: RegistryUpdatePlanInput| async move {
+                let claims = self.require_claims(auth)?;
+                let mut record = self.registry_or_not_found(&input.request.slug).await?;
+                self.require_permission(
+                    &claims,
+                    Permission::RegistryConfigure,
+                    &self.registry_scope(&record).await?,
                 )
-                .await?
-            {
-                return Ok(replayed);
-            }
-            return Err(RpcError::FailedPrecondition(format!(
-                "registry changed after planning: {error:#}"
-            )));
-        }
-        let trust_keys_updated = input
-            .request
-            .update_mask
-            .iter()
-            .any(|field| field == "trust_keys");
-        if trust_keys_updated && let Err(error) = self.reindexer.reindex(&record).await {
-            // The configuration mutation is already durable. Indexing records
-            // its own failed status, and the periodic reconciler can safely
-            // retry without making this applied control plan look replayable.
-            tracing::warn!(
-                registry = %record.slug,
-                error = %format!("{error:#}"),
-                "registry trust update could not refresh the signed index"
-            );
-        }
-        Ok(response)
+                .await?;
+                if record.id != input.registry_id || record.owner_scope_key != input.owner_scope_key
+                {
+                    return Err(RpcError::FailedPrecondition(
+                        "registry identity changed after planning".to_string(),
+                    ));
+                }
+                if record.resource_version != input.expected_resource_version {
+                    return Err(RpcError::FailedPrecondition(
+                        "registry changed after planning".to_string(),
+                    ));
+                }
+                let now = clock::now_unix_secs();
+                let llms_txt_body = (!input.request.llms_txt_body.is_empty())
+                    .then_some(input.request.llms_txt_body.clone());
+                record.visibility = input.request.visibility.clone();
+                record.crawl_policy = input.request.crawl_policy.clone();
+                record.llms_txt_body = llms_txt_body.clone();
+                record.trust_keys = input.request.trust_keys.clone();
+                record.resource_version += 1;
+                record.updated_at = now;
+                let status = self
+                    .db
+                    .index_status(record.id)
+                    .await
+                    .map_err(RpcError::internal)?;
+                let response = pb::RegistryResponse {
+                    registry: Some(self.registry_message(&record, status).await?),
+                };
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
+                    &req.idempotency_key,
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    now,
+                )?;
+                if let Err(error) = self
+                    .db
+                    .apply_update_registry_plan(
+                        record.id,
+                        input.expected_resource_version,
+                        &input.request.visibility,
+                        &input.request.crawl_policy,
+                        llms_txt_body.as_deref(),
+                        &input.request.trust_keys,
+                        &commit,
+                        &claims.sub,
+                    )
+                    .await
+                {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            "update_registry",
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(RpcError::FailedPrecondition(format!(
+                        "registry changed after planning: {error:#}"
+                    )));
+                }
+                let trust_keys_updated = input
+                    .request
+                    .update_mask
+                    .iter()
+                    .any(|field| field == "trust_keys");
+                if trust_keys_updated && let Err(error) = self.reindexer.reindex(&record).await {
+                    // The configuration mutation is already durable. Indexing records
+                    // its own failed status, and the periodic reconciler can safely
+                    // retry without making this applied control plan look replayable.
+                    tracing::warn!(
+                        registry = %record.slug,
+                        error = %format!("{error:#}"),
+                        "registry trust update could not refresh the signed index"
+                    );
+                }
+                Ok(response)
+            },
+        )
+        .await
     }
 
     /// The consumer-facing base URL for a registry's git surface.
@@ -568,112 +553,104 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyTopologyPlanRequest,
     ) -> Result<pb::RegistryMirrorResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "set_registry_mirror",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (plan, mut input): (_, RegistryMirrorMutationPlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "set_registry_mirror",
-                Some(&req.confirmation_hash),
-            )
-            .await?;
-        let registry = self
-            .registry_or_not_found(&input.request.registry_id)
-            .await?;
-        if registry.id != input.registry_db_id {
-            return Err(RpcError::FailedPrecondition(
-                "registry identity changed after planning".to_string(),
-            ));
-        }
-        let claims = self.authorize_registry_mirror(auth, &registry).await?;
-        let desired = input
-            .request
-            .desired
-            .as_mut()
-            .ok_or_else(|| RpcError::invalid("planned desired state is missing"))?;
-        let mode = Self::canonicalize_registry_mirror_spec(desired)?;
-        let current = self
-            .db
-            .registry_mirror(registry.id)
-            .await
-            .map_err(RpcError::internal)?;
-        if current.as_ref().map(|record| record.resource_version) != input.baseline_resource_version
-        {
-            return Err(RpcError::FailedPrecondition(
-                "registry mirror changed after planning".to_string(),
-            ));
-        }
-        let next_record = aos_hub_db::db::RegistryMirrorRecord {
-            registry_id: registry.id,
-            source_url: desired.source_url.clone(),
-            refspec: desired.refspec.clone(),
-            auth_secret_ref: desired.auth_secret_ref.clone(),
-            mode: mode.to_string(),
-            signature_policy: desired.signature_policy.clone(),
-            interval_seconds: desired.interval_seconds,
-            state: "pending".to_string(),
-            observed_commit: current
-                .as_ref()
-                .and_then(|record| record.observed_commit.clone()),
-            error: None,
-            last_sync_at: current.as_ref().and_then(|record| record.last_sync_at),
-            resource_version: input.baseline_resource_version.unwrap_or(0) + 1,
-        };
-        let mut message = Self::registry_mirror_message(next_record);
-        message.registry_id = registry.slug;
-        let response = pb::RegistryMirrorResponse {
-            mirror: Some(message),
-        };
-        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
-        let commit = Self::atomic_plan_commit(
-            &plan,
-            &claims,
-            &req.idempotency_key,
+        let req = &req;
+        self.apply_atomic_control_plan(
+            auth,
+            &req.plan_id,
+            "set_registry_mirror",
             Some(&req.confirmation_hash),
-            &result_json,
-            clock::now_unix_secs(),
-        )?;
-        if let Err(error) = self
-            .db
-            .apply_set_registry_mirror_plan(
-                registry.id,
-                &desired.source_url,
-                &desired.refspec,
-                &desired.auth_secret_ref,
-                mode,
-                &desired.signature_policy,
-                desired.interval_seconds,
-                input.baseline_resource_version,
-                &commit,
-            )
-            .await
-        {
-            if let Some(replayed) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    "set_registry_mirror",
-                    Some(&req.confirmation_hash),
+            &req.idempotency_key,
+            |plan, mut input: RegistryMirrorMutationPlanInput| async move {
+                let registry = self
+                    .registry_or_not_found(&input.request.registry_id)
+                    .await?;
+                if registry.id != input.registry_db_id {
+                    return Err(RpcError::FailedPrecondition(
+                        "registry identity changed after planning".to_string(),
+                    ));
+                }
+                let claims = self.authorize_registry_mirror(auth, &registry).await?;
+                let desired = input
+                    .request
+                    .desired
+                    .as_mut()
+                    .ok_or_else(|| RpcError::invalid("planned desired state is missing"))?;
+                let mode = Self::canonicalize_registry_mirror_spec(desired)?;
+                let current = self
+                    .db
+                    .registry_mirror(registry.id)
+                    .await
+                    .map_err(RpcError::internal)?;
+                if current.as_ref().map(|record| record.resource_version)
+                    != input.baseline_resource_version
+                {
+                    return Err(RpcError::FailedPrecondition(
+                        "registry mirror changed after planning".to_string(),
+                    ));
+                }
+                let next_record = aos_hub_db::db::RegistryMirrorRecord {
+                    registry_id: registry.id,
+                    source_url: desired.source_url.clone(),
+                    refspec: desired.refspec.clone(),
+                    auth_secret_ref: desired.auth_secret_ref.clone(),
+                    mode: mode.to_string(),
+                    signature_policy: desired.signature_policy.clone(),
+                    interval_seconds: desired.interval_seconds,
+                    state: "pending".to_string(),
+                    observed_commit: current
+                        .as_ref()
+                        .and_then(|record| record.observed_commit.clone()),
+                    error: None,
+                    last_sync_at: current.as_ref().and_then(|record| record.last_sync_at),
+                    resource_version: input.baseline_resource_version.unwrap_or(0) + 1,
+                };
+                let mut message = Self::registry_mirror_message(next_record);
+                message.registry_id = registry.slug;
+                let response = pb::RegistryMirrorResponse {
+                    mirror: Some(message),
+                };
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
                     &req.idempotency_key,
-                )
-                .await?
-            {
-                return Ok(replayed);
-            }
-            return Err(RpcError::FailedPrecondition(format!("{error:#}")));
-        }
-        Ok(response)
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    clock::now_unix_secs(),
+                )?;
+                if let Err(error) = self
+                    .db
+                    .apply_set_registry_mirror_plan(
+                        registry.id,
+                        &desired.source_url,
+                        &desired.refspec,
+                        &desired.auth_secret_ref,
+                        mode,
+                        &desired.signature_policy,
+                        desired.interval_seconds,
+                        input.baseline_resource_version,
+                        &commit,
+                    )
+                    .await
+                {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            "set_registry_mirror",
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(RpcError::FailedPrecondition(format!("{error:#}")));
+                }
+                Ok(response)
+            },
+        )
+        .await
     }
 
     /// Applies reviewed deletion of registry-owned mirror configuration.
@@ -687,69 +664,60 @@ impl RpcService {
         auth: Option<&str>,
         req: pb::ApplyDeleteTopologyResourceRequest,
     ) -> Result<pb::DeleteTopologyResourceResponse, RpcError> {
-        if let Some(response) = self
-            .replayed_control_result(
-                auth,
-                &req.plan_id,
-                "delete_registry_mirror",
-                Some(&req.confirmation_hash),
-                &req.idempotency_key,
-            )
-            .await?
-        {
-            return Ok(response);
-        }
-        let (plan, input): (_, RegistryMirrorDeletePlanInput) = self
-            .load_control_plan(
-                auth,
-                &req.plan_id,
-                "delete_registry_mirror",
-                Some(&req.confirmation_hash),
-            )
-            .await?;
-        let registry = self.registry_or_not_found(&input.request.stable_id).await?;
-        if registry.id != input.registry_db_id {
-            return Err(RpcError::FailedPrecondition(
-                "registry identity changed after planning".to_string(),
-            ));
-        }
-        let claims = self.authorize_registry_mirror(auth, &registry).await?;
-        let response = pb::DeleteTopologyResourceResponse { deleted: true };
-        let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
-        let commit = Self::atomic_plan_commit(
-            &plan,
-            &claims,
-            &req.idempotency_key,
+        let req = &req;
+        self.apply_atomic_control_plan(
+            auth,
+            &req.plan_id,
+            "delete_registry_mirror",
             Some(&req.confirmation_hash),
-            &result_json,
-            clock::now_unix_secs(),
-        )?;
-        if let Err(error) = self
-            .db
-            .apply_delete_registry_mirror_plan(
-                registry.id,
-                input.baseline_resource_version,
-                &commit,
-            )
-            .await
-        {
-            if let Some(replayed) = self
-                .replayed_control_result(
-                    auth,
-                    &req.plan_id,
-                    "delete_registry_mirror",
-                    Some(&req.confirmation_hash),
+            &req.idempotency_key,
+            |plan, input: RegistryMirrorDeletePlanInput| async move {
+                let registry = self.registry_or_not_found(&input.request.stable_id).await?;
+                if registry.id != input.registry_db_id {
+                    return Err(RpcError::FailedPrecondition(
+                        "registry identity changed after planning".to_string(),
+                    ));
+                }
+                let claims = self.authorize_registry_mirror(auth, &registry).await?;
+                let response = pb::DeleteTopologyResourceResponse { deleted: true };
+                let result_json = serde_json::to_string(&response).map_err(RpcError::internal)?;
+                let commit = Self::atomic_plan_commit(
+                    &plan,
+                    &claims,
                     &req.idempotency_key,
-                )
-                .await?
-            {
-                return Ok(replayed);
-            }
-            return Err(RpcError::FailedPrecondition(format!(
-                "registry mirror changed after planning: {error:#}"
-            )));
-        }
-        Ok(response)
+                    Some(&req.confirmation_hash),
+                    &result_json,
+                    clock::now_unix_secs(),
+                )?;
+                if let Err(error) = self
+                    .db
+                    .apply_delete_registry_mirror_plan(
+                        registry.id,
+                        input.baseline_resource_version,
+                        &commit,
+                    )
+                    .await
+                {
+                    if let Some(replayed) = self
+                        .replayed_control_result(
+                            auth,
+                            &req.plan_id,
+                            "delete_registry_mirror",
+                            Some(&req.confirmation_hash),
+                            &req.idempotency_key,
+                        )
+                        .await?
+                    {
+                        return Ok(replayed);
+                    }
+                    return Err(RpcError::FailedPrecondition(format!(
+                        "registry mirror changed after planning: {error:#}"
+                    )));
+                }
+                Ok(response)
+            },
+        )
+        .await
     }
 
     /// Begins one exact, placement-aware registry publication.

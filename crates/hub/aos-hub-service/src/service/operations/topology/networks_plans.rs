@@ -60,10 +60,7 @@ impl RpcService {
             request: req,
             org_id,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "create_network_policy",
             &input.request.owner_scope_key,
@@ -74,7 +71,6 @@ impl RpcService {
                 input.request.stable_id
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -186,10 +182,7 @@ impl RpcService {
             request: req,
             expected_boundary_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "revise_network_policy",
             &boundary.owner_scope_key,
@@ -200,7 +193,6 @@ impl RpcService {
                 input.request.boundary_id
             )],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -287,10 +279,7 @@ impl RpcService {
             owner_scope_key: boundary.owner_scope_key.clone(),
             expected_resource_version: expected,
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "delete_network_policy",
             &boundary.owner_scope_key,
@@ -298,7 +287,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("delete network policy '{}'", boundary.id)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

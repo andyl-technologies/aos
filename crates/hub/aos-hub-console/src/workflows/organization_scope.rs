@@ -4,7 +4,38 @@
 //! topology ownership never derive a scope from that slug; callers resolve the
 //! typed organization response and use its non-reusable scope key.
 
+use crate::components::InlineError;
 use crate::transport::ApiClient;
+use leptos::prelude::*;
+
+/// Resolves an organization slug to its immutable authorization scope and renders `render`.
+#[component]
+pub(super) fn OrgScopedWorkflow(
+    client: ApiClient,
+    organization: String,
+    render: Callback<String, AnyView>,
+) -> impl IntoView {
+    let resolve_client = client;
+    let resolve_slug = organization;
+    let scope = LocalResource::new(move || {
+        let client = resolve_client.clone();
+        let slug = resolve_slug.clone();
+        async move { organization_authorization_scope(&client, slug).await }
+    });
+
+    view! {
+        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization scope…"</p> }>
+            {move || {
+                Suspend::new(async move {
+                    match scope.await.as_ref() {
+                        Ok(owner_scope_key) => render.run(owner_scope_key.clone()),
+                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
+                    }
+                })
+            }}
+        </Suspense>
+    }
+}
 
 /// Resolves an organization slug to its immutable authorization scope.
 ///

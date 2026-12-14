@@ -4,9 +4,9 @@ use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
 use crate::app::{navigate, refresh};
-use crate::components::{EmptyState, HelpTooltip, InlineError, ReviewedPlanCard};
+use crate::components::{EmptyState, HelpTooltip, InlineError, PlanReview, ReviewedPlanCard};
 use crate::mutation::{
-    PendingPlan, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
+    PendingPlan, PlanState, idempotency_key, spawn_workflow_task as spawn_local, watch_draft,
 };
 use crate::transport::ApiClient;
 
@@ -405,27 +405,13 @@ fn OrganizationEditor(client: ApiClient, organization: aos_hub_api::Organization
             expected_resource_version: resource_version.clone(),
             idempotency_key: idempotency_key.clone(),
         };
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::ORGANIZATION_SERVICE_PLAN_UPDATE_ORGANIZATION_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) if draft_epoch.get_untracked() == planned_epoch => {
-                    pending.set(Some(reviewed));
-                }
-                Ok(_) => {}
-                Err(detail) => error.set(Some(detail)),
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::ORGANIZATION_SERVICE_PLAN_UPDATE_ORGANIZATION_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
 
     let apply_client = client;
@@ -472,15 +458,7 @@ fn OrganizationEditor(client: ApiClient, organization: aos_hub_api::Organization
                     <button class="button" type="submit" disabled=move || busy.get()>"Review update"</button>
                 </div>
             </form> })}
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard
-                    plan=reviewed.plan
-                    applying=busy.get()
-                    on_apply=on_apply
-                    on_cancel=Callback::new(move |()| pending.set(None))
-                />
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </details>
     }
 }
@@ -580,5 +558,5 @@ fn OrganizationDelete(client: ApiClient, organization: aos_hub_api::Organization
             busy.set(false);
         });
     });
-    view! { <section class="panel danger-panel"><p class="section-kicker">"Destructive operation"</p><h2>"Delete organization"</h2><p>"The plan will fail closed while owned projects, registries, caches, grants, or other resources remain."</p><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Type "<code>{slug}</code>" to continue"</span><input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/></label><div class="form-actions"><button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get().trim() != confirmation_target>"Review deletion"</button></div></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    view! { <section class="panel danger-panel"><p class="section-kicker">"Destructive operation"</p><h2>"Delete organization"</h2><p>"The plan will fail closed while owned projects, registries, caches, grants, or other resources remain."</p><form class="editor-form" on:submit=on_plan><label class="full-field"><span>"Type "<code>{slug}</code>" to continue"</span><input autocomplete="off" prop:value=move || confirmation.get() on:input=move |event| confirmation.set(event_target_value(&event))/></label><div class="form-actions"><button class="danger-button" type="submit" disabled=move || busy.get() || confirmation.get().trim() != confirmation_target>"Review deletion"</button></div></form><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }

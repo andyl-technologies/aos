@@ -2,7 +2,7 @@
 
 use crate::cli::HubSurfaceCmd;
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::run_read;
 use crate::commands::hub::output::print_topology_message;
 use crate::commands::hub::route::{route_mode, surface_message};
 use anyhow::{Context as _, Result};
@@ -75,10 +75,9 @@ pub(super) async fn surface(printer: &Printer, command: &HubSurfaceCmd) -> Resul
             path,
             access_class,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ExplainSurfaceRequestResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ExplainSurfaceRequest,
                 &hub_types::ExplainSurfaceRequestRequest {
                     surface: Some(surface_message(surface_ref)?),

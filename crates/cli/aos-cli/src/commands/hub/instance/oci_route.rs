@@ -11,8 +11,8 @@ use crate::cli::{
 use crate::commands::hub::access_policy::{access_policy_args_present, build_access_policy};
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_delete_topology_resource, apply_topology_plan, plan_delete_topology_resource,
-    topology_apply, topology_plan, topology_read, topology_stable_id,
+    apply_delete_topology_resource, plan_delete_topology_resource, run_apply, topology_plan,
+    topology_read, topology_stable_id,
 };
 
 /// Handles `aos hub instance oci-route …` (instance-owned OCI root routes).
@@ -256,13 +256,10 @@ async fn apply_instance_oci_route(
         Response = hub_types::InstanceOciRouteResponse,
     >,
 ) -> Result<()> {
-    let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-    topology_apply::<_, hub_types::InstanceOciRouteResponse, _>(
+    run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::InstanceOciRouteResponse>(
         printer,
-        &client,
-        apply_method,
         apply,
-        apply_topology_plan,
+        apply_method,
     )
     .await
 }

@@ -11,7 +11,7 @@ use crate::cli::{HubDeliveryActivationCmd, HubDeliveryCmd, HubReviewedApplyArgs}
 
 use super::client::hub_client;
 use super::input::camel_case_json;
-use super::mutation::{confirm_destructive, topology_read};
+use super::mutation::{confirm_destructive, run_read, topology_read};
 use super::output::print_hub_json;
 use super::route::surface_message;
 
@@ -54,10 +54,9 @@ pub(super) async fn run(printer: &Printer, command: &HubDeliveryCmd) -> Result<(
         }
         HubDeliveryCmd::Apply(apply) => apply_reviewed(printer, apply, ReviewedStage::Setup).await,
         HubDeliveryCmd::Show { access, workflow } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 hub_rpc::GetDeliveryWorkflow,
                 &pb::GetDeliveryWorkflowRequest {
                     workflow_id: workflow.clone(),
@@ -70,10 +69,9 @@ pub(super) async fn run(printer: &Printer, command: &HubDeliveryCmd) -> Result<(
             surface,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read(
+            run_read(
                 printer,
-                &client,
+                access,
                 hub_rpc::ListDeliveryWorkflows,
                 &pb::ListDeliveryWorkflowsRequest {
                     surface: Some(surface_message(surface)?),

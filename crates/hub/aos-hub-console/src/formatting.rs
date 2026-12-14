@@ -280,21 +280,44 @@ pub fn validate_cache_upload_url_against_origin(
     upload_url: &str,
     origin: &str,
 ) -> Result<(bool, bool), &'static str> {
-    let parsed = url::Url::parse(upload_url).map_err(|_| "malformed upload URL")?;
-    if !matches!(parsed.scheme(), "http" | "https")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.fragment().is_some()
-    {
-        return Err("invalid upload URL scheme or authority");
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (parsed_origin, path, has_query) = {
+        let parsed = url::Url::parse(upload_url).map_err(|_| "malformed upload URL")?;
+        if !matches!(parsed.scheme(), "http" | "https")
+            || !parsed.username().is_empty()
+            || parsed.password().is_some()
+            || parsed.fragment().is_some()
+        {
+            return Err("invalid upload URL scheme or authority");
+        }
+        (
+            parsed.origin().ascii_serialization(),
+            parsed.path().to_string(),
+            parsed.query().is_some(),
+        )
+    };
+    #[cfg(target_arch = "wasm32")]
+    let (parsed_origin, path, has_query) = {
+        let parsed = leptos::web_sys::Url::new(upload_url).map_err(|_| "malformed upload URL")?;
+        if !matches!(parsed.protocol().as_str(), "http:" | "https:")
+            || !parsed.username().is_empty()
+            || !parsed.password().is_empty()
+            || !parsed.hash().is_empty()
+        {
+            return Err("invalid upload URL scheme or authority");
+        }
+        (
+            parsed.origin(),
+            parsed.pathname(),
+            !parsed.search().is_empty(),
+        )
+    };
 
     let normalized_origin = origin.trim_end_matches('/');
-    if parsed.origin().ascii_serialization() != normalized_origin {
+    if parsed_origin != normalized_origin {
         return Ok((false, false));
     }
 
-    let path = parsed.path();
     let object_prefix = "/aos.hub.v1.BinaryCacheService/UploadObject/";
     let part_prefix = "/aos.hub.v1.BinaryCacheService/UploadPart/";
     let valid_suffix = |suffix: &str| {
@@ -306,7 +329,7 @@ pub fn validate_cache_upload_url_against_origin(
     };
     let is_object = path.strip_prefix(object_prefix).is_some_and(valid_suffix);
     let is_part = path.strip_prefix(part_prefix).is_some_and(valid_suffix);
-    if !(is_object || is_part) || parsed.query().is_some() {
+    if !(is_object || is_part) || has_query {
         return Err("same-origin upload URL escapes typed binary-cache upload routes");
     }
 

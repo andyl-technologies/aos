@@ -20,7 +20,7 @@ default = ["worker-only"]
 # Full worker-only topology: compiles HubDb colocated SQLite DO, the four
 # request shards, CoordinatorObject, and the full shared Connect/Web/Auth
 # router. Disabled in the lean hybrid Cloudflare Worker build.
-worker-only = ["aos-hub-db/database", "aos-hub-service/full-service"]
+worker-only = ["aos-hub-db/database", "aos-hub-service/full-service", "dep:axum", "dep:tower"]
 # Per-statement query timing for development observability.
 query-timing = ["worker-only", "aos-hub-service/query-timing"]
 # DO-SQLite end-to-end probe endpoint (`POST /_e2e/managed-registry-bootstrap`),
@@ -31,7 +31,6 @@ do-e2e = ["worker-only", "aos-hub-service/do-e2e-test-support"]
 
 [dependencies]
 aos-core = { workspace = true }
-aos-crypto = { workspace = true }
 aos-hub-model = { workspace = true }
 aos-hub-db = { workspace = true }
 # The pure, wasm-clean registry reader — the exact verifier the native hub
@@ -39,8 +38,6 @@ aos-hub-db = { workspace = true }
 # signature verification in the Cron indexer, so the Worker's read of the
 # surface cannot drift from the rest of AOS.
 aos-registry-format = { workspace = true }
-ed25519-dalek = { workspace = true }
-toml = { workspace = true }
 # The shared runtime-agnostic core: the Database/Backend abstraction the Worker
 # drives over HubDb colocated SQLite, so the Worker runs the exact same
 # read/write logic as the native hub rather than a divergent reimplementation.
@@ -78,7 +75,6 @@ rand = { workspace = true }
 uuid = { workspace = true }
 sha2 = { workspace = true }
 subtle = "2.6"
-ruzstd = "0.8.1"
 zeroize = { workspace = true }
 md-5 = { workspace = true }
 
@@ -97,8 +93,8 @@ worker-sys = "0.8"
 # axum types-only (default-features=false) is the wasm-clean config; tower's
 # ServiceExt::oneshot drives the Router; http builds the request/response at the
 # bridge boundary.
-axum = { version = "0.8", default-features = false, features = ["json"] }
-tower = { version = "0.5", features = ["util"] }
+axum = { version = "0.8", default-features = false, features = ["json"], optional = true }
+tower = { version = "0.5", features = ["util"], optional = true }
 http = { workspace = true }
 # `StreamExt::next` to drain a `worker::Response` body stream with a running
 # size cap in the OIDC HttpClient port (aborts the instant the running total
@@ -115,6 +111,8 @@ aos-hub-db = { workspace = true, features = ["test-fixtures"] }
 zstd.workspace = true
 aos-hub-native = { workspace = true, features = ["test-support"] }
 aos-hub-api.workspace = true
+axum = { version = "0.8", default-features = false, features = ["json"] }
+toml = { workspace = true }
 # Runs native request-routing and deterministic capacity-timer tests.
 tokio = { workspace = true, features = ["macros", "rt", "test-util"] }
 

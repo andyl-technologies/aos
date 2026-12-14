@@ -161,10 +161,7 @@ impl RpcService {
             "draft a signed registry.toml consumer-cache stack {}",
             change.operation
         );
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&planned).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             "consumer_cache_change",
             self.registry_scope(&registry).await?.as_str(),
@@ -174,7 +171,6 @@ impl RpcService {
             vec![
                 "the relationship is not live until the draft is merged and re-indexed".to_string(),
             ],
-            Some(confirmation_hash),
         )
         .await
     }

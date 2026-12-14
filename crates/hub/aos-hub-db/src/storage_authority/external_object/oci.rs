@@ -37,14 +37,8 @@ pub mod control;
 /// Real Native reservation and signed public staging admission metadata.
 pub mod admission;
 
-/// Bounded, purpose-specific independently reviewed producer evidence.
-pub mod qualification;
-
 /// Independently authenticated compact physical progress and closure receipts.
 pub mod reply;
-
-/// Terminal upload cleanup claims and independently authenticated delete receipts.
-pub mod cleanup;
 
 #[cfg(test)]
 mod tests;
@@ -701,12 +695,6 @@ fn hex_id(value: &str, length: usize) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-/// Read-only independent discovery of retained positive OCI sources.
-pub mod source;
-
 /// Actual checked OCI claim and current business authority for materialization.
 #[cfg(feature = "database")]
 pub mod materialization;
-
-#[cfg(any(test, feature = "do-e2e-test-support"))]
-pub mod candidate;

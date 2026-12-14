@@ -819,10 +819,7 @@ impl RpcService {
         } else {
             "create_route"
         };
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             plan_kind,
             &owner_scope_key,
@@ -830,7 +827,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("{plan_kind} '{}'", input.request.stable_id)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }
@@ -1052,10 +1048,7 @@ impl RpcService {
             expected_resource_version: expected,
         };
         let plan_kind = format!("{operation}_route");
-        let confirmation_hash = hex::encode(Sha256::digest(
-            serde_json::to_vec(&input).map_err(RpcError::internal)?,
-        ));
-        self.create_control_plan(
+        self.create_confirmed_control_plan(
             &claims,
             &plan_kind,
             &owner_scope_key,
@@ -1063,7 +1056,6 @@ impl RpcService {
             &idempotency_key,
             vec![format!("{operation} route '{}'", route.id)],
             Vec::new(),
-            Some(confirmation_hash),
         )
         .await
     }

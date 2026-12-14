@@ -1,8 +1,7 @@
 //! Handles hub package commands and their domain-specific request validation.
 
 use crate::cli::{HubChannelCmd, HubPackageCmd};
-use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::topology_read;
+use crate::commands::hub::mutation::run_read;
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{hub_rpc as HubTopologyMethod, hub_types};
@@ -19,10 +18,9 @@ pub(super) async fn package(printer: &Printer, command: &HubPackageCmd) -> Resul
             registry,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListPackagesResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListPackages,
                 &hub_types::ListPackagesRequest {
                     slug: registry.clone(),
@@ -37,10 +35,9 @@ pub(super) async fn package(printer: &Printer, command: &HubPackageCmd) -> Resul
             registry,
             name,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetPackageResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetPackage,
                 &hub_types::GetPackageRequest {
                     slug: registry.clone(),
@@ -64,10 +61,9 @@ pub(super) async fn channel(printer: &Printer, command: &HubChannelCmd) -> Resul
             registry,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListChannelsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListChannels,
                 &hub_types::ListChannelsRequest {
                     slug: registry.clone(),
@@ -82,10 +78,9 @@ pub(super) async fn channel(printer: &Printer, command: &HubChannelCmd) -> Resul
             registry,
             name,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::GetChannelResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetChannel,
                 &hub_types::GetChannelRequest {
                     slug: registry.clone(),

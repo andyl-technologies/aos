@@ -79,8 +79,6 @@ mod control;
 mod fetch;
 mod frozen;
 mod frozen_head;
-#[cfg(test)]
-mod live_metadata_batch_fixture;
 mod protected_inspection;
 mod read_retry;
 #[cfg(test)]
@@ -232,12 +230,6 @@ pub(crate) fn is_background_storage_operation(operation: &StorageWorkOperation) 
         || matches!(
             operation,
             StorageWorkOperation::ListPage { .. }
-                | StorageWorkOperation::InspectMirrorMembership { .. }
-                | StorageWorkOperation::InspectMirrorTreeInventory { .. }
-                | StorageWorkOperation::InspectMirrorLiveMetadata { .. }
-                | StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
-                | StorageWorkOperation::MirrorTransfer { .. }
-                | StorageWorkOperation::MirrorTransferBatch { .. }
                 | StorageWorkOperation::DeleteIfMatches { .. }
                 | StorageWorkOperation::DeleteOciStaging { .. }
                 | StorageWorkOperation::DeleteProbe { .. }
@@ -254,33 +246,10 @@ pub(crate) fn is_background_storage_operation(operation: &StorageWorkOperation) 
 }
 
 fn retryable_read_operation(operation: &StorageWorkOperation) -> bool {
-    if let StorageWorkOperation::MirrorTransferBatch { items } = operation {
-        return items.iter().all(|item| {
-            matches!(
-                item.step,
-                aos_hub_db::mirror_work::MirrorStep::VerifyStage
-                    | aos_hub_db::mirror_work::MirrorStep::Status { .. }
-            )
-        });
-    }
-    if matches!(
-        operation,
-        StorageWorkOperation::MirrorTransfer {
-            step: aos_hub_db::mirror_work::MirrorStep::VerifyStage
-                | aos_hub_db::mirror_work::MirrorStep::Status { .. },
-            ..
-        }
-    ) {
-        return true;
-    }
     matches!(
         operation,
         StorageWorkOperation::Head { .. }
             | StorageWorkOperation::VerifyPreparedGitIndex { .. }
-            | StorageWorkOperation::InspectMirrorPack { .. }
-            | StorageWorkOperation::InspectMirrorMembership { .. }
-            | StorageWorkOperation::InspectStoredGitPack { .. }
-            | StorageWorkOperation::FilterStoredGitPackTree { .. }
             | StorageWorkOperation::ListPage { .. }
             | StorageWorkOperation::InspectSha256 { .. }
             | StorageWorkOperation::InspectGitObject { .. }
@@ -505,18 +474,6 @@ impl RemoteStorageWorkClient {
             serde_json::from_slice(&body).context("decoding storage Worker capabilities")?;
         validate_capabilities(&self.deployment_id, &capabilities)?;
         Ok(capabilities)
-    }
-
-    pub(crate) async fn supports_live_metadata_batch(&self) -> Result<bool> {
-        let capabilities = self.capabilities().await?;
-        let advertised = |kind: &str| capabilities.operations.iter().any(|value| value == kind);
-        anyhow::ensure!(
-            advertised("inspect_mirror_live_metadata_v1"),
-            "storage Worker does not advertise live metadata queries"
-        );
-        Ok(advertised(
-            aos_hub_db::storage_work::live_metadata_batch::OPERATION,
-        ))
     }
 
     /// Publishes one frozen external binding and its exact credential heads.
@@ -1047,12 +1004,7 @@ impl RemoteStorageWorkClient {
                     exchange.transport_call_id(),
                 )
                 .body(body.clone());
-            if matches!(
-                &plan.operation,
-                StorageWorkOperation::InspectMirrorMembership { .. }
-                    | StorageWorkOperation::InspectMirrorTreeInventory { .. }
-            ) || long_running_storage_operation(&plan.operation)
-            {
+            if long_running_storage_operation(&plan.operation) {
                 request = request.timeout(self.long_request_timeout);
             }
             exchange.offer_plan(request_bytes);
@@ -1381,29 +1333,12 @@ pub fn validate_result_for_test(plan: &StorageWorkPlan, result: &StorageWorkResu
 }
 
 fn long_running_storage_operation(operation: &StorageWorkOperation) -> bool {
-    matches!(
-        operation,
-        StorageWorkOperation::ComposeOciBlob { .. }
-            | StorageWorkOperation::InspectMirrorPack { .. }
-            | StorageWorkOperation::InspectStoredGitPack { .. }
-            | StorageWorkOperation::FilterStoredGitPackTree { .. }
-    ) || matches!(
-        operation,
-        StorageWorkOperation::MirrorTransferBatch { items }
-            if items
-                .iter()
-                .any(|item| matches!(item.step, aos_hub_db::mirror_work::MirrorStep::VerifyStage))
-    ) || matches!(
-        operation,
-        StorageWorkOperation::MirrorTransfer {
-            step: aos_hub_db::mirror_work::MirrorStep::VerifyStage,
-            ..
-        }
-    ) || matches!(
-        operation,
-        StorageWorkOperation::InspectSha256 { max_source_bytes, .. }
-            if *max_source_bytes > 16 * 1024 * 1024
-    )
+    matches!(operation, StorageWorkOperation::ComposeOciBlob { .. })
+        || matches!(
+            operation,
+            StorageWorkOperation::InspectSha256 { max_source_bytes, .. }
+                if *max_source_bytes > 16 * 1024 * 1024
+        )
 }
 
 // Live acceptance is separate from pure retained-result validation. Every
@@ -1411,38 +1346,9 @@ fn long_running_storage_operation(operation: &StorageWorkOperation) -> bool {
 // original plan issue/expiry time on Native's clock, never from reply arrival.
 fn validate_result_acceptance_at(
     plan: &StorageWorkPlan,
-    result: &StorageWorkResult,
+    _result: &StorageWorkResult,
     now: i64,
 ) -> Result<()> {
-    if matches!(
-        plan.operation,
-        StorageWorkOperation::InspectMirrorLiveMetadataBatch { .. }
-    ) {
-        plan.validate(&plan.deployment_id, now)?;
-        anyhow::ensure!(now < plan.expires_at, "live metadata batch reply expired");
-        return Ok(());
-    }
-    if matches!(
-        plan.operation,
-        StorageWorkOperation::InspectMirrorMembership { .. }
-            | StorageWorkOperation::InspectMirrorTreeInventory { .. }
-    ) {
-        if result.source_bytes == 0 {
-            plan.validate(&plan.deployment_id, now)?;
-            return Ok(());
-        }
-
-        let cutoff = plan
-            .issued_at
-            .checked_add(600)
-            .context("immutable verification cutoff overflow")?;
-        anyhow::ensure!(
-            now >= plan.issued_at && now < cutoff,
-            "immutable verification response expired or clock regressed"
-        );
-        return Ok(());
-    }
-
     if long_running_storage_operation(&plan.operation) {
         plan.validate_observation_shape(&plan.deployment_id)?;
         let cutoff = plan
@@ -1471,149 +1377,6 @@ fn validate_result(plan: &StorageWorkPlan, result: &StorageWorkResult) -> Result
         "storage Worker result does not match the issued fence"
     );
     match (&plan.operation, &result.outcome) {
-        (
-            StorageWorkOperation::InspectMirrorLiveMetadata { target },
-            StorageWorkOutcome::MirrorLiveMetadata {
-                sha256,
-                size,
-                content_base64,
-            },
-        ) => {
-            let item = aos_hub_db::storage_work::live_metadata_batch::LiveMetadataObservation {
-                target_digest: aos_hub_db::storage_work::live_metadata_batch::target_digest(
-                    target,
-                )?,
-                source_bytes: Some(result.source_bytes),
-                outcome:
-                    aos_hub_db::storage_work::live_metadata_batch::LiveMetadataOutcome::Found {
-                        sha256: sha256.clone(),
-                        size: *size,
-                        content_base64: content_base64.clone(),
-                    },
-            };
-            aos_hub_db::storage_work::live_metadata_batch::validate_observations(
-                std::slice::from_ref(target),
-                &[item],
-                result.source_bytes,
-            )?;
-        }
-        (StorageWorkOperation::InspectMirrorLiveMetadata { .. }, StorageWorkOutcome::NotFound) => {
-            anyhow::ensure!(result.source_bytes == 0, "live absence reports body bytes");
-        }
-        (
-            StorageWorkOperation::InspectMirrorLiveMetadataBatch { targets },
-            StorageWorkOutcome::MirrorLiveMetadataBatch { items },
-        ) => {
-            aos_hub_db::storage_work::live_metadata_batch::validate_observations(
-                targets,
-                items,
-                result.source_bytes,
-            )?;
-            anyhow::ensure!(
-                serde_json::to_vec(result)?.len() <= MAX_RESULT_BYTES,
-                "live metadata batch result exceeds the aggregate bound"
-            );
-        }
-        (
-            StorageWorkOperation::InspectMirrorMembership { query },
-            StorageWorkOutcome::MirrorMembership { projection },
-        ) => {
-            projection.validate(query)?;
-            let total = projection.pair.pack.size + projection.pair.index.size;
-            anyhow::ensure!(
-                result.source_bytes == 0 || result.source_bytes == total,
-                "membership accounting is neither a cache hit nor a complete pair read"
-            );
-        }
-        (
-            StorageWorkOperation::InspectMirrorTreeInventory { query },
-            StorageWorkOutcome::NotFound,
-        ) => {
-            anyhow::ensure!(
-                matches!(
-                    query.source,
-                    aos_hub_db::mirror_tree_inventory::MirrorTreeInventorySource::Loose { .. }
-                ) && query.cursor.is_none()
-                    && result.source_bytes == 0,
-                "inventory absence changed authority"
-            );
-        }
-        (
-            StorageWorkOperation::InspectMirrorTreeInventory { query },
-            StorageWorkOutcome::MirrorTreeInventory { projection },
-        ) => {
-            projection.validate(query)?;
-            let total = projection.source.source_bytes();
-            anyhow::ensure!(
-                result.source_bytes == 0 || result.source_bytes == total,
-                "inventory source accounting is neither a cache hit nor one complete pair read"
-            );
-        }
-        (
-            StorageWorkOperation::FilterStoredGitPackTree { query },
-            StorageWorkOutcome::GitPackTreeProjection { projection },
-        ) => {
-            projection.validate(query)?;
-            protected_inspection::validate_pack_cursor(query, projection)?;
-            anyhow::ensure!(
-                result.source_bytes == projection.pair.pack.size + projection.pair.index.size,
-                "pack tree source-byte accounting differs"
-            );
-        }
-        (
-            StorageWorkOperation::MirrorTransferBatch { items },
-            StorageWorkOutcome::MirrorBatch { items: results },
-        ) => {
-            aos_hub_db::mirror_batch::validate_results(items, results, result.source_bytes)?;
-        }
-        (
-            StorageWorkOperation::InspectMirrorPack { inspection },
-            StorageWorkOutcome::GitPackProjection { projection },
-        ) => {
-            projection.validate(&inspection.index_path, &inspection.selections)?;
-            anyhow::ensure!(
-                result.source_bytes == projection.pack.size + projection.index.size,
-                "pack projection source-byte accounting differs"
-            );
-        }
-        (
-            StorageWorkOperation::InspectStoredGitPack {
-                index_path,
-                selections,
-                ..
-            },
-            StorageWorkOutcome::GitPackProjection { projection },
-        ) => {
-            projection.validate(index_path, selections)?;
-            anyhow::ensure!(
-                result.source_bytes == projection.pack.size + projection.index.size,
-                "pack projection source-byte accounting differs"
-            );
-        }
-        (
-            StorageWorkOperation::MirrorTransfer { original, step },
-            StorageWorkOutcome::MirrorProgress { progress },
-        ) => {
-            progress.validate(original)?;
-            let maximum = match step {
-                aos_hub_db::mirror_work::MirrorStep::UploadParts { maximum_parts, .. }
-                | aos_hub_db::mirror_work::MirrorStep::CopyParts { maximum_parts, .. } => {
-                    u64::from(*maximum_parts) * aos_hub_db::mirror_work::MIRROR_PART_BYTES
-                }
-                aos_hub_db::mirror_work::MirrorStep::VerifyStage => original.verification.size(),
-                _ => 0,
-            };
-            anyhow::ensure!(
-                result.source_bytes <= maximum,
-                "mirror result exceeds its issued source-byte budget"
-            );
-            if let aos_hub_db::mirror_work::MirrorStep::Acknowledge { commit_digest } = step {
-                anyhow::ensure!(
-                    progress.commit_digest(original)? == *commit_digest,
-                    "mirror acknowledgement changed final proof"
-                );
-            }
-        }
         (
             StorageWorkOperation::Head { .. }
             | StorageWorkOperation::InspectSha256 { .. }

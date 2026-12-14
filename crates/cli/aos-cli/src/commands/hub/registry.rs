@@ -12,9 +12,8 @@ use crate::commands::hub::client::hub_client;
 use crate::commands::hub::config::config;
 use crate::commands::hub::input::parse_duration_seconds;
 use crate::commands::hub::mutation::{
-    apply_delete_topology_resource, apply_registry_plan, apply_topology_plan,
-    plan_delete_topology_resource, topology_apply, topology_operation_apply, topology_plan,
-    topology_read,
+    apply_delete_topology_resource, plan_delete_topology_resource, run_apply, run_read,
+    topology_operation_apply, topology_plan,
 };
 use crate::commands::hub::package::{channel, package};
 use crate::commands::hub::publication::publish;
@@ -58,10 +57,9 @@ async fn registry_list(
     access: &HubAccessArgs,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListRegistriesResponse>(
+    run_read::<_, hub_types::ListRegistriesResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListRegistries,
         &hub_types::ListRegistriesRequest {
             page_size: pagination.page_size.unwrap_or_default(),
@@ -72,10 +70,9 @@ async fn registry_list(
 }
 
 async fn registry_show(printer: &Printer, access: &HubAccessArgs, registry: &str) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::GetRegistryResponse>(
+    run_read::<_, hub_types::GetRegistryResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetRegistry,
         &hub_types::GetRegistryRequest {
             slug: registry.to_owned(),
@@ -90,10 +87,9 @@ async fn registry_releases(
     registry: &str,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListReleasesResponse>(
+    run_read::<_, hub_types::ListReleasesResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListReleases,
         &hub_types::ListReleasesRequest {
             slug: registry.to_owned(),
@@ -134,13 +130,10 @@ async fn registry_create(printer: &Printer, command: &HubRegistryCreateCmd) -> R
             .await
         }
         HubRegistryCreateCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::RegistryResponse, _>(
+            run_apply::<hub_types::ApplyRegistryMutationRequest, hub_types::RegistryResponse>(
                 printer,
-                &client,
-                HubTopologyMethod::CreateRegistry,
                 apply,
-                apply_registry_plan,
+                HubTopologyMethod::CreateRegistry,
             )
             .await
         }
@@ -197,13 +190,10 @@ async fn registry_update(printer: &Printer, command: &HubRegistryUpdateCmd) -> R
             .await
         }
         HubRegistryUpdateCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::RegistryResponse, _>(
+            run_apply::<hub_types::ApplyRegistryMutationRequest, hub_types::RegistryResponse>(
                 printer,
-                &client,
-                HubTopologyMethod::UpdateRegistry,
                 apply,
-                apply_registry_plan,
+                HubTopologyMethod::UpdateRegistry,
             )
             .await
         }
@@ -213,10 +203,9 @@ async fn registry_update(printer: &Printer, command: &HubRegistryUpdateCmd) -> R
 async fn registry_metadata(printer: &Printer, command: &HubRegistryMetadataCmd) -> Result<()> {
     match command {
         HubRegistryMetadataCmd::Show { access, registry } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::RegistryMetadataResponse>(
+            run_read::<_, hub_types::RegistryMetadataResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetRegistryMetadata,
                 &hub_types::GetRegistryRequest {
                     slug: registry.clone(),
@@ -284,14 +273,10 @@ async fn registry_metadata(printer: &Printer, command: &HubRegistryMetadataCmd) 
                 .await
             }
             HubRegistryMetadataUpdateCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::RegistryMetadataChangeResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::UpdateRegistryMetadata,
-                    apply,
-                    apply_registry_plan,
-                )
+                run_apply::<
+                    hub_types::ApplyRegistryMutationRequest,
+                    hub_types::RegistryMetadataChangeResponse,
+                >(printer, apply, HubTopologyMethod::UpdateRegistryMetadata)
                 .await
             }
         },
@@ -302,10 +287,9 @@ async fn registry_metadata(printer: &Printer, command: &HubRegistryMetadataCmd) 
 async fn registry_mirror(printer: &Printer, command: &HubRegistryMirrorCmd) -> Result<()> {
     match command {
         HubRegistryMirrorCmd::Show { access, registry } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::RegistryMirrorResponse>(
+            run_read::<_, hub_types::RegistryMirrorResponse>(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetRegistryMirror,
                 &hub_types::GetRegistryMirrorRequest {
                     registry_id: registry.clone(),
@@ -371,13 +355,10 @@ async fn registry_mirror_set(printer: &Printer, command: &HubRegistryMirrorSetCm
             .await
         }
         HubRegistryMirrorSetCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::RegistryMirrorResponse, _>(
+            run_apply::<hub_types::ApplyTopologyPlanRequest, hub_types::RegistryMirrorResponse>(
                 printer,
-                &client,
-                HubTopologyMethod::SetRegistryMirror,
                 apply,
-                apply_topology_plan,
+                HubTopologyMethod::SetRegistryMirror,
             )
             .await
         }

@@ -242,7 +242,7 @@ impl Database {
                    WHERE required.publication_id = ?1 AND required.required = 1
                      AND NOT EXISTS (SELECT 1 FROM registry_placement_publication_watermarks watermark
                        WHERE watermark.placement_id = required.placement_id
-                         AND watermark.pending_publication_id = ?1 AND watermark.mutable_publication_id IS NULL))))", barrier = super::mirror_publication::IMMUTABLE_BARRIER),
+                         AND watermark.pending_publication_id = ?1 AND watermark.mutable_publication_id IS NULL))))", barrier = super::registry_accounting::IMMUTABLE_BARRIER),
             vals![publication, i64::from(pointer)],
             1,
         ))

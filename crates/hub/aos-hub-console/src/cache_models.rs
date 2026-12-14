@@ -670,6 +670,7 @@ pub fn nix_substituter_hint(cache_url: &str) -> String {
 ///
 /// Returns an error if the URL is malformed, uses a non-HTTP(S) scheme, lacks
 /// a host, or includes credentials, query parameters, or fragments.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn validate_external_cache_url(value: &str) -> Result<String, String> {
     let parsed =
         url::Url::parse(value).map_err(|_| "External cache URL is malformed".to_string())?;
@@ -688,6 +689,27 @@ pub fn validate_external_cache_url(value: &str) -> Result<String, String> {
         );
     }
     Ok(parsed.to_string())
+}
+
+#[cfg(target_arch = "wasm32")]
+pub fn validate_external_cache_url(value: &str) -> Result<String, String> {
+    let parsed =
+        leptos::web_sys::Url::new(value).map_err(|_| "External cache URL is malformed".to_string())?;
+    if !matches!(parsed.protocol().as_str(), "http:" | "https:") {
+        return Err("External cache URLs must use HTTP or HTTPS".to_string());
+    }
+    if parsed.hostname().is_empty()
+        || !parsed.username().is_empty()
+        || !parsed.password().is_empty()
+        || !parsed.search().is_empty()
+        || !parsed.hash().is_empty()
+    {
+        return Err(
+            "External cache URLs need a host and cannot contain credentials, query, or fragment"
+                .to_string(),
+        );
+    }
+    Ok(parsed.href())
 }
 
 /// Classifies an object's signature presence into a dedicated badge label and tone.

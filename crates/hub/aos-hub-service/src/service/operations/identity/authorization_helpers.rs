@@ -181,9 +181,9 @@ impl RpcService {
                         .org_is_active(org_id)
                         .await
                         .map_err(RpcError::internal)?
-                    {
-                        return Err(RpcError::not_found("registry"));
-                    }
+                {
+                    return Err(RpcError::not_found("registry"));
+                }
                 if registry.visibility == "public" || registry.org_id.is_none() {
                     return Ok(());
                 }
@@ -219,9 +219,9 @@ impl RpcService {
                         .org_is_active(org_id)
                         .await
                         .map_err(RpcError::internal)?
-                    {
-                        return Err(RpcError::not_found("registry"));
-                    }
+                {
+                    return Err(RpcError::not_found("registry"));
+                }
                 Ok(())
             }
         }
@@ -282,9 +282,9 @@ impl RpcService {
                 .org_is_active(org_id)
                 .await
                 .map_err(RpcError::internal)?
-            {
-                return Err(RpcError::not_found("registry"));
-            }
+        {
+            return Err(RpcError::not_found("registry"));
+        }
         if registry.visibility == "public" || registry.org_id.is_none() {
             return Ok(());
         }
@@ -353,5 +353,31 @@ impl RpcService {
             .map_err(|_| {
                 RpcError::FailedPrecondition("controller lease is not current".to_string())
             })
+    }
+
+    /// Validates, claims, and returns a [`ControllerLeaseFence`] for one target.
+    pub(in crate::service) async fn claim_controller_fence_for<'a>(
+        &self,
+        claims: &Claims,
+        target_kind: &'a str,
+        target_id: &'a str,
+        controller_lease_id: &'a str,
+        controller_generation: i64,
+    ) -> Result<aos_hub_db::db::ControllerLeaseFence<'a>, RpcError> {
+        self.claim_controller_fence(
+            claims,
+            target_kind,
+            target_id,
+            controller_lease_id,
+            controller_generation,
+        )
+        .await?;
+        Ok(aos_hub_db::db::ControllerLeaseFence {
+            target_kind,
+            target_id,
+            lease_id: controller_lease_id,
+            generation: controller_generation,
+            owner_service_account_id: claims.owner_id,
+        })
     }
 }

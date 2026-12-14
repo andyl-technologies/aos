@@ -9,8 +9,8 @@ use crate::cli::{
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
     ConsumerScopeMutationPlan, apply_consumer_scope_mutation, apply_delete_topology_resource,
-    plan_consumer_scope_mutation, plan_delete_topology_resource, topology_apply, topology_plan,
-    topology_read, topology_stable_id,
+    plan_consumer_scope_mutation, plan_delete_topology_resource, run_read, topology_apply,
+    topology_plan, topology_read, topology_stable_id,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -178,10 +178,9 @@ async fn endpoint_list(
 }
 
 async fn endpoint_show(printer: &Printer, access: &HubAccessArgs, endpoint: &str) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::EndpointResponse>(
+    run_read::<_, hub_types::EndpointResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetEndpoint,
         &hub_types::GetTopologyResourceRequest {
             stable_id: endpoint.to_owned(),
@@ -196,10 +195,9 @@ async fn endpoint_generations(
     endpoint: &str,
     pagination: &HubPaginationArgs,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::ListEndpointGenerationsResponse>(
+    run_read::<_, hub_types::ListEndpointGenerationsResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::ListEndpointGenerations,
         &hub_types::ListEndpointGenerationsRequest {
             endpoint_id: endpoint.to_owned(),
@@ -216,10 +214,9 @@ async fn endpoint_generation(
     endpoint: &str,
     generation: i64,
 ) -> Result<()> {
-    let client = hub_client(&access.hub, access.token.as_deref()).await?;
-    topology_read::<_, hub_types::EndpointGenerationResponse>(
+    run_read::<_, hub_types::EndpointGenerationResponse>(
         printer,
-        &client,
+        access,
         HubTopologyMethod::GetEndpointGeneration,
         &hub_types::GetEndpointGenerationRequest {
             endpoint_id: endpoint.to_owned(),

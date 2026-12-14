@@ -6,7 +6,9 @@ use crate::cli::{
 };
 use crate::commands::hub::cache::mutation::{apply_cache_mutation, plan_cache_mutation};
 use crate::commands::hub::client::hub_client;
-use crate::commands::hub::mutation::{topology_operation_apply, topology_plan, topology_read};
+use crate::commands::hub::mutation::{
+    run_operation_apply, run_plan, run_read, topology_operation_apply,
+};
 use anyhow::Result;
 use aos_cli_ui::output::Printer;
 use aos_hub_client::{HubRpc, hub_rpc as HubTopologyMethod, hub_types};
@@ -26,10 +28,9 @@ pub(super) async fn cache_population(
             cache,
             pagination,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::ListPopulationTargetsResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::ListPopulationTargets,
                 &hub_types::ListPopulationTargetsRequest {
                     cache_id: cache.clone(),
@@ -95,11 +96,9 @@ pub(super) async fn cache_population(
                     !if_version.is_empty(),
                     "population run requires a non-empty --if-version"
                 );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanRunPopulation,
                     &hub_types::PlanRunPopulationRequest {
                         cache_id: cache.clone(),
@@ -108,7 +107,6 @@ pub(super) async fn cache_population(
                         idempotency_key: request.idempotency_key.clone(),
                         expected_resource_version: if_version.clone(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
@@ -164,10 +162,9 @@ pub(super) async fn cache_coverage(printer: &Printer, command: &HubCacheCoverage
             cache,
             registry,
         } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::CoverageResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetCoverage,
                 &hub_types::GetPopulationTargetRequest {
                     cache_id: cache.clone(),
@@ -220,10 +217,9 @@ async fn run_coverage_operation(
                 !if_version.is_empty(),
                 "coverage operation requires a non-empty --if-version"
             );
-            let client = hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-            topology_plan(
+            run_plan(
                 printer,
-                &client,
+                request,
                 plan_method,
                 &hub_types::PlanCoverageOperationRequest {
                     cache_id: cache.clone(),
@@ -231,14 +227,11 @@ async fn run_coverage_operation(
                     expected_resource_version: if_version.clone(),
                     idempotency_key: request.idempotency_key.clone(),
                 },
-                &request.idempotency_key,
             )
             .await
         }
         HubCacheCoverageOperationCmd::Apply(apply) => {
-            let client =
-                hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref()).await?;
-            topology_operation_apply(printer, &client, apply_method, apply).await
+            run_operation_apply(printer, apply, apply_method).await
         }
     }
 }

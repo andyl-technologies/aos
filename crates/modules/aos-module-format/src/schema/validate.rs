@@ -140,8 +140,8 @@ pub(super) fn schema_admits_json(schema: &ValueSchema, value: &serde_json::Value
 }
 
 pub(super) fn complete_pattern_matches(pattern: &str, value: &str) -> bool {
-    regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
-        .is_ok_and(|expression| expression.is_match(value))
+    super::pattern::PortablePattern::compile(pattern)
+        .is_some_and(|expression| expression.is_full_match(value))
 }
 
 pub(crate) fn string_matches(max_length: u64, syntax: Option<StringSyntax>, value: &str) -> bool {
@@ -223,7 +223,7 @@ pub fn portable_pattern_is_valid(pattern: &str, max_length: u64) -> bool {
         return false;
     }
 
-    regex::Regex::new(&format!(r"\A(?:{pattern})\z")).is_ok()
+    super::pattern::PortablePattern::compile(pattern).is_some()
 }
 
 pub(super) fn value_at_path<'a>(

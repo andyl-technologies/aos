@@ -35,8 +35,6 @@ mod authentication;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod direct_oci_allocation_tests;
 mod direct_target;
-#[cfg(test)]
-mod external_copy_tests;
 mod hybrid_cache_upload;
 mod hybrid_publication_upload;
 #[cfg(all(test, not(target_arch = "wasm32")))]

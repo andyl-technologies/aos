@@ -121,6 +121,7 @@ pub(super) async fn placement_s3_delete_surface(
 /// asks callers to retry. A missing object is not an error (it returns
 /// `Ok(None)`), so this never matches a 404-equivalent.
 
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 async fn hybrid_s3_delivery_fetcher(
     env: &Env,
     target: &HybridDeliveryTarget,
@@ -173,6 +174,7 @@ async fn hybrid_s3_delivery_fetcher(
 /// # Errors
 ///
 /// Returns an error when the binding, object, size, or strong ETag changed.
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) async fn hybrid_s3_delivery_read(
     env: &Env,
     target: &HybridDeliveryTarget,
@@ -196,6 +198,7 @@ pub(crate) async fn hybrid_s3_delivery_read(
 /// # Errors
 ///
 /// Returns an error when the binding, object, size, or strong ETag changed.
+#[cfg(any(not(feature = "worker-only"), feature = "do-e2e"))]
 pub(crate) async fn hybrid_s3_delivery_head(
     env: &Env,
     target: &HybridDeliveryTarget,
@@ -476,7 +479,8 @@ impl SurfaceFetch for S3SurfaceFetch {
         // The `worker::Response` `ByteStream` is `!Send`; `SendWrapper` makes it
         // `Send` (sound on the single-threaded Worker) so the same
         // `StreamedRead` the R2/native paths return flows through `cache_serve`.
-        let body = axum::body::Body::from_stream(send_wrapper::SendWrapper::new(stream));
+        let body =
+            aos_hub_service::fetch::StreamBody::from_stream(send_wrapper::SendWrapper::new(stream));
         Ok(Some(StreamedRead {
             body,
             total,
@@ -609,7 +613,8 @@ impl OriginFetch for WorkerOriginFetch {
             .stream()
             .map_err(|err| anyhow::anyhow!("origin stream {url}: {err}"))?
             .map_err(|err| std::io::Error::other(err.to_string()));
-        let body = axum::body::Body::from_stream(send_wrapper::SendWrapper::new(stream));
+        let body =
+            aos_hub_service::fetch::StreamBody::from_stream(send_wrapper::SendWrapper::new(stream));
         Ok(Some(StreamedRead {
             body,
             total,

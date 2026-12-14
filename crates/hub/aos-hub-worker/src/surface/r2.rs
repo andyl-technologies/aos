@@ -1082,7 +1082,7 @@ impl R2SurfaceFetch {
             // rather than a positive length against an empty body.
             return Ok(Some((
                 aos_hub_service::fetch::StreamedRead {
-                    body: axum::body::Body::empty(),
+                    body: aos_hub_service::fetch::StreamBody::empty(),
                     total,
                     range: None,
                     strong_etag,
@@ -1138,7 +1138,8 @@ impl R2SurfaceFetch {
         // `!Send`. `SendWrapper` makes it `Send` (sound on the single-threaded
         // Worker), so the *same* `StreamedRead` the native file path returns
         // flows through the shared `cache_serve` and the streaming bridge.
-        let body = axum::body::Body::from_stream(send_wrapper::SendWrapper::new(trimmed));
+        let body =
+            aos_hub_service::fetch::StreamBody::from_stream(send_wrapper::SendWrapper::new(trimmed));
         Ok(Some((
             aos_hub_service::fetch::StreamedRead {
                 body,

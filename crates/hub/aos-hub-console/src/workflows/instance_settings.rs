@@ -11,7 +11,7 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HelpTooltip, InlineError, ReviewedPlanCard};
+use crate::components::{HelpTooltip, InlineError, PlanReview};
 use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
@@ -511,8 +511,7 @@ fn SettingsReview(
     on_apply: Callback<()>,
 ) -> impl IntoView {
     view! {
-        {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-        {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+        <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
     }
 }
 

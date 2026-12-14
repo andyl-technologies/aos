@@ -2,12 +2,12 @@
 
 use crate::cli::{
     HubDomainAddCmd, HubDomainCertificateCmd, HubDomainCertificateConfigureCmd, HubDomainCmd,
-    HubDomainDnsCmd, HubDomainDnsConfigureCmd, HubDomainRemoveCmd, HubDomainVerifyCmd,
+    HubDomainDnsCmd, HubDomainDnsConfigureCmd, HubDomainVerifyCmd,
 };
 use crate::commands::hub::client::hub_client;
 use crate::commands::hub::mutation::{
-    apply_delete_topology_resource, plan_delete_topology_resource, topology_apply,
-    topology_operation_apply, topology_plan, topology_read,
+    run_apply, run_operation_apply, run_plan, run_planned_mutation, run_read, topology_plan,
+    topology_read,
 };
 use crate::commands::hub::organization::organization_scope_key;
 use anyhow::{Context as _, Result};
@@ -40,10 +40,9 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
             .await
         }
         HubDomainCmd::Show { access, hostname } => {
-            let client = hub_client(&access.hub, access.token.as_deref()).await?;
-            topology_read::<_, hub_types::DomainResponse>(
+            run_read(
                 printer,
-                &client,
+                access,
                 HubTopologyMethod::GetDomain,
                 &hub_types::GetTopologyResourceRequest {
                     stable_id: hostname.clone(),
@@ -75,21 +74,7 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
                 .await
             }
             HubDomainAddCmd::Apply(apply) => {
-                let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-                topology_apply::<_, hub_types::DomainResponse, _>(
-                    printer,
-                    &client,
-                    HubTopologyMethod::CreateDomain,
-                    apply,
-                    |plan_id, idempotency_key, confirmation_hash| {
-                        hub_types::ApplyDomainMutationRequest {
-                            plan_id: plan_id.into(),
-                            idempotency_key: idempotency_key.into(),
-                            confirmation_hash: confirmation_hash.into(),
-                        }
-                    },
-                )
-                .await
+                run_apply(printer, apply, HubTopologyMethod::CreateDomain).await
             }
         },
         HubDomainCmd::Dns { command } => domain_dns(printer, command).await,
@@ -104,49 +89,41 @@ pub(super) async fn domain(printer: &Printer, command: &HubDomainCmd) -> Result<
                     !if_version.is_empty(),
                     "domain verification requires a non-empty --if-version"
                 );
-                let client =
-                    hub_client(&request.access.hub, request.access.token.as_deref()).await?;
-                topology_plan(
+                run_plan(
                     printer,
-                    &client,
+                    request,
                     HubTopologyMethod::PlanVerifyDomain,
                     &hub_types::PlanVerifyDomainRequest {
                         stable_id: hostname.clone(),
                         expected_resource_version: if_version.clone(),
                         idempotency_key: request.idempotency_key.clone(),
                     },
-                    &request.idempotency_key,
                 )
                 .await
             }
             HubDomainVerifyCmd::Apply(apply) => {
-                let client =
-                    hub_client(&apply.apply.access.hub, apply.apply.access.token.as_deref())
-                        .await?;
-                topology_operation_apply(printer, &client, HubTopologyMethod::VerifyDomain, apply)
-                    .await
+                run_operation_apply(printer, apply, HubTopologyMethod::VerifyDomain).await
             }
         },
-        HubDomainCmd::Remove { command } => match command {
-            HubDomainRemoveCmd::Plan(crate::cli::HubDomainRemovePlanArgs {
-                request,
-                hostname,
-                if_version,
-            }) => {
-                plan_delete_topology_resource(
-                    printer,
-                    request,
-                    hostname,
-                    if_version,
-                    HubTopologyMethod::PlanDeleteDomain,
-                )
-                .await
-            }
-            HubDomainRemoveCmd::Apply(apply) => {
-                apply_delete_topology_resource(printer, apply, HubTopologyMethod::DeleteDomain)
-                    .await
-            }
-        },
+        HubDomainCmd::Remove { command } => {
+            run_planned_mutation(
+                printer,
+                command,
+                HubTopologyMethod::PlanDeleteDomain,
+                HubTopologyMethod::DeleteDomain,
+                |args| {
+                    Ok((
+                        &args.request,
+                        hub_types::PlanDeleteTopologyResourceRequest {
+                            stable_id: args.hostname.clone(),
+                            expected_resource_version: Some(args.if_version.clone()),
+                            idempotency_key: args.request.idempotency_key.clone(),
+                        },
+                    ))
+                },
+            )
+            .await
+        }
     }
 }
 
@@ -226,21 +203,7 @@ async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> 
             .await
         }
         HubDomainDnsConfigureCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::DomainResponse, _>(
-                printer,
-                &client,
-                HubTopologyMethod::ConfigureDomainDns,
-                apply,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyDomainConfigurationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
-            )
-            .await
+            run_apply(printer, apply, HubTopologyMethod::ConfigureDomainDns).await
         }
     }
 }
@@ -248,13 +211,15 @@ async fn domain_dns(printer: &Printer, command: &HubDomainDnsCmd) -> Result<()> 
 async fn domain_certificate(printer: &Printer, command: &HubDomainCertificateCmd) -> Result<()> {
     let HubDomainCertificateCmd::Configure { command } = command;
     match command {
-        HubDomainCertificateConfigureCmd::Plan(crate::cli::HubDomainCertificateConfigurePlanArgs {
-            request,
-            hostname,
-            mode,
-            certificate_ref,
-            if_version,
-        }) => {
+        HubDomainCertificateConfigureCmd::Plan(
+            crate::cli::HubDomainCertificateConfigurePlanArgs {
+                request,
+                hostname,
+                mode,
+                certificate_ref,
+                if_version,
+            },
+        ) => {
             let configuration = if mode == "external" {
                 hub_types::certificate_configuration::Configuration::External(
                     hub_types::ExternalCertificateConfiguration {
@@ -290,19 +255,10 @@ async fn domain_certificate(printer: &Printer, command: &HubDomainCertificateCmd
             .await
         }
         HubDomainCertificateConfigureCmd::Apply(apply) => {
-            let client = hub_client(&apply.access.hub, apply.access.token.as_deref()).await?;
-            topology_apply::<_, hub_types::DomainResponse, _>(
+            run_apply(
                 printer,
-                &client,
-                HubTopologyMethod::ConfigureDomainCertificate,
                 apply,
-                |plan_id, idempotency_key, confirmation_hash| {
-                    hub_types::ApplyDomainConfigurationRequest {
-                        plan_id: plan_id.into(),
-                        idempotency_key: idempotency_key.into(),
-                        confirmation_hash: confirmation_hash.into(),
-                    }
-                },
+                HubTopologyMethod::ConfigureDomainCertificate,
             )
             .await
         }

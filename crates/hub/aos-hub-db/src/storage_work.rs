@@ -80,7 +80,6 @@ pub struct StorageCapabilities {
 pub mod binding_custody;
 mod binding_snapshot;
 mod frozen_cleanup;
-pub mod live_metadata_batch;
 mod metadata_batch;
 pub mod prepared_control;
 pub mod protected_inspection;
@@ -129,57 +128,6 @@ where
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 #[allow(clippy::large_enum_variant)]
 pub enum StorageWorkOperation {
-    /// Reads up to 32 fresh metadata paths under one exact source selection.
-    InspectMirrorLiveMetadataBatch {
-        /// Ordered immutable per-path selectors with identical authority pins.
-        targets: Vec<crate::hybrid_ingress::live::HybridLiveDeliveryTarget>,
-    },
-    /// Reads fresh bounded pointer metadata without a Native upstream body fetch.
-    InspectMirrorLiveMetadata {
-        /// Exact current SQL upstream selection; only the metadata class is admitted.
-        target: crate::hybrid_ingress::live::HybridLiveDeliveryTarget,
-    },
-    /// Answers exact OID membership from one complete verified semantic catalogue.
-    InspectMirrorMembership {
-        /// Approved immutable source and bounded metadata-only predicate.
-        query: crate::mirror_membership::MirrorMembershipQuery,
-    },
-    /// Enumerates a verified upstream tree through source-bound semantic pages.
-    InspectMirrorTreeInventory {
-        /// Exact upstream, tree and contiguous continuation.
-        query: crate::mirror_tree_inventory::MirrorTreeInventoryQuery,
-    },
-    /// Returns bounded named tree rows from a fully verified stored Git pair.
-    FilterStoredGitPackTree {
-        /// Exact source and closed name/cursor predicate.
-        query: crate::mirror_inspection::MirrorPackTreeQuery,
-    },
-    /// Advances independent objects through one actual bounded control exchange.
-    MirrorTransferBatch {
-        /// Exact originals and their independently ordered next phases.
-        items: Vec<crate::mirror_batch::MirrorBatchItem>,
-    },
-    /// Verifies an approved immutable upstream pair beside storage.
-    InspectMirrorPack {
-        /// Exact Native source selection and bounded decoded query.
-        inspection: crate::mirror_inspection::MirrorPackInspection,
-    },
-    /// Selects decoded Git content from one canonical stored pack/index pair.
-    InspectStoredGitPack {
-        /// Exact canonical index path under the selected placement.
-        index_path: String,
-        /// Strictly ordered bounded OIDs and content ranges.
-        selections: Vec<crate::mirror_inspection::MirrorPackSelection>,
-        /// Current qualified managed provider and workflow commitment.
-        protected_profile_digest: String,
-    },
-    /// Advances one retained mirror original on its independently admitted writer.
-    MirrorTransfer {
-        /// Immutable Native-selected source and destination pins.
-        original: crate::mirror_work::MirrorOriginal,
-        /// Bounded phase admitted by this fresh control.
-        step: crate::mirror_work::MirrorStep,
-    },
     /// Reads provider metadata without transferring the body.
     Head {
         /// Surface-relative object path.
@@ -559,16 +507,7 @@ impl StorageWorkOperation {
             | Self::InspectMetadataObjects { .. }
             | Self::InspectGitObject { .. }
             | Self::InspectGitObjects { .. }
-            | Self::InspectStoredGitPack { .. }
             | Self::FilterGitTreeEntries { .. }
-            | Self::InspectMirrorPack { .. }
-            | Self::InspectMirrorLiveMetadata { .. }
-            | Self::InspectMirrorLiveMetadataBatch { .. }
-            | Self::InspectMirrorMembership { .. }
-            | Self::InspectMirrorTreeInventory { .. }
-            | Self::FilterStoredGitPackTree { .. }
-            | Self::MirrorTransfer { .. }
-            | Self::MirrorTransferBatch { .. }
             | Self::InspectDocumentation { .. }
             | Self::InspectDocumentationContent { .. }
             | Self::InspectOciRange { .. }
@@ -592,15 +531,7 @@ impl StorageWorkOperation {
     #[must_use]
     pub const fn credential_purposes(&self) -> &'static [&'static str] {
         match self {
-            Self::MirrorTransfer { .. } | Self::MirrorTransferBatch { .. } => &["read", "write"],
-            Self::InspectMirrorPack { .. }
-            | Self::InspectMirrorLiveMetadata { .. }
-            | Self::InspectMirrorLiveMetadataBatch { .. }
-            | Self::InspectMirrorMembership { .. }
-            | Self::InspectMirrorTreeInventory { .. }
-            | Self::FilterStoredGitPackTree { .. }
-            | Self::InspectStoredGitPack { .. }
-            | Self::VerifyPreparedGitIndex { .. }
+            Self::VerifyPreparedGitIndex { .. }
             | Self::Head { .. }
             | Self::InspectSha256 { .. }
             | Self::InspectGitObject { .. }
@@ -638,15 +569,6 @@ impl StorageWorkOperation {
     #[must_use]
     pub const fn kind(&self) -> &'static str {
         match self {
-            Self::InspectMirrorLiveMetadata { .. } => "inspect_mirror_live_metadata_v1",
-            Self::InspectMirrorLiveMetadataBatch { .. } => live_metadata_batch::OPERATION,
-            Self::InspectMirrorMembership { .. } => "inspect_mirror_membership_v1",
-            Self::InspectMirrorPack { .. } => "inspect_mirror_pack_v1",
-            Self::InspectMirrorTreeInventory { .. } => "inspect_mirror_tree_inventory_v1",
-            Self::FilterStoredGitPackTree { .. } => "filter_stored_git_pack_tree_v1",
-            Self::InspectStoredGitPack { .. } => "inspect_stored_git_pack_v1",
-            Self::MirrorTransfer { .. } => "mirror_transfer",
-            Self::MirrorTransferBatch { .. } => "mirror_transfer_batch_v1",
             Self::Head { .. } => "head",
             Self::ListPage { .. } => "list_page",
             Self::InspectSha256 { .. } => "inspect_sha256",
@@ -812,50 +734,6 @@ impl StorageDocumentationPage {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum StorageWorkOutcome {
-    /// Ordered bounded live observations; refusals never imply absence.
-    MirrorLiveMetadataBatch {
-        /// Exact original selector commitments and complete response partition.
-        items: Vec<live_metadata_batch::LiveMetadataObservation>,
-    },
-    /// Fresh bounded upstream metadata, without a fabricated stored incarnation.
-    MirrorLiveMetadata {
-        /// Actual full bounded body SHA-256.
-        sha256: String,
-        /// Actual consumed bytes, at most 128 KiB.
-        size: u64,
-        /// Standard-base64 exact query output; never a bulk pack or index.
-        content_base64: String,
-    },
-    /// Complete ordered membership answers for one fully verified companion pair.
-    MirrorMembership {
-        /// Exact pair source and presence partition; no object content bytes.
-        projection: crate::mirror_membership::MirrorMembershipProjection,
-    },
-    /// Contiguous tree inventory rows, with complete source commitments.
-    MirrorTreeInventory {
-        /// No raw tree, pack or index body is a result field.
-        projection: crate::mirror_tree_inventory::MirrorTreeInventoryProjection,
-    },
-    /// Selected verified tree rows bound to whole-pair source commitments.
-    GitPackTreeProjection {
-        /// Closed page or verified absence; encoded/decoded tree bodies omitted.
-        projection: crate::mirror_inspection::MirrorPackTreeProjection,
-    },
-    /// Ordered independent settlement from one signed phase batch.
-    MirrorBatch {
-        /// One result per exact original, including explicit refusals.
-        items: Vec<crate::mirror_batch::MirrorBatchResult>,
-    },
-    /// Full encoded pair commitments and bounded decoded query output.
-    GitPackProjection {
-        /// No encoded pack or index body is a result field.
-        projection: crate::mirror_inspection::MirrorPackProjection,
-    },
-    /// Positive progress under one exact Native-owned mirror original.
-    MirrorProgress {
-        /// Closed provider receipts and verification evidence without bodies.
-        progress: crate::mirror_work::MirrorProgress,
-    },
     /// The selected object does not exist.
     NotFound,
     /// Provider metadata for one object.
@@ -1318,69 +1196,6 @@ impl StorageWorkPlan {
             return Err(StorageWorkError::InvalidTime);
         }
         match &self.operation {
-            StorageWorkOperation::InspectMirrorLiveMetadataBatch { targets } => {
-                live_metadata_batch::validate_targets(targets, self)
-                    .map_err(|_| StorageWorkError::InvalidPlan)?;
-            }
-            StorageWorkOperation::InspectMirrorLiveMetadata { target } => {
-                if target.validate().is_err()
-                    || target.class
-                        != crate::hybrid_ingress::live::HybridLiveDeliveryClass::Metadata
-                    || target.placement_id != self.placement_id
-                    || target.placement_resource_version != self.placement_resource_version
-                    || target.binding_id != self.binding_id
-                    || target.binding_resource_version != self.binding_resource_version
-                    || target.placement_prefix != self.placement_prefix
-                {
-                    return Err(StorageWorkError::InvalidPlan);
-                }
-            }
-            StorageWorkOperation::InspectMirrorMembership { query } => {
-                if query.validate().is_err() {
-                    return Err(StorageWorkError::InvalidPlan);
-                }
-            }
-            StorageWorkOperation::InspectMirrorTreeInventory { query } => {
-                if query.validate().is_err() {
-                    return Err(StorageWorkError::InvalidPlan);
-                }
-            }
-            StorageWorkOperation::FilterStoredGitPackTree { query } => {
-                // External execution additionally requires a current protected
-                // profile and physical closure at both adapters. Shape alone
-                // does not admit a provider or extend upstream mirror access.
-                if query.validate().is_err() {
-                    return Err(StorageWorkError::InvalidPlan);
-                }
-            }
-            StorageWorkOperation::MirrorTransferBatch { items } => {
-                crate::mirror_batch::validate_items(items, self)
-                    .map_err(|_| StorageWorkError::InvalidPlan)?;
-            }
-            StorageWorkOperation::InspectMirrorPack { inspection } => {
-                if inspection.validate().is_err() {
-                    return Err(StorageWorkError::InvalidPlan);
-                }
-            }
-            StorageWorkOperation::InspectStoredGitPack {
-                index_path,
-                selections,
-                protected_profile_digest,
-            } => {
-                if index_path.len() > 512
-                    || aos_registry_format::pack_index::companion_pack_path(index_path).is_none()
-                    || !crate::direct_upload::valid_direct_digest(protected_profile_digest)
-                    || crate::mirror_inspection::validate_selections(selections).is_err()
-                {
-                    return Err(StorageWorkError::InvalidPlan);
-                }
-            }
-            StorageWorkOperation::MirrorTransfer { original, step } => {
-                original
-                    .validate_plan(self)
-                    .map_err(|_| StorageWorkError::InvalidPlan)?;
-                step.validate().map_err(|_| StorageWorkError::InvalidPlan)?;
-            }
             StorageWorkOperation::Head { path } => {
                 if !valid_relative_path(path, false) {
                     return Err(StorageWorkError::InvalidPlan);

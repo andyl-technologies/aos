@@ -7,7 +7,6 @@
 use std::collections::BTreeMap;
 
 use serde::Serialize;
-use sha2::{Digest as _, Sha256};
 
 use super::AuthenticatedControlBody;
 
@@ -42,16 +41,12 @@ impl ControlObservation {
     ) {
         if !matches!(
             context_kind,
-            "external_copy_current_sql"
-                | "managed_oci_current_sql"
+            "managed_oci_current_sql"
                 | "external_oci_stage_snapshot_checked"
                 | "external_oci_stage_writer_checked"
-                | "external_oci_source_writer_checked"
                 | "external_oci_projection_writer_checked"
                 | "external_oci_materialization_source_checked"
                 | "external_oci_materialization_control_checked"
-                | "external_oci_cleanup_delete_checked"
-                | "managed_oci_cleanup_delete_checked"
         ) || commitments.is_empty()
             || commitments.len() > 16
             || commitments.values().any(|value| {
@@ -94,10 +89,4 @@ struct FinalSqlObservation {
     context_kind: &'static str,
     commitments: BTreeMap<&'static str, String>,
     completed_at_unix_micros: String,
-}
-
-/// Hashes a deterministic observational projection without exposing its fields.
-pub(in crate::storage_work) fn fact_digest(value: &impl Serialize) -> Option<String> {
-    let bytes = serde_json::to_vec(value).ok()?;
-    Some(hex::encode(Sha256::digest(bytes)))
 }

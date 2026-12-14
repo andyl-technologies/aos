@@ -3,7 +3,7 @@
 //! These queries preserve resource ownership while exposing explicitly granted
 //! resources to their consumer scope. Pagination precedes resource expansion.
 
-use anyhow::{bail, Context as _, Result};
+use anyhow::{Context as _, Result, bail};
 
 use super::{Database, DeliveryIdentityPage, GatewayRecord, RouteRecord, SurfaceTarget};
 
@@ -95,34 +95,22 @@ impl Database {
         } else {
             page_size.min(200)
         });
-        let rows = self
-            .backend
-            .query(
-                &format!(
-                    "SELECT r.id, h.configuration_generation, h.configuration_digest,
+        let sql = format!(
+            "SELECT r.id, h.configuration_generation, h.configuration_digest,
             r.endpoint_id, r.endpoint_generation, r.base_path, r.registry_id, r.cache_id,
             r.mode, r.enabled, r.resource_version, r.created_at, r.updated_at
             FROM routes r JOIN route_heads h ON h.route_id = r.id
             WHERE {scope_predicate} AND r.id > ?2
             ORDER BY r.id LIMIT ?3"
-                ),
-                &vals![surface_id, after_id, limit + 1],
-            )
-            .await?;
-        let mut records = rows
-            .iter()
-            .map(|row| super::topology::route_list_record(row, surface))
-            .collect::<Result<Vec<_>>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|route| route.id.clone())
-        } else {
-            None
-        };
-        Ok(DeliveryIdentityPage {
-            records,
-            next_cursor,
-        })
+        );
+        self.query_cursor_page(
+            &sql,
+            &vals![surface_id, after_id, limit + 1],
+            limit,
+            |row| super::topology::route_list_record(row, surface),
+            |route| route.id.clone(),
+        )
+        .await
     }
 
     /// Lists a stable page of owned gateways and optionally granted generations.
@@ -150,56 +138,36 @@ impl Database {
         } else {
             page_size.min(200)
         });
-        let rows = self
-            .backend
-            .query(
-                "SELECT g.id, g.owner_scope_key, g.enabled, g.desired_generation,
-                        g.observed_generation, g.reconciliation_state, g.reconciliation_error,
-                        g.resource_version, g.created_at, g.updated_at
-                   FROM gateways g
-                  WHERE (g.owner_scope_key = ?1 OR (?4 = 1 AND EXISTS (
-                      SELECT 1 FROM gateway_revision_route_scopes grant_record
-                       WHERE grant_record.gateway_id = g.id
-                         AND grant_record.generation = g.desired_generation
-                         AND grant_record.consumer_scope_key = ?1
-                         AND grant_record.state = 'active'
-                  ))) AND g.id > ?2
-                  ORDER BY g.id LIMIT ?3",
-                &vals![
-                    owner_scope_key,
-                    after_id.unwrap_or(""),
-                    limit + 1,
-                    include_granted
-                ],
-            )
-            .await?;
-        let mut records = rows
-            .iter()
-            .map(|row| {
-                Ok(GatewayRecord {
-                    id: row.get(0)?,
-                    owner_scope_key: row.get(1)?,
-                    enabled: row.get(2)?,
-                    desired_generation: row.get(3)?,
-                    observed_generation: row.get(4)?,
-                    reconciliation_state: row.get(5)?,
-                    reconciliation_error: row.get(6)?,
-                    resource_version: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
+        self.query_cursor_page(
+            "SELECT g.id, g.owner_scope_key, g.enabled, g.desired_generation,
+                    g.observed_generation, g.reconciliation_state, g.reconciliation_error,
+                    g.resource_version, g.created_at, g.updated_at
+               FROM gateways g
+              WHERE (g.owner_scope_key = ?1 OR (?4 = 1 AND EXISTS (
+                  SELECT 1 FROM gateway_revision_route_scopes grant_record
+                   WHERE grant_record.gateway_id = g.id
+                     AND grant_record.generation = g.desired_generation
+                     AND grant_record.consumer_scope_key = ?1
+                     AND grant_record.state = 'active'
+              ))) AND g.id > ?2
+              ORDER BY g.id LIMIT ?3",
+            &vals![
+                owner_scope_key,
+                after_id.unwrap_or(""),
+                limit + 1,
+                include_granted
+            ],
+            limit,
+            |row| {
+                from_row!(row => GatewayRecord {
+                    id, owner_scope_key, enabled, desired_generation, observed_generation,
+                    reconciliation_state, reconciliation_error, resource_version, created_at,
+                    updated_at,
                 })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let next_cursor = if records.len() > limit as usize {
-            records.pop();
-            records.last().map(|record| record.id.clone())
-        } else {
-            None
-        };
-        Ok(DeliveryIdentityPage {
-            records,
-            next_cursor,
-        })
+            },
+            |record| record.id.clone(),
+        )
+        .await
     }
 }
 
@@ -380,10 +348,11 @@ mod tests {
             .map(|name| format!("{label}-{name}"));
             assert_eq!(actual, expected);
         }
-        assert!(db
-            .list_active_surface_operations(SurfaceTarget::Registry(i64::MAX))
-            .await
-            .is_err());
+        assert!(
+            db.list_active_surface_operations(SurfaceTarget::Registry(i64::MAX))
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -429,18 +398,20 @@ mod tests {
             ["route:z"]
         );
         assert!(second.next_cursor.is_none());
-        assert!(db
-            .list_routes_page(surface, 2, "route:z")
-            .await
-            .unwrap()
-            .records
-            .is_empty());
-        assert!(db
-            .list_routes_page(SurfaceTarget::Registry(registry_id + 1000), 2, "")
-            .await
-            .unwrap()
-            .records
-            .is_empty());
+        assert!(
+            db.list_routes_page(surface, 2, "route:z")
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
+        assert!(
+            db.list_routes_page(SurfaceTarget::Registry(registry_id + 1000), 2, "")
+                .await
+                .unwrap()
+                .records
+                .is_empty()
+        );
         assert_eq!(db.list_routes(surface).await.unwrap().len(), 3);
     }
 }

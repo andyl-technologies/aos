@@ -10,9 +10,9 @@ use leptos::prelude::*;
 use crate::cache_models::{
     describe_manual_root, optional_lease_timestamp, required_lease_timestamp,
 };
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{HashValue, HelpTooltip, InlineError, PlanReview, StatusBadge};
 use crate::formatting::format_utc_timestamp;
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 /// Renders manual retention roots and their reviewed creation editor.
@@ -336,10 +336,7 @@ fn RootAction(
             <button class=action.class() type="button" disabled=move || busy.get() on:click=on_plan>
                 {action.label()}
             </button>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </div>
     }
 }
@@ -413,26 +410,12 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
             busy.set(false);
         });
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::RetentionRootResponse>(
-                    aos_hub_api::BINARY_CACHE_SERVICE_CREATE_MANUAL_RETENTION_ROOT_PATH,
-                    &reviewed.cache_plan_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::RetentionRootResponse>(
+            client.clone(),
+            aos_hub_api::BINARY_CACHE_SERVICE_CREATE_MANUAL_RETENTION_ROOT_PATH,
+            PendingPlan::cache_plan_apply,
+        );
 
     view! {
         <section class="subworkflow">
@@ -453,10 +436,7 @@ fn ManualRootCreate(client: ApiClient, cache_id: String) -> impl IntoView {
                 </label>
                 <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review manual root"</button></div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! {
-                <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/>
-            })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }

@@ -243,12 +243,14 @@
     hubConsoleAssets = [
       "hub-console/hub-console.js"
       "hub-console/hub-console_bg.wasm"
+      "hub-console/hub-console_bg.wasm.gz"
       "hub-console/hub-console.css"
     ];
     stageHubConsole = lib.optionalString (hubConsoleDist != null) ''
       mkdir -p "$out/hub-console"
       ln -s ${hubConsoleDist}/hub-console.js "$out/hub-console/hub-console.js"
       ln -s ${hubConsoleDist}/hub-console_bg.wasm "$out/hub-console/hub-console_bg.wasm"
+      ln -s ${hubConsoleDist}/hub-console_bg.wasm.gz "$out/hub-console/hub-console_bg.wasm.gz"
       ln -s ${hubConsoleDist}/hub-console.css "$out/hub-console/hub-console.css"
     '';
     hubConsoleEnvBzl =
@@ -257,11 +259,13 @@
         HUB_CONSOLE_BUILD_SCRIPT_DATA = [
             "@aos_runtime_tools//:hub-console/hub-console.js",
             "@aos_runtime_tools//:hub-console/hub-console_bg.wasm",
+            "@aos_runtime_tools//:hub-console/hub-console_bg.wasm.gz",
             "@aos_runtime_tools//:hub-console/hub-console.css",
         ]
         HUB_CONSOLE_BUILD_SCRIPT_ENV = {
             "AOS_HUB_CONSOLE_JS": "$(execpath @aos_runtime_tools//:hub-console/hub-console.js)",
             "AOS_HUB_CONSOLE_WASM": "$(execpath @aos_runtime_tools//:hub-console/hub-console_bg.wasm)",
+            "AOS_HUB_CONSOLE_WASM_GZ": "$(execpath @aos_runtime_tools//:hub-console/hub-console_bg.wasm.gz)",
             "AOS_HUB_CONSOLE_CSS": "$(execpath @aos_runtime_tools//:hub-console/hub-console.css)",
         }
       ''

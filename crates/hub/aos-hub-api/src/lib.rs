@@ -28,34 +28,122 @@ pub const CONNECT_PROTOCOL_VERSION_HEADER: &str = "connect-protocol-version";
 /// Connect unary protocol version required by every Hub JSON request.
 pub const CONNECT_PROTOCOL_VERSION: &str = "1";
 
+/// Integer primitive supported by [`ProtoJsonNumber`].
+pub(crate) trait ProtoJsonInteger: Sized + std::str::FromStr
+where
+    Self::Err: std::fmt::Display,
+{
+    fn from_i64(value: i64) -> Result<Self, &'static str>;
+    fn from_u64(value: u64) -> Result<Self, &'static str>;
+}
+
+macro_rules! impl_proto_json_integer {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl ProtoJsonInteger for $ty {
+                fn from_i64(value: i64) -> Result<Self, &'static str> {
+                    Self::try_from(value).map_err(|_| "ProtoJSON integer out of range")
+                }
+
+                fn from_u64(value: u64) -> Result<Self, &'static str> {
+                    Self::try_from(value).map_err(|_| "ProtoJSON integer out of range")
+                }
+            }
+        )+
+    };
+}
+
+impl_proto_json_integer!(i32, u32, i64, u64);
+
 /// Exact integer decoder for ProtoJSON's quoted or unquoted number forms.
 ///
 /// ProtoJSON permits exponent notation even for integer fields. Parsing via
-/// floating point would lose precision above 2^53, so this decoder normalizes
+/// floating point would lose precision above 2^53, so string inputs normalize
 /// the decimal syntax with string arithmetic before applying the concrete
-/// integer type's range check.
+/// integer type's range check, while JSON integer tokens convert directly
+/// without allocating a [`serde_json::Value`].
 pub(crate) struct ProtoJsonNumber<T>(pub(crate) T);
+
+fn parse_protojson_str<T>(wire: &str) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    let normalized = normalize_protojson_integer(wire).map_err(str::to_owned)?;
+    normalized.parse().map_err(|err: T::Err| err.to_string())
+}
+
+fn parse_protojson_f64<T>(value: f64) -> Result<T, String>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    if !value.is_finite() {
+        return Err("ProtoJSON integer must be finite".to_owned());
+    }
+    parse_protojson_str(&value.to_string())
+}
 
 impl<'de, T> serde::Deserialize<'de> for ProtoJsonNumber<T>
 where
-    T: std::str::FromStr,
+    T: ProtoJsonInteger,
     T::Err: std::fmt::Display,
 {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
         D: serde::Deserializer<'de>,
     {
-        let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
-        let wire = match value {
-            serde_json::Value::String(value) => value,
-            serde_json::Value::Number(value) => value.to_string(),
-            _ => return Err(serde::de::Error::custom("expected a ProtoJSON integer")),
-        };
-        let normalized = normalize_protojson_integer(&wire).map_err(serde::de::Error::custom)?;
-        normalized
-            .parse()
-            .map(Self)
-            .map_err(serde::de::Error::custom)
+        struct NumberVisitor<T>(std::marker::PhantomData<T>);
+
+        impl<T> serde::de::Visitor<'_> for NumberVisitor<T>
+        where
+            T: ProtoJsonInteger,
+            T::Err: std::fmt::Display,
+        {
+            type Value = ProtoJsonNumber<T>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a ProtoJSON integer")
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                T::from_i64(value)
+                    .map(ProtoJsonNumber)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                T::from_u64(value)
+                    .map(ProtoJsonNumber)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                parse_protojson_f64(value)
+                    .map(ProtoJsonNumber)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                parse_protojson_str(value)
+                    .map(ProtoJsonNumber)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(NumberVisitor(std::marker::PhantomData))
     }
 }
 
@@ -165,13 +253,6 @@ where
     }
 }
 
-#[derive(serde::Deserialize)]
-#[serde(untagged)]
-enum OpenEnumRepresentation<E> {
-    Known(E),
-    Number(ProtoJsonNumber<i32>),
-}
-
 /// Converts a generated prost enum variant back to its stored field number.
 pub(crate) trait OpenProtoEnum {
     /// Returns the protobuf numeric value of this variant.
@@ -186,13 +267,61 @@ where
     where
         D: serde::Deserializer<'de>,
     {
-        let representation =
-            <OpenEnumRepresentation<E> as serde::Deserialize>::deserialize(deserializer)?;
-        let number = match representation {
-            OpenEnumRepresentation::Known(value) => value.proto_number(),
-            OpenEnumRepresentation::Number(value) => value.0,
-        };
-        Ok(Self::new(number))
+        struct OpenEnumVisitor<E>(std::marker::PhantomData<E>);
+
+        impl<'de, E> serde::de::Visitor<'de> for OpenEnumVisitor<E>
+        where
+            E: serde::Deserialize<'de> + OpenProtoEnum,
+        {
+            type Value = OpenEnum<E>;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a protobuf enum name or integer")
+            }
+
+            fn visit_i64<Err>(self, value: i64) -> Result<Self::Value, Err>
+            where
+                Err: serde::de::Error,
+            {
+                i32::from_i64(value)
+                    .map(OpenEnum::new)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_u64<Err>(self, value: u64) -> Result<Self::Value, Err>
+            where
+                Err: serde::de::Error,
+            {
+                i32::from_u64(value)
+                    .map(OpenEnum::new)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_f64<Err>(self, value: f64) -> Result<Self::Value, Err>
+            where
+                Err: serde::de::Error,
+            {
+                parse_protojson_f64(value)
+                    .map(OpenEnum::new)
+                    .map_err(serde::de::Error::custom)
+            }
+
+            fn visit_str<Err>(self, value: &str) -> Result<Self::Value, Err>
+            where
+                Err: serde::de::Error,
+            {
+                use serde::de::IntoDeserializer as _;
+                let str_de: serde::de::value::StrDeserializer<'_, Err> = value.into_deserializer();
+                if let Ok(known) = E::deserialize(str_de) {
+                    return Ok(OpenEnum::new(known.proto_number()));
+                }
+                parse_protojson_str(value)
+                    .map(OpenEnum::new)
+                    .map_err(serde::de::Error::custom)
+            }
+        }
+
+        deserializer.deserialize_any(OpenEnumVisitor(std::marker::PhantomData))
     }
 }
 

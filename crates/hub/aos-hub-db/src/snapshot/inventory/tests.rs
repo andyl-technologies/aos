@@ -15,8 +15,16 @@ use crate::value::Value;
 
 use super::*;
 
+fn current_source() -> &'static str {
+    generation_contract_document(32).unwrap()
+}
+
+fn current_coverage() -> &'static str {
+    coverage_document(&COVERAGE).unwrap()
+}
+
 fn columns(table: &str) -> Vec<String> {
-    SOURCE
+    current_source()
         .lines()
         .filter(|line| line.starts_with(&format!("{table}\t")))
         .map(|line| line.split('\t').nth(2).unwrap().to_owned())
@@ -25,7 +33,7 @@ fn columns(table: &str) -> Vec<String> {
 
 fn row(table: &str) -> Row {
     Row::new(
-        SOURCE
+        current_source()
             .lines()
             .filter(|line| line.starts_with(&format!("{table}\t")))
             .map(|line| {
@@ -45,9 +53,10 @@ fn row(table: &str) -> Row {
 #[test]
 fn coverage_requires_every_exact_column_and_never_projects_raw_private_cells() {
     let coverage = ObjectRequirementsCoverage::current8().unwrap();
+    let current_doc = current_coverage();
     assert_eq!(coverage.tables.len(), 279);
     assert!(
-        ObjectRequirementsCoverage::from_contract(&COVERAGE.replacen(
+        ObjectRequirementsCoverage::from_contract(&current_doc.replacen(
             "audit_log\tid",
             "audit_log\tunknown",
             1
@@ -55,7 +64,7 @@ fn coverage_requires_every_exact_column_and_never_projects_raw_private_cells() {
         .is_err()
     );
     assert!(
-        ObjectRequirementsCoverage::from_contract(&COVERAGE.replacen(
+        ObjectRequirementsCoverage::from_contract(&current_doc.replacen(
             "secret_excluded",
             "value",
             1
@@ -64,7 +73,7 @@ fn coverage_requires_every_exact_column_and_never_projects_raw_private_cells() {
     );
     assert!(
         ObjectRequirementsCoverage::from_contract(
-            &COVERAGE.lines().skip(3).collect::<Vec<_>>().join("\n")
+            &current_doc.lines().skip(3).collect::<Vec<_>>().join("\n")
         )
         .is_err()
     );

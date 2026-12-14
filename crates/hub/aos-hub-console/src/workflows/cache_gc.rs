@@ -12,9 +12,11 @@ use crate::cache_models::{
     GcPolicyDraft, GcSweepGate, evaluate_gc_sweep_gate, gc_generation_status, gc_run_is_positive,
     parse_gc_policy,
 };
-use crate::components::{CopyButton, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
+use crate::components::{
+    CopyButton, HelpTooltip, InlineError, PlanReview, ReviewedPlanCard, StatusBadge,
+};
 use crate::formatting::{format_bytes, format_utc_timestamp};
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 
 use super::cache_gc_jobs::GcDeletionJobs;
@@ -237,26 +239,12 @@ fn GcPolicyEditor(
             busy.set(false);
         });
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::GetCacheGcPolicyResponse>(
-                    aos_hub_api::BINARY_CACHE_SERVICE_SET_CACHE_GC_POLICY_PATH,
-                    &reviewed.cache_plan_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::GetCacheGcPolicyResponse>(
+        client.clone(),
+        aos_hub_api::BINARY_CACHE_SERVICE_SET_CACHE_GC_POLICY_PATH,
+        PendingPlan::cache_plan_apply,
+    );
 
     view! {
         <section class="panel resource-panel">
@@ -288,8 +276,7 @@ fn GcPolicyEditor(
                         <label><span>"Tombstone retention (seconds)"</span><input type="number" min="0" required prop:value=move || tombstone_retention.get() on:input=move |event| tombstone_retention.set(event_target_value(&event))/></label>
                         <div class="form-actions"><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review GC policy"</button></div>
                     </form>
-                    {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-                    {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+                    <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
                     </details>
                 }.into_any()
             } else {
@@ -366,26 +353,12 @@ fn GcPlanner(
             busy.set(false);
         });
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::OperationResponse>(
-                    aos_hub_api::BINARY_CACHE_SERVICE_RUN_CACHE_GC_PATH,
-                    &reviewed.cache_plan_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            }
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::OperationResponse>(
+            client.clone(),
+            aos_hub_api::BINARY_CACHE_SERVICE_RUN_CACHE_GC_PATH,
+            PendingPlan::cache_plan_apply,
+        );
     let on_cancel = Callback::new(move |()| {
         pending.set(None);
         exact_plan.set(None);

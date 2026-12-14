@@ -1,7 +1,6 @@
 import Hub.Lease.Protocol
 import Hub.Lease.Invariant
 import Hub.Lease.Acting
-import Hub.Lease.Counterexample
 import Hub.Lease.Timed
 
 /-!

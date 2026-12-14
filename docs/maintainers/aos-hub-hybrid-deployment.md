@@ -20,67 +20,6 @@ admission; physical object presence alone never authorizes completion. An upload
 that does not converge within the bounded window returns a retryable error and
 cleans up its own staging objects.
 
-## Complete managed OCI metadata
-
-The Managed R2 path keeps the existing 4 MiB manifest/index input limit. The
-Worker hashes and parses the original client bytes before asking Native to
-reserve their exact identity and cleanup address. Its completion request is an
-empty closed control, not the original manifest. Runnable image configs use the
-same storage-side parser and independent readback.
-
-The guard holds the physical key while it checks pending mutations, reads the
-actual R2 incarnation with an ETag condition, verifies the original SHA-256 and
-size, and signs the parsed metadata under the separately installed direct guard
-role. Native pins that role's reviewed source, script and clock policy. Each
-canonical reply has a 4 MiB plus 64 KiB bound; generic storage-work limits remain
-unchanged. Canonical metadata never substitutes for the original byte digest.
-
-Native still requires repository-linked dependencies and exact placement
-presence. The final transaction rechecks the live credential/IAM grant,
-original reservation, current binding/writer and placement before updating the
-catalogue and tag. A late or lost reply leaves an unresolved logical outcome;
-retry the exact original with a current credential. A completed blob can be
-read back at its canonical key without repeating materialization or its quota
-charge, including after staging cleanup.
-
-This path requires current independently accepted Managed R2 configuration.
-It does not enable External S3 manifest staging, infer provider qualification
-from metadata fixtures, or change Native-only and Worker-only byte validation.
-Bounded signed closure and DSSE payload verification remain separate controls.
-
-## Recover an ambiguous physical mutation
-
-The R2 object guard persists a pending operation before visible PUT, multipart
-completion or staging/claimed DELETE, then a terminal receipt before unlocking.
-A lost response or restart between these steps leaves that object key fenced.
-Visible mutations and storage-work HEAD observations remain blocked until the
-operation is recovered. Other object keys can continue working.
-
-A stored terminal receipt permits an exact replay without provider I/O; changed
-operation payloads are rejected. Multipart completion retains the provider
-upload identity and exact parts. The current ordinary PUT and staging-cleanup
-helpers allocate fresh attempt identities: a new workflow invocation cannot
-recover an earlier attempt unless it retained that identity. Explicit-operation
-helpers support this replay, but workflow-wide identity retention and an
-authenticated repair command remain incomplete.
-
-Do not clear the pending claim based on an absent HEAD result, elapsed time,
-lease expiry, or a restarted Worker. Those observations do not establish that
-the dispatched provider operation has settled. Preserve the claim and provider
-diagnostics, establish its terminal outcome with the provider, and persist its
-matching terminal receipt before releasing the fence. Automatic provider
-settlement and an authenticated repair command remain required before this
-failure can recover without operator intervention. Terminal receipts must be
-retained while Native can replay their action identities.
-
-R2's documented Worker deletion API accepts keys without a conditional
-argument; its consistency guarantee applies after the delete promise resolves.
-See the [R2 Worker API reference](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/#bucket-method-definitions).
-The pending fence preserves safety while the provider outcome is unknown.
-External S3 and its frozen cleanup endpoint still need the same mutation
-boundary. R2 coverage requires an unchanged bucket attachment within one
-deployment identity and all visible Hybrid writes using the guarded path.
-
 ## Prepare the paired deployment
 
 1. Build `pkgs.aos-hub`, `pkgs.aos-hub-cloudflare`, and
@@ -264,19 +203,12 @@ storage. The supported operations must include `inspect_metadata_objects` for
 batched channel refresh. Verify the Worker can reach the Native TLS hostname
 and return a healthy response through the probe hostname.
 
-Run `nix-build -A checks.fleet.hub-hybrid` for the four-VM contract test. The
-client, PostgreSQL Native Hub, Miniflare/workerd Worker with R2 emulation, and
-Garage S3 service run on separate machines. Both hybrid and Worker-only comparison
-run through the pinned direct Worker runner with persistent real bindings; the
-Worker-only case includes HubDb SQLite, request shards, KV, queues and rate
-limits. The S3 fixture checks purpose-scoped
-credential validation, inventory admission, and full, ranged, and HEAD reads
-through Native authorization and Worker streaming. For the hosted environment,
-exercise the same browser, CLI, Nix cache, publication, OCI, parallel upload,
-inventory, and failure paths with representative release data. Record
-p50/p95/p99 page time to first byte, upload impact, Worker and Native request
-counts, SQL pool use, and cross-cloud bytes. The [hybrid acceptance gates](../engineering/hub/hybrid/implementation-and-validation.md)
-apply before promoting the environment.
+For the hosted environment, exercise browser, CLI, Nix cache, publication, OCI,
+parallel upload, inventory, and failure paths with representative release data.
+Record p50/p95/p99 page time to first byte, upload impact, Worker and Native
+request counts, SQL pool use, and cross-cloud bytes. See
+[hybrid state, deployment, and operations](../engineering/hub/hybrid/deployment-and-state.md)
+for the runtime contracts and validation boundaries.
 
 Native logs each storage-work terminal result with its operation, attempts,
 serialized plan bytes, validated result bytes, and Worker source-byte count.

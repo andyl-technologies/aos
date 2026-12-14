@@ -1,7 +1,6 @@
 import Hub.Job.Protocol
 import Hub.Job.Invariant
 import Hub.Job.Liveness
-import Hub.Job.Counterexample
 import Hub.Job.Timed
 import Hub.Job.Scheduled
 

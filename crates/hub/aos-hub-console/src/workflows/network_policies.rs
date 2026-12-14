@@ -8,13 +8,15 @@ use crate::mutation::spawn_workflow_task as spawn_local;
 use leptos::ev::SubmitEvent;
 use leptos::prelude::*;
 
-use crate::components::{HashValue, HelpTooltip, InlineError, ReviewedPlanCard, StatusBadge};
-use crate::mutation::{PendingPlan, idempotency_key, watch_draft};
+use crate::components::{
+    HashValue, HelpTooltip, InlineError, PlanReview, ReviewedPlanCard, StatusBadge,
+};
+use crate::mutation::{PendingPlan, PlanState, idempotency_key, watch_draft};
 use crate::transport::ApiClient;
 use aos_hub_ui::{ConsoleRoute, ConsoleScope};
 
 use super::endpoints::EndpointWorkflow;
-use super::organization_scope::organization_authorization_scope;
+use super::organization_scope::OrgScopedWorkflow;
 
 /// Renders boundary workflows and delegates unrelated pages onward.
 #[component]
@@ -46,31 +48,20 @@ fn OrganizationNetworkPolicies(
     organization: String,
     creation_only: bool,
 ) -> impl IntoView {
-    let resolve_client = client.clone();
-    let view_organization = organization.clone();
-    let scope = LocalResource::new(move || {
-        let client = resolve_client.clone();
-        let slug = organization.clone();
-        async move { organization_authorization_scope(&client, slug).await }
+    let view_client = client.clone();
+    let view_org = organization.clone();
+    let render = Callback::new(move |owner_scope_key: String| {
+        view! {
+            <NetworkPolicies
+                client=view_client.clone()
+                owner_scope_key=owner_scope_key
+                organization=view_org.clone()
+                creation_only=creation_only
+            />
+        }
+        .into_any()
     });
-
-    view! {
-        <Suspense fallback=move || view! { <p class="loading-row">"Resolving organization scope…"</p> }>
-            {move || {
-                let client = client.clone();
-                let organization = view_organization.clone();
-                Suspend::new(async move {
-                    match scope.await.as_ref() {
-                        Ok(owner_scope_key) => view! {
-        <NetworkPolicies client=client owner_scope_key=owner_scope_key.clone() organization=organization.clone() creation_only=creation_only/>
-                        }
-                        .into_any(),
-                        Err(detail) => view! { <InlineError detail=detail.clone()/> }.into_any(),
-                    }
-                })
-            }}
-        </Suspense>
-    }
+    view! { <OrgScopedWorkflow client=client organization=organization render=render/> }
 }
 
 #[component]
@@ -225,49 +216,22 @@ fn NetworkPolicyCreate(
             }
         };
         let client = plan_client.clone();
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_CREATE_NETWORK_POLICY_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_CREATE_NETWORK_POLICY_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
     let apply_return_path = return_path.clone();
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        let destination = apply_return_path.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::NetworkPolicyResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_CREATE_NETWORK_POLICY_PATH,
-                    &reviewed.network_policy_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::navigate(&destination),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_navigate::<_, aos_hub_api::NetworkPolicyResponse>(
+            client.clone(),
+            aos_hub_api::NETWORK_POLICY_SERVICE_CREATE_NETWORK_POLICY_PATH,
+            PendingPlan::network_policy_apply,
+            apply_return_path.clone(),
+        );
     view! {
         <section class="panel editor-panel">
             <div class="section-heading">
@@ -337,8 +301,7 @@ fn NetworkPolicyCreate(
                     <button class="button" type="submit" disabled=move || busy.get()>"Review creation"</button>
                 </div>
             </form>
-            {move || error.get().map(|detail| view! { <InlineError detail=detail/> })}
-            {move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}
+            <PlanReview pending=pending busy=busy error=error on_apply=on_apply/>
         </section>
     }
 }
@@ -634,48 +597,21 @@ fn BoundaryRevisionCreate(
                 "probe_location_configuration_ref".into(),
             ],
         };
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_REVISE_NETWORK_POLICY_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_REVISE_NETWORK_POLICY_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::NetworkPolicyRevisionResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_REVISE_NETWORK_POLICY_PATH,
-                    &reviewed.network_policy_revision_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <section class="subworkflow"><h4>"Stage new revision"</h4><form class="stacked-form" on:submit=on_plan><label class="inline-check"><input type="checkbox" prop:checked=move || protected.get() on:change=move |event| protected.set(event_target_checked(&event))/><span>"Require protected transport"</span></label><label><span>"Trusted ingress"</span><select prop:value=move || trusted.get() on:change=move |event| trusted.set(event_target_value(&event))><option value="none">"None"</option><option value="mtls">"mTLS"</option><option value="signed-assertion">"Signed assertion"</option></select></label>{move || match trusted.get().as_str() { "mtls" => view! { <label><span>"CA secret reference"</span><input required prop:value=move || ca_ref.get() on:input=move |event| ca_ref.set(event_target_value(&event))/></label><label><span>"Allowed client SANs"</span><textarea rows="3" prop:value=move || sans.get() on:input=move |event| sans.set(event_target_value(&event))></textarea></label> }.into_any(), "signed-assertion" => view! { <label><span>"Issuer"</span><input required prop:value=move || issuer.get() on:input=move |event| issuer.set(event_target_value(&event))/></label><label><span>"Audience"</span><input required prop:value=move || audience.get() on:input=move |event| audience.set(event_target_value(&event))/></label><label><span>"Verification-key secret reference"</span><input required prop:value=move || verification_ref.get() on:input=move |event| verification_ref.set(event_target_value(&event))/></label> }.into_any(), _ => ().into_any() }}<label><span>"Source CIDRs (one per line)"</span><textarea rows="4" prop:value=move || cidrs.get() on:input=move |event| cidrs.set(event_target_value(&event))></textarea></label><label><span>"Probe-location configuration reference"</span><input prop:value=move || probe_ref.get() on:input=move |event| probe_ref.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review revision"</button></form>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::NetworkPolicyRevisionResponse>(
+        client.clone(),
+        aos_hub_api::NETWORK_POLICY_SERVICE_REVISE_NETWORK_POLICY_PATH,
+        PendingPlan::network_policy_revision_apply,
+    );
+    view! { <section class="subworkflow"><h4>"Stage new revision"</h4><form class="stacked-form" on:submit=on_plan><label class="inline-check"><input type="checkbox" prop:checked=move || protected.get() on:change=move |event| protected.set(event_target_checked(&event))/><span>"Require protected transport"</span></label><label><span>"Trusted ingress"</span><select prop:value=move || trusted.get() on:change=move |event| trusted.set(event_target_value(&event))><option value="none">"None"</option><option value="mtls">"mTLS"</option><option value="signed-assertion">"Signed assertion"</option></select></label>{move || match trusted.get().as_str() { "mtls" => view! { <label><span>"CA secret reference"</span><input required prop:value=move || ca_ref.get() on:input=move |event| ca_ref.set(event_target_value(&event))/></label><label><span>"Allowed client SANs"</span><textarea rows="3" prop:value=move || sans.get() on:input=move |event| sans.set(event_target_value(&event))></textarea></label> }.into_any(), "signed-assertion" => view! { <label><span>"Issuer"</span><input required prop:value=move || issuer.get() on:input=move |event| issuer.set(event_target_value(&event))/></label><label><span>"Audience"</span><input required prop:value=move || audience.get() on:input=move |event| audience.set(event_target_value(&event))/></label><label><span>"Verification-key secret reference"</span><input required prop:value=move || verification_ref.get() on:input=move |event| verification_ref.set(event_target_value(&event))/></label> }.into_any(), _ => ().into_any() }}<label><span>"Source CIDRs (one per line)"</span><textarea rows="4" prop:value=move || cidrs.get() on:input=move |event| cidrs.set(event_target_value(&event))></textarea></label><label><span>"Probe-location configuration reference"</span><input prop:value=move || probe_ref.get() on:input=move |event| probe_ref.set(event_target_value(&event))/></label><button class="secondary-button" type="submit" disabled=move || busy.get()>"Review revision"</button></form><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 #[component]
@@ -709,47 +645,20 @@ fn BoundaryGrants(
             &scope.get_untracked(),
             idempotency_key.clone(),
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_GRANT_NETWORK_POLICY_SCOPE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_GRANT_NETWORK_POLICY_SCOPE_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_GRANT_NETWORK_POLICY_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        client.clone(),
+        aos_hub_api::NETWORK_POLICY_SERVICE_GRANT_NETWORK_POLICY_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+    );
     view! {
         <section class="subworkflow">
             <h4>"Consumer scopes"</h4>
@@ -815,47 +724,20 @@ fn BoundaryGrantRow(
             idempotency_key.clone(),
             built_resolutions,
         );
-        let planned_epoch = draft_epoch.get_untracked();
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_REVOKE_NETWORK_POLICY_SCOPE_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            if draft_epoch.get_untracked() == planned_epoch {
-                match result {
-                    Ok(reviewed) => pending.set(Some(reviewed)),
-                    Err(detail) => error.set(Some(detail)),
-                };
-            }
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_REVOKE_NETWORK_POLICY_SCOPE_PATH,
+            request,
+            idempotency_key,
+            Some(draft_epoch),
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::ConsumerScopeGrantResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_REVOKE_NETWORK_POLICY_SCOPE_PATH,
-                    &reviewed.consumer_grant_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::ConsumerScopeGrantResponse>(
+        client.clone(),
+        aos_hub_api::NETWORK_POLICY_SERVICE_REVOKE_NETWORK_POLICY_SCOPE_PATH,
+        PendingPlan::consumer_grant_apply,
+    );
     let live_pin_impacts = grant.live_pin_impacts;
     let has_live_pins = !live_pin_impacts.is_empty();
     view! {
@@ -1193,45 +1075,21 @@ fn BoundaryDelete(client: ApiClient, boundary: aos_hub_api::NetworkPolicy) -> im
             expected_resource_version: Some(version.clone()),
             idempotency_key: idempotency_key.clone(),
         };
-        busy.set(true);
-        error.set(None);
-        spawn_local(async move {
-            let result = client
-                .call::<_, aos_hub_api::TopologyPlanResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_DELETE_NETWORK_POLICY_PATH,
-                    &request,
-                )
-                .await
-                .map_err(|failure| failure.to_string())
-                .and_then(|response| PendingPlan::from_response(response, idempotency_key));
-            match result {
-                Ok(reviewed) => pending.set(Some(reviewed)),
-                Err(detail) => error.set(Some(detail)),
-            };
-            busy.set(false);
-        });
+        PlanState::from_signals(pending, error, busy).begin(
+            client,
+            aos_hub_api::NETWORK_POLICY_SERVICE_PLAN_DELETE_NETWORK_POLICY_PATH,
+            request,
+            idempotency_key,
+            None,
+        );
     };
-    let on_apply = Callback::new(move |()| {
-        let Some(reviewed) = pending.get_untracked() else {
-            return;
-        };
-        let client = client.clone();
-        busy.set(true);
-        spawn_local(async move {
-            match client
-                .call::<_, aos_hub_api::DeleteTopologyResourceResponse>(
-                    aos_hub_api::NETWORK_POLICY_SERVICE_DELETE_NETWORK_POLICY_PATH,
-                    &reviewed.delete_apply(),
-                )
-                .await
-            {
-                Ok(_) => crate::app::refresh(),
-                Err(failure) => error.set(Some(failure.to_string())),
-            };
-            busy.set(false);
-        });
-    });
-    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete network policy"</h4><p>"Public identity is permanent; other network policies remain blocked by endpoints, grants, routes, or live pins."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button>{move || error.get().map(|detail| view! { <InlineError detail=detail/> })}{move || pending.get().map(|reviewed| view! { <ReviewedPlanCard plan=reviewed.plan applying=busy.get() on_apply=on_apply on_cancel=Callback::new(move |()| pending.set(None))/> })}</section> }
+    let on_apply = PlanState::from_signals(pending, error, busy)
+        .apply_with::<_, aos_hub_api::DeleteTopologyResourceResponse>(
+        client.clone(),
+        aos_hub_api::NETWORK_POLICY_SERVICE_DELETE_NETWORK_POLICY_PATH,
+        PendingPlan::delete_apply,
+    );
+    view! { <section class="subworkflow danger-subworkflow"><h4>"Delete network policy"</h4><p>"Public identity is permanent; other network policies remain blocked by endpoints, grants, routes, or live pins."</p><button class="danger-button" type="button" disabled=move || busy.get() on:click=on_plan>"Delete"</button><PlanReview pending=pending busy=busy error=error on_apply=on_apply/></section> }
 }
 
 fn default_boundary_revision() -> aos_hub_api::NetworkPolicyRevisionSpec {

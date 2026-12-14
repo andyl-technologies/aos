@@ -562,24 +562,51 @@ pub fn join_route_segments(base: &str, prefix: &str) -> Result<String> {
     normalize_base_path(&format!("{base}/{prefix}"))
 }
 
+row_decoder!(fn row_to_gateway -> GatewayRecord {
+    id, owner_scope_key, enabled, desired_generation, observed_generation,
+    reconciliation_state, reconciliation_error, resource_version, created_at, updated_at,
+});
+
+row_decoder!(fn row_to_consumer_scope_grant_pin -> ConsumerScopeGrantPinRecord {
+    pin_id, target_kind, target_stable_id, target_generation_key,
+    target_configuration_digest, target_resource_version,
+});
+
+row_decoder!(fn row_to_storage_credential_revision -> StorageCredentialRevisionRecord {
+    binding_id, purpose, generation, secret_version_ref, validation_state, validated_at,
+    validation_error, credential_fingerprint, created_at,
+});
+
+row_decoder!(fn row_to_registry_cache_stack_entry -> RegistryCacheStackEntryRecord {
+    registry_id, stack_path, committed_url, resolved_priority, mirror_group_id, cache_id,
+    route_id, route_configuration_generation, route_configuration_digest, indexed_commit,
+});
+
+row_decoder!(fn row_to_route_reconciliation_target -> RouteReconciliationTarget {
+    id, configuration_generation, configuration_digest, endpoint_id, endpoint_generation,
+    canonical_url, mode, access_policy_digest, access_policy_kind, external_provider_kind,
+    external_provider_resource_id, external_provider_revision, publication_manifest_id,
+});
+
+row_decoder!(fn row_to_ready_route_advertisement_identity -> ReadyRouteAdvertisementIdentity {
+    route_id, configuration_generation, configuration_digest, canonical_url,
+});
+
 /// Decodes the shared route inventory projection for one resolved surface.
 ///
 /// # Errors
+///
 /// Returns an error when a projected column has an unexpected representation.
 pub(crate) fn route_list_record(row: &Row, surface: SurfaceTarget) -> Result<RouteRecord> {
-    Ok(RouteRecord {
-        id: row.get(0)?,
-        configuration_generation: row.get(1)?,
-        configuration_digest: row.get(2)?,
-        endpoint_id: row.get(3)?,
-        endpoint_generation: row.get(4)?,
-        base_path: row.get(5)?,
-        surface,
-        mode: row.get(8)?,
-        enabled: row.get(9)?,
-        resource_version: row.get(10)?,
-        created_at: row.get(11)?,
-        updated_at: row.get(12)?,
+    from_row!(row, r => RouteRecord {
+        id, configuration_generation, configuration_digest, endpoint_id,
+        endpoint_generation, base_path,
+        surface = {
+            let _registry_id: Option<i64> = r.next()?;
+            let _cache_id: Option<i64> = r.next()?;
+            surface
+        },
+        mode, enabled, resource_version, created_at, updated_at,
     })
 }
 
@@ -767,19 +794,12 @@ impl Database {
             .await?
             .iter()
             .map(|row| {
-                Ok(ConsumerScopeGrantRecord {
-                    resource_kind: resource.kind().to_owned(),
-                    resource_stable_id: resource.stable_id(),
-                    resource_generation: resource.generation(),
-                    consumer_scope_key: row.get(0)?,
-                    grant_generation: row.get(1)?,
-                    grant_kind: row.get(2)?,
-                    state: row.get(3)?,
-                    granted_by: row.get(4)?,
-                    granted_at: row.get(5)?,
-                    revoked_by: row.get(6)?,
-                    revoked_at: row.get(7)?,
-                    resource_version: row.get(8)?,
+                from_row!(row => ConsumerScopeGrantRecord {
+                    resource_kind = resource.kind().to_owned(),
+                    resource_stable_id = resource.stable_id(),
+                    resource_generation = resource.generation(),
+                    consumer_scope_key, grant_generation, grant_kind, state, granted_by,
+                    granted_at, revoked_by, revoked_at, resource_version,
                 })
             })
             .collect()
@@ -867,14 +887,7 @@ impl Database {
                 )
                 .await?
             {
-                records.push(ConsumerScopeGrantPinRecord {
-                    pin_id: row.get(0)?,
-                    target_kind: row.get(1)?,
-                    target_stable_id: row.get(2)?,
-                    target_generation_key: row.get(3)?,
-                    target_configuration_digest: row.get(4)?,
-                    target_resource_version: row.get(5)?,
-                });
+                records.push(row_to_consumer_scope_grant_pin(&row)?);
             }
             records.sort_by(|left, right| left.pin_id.cmp(&right.pin_id));
             return Ok(records);
@@ -927,16 +940,7 @@ impl Database {
             .query(sql, &params)
             .await?
             .iter()
-            .map(|row| {
-                Ok(ConsumerScopeGrantPinRecord {
-                    pin_id: row.get(0)?,
-                    target_kind: row.get(1)?,
-                    target_stable_id: row.get(2)?,
-                    target_generation_key: row.get(3)?,
-                    target_configuration_digest: row.get(4)?,
-                    target_resource_version: row.get(5)?,
-                })
-            })
+            .map(row_to_consumer_scope_grant_pin)
             .collect()
     }
 
@@ -1365,19 +1369,7 @@ impl Database {
             )
             .await?
             .as_ref()
-            .map(|row| {
-                Ok(StorageCredentialRevisionRecord {
-                    binding_id: row.get(0)?,
-                    purpose: row.get(1)?,
-                    generation: row.get(2)?,
-                    secret_version_ref: row.get(3)?,
-                    validation_state: row.get(4)?,
-                    validated_at: row.get(5)?,
-                    validation_error: row.get(6)?,
-                    credential_fingerprint: row.get(7)?,
-                    created_at: row.get(8)?,
-                })
-            })
+            .map(row_to_storage_credential_revision)
             .transpose()
     }
 
@@ -2174,20 +2166,7 @@ impl Database {
             )
             .await?
             .as_ref()
-            .map(|row| {
-                Ok(GatewayRecord {
-                    id: row.get(0)?,
-                    owner_scope_key: row.get(1)?,
-                    enabled: row.get(2)?,
-                    desired_generation: row.get(3)?,
-                    observed_generation: row.get(4)?,
-                    reconciliation_state: row.get(5)?,
-                    reconciliation_error: row.get(6)?,
-                    resource_version: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            })
+            .map(row_to_gateway)
             .transpose()
     }
 
@@ -2220,22 +2199,7 @@ impl Database {
                 )
                 .await?
         };
-        rows.iter()
-            .map(|row| {
-                Ok(GatewayRecord {
-                    id: row.get(0)?,
-                    owner_scope_key: row.get(1)?,
-                    enabled: row.get(2)?,
-                    desired_generation: row.get(3)?,
-                    observed_generation: row.get(4)?,
-                    reconciliation_state: row.get(5)?,
-                    reconciliation_error: row.get(6)?,
-                    resource_version: row.get(7)?,
-                    created_at: row.get(8)?,
-                    updated_at: row.get(9)?,
-                })
-            })
-            .collect()
+        rows.iter().map(row_to_gateway).collect()
     }
 
     /// Enables or disables a gateway under optimistic concurrency.
@@ -5157,20 +5121,7 @@ impl Database {
             )
             .await?
             .iter()
-            .map(|row| {
-                Ok(RegistryCacheStackEntryRecord {
-                    registry_id: row.get(0)?,
-                    stack_path: row.get(1)?,
-                    committed_url: row.get(2)?,
-                    resolved_priority: row.get(3)?,
-                    mirror_group_id: row.get(4)?,
-                    cache_id: row.get(5)?,
-                    route_id: row.get(6)?,
-                    route_configuration_generation: row.get(7)?,
-                    route_configuration_digest: row.get(8)?,
-                    indexed_commit: row.get(9)?,
-                })
-            })
+            .map(row_to_registry_cache_stack_entry)
             .collect()
     }
 
@@ -5194,20 +5145,7 @@ impl Database {
             )
             .await?
             .iter()
-            .map(|row| {
-                Ok(RegistryCacheStackEntryRecord {
-                    registry_id: row.get(0)?,
-                    stack_path: row.get(1)?,
-                    committed_url: row.get(2)?,
-                    resolved_priority: row.get(3)?,
-                    mirror_group_id: row.get(4)?,
-                    cache_id: row.get(5)?,
-                    route_id: row.get(6)?,
-                    route_configuration_generation: row.get(7)?,
-                    route_configuration_digest: row.get(8)?,
-                    indexed_commit: row.get(9)?,
-                })
-            })
+            .map(row_to_registry_cache_stack_entry)
             .collect()
     }
 
@@ -5372,14 +5310,8 @@ impl Database {
                 &vals![surface_id, audience],
             )
             .await?
-            .map(|row| {
-                Ok(ReadyRouteAdvertisementIdentity {
-                    route_id: row.get(0)?,
-                    configuration_generation: row.get(1)?,
-                    configuration_digest: row.get(2)?,
-                    canonical_url: row.get(3)?,
-                })
-            })
+            .as_ref()
+            .map(row_to_ready_route_advertisement_identity)
             .transpose()
     }
 
@@ -5412,23 +5344,8 @@ impl Database {
                 &vals![route_id],
             )
             .await?
-            .map(|row| {
-                Ok(RouteReconciliationTarget {
-                    id: row.get(0)?,
-                    configuration_generation: row.get(1)?,
-                    configuration_digest: row.get(2)?,
-                    endpoint_id: row.get(3)?,
-                    endpoint_generation: row.get(4)?,
-                    canonical_url: row.get(5)?,
-                    mode: row.get(6)?,
-                    access_policy_digest: row.get(7)?,
-                    access_policy_kind: row.get(8)?,
-                    external_provider_kind: row.get(9)?,
-                    external_provider_resource_id: row.get(10)?,
-                    external_provider_revision: row.get(11)?,
-                    publication_manifest_id: row.get(12)?,
-                })
-            })
+            .as_ref()
+            .map(row_to_route_reconciliation_target)
             .transpose()
     }
 
