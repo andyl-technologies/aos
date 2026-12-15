@@ -5,6 +5,8 @@
 //! (`GetActionResult`, `UpdateActionResult`), and `google.bytestream.ByteStream`
 //! (`Read`, `Write`, `QueryWriteStatus`) over standard 5-byte gRPC framing.
 
+use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::io::Read as _;
 
 use axum::body::Body;
@@ -12,19 +14,20 @@ use axum::http::{HeaderMap, HeaderName, Method, Response, StatusCode};
 use prost::Message as _;
 use serde_json::json;
 use terrane_authz::Verb;
+use terrane_core::ident::blake3_hash;
 use terrane_format::domain::Domain;
 use terrane_surfaces::reapi::{
-    self, BlobDigest, Capabilities, CatalogState as ReapiCatalogState, Compressor, DigestAlg,
-    extract_action_result_outputs, extract_action_result_outputs_bytes,
+    self, ActionOutputs, BlobDigest, Capabilities, CatalogState as ReapiCatalogState, Compressor,
+    DEFAULT_MAX_TREE_DEPTH, DigestAlg, extract_action_result_outputs,
 };
 use terrane_surfaces::reapi_proto::{
-    BatchReadBlobsRequest, BatchReadBlobsResponse, BatchReadBlobsResponseEntry,
+    ActionResult, BatchReadBlobsRequest, BatchReadBlobsResponse, BatchReadBlobsResponseEntry,
     BatchUpdateBlobsRequest, BatchUpdateBlobsResponse, BatchUpdateBlobsResponseEntry,
     COMPRESSOR_IDENTITY, COMPRESSOR_ZSTD, FindMissingBlobsRequest, FindMissingBlobsResponse,
     GRPC_FAILED_PRECONDITION, GRPC_INTERNAL, GRPC_INVALID_ARGUMENT, GRPC_NOT_FOUND, GRPC_OK,
     GRPC_PERMISSION_DENIED, GRPC_UNAUTHENTICATED, GRPC_UNIMPLEMENTED, GetActionResultRequest,
     GetCapabilitiesRequest, ProtoDigest, ProtoStatus, QueryWriteStatusRequest,
-    QueryWriteStatusResponse, ReadRequest, ReadResponse, ServerCapabilities,
+    QueryWriteStatusResponse, ReadRequest, ReadResponse, ServerCapabilities, Tree,
     UpdateActionResultRequest, WriteRequest, WriteResponse, digest_alg_from_proto,
 };
 
@@ -46,6 +49,31 @@ const MAX_BATCH_READ_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Standard gRPC `RESOURCE_EXHAUSTED` status code.
 const GRPC_RESOURCE_EXHAUSTED: i32 = 8;
+
+/// Mutable outputs captured while dispatching one REAPI v2 gRPC request so
+/// [`SurfaceRegistry::try_handle_detailed_with_reapi_loader`] can compute
+/// exact per-domain WAL deltas and roll back cleanly on persistence failure.
+pub(super) struct ReapiDispatchOut {
+    pub(super) writer: Option<SurfaceWriter>,
+    pub(super) restored_upload: Option<(String, ReapiUploadSession)>,
+    pub(super) resolved_domain: Domain,
+    pub(super) prev_state: Option<ReapiCatalogState>,
+    pub(super) domain_key: Option<String>,
+    pub(super) domain_existed: bool,
+}
+
+impl ReapiDispatchOut {
+    pub(super) const fn new(default_domain: Domain) -> Self {
+        Self {
+            writer: None,
+            restored_upload: None,
+            resolved_domain: default_domain,
+            prev_state: None,
+            domain_key: None,
+            domain_existed: false,
+        }
+    }
+}
 
 /// Resolved REAPI v2 instance target mapping an `instance_name` to its backing
 /// domain-state key and authorizing disclosure [`Domain`].
@@ -144,12 +172,43 @@ impl SurfaceRegistry {
         status_response(StatusCode::OK, "application/json", bytes)
     }
 
+    /// Inspects a REAPI v2 or Google ByteStream gRPC POST request body without
+    /// mutating state and returns its resolved `(domain_key, target_domain)`,
+    /// if parseable.
+    ///
+    /// Used by the HTTP layer to compute domain-specific recall sets and ensure
+    /// any evicted packs for that domain are cached before acquiring a write
+    /// lock on gateway state.
+    #[must_use]
+    pub(crate) fn peek_reapi_target_domain(
+        &self,
+        raw_path: &str,
+        body: &[u8],
+    ) -> Option<(Option<String>, Domain)> {
+        match self.parse_reapi_call(raw_path, body) {
+            Ok((_, resolved)) => Some((resolved.domain_key, resolved.target_domain)),
+            Err(failure) => failure.resolved_domain.map(|domain| {
+                let domain_key = if domain == self.reapi_policy.domain {
+                    None
+                } else {
+                    domain.render().ok()
+                };
+                (domain_key, domain)
+            }),
+        }
+    }
+
     /// Handles one REAPI v2 or Google ByteStream gRPC POST request.
     ///
     /// Parses and resolves the target REAPI instance (`""`, `"public"`, or
     /// `"private/<name>"`) BEFORE checking authorization so every RPC is
     /// authorized against its resolved target [`Domain`] and private
     /// `Cache-Control` headers are applied whenever that target is private.
+    ///
+    /// After authorization succeeds, invokes `reapi_loader` lazily when the
+    /// resolved non-default domain is not yet cached in
+    /// [`Self::reapi_domain_states`], then snapshots pre-mutation state for
+    /// mutating verbs.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn handle_reapi_grpc(
         &mut self,
@@ -159,9 +218,8 @@ impl SurfaceRegistry {
         headers: &HeaderMap,
         body: &[u8],
         auth: &mut SurfaceAuthContext<'_>,
-        writer_out: &mut Option<SurfaceWriter>,
-        restored_upload_out: &mut Option<(String, ReapiUploadSession)>,
-        resolved_domain_out: &mut Domain,
+        reapi_loader: &mut dyn FnMut(&Domain, &str) -> Option<ReapiCatalogState>,
+        out: &mut ReapiDispatchOut,
     ) -> Response<Body> {
         self.prune_expired(auth.now);
 
@@ -174,7 +232,7 @@ impl SurfaceRegistry {
 
         if *method != Method::POST {
             let policy = self.effective_reapi_policy(&self.reapi_policy.domain);
-            *resolved_domain_out = policy.domain.clone();
+            out.resolved_domain = policy.domain.clone();
             if let Some(resp) = self.authorize_reapi_call(
                 &policy,
                 required_verb,
@@ -183,7 +241,7 @@ impl SurfaceRegistry {
                 headers,
                 body,
                 auth,
-                writer_out,
+                &mut out.writer,
             ) {
                 return resp;
             }
@@ -200,7 +258,7 @@ impl SurfaceRegistry {
                 let target_domain = failure
                     .resolved_domain
                     .unwrap_or_else(|| self.reapi_policy.domain.clone());
-                *resolved_domain_out = target_domain.clone();
+                out.resolved_domain = target_domain.clone();
                 let policy = self.effective_reapi_policy(&target_domain);
                 if let Some(resp) = self.authorize_reapi_call(
                     &policy,
@@ -210,7 +268,7 @@ impl SurfaceRegistry {
                     headers,
                     body,
                     auth,
-                    writer_out,
+                    &mut out.writer,
                 ) {
                     return resp;
                 }
@@ -218,7 +276,7 @@ impl SurfaceRegistry {
             }
         };
 
-        *resolved_domain_out = resolved.target_domain.clone();
+        out.resolved_domain = resolved.target_domain.clone();
         let effective_policy = self.effective_reapi_policy(&resolved.target_domain);
         if let Some(resp) = self.authorize_reapi_call(
             &effective_policy,
@@ -228,9 +286,38 @@ impl SurfaceRegistry {
             headers,
             body,
             auth,
-            writer_out,
+            &mut out.writer,
         ) {
             return resp;
+        }
+
+        // Lazily hydrate non-default REAPI domains only after authorization
+        // succeeds, and only insert when the backing store actually holds
+        // persisted REAPI state for that domain (preserving H8 DoS protection).
+        if let Some(ref key) = resolved.domain_key
+            && !self.reapi_domain_states.contains_key(key)
+            && let Some(hydrated) = reapi_loader(&resolved.target_domain, key)
+        {
+            self.reapi_domain_states.insert(key.clone(), hydrated);
+        }
+
+        if required_verb == Verb::Commit {
+            out.domain_key = resolved.domain_key.clone();
+            match resolved.domain_key.as_deref() {
+                None => {
+                    out.domain_existed = true;
+                    out.prev_state = Some(self.reapi_state.clone());
+                }
+                Some(key) => {
+                    if let Some(existing) = self.reapi_domain_states.get(key) {
+                        out.domain_existed = true;
+                        out.prev_state = Some(existing.clone());
+                    } else {
+                        out.domain_existed = false;
+                        out.prev_state = Some(ReapiCatalogState::default());
+                    }
+                }
+            }
         }
 
         match parsed_call {
@@ -263,7 +350,7 @@ impl SurfaceRegistry {
                 zstd_compressed,
                 &resolved,
                 auth.now,
-                restored_upload_out,
+                &mut out.restored_upload,
             ),
             ParsedReapiCall::ByteStreamQueryWriteStatus { req, digest } => {
                 self.handle_bytestream_query_write_status(req, digest, &resolved)
@@ -557,16 +644,26 @@ impl SurfaceRegistry {
             });
         }
         if instance_name == "public" {
+            let domain_key = if self.reapi_policy.domain == Domain::Public {
+                None
+            } else {
+                Some("public".to_owned())
+            };
             return Some(ResolvedReapiInstance {
-                domain_key: Some("public".to_owned()),
+                domain_key,
                 target_domain: Domain::Public,
             });
         }
         if let Some(priv_name) = instance_name.strip_prefix("private/")
             && let Ok(domain) = Domain::private_from_str(priv_name)
         {
+            let domain_key = if self.reapi_policy.domain == domain {
+                None
+            } else {
+                Some(instance_name.to_owned())
+            };
             return Some(ResolvedReapiInstance {
-                domain_key: Some(instance_name.to_owned()),
+                domain_key,
                 target_domain: domain,
             });
         }
@@ -843,7 +940,16 @@ impl SurfaceRegistry {
         };
         let store = state.to_store();
         let raw = state.get_action_result_exact(
-            &|raw_ar| extract_action_result_outputs_bytes(alg, raw_ar, &store),
+            &|raw_ar| {
+                let seen_dirs = RefCell::new(BTreeSet::new());
+                reapi::transitive_outputs_checked(
+                    &store,
+                    &|raw| extract_action_outputs_for_transitive_check(alg, raw, &store),
+                    &|raw_dir| parse_directory_dedup(alg, raw_dir, &seen_dirs),
+                    DEFAULT_MAX_TREE_DEPTH,
+                    raw_ar,
+                )
+            },
             &action,
         );
         match raw {
@@ -904,22 +1010,22 @@ impl SurfaceRegistry {
                     &empty_state
                 }
             };
+            let seen_dirs = RefCell::new(BTreeSet::new());
             match reapi::update_action_result_checked(
                 state,
-                &|raw_ar| {
-                    extract_action_result_outputs_bytes(alg, raw_ar, &store).map(|direct_blobs| {
-                        terrane_surfaces::reapi::ActionOutputs {
-                            direct_blobs,
-                            output_trees: Vec::new(),
-                        }
-                    })
-                },
-                &|_| None,
-                0,
+                &|raw_ar| extract_action_outputs_for_transitive_check(alg, raw_ar, &store),
+                &|raw_dir| parse_directory_dedup(alg, raw_dir, &seen_dirs),
+                DEFAULT_MAX_TREE_DEPTH,
                 &action,
                 &encoded_ar,
             ) {
                 Ok(next) => next,
+                Err(reapi::ReapiError::NotFound) => {
+                    return grpc_error(
+                        GRPC_FAILED_PRECONDITION,
+                        "action result references missing or incomplete transitive CAS output directory/blob",
+                    );
+                }
                 Err(err) => return grpc_from_reapi_err(err),
             }
         };
@@ -1119,6 +1225,74 @@ impl SurfaceRegistry {
     }
 }
 
+/// Extracts direct output blob digests and output directory roots from raw
+/// `ActionResult` protobuf bytes for fail-closed transitive CAS checking via
+/// [`reapi::update_action_result_checked`] and [`reapi::transitive_outputs_checked`].
+fn extract_action_outputs_for_transitive_check(
+    alg: DigestAlg,
+    raw_ar: &[u8],
+    store: &reapi::Store,
+) -> Option<ActionOutputs> {
+    let result = ActionResult::decode(raw_ar).ok()?;
+    let mut direct_blobs = Vec::new();
+    let mut output_trees = Vec::new();
+
+    for file in &result.output_files {
+        if let Some(d) = &file.digest {
+            direct_blobs.push(d.clone().into_blob(alg)?);
+        }
+    }
+    if let Some(d) = &result.stdout_digest {
+        direct_blobs.push(d.clone().into_blob(alg)?);
+    }
+    if let Some(d) = &result.stderr_digest {
+        direct_blobs.push(d.clone().into_blob(alg)?);
+    }
+
+    for out_dir in &result.output_directories {
+        if let Some(td) = &out_dir.tree_digest {
+            let tree_blob = td.clone().into_blob(alg)?;
+            direct_blobs.push(tree_blob.clone());
+            if let Some(raw_tree) = reapi::read_blob(store, &tree_blob) {
+                let parsed_tree = Tree::decode(raw_tree.as_slice()).ok()?;
+                for dir in parsed_tree.root.iter().chain(parsed_tree.children.iter()) {
+                    for file in &dir.files {
+                        let d = file.digest.as_ref()?;
+                        direct_blobs.push(d.clone().into_blob(alg)?);
+                    }
+                    for sub in &dir.directories {
+                        let d = sub.digest.as_ref()?;
+                        output_trees.push(d.clone().into_blob(alg)?);
+                    }
+                }
+            }
+        }
+        if let Some(rd) = &out_dir.root_directory_digest {
+            output_trees.push(rd.clone().into_blob(alg)?);
+        }
+    }
+
+    Some(ActionOutputs {
+        direct_blobs,
+        output_trees,
+    })
+}
+
+/// Parses a CAS `Directory` protobuf blob into `(file_digests, subdir_digests)`
+/// while tracking already-expanded directories so diamond DAGs expand in linear
+/// time without weakening transitive blob existence checks.
+fn parse_directory_dedup(
+    alg: DigestAlg,
+    raw_dir: &[u8],
+    seen_dirs: &RefCell<BTreeSet<[u8; 32]>>,
+) -> Option<(Vec<BlobDigest>, Vec<BlobDigest>)> {
+    let dir_hash = blake3_hash(raw_dir);
+    if !seen_dirs.borrow_mut().insert(dir_hash) {
+        return Some((Vec::new(), Vec::new()));
+    }
+    reapi::parse_directory_proto(alg, raw_dir)
+}
+
 /// Encodes one protobuf message in standard 5-byte gRPC length-prefixed framing.
 #[must_use]
 pub fn encode_grpc_frame<M: prost::Message>(msg: &M) -> Vec<u8> {
@@ -1315,11 +1489,12 @@ mod tests {
     use terrane_core::ident::{hex_encode, sha256_hash};
     use terrane_surfaces::reapi::digest_of;
     use terrane_surfaces::reapi_proto::{
-        ActionResult, DIGEST_FUNCTION_SHA256, Directory, FileNode, OutputDirectory, OutputFile,
-        Tree,
+        ActionResult, DIGEST_FUNCTION_SHA256, Directory, DirectoryNode, FileNode, OutputDirectory,
+        OutputFile, Tree,
     };
 
     use super::*;
+    use crate::surfaces::SurfaceRollback;
 
     fn grpc_status_of(resp: &Response<Body>) -> Option<&str> {
         resp.headers().get("grpc-status")?.to_str().ok()
@@ -1701,5 +1876,302 @@ mod tests {
             &resolved,
         );
         assert_eq!(grpc_status_of(&resp), Some("0"));
+    }
+
+    #[test]
+    fn update_action_result_transitively_expands_nested_output_directories() {
+        let mut reg = SurfaceRegistry::new();
+        let resolved = ResolvedReapiInstance {
+            domain_key: None,
+            target_domain: Domain::Public,
+        };
+
+        // Build a 3-level nested directory tree:
+        //   root_dir -> sub_dir -> leaf_dir -> leaf.txt
+        let leaf_file_bytes = b"deeply-nested-leaf-payload".to_vec();
+        let leaf_file_d = digest_of(DigestAlg::Sha256, &leaf_file_bytes);
+
+        let leaf_dir_bytes = Directory {
+            files: vec![FileNode {
+                name: "leaf.txt".to_owned(),
+                digest: Some(ProtoDigest::from_blob(&leaf_file_d)),
+                is_executable: false,
+            }],
+            directories: Vec::new(),
+            symlinks: Vec::new(),
+        }
+        .encode_to_vec();
+        let leaf_dir_d = digest_of(DigestAlg::Sha256, &leaf_dir_bytes);
+
+        let sub_dir_bytes = Directory {
+            files: Vec::new(),
+            directories: vec![DirectoryNode {
+                name: "leaf".to_owned(),
+                digest: Some(ProtoDigest::from_blob(&leaf_dir_d)),
+            }],
+            symlinks: Vec::new(),
+        }
+        .encode_to_vec();
+        let sub_dir_d = digest_of(DigestAlg::Sha256, &sub_dir_bytes);
+
+        // Include a diamond edge (two sibling names referencing `sub_dir_d`) to
+        // verify DAG deduplication succeeds without exponential traversal.
+        let root_dir_bytes = Directory {
+            files: Vec::new(),
+            directories: vec![
+                DirectoryNode {
+                    name: "sub_a".to_owned(),
+                    digest: Some(ProtoDigest::from_blob(&sub_dir_d)),
+                },
+                DirectoryNode {
+                    name: "sub_b".to_owned(),
+                    digest: Some(ProtoDigest::from_blob(&sub_dir_d)),
+                },
+            ],
+            symlinks: Vec::new(),
+        }
+        .encode_to_vec();
+        let root_dir_d = digest_of(DigestAlg::Sha256, &root_dir_bytes);
+
+        let action_d = ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b"action-nested-dir"));
+        let ar = ActionResult {
+            output_files: Vec::new(),
+            output_directories: vec![OutputDirectory {
+                path: "nested_out".to_owned(),
+                tree_digest: None,
+                is_topologically_sorted: false,
+                root_directory_digest: Some(ProtoDigest::from_blob(&root_dir_d)),
+            }],
+            exit_code: 0,
+            stdout_raw: Vec::new(),
+            stdout_digest: None,
+            stderr_raw: Vec::new(),
+            stderr_digest: None,
+        };
+
+        // Upload root_dir only -> missing sub_dir -> FAILED_PRECONDITION (9).
+        let Ok(next) = reapi::write_blob(&reg.reapi_state, &root_dir_d, &root_dir_bytes) else {
+            panic!("write root_dir");
+        };
+        reg.reapi_state = next;
+        let resp = reg.handle_update_action_result(
+            UpdateActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_d.clone()),
+                action_result: Some(ar.clone()),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(
+            grpc_status_of(&resp),
+            Some("9"),
+            "missing nested subdirectory Directory blob must return FAILED_PRECONDITION"
+        );
+
+        // Upload sub_dir -> missing leaf_dir -> FAILED_PRECONDITION (9).
+        let Ok(next) = reapi::write_blob(&reg.reapi_state, &sub_dir_d, &sub_dir_bytes) else {
+            panic!("write sub_dir");
+        };
+        reg.reapi_state = next;
+        let resp = reg.handle_update_action_result(
+            UpdateActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_d.clone()),
+                action_result: Some(ar.clone()),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(
+            grpc_status_of(&resp),
+            Some("9"),
+            "missing grandchild Directory blob must return FAILED_PRECONDITION"
+        );
+
+        // Upload leaf_dir -> missing leaf.txt -> FAILED_PRECONDITION (9).
+        let Ok(next) = reapi::write_blob(&reg.reapi_state, &leaf_dir_d, &leaf_dir_bytes) else {
+            panic!("write leaf_dir");
+        };
+        reg.reapi_state = next;
+        let resp = reg.handle_update_action_result(
+            UpdateActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_d.clone()),
+                action_result: Some(ar.clone()),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(
+            grpc_status_of(&resp),
+            Some("9"),
+            "missing deeply nested FileNode blob must return FAILED_PRECONDITION"
+        );
+
+        // Also test a `Tree` whose root references `sub_dir_d` without listing
+        // `leaf_dir` in `Tree.children`: `update_action_result_checked` must
+        // transitively expand `sub_dir_d` from CAS and catch missing `leaf.txt`!
+        let tree_only_root_bytes = Tree {
+            root: Some(Directory {
+                files: Vec::new(),
+                directories: vec![DirectoryNode {
+                    name: "sub".to_owned(),
+                    digest: Some(ProtoDigest::from_blob(&sub_dir_d)),
+                }],
+                symlinks: Vec::new(),
+            }),
+            children: Vec::new(),
+        }
+        .encode_to_vec();
+        let tree_only_root_d = digest_of(DigestAlg::Sha256, &tree_only_root_bytes);
+        let Ok(next) =
+            reapi::write_blob(&reg.reapi_state, &tree_only_root_d, &tree_only_root_bytes)
+        else {
+            panic!("write tree_only_root");
+        };
+        reg.reapi_state = next;
+        let ar_tree_indirect = ActionResult {
+            output_files: Vec::new(),
+            output_directories: vec![OutputDirectory {
+                path: "tree_out".to_owned(),
+                tree_digest: Some(ProtoDigest::from_blob(&tree_only_root_d)),
+                is_topologically_sorted: false,
+                root_directory_digest: None,
+            }],
+            exit_code: 0,
+            stdout_raw: Vec::new(),
+            stdout_digest: None,
+            stderr_raw: Vec::new(),
+            stderr_digest: None,
+        };
+        let action_tree_d =
+            ProtoDigest::from_blob(&digest_of(DigestAlg::Sha256, b"action-tree-indirect"));
+        let resp = reg.handle_update_action_result(
+            UpdateActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_tree_d.clone()),
+                action_result: Some(ar_tree_indirect.clone()),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(
+            grpc_status_of(&resp),
+            Some("9"),
+            "Tree referencing CAS Directory with missing transitive leaf file must fail with FAILED_PRECONDITION"
+        );
+
+        // Upload leaf.txt -> both root_directory_digest and Tree ActionResults succeed.
+        let Ok(next) = reapi::write_blob(&reg.reapi_state, &leaf_file_d, &leaf_file_bytes) else {
+            panic!("write leaf_file");
+        };
+        reg.reapi_state = next;
+
+        let resp = reg.handle_update_action_result(
+            UpdateActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_d.clone()),
+                action_result: Some(ar),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(grpc_status_of(&resp), Some("0"));
+
+        let gar_resp = reg.handle_get_action_result(
+            GetActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_d),
+                inline_stdout: false,
+                inline_stderr: false,
+                inline_output_files: Vec::new(),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(grpc_status_of(&gar_resp), Some("0"));
+
+        let resp = reg.handle_update_action_result(
+            UpdateActionResultRequest {
+                instance_name: String::new(),
+                action_digest: Some(action_tree_d),
+                action_result: Some(ar_tree_indirect),
+                digest_function: DIGEST_FUNCTION_SHA256,
+            },
+            &resolved,
+        );
+        assert_eq!(grpc_status_of(&resp), Some("0"));
+    }
+
+    #[test]
+    fn rollback_surface_restores_or_removes_private_reapi_domain_states() {
+        let mut reg = SurfaceRegistry::new();
+        let blob_a = b"existing-domain-blob".to_vec();
+        let blob_a_d = digest_of(DigestAlg::Sha256, &blob_a);
+        let blob_b = b"mutated-domain-blob".to_vec();
+        let blob_b_d = digest_of(DigestAlg::Sha256, &blob_b);
+
+        // Case 1: first write to a brand-new private domain -> rollback removes the key.
+        let Ok(ephemeral_next) =
+            reapi::write_blob(&ReapiCatalogState::default(), &blob_b_d, &blob_b)
+        else {
+            panic!("write ephemeral");
+        };
+        reg.reapi_domain_states
+            .insert("private/ephemeral".to_owned(), ephemeral_next);
+        reg.rollback_surface(
+            SurfaceId::Reapi,
+            SurfaceRollback {
+                prev_nix_state: None,
+                prev_reapi_state: Some(ReapiCatalogState::default()),
+                reapi_domain_key: Some("private/ephemeral".to_owned()),
+                reapi_domain_existed: false,
+                prev_oci_state: None,
+                prev_actions_state: None,
+                restored_reapi_upload: None,
+                restored_oci_upload: None,
+                restored_actions_upload: None,
+            },
+        );
+        assert!(
+            !reg.reapi_domain_states.contains_key("private/ephemeral"),
+            "rolling back first write to an uninitialized private domain must remove the key"
+        );
+
+        // Case 2: subsequent write to an existing private domain -> rollback restores prior state.
+        let Ok(prev_existing) =
+            reapi::write_blob(&ReapiCatalogState::default(), &blob_a_d, &blob_a)
+        else {
+            panic!("write prev");
+        };
+        let Ok(mutated_existing) = reapi::write_blob(&prev_existing, &blob_b_d, &blob_b) else {
+            panic!("write mutated");
+        };
+        reg.reapi_domain_states
+            .insert("private/team-a".to_owned(), mutated_existing);
+        reg.rollback_surface(
+            SurfaceId::Reapi,
+            SurfaceRollback {
+                prev_nix_state: None,
+                prev_reapi_state: Some(prev_existing.clone()),
+                reapi_domain_key: Some("private/team-a".to_owned()),
+                reapi_domain_existed: true,
+                prev_oci_state: None,
+                prev_actions_state: None,
+                restored_reapi_upload: None,
+                restored_oci_upload: None,
+                restored_actions_upload: None,
+            },
+        );
+        assert_eq!(
+            reg.reapi_domain_states.get("private/team-a"),
+            Some(&prev_existing),
+            "rolling back a write on an existing private domain must restore its prior catalog state"
+        );
+        assert!(
+            reg.reapi_state.cas_blobs.is_empty(),
+            "private-domain rollback must not touch default reapi_state"
+        );
     }
 }

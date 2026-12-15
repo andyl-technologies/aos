@@ -10,10 +10,13 @@ use std::collections::BTreeSet;
 
 use axum::body::Bytes;
 use ed25519_dalek::{Signer as _, SigningKey};
-use terrane_authz::{Segment, Token, TokenBundle, WRITER_ID_CLAIM_KEY, valid_writer_id};
+use terrane_authz::{
+    AuthzRequest, Segment, Token, TokenBundle, Verb, WRITER_ID_CLAIM_KEY, valid_writer_id,
+    wal_ref_path,
+};
 use terrane_catalog::{
     ACCESS_NAMESPACE, AccessTouch, EntryKind, GENESIS_HASH, SegmentHeader, WalEntry, WalSegment,
-    merkle_root, segment_preimage,
+    authorizes_entry, merkle_root, segment_preimage,
 };
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::ident::object_id;
@@ -250,24 +253,35 @@ fn sign_wal_segment_effect(
 
 /// Converts a protocol-surface mutation (captured as `rollback` vs current
 /// state in `state.surfaces`) into immutable [`Effect::PutWalPack`] +
-/// [`Effect::PutWal`] operations signed by the exposure's [`TokenBundle`].
+/// [`Effect::PutWal`] operations targeting `target_domain` and signed by the
+/// exposure's [`TokenBundle`].
 ///
-/// Fails closed if the exposure has no valid [`TokenBundle`] configured.
+/// Fails closed if the exposure has no valid [`TokenBundle`] configured or if
+/// the bundle does not authorize WAL writes to `target_domain`.
 pub(super) fn build_surface_wal_effects(
     state: &TerranedState,
     catalog_id: &[u8],
     surface: SurfaceId,
+    target_domain: &Domain,
     rollback: &SurfaceRollback,
     now: u64,
     nonces: &dyn NonceSource,
 ) -> Result<Vec<Effect>, &'static str> {
-    let policy = state.surfaces.policy(surface);
-    let domain = policy.domain.clone();
+    let domain = target_domain.clone();
     let bundle = state
         .surfaces
-        .exposure_bundle(surface)
+        .exposure_bundle_for_domain(surface, &domain)
         .ok_or("missing TokenBundle for writable surface exposure")?;
     let writer = writer_id_for_token(&bundle.token, surface.default_writer_name());
+
+    let wal_authz = AuthzRequest {
+        domain: domain.clone(),
+        ref_name: Some(wal_ref_path(&writer)),
+        verb: Verb::Commit,
+    };
+    if !bundle.token.scope().permits(now, &wal_authz) {
+        return Err("exposure TokenBundle does not authorize WAL writes for target domain");
+    }
 
     let shelf = state.gateway.store.shelf(&domain);
     let (next_seq, prev_wal_hash) = shelf
@@ -351,7 +365,14 @@ pub(super) fn build_surface_wal_effects(
                 .prev_reapi_state
                 .as_ref()
                 .ok_or("missing previous reapi state")?;
-            let curr = &state.surfaces.reapi_state;
+            let curr = match rollback.reapi_domain_key.as_deref() {
+                None => &state.surfaces.reapi_state,
+                Some(dom) => state
+                    .surfaces
+                    .reapi_domain_states
+                    .get(dom)
+                    .ok_or("missing current reapi domain state")?,
+            };
             for ((alg, hash), bytes) in &curr.cas_blobs {
                 if prev.cas_blobs.get(&(*alg, hash.clone())) == Some(bytes) {
                     continue;
@@ -582,6 +603,12 @@ pub(super) fn build_surface_wal_effects(
 
     if entries.is_empty() {
         return Ok(Vec::new());
+    }
+    if !entries
+        .iter()
+        .all(|entry| authorizes_entry(&domain, now, &bundle.token, entry))
+    {
+        return Err("exposure TokenBundle does not authorize catalog entries for target domain");
     }
 
     let codec = HardenedZstdCodec::default();

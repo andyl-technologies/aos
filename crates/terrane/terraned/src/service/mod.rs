@@ -38,6 +38,7 @@ use terrane_config::{
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
 use terrane_edge::sigv4::SigV4Config;
+use terrane_format::domain::Domain;
 use terrane_format::keys::StoreKey;
 use terrane_format::records::StoreRecord;
 use terrane_pack::{PackBody, PackCodec, close_pack};
@@ -236,6 +237,9 @@ pub struct TerranedConfig {
     pub exposures: Vec<Exposure>,
     /// Optional in-memory [`TokenBundle`] overrides for protocol exposures (primarily for tests).
     pub exposure_bundles: BTreeMap<SurfaceId, TokenBundle>,
+    /// Optional per-disclosure-domain [`TokenBundle`] writers for
+    /// [`SurfaceId::Reapi`] (`--reapi-domain-token <domain>=<path>`).
+    pub reapi_domain_bundles: BTreeMap<Domain, TokenBundle>,
     /// Optional AWS SigV4 configuration for presigned bucket GET URLs.
     pub sigv4: Option<SigV4Config>,
     /// Optional object key prefix prepended when signing SigV4 presigned URLs
@@ -267,6 +271,7 @@ impl TerranedConfig {
             staging_age: 3600,
             exposures: Vec::new(),
             exposure_bundles: BTreeMap::new(),
+            reapi_domain_bundles: BTreeMap::new(),
             sigv4: None,
             sigv4_prefix: String::new(),
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
@@ -346,6 +351,7 @@ impl TerranedConfig {
             staging_age: cfg.staging_age,
             exposures: cfg.exposures.clone(),
             exposure_bundles: BTreeMap::new(),
+            reapi_domain_bundles: BTreeMap::new(),
             sigv4: None,
             sigv4_prefix: String::new(),
             presign_lifetime_secs: PRESIGN_LIFETIME_SECS,
@@ -483,6 +489,7 @@ impl TerranedService {
             config.staging_age,
             config.max_pack,
             &config.exposure_bundles,
+            &config.reapi_domain_bundles,
         )?;
         if !config.writable {
             state.surfaces.set_read_only();
@@ -569,6 +576,7 @@ impl TerranedService {
             config.staging_age,
             config.max_pack,
             &config.exposure_bundles,
+            &config.reapi_domain_bundles,
         )?;
         if !config.writable {
             state.surfaces.set_read_only();

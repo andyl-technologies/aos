@@ -368,12 +368,18 @@
       "m terrane-compact terraned"
     ];
 
-  reapiUnixArgs = lib.optionalString (cfg.gateway.reapiUnixSocket != null) (
-    " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"
-    + " --reapi-unix-mode ${lib.escapeShellArg cfg.gateway.reapiUnixMode}"
-    + lib.concatMapStrings (uid: " --reapi-unix-allowed-uid ${toString uid}") cfg.gateway.reapiUnixAllowedUids
-    + lib.concatMapStrings (gid: " --reapi-unix-allowed-gid ${toString gid}") cfg.gateway.reapiUnixAllowedGids
-  );
+  reapiDomainTokenArgs = lib.concatMapStrings (
+    domain: " --reapi-domain-token ${lib.escapeShellArg "${domain}=${cfg.gateway.reapiDomainTokens.${domain}}"}"
+  ) (builtins.attrNames cfg.gateway.reapiDomainTokens);
+
+  reapiUnixArgs =
+    lib.optionalString (cfg.gateway.reapiUnixSocket != null) (
+      " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"
+      + " --reapi-unix-mode ${lib.escapeShellArg cfg.gateway.reapiUnixMode}"
+      + lib.concatMapStrings (uid: " --reapi-unix-allowed-uid ${toString uid}") cfg.gateway.reapiUnixAllowedUids
+      + lib.concatMapStrings (gid: " --reapi-unix-allowed-gid ${toString gid}") cfg.gateway.reapiUnixAllowedGids
+    )
+    + reapiDomainTokenArgs;
 
   domainCacheNames = builtins.attrNames cfg.cache.domains;
 
@@ -798,6 +804,15 @@ in {
         default = [];
         description = "Optional host GIDs authorized via `SO_PEERCRED` to connect to `reapiUnixSocket`.";
       };
+
+      reapiDomainTokens = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        example = {
+          "private/team-a" = "/etc/terrane/reapi-team-a.token";
+        };
+        description = "Optional per-domain REAPI `TokenBundle` file paths passed to `terraned` via `--reapi-domain-token <domain>=<path>` for durable multi-domain REAPI WAL persistence.";
+      };
     };
 
     catalog = {
@@ -1159,6 +1174,14 @@ in {
       {
         assertion = builtins.all (gid: gid >= 0) cfg.gateway.reapiUnixAllowedGids;
         message = "every entry in aos.terrane.gateway.reapiUnixAllowedGids must be a non-negative GID";
+      }
+      {
+        assertion = builtins.all (
+          domain:
+            isValidCacheDomainName domain
+            && isNonRootCleanAbsolutePath cfg.gateway.reapiDomainTokens.${domain}
+        ) (builtins.attrNames cfg.gateway.reapiDomainTokens);
+        message = "every entry in aos.terrane.gateway.reapiDomainTokens must map a valid domain (`public` or `private/<name>`) to a clean non-root absolute tokenFile path";
       }
       {
         assertion = !cfg.collector.enable || effectiveGcSweepSeconds > 0;
