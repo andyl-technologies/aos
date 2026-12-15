@@ -11,7 +11,11 @@
 //! Module map: the crate root owns CLI argument parsing, marker construction,
 //! and the Linux doorbell instruction transport; [`guest_introspection_agent`]
 //! owns the argv exec, PTY, resize, and optional SSH-compatible guest service;
-//! [`selectable`] owns typed guest choice registration and request helpers.
+//! [`selectable`] owns low-level typed guest choice registration and request
+//! helpers; [`group`] owns atomic multi-member choice groups; and [`client`]
+//! provides the high-level [`Client`] SDK with builder options, typed
+//! selectable handles, automatic sequence tracking, and outside-Crucible
+//! default fallback.
 //! `crucible-qemu-protocol` owns the independently implementable semantic
 //! domain/value bytes and every process wire format.
 //!
@@ -22,10 +26,16 @@
 #![deny(missing_docs)]
 #![deny(rustdoc::broken_intra_doc_links)]
 
+pub mod client;
 pub mod group;
 pub mod guest_introspection_agent;
 pub mod selectable;
 
+pub use client::{
+    BoolSelectable, Client, ClientBuilder, ClientError, ClientOptions, DiscreteChoice,
+    DiscreteSelectable, DiscreteSpec, FallbackPolicy, GroupMemberSpec, GroupSelectable,
+    I64Selectable, I64Spec, NativeDoorbellTransport, U64Selectable, U64Spec,
+};
 pub use selectable::{
     GuestSelectableError, GuestSelectableRegistration, GuestSelection, GuestTypedSelection,
     build_selectable_registration, emit_selectable_registration, request_selection,
@@ -332,10 +342,29 @@ impl GuestCommand {
         width_bytes: u8,
         stream_tag: impl Into<String>,
     ) -> Result<Self, GuestEmitterError> {
+        Self::get_random_with_id(
+            CRUCIBLE_GUEST_DEFAULT_RANDOM_REQUEST_ID,
+            width_bytes,
+            stream_tag,
+        )
+    }
+
+    /// Builds an app-controlled random request marker with an explicit
+    /// guest-supplied `request_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`GuestEmitterError::Usage`] when `width_bytes` is outside the
+    /// shared random-request width range.
+    pub fn get_random_with_id(
+        request_id: u32,
+        width_bytes: u8,
+        stream_tag: impl Into<String>,
+    ) -> Result<Self, GuestEmitterError> {
         validate_random_width(width_bytes)?;
         Ok(Self {
             payload: WhiteboxMarkerPayload::RandomRequest(WhiteboxRandomRequestBody {
-                request_id: CRUCIBLE_GUEST_DEFAULT_RANDOM_REQUEST_ID,
+                request_id,
                 width_bytes,
                 stream_tag: stream_tag.into(),
             }),
