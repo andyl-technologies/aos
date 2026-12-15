@@ -157,51 +157,11 @@ pub enum EngineError {
         /// The invalid node.
         node: NodeId,
     },
-    /// A world node selected an unsupported reserved workload value.
-    WorldNodeUnsupportedWorkload {
-        /// The invalid node.
-        node: NodeId,
-        /// The unsupported workload scenario-parameter value.
-        value: String,
-    },
-    /// A world node selected more than one reserved workload value.
-    WorldNodeDuplicateWorkload {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A world node configured an invalid explicit workload seed.
-    WorldNodeInvalidWorkloadSeed {
-        /// The invalid node.
-        node: NodeId,
-        /// The invalid workload-seed scenario-parameter value.
-        value: String,
-    },
-    /// A world node selected more than one explicit workload seed.
-    WorldNodeDuplicateWorkloadSeed {
-        /// The invalid node.
-        node: NodeId,
-    },
     /// A scalar workload parameter carried an invalid command-line value.
     WorkloadParameterInvalidValue {
         /// The invalid parameter key.
         parameter: String,
         /// The invalid parameter value.
-        value: String,
-    },
-    /// A world node selected more than one value for a scalar workload parameter.
-    WorldNodeDuplicateWorkloadParameter {
-        /// The invalid node.
-        node: NodeId,
-        /// The duplicated workload parameter key.
-        parameter: String,
-    },
-    /// A world node selected an invalid scalar workload-parameter value.
-    WorldNodeInvalidWorkloadParameterValue {
-        /// The invalid node.
-        node: NodeId,
-        /// The invalid workload parameter key.
-        parameter: String,
-        /// The invalid workload parameter value.
         value: String,
     },
     /// A structured workload config tree used a non-portable guest mount path.
@@ -236,62 +196,6 @@ pub enum EngineError {
         export: ContentAddressedBlobRef,
         /// The node root image actually configured.
         root_image: ContentAddressedBlobRef,
-    },
-    /// A world node selected an unsupported load-pattern value.
-    WorldNodeUnsupportedWorkloadPattern {
-        /// The invalid node.
-        node: NodeId,
-        /// The unsupported load-pattern scenario-parameter value.
-        value: String,
-    },
-    /// A world node selected more than one load-pattern value.
-    WorldNodeDuplicateWorkloadPattern {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A world node selected an unsupported spike-mode value.
-    WorldNodeUnsupportedWorkloadSpikeMode {
-        /// The invalid node.
-        node: NodeId,
-        /// The unsupported spike-mode scenario-parameter value.
-        value: String,
-    },
-    /// A world node selected more than one spike-mode value.
-    WorldNodeDuplicateWorkloadSpikeMode {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A world node selected `load_pattern=spike` without selecting a spike mode.
-    WorldNodeWorkloadSpikePatternMissingMode {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A world node selected a spike mode without selecting `load_pattern=spike`.
-    WorldNodeWorkloadSpikeModeWithoutSpikePattern {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A world node selected an unsupported load-shape time source.
-    WorldNodeUnsupportedWorkloadTimeSource {
-        /// The invalid node.
-        node: NodeId,
-        /// The unsupported load-shape time-source scenario-parameter value.
-        value: String,
-    },
-    /// A world node selected more than one load-shape time source.
-    WorldNodeDuplicateWorkloadTimeSource {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A time-varying load pattern omitted its virtual-time source declaration.
-    WorldNodeWorkloadTimeVaryingPatternMissingVirtualTimeSource {
-        /// The invalid node.
-        node: NodeId,
-    },
-    /// A non-time-varying load pattern selected a load-shape time source.
-    WorldNodeWorkloadTimeSourceWithoutTimeVaryingPattern {
-        /// The invalid node.
-        node: NodeId,
     },
     /// A properties bundle contains duplicate assertion identifiers.
     PropertyDuplicateAssertionId {
@@ -623,38 +527,12 @@ impl fmt::Display for EngineError {
             Self::WorldNodeMemoryMibZero { .. } => {
                 f.write_str("world node memory size must be at least one MiB")
             }
-            Self::WorldNodeUnsupportedWorkload { value, .. } => {
-                write!(f, "world node workload value {value} is unsupported")
-            }
-            Self::WorldNodeDuplicateWorkload { .. } => {
-                f.write_str("world node selects more than one workload")
-            }
-            Self::WorldNodeInvalidWorkloadSeed { value, .. } => {
-                write!(f, "world node workload seed value {value} is invalid")
-            }
-            Self::WorldNodeDuplicateWorkloadSeed { .. } => {
-                f.write_str("world node selects more than one workload seed")
-            }
             Self::WorkloadParameterInvalidValue {
                 parameter, value, ..
             } => {
                 write!(
                     f,
                     "workload parameter {parameter} value {value} is invalid"
-                )
-            }
-            Self::WorldNodeDuplicateWorkloadParameter { parameter, .. } => {
-                write!(
-                    f,
-                    "world node selects more than one value for workload parameter {parameter}"
-                )
-            }
-            Self::WorldNodeInvalidWorkloadParameterValue {
-                parameter, value, ..
-            } => {
-                write!(
-                    f,
-                    "world node workload parameter {parameter} value {value} is invalid"
                 )
             }
             Self::WorkloadConfigTreeInvalidMount { mount } => {
@@ -686,47 +564,6 @@ impl fmt::Display for EngineError {
                     "world node rootfs workload config tree {} does not match root image {}",
                     export.to_uri(),
                     root_image.to_uri()
-                )
-            }
-            Self::WorldNodeUnsupportedWorkloadPattern { value, .. } => {
-                write!(
-                    f,
-                    "world node workload pattern value {value} is unsupported"
-                )
-            }
-            Self::WorldNodeDuplicateWorkloadPattern { .. } => {
-                f.write_str("world node selects more than one workload pattern")
-            }
-            Self::WorldNodeUnsupportedWorkloadSpikeMode { value, .. } => {
-                write!(
-                    f,
-                    "world node workload spike mode value {value} is unsupported"
-                )
-            }
-            Self::WorldNodeDuplicateWorkloadSpikeMode { .. } => {
-                f.write_str("world node selects more than one workload spike mode")
-            }
-            Self::WorldNodeWorkloadSpikePatternMissingMode { .. } => {
-                f.write_str("world node selects a spike workload pattern without a spike mode")
-            }
-            Self::WorldNodeWorkloadSpikeModeWithoutSpikePattern { .. } => {
-                f.write_str("world node selects a workload spike mode without a spike pattern")
-            }
-            Self::WorldNodeUnsupportedWorkloadTimeSource { value, .. } => {
-                write!(
-                    f,
-                    "world node workload time source value {value} is unsupported"
-                )
-            }
-            Self::WorldNodeDuplicateWorkloadTimeSource { .. } => {
-                f.write_str("world node selects more than one workload time source")
-            }
-            Self::WorldNodeWorkloadTimeVaryingPatternMissingVirtualTimeSource { .. } => f.write_str(
-                "world node selects a time-varying workload pattern without virtual-time source",
-            ),
-            Self::WorldNodeWorkloadTimeSourceWithoutTimeVaryingPattern { .. } => {
-                f.write_str(
-                    "world node selects a workload time source without a time-varying pattern",
                 )
             }
             Self::PropertyDuplicateAssertionId { .. } => {

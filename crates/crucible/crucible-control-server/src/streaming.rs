@@ -656,11 +656,7 @@ fn engine_error_rejection_kind(error: &EngineError) -> CommandRejectionKind {
         | EngineError::DebugTargetResolverFailureNotFound { .. }
         | EngineError::DebugTimeTravelCoordinateNotFound { .. }
         | EngineError::DebugTimeTravelUnknownNode { .. } => CommandRejectionKind::NotFound,
-        EngineError::WorldNodeUnsupportedWorkload { .. }
-        | EngineError::WorldNodeUnsupportedWorkloadConfigTree { .. }
-        | EngineError::WorldNodeUnsupportedWorkloadPattern { .. }
-        | EngineError::WorldNodeUnsupportedWorkloadSpikeMode { .. }
-        | EngineError::WorldNodeUnsupportedWorkloadTimeSource { .. }
+        EngineError::WorldNodeUnsupportedWorkloadConfigTree { .. }
         | EngineError::DebugBreakpointRequiresAllowMutate { .. }
         | EngineError::EventLogReplayUnsupported { .. } => CommandRejectionKind::Unsupported,
         EngineError::SchedulePrefix(error) => schedule_error_rejection_kind(error),

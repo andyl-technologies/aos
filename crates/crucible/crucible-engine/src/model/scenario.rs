@@ -152,7 +152,9 @@ impl World {
     /// Builds a canonical world from node ready-point configuration.
     ///
     /// Nodes are sorted by [`NodeId`] before hashing so authoring order does not
-    /// affect the world identity.
+    /// affect the world identity. [`WorldNode::cmdline`] accepts arbitrary
+    /// guest-interpreted tokens; only `wcfg=` config-tree declarations are
+    /// validated by [`World`].
     ///
     /// # Errors
     ///
@@ -168,10 +170,10 @@ impl World {
     /// empty console marker. Returns
     /// [`EngineError::WorldNodeSmpVcpuCountZero`],
     /// or [`EngineError::WorldNodeMemoryMibZero`] when a node's fixed launch
-    /// fields are invalid. Returns workload scenario-parameter validation errors
-    /// when reserved workload, seed, scalar-parameter, config-tree, load-pattern,
-    /// spike-mode, or time-source command-line config is malformed, duplicated,
-    /// unsupported, or inconsistent with its declared delivery surface.
+    /// fields are invalid. Returns workload config-tree validation errors
+    /// (`WorldNode*WorkloadConfigTree*`) when a `wcfg=` command-line token is
+    /// malformed, duplicated, unsupported, or inconsistent with
+    /// [`WorldNode::root_image`].
     pub fn from_nodes(nodes: Vec<WorldNode>) -> Result<Self, EngineError> {
         Self::from_nodes_and_links(nodes, Vec::new())
     }
@@ -180,6 +182,8 @@ impl World {
     ///
     /// Nodes are sorted by [`NodeId`] and links are sorted by endpoint pair
     /// before hashing so authoring order does not affect world identity.
+    /// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted tokens; only
+    /// `wcfg=` config-tree declarations are validated by [`World`].
     ///
     /// # Errors
     ///
@@ -195,10 +199,10 @@ impl World {
     /// empty console marker,
     /// [`EngineError::WorldNodeSmpVcpuCountZero`],
     /// or [`EngineError::WorldNodeMemoryMibZero`] when a node's fixed launch
-    /// fields are invalid, workload scenario-parameter validation errors when
-    /// reserved workload, seed, scalar-parameter, config-tree, load-pattern,
-    /// spike-mode, or time-source command-line config is malformed, duplicated,
-    /// unsupported, or inconsistent with its declared delivery surface,
+    /// fields are invalid, workload config-tree validation errors
+    /// (`WorldNode*WorkloadConfigTree*`) when a `wcfg=` command-line token is
+    /// malformed, duplicated, unsupported, or inconsistent with
+    /// [`WorldNode::root_image`],
     /// [`EngineError::WorldLinkUnknownNode`] when a
     /// link references an undeclared node, [`EngineError::WorldLinkSelfLoop`]
     /// when a link's endpoints are equal, or [`EngineError::DuplicateWorldLink`]
@@ -267,16 +271,19 @@ impl World {
     /// empty console marker,
     /// [`EngineError::WorldNodeSmpVcpuCountZero`],
     /// or [`EngineError::WorldNodeMemoryMibZero`] when a node's fixed launch
-    /// fields are invalid, workload scenario-parameter validation errors when
-    /// reserved workload, seed, scalar-parameter, config-tree, load-pattern,
-    /// spike-mode, or time-source command-line config is malformed, duplicated,
-    /// unsupported, or inconsistent with its declared delivery surface, or a link
+    /// fields are invalid, workload config-tree validation errors
+    /// (`WorldNode*WorkloadConfigTree*`) when a `wcfg=` command-line token is
+    /// malformed, duplicated, unsupported, or inconsistent with
+    /// [`WorldNode::root_image`], or a link
     /// validation error from [`World::validate_topology`].
     pub fn validate_ready_point_policies(&self) -> Result<(), EngineError> {
         self.validate_topology()
     }
 
     /// Validates the world's canonical heterogeneous-node and link topology.
+    ///
+    /// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted tokens; only
+    /// `wcfg=` config-tree declarations are validated here.
     ///
     /// # Errors
     ///
@@ -292,10 +299,10 @@ impl World {
     /// empty console marker,
     /// [`EngineError::WorldNodeSmpVcpuCountZero`],
     /// or [`EngineError::WorldNodeMemoryMibZero`] when a node's fixed launch
-    /// fields are invalid, workload scenario-parameter validation errors when
-    /// reserved workload, seed, scalar-parameter, config-tree, load-pattern,
-    /// spike-mode, or time-source command-line config is malformed, duplicated,
-    /// unsupported, or inconsistent with its declared delivery surface,
+    /// fields are invalid, workload config-tree validation errors
+    /// (`WorldNode*WorkloadConfigTree*`) when a `wcfg=` command-line token is
+    /// malformed, duplicated, unsupported, or inconsistent with
+    /// [`WorldNode::root_image`],
     /// [`EngineError::WorldLinkUnknownNode`] when a
     /// link references an undeclared node, [`EngineError::WorldLinkSelfLoop`]
     /// when a link's endpoints are equal, or [`EngineError::DuplicateWorldLink`]
@@ -417,7 +424,7 @@ impl World {
     ///
     /// Returns [`EngineError::ScenarioSerialization`] for malformed TOML or an id
     /// mismatch, or a world validation error for invalid topology, launch fields,
-    /// ready points, or workload scenario-parameter delivery.
+    /// ready points, or `wcfg=` workload config-tree declarations.
     pub fn from_canonical_toml(input: &str) -> Result<Self, EngineError> {
         validate_scenario_toml_size(input)?;
         validate_no_host_path_image_refs_in_toml(input)?;
@@ -441,7 +448,7 @@ impl World {
     ///
     /// Returns [`EngineError::ScenarioSerialization`] for malformed binary input
     /// or an id mismatch, or a world validation error for invalid topology,
-    /// launch fields, ready points, or workload scenario-parameter delivery.
+    /// launch fields, ready points, or `wcfg=` workload config-tree declarations.
     pub fn from_compact_binary(bytes: &[u8]) -> Result<Self, EngineError> {
         let mut reader = ScenarioBinaryReader::new(bytes, WORLD_BINARY_MAGIC_V6)?;
         let world = read_world_binary(&mut reader)?;

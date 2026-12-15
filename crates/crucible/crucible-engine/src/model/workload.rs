@@ -1,4 +1,10 @@
 //! Guest workload parameters, fixtures, and black-box configuration.
+//!
+//! [`WorldNode::cmdline`] accepts arbitrary guest-interpreted kernel and
+//! workload tokens as part of the world's content-addressed identity. Only
+//! structured `wcfg=` config-tree declarations are validated by [`World`].
+//! The `GuestWorkload*` types and constants in this module are optional
+//! authoring conventions for built-in fixtures rather than a closed allowlist.
 
 use super::*;
 
@@ -9,57 +15,69 @@ use correlated_failure::{correlated_failure_binding, workload_fault_model_error}
 /// Default app-random draw cap for scenarios that do not opt into a tighter cap.
 pub const DEFAULT_APP_RANDOM_DRAW_CAP: u64 = u64::MAX;
 
-/// Kernel command-line key that selects a supported in-guest workload binary.
+/// Optional kernel command-line key used by built-in fixtures to select an
+/// in-guest workload binary.
 ///
-/// The value is part of [`WorldNode::cmdline`], so changing the selected
-/// workload changes the world's content address and the enclosing
+/// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted tokens; this key
+/// is an opt-in convention rather than a closed allowlist enforced by
+/// [`World`]. Because the token is part of [`WorldNode::cmdline`], changing
+/// its value changes the world's content address and the enclosing
 /// [`ScenarioDef`].
 pub const WORKLOAD_SCENARIO_PARAMETER: &str = "crucible.workload";
 
 pub(super) const WORKLOAD_SCENARIO_PARAMETER_PREFIX: &str = "crucible.workload=";
 
-/// Kernel command-line key that delivers an explicit in-guest workload seed.
+/// Optional kernel command-line key used by built-in fixtures to deliver an
+/// explicit in-guest workload seed.
 ///
 /// The seed is delivered as plain scenario configuration on
-/// [`WorldNode::cmdline`]. This black-box path is sufficient without the
-/// optional guest-host channel, and changing the value changes the world's
+/// [`WorldNode::cmdline`], which accepts arbitrary guest-interpreted tokens
+/// without requiring white-box support. Changing the value changes the world's
 /// content address and the enclosing [`ScenarioDef`].
 pub const WORKLOAD_SEED_SCENARIO_PARAMETER: &str = "wseed";
 
 pub(super) const WORKLOAD_SEED_SCENARIO_PARAMETER_PREFIX: &str = "wseed=";
 
-/// Kernel command-line key that selects a classic in-guest load pattern.
+/// Optional kernel command-line key used by built-in fixtures to select an
+/// in-guest load pattern.
 ///
-/// The pattern is plain scenario configuration on [`WorldNode::cmdline`]. It
-/// changes the world content address and scenario identity without introducing a
-/// host-side load-generation subsystem.
+/// The pattern is plain scenario configuration on [`WorldNode::cmdline`],
+/// which accepts arbitrary guest-interpreted tokens. It changes the world
+/// content address and scenario identity without introducing a host-side
+/// load-generation subsystem.
 pub const WORKLOAD_LOAD_PATTERN_SCENARIO_PARAMETER: &str = "load_pattern";
 
 pub(super) const WORKLOAD_LOAD_PATTERN_SCENARIO_PARAMETER_PREFIX: &str = "load_pattern=";
 
-/// Kernel command-line key that selects how a spike pattern is expressed.
+/// Optional kernel command-line key used by built-in fixtures to select how a
+/// spike pattern is expressed.
 ///
-/// The mode is a scenario parameter consumed by the in-guest workload. A spike
-/// can also be represented by starting a declared baked node through the
-/// ordinary [`Plan`] event-graph control path.
+/// The mode is an optional authoring convention consumed by built-in in-guest
+/// fixtures; [`World`] does not restrict `spike_mode=` tokens. A spike can
+/// also be represented by starting a declared baked node through the ordinary
+/// [`Plan`] event-graph control path.
 pub const WORKLOAD_SPIKE_MODE_SCENARIO_PARAMETER: &str = "spike_mode";
 
 pub(super) const WORKLOAD_SPIKE_MODE_SCENARIO_PARAMETER_PREFIX: &str = "spike_mode=";
 
-/// Kernel command-line key that declares the clock driving load variation.
+/// Optional kernel command-line key used by built-in fixtures to declare the
+/// clock driving load variation.
 ///
-/// Time-varying load shapes use this scenario parameter to make the clock source
-/// explicit. The only supported value is virtual time; host wall-clock time is
-/// not an admissible load-shape input.
+/// Built-in time-varying load fixtures use this scenario parameter to make the
+/// virtual-time clock source explicit. [`World`] does not enforce this key on
+/// arbitrary guest command lines; only `wcfg=` is validated by [`World`].
 pub const WORKLOAD_TIME_SOURCE_SCENARIO_PARAMETER: &str = "load_time_source";
 
 pub(super) const WORKLOAD_TIME_SOURCE_SCENARIO_PARAMETER_PREFIX: &str = "load_time_source=";
 
 /// Kernel command-line key that declares a structured workload config tree.
 ///
-/// The value is a content-addressed, read-only tree reference. It is still plain
-/// scenario configuration on [`WorldNode::cmdline`], and the referenced content
-/// hash therefore contributes to the world's canonical material.
+/// Unlike other workload command-line tokens (which [`WorldNode::cmdline`]
+/// accepts as arbitrary guest-interpreted parameters), `wcfg=` is validated by
+/// [`World`] to ensure the referenced tree is content-addressed (`blake3:`),
+/// read-only, mounted at a portable absolute path, and consistent with
+/// [`WorldNode::root_image`] when rootfs-backed. The referenced content hash
+/// contributes to the world's canonical material.
 pub const WORKLOAD_CONFIG_TREE_SCENARIO_PARAMETER: &str = "wcfg";
 
 pub(super) const WORKLOAD_CONFIG_TREE_SCENARIO_PARAMETER_PREFIX: &str = "wcfg=";
@@ -111,11 +129,14 @@ pub const APPLICATION_TRAFFIC_ORIGINATES_IN_GUEST: bool = true;
 /// not a participant that originates application-level traffic.
 pub const WORKLOAD_ENGINE_ROLE: WorkloadEngineRole = WorkloadEngineRole::ObservationAndSteeringOnly;
 
-/// A supported guest binary that can produce workload traffic or I/O.
+/// An optional built-in guest workload binary convention for fixtures and
+/// examples.
 ///
-/// The selection is delivered as a scenario parameter on the guest command line;
-/// the binary itself remains ordinary guest content referenced by the kernel,
-/// root image, or initrd.
+/// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted tokens (including
+/// custom `crucible.workload=<name>` values); this enum is an opt-in authoring
+/// helper for built-in fixtures rather than a closed allowlist enforced by
+/// [`World`]. The binary itself remains ordinary guest content referenced by
+/// the kernel, root image, or initrd.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuestWorkloadBinary {
     /// An HTTP daemon that serves request traffic in-guest.
@@ -127,7 +148,7 @@ pub enum GuestWorkloadBinary {
 }
 
 impl GuestWorkloadBinary {
-    /// The closed set of guest workload binaries supported by the model.
+    /// The built-in guest workload binary conventions provided for fixtures.
     pub const SUPPORTED: [Self; 3] = [Self::Httpd, Self::ClientLoop, Self::Benchmark];
 
     /// Returns the scenario-parameter value for this workload binary.
@@ -187,11 +208,14 @@ impl GuestWorkloadBinary {
     }
 }
 
-/// An explicit seed consumed by a selected in-guest workload.
+/// An optional explicit seed helper for built-in in-guest workload fixtures.
 ///
-/// The seed is a scenario parameter, not a host-side delivery channel. Rendering
-/// it into a node command line makes it part of the canonical world and scenario
-/// identity, while leaving the optional white-box guest-host channel disabled.
+/// The seed is a plain scenario parameter on [`WorldNode::cmdline`], not a
+/// host-side delivery channel. Rendering it into a node command line makes it
+/// part of the canonical world and scenario identity while leaving the optional
+/// white-box guest-host channel disabled. [`World`] accepts arbitrary `wseed=`
+/// tokens on custom guest command lines; this type is an opt-in authoring
+/// convention for 256-bit [`Seed`] values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GuestWorkloadSeed {
     pub(super) seed: Seed,
@@ -256,7 +280,10 @@ impl GuestWorkloadSeed {
     }
 }
 
-/// A supported scalar workload-parameter key carried on the guest command line.
+/// An optional scalar workload-parameter key convention for built-in fixtures.
+///
+/// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted `key=value`
+/// tokens; [`World`] does not restrict or deduplicate these keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuestWorkloadParameterKey {
     /// Request target, such as `server:8080`.
@@ -286,7 +313,7 @@ pub enum GuestWorkloadParameterKey {
 }
 
 impl GuestWorkloadParameterKey {
-    /// The supported scalar workload-parameter vocabulary.
+    /// The built-in scalar workload-parameter key conventions for fixtures.
     pub const SUPPORTED: [Self; 12] = [
         Self::Target,
         Self::Rate,
@@ -359,7 +386,11 @@ impl GuestWorkloadParameterKey {
     }
 }
 
-/// A single scalar workload parameter delivered through the guest command line.
+/// An optional scalar workload-parameter helper for built-in fixtures.
+///
+/// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted tokens; this
+/// helper validates non-empty, whitespace-free values only when explicitly
+/// constructed.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GuestWorkloadScalarParameter {
     pub(super) key: GuestWorkloadParameterKey,
@@ -573,11 +604,13 @@ impl GuestWorkloadConfigTreeRef {
     }
 }
 
-/// A classic application load pattern expressed by an in-guest workload.
+/// An optional load-pattern convention for built-in in-guest fixtures.
 ///
-/// This is a scenario-parameter vocabulary. The engine does not synthesize
-/// application records for these patterns; it only observes and steers the
-/// declared world through ordinary plan primitives.
+/// [`WorldNode::cmdline`] accepts arbitrary guest-interpreted tokens; this
+/// enum is an opt-in authoring vocabulary rather than a closed allowlist
+/// enforced by [`World`]. The engine does not synthesize application records
+/// for these patterns; it only observes and steers the declared world through
+/// ordinary plan primitives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuestWorkloadPattern {
     /// A loop with a stable configured in-guest request or operation rate.
@@ -591,7 +624,7 @@ pub enum GuestWorkloadPattern {
 }
 
 impl GuestWorkloadPattern {
-    /// The supported in-guest load-pattern vocabulary.
+    /// The built-in in-guest load-pattern conventions for fixtures.
     pub const SUPPORTED: [Self; 4] = [
         Self::Steady,
         Self::Spike,
@@ -658,7 +691,10 @@ impl GuestWorkloadPattern {
     }
 }
 
-/// The way an in-guest spike pattern is parameterized.
+/// An optional spike-mode convention for built-in in-guest fixtures.
+///
+/// [`WorldNode::cmdline`] accepts arbitrary `spike_mode=` tokens; [`World`]
+/// does not enforce this enum as a closed allowlist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuestWorkloadSpikeMode {
     /// The guest changes its operation rate as a function of virtual time.
@@ -668,7 +704,7 @@ pub enum GuestWorkloadSpikeMode {
 }
 
 impl GuestWorkloadSpikeMode {
-    /// The supported spike-expression vocabulary.
+    /// The built-in spike-mode conventions for fixtures.
     pub const SUPPORTED: [Self; 2] = [Self::VirtualTimeRate, Self::StartNodeBurst];
 
     /// Returns the scenario-parameter value for this spike mode.
@@ -724,7 +760,10 @@ impl GuestWorkloadSpikeMode {
     }
 }
 
-/// The clock source that drives a time-varying in-guest load shape.
+/// An optional clock-source convention for built-in time-varying fixtures.
+///
+/// [`WorldNode::cmdline`] accepts arbitrary `load_time_source=` tokens;
+/// [`World`] does not enforce this enum as a closed allowlist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum GuestWorkloadTimeSource {
     /// The load shape derives from guest-visible virtual time or VT-scheduled events.
@@ -732,7 +771,7 @@ pub enum GuestWorkloadTimeSource {
 }
 
 impl GuestWorkloadTimeSource {
-    /// The supported load-shape time-source vocabulary.
+    /// The built-in load-shape time-source conventions for fixtures.
     pub const SUPPORTED: [Self; 1] = [Self::VirtualTime];
 
     /// Returns the scenario-parameter value for this time source.
@@ -785,10 +824,13 @@ impl GuestWorkloadTimeSource {
     }
 }
 
-/// A load-pattern fixture assembled from guest program configuration and a plan.
+/// An optional load-pattern fixture assembled from guest program configuration
+/// and a plan.
 ///
-/// Fixtures are intentionally small examples of guest-program-plus-scenario-
-/// parameter constructions. They do not introduce a host application traffic
+/// Fixtures are intentionally small examples using the optional built-in
+/// command-line conventions in this module. Arbitrary guest workloads do not
+/// need to use these conventions; [`World`] validates only `wcfg=` tokens on
+/// [`WorldNode::cmdline`]. Fixtures do not introduce a host application traffic
 /// generator; spike bursts and correlated failures use existing [`Plan`]
 /// primitives.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -805,8 +847,8 @@ impl GuestWorkloadLoadPatternFixture {
     ///
     /// # Errors
     ///
-    /// Returns a world validation error if the fixture topology or reserved
-    /// command-line parameters are invalid.
+    /// Returns a world validation error if the fixture topology fails
+    /// validation.
     pub fn steady() -> Result<Self, EngineError> {
         let cmdline = workload_pattern_cmdline(
             "console=ttyS0 rate_per_sec=100",
@@ -828,8 +870,8 @@ impl GuestWorkloadLoadPatternFixture {
     ///
     /// # Errors
     ///
-    /// Returns a world validation error if the fixture topology or reserved
-    /// command-line parameters are invalid.
+    /// Returns a world validation error if the fixture topology fails
+    /// validation.
     pub fn spike_virtual_time_rate() -> Result<Self, EngineError> {
         let cmdline = workload_pattern_cmdline(
             concat!(
@@ -854,8 +896,8 @@ impl GuestWorkloadLoadPatternFixture {
     ///
     /// # Errors
     ///
-    /// Returns a world or event-graph validation error if the fixture topology,
-    /// reserved command-line parameters, or planned start action are invalid.
+    /// Returns a world or event-graph validation error if the fixture topology
+    /// or planned start action is invalid.
     pub fn spike_start_node_burst() -> Result<Self, EngineError> {
         let steady_cmdline = workload_pattern_cmdline(
             "console=ttyS0 base_rate_per_sec=10",
@@ -899,8 +941,8 @@ impl GuestWorkloadLoadPatternFixture {
     ///
     /// # Errors
     ///
-    /// Returns a world validation error if the fixture topology or reserved
-    /// command-line parameters are invalid.
+    /// Returns a world validation error if the fixture topology fails
+    /// validation.
     pub fn cardinality_growth() -> Result<Self, EngineError> {
         let cmdline = workload_pattern_cmdline(
             concat!(
@@ -926,8 +968,7 @@ impl GuestWorkloadLoadPatternFixture {
     /// # Errors
     ///
     /// Returns a world or signal-driven fault validation error if the fixture
-    /// topology, reserved command-line parameters, or shared-cause campaign is
-    /// invalid.
+    /// topology or shared-cause campaign is invalid.
     pub fn correlated_failure_campaign() -> Result<Self, EngineError> {
         let left = workload_pattern_node(
             "client-a",
