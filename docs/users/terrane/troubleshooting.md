@@ -4,6 +4,25 @@ Start with the process exit code or HTTP status code — Terrane fails closed
 with distinct error classes before taking destructive action. See
 [Exit codes](reference-cli.md#exit-codes) for the full numeric table.
 
+## Common local CLI errors
+
+- **`badValue` on `--store http://...` (exit `2`)**: `terrane` only accepts
+  `file:///`, `s3://`, `gs://`, and `https://` store URLs. Configure TLS on
+  `terraned` (and export `SSL_CERT_FILE=/path/to/ca.pem` for a local CA) rather
+  than using plaintext `http://`.
+- **Refused unsupported entry on `terrane commit` (exit `3`)**: Terrane trees
+  store only regular files (with owner-execute `0100`), symlinks (`<= 4095`
+  bytes), and directories. Remove or exclude FIFOs, Unix sockets, device nodes,
+  files over 256 MiB, or invalid filenames before committing.
+- **Refused `terrane checkout` target (exit `3`)**: `checkout` refuses any
+  non-empty directory, regular file, or symlink at the destination path. Point
+  it at a new or empty directory.
+- **`terrane-compact` ignores commits written without `--token`**: Direct
+  `file://` commits without `--token` use an ephemeral self-signed key so you
+  can work locally with zero setup. `terrane-compact` only folds WAL segments
+  signed by tokens from its configured `--issuer-key` list; use a store where
+  writers pass `--token` when running compaction and `terraned`.
+
 ## Startup conditional-write probe failed
 
 **Symptoms**: `terrane init`, `terraned`, `terrane-compact`, or `terrane-gc`

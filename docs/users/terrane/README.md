@@ -1,226 +1,211 @@
-# Operating Terrane
+# Terrane
 
-Terrane is AOS's content-addressed object store with branchable filesystem
-trees and a unified labeled-multimap catalog. All bytes live in an object
-store — a local POSIX directory (`file://`) or an S3/R2/GCS bucket (`s3://`,
-`gs://`) — with no external database beside it. Every filesystem tree is a
-history-independent Prolly Merkle tree, and every mutable namespace (CRDT refs,
-sharded job cursors, artifact-cache entries, and LRU access touches) is
-appended as signed L0 write-ahead log (WAL) segments and compacted into L1
-Prolly multimap shards with cryptographic provenance, quorum endorsements, and
-fail-closed recalls.
+Terrane is a **versioned, deduplicated filesystem store that lives directly in a
+local directory (`file://`) or an object-storage bucket (`s3://`, `gs://`)**,
+with no database server to operate.
 
-Terrane is currently an early-preview system whose binary formats and wire
-protocol are pinned by the Lean 4 formal specification
-([`formal/terrane/Terrane.lean`](../../../formal/terrane/Terrane.lean)) and
-verified against 862 conformance vectors. Read [Support boundaries](support.md)
-before planning a deployment: this guide documents shipped behavior and calls
-out kernel, storage, and operational boundaries explicitly.
+Think of it as Git for large directory trees and build or container artifacts
+backed directly by object storage — with optional **lazy Linux mounts** (FUSE or
+composefs) and **drop-in artifact caches** (OCI containers, Bazel/REAPI, GitHub
+Actions, and Nix) sharing the same bucket.
 
-## The model
+> Terrane is an early-preview system. Read [Support boundaries](support.md)
+> before planning a production deployment to see what is packaged, which
+> backends and Linux kernel features are required, and where Terrane fails
+> closed.
 
-Terrane stores two complementary structures inside one object store:
+## See it in 30 seconds
 
-```text
-Immutable Content  = Chunks + File Manifests + Prolly Directory Nodes + Signed Commits
-                     (packed into immutable TRNPACK + TRNPKIDX objects)
+On a local directory or bucket, Terrane needs no daemons, no config files, and
+no signing keys to get started:
 
-Unified Catalog    = Signed L0 WAL Segments  -->  Compacted L1 Prolly Multimap Shards
-                     (per-writer inboxes)         + Hotcache + Signed Snapshot & Timestamp
+```sh
+terrane init --store file:///tmp/my-store
+terrane commit --store file:///tmp/my-store --ref heads/main --message "initial" ./my-dir
+terrane fork --store file:///tmp/my-store --from heads/main heads/experiment
+terrane diff --store file:///tmp/my-store heads/main heads/experiment
+terrane checkout --store file:///tmp/my-store heads/main:bin /tmp/out-bin
 ```
 
-- **Filesystem trees** use a minimal, deterministic tree model (regular files
-  with an owner-execute bit, symlinks up to 4,095 bytes, and nested
-  directories). Identical trees always hash to the same `blake3:<64-hex>` root
-  digest regardless of edit history, so diff, merge, and deduplication skip
-  unchanged subtrees in O(1).
-- **Disclosure domains** isolate every object and route into `public` or
-  `private/<name>` (`1..=63` characters from `[a-z0-9.-]`). Unauthorized domain
-  requests return existence-hiding `404 Not Found`.
-- **Unified catalog namespaces** store every mutable mapping under one WAL + L1
-  multimap substrate: `refs` (branches/tags), `jobs` (sharded job cursors),
-  `nix`, `reapi-ac`/`reapi-cas`, `oci`, `actions` (artifact caches), and
-  `access` (LRU touches).
-- **Provenance and recalls** attach issuer-signed `origin.*` claims and
-  policy-bound quorum `endorsed.*` labels to every variant, while fail-closed
-  recalls (`content`, `payload`, `token`) override all positive selectors and
-  block cross-domain promotion laundering.
+Identical files and unchanged subdirectories are deduplicated automatically and
+never uploaded twice. Follow the [Quickstart](quickstart.md) for a full
+two-minute hands-on walkthrough.
 
-## Terms
+## How you use Terrane
 
-These terms recur throughout the guide:
+Adopt only the layers your use case needs:
 
-- **Digest / Object ID**: domain-separated BLAKE3-256 hash written as
-  `blake3:<64 lowercase hexadecimal digits>`.
-- **Store / Catalog ID**: `STORE` holds a 16-byte store UUID (rotated by
-  `terrane restore`) and a persistent 16-byte `catalogId` (32 lowercase hex
-  digits) bound into every WAL segment, endorsement, snapshot, and timestamp.
-- **Disclosure domain**: `public` or `private/<name>`. A private domain may
-  reference objects in itself and `public`; `public` may never reference a
-  private domain.
-- **View and Rev**: a `Rev` is a commit digest (`blake3:...`) or a ref
-  (`heads/...`, `tags/...`, `jobs/...`). A `View` adds an optional `:SUBDIR`
-  suffix (such as `heads/main:bin`).
-- **L0 WAL**: per-writer sequential signed segments
-  (`<domain>/wal/<writer>/<seq20>.wal`) chained by `prev_wal_hash` and written
-  with create-if-absent (`If-None-Match: *`).
-- **L1 Multimap & Hotcache**: immutable Prolly shards compacted from L0 WALs by
-  `terrane-compact`, paired with a Bloom-filtered `Hotcache` and signed
-  `Snapshot` / `Timestamp` records.
-- **Capability token**: offline-attenuable Ed25519 token chain stored with its
-  holder private key in a mode-`0600` CBOR bundle.
-- **Selector & Freshness**: a tiered provenance filter (`--selector`) and
-  snapshot freshness mode (`monotonic` or `strict:<seconds>`) controlling which
-  catalog variant a read admits.
-- **Recall**: an immutable, fail-closed deny record targeting a content digest
-  (`content`), an unsigned WAL payload (`payload`), or a root capability token
-  (`token`).
-- **Fail closed**: refuse the operation rather than falling back to unverified,
-  stale, recalled, or unauthorized state.
+1. **Direct CLI against a folder or bucket (zero daemons)**  
+   Point `terrane` at a `file://`, `s3://`, or `gs://` URL to initialize a
+   store, commit directory snapshots, branch, diff, merge, tag, check out full
+   trees or single subdirectories, and sync (`push`/`pull`) between stores.
+2. **Lazy Linux mounts (`terrane mount`)**  
+   Instead of downloading and unpacking gigabytes onto a machine before a job
+   runs, mount any branch, tag, commit, or subdirectory directly on Linux via
+   FUSE passthrough or composefs. Hosts fetch only the files they actually read,
+   verify them with kernel fs-verity, keep disk usage under a hard quota, and
+   can optionally mount writable (`--writable`) so edits commit straight back.
+3. **Shared gateway for teams, CI, and fleets (`terraned`)**  
+   Put the stateless `terraned` HTTPS gateway in front of your bucket when
+   multiple users or machines share a store. That adds:
+   - scoped capability tokens and isolated `public` / `private/<name>` domains;
+   - cryptographic provenance and approvals (for example, serving only trees
+     endorsed by QA) plus instant emergency recalls;
+   - drop-in artifact cache endpoints backed by the **same** bucket and garbage
+     collector: **OCI Distribution v1.1** (containers), **REAPI v2**
+     (Bazel/remote execution), **GitHub Actions Cache v2**, and **Nix binary
+     cache**; and
+   - an optional read-only Cloudflare Worker (`terrane-edge`) in front of R2
+     for fast global reads.
+4. **Embedded Rust libraries**  
+   Applications can link Terrane's storage, pack, checkout, index, and
+   host-cache crates (`terrane-store`, `terrane-pack`, `terrane-checkout`,
+   `terrane-index`, `terrane-host-ipc`) directly rather than shelling out. AOS's
+   local sandbox (`aos sandbox`) uses Terrane this way to mount base root trees
+   lazily and publish or restore portable sandbox snapshots.
 
-## When to use it
+## Where Terrane fits (and where it doesn't)
 
-Terrane is a good fit when you need to:
+**Good fits:**
 
-- store, branch, merge, diff, and serve large directory trees directly on an
-  object store with no database to operate;
-- enforce cryptographic origin claims, multi-party quorum endorsements, and
-  immediate recalls across reads and cross-domain promotions;
-- mount verified, deduplicated trees lazily on Linux hosts via FUSE 7.40
-  passthrough or composefs (`verity=require`) with kernel page-cache sharing
-  and bounded ext4 project-quota disk usage;
-- run resumable, sharded map-and-fold tree jobs backed by WAL checkpoints; or
-- serve Nix binary caches, REAPI v2 CAS/AC, OCI Distribution v1.1 registries,
-  or GitHub Actions Cache v2 from one unified catalog and garbage collector.
+- **Sandbox, VM, and container rootfs & workspace snapshots**: store versioned
+  base images and snapshots deduplicated at the chunk level, and mount them
+  lazily on Linux hosts without unpacking gigabytes up front.
+- **Large directory trees, datasets, and build outputs**: branch, diff, merge,
+  and replicate multi-gigabyte trees (sysroots, datasets, model weights, build
+  artifacts) where Git struggles and plain object-storage buckets lack atomic
+  snapshots, branching, and deduplication.
+- **One bucket for all CI and fleet caches**: serve OCI images, Bazel/REAPI
+  caches, GitHub Actions caches, and Nix binary caches from a single S3, R2, or
+  GCS bucket with shared deduplication, access control, approvals, and recalls
+  — without operating Postgres or Redis.
+- **Resumable batch jobs over large trees**: fan out transforms across shards
+  of a directory tree with `terrane-job`, checkpoint progress in the store,
+  resume after failures, and fold results back into one commit.
 
-Terrane is not a POSIX lock server, a general-purpose relational database, or a
-replacement for Git's full commit/author/reflog workflow. Filesystem trees carry
-only minimal file metadata (contents, symlink target, and owner execute bit
-`0100`); arbitrary POSIX permissions, ownership, xattrs, FIFOs, sockets, and
-device nodes are rejected on ingest.
+**Not a fit:**
 
-## Prerequisites
+- Terrane is not a POSIX lock server, a relational database, or a replacement
+  for Git's source-code workflow (patches, staging areas, reflogs, author
+  history).
+- Filesystem trees store a **minimal, deterministic metadata set**: regular
+  file bytes plus the owner-execute bit (`0100`, checked out as `0644` or
+  `0755`), symlinks (up to 4,095 bytes), and sorted nested directories.
+  Arbitrary POSIX ownership, timestamps, permissions, extended attributes,
+  hard links, FIFOs, sockets, and device nodes are rejected on ingest.
 
-- A Linux host supported by the repository flake (`x86_64-linux` or
-  `aarch64-linux`).
-- Nix with flakes enabled (or an AOS host with `aos.terrane.enable = true`).
-- For direct object-store writes (`init`, `terraned`, `terrane-compact`,
-  `terrane-gc`): a local POSIX filesystem or an S3/R2/GCS bucket supporting
-  conditional creates (`If-None-Match: *` / `x-goog-if-generation-match: 0`)
-  and conditional swaps (`If-Match` / `x-goog-if-generation-match: <gen>`).
-- For host caching and mounts (`terrane-cached`, `terrane-seal`,
-  `terrane-fuse`, composefs): Linux kernel with `CONFIG_FS_VERITY=y` and
-  `CONFIG_FUSE_PASSTHROUGH=y` (verified by `checks.build.kernel-config`), and
-  an ext4 filesystem formatted with `-O verity,project,quota` and mounted with
-  `prjquota`.
+## Core concepts
 
-## Build the packages
+Six concepts cover almost everything you interact with as a user:
 
-From the repository root, enter the development shell with `nix develop` (or
-direnv) and build the native eight-binary suite:
+- **Store**: Where Terrane keeps its objects — either a direct backend
+  (`file:///...`, `s3://...`, `gs://...`) or a shared gateway
+  (`https://...`).
+- **Tree & Commit**: A tree is an immutable, chunk-deduplicated snapshot of a
+  directory. Identical trees always hash to the exact same `blake3:<64-hex>`
+  digest regardless of edit history, so diff, merge, and replication skip
+  unchanged subtrees in O(1). A commit wraps a tree root with its parent
+  commits, timestamp, message, and signature.
+- **Ref & View**: A **Rev** names a snapshot — either a commit digest
+  (`blake3:...`) or a ref (`heads/<branch>`, `tags/<name>`, `jobs/<name>`). A
+  **View** adds an optional `:subdir` suffix (such as `tags/v1.0:bin`) so you
+  can check out, diff, or mount just part of a tree.
+- **Domain**: An isolation boundary inside a store: `public` or
+  `private/<name>`. A private domain may reference objects in `public`, but
+  `public` may never reference a private domain. Unauthorized requests on a
+  gateway return `404 Not Found` to hide whether a domain or ref exists.
+- **Token, Provenance & Recall**: Optional signed capability tokens (`--token`)
+  scope who can read or write which refs and carry origin claims. On a shared
+  gateway, readers can filter by origin or quorum approvals (`--selector`), and
+  an operator can publish a `recall` that immediately blocks a tainted artifact
+  or revoked token everywhere.
+- **Compaction & Garbage Collection**: For shared or long-lived stores,
+  `terrane-compact` periodically folds append-only write logs into indexed
+  catalog shards for fast reads, and `terrane-gc` safely reclaims unreferenced
+  objects after a grace period.
+
+## Getting Terrane
+
+From the repository root inside `nix develop` (or direnv), build the native
+Terrane binaries:
 
 ```sh
 aos-dev build package terrane
+export PATH="$PWD/result/bin:$PATH"
 ```
 
-This creates `./result/bin/` containing all eight native executables:
-`terrane`, `terraned`, `terrane-gc`, `terrane-compact`, `terrane-cached`,
-`terrane-seal`, `terrane-fuse`, and `terrane-job`.
+On AOS hosts, enable `aos.terrane.enable = true` in your host configuration to
+install the binaries and manage the background services declaratively (see
+[Services and protocol surfaces](services-and-surfaces.md)).
 
-To build the deployable Cloudflare Worker edge reader (`./result/shim.mjs` and
-`./result/index.wasm`):
+To build the optional Cloudflare Worker edge reader (`./result/shim.mjs` and
+`./result/index.wasm`), run `aos-dev build package terrane-edge-dist`.
 
-```sh
-aos-dev build package terrane-edge-dist
-```
+## Programs at a glance
 
-## Nine-program map
+Terrane splits client work, serving, maintenance, and host caching into focused
+programs so each process holds only the permissions it needs. For local CLI use
+you only run `terrane`:
 
-Terrane splits authority across nine programs (eight native binaries plus one
-WebAssembly edge worker) so no single process holds both write/delete store
-credentials and host-cache/signing authority:
+| Program | When you need it | What it does |
+| --- | --- | --- |
+| `terrane` | Always | Client CLI for committing, branching, diffing, checking out, mounting, tokens, approvals, recalls, and syncing |
+| `terraned` | Shared teams, CI, or caches | Stateless HTTPS gateway providing access control, provenance routing, and opt-in OCI/REAPI/Actions/Nix cache surfaces |
+| `terrane-compact` | Shared or long-lived stores | Background compactor that merges write logs into fast indexed catalog snapshots (never deletes data) |
+| `terrane-gc` | Shared or long-lived stores | Sole program that deletes unreferenced objects, using a grace period before removal |
+| `terrane-cached` | Lazy Linux mounts | Host-side chunk and file cache with bounded disk quota |
+| `terrane-seal` | Lazy Linux mounts | Network-less helper that seals cached files with kernel fs-verity |
+| `terrane-fuse` | Lazy Linux mounts | Read-only FUSE passthrough mount server backed by `terrane-cached` |
+| `terrane-job` | Batch tree transforms | Resumable, sharded map-and-fold runner over directory trees |
+| `terrane-edge` | Global R2 read caching | Optional read-only Cloudflare Worker in front of R2 |
 
-| Program | Account (UID) | Store mode | Role |
-| --- | --- | --- | --- |
-| `terrane` | Caller | Direct or Gateway | 29-command client CLI; holds the caller's `0600` token bundle |
-| `terraned` | `terraned` (`420`) | `CreateOnly` | HTTP/1.1 + HTTP/2 gateway (15 routes), `/healthz`, `/metrics`, and opt-in Nix/REAPI/OCI/Actions surfaces |
-| `terrane-gc` | `terrane-gc` (`421`) | `ReadWrite` | Sole program permitted to delete objects; runs lease-fenced two-mark catalog GC |
-| `terrane-cached` | `terrane-cache` (`422`) | `ReadOnly` | Host content cache daemon (S3-FIFO eviction, durable leases, `TSYNC` seccomp) |
-| `terrane-seal` | `terrane-seal` (`423`) | None | Network-less fs-verity sealer (`staging/`, `sealed/`, `pending/`, `TSYNC` seccomp) |
-| `terrane-fuse` | `terrane-fuse` (`424`) | None | Network-less read-only FUSE 7.40 passthrough mount server (`pinned` / `following`) |
-| `terrane-compact` | `terrane-compact` (`425`) | `CreateSwap` | Non-deleting L0 WAL -> L1 multimap compactor; sole holder of `0400` Snapshot and Timestamp signing keys (`TSYNC` seccomp) |
-| `terrane-job` | Caller | Direct or Gateway | Sharded resumable tree-job runner (`ns = "jobs"` WAL checkpoints + `--fold`) |
-| `terrane-edge` | Cloudflare Worker | Read-only R2 | Stateless `wasm32` zero-trust Hotcache reader (6 read routes, `421` fallback) |
+See [Services and protocol surfaces](services-and-surfaces.md) for service
+accounts, key custody, and declarative AOS systemd units.
 
 ## Guide map
 
-Start with the [quickstart](quickstart.md) for a complete local end-to-end
-walkthrough from `terrane init` through compaction, endorsements, recalls, and
-garbage collection.
-
 **Start here**
 
-- [Quickstart](quickstart.md) runs a complete local workflow covering trees,
-  tokens, `terraned`, `terrane-compact`, provenance selectors, recalls, and
-  `terrane-gc`.
-- [Support boundaries](support.md) defines what is packaged, supported
-  backends, Linux kernel prerequisites, native vs WASM edge differences, and
-  fail-closed boundaries.
+- [Quickstart](quickstart.md) — Part 1: two-minute local workflow with zero
+  keys or daemons (`init`, `commit`, `fork`, `diff`, `merge`, `tag`,
+  `checkout`, `push`). Part 2 (optional): add tokens, `terraned`, compaction,
+  endorsements, recalls, and garbage collection.
+- [Support boundaries](support.md) — Packaged features, supported storage
+  backends, Linux kernel requirements, native vs. edge worker differences, and
+  fail-closed limits.
 
-**Store and govern trees**
+**Store and mount trees**
 
-- [Trees and refs](trees-and-refs.md) explains the filesystem tree model,
-  `View`/`Rev` syntax, CRDT `ns = "refs"`, `fork`/`merge`/`fold`/`tag`/`delete`,
-  and `push`/`pull`.
-- [Tokens and provenance](tokens-and-provenance.md) covers disclosure domains,
-  `0600` token bundles, `token issue`/`attenuate`/`show`, `wal/<writer>` grants,
-  claims, provenance caveats, `endorse` & quorums, `--selector`/`--freshness`,
-  cross-domain `promote`, and `recall`.
+- [Trees and refs](trees-and-refs.md) — Day-to-day CLI guide: tree semantics,
+  `Rev`/`View` syntax, committing, branching, diffing, merging, tagging,
+  checking out, and `push`/`pull`.
+- [Mounts and host cache](mounts-and-cache.md) — Choosing between `checkout`,
+  FUSE mounts, composefs images, and writable overlayfs mounts; host cache
+  setup on AOS and non-AOS Linux hosts.
+- [Sharded tree jobs](jobs.md) — Running parallel, crash-resumable transforms
+  across large directory trees and folding shard outputs back into one commit.
 
-**Mount and cache on Linux hosts**
+**Share across teams and fleets**
 
-- [Mounts and host cache](mounts-and-cache.md) covers ext4 `-O
-  verity,project,quota` + `prjquota`, `terrane-cached --setup-root`, UIDs
-  `422..424`, FUSE 7.40 passthrough, composefs `--image`, `--mode following`
-  (`SIGHUP`), writable overlayfs mounts, and AOS sandbox integration.
-
-**Operate services, surfaces, jobs, and edge**
-
-- [Services and protocol surfaces](services-and-surfaces.md) covers
-  `modules/services/terrane.nix`, UIDs `420..425`, key custody for
-  `snapshotKeyFile`/`tsKeyFile`, running `terraned`/`terrane-compact`/`terrane-gc`,
-  disaster recovery (`restore`), and opt-in `nix`/`reapi`/`oci`/`actions`
-  exposures.
-- [Sharded tree jobs](jobs.md) explains `terrane-job`, `terrane job run` /
-  `status`, `ns = "jobs"` WAL `CursorRecord` checkpoints, crash/resume, and
-  `--fold --into`.
-- [Cloudflare edge worker](edge-worker.md) covers `pkgs.terrane-edge-dist`,
-  Wrangler bindings and secrets, the 6 served routes vs `421` fallback, and
-  zero-trust Hotcache verification.
+- [Tokens and provenance](tokens-and-provenance.md) — Disclosure domains,
+  issuing and attenuating capability tokens, quorum endorsements, `--selector`
+  routing, cross-domain `promote`, and emergency `recall`.
+- [Services and protocol surfaces](services-and-surfaces.md) — Choosing a
+  service topology, configuring `modules/services/terrane.nix`, managing
+  signing keys, disaster recovery (`restore`), and enabling OCI, REAPI, GitHub
+  Actions, and Nix cache surfaces.
+- [Cloudflare edge worker](edge-worker.md) — Building and deploying
+  `terrane-edge` on Cloudflare Workers in front of an R2 bucket.
 
 **Reference and troubleshooting**
 
-- [Reference](reference.md) is the reference hub and value-convention table,
-  linking to the [CLI reference](reference-cli.md) and the
-  [configuration reference](reference-config.md).
-- [Troubleshooting](troubleshooting.md) maps startup probe failures, `404`
-  authz rejections, edge `421` fallbacks, WAL gap quarantine,
-  `VerityDigestMismatch`, FUSE mount-namespace issues, `CatalogTiming` errors,
-  and recall-blocked promotions to concrete fixes.
-
-## Feature coverage map
-
-| Goal | Start here | Exhaustive details |
-| --- | --- | --- |
-| Decide whether a backend or kernel feature is supported | [Support boundaries](support.md) | [Configuration reference](reference-config.md) |
-| Run a first local store + gateway + compactor + GC pass | [Quickstart](quickstart.md) | [CLI reference](reference-cli.md) |
-| Branch, merge, diff, blame, tag, or replicate trees | [Trees and refs](trees-and-refs.md) | [CLI reference](reference-cli.md#commands) |
-| Issue/attenuate tokens, endorse, promote, or recall | [Tokens and provenance](tokens-and-provenance.md) | [Authz and provenance](../../engineering/terrane/authz-and-provenance.md) |
-| Set up fs-verity host cache, FUSE 7.40, composefs, or writable mounts | [Mounts and host cache](mounts-and-cache.md) | [Mounts and FUSE](../../engineering/terrane/mounts-and-fuse.md) |
-| Deploy AOS systemd services and Nix/REAPI/OCI/Actions caches | [Services and protocol surfaces](services-and-surfaces.md) | [Configuration reference](reference-config.md) |
-| Run resumable sharded tree jobs | [Sharded tree jobs](jobs.md) | [CLI reference](reference-cli.md#terrane-job) |
-| Deploy the Cloudflare Worker edge reader | [Cloudflare edge worker](edge-worker.md) | [Wire protocol and edge worker](../../engineering/terrane/wire-and-edge.md) |
-| Diagnose an error or exit code | [Troubleshooting](troubleshooting.md) | [CLI reference](reference-cli.md#exit-codes) |
+- [Reference](reference.md) — Hub linking to the
+  [CLI reference](reference-cli.md) (all 29 commands, flags, exit codes, and
+  environment variables) and the
+  [configuration reference](reference-config.md) (`config.toml`, Nix options,
+  and `--selector` grammar).
+- [Troubleshooting](troubleshooting.md) — Diagnosing common CLI errors, gateway
+  rejections, mount issues, compaction/GC failures, and recalls.
 
 ## Stability and source of truth
 
@@ -230,10 +215,9 @@ Terrane is under active development. The authoritative contracts are:
   [`formal/terrane/Terrane.lean`](../../../formal/terrane/Terrane.lean);
 - the CLI parser at
   [`crates/terrane/terrane-cli/src/parser.rs`](../../../crates/terrane/terrane-cli/src/parser.rs)
-  and daemon `--help` output on `terraned`, `terrane-compact`, `terrane-gc`,
-  `terrane-cached`, `terrane-seal`, `terrane-fuse`, and `terrane-job`; and
+  and `--help` output on each binary; and
 - the AOS system module at
   [`modules/services/terrane.nix`](../../../modules/services/terrane.nix).
 
-For implementation internals and qualification gates, continue to the
-[Terrane engineering guide](../../engineering/terrane/README.md).
+For architecture internals, wire formats, and qualification gates, continue to
+the [Terrane engineering guide](../../engineering/terrane/README.md).
