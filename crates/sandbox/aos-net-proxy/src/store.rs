@@ -1,10 +1,12 @@
 //! Domain-partitioned content-addressed [`FetchBlobStore`] implementations.
 //!
-//! - [`DiskFetchBlobStore`]: streams incoming chunks directly to `0o600` staging
-//!   files on disk (zero full-body RAM buffering on swapless hosts), enforces a
-//!   bounded cache budget with FIFO eviction, partitions lookup indices strictly
-//!   by disclosure domain, and creates hardlink aliases + metadata sidecars so
-//!   `sha256`, `sha512`, and `blake3` hits survive daemon restarts cleanly.
+//! - [`DiskFetchBlobStore`]: streams incoming chunks directly to `O_EXCL |
+//!   O_NOFOLLOW` `0o600` staging files on disk (zero full-body RAM buffering on
+//!   swapless hosts), commits immutable `0o400` blobs with atomic `.meta`
+//!   sidecars, scans `domains/` on startup to restore bounded FIFO cache
+//!   accounting across restarts, opens verified FDs while holding the cache
+//!   index lock (eliminating eviction-vs-open races), and partitions lookup
+//!   indices strictly by disclosure domain.
 //! - [`MemoryFetchBlobStore`]: deterministic domain-partitioned in-memory CAS
 //!   for unit and integration tests.
 
@@ -12,23 +14,105 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::fd::OwnedFd;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use bytes::Bytes;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use super::traits::{
-    BoxFuture, FetchBlobRef, FetchBlobStore, FetchBlobWriter, FetchDigest, ProxyError,
+    BoxFuture, FetchBlobRef, FetchBlobStore, FetchBlobWriter, FetchDigest, OpenedVerifiedBlob,
+    ProxyError,
 };
 
 /// Default disk cache budget for [`DiskFetchBlobStore`] (`2 GiB`).
 pub const DEFAULT_DISK_CACHE_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 static STAGING_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Ensures a private `0o700` staging directory exists and is not a symlink.
+///
+/// When `configured` is `None`, creates a dedicated per-process `0o700`
+/// subdirectory under `std::env::temp_dir()` instead of writing directly into
+/// world-writable `/tmp`.
+///
+/// # Errors
+/// Returns [`ProxyError::Storage`] if directory creation or safety checks fail.
+pub(crate) fn ensure_private_staging_dir(configured: Option<&Path>) -> Result<PathBuf, ProxyError> {
+    let dir = match configured {
+        Some(p) => p.to_path_buf(),
+        None => std::env::temp_dir().join(format!("aos-net-proxy-staging-{}", std::process::id())),
+    };
+
+    if let Ok(meta) = fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ProxyError::Storage {
+                message: format!(
+                    "staging path {} must be a real directory, not a symlink",
+                    dir.display()
+                ),
+            });
+        }
+        // SAFETY: `geteuid()` is always safe to call on Unix.
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(ProxyError::Storage {
+                message: format!(
+                    "staging directory {} is owned by uid {}, expected {euid}",
+                    dir.display(),
+                    meta.uid()
+                ),
+            });
+        }
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+            ProxyError::Storage {
+                message: format!("chmod 0700 {}: {err}", dir.display()),
+            }
+        })?;
+        return Ok(dir);
+    }
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)
+        .map_err(|err| ProxyError::Storage {
+            message: format!("mkdir {}: {err}", dir.display()),
+        })?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).map_err(|err| {
+        ProxyError::Storage {
+            message: format!("chmod 0700 {}: {err}", dir.display()),
+        }
+    })?;
+    Ok(dir)
+}
+
+/// Atomically creates a unique `0o600` staging file inside `staging_dir` using
+/// `O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`.
+///
+/// # Errors
+/// Returns [`ProxyError::Storage`] if the file cannot be created exclusively.
+pub(crate) fn create_exclusive_staging_file(
+    staging_dir: &Path,
+    prefix: &str,
+) -> Result<(PathBuf, File), ProxyError> {
+    let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = staging_dir.join(format!("{prefix}-{}-{seq}.tmp", std::process::id()));
+    let file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|err| ProxyError::Storage {
+            message: format!("create staging file {}: {err}", path.display()),
+        })?;
+    Ok((path, file))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct StoreLookupKey {
@@ -38,6 +122,8 @@ struct StoreLookupKey {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct BlobMetaSidecar {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    domain: Option<String>,
     size: u64,
     sha256: String,
     sha512: String,
@@ -135,7 +221,7 @@ impl CacheIndex {
 
 /// Production disk-backed [`FetchBlobStore`] streaming chunks to staging files
 /// with bounded total storage, restart durability across all three hash
-/// algorithms, and strict per-domain partitioning.
+/// algorithms, lock-held FD opening, and strict per-domain partitioning.
 #[derive(Debug, Clone)]
 pub struct DiskFetchBlobStore {
     root_dir: PathBuf,
@@ -145,22 +231,113 @@ pub struct DiskFetchBlobStore {
 
 impl DiskFetchBlobStore {
     /// Creates a new [`DiskFetchBlobStore`] rooted at `root_dir` with bounded
-    /// total cache budget `max_total_bytes`.
+    /// total cache budget `max_total_bytes`, scanning `root_dir/domains/` to
+    /// restore [`CacheIndex`] byte accounting and FIFO eviction order across
+    /// daemon restarts.
     ///
     /// # Errors
     /// Returns [`ProxyError::Storage`] if `root_dir` or `.staging` cannot be created.
     pub fn new(root_dir: PathBuf, max_total_bytes: u64) -> Result<Self, ProxyError> {
         let staging = root_dir.join(".staging");
-        fs::create_dir_all(&staging).map_err(|err| ProxyError::Storage {
-            message: format!("mkdir {}: {err}", staging.display()),
-        })?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|err| ProxyError::Storage {
+                message: format!("mkdir {}: {err}", staging.display()),
+            })?;
         let _ = fs::set_permissions(&root_dir, fs::Permissions::from_mode(0o700));
         let _ = fs::set_permissions(&staging, fs::Permissions::from_mode(0o700));
+
+        let mut index = CacheIndex::default();
+        let evicted = Self::scan_existing_domains(&root_dir, max_total_bytes, &mut index);
+        for old in evicted {
+            let _ = fs::remove_file(old);
+        }
+
         Ok(Self {
             root_dir,
             max_total_bytes,
-            index: Arc::new(Mutex::new(CacheIndex::default())),
+            index: Arc::new(Mutex::new(index)),
         })
+    }
+
+    fn scan_existing_domains(
+        root_dir: &Path,
+        max_total_bytes: u64,
+        index: &mut CacheIndex,
+    ) -> Vec<PathBuf> {
+        let domains_root = root_dir.join("domains");
+        let Ok(domain_dirs) = fs::read_dir(&domains_root) else {
+            return Vec::new();
+        };
+
+        let mut discovered: Vec<(SystemTime, FetchBlobRef, Vec<PathBuf>)> = Vec::new();
+        for dir_entry in domain_dirs.flatten() {
+            let domain_dir = dir_entry.path();
+            if !domain_dir.is_dir() {
+                continue;
+            }
+            let dir_tag = dir_entry.file_name().to_string_lossy().into_owned();
+            let Ok(files) = fs::read_dir(&domain_dir) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let name = file_entry.file_name();
+                let Some(name_str) = name.to_str() else {
+                    continue;
+                };
+                if !name_str.starts_with("sha256-") || !name_str.ends_with(".meta") {
+                    continue;
+                }
+                let meta_path = file_entry.path();
+                let Ok(raw_meta) = fs::read(&meta_path) else {
+                    continue;
+                };
+                let Ok(sidecar) = serde_json::from_slice::<BlobMetaSidecar>(&raw_meta) else {
+                    continue;
+                };
+                let Some((sha256, sha512, blake3)) = decode_sidecar_digests(&sidecar) else {
+                    continue;
+                };
+                let expected_meta_name = format!("sha256-{}.meta", hex::encode(sha256));
+                if name_str != expected_meta_name {
+                    continue;
+                }
+                let sha256_path = domain_dir.join(format!("sha256-{}", hex::encode(sha256)));
+                let Ok(blob_meta) = fs::symlink_metadata(&sha256_path) else {
+                    continue;
+                };
+                if !blob_meta.is_file() || blob_meta.len() != sidecar.size {
+                    continue;
+                }
+                let mtime = blob_meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                let domain_key = sidecar
+                    .domain
+                    .clone()
+                    .unwrap_or_else(|| format!("__tag__/{dir_tag}"));
+                let tracked_paths = tracked_blob_paths(&domain_dir, sha256, sha512, blake3);
+                let blob = FetchBlobRef {
+                    domain: domain_key,
+                    size: sidecar.size,
+                    sha256,
+                    sha512,
+                    blake3,
+                    path: Some(sha256_path),
+                    inline_bytes: None,
+                };
+                discovered.push((mtime, blob, tracked_paths));
+            }
+        }
+
+        // Oldest-first so FIFO eviction removes the oldest on-disk entries first.
+        discovered.sort_by_key(|(mtime, _, _)| *mtime);
+
+        let mut evicted_paths = Vec::new();
+        for (_, blob, paths) in discovered {
+            evicted_paths.extend(index.insert(blob, paths, max_total_bytes));
+        }
+        evicted_paths
     }
 
     /// Returns the root cache directory.
@@ -169,19 +346,23 @@ impl DiskFetchBlobStore {
         &self.root_dir
     }
 
+    /// Returns the configured maximum disk cache budget in bytes.
+    #[must_use]
+    pub const fn max_total_bytes(&self) -> u64 {
+        self.max_total_bytes
+    }
+
     /// Returns the total verified bytes currently tracked in the disk cache.
     pub async fn total_bytes(&self) -> u64 {
         self.index.lock().await.total_bytes
     }
 
     /// Opens an already-committed on-disk blob read-only (`O_RDONLY | O_NOFOLLOW | O_CLOEXEC`)
-    /// suitable for `SCM_RIGHTS` FD handoff without eviction races.
+    /// suitable for `SCM_RIGHTS` FD handoff without symlink traversal.
     ///
     /// # Errors
     /// Returns [`ProxyError::Storage`] if `path` cannot be opened safely.
     pub fn open_readonly_fd(path: &Path) -> Result<OwnedFd, ProxyError> {
-        use std::os::unix::fs::OpenOptionsExt;
-
         let file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
@@ -192,12 +373,8 @@ impl DiskFetchBlobStore {
         Ok(OwnedFd::from(file))
     }
 
-    /// Creates a temporary file in `.staging/`, writes `stream_fn`, reopens it
-    /// read-only, and **unlinks it immediately** so the returned `OwnedFd` pins
-    /// an unindexed inode (used for `FetchMode::UnverifiedRawForUnpack`).
-    ///
-    /// # Errors
-    /// Returns [`ProxyError::Storage`] if file creation or reopening fails.
+    /// Generates a unique staging path inside `.staging/`.
+    #[must_use]
     pub fn create_staging_path(&self) -> PathBuf {
         let seq = STAGING_SEQ.fetch_add(1, Ordering::Relaxed);
         self.root_dir
@@ -213,6 +390,80 @@ impl DiskFetchBlobStore {
     fn blob_filename(digest: &FetchDigest) -> String {
         format!("{}-{}", digest.alg().as_str(), digest.to_hex())
     }
+
+    fn lookup_disk_fallback(
+        &self,
+        domain: &str,
+        expected: &FetchDigest,
+    ) -> Option<(FetchBlobRef, Vec<PathBuf>)> {
+        let name = Self::blob_filename(expected);
+        let domain_dir = self.domain_dir(domain);
+        let blob_path = domain_dir.join(&name);
+        let meta_path = domain_dir.join(format!("{name}.meta"));
+        let meta = fs::symlink_metadata(&blob_path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        let raw_meta = fs::read(&meta_path).ok()?;
+        let sidecar = serde_json::from_slice::<BlobMetaSidecar>(&raw_meta).ok()?;
+        if sidecar.size != meta.len() {
+            return None;
+        }
+        if let Some(sidecar_domain) = &sidecar.domain
+            && sidecar_domain != domain
+        {
+            return None;
+        }
+        let (sha256, sha512, blake3) = decode_sidecar_digests(&sidecar)?;
+        let digest_matches = match expected {
+            FetchDigest::Sha256(exp) => exp == &sha256,
+            FetchDigest::Sha512(exp) => exp == &sha512,
+            FetchDigest::Blake3(exp) => exp == &blake3,
+        };
+        if !digest_matches {
+            return None;
+        }
+        let paths = tracked_blob_paths(&domain_dir, sha256, sha512, blake3);
+        let blob = FetchBlobRef {
+            domain: domain.to_string(),
+            size: meta.len(),
+            sha256,
+            sha512,
+            blake3,
+            path: Some(blob_path),
+            inline_bytes: None,
+        };
+        Some((blob, paths))
+    }
+}
+
+fn decode_sidecar_digests(sidecar: &BlobMetaSidecar) -> Option<([u8; 32], [u8; 64], [u8; 32])> {
+    let sha256_vec = hex::decode(&sidecar.sha256).ok()?;
+    let sha512_vec = hex::decode(&sidecar.sha512).ok()?;
+    let blake3_vec = hex::decode(&sidecar.blake3).ok()?;
+    let sha256 = <[u8; 32]>::try_from(sha256_vec).ok()?;
+    let sha512 = <[u8; 64]>::try_from(sha512_vec).ok()?;
+    let blake3 = <[u8; 32]>::try_from(blake3_vec).ok()?;
+    Some((sha256, sha512, blake3))
+}
+
+fn tracked_blob_paths(
+    domain_dir: &Path,
+    sha256: [u8; 32],
+    sha512: [u8; 64],
+    blake3: [u8; 32],
+) -> Vec<PathBuf> {
+    let s256 = hex::encode(sha256);
+    let s512 = hex::encode(sha512);
+    let b3 = hex::encode(blake3);
+    vec![
+        domain_dir.join(format!("sha256-{s256}")),
+        domain_dir.join(format!("sha512-{s512}")),
+        domain_dir.join(format!("blake3-{b3}")),
+        domain_dir.join(format!("sha256-{s256}.meta")),
+        domain_dir.join(format!("sha512-{s512}.meta")),
+        domain_dir.join(format!("blake3-{b3}.meta")),
+    ]
 }
 
 struct DiskBlobWriter {
@@ -268,16 +519,23 @@ impl FetchBlobWriter for DiskBlobWriter {
             }
 
             let domain_dir = self.store.domain_dir(&domain_owned);
-            fs::create_dir_all(&domain_dir).map_err(|err| ProxyError::Storage {
-                message: format!("mkdir {}: {err}", domain_dir.display()),
-            })?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&domain_dir)
+                .map_err(|err| ProxyError::Storage {
+                    message: format!("mkdir {}: {err}", domain_dir.display()),
+                })?;
 
-            let sha256_path = domain_dir.join(format!("sha256-{}", hex::encode(sha256)));
-            let sha512_path = domain_dir.join(format!("sha512-{}", hex::encode(sha512)));
-            let blake3_path = domain_dir.join(format!("blake3-{}", hex::encode(blake3)));
-            let meta_path = domain_dir.join(format!("sha256-{}.meta", hex::encode(sha256)));
+            let s256 = hex::encode(sha256);
+            let s512 = hex::encode(sha512);
+            let b3 = hex::encode(blake3);
+            let sha256_path = domain_dir.join(format!("sha256-{s256}"));
+            let sha512_path = domain_dir.join(format!("sha512-{s512}"));
+            let blake3_path = domain_dir.join(format!("blake3-{b3}"));
+            let meta_path = domain_dir.join(format!("sha256-{s256}.meta"));
 
-            let _ = fs::set_permissions(&self.tmp_path, fs::Permissions::from_mode(0o444));
+            let _ = fs::set_permissions(&self.tmp_path, fs::Permissions::from_mode(0o400));
             if let Err(err) = fs::rename(&self.tmp_path, &sha256_path)
                 && fs::symlink_metadata(&sha256_path).is_err()
             {
@@ -298,34 +556,38 @@ impl FetchBlobWriter for DiskBlobWriter {
             }
 
             let sidecar = BlobMetaSidecar {
+                domain: Some(domain_owned.clone()),
                 size: self.written,
-                sha256: hex::encode(sha256),
-                sha512: hex::encode(sha512),
-                blake3: hex::encode(blake3),
+                sha256: s256,
+                sha512: s512.clone(),
+                blake3: b3.clone(),
             };
-            if let Ok(meta_json) = serde_json::to_vec(&sidecar) {
-                let _ = fs::write(&meta_path, &meta_json);
-                let _ = fs::set_permissions(&meta_path, fs::Permissions::from_mode(0o444));
-                // Also link `.meta` for sha512 and blake3 restart lookups.
-                let sha512_meta = domain_dir.join(format!("sha512-{}.meta", hex::encode(sha512)));
-                let blake3_meta = domain_dir.join(format!("blake3-{}.meta", hex::encode(blake3)));
-                if fs::symlink_metadata(&sha512_meta).is_err() {
-                    let _ = fs::hard_link(&meta_path, &sha512_meta);
-                }
-                if fs::symlink_metadata(&blake3_meta).is_err() {
-                    let _ = fs::hard_link(&meta_path, &blake3_meta);
+            if let Ok(meta_json) = serde_json::to_vec(&sidecar)
+                && let Ok((meta_tmp, mut meta_file)) =
+                    create_exclusive_staging_file(&domain_dir, ".meta")
+            {
+                let write_ok = meta_file.write_all(&meta_json).is_ok() && meta_file.flush().is_ok();
+                drop(meta_file);
+                if write_ok {
+                    let _ = fs::set_permissions(&meta_tmp, fs::Permissions::from_mode(0o400));
+                    if fs::rename(&meta_tmp, &meta_path).is_ok() {
+                        let sha512_meta = domain_dir.join(format!("sha512-{s512}.meta"));
+                        let blake3_meta = domain_dir.join(format!("blake3-{b3}.meta"));
+                        if fs::symlink_metadata(&sha512_meta).is_err() {
+                            let _ = fs::hard_link(&meta_path, &sha512_meta);
+                        }
+                        if fs::symlink_metadata(&blake3_meta).is_err() {
+                            let _ = fs::hard_link(&meta_path, &blake3_meta);
+                        }
+                    } else {
+                        let _ = fs::remove_file(&meta_tmp);
+                    }
+                } else {
+                    let _ = fs::remove_file(&meta_tmp);
                 }
             }
 
-            let tracked_paths = vec![
-                sha256_path.clone(),
-                sha512_path,
-                blake3_path,
-                meta_path,
-                domain_dir.join(format!("sha512-{}.meta", hex::encode(sha512))),
-                domain_dir.join(format!("blake3-{}.meta", hex::encode(blake3))),
-            ];
-
+            let tracked_paths = tracked_blob_paths(&domain_dir, sha256, sha512, blake3);
             let blob = FetchBlobRef {
                 domain: domain_owned,
                 size: self.written,
@@ -375,35 +637,18 @@ impl FetchBlobStore for DiskFetchBlobStore {
             }
             drop(guard);
 
-            // Restart-durable disk lookup across all three hash algorithms via
-            // hardlink + `.meta` sidecar.
-            let name = Self::blob_filename(&expected_owned);
-            let domain_dir = self.domain_dir(&domain_owned);
-            let blob_path = domain_dir.join(&name);
-            let meta_path = domain_dir.join(format!("{name}.meta"));
-            if let Ok(meta) = fs::metadata(&blob_path)
-                && meta.is_file()
-                && let Ok(raw_meta) = fs::read(&meta_path)
-                && let Ok(sidecar) = serde_json::from_slice::<BlobMetaSidecar>(&raw_meta)
-                && sidecar.size == meta.len()
-                && let Ok(sha256_vec) = hex::decode(&sidecar.sha256)
-                && let Ok(sha512_vec) = hex::decode(&sidecar.sha512)
-                && let Ok(blake3_vec) = hex::decode(&sidecar.blake3)
-                && let (Ok(sha256), Ok(sha512), Ok(blake3)) = (
-                    <[u8; 32]>::try_from(sha256_vec),
-                    <[u8; 64]>::try_from(sha512_vec),
-                    <[u8; 32]>::try_from(blake3_vec),
-                )
-            {
-                return Ok(Some(FetchBlobRef {
-                    domain: domain_owned,
-                    size: meta.len(),
-                    sha256,
-                    sha512,
-                    blake3,
-                    path: Some(blob_path),
-                    inline_bytes: None,
-                }));
+            // Restart-durable disk fallback across all three hash algorithms via
+            // hardlink + verified `.meta` sidecar.
+            if let Some((blob, paths)) = self.lookup_disk_fallback(&domain_owned, &expected_owned) {
+                let evicted =
+                    self.index
+                        .lock()
+                        .await
+                        .insert(blob.clone(), paths, self.max_total_bytes);
+                for old in evicted {
+                    let _ = fs::remove_file(old);
+                }
+                return Ok(Some(blob));
             }
             Ok(None)
         })
@@ -414,11 +659,8 @@ impl FetchBlobStore for DiskFetchBlobStore {
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<Box<dyn FetchBlobWriter + Send>, ProxyError>> {
         Box::pin(async move {
-            let tmp_path = self.create_staging_path();
-            let file = File::create(&tmp_path).map_err(|err| ProxyError::Storage {
-                message: format!("create staging file {}: {err}", tmp_path.display()),
-            })?;
-            let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+            let staging = self.root_dir.join(".staging");
+            let (tmp_path, file) = create_exclusive_staging_file(&staging, "fetch")?;
             let writer: Box<dyn FetchBlobWriter + Send> = Box::new(DiskBlobWriter {
                 store: self.clone(),
                 tmp_path,
@@ -427,6 +669,36 @@ impl FetchBlobStore for DiskFetchBlobStore {
                 max_bytes,
             });
             Ok(writer)
+        })
+    }
+
+    fn open_verified_fd<'a>(
+        &'a self,
+        domain: &'a str,
+        expected: &'a FetchDigest,
+    ) -> BoxFuture<'a, Result<Option<OpenedVerifiedBlob>, ProxyError>> {
+        let domain_owned = domain.to_string();
+        let expected_owned = expected.clone();
+        Box::pin(async move {
+            let mut guard = self.index.lock().await;
+            if let Some(hit) = guard.get(&domain_owned, &expected_owned)
+                && let Some(path) = &hit.path
+                && let Ok(fd) = Self::open_readonly_fd(path)
+            {
+                return Ok(Some((hit, Some(fd))));
+            }
+            if let Some((blob, paths)) = self.lookup_disk_fallback(&domain_owned, &expected_owned)
+                && let Some(path) = &blob.path
+            {
+                let fd = Self::open_readonly_fd(path)?;
+                let evicted = guard.insert(blob.clone(), paths, self.max_total_bytes);
+                drop(guard);
+                for old in evicted {
+                    let _ = fs::remove_file(old);
+                }
+                return Ok(Some((blob, Some(fd))));
+            }
+            Ok(None)
         })
     }
 }

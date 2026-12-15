@@ -4,13 +4,16 @@
 //! `aos-sandboxd` pushes each sandbox's immutable identity and effective
 //! network/hostname policy on `start`, updates it atomically on live
 //! `allow`/`deny`, and removes it on `stop`. Revoking or narrowing a policy
-//! signals the sandbox's `watch` channel so active `HTTP CONNECT` tunnels
-//! terminate immediately.
+//! signals the sandbox's `watch` channel so active `HTTP CONNECT` tunnels and
+//! plain HTTP streams terminate immediately, and evicts pooled private-domain
+//! HTTP connections from the shared [`HttpClient`].
 
 use std::collections::BTreeMap;
-use std::os::fd::AsFd;
+use std::net::Ipv4Addr;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use aos_sandbox_core::net_proxy::{HostPattern, encode_so_mark};
 use aos_sandbox_core::spec::Network;
@@ -19,11 +22,14 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{RwLock, watch};
 
-use super::policy::{SandboxProxyPolicy, validate_domain};
-use super::traits::{PeerAuthenticator, PeerIdentity, ProxyError};
+use super::policy::{SandboxProxyPolicy, egress_class_for_domain, validate_domain};
+use super::traits::{HttpClient, PeerAuthenticator, PeerIdentity, ProxyError};
 
 /// Maximum JSON control frame size accepted on `admin.sock` (`256 KiB`).
 pub const MAX_ADMIN_FRAME_BYTES: usize = 256 * 1024;
+
+/// Default read/write timeout enforced on `admin.sock` connections (`30 s`).
+pub const DEFAULT_ADMIN_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 struct RegisteredEntry {
@@ -34,45 +40,105 @@ struct RegisteredEntry {
 }
 
 /// Thread-safe registry mapping `sandbox_id` -> live [`SandboxProxyPolicy`]
-/// plus a revocation notifier for active `CONNECT` tunnels.
-#[derive(Debug, Default)]
+/// plus a revocation notifier for active `CONNECT` tunnels and plain HTTP
+/// requests.
+#[derive(Default)]
 pub struct PolicyRegistry {
     entries: RwLock<BTreeMap<u64, RegisteredEntry>>,
+    http: Option<Arc<dyn HttpClient>>,
+}
+
+impl std::fmt::Debug for PolicyRegistry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PolicyRegistry")
+            .field("has_http_client", &self.http.is_some())
+            .finish_non_exhaustive()
+    }
 }
 
 impl PolicyRegistry {
-    /// Creates an empty [`PolicyRegistry`].
+    /// Creates an empty [`PolicyRegistry`] without an HTTP pool eviction hook.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Inserts or updates `policy`. When `revoke_active` is `true` (for example
-    /// on live `aos-sandbox deny`), any active `CONNECT` tunnels for this
-    /// sandbox are immediately notified to close.
-    pub async fn upsert(&self, policy: SandboxProxyPolicy, revoke_active: bool) {
-        let mut map = self.entries.write().await;
-        if let Some(existing) = map.get_mut(&policy.sandbox_id) {
-            existing.policy = policy;
-            if revoke_active {
-                let next_gen = existing.revoke_tx.borrow().wrapping_add(1);
-                let _ = existing.revoke_tx.send(next_gen);
-            }
-        } else {
-            let (revoke_tx, _rx) = watch::channel(0u64);
-            map.insert(policy.sandbox_id, RegisteredEntry { policy, revoke_tx });
+    /// Creates an empty [`PolicyRegistry`] wired to `http` so private-domain
+    /// keep-alive connections are evicted immediately on policy revocation or
+    /// sandbox removal.
+    #[must_use]
+    pub fn with_http_client(http: Arc<dyn HttpClient>) -> Self {
+        Self {
+            entries: RwLock::new(BTreeMap::new()),
+            http: Some(http),
         }
     }
 
-    /// Removes `sandbox_id` and signals all active `CONNECT` tunnels to close.
+    /// Inserts or updates `policy`. When `revoke_active` is `true` (for example
+    /// on live `aos-sandbox deny`), any active `CONNECT` tunnels and plain HTTP
+    /// streams for this sandbox are immediately notified to close, and any
+    /// pooled private-domain HTTP connections are evicted.
+    pub async fn upsert(&self, policy: SandboxProxyPolicy, revoke_active: bool) {
+        let mut domains_to_evict = Vec::new();
+        {
+            let mut map = self.entries.write().await;
+            if let Some(existing) = map.get_mut(&policy.sandbox_id) {
+                if revoke_active {
+                    if existing.policy.disclosure_domain != "public" {
+                        domains_to_evict.push(existing.policy.disclosure_domain.clone());
+                    }
+                    if policy.disclosure_domain != "public"
+                        && policy.disclosure_domain != existing.policy.disclosure_domain
+                    {
+                        domains_to_evict.push(policy.disclosure_domain.clone());
+                    }
+                }
+                existing.policy = policy;
+                if revoke_active {
+                    let next_gen = existing.revoke_tx.borrow().wrapping_add(1);
+                    let _ = existing.revoke_tx.send(next_gen);
+                }
+            } else {
+                if revoke_active && policy.disclosure_domain != "public" {
+                    domains_to_evict.push(policy.disclosure_domain.clone());
+                }
+                let (revoke_tx, _rx) = watch::channel(0u64);
+                map.insert(policy.sandbox_id, RegisteredEntry { policy, revoke_tx });
+            }
+        }
+        self.evict_private_domains(&domains_to_evict).await;
+    }
+
+    /// Removes `sandbox_id`, signals all active tunnels and streams to close,
+    /// and evicts pooled private-domain HTTP connections when applicable.
     pub async fn remove(&self, sandbox_id: u64) -> bool {
-        let mut map = self.entries.write().await;
-        if let Some(entry) = map.remove(&sandbox_id) {
-            let next_gen = entry.revoke_tx.borrow().wrapping_add(1);
-            let _ = entry.revoke_tx.send(next_gen);
-            true
-        } else {
-            false
+        let mut domains_to_evict = Vec::new();
+        let removed = {
+            let mut map = self.entries.write().await;
+            if let Some(entry) = map.remove(&sandbox_id) {
+                if entry.policy.disclosure_domain != "public" {
+                    domains_to_evict.push(entry.policy.disclosure_domain);
+                }
+                let next_gen = entry.revoke_tx.borrow().wrapping_add(1);
+                let _ = entry.revoke_tx.send(next_gen);
+                true
+            } else {
+                false
+            }
+        };
+        self.evict_private_domains(&domains_to_evict).await;
+        removed
+    }
+
+    async fn evict_private_domains(&self, domains: &[String]) {
+        let Some(http) = &self.http else {
+            return;
+        };
+        for domain in domains {
+            if domain != "public" {
+                let class = egress_class_for_domain(domain);
+                http.evict_egress_class(&class).await;
+            }
         }
     }
 
@@ -106,7 +172,7 @@ pub fn policy_to_json(policy: &SandboxProxyPolicy) -> Value {
             HostPattern::Wildcard(v) => json!({"kind": "wildcard", "value": v}),
         })
         .collect();
-    json!({
+    let mut obj = json!({
         "sandboxId": policy.sandbox_id,
         "mark": encode_so_mark(policy.sandbox_id),
         "disclosureDomain": policy.disclosure_domain,
@@ -115,13 +181,20 @@ pub fn policy_to_json(policy: &SandboxProxyPolicy) -> Value {
         "connectAllowed": policy.connect_allowed,
         "requireSniMatch": policy.require_sni_match,
         "allowFetchNetwork": policy.allow_fetch_network,
-    })
+    });
+    if let Some(ip) = policy.assigned_ip
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("assignedIp".to_string(), json!(ip.to_string()));
+    }
+    obj
 }
 
 /// Parses a [`SandboxProxyPolicy`] from an admin RPC JSON object.
 ///
 /// # Errors
-/// Returns [`ProxyError::Ipc`] or [`ProxyError::PolicyDenied`] on invalid fields.
+/// Returns [`ProxyError::Ipc`] or [`ProxyError::PolicyDenied`] on invalid or
+/// missing required fields (including mandatory non-empty `disclosureDomain`).
 pub fn policy_from_json(value: &Value) -> Result<SandboxProxyPolicy, ProxyError> {
     let sandbox_id = value
         .get("sandboxId")
@@ -137,7 +210,10 @@ pub fn policy_from_json(value: &Value) -> Result<SandboxProxyPolicy, ProxyError>
     let disclosure_domain = value
         .get("disclosureDomain")
         .and_then(Value::as_str)
-        .unwrap_or("public")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProxyError::Ipc {
+            message: "missing non-empty `disclosureDomain`".to_string(),
+        })?
         .to_string();
     validate_domain(&disclosure_domain)?;
 
@@ -192,6 +268,20 @@ pub fn policy_from_json(value: &Value) -> Result<SandboxProxyPolicy, ProxyError>
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
+    let assigned_ip = match value.get("assignedIp") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            Some(raw.parse::<Ipv4Addr>().map_err(|err| ProxyError::Ipc {
+                message: format!("invalid `assignedIp` `{raw}`: {err}"),
+            })?)
+        }
+        Some(_) => {
+            return Err(ProxyError::Ipc {
+                message: "invalid non-string `assignedIp`".to_string(),
+            });
+        }
+    };
+
     Ok(SandboxProxyPolicy {
         sandbox_id,
         disclosure_domain,
@@ -200,7 +290,40 @@ pub fn policy_from_json(value: &Value) -> Result<SandboxProxyPolicy, ProxyError>
         connect_allowed,
         require_sni_match,
         allow_fetch_network,
+        assigned_ip,
     })
+}
+
+/// Applies kernel `SO_RCVTIMEO` and `SO_SNDTIMEO` bounds on a Unix socket FD.
+pub(crate) fn set_socket_timeouts(fd: BorrowedFd<'_>, read: Duration, write: Duration) {
+    let rtv = duration_to_timeval(read);
+    let wtv = duration_to_timeval(write);
+    // SAFETY: `fd` is a live socket descriptor and `rtv`/`wtv` are initialized `timeval`s.
+    unsafe {
+        let _ = libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVTIMEO,
+            (&raw const rtv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+        let _ = libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDTIMEO,
+            (&raw const wtv).cast::<libc::c_void>(),
+            std::mem::size_of::<libc::timeval>() as libc::socklen_t,
+        );
+    }
+}
+
+fn duration_to_timeval(dur: Duration) -> libc::timeval {
+    let secs = i64::try_from(dur.as_secs()).unwrap_or(i64::MAX);
+    let usecs = i64::from(dur.subsec_micros());
+    libc::timeval {
+        tv_sec: secs,
+        tv_usec: usecs,
+    }
 }
 
 /// Serves the host-only admin control socket (`/run/aos-net-proxy/admin.sock`)
@@ -241,6 +364,12 @@ async fn handle_admin_conn(
     registry: Arc<PolicyRegistry>,
     peer_auth: Arc<dyn PeerAuthenticator>,
 ) -> Result<(), ProxyError> {
+    set_socket_timeouts(
+        stream.as_fd(),
+        DEFAULT_ADMIN_IO_TIMEOUT,
+        DEFAULT_ADMIN_IO_TIMEOUT,
+    );
+
     // Only authorized host broker/daemon processes may call admin.sock — never sandboxes.
     match peer_auth.authenticate_unix(stream.as_fd()) {
         Ok(PeerIdentity::HostBroker { .. }) => {}
@@ -304,13 +433,23 @@ async fn handle_admin_conn(
 /// Sends one admin RPC (`upsert`, `remove`, or `list`) to `admin_socket`.
 ///
 /// # Errors
-/// Returns [`ProxyError::Ipc`] if connecting, framing, or the remote reply fails.
+/// Returns [`ProxyError::Ipc`] or [`ProxyError::Timeout`] if connecting,
+/// framing, or the remote reply fails.
 pub async fn send_admin_rpc(admin_socket: &Path, request: &Value) -> Result<Value, ProxyError> {
-    let mut stream = UnixStream::connect(admin_socket)
-        .await
-        .map_err(|err| ProxyError::Ipc {
-            message: format!("connect {}: {err}", admin_socket.display()),
-        })?;
+    let mut stream =
+        tokio::time::timeout(DEFAULT_ADMIN_IO_TIMEOUT, UnixStream::connect(admin_socket))
+            .await
+            .map_err(|_| ProxyError::Timeout {
+                stage: "admin_connect".to_string(),
+            })?
+            .map_err(|err| ProxyError::Ipc {
+                message: format!("connect {}: {err}", admin_socket.display()),
+            })?;
+    set_socket_timeouts(
+        stream.as_fd(),
+        DEFAULT_ADMIN_IO_TIMEOUT,
+        DEFAULT_ADMIN_IO_TIMEOUT,
+    );
     write_frame(&mut stream, request).await?;
     read_frame(&mut stream).await
 }
@@ -327,45 +466,59 @@ async fn write_frame(stream: &mut UnixStream, val: &Value) -> Result<(), ProxyEr
     let len = u32::try_from(body.len()).map_err(|_| ProxyError::Ipc {
         message: "admin frame length overflow".to_string(),
     })?;
-    stream
-        .write_all(&len.to_be_bytes())
+    let write_fut = async {
+        stream
+            .write_all(&len.to_be_bytes())
+            .await
+            .map_err(|err| ProxyError::Ipc {
+                message: format!("write admin len: {err}"),
+            })?;
+        stream
+            .write_all(&body)
+            .await
+            .map_err(|err| ProxyError::Ipc {
+                message: format!("write admin body: {err}"),
+            })?;
+        stream.flush().await.map_err(|err| ProxyError::Ipc {
+            message: format!("flush admin frame: {err}"),
+        })
+    };
+    tokio::time::timeout(DEFAULT_ADMIN_IO_TIMEOUT, write_fut)
         .await
-        .map_err(|err| ProxyError::Ipc {
-            message: format!("write admin len: {err}"),
-        })?;
-    stream
-        .write_all(&body)
-        .await
-        .map_err(|err| ProxyError::Ipc {
-            message: format!("write admin body: {err}"),
-        })?;
-    stream.flush().await.map_err(|err| ProxyError::Ipc {
-        message: format!("flush admin frame: {err}"),
-    })
+        .map_err(|_| ProxyError::Timeout {
+            stage: "admin_write".to_string(),
+        })?
 }
 
 async fn read_frame(stream: &mut UnixStream) -> Result<Value, ProxyError> {
-    let mut hdr = [0u8; 4];
-    stream
-        .read_exact(&mut hdr)
+    let read_fut = async {
+        let mut hdr = [0u8; 4];
+        stream
+            .read_exact(&mut hdr)
+            .await
+            .map_err(|err| ProxyError::Ipc {
+                message: format!("read admin len: {err}"),
+            })?;
+        let len = u32::from_be_bytes(hdr) as usize;
+        if len > MAX_ADMIN_FRAME_BYTES {
+            return Err(ProxyError::Ipc {
+                message: format!("admin frame exceeds limit ({len})"),
+            });
+        }
+        let mut buf = vec![0u8; len];
+        stream
+            .read_exact(&mut buf)
+            .await
+            .map_err(|err| ProxyError::Ipc {
+                message: format!("read admin body: {err}"),
+            })?;
+        serde_json::from_slice(&buf).map_err(|err| ProxyError::Ipc {
+            message: format!("decode admin JSON: {err}"),
+        })
+    };
+    tokio::time::timeout(DEFAULT_ADMIN_IO_TIMEOUT, read_fut)
         .await
-        .map_err(|err| ProxyError::Ipc {
-            message: format!("read admin len: {err}"),
-        })?;
-    let len = u32::from_be_bytes(hdr) as usize;
-    if len > MAX_ADMIN_FRAME_BYTES {
-        return Err(ProxyError::Ipc {
-            message: format!("admin frame exceeds limit ({len})"),
-        });
-    }
-    let mut buf = vec![0u8; len];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|err| ProxyError::Ipc {
-            message: format!("read admin body: {err}"),
-        })?;
-    serde_json::from_slice(&buf).map_err(|err| ProxyError::Ipc {
-        message: format!("decode admin JSON: {err}"),
-    })
+        .map_err(|_| ProxyError::Timeout {
+            stage: "admin_read".to_string(),
+        })?
 }

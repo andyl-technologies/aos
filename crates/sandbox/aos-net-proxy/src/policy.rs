@@ -4,8 +4,14 @@
 //! `CONNECT`+SNI, and monotonic network attenuation decisions directly to the
 //! Lean-verified functions in [`aos_sandbox_core::net_proxy`].
 
-use std::net::{IpAddr, SocketAddr};
+use std::collections::BTreeSet;
+use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
+use aos_sandbox_core::addr::Cidr;
+use aos_sandbox_core::net_proxy::{is_ipv4_always_forbidden, is_ipv6_always_forbidden};
 use aos_sandbox_core::spec::{Allow, Network, Proto, Target, valid_terrane_domain};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -21,10 +27,58 @@ pub use aos_sandbox_core::net_proxy::{
     redirect_scheme_allowed, singleflight_route, valid_hostname,
 };
 
-use super::traits::{FetchDigest, FetchHashAlg, ProxyError};
+use super::traits::{EgressClass, FetchDigest, FetchHashAlg, ProxyError};
 
 /// Default maximum length in bytes accepted for a guest-supplied URL.
 pub const DEFAULT_MAX_URL_LEN: usize = 2048;
+
+/// Default IPv4 sandbox subnet (`10.200.0.0/16`) unconditionally denied as an
+/// outbound proxy destination even when covered by an explicit `Target::Cidr`.
+pub const DEFAULT_SANDBOX_SUBNET: Cidr = Cidr {
+    base: 0x0ac8_0000,
+    bits: 16,
+};
+
+const PROC_LOCAL_IP_REFRESH_TTL: Duration = Duration::from_secs(2);
+
+/// Unwraps IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their canonical IPv4 form.
+#[must_use]
+pub const fn canonical_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+    }
+}
+
+/// Computes the canonical [`EgressClass`] for a disclosure `domain`
+/// (`"public"` -> [`EgressClass::PublicInternet`], otherwise
+/// [`EgressClass::PrivateDomain`] keyed by a 16-hex BLAKE3 tag).
+#[must_use]
+pub fn egress_class_for_domain(domain: &str) -> EgressClass {
+    if domain == "public" {
+        EgressClass::PublicInternet
+    } else {
+        let tag = hex::encode(blake3::hash(domain.as_bytes()).as_bytes());
+        EgressClass::PrivateDomain {
+            domain_tag: tag[..16].to_string(),
+        }
+    }
+}
+
+fn format_origin(scheme: &str, host: &str, port: u16) -> String {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.contains(':') {
+        format!("{scheme}://[{bare}]:{port}")
+    } else {
+        format!("{scheme}://{bare}:{port}")
+    }
+}
 
 /// Host-administrator-configured content-addressed mirror endpoint.
 ///
@@ -67,14 +121,15 @@ impl MirrorEndpoint {
         format!("{}/by-hash/{}/{}", self.base_url, alg.as_str(), digest_hex)
     }
 
-    /// Returns the canonical origin (`scheme://host:port`) of this mirror for
-    /// cross-origin redirect auth stripping and connection-pool isolation.
+    /// Returns the canonical origin (`scheme://host:port`, with bracketed IPv6
+    /// literals) of this mirror for cross-origin redirect auth stripping and
+    /// connection-pool isolation.
     #[must_use]
     pub fn origin(&self) -> Option<String> {
         let parsed = Url::parse(&self.base_url).ok()?;
         let host = parsed.host_str()?;
         let port = parsed.port_or_known_default()?;
-        Some(format!("{}://{host}:{port}", parsed.scheme()))
+        Some(format_origin(parsed.scheme(), host, port))
     }
 }
 
@@ -208,6 +263,9 @@ pub struct SandboxProxyPolicy {
     pub require_sni_match: bool,
     /// Whether live content-addressed fetches are enabled for this sandbox.
     pub allow_fetch_network: bool,
+    /// Optional assigned sandbox IPv4 address verified against the accepted TCP
+    /// peer address in [`super::ConnectProxy`].
+    pub assigned_ip: Option<Ipv4Addr>,
 }
 
 impl SandboxProxyPolicy {
@@ -428,7 +486,7 @@ fn validate_parsed_url(parsed: &Url, allow_http: bool) -> Result<ParsedTarget, P
         });
     };
     let literal_ip = host_trimmed.parse::<IpAddr>().ok();
-    let origin = format!("{}://{host_trimmed}:{port}", parsed.scheme());
+    let origin = format_origin(parsed.scheme(), host_trimmed, port);
 
     Ok(ParsedTarget {
         url: parsed.as_str().to_string(),
@@ -659,10 +717,230 @@ pub trait EgressAuthorizer: Send + Sync {
     ) -> Result<(), ProxyError>;
 }
 
+#[derive(Debug)]
+struct CachedProcLocalIps {
+    refreshed_at: Instant,
+    ips: BTreeSet<IpAddr>,
+}
+
 /// Default [`EgressAuthorizer`] implementing the Lean-verified rules in
-/// [`aos_sandbox_core::net_proxy`].
-#[derive(Debug, Default, Clone, Copy)]
-pub struct SandboxNetworkAuthorizer;
+/// [`aos_sandbox_core::net_proxy`] plus host-side defense-in-depth against
+/// sandbox-subnet and local-interface SSRF.
+#[derive(Debug)]
+pub struct SandboxNetworkAuthorizer {
+    sandbox_subnet: Option<Cidr>,
+    static_local_ips: BTreeSet<IpAddr>,
+    refresh_proc_local_ips: bool,
+    proc_cache: Mutex<Option<CachedProcLocalIps>>,
+    #[cfg(test)]
+    allow_loopback_for_tests: bool,
+}
+
+impl Default for SandboxNetworkAuthorizer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SandboxNetworkAuthorizer {
+    /// Creates a deterministic [`SandboxNetworkAuthorizer`] blocking the default
+    /// sandbox subnet (`10.200.0.0/16`) without probing live host interfaces.
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            sandbox_subnet: Some(DEFAULT_SANDBOX_SUBNET),
+            static_local_ips: BTreeSet::new(),
+            refresh_proc_local_ips: false,
+            proc_cache: Mutex::new(None),
+            #[cfg(test)]
+            allow_loopback_for_tests: false,
+        }
+    }
+
+    /// Creates a production [`SandboxNetworkAuthorizer`] blocking `sandbox_subnet`
+    /// (defaulting to [`DEFAULT_SANDBOX_SUBNET`]) and every local host interface
+    /// IP collected at startup via `getifaddrs(3)` (when permitted) plus
+    /// `/proc/net/fib_trie` and `/proc/net/if_inet6` (refreshed periodically
+    /// without invoking netlink/bind syscalls under seccomp).
+    #[must_use]
+    pub fn from_host(sandbox_subnet: Option<Cidr>) -> Self {
+        let initial_ips = collect_local_interface_ips();
+        Self {
+            sandbox_subnet: Some(sandbox_subnet.unwrap_or(DEFAULT_SANDBOX_SUBNET)),
+            static_local_ips: initial_ips.clone(),
+            refresh_proc_local_ips: true,
+            proc_cache: Mutex::new(Some(CachedProcLocalIps {
+                refreshed_at: Instant::now(),
+                ips: initial_ips,
+            })),
+            #[cfg(test)]
+            allow_loopback_for_tests: false,
+        }
+    }
+
+    /// Creates a deterministic [`SandboxNetworkAuthorizer`] with an explicit
+    /// `sandbox_subnet` and explicit local host interface IP set (useful for
+    /// unit tests independent of the build host's NIC addresses).
+    #[must_use]
+    pub fn with_local_ips(
+        sandbox_subnet: Option<Cidr>,
+        local_ips: impl IntoIterator<Item = IpAddr>,
+    ) -> Self {
+        let static_local_ips = local_ips.into_iter().map(canonical_ip).collect();
+        Self {
+            sandbox_subnet,
+            static_local_ips,
+            refresh_proc_local_ips: false,
+            proc_cache: Mutex::new(None),
+            #[cfg(test)]
+            allow_loopback_for_tests: false,
+        }
+    }
+
+    /// Test-only escape hatch permitting loopback addresses for local mock
+    /// mirror servers. Never compiled into production binaries.
+    #[cfg(test)]
+    #[must_use]
+    pub const fn with_allow_loopback_for_tests(mut self, allow: bool) -> Self {
+        self.allow_loopback_for_tests = allow;
+        self
+    }
+
+    fn is_in_sandbox_subnet(&self, ip: IpAddr) -> bool {
+        matches!(
+            (self.sandbox_subnet, canonical_ip(ip)),
+            (Some(subnet), IpAddr::V4(v4)) if subnet.contains(u32::from(v4))
+        )
+    }
+
+    fn is_local_interface_ip(&self, ip: IpAddr) -> bool {
+        let canon = canonical_ip(ip);
+        if self.static_local_ips.contains(&canon) {
+            return true;
+        }
+        if !self.refresh_proc_local_ips {
+            return false;
+        }
+        if let Ok(mut guard) = self.proc_cache.lock() {
+            let needs_refresh = guard
+                .as_ref()
+                .is_none_or(|c| c.refreshed_at.elapsed() >= PROC_LOCAL_IP_REFRESH_TTL);
+            if needs_refresh {
+                let ips = collect_proc_net_local_ips();
+                *guard = Some(CachedProcLocalIps {
+                    refreshed_at: Instant::now(),
+                    ips,
+                });
+            }
+            if let Some(cache) = guard.as_ref() {
+                return cache.ips.contains(&canon);
+            }
+        }
+        false
+    }
+
+    #[cfg(test)]
+    fn loopback_allowed_for_test(&self, ip: IpAddr) -> bool {
+        self.allow_loopback_for_tests && canonical_ip(ip).is_loopback()
+    }
+
+    #[cfg(not(test))]
+    const fn loopback_allowed_for_test(&self, _ip: IpAddr) -> bool {
+        false
+    }
+}
+
+/// Collects local host interface IPs from `getifaddrs(3)` (if permitted by the
+/// sandbox/systemd address-family policy) merged with `/proc/net/fib_trie` and
+/// `/proc/net/if_inet6`.
+#[must_use]
+pub fn collect_local_interface_ips() -> BTreeSet<IpAddr> {
+    let mut ips = collect_getifaddrs();
+    ips.extend(collect_proc_net_local_ips());
+    ips
+}
+
+fn collect_getifaddrs() -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `ifap` is a valid out-pointer; freed with `freeifaddrs` on success.
+    if unsafe { libc::getifaddrs(&raw mut ifap) } != 0 || ifap.is_null() {
+        return out;
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node in the linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa_addr` points to a valid `sockaddr` header.
+            let family = i32::from(unsafe { (*ifa.ifa_addr).sa_family });
+            if family == libc::AF_INET {
+                // SAFETY: `sa_family == AF_INET` guarantees `sockaddr_in` layout.
+                let sin = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in>() };
+                let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                out.insert(IpAddr::V4(ip));
+            } else if family == libc::AF_INET6 {
+                // SAFETY: `sa_family == AF_INET6` guarantees `sockaddr_in6` layout.
+                let sin6 = unsafe { &*ifa.ifa_addr.cast::<libc::sockaddr_in6>() };
+                let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                out.insert(canonical_ip(IpAddr::V6(ip)));
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+    // SAFETY: `ifap` was returned by a successful `getifaddrs` call.
+    unsafe { libc::freeifaddrs(ifap) };
+    out
+}
+
+fn collect_proc_net_local_ips() -> BTreeSet<IpAddr> {
+    let mut out = BTreeSet::new();
+    if let Ok(raw) = fs::read_to_string("/proc/net/fib_trie") {
+        parse_fib_trie_local_ipv4(&raw, &mut out);
+    }
+    if let Ok(raw) = fs::read_to_string("/proc/net/if_inet6") {
+        parse_if_inet6_local_ipv6(&raw, &mut out);
+    }
+    out
+}
+
+/// Parses `/32 host LOCAL` IPv4 interface addresses out of Linux `/proc/net/fib_trie`.
+pub(crate) fn parse_fib_trie_local_ipv4(text: &str, out: &mut BTreeSet<IpAddr>) {
+    let mut last_ip: Option<Ipv4Addr> = None;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("|-- ") {
+            last_ip = rest.trim().parse::<Ipv4Addr>().ok();
+        } else if trimmed == "/32 host LOCAL"
+            && let Some(ip) = last_ip.take()
+        {
+            out.insert(IpAddr::V4(ip));
+        } else if trimmed.starts_with("+-- ") {
+            last_ip = None;
+        }
+    }
+}
+
+/// Parses local IPv6 interface addresses out of Linux `/proc/net/if_inet6`.
+pub(crate) fn parse_if_inet6_local_ipv6(text: &str, out: &mut BTreeSet<IpAddr>) {
+    for line in text.lines() {
+        let Some(hex_addr) = line.split_whitespace().next() else {
+            continue;
+        };
+        if hex_addr.len() != 32 {
+            continue;
+        }
+        if let Ok(bytes) = hex::decode(hex_addr)
+            && let Ok(arr) = <[u8; 16]>::try_from(bytes)
+        {
+            out.insert(canonical_ip(IpAddr::V6(Ipv6Addr::from(arr))));
+        }
+    }
+}
+
+const fn is_ipv6_ula(v6: Ipv6Addr) -> bool {
+    (v6.segments()[0] & 0xfe00) == 0xfc00
+}
 
 impl EgressAuthorizer for SandboxNetworkAuthorizer {
     fn authorize_connect(
@@ -675,6 +953,14 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
         observed_sni: Option<&str>,
     ) -> Result<(), ProxyError> {
         validate_domain(&policy.disclosure_domain)?;
+        if matches!(mode, FetchEgressMode::CacheOnly) {
+            return Err(ProxyError::PolicyDenied {
+                reason: format!(
+                    "outbound CONNECT `{host}:{port}` denied in cache-only mode (sandbox {})",
+                    policy.sandbox_id
+                ),
+            });
+        }
         let allow_tainted_cidr = matches!(
             mode,
             FetchEgressMode::AttenuatedNetwork {
@@ -727,9 +1013,69 @@ impl EgressAuthorizer for SandboxNetworkAuthorizer {
         addr: SocketAddr,
         mirror: Option<&MirrorEndpoint>,
     ) -> Result<(), ProxyError> {
+        let canon = canonical_ip(addr.ip());
+
+        // Unconditionally block the sandbox subnet and local host interface IPs
+        // even when covered by an explicit `Target::Cidr` or `allow_private_ip`
+        // mirror (unless explicitly overridden in a unit test for loopback).
+        if !self.loopback_allowed_for_test(canon) {
+            if self.is_in_sandbox_subnet(canon) {
+                return Err(ProxyError::PolicyDenied {
+                    reason: format!(
+                        "resolved address `{addr}` lies inside the forbidden sandbox subnet"
+                    ),
+                });
+            }
+            if self.is_local_interface_ip(canon) {
+                return Err(ProxyError::PolicyDenied {
+                    reason: format!(
+                        "resolved address `{addr}` matches a local host interface address"
+                    ),
+                });
+            }
+        }
+
         if let Some(endpoint) = mirror {
             if endpoint.allow_private_ip {
-                return Ok(());
+                if self.loopback_allowed_for_test(canon) {
+                    return Ok(());
+                }
+                match canon {
+                    IpAddr::V4(v4) => {
+                        if is_ipv4_always_forbidden(v4) {
+                            return Err(ProxyError::PolicyDenied {
+                                reason: format!(
+                                    "mirror resolved to unconditionally forbidden IPv4 `{addr}`"
+                                ),
+                            });
+                        }
+                        return Ok(());
+                    }
+                    IpAddr::V6(v6) => {
+                        if !mode.allow_ipv6() {
+                            return Err(ProxyError::PolicyDenied {
+                                reason: format!(
+                                    "mirror resolved to IPv6 `{addr}` while IPv6 egress is disabled"
+                                ),
+                            });
+                        }
+                        if !is_global_unicast_ipv6(v6) && !is_ipv6_ula(v6) {
+                            return Err(ProxyError::PolicyDenied {
+                                reason: format!(
+                                    "mirror resolved to forbidden IPv6 address `{addr}`"
+                                ),
+                            });
+                        }
+                        if is_ipv6_always_forbidden(v6) && !is_ipv6_ula(v6) {
+                            return Err(ProxyError::PolicyDenied {
+                                reason: format!(
+                                    "mirror resolved to unconditionally forbidden IPv6 `{addr}`"
+                                ),
+                            });
+                        }
+                        return Ok(());
+                    }
+                }
             }
             let internet_only = Network {
                 dns: true,

@@ -5,6 +5,7 @@
 //! firewall then disk), and `aos-sbx-net` helper invocations.
 
 use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
@@ -525,6 +526,9 @@ async fn handle_net_rule_change(
     }
 
     let all = list_sandboxes().unwrap_or_default();
+    let assigned_ip = u32::try_from(auth.sbx.meta.slot)
+        .ok()
+        .map(|slot| Ipv4Addr::from(ctx.policy.address(slot)));
     if is_allow {
         // Widening (`Net.widen`): disk first, then firewall, then live proxy & broker policy.
         write_spec(id, &auth.sbx.spec).map_err(|e| format!("write spec: {e}"))?;
@@ -536,16 +540,72 @@ async fn handle_net_rule_change(
                 );
                 return Ok(());
             }
-            let _ = super::net_proxy_sync::sync_sandbox_policy(ctx.config, &auth.sbx, false);
-            let _ = super::build_brokers::update_broker_network_policy(&auth.sbx);
+            if let Err(msg) = super::net_proxy_sync::sync_sandbox_policy_with_ip(
+                ctx.config,
+                &auth.sbx,
+                assigned_ip,
+                false,
+            ) {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "net-proxy", "message": msg}),
+                );
+                return Ok(());
+            }
+            if auth.sbx.spec.nesting.build_broker
+                && let Err(msg) = super::build_brokers::update_broker_network_policy(&auth.sbx)
+            {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "build-broker", "message": msg}),
+                );
+                return Ok(());
+            }
         }
     } else {
         // Narrowing (`Net.narrow`): revoke live proxy tunnels + update broker policy FIRST,
-        // then narrow firewall (`conntrack -D`), then persist to disk.
+        // then narrow firewall (`conntrack -D`), then persist to disk. Any revocation
+        // failure fails closed instead of silently returning `"ok"`.
         if auth.phase.active() {
-            let _ = super::net_proxy_sync::sync_sandbox_policy(ctx.config, &auth.sbx, true);
-            let _ = super::build_brokers::update_broker_network_policy(&auth.sbx);
-            if let Err(msg) = run_net_rules_helper(ctx.config, ctx.policy, &auth.sbx, &all) {
+            let proxy_res = super::net_proxy_sync::sync_sandbox_policy_with_ip(
+                ctx.config,
+                &auth.sbx,
+                assigned_ip,
+                true,
+            );
+            let broker_res = if auth.sbx.spec.nesting.build_broker {
+                super::build_brokers::update_broker_network_policy(&auth.sbx).map(|_| ())
+            } else {
+                Ok(())
+            };
+
+            // If live proxy revocation failed while `net_proxy_port` is configured,
+            // strip the proxy firewall rule immediately (fail-closed) before returning
+            // an explicit failure to the caller.
+            let include_proxy_rule = proxy_res.is_ok();
+            let fw_res = run_net_rules_helper_with_proxy(
+                ctx.config,
+                ctx.policy,
+                &auth.sbx,
+                &all,
+                include_proxy_rule,
+            );
+
+            if let Err(msg) = proxy_res {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "net-proxy", "message": msg}),
+                );
+                return Ok(());
+            }
+            if let Err(msg) = broker_res {
+                let _ = write_json_frame(
+                    stream,
+                    &json!({"version": 1, "result": "failed", "step": "build-broker", "message": msg}),
+                );
+                return Ok(());
+            }
+            if let Err(msg) = fw_res {
                 let _ = write_json_frame(
                     stream,
                     &json!({"version": 1, "result": "failed", "step": "net", "message": msg}),
@@ -613,6 +673,16 @@ pub(crate) fn run_net_rules_helper(
     sbx: &LoadedSandbox,
     all: &BTreeMap<u64, LoadedSandbox>,
 ) -> Result<(), String> {
+    run_net_rules_helper_with_proxy(config, policy, sbx, all, true)
+}
+
+fn run_net_rules_helper_with_proxy(
+    config: &DaemonConfig,
+    policy: &HostPolicy,
+    sbx: &LoadedSandbox,
+    all: &BTreeMap<u64, LoadedSandbox>,
+    allow_proxy_port: bool,
+) -> Result<(), String> {
     if !helper_exists(config, "aos-sbx-net") {
         return Ok(());
     }
@@ -622,7 +692,7 @@ pub(crate) fn run_net_rules_helper(
     let peers = same_owner_peers(policy, sbx, all);
     let forward = egress(addr, &peers, &sbx.spec.network);
     let host = host_in(addr, gw, &sbx.spec.network);
-    let proxy_port = (!sbx.spec.network.is_offline())
+    let proxy_port = (allow_proxy_port && !sbx.spec.network.is_offline())
         .then_some(config.net_proxy_port)
         .flatten();
     let script = install_with_proxy(policy.subnet, id, &forward, &host, gw, proxy_port);

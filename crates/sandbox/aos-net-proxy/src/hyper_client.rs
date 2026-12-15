@@ -303,12 +303,16 @@ impl HyperPinnedHttpClient {
                 Ok(FreshConn::H1(sender))
             }
             HttpScheme::Https => {
-                let server_name =
-                    ServerName::try_from(request.host_header.clone()).map_err(|err| {
-                        ProxyError::PolicyDenied {
-                            reason: format!("invalid TLS SNI `{}`: {err}", request.host_header),
-                        }
-                    })?;
+                let bare_host = request
+                    .host_header
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&request.host_header);
+                let server_name = ServerName::try_from(bare_host.to_string()).map_err(|err| {
+                    ProxyError::PolicyDenied {
+                        reason: format!("invalid TLS SNI `{}`: {err}", request.host_header),
+                    }
+                })?;
                 let tls = tokio::time::timeout(
                     request.connect_timeout,
                     self.tls_connector.connect(server_name, tcp),
@@ -364,7 +368,7 @@ enum FreshConn {
     H2(http2::SendRequest<Empty<Bytes>>),
 }
 
-fn build_hyper_request(
+pub(crate) fn build_hyper_request(
     req: &PinnedHttpRequest,
     is_h2: bool,
 ) -> Result<Request<Empty<Bytes>>, ProxyError> {
@@ -395,12 +399,20 @@ fn build_hyper_request(
         HttpScheme::Https => 443,
         HttpScheme::Http => 80,
     };
-    let authority = if port == default_port {
-        req.host_header.clone()
-    } else if req.host_header.contains(':') {
-        format!("[{}]:{port}", req.host_header)
+    let bare_host = req
+        .host_header
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&req.host_header);
+    let formatted_host = if bare_host.contains(':') {
+        format!("[{bare_host}]")
     } else {
-        format!("{}:{port}", req.host_header)
+        bare_host.to_string()
+    };
+    let authority = if port == default_port {
+        formatted_host
+    } else {
+        format!("{formatted_host}:{port}")
     };
 
     let uri_str = if is_h2 {
