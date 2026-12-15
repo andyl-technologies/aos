@@ -23,6 +23,7 @@ base64 = { workspace = true }
 blake3 = { workspace = true }
 bytes = { workspace = true }
 clap = { workspace = true }
+ed25519-dalek = { workspace = true }
 h2 = { workspace = true }
 hex = { workspace = true }
 http = { workspace = true }
@@ -31,11 +32,15 @@ prost = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
+terrane-authz = { workspace = true }
 terrane-catalog = { workspace = true }
 terrane-cbor = { workspace = true }
 terrane-core = { workspace = true }
+terrane-format = { workspace = true }
 terrane-index = { workspace = true }
 terrane-nar = { workspace = true }
+terrane-pack = { workspace = true }
+terrane-store = { workspace = true }
 terrane-surfaces = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

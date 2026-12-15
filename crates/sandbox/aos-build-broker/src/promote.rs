@@ -35,8 +35,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use sha2::{Digest as _, Sha256, Sha512};
 use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
 use terrane_catalog::wal::{EntryKind, WalEntry};
-use terrane_core::base::{ContentRef, Digest, Kind};
-use terrane_core::ident::object_id;
+use terrane_core::base::Digest;
+use terrane_format::manifest::store_file;
 use terrane_nar::{DEFAULT_STORE_DIR, Lit, StorePath, base32};
 use terrane_surfaces::nix::catalog::{
     Config as NixCatalogConfig, NIX_NAMESPACE, NixBinding, NixBindingPayload, NixBindingWalMeta,
@@ -1252,7 +1252,8 @@ where
     let meta_digest = Digest::try_from(meta_digest_bytes.as_slice())
         .map_err(|_| PromoteError::Catalog("invalid 32-byte metadata digest".to_string()))?;
 
-    let nar_content_ref = ContentRef::Inline(object_id(Kind::Chunk, &nar_bytes));
+    let (nar_content_ref, _) = store_file(&nar_bytes)
+        .map_err(|e| PromoteError::Catalog(format!("chunk NAR for Terrane manifest: {e}")))?;
     let payload_bytes = NixBindingPayload {
         store_path: store_path.clone(),
         narinfo: narinfo.clone(),
@@ -1261,7 +1262,8 @@ where
     }
     .encode()
     .map_err(|e| PromoteError::Catalog(e.to_string()))?;
-    let payload_content_ref = ContentRef::Inline(object_id(Kind::Chunk, &payload_bytes));
+    let (payload_content_ref, _) = store_file(&payload_bytes)
+        .map_err(|e| PromoteError::Catalog(format!("chunk NixBindingPayload: {e}")))?;
     let wal_meta = NixBindingWalMeta {
         payload_content_ref,
         nar_content_ref,

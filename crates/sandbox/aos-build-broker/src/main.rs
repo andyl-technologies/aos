@@ -104,8 +104,8 @@ struct Cli {
     #[arg(long)]
     network_policy: Option<PathBuf>,
 
-    /// Optional host directory receiving domain-partitioned canonical CBOR
-    /// Terrane WAL provenance records for promoted outputs.
+    /// Optional host Terrane `FsStore` directory receiving signed `ns = "nix"`
+    /// WAL segments and `TRNPACK` delta packs for promoted outputs.
     #[arg(long)]
     wal_dir: Option<PathBuf>,
 
