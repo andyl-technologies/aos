@@ -62,8 +62,19 @@ pub(super) async fn run(args: &ReleaseQualifyRunArgs, printer: &Printer) -> Resu
         Err(error) => {
             let retained = attempt_dir.keep();
             let failure_path = retained.join("failure.txt");
-            if let Err(write_error) = tokio::fs::write(&failure_path, format!("{error:#}\n")).await
-            {
+            let failure_path_for_write = failure_path.clone();
+            let diagnostics = format!("{error:#}\n");
+            let write_result = tokio::task::spawn_blocking(move || {
+                aos_fs::write_atomic(
+                    &failure_path_for_write,
+                    diagnostics.as_bytes(),
+                    aos_fs::AtomicWriteOptions::new().mode(0o600),
+                )
+            })
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|res| res.map_err(anyhow::Error::from));
+            if let Err(write_error) = write_result {
                 eprintln!(
                     "warning: failed to write qualification failure diagnostics to {}: {write_error}",
                     failure_path.display()

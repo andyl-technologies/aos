@@ -105,6 +105,14 @@
         }
       ];
       domainScript = ''
+        NATIVE_IMAGE_COMMON = types.ModuleType("_native_image_common")
+        sys.modules[NATIVE_IMAGE_COMMON.__name__] = NATIVE_IMAGE_COMMON
+        exec(compile(${builtins.toJSON (builtins.readFile ./_native_image_common.py)},
+            "_native_image_common.py", "exec"), NATIVE_IMAGE_COMMON.__dict__)
+        IMAGE_ORACLES = types.ModuleType("_ability_effect_boundary_oracles")
+        sys.modules[IMAGE_ORACLES.__name__] = IMAGE_ORACLES
+        exec(compile(${builtins.toJSON (builtins.readFile ./_ability_effect_boundary_oracles.py)},
+            "_ability_effect_boundary_oracles.py", "exec"), IMAGE_ORACLES.__dict__)
         IMAGE_FLIGHTS = types.ModuleType("native_image_flights")
         IMAGE_FLIGHTS.__dict__.update(globals())
         exec(compile(${builtins.toJSON (builtins.readFile ./ability-effect-boundary-rollout.py)},

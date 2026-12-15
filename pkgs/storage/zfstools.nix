@@ -13,10 +13,11 @@
   service-management,
   storage-interface,
 }: let
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
   version = "0.3.6";
   runtimePath = "${zfs}/bin:${zfs}/sbin:${coreutils}/bin:${mariadb}/bin:${postgresql}/bin";
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxPublic;
     pname = "zfstools";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -44,48 +45,37 @@ in
       hash = "sha256-BgES2J8R6VQV8HzbwF/vKaahvFBGBGxW038WsSMvss8=";
     };
 
-    buildDeps = [];
     runtimeDeps = [ruby zfs coreutils mariadb postgresql];
     propagatedDeps = [];
 
     module = ./_zfstools;
     moduleDeps = [service-management storage-interface];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd zfstools-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin" "$out/lib"
-          cp -R bin/. "$out/bin/"
-          cp -R lib/. "$out/lib/"
+    sourceRoot = "zfstools-${version}";
 
-          for script in "$out"/bin/*; do
-            sed -i '1c #!${ruby}/bin/ruby' "$script"
-            ${lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
-            # GetoptLong is a bundled gem; activate its loader explicitly
-            # when the cross-built interpreter omits automatic gem startup.
-            sed -i '2i require "rubygems"' "$script"
-          ''}chmod 0755 "$script"
-          done
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/lib"
+      cp -R bin/. "$out/bin/"
+      cp -R lib/. "$out/lib/"
 
-          # The upstream library intentionally invokes the ZFS and optional
-          # database clients by name. Give those subprocesses an exact,
-          # source-built runtime path without relying on a global environment.
-          sed -i "2iENV['PATH'] = '${runtimePath}:' + ENV.fetch('PATH', String.new)" \
-            "$out/lib/zfstools.rb"
+      for script in "$out"/bin/*; do
+        sed -i '1c #!${ruby}/bin/ruby' "$script"
+        ${lib.optionalString (stdenv.isCross && stdenv.hostPlatform.isLinux) ''
+        # GetoptLong is a bundled gem; activate its loader explicitly
+        # when the cross-built interpreter omits automatic gem startup.
+        sed -i '2i require "rubygems"' "$script"
+      ''}chmod 0755 "$script"
+      done
 
-          "$out/bin/zfs-auto-snapshot" > usage.txt
-          grep -q '^Usage:' usage.txt
-        '';
-      }
-    ];
+      # The upstream library intentionally invokes the ZFS and optional
+      # database clients by name. Give those subprocesses an exact,
+      # source-built runtime path without relying on a global environment.
+      sed -i "2iENV['PATH'] = '${runtimePath}:' + ENV.fetch('PATH', String.new)" \
+        "$out/lib/zfstools.rb"
+
+      "$out/bin/zfs-auto-snapshot" > usage.txt
+      grep -q '^Usage:' usage.txt
+    '';
 
     checks = {
       testing,

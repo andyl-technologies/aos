@@ -7,6 +7,7 @@
 //! upstream mirrors — and pushed as zstd-compressed NARs, so subsequent
 //! builds can substitute them from the cache instead of the network.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::time::Instant;
 
@@ -15,11 +16,15 @@ use sha2::{Digest, Sha256};
 
 use aos_nar::info as narinfo;
 use aos_nix::NixCli;
+use aos_nix::drv::FixedOutputDrv;
 
 use crate::backend::CacheBackend;
 use crate::compress::streaming_compress;
 use crate::discover;
 use crate::progress::CacheReporter;
+
+/// Batch size for querying missing FOD hashes from the cache backend.
+const MISSING_QUERY_CHUNK_SIZE: usize = 500;
 
 /// Parameters describing one fixed-output derivation prefetch operation.
 #[derive(Debug, Clone)]
@@ -68,155 +73,35 @@ pub async fn prefetch(
     backend: &dyn CacheBackend,
     request: &PrefetchRequest<'_>,
 ) -> Result<()> {
-    let PrefetchRequest {
-        installables,
-        file,
-        attr,
-        expr,
-        target,
-        jobs: _jobs,
-        dry_run,
-    } = *request;
-
     let start = Instant::now();
     let nix = NixCli::new(0);
 
-    // 1. Resolve to .drv path(s).
     printer.info("Resolving installables to derivations...");
-    let mut all_fods = Vec::new();
-
-    for installable in installables {
-        let drv = discover::resolve_to_drv(
-            &nix,
-            file.map(Path::new),
-            attr,
-            expr,
-            Some(installable),
-            target,
-        )?;
-        let fods = discover::discover_fods(&nix, &drv)?;
-        all_fods.extend(fods);
-    }
-
-    // If no installables, use attr/expr.
-    if installables.is_empty() {
-        let drv = discover::resolve_to_drv(&nix, file.map(Path::new), attr, expr, None, target)?;
-        let fods = discover::discover_fods(&nix, &drv)?;
-        all_fods.extend(fods);
-    }
-
+    let all_fods = discover_request_fods(&nix, request)?;
     if all_fods.is_empty() {
         printer.info("No fixed-output derivations found.");
         return Ok(());
     }
-
     printer.info(&format!("{} FODs discovered", all_fods.len()));
 
-    // 2. Query missing from cache (in chunks of 500).
-    let store_hashes: Vec<&str> = all_fods
-        .iter()
-        .map(|f| narinfo::store_hash(&f.output_path))
-        .collect();
-    let mut missing_hashes = Vec::new();
-    for chunk in store_hashes.chunks(500) {
-        let mut chunk_missing = backend.query_missing(chunk).await?;
-        missing_hashes.append(&mut chunk_missing);
-    }
-
-    let missing_fods: Vec<_> = all_fods
-        .iter()
-        .filter(|f| {
-            let hash = narinfo::store_hash(&f.output_path);
-            missing_hashes.contains(&hash.to_string())
-        })
-        .collect();
-
+    let missing_fods = query_missing_fods(backend, &all_fods).await?;
     if missing_fods.is_empty() {
         printer.success("All sources already cached.");
         return Ok(());
     }
-
     printer.info(&format!(
         "{}/{} sources need fetching and pushing",
         missing_fods.len(),
         all_fods.len()
     ));
 
-    if dry_run {
-        for fod in &missing_fods {
-            printer.plain(&format!(
-                "  {} ({})",
-                fod.name,
-                fod.url.as_deref().unwrap_or("no url")
-            ));
-        }
-        printer.info("Dry run — nothing fetched.");
+    if request.dry_run {
+        report_dry_run_fods(&missing_fods, printer);
         return Ok(());
     }
 
-    // 3. Realise missing FODs (fetches sources from upstream).
-    printer.info("Realising sources...");
-    for fod in &missing_fods {
-        if let Err(e) = nix.realise(&fod.drv_path) {
-            printer.warning(&format!(
-                "failed to realise {} (will skip upload): {e}",
-                fod.drv_path
-            ));
-        }
-    }
-
-    // 4. Push realised FODs to cache using streaming compression.
-    backend.ensure_cache_info("/nix/store").await?;
-
-    let mut pushed = 0u64;
-    for fod in &missing_fods {
-        if !nix.is_valid(&fod.output_path)? {
-            continue;
-        }
-
-        let info = match nix.path_info(&fod.output_path) {
-            Ok(i) => i,
-            Err(e) => {
-                printer.warning(&format!(
-                    "failed to get path info for {}: {e}",
-                    fod.output_path
-                ));
-                continue;
-            }
-        };
-
-        // Streaming compression: nix-store --dump | zstd -> compressed bytes.
-        let compressed = streaming_compress(&fod.output_path, "zstd", 3)?;
-        let file_hash = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
-        let file_size = compressed.len() as u64;
-        let nar_filename = format!("{}.nar.zst", file_hash.replace(':', "-"));
-
-        let ref_basenames: Vec<String> = info
-            .references
-            .iter()
-            .map(|r| narinfo::basename(r).to_string())
-            .collect();
-
-        let nar_url = format!("nar/{nar_filename}");
-        let ni = narinfo::from_path_info(&narinfo::PathInfoParams {
-            path: &fod.output_path,
-            nar_hash: &info.nar_hash,
-            nar_size: info.nar_size,
-            references: &ref_basenames,
-            deriver: info.deriver.as_deref().map(narinfo::basename),
-            signatures: &info.signatures,
-            file_hash: &file_hash,
-            file_size,
-            compression: "zstd",
-            nar_url: &nar_url,
-        });
-
-        let hash = narinfo::store_hash(&fod.output_path);
-        backend.put_nar(&nar_filename, &compressed).await?;
-        backend.put_narinfo(hash, &narinfo::format(&ni)).await?;
-
-        pushed += 1;
-    }
+    realise_fods(&nix, &missing_fods, printer);
+    let pushed = push_realised_fods(&nix, backend, &missing_fods, printer).await?;
 
     let elapsed = start.elapsed();
     printer.success(&format!(
@@ -224,6 +109,158 @@ pub async fn prefetch(
         all_fods.len(),
         elapsed.as_secs_f64()
     ));
-
     Ok(())
+}
+
+/// Resolves every installable (or `attr`/`expr` fallback) to its derivation and
+/// collects all fixed-output derivations in their closures.
+fn discover_request_fods(
+    nix: &NixCli,
+    request: &PrefetchRequest<'_>,
+) -> Result<Vec<FixedOutputDrv>> {
+    let file = request.file.map(Path::new);
+    let mut all_fods = Vec::new();
+
+    if request.installables.is_empty() {
+        let drv =
+            discover::resolve_to_drv(nix, file, request.attr, request.expr, None, request.target)?;
+        all_fods.extend(discover::discover_fods(nix, &drv)?);
+        return Ok(all_fods);
+    }
+
+    for installable in request.installables {
+        let drv = discover::resolve_to_drv(
+            nix,
+            file,
+            request.attr,
+            request.expr,
+            Some(installable),
+            request.target,
+        )?;
+        all_fods.extend(discover::discover_fods(nix, &drv)?);
+    }
+
+    Ok(all_fods)
+}
+
+/// Queries the backend in chunks and returns the subset of FODs absent from cache.
+async fn query_missing_fods<'a>(
+    backend: &dyn CacheBackend,
+    all_fods: &'a [FixedOutputDrv],
+) -> Result<Vec<&'a FixedOutputDrv>> {
+    let store_hashes: Vec<&str> = all_fods
+        .iter()
+        .map(|f| narinfo::store_hash(&f.output_path))
+        .collect();
+    let mut missing_hashes = HashSet::new();
+    for chunk in store_hashes.chunks(MISSING_QUERY_CHUNK_SIZE) {
+        missing_hashes.extend(backend.query_missing(chunk).await?);
+    }
+
+    Ok(all_fods
+        .iter()
+        .filter(|f| missing_hashes.contains(narinfo::store_hash(&f.output_path)))
+        .collect())
+}
+
+/// Prints the list of missing FODs for `--dry-run`.
+fn report_dry_run_fods(missing_fods: &[&FixedOutputDrv], printer: &dyn CacheReporter) {
+    for fod in missing_fods {
+        printer.plain(&format!(
+            "  {} ({})",
+            fod.name,
+            fod.url.as_deref().unwrap_or("no url")
+        ));
+    }
+    printer.info("Dry run — nothing fetched.");
+}
+
+/// Realises each missing FOD, warning and continuing on individual failures.
+fn realise_fods(nix: &NixCli, missing_fods: &[&FixedOutputDrv], printer: &dyn CacheReporter) {
+    printer.info("Realising sources...");
+    for fod in missing_fods {
+        if let Err(e) = nix.realise(&fod.drv_path) {
+            printer.warning(&format!(
+                "failed to realise {} (will skip upload): {e}",
+                fod.drv_path
+            ));
+        }
+    }
+}
+
+/// Compresses and uploads every valid realised FOD to the cache backend.
+async fn push_realised_fods(
+    nix: &NixCli,
+    backend: &dyn CacheBackend,
+    missing_fods: &[&FixedOutputDrv],
+    printer: &dyn CacheReporter,
+) -> Result<u64> {
+    backend.ensure_cache_info("/nix/store").await?;
+
+    let mut pushed = 0u64;
+    for fod in missing_fods {
+        if push_single_fod(nix, backend, fod, printer).await? {
+            pushed += 1;
+        }
+    }
+    Ok(pushed)
+}
+
+/// Uploads one realised FOD as a zstd-compressed NAR plus narinfo.
+///
+/// Returns `Ok(true)` if the path was pushed, or `Ok(false)` when skipped
+/// because realisation did not produce a valid store path or path-info lookup
+/// failed.
+async fn push_single_fod(
+    nix: &NixCli,
+    backend: &dyn CacheBackend,
+    fod: &FixedOutputDrv,
+    printer: &dyn CacheReporter,
+) -> Result<bool> {
+    if !nix.is_valid(&fod.output_path)? {
+        return Ok(false);
+    }
+
+    let info = match nix.path_info(&fod.output_path) {
+        Ok(i) => i,
+        Err(e) => {
+            printer.warning(&format!(
+                "failed to get path info for {}: {e}",
+                fod.output_path
+            ));
+            return Ok(false);
+        }
+    };
+
+    // Streaming compression: nix-store --dump | zstd -> compressed bytes.
+    let compressed = streaming_compress(&fod.output_path, "zstd", 3)?;
+    let file_hash = format!("sha256:{}", hex::encode(Sha256::digest(&compressed)));
+    let file_size = compressed.len() as u64;
+    let nar_filename = format!("{}.nar.zst", file_hash.replace(':', "-"));
+
+    let ref_basenames: Vec<String> = info
+        .references
+        .iter()
+        .map(|r| narinfo::basename(r).to_string())
+        .collect();
+
+    let nar_url = format!("nar/{nar_filename}");
+    let ni = narinfo::from_path_info(&narinfo::PathInfoParams {
+        path: &fod.output_path,
+        nar_hash: &info.nar_hash,
+        nar_size: info.nar_size,
+        references: &ref_basenames,
+        deriver: info.deriver.as_deref().map(narinfo::basename),
+        signatures: &info.signatures,
+        file_hash: &file_hash,
+        file_size,
+        compression: "zstd",
+        nar_url: &nar_url,
+    });
+
+    let hash = narinfo::store_hash(&fod.output_path);
+    backend.put_nar(&nar_filename, &compressed).await?;
+    backend.put_narinfo(hash, &narinfo::format(&ni)).await?;
+
+    Ok(true)
 }

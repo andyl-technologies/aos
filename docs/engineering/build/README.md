@@ -56,7 +56,9 @@ language builders under `pkgs/build-support/_builders/`:
 
 Focused family-specific builders outside `_language-builders.nix` factor out repeated recipe boilerplate:
 
-- `pkgs/build-support/_make-package.nix` — shared builder for plain-Makefile packages with configurable subdirectories, flags, targets, optional check phases, and `overrideAttrs` preservation
+- `pkgs/build-support/_archive-package.nix` — shared builder for archive-unpacking packages that unpack a source archive, apply optional patch/check steps, and install files directly with `overrideAttrs` preservation
+- `pkgs/build-support/_go-env.nix` — offline Go build environment snippet configuring `GOPATH`, `GOCACHE`, `GOPROXY=off`, `CGO_ENABLED`, optional `GOFLAGS`, cross-compilation `GOOS`/`GOARCH`, and optional `$GOPATH/src` workspace linking (`gopathImportPath`)
+- `pkgs/build-support/_make-package.nix` — shared builder for plain-Makefile packages with configurable subdirectories, flags, targets, optional `patchPhase`/`configurePhase`, optional pre- or post-install check phases (`checkAfterInstall`), and `overrideAttrs` preservation
 - `pkgs/build-support/_perl-module.nix` — shared builder for pure-Perl CPAN modules with build-time import validation and explicit runtime-closure retention
 - `pkgs/build-support/_perl-xs-module.nix` — shared builder for compiled Perl XS (`ExtUtils::MakeMaker`) CPAN modules with deterministic install cleanup and cross-compilation support
 - `pkgs/libs/_docbook-xml.nix` — shared builder for DocBook XML 4.x document type definitions

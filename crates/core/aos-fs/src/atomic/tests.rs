@@ -1,9 +1,12 @@
 //! Unit tests for atomic file publication, staged writes, and directory sync.
 
-use std::fs;
-use std::io::Cursor;
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{Cursor, Write};
 use std::os::unix::fs::{MetadataExt as _, symlink};
+use std::path::Path;
 
+use rustix::fs::Mode;
 use tempfile::TempDir;
 
 use super::*;

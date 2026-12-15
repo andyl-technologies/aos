@@ -29,8 +29,9 @@
   # The installed script targets Perl on the host platform; build checks run
   # with native Perl so a Linux builder can validate Darwin output.
   buildPerl = buildPackages.perl;
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "cloc";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -61,32 +62,22 @@ in
     buildDeps = [buildPerl];
     runtimeDeps = [perl] ++ modules;
     propagatedDeps = [];
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd cloc-${version}/Unix
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/bin" "$out/share/man/man1"
-          sed -i \
-            -e "1s|^#!.*|#!${perl}/bin/perl|" \
-            -e "2i use lib qw(${modulePath});" \
-            cloc
-          install -m 0755 cloc "$out/bin/cloc"
-          ${buildPerl}/bin/pod2man --section=1 --release='cloc ${version}' cloc.1.pod cloc.1
-          install -m 0644 cloc.1 "$out/share/man/man1/cloc.1"
+    sourceRoot = "cloc-${version}/Unix";
 
-          ${buildPerl}/bin/perl "$out/bin/cloc" --version | grep -qx '${version}'
-          printf 'fn main() {}\n' > example.rs
-          ${buildPerl}/bin/perl "$out/bin/cloc" --quiet --csv example.rs | grep -q ',Rust,'
-        '';
-      }
-    ];
+    installPhase = ''
+      mkdir -p "$out/bin" "$out/share/man/man1"
+      sed -i \
+        -e "1s|^#!.*|#!${perl}/bin/perl|" \
+        -e "2i use lib qw(${modulePath});" \
+        cloc
+      install -m 0755 cloc "$out/bin/cloc"
+      ${buildPerl}/bin/pod2man --section=1 --release='cloc ${version}' cloc.1.pod cloc.1
+      install -m 0644 cloc.1 "$out/share/man/man1/cloc.1"
+
+      ${buildPerl}/bin/perl "$out/bin/cloc" --version | grep -qx '${version}'
+      printf 'fn main() {}\n' > example.rs
+      ${buildPerl}/bin/perl "$out/bin/cloc" --quiet --csv example.rs | grep -q ',Rust,'
+    '';
     checks = {
       testing,
       self,

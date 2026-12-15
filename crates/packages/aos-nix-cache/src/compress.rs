@@ -21,11 +21,33 @@ pub use spool::{CompressedSpool, streaming_compress_to_file};
 
 use std::io::{BufWriter, Write};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
+use aos_core::io::read_bounded_draining;
 use aos_nar::export::ExportTrailer;
 use aos_nix::{NixCli, aos_nix_env};
+use aos_proc::ProcessGroupGuard;
+
+/// Maximum wall-clock time permitted for a single `nix-store --import` invocation.
+const NIX_IMPORT_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Grace period between `SIGTERM` and `SIGKILL` when `nix-store --import` times out.
+const NIX_IMPORT_KILL_GRACE: Duration = Duration::from_secs(5);
+
+/// Polling interval while waiting for `nix-store --import` within its deadline.
+const NIX_IMPORT_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Maximum stdout bytes captured from `nix-store --import` (64 KiB).
+const MAX_IMPORT_STDOUT_BYTES: usize = 64 * 1024;
+
+/// Maximum stderr bytes retained from `nix-store --import` for diagnostics (256 KiB).
+const MAX_IMPORT_STDERR_BYTES: usize = 256 * 1024;
+
+/// Default stdin pipe write buffer size when no explicit buffer size is configured.
+const DEFAULT_IMPORT_BUFFER_BYTES: usize = 256 * 1024;
 
 /// Runs `nix-store --export <path>` and collects the resulting
 /// export-format stream (raw NAR + Nix export trailer, uncompressed).
@@ -136,47 +158,147 @@ pub fn streaming_import_with_buffer_size(
     // Build export format: NAR + trailer.
     let trailer = ExportTrailer::new(store_path, full_refs, full_deriver);
 
-    // Spawn nix-store --import and pipe the export data.
-    let mut child = std::process::Command::new("nix-store")
-        .envs(aos_nix_env())
-        .arg("--import")
+    let mut command = std::process::Command::new("nix-store");
+    command.envs(aos_nix_env()).arg("--import");
+
+    run_streaming_import(
+        command,
+        store_path,
+        &nar_data,
+        &trailer,
+        ImportRunOptions {
+            buffer_size,
+            timeout: NIX_IMPORT_TIMEOUT,
+            kill_grace: NIX_IMPORT_KILL_GRACE,
+            max_stdout_bytes: MAX_IMPORT_STDOUT_BYTES,
+            max_stderr_bytes: MAX_IMPORT_STDERR_BYTES,
+        },
+    )
+}
+
+/// Execution bounds for [`run_streaming_import`].
+struct ImportRunOptions {
+    buffer_size: Option<usize>,
+    timeout: Duration,
+    kill_grace: Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+}
+
+/// Streams `nar_data` and `trailer` into an import subprocess while concurrently
+/// draining bounded stdout and stderr pipes under a wall-clock deadline.
+///
+/// Running the stdin writer and both pipe readers concurrently inside
+/// [`thread::scope`] avoids pipe deadlocks when the child writes diagnostics or
+/// progress before consuming all of stdin, and avoids cloning `nar_data`.
+fn run_streaming_import(
+    mut command: Command,
+    store_path: &str,
+    nar_data: &[u8],
+    trailer: &ExportTrailer,
+    opts: ImportRunOptions,
+) -> Result<Vec<String>> {
+    if opts.timeout.is_zero() {
+        anyhow::bail!(
+            "nix-store --import timed out for {store_path} after {:?}",
+            opts.timeout
+        );
+    }
+    let deadline = Instant::now()
+        .checked_add(opts.timeout)
+        .context("nix-store --import deadline arithmetic overflowed")?;
+
+    command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("spawning nix-store --import")?;
+        .stderr(Stdio::piped());
 
-    {
-        let stdin = child
-            .stdin
-            .as_mut()
-            .context("no stdin for nix-store --import")?;
-        let capacity = buffer_size.filter(|size| *size > 0).unwrap_or(256 * 1024);
-        let mut writer = BufWriter::with_capacity(capacity, stdin);
-        // Write NAR data.
-        writer
-            .write_all(&nar_data)
-            .context("writing NAR to import")?;
-        // Write export trailer.
-        trailer
-            .write_to(&mut writer)
-            .context("writing export trailer")?;
-        writer.flush().context("flushing nix-store --import")?;
-    }
+    let mut guard =
+        ProcessGroupGuard::spawn(&mut command).context("spawning nix-store --import")?;
+    let stdin = guard
+        .take_stdin()
+        .context("no stdin for nix-store --import")?;
+    let mut stdout = guard
+        .take_stdout()
+        .context("no stdout for nix-store --import")?;
+    let mut stderr = guard
+        .take_stderr()
+        .context("no stderr for nix-store --import")?;
 
-    let output = child
-        .wait_with_output()
-        .context("waiting for nix-store --import")?;
-    if !output.status.success() {
-        anyhow::bail!("nix-store --import failed for {store_path}");
-    }
+    let capacity = opts
+        .buffer_size
+        .filter(|size| *size > 0)
+        .unwrap_or(DEFAULT_IMPORT_BUFFER_BYTES);
 
-    let text = String::from_utf8(output.stdout).context("invalid utf-8 from import")?;
-    Ok(text
-        .lines()
-        .filter(|l| !l.is_empty())
-        .map(String::from)
-        .collect())
+    thread::scope(|scope| {
+        let stdin_writer = scope.spawn(move || -> Result<()> {
+            let mut writer = BufWriter::with_capacity(capacity, stdin);
+            writer
+                .write_all(nar_data)
+                .context("writing NAR to import")?;
+            trailer
+                .write_to(&mut writer)
+                .context("writing export trailer")?;
+            writer.flush().context("flushing nix-store --import")?;
+            Ok(())
+        });
+
+        let max_stdout = opts.max_stdout_bytes;
+        let max_stderr = opts.max_stderr_bytes;
+        let stdout_reader = scope.spawn(move || read_bounded_draining(&mut stdout, max_stdout));
+        let stderr_reader = scope.spawn(move || read_bounded_draining(&mut stderr, max_stderr));
+
+        let status = loop {
+            match guard.try_wait().context("waiting for nix-store --import")? {
+                Some(status) => break status,
+                None if Instant::now() >= deadline => {
+                    let _ = guard.terminate(opts.kill_grace);
+                    let _ = stdin_writer.join();
+                    let _ = stdout_reader.join();
+                    let _ = stderr_reader.join();
+                    anyhow::bail!(
+                        "nix-store --import timed out for {store_path} after {:?}",
+                        opts.timeout
+                    );
+                }
+                None => thread::sleep(NIX_IMPORT_POLL_INTERVAL),
+            }
+        };
+
+        let stdin_result = stdin_writer
+            .join()
+            .map_err(|_| anyhow::anyhow!("nix-store --import stdin worker panicked"))?;
+        let (stdout_bytes, stdout_truncated) = stdout_reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("nix-store --import stdout worker panicked"))?
+            .context("reading nix-store --import stdout")?;
+        let (stderr_bytes, _stderr_truncated) = stderr_reader
+            .join()
+            .map_err(|_| anyhow::anyhow!("nix-store --import stderr worker panicked"))?
+            .context("reading nix-store --import stderr")?;
+
+        if !status.success() {
+            let diagnostic =
+                aos_proc::format_exit_error("nix-store --import", status, &stderr_bytes, 1024);
+            anyhow::bail!("{diagnostic} (for {store_path})");
+        }
+
+        stdin_result?;
+
+        if stdout_truncated {
+            anyhow::bail!(
+                "nix-store --import stdout exceeded {} bytes for {store_path}",
+                opts.max_stdout_bytes
+            );
+        }
+
+        let text = String::from_utf8(stdout_bytes).context("invalid utf-8 from import")?;
+        Ok(text
+            .lines()
+            .filter(|l| !l.is_empty())
+            .map(String::from)
+            .collect())
+    })
 }
 
 /// Maximum decompressed NAR payload buffered in memory by [`decompress_nar`].
@@ -322,5 +444,98 @@ mod tests {
         assert!(decompress_nar(b"not valid zstd", "zstd").is_err());
         assert!(decompress_nar(b"not valid xz", "xz").is_err());
         assert!(decompress_nar(b"raw", "lz4").is_err());
+    }
+
+    fn find_bin(name: &str) -> Option<std::path::PathBuf> {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|dir| dir.join(name))
+                .find(|candidate| candidate.is_file())
+        })
+    }
+
+    fn sh_command(script: &str) -> Option<Command> {
+        let shell = find_bin("sh")?;
+        let mut cmd = Command::new(shell);
+        cmd.args(["-c", script]);
+        Some(cmd)
+    }
+
+    #[test]
+    fn streaming_import_avoids_pipe_deadlock_with_large_stdin_and_stderr() {
+        // Child emits >128 KiB of stderr BEFORE consuming >256 KiB of stdin.
+        // A sequential write-then-wait implementation deadlocks on pipe buffers.
+        let Some(cmd) = sh_command(
+            "dd if=/dev/zero bs=1024 count=160 2>/dev/null >&2; cat >/dev/null; printf '/nix/store/demo\\n'",
+        ) else {
+            return;
+        };
+        let nar = vec![b'n'; 300 * 1024];
+        let trailer = ExportTrailer::new("/nix/store/demo", vec![], None);
+
+        let paths = run_streaming_import(
+            cmd,
+            "/nix/store/demo",
+            &nar,
+            &trailer,
+            ImportRunOptions {
+                buffer_size: Some(64 * 1024),
+                timeout: Duration::from_secs(10),
+                kill_grace: Duration::from_millis(50),
+                max_stdout_bytes: MAX_IMPORT_STDOUT_BYTES,
+                max_stderr_bytes: 4096,
+            },
+        );
+        assert!(paths.is_ok(), "unexpected error: {paths:?}");
+        if let Ok(imported) = paths {
+            assert_eq!(imported, vec!["/nix/store/demo".to_string()]);
+        }
+    }
+
+    #[test]
+    fn streaming_import_enforces_timeout_and_captures_stderr_on_failure() {
+        let trailer = ExportTrailer::new("/nix/store/demo", vec![], None);
+
+        if let Some(sleep) = find_bin("sleep")
+            && let Some(cmd) = sh_command(&format!("{} 30", sleep.display()))
+        {
+            let err = run_streaming_import(
+                cmd,
+                "/nix/store/demo",
+                b"payload",
+                &trailer,
+                ImportRunOptions {
+                    buffer_size: None,
+                    timeout: Duration::from_millis(120),
+                    kill_grace: Duration::from_millis(50),
+                    max_stdout_bytes: MAX_IMPORT_STDOUT_BYTES,
+                    max_stderr_bytes: MAX_IMPORT_STDERR_BYTES,
+                },
+            );
+            assert!(
+                matches!(&err, Err(e) if e.to_string().contains("timed out")),
+                "expected timeout error, got: {err:?}"
+            );
+        }
+
+        if let Some(cmd) = sh_command("printf 'bad archive header\\n' >&2; exit 1") {
+            let err = run_streaming_import(
+                cmd,
+                "/nix/store/demo",
+                &vec![b'z'; 256 * 1024],
+                &trailer,
+                ImportRunOptions {
+                    buffer_size: None,
+                    timeout: Duration::from_secs(5),
+                    kill_grace: Duration::from_millis(50),
+                    max_stdout_bytes: MAX_IMPORT_STDOUT_BYTES,
+                    max_stderr_bytes: MAX_IMPORT_STDERR_BYTES,
+                },
+            );
+            assert!(
+                matches!(&err, Err(e) if e.to_string().contains("bad archive header")),
+                "expected stderr diagnostic, got: {err:?}"
+            );
+        }
     }
 }

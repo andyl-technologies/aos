@@ -7,8 +7,10 @@ smoke_dir="${DARWIN_CROSS_SMOKE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/_darwi
 
 # shellcheck source=tests/build/_darwin-cross-smoke/_toolchain-and-dsymutil.bash
 source "$smoke_dir/_toolchain-and-dsymutil.bash"
-# shellcheck source=tests/build/_darwin-cross-smoke/_corefoundation-and-frameworks.bash
-source "$smoke_dir/_corefoundation-and-frameworks.bash"
+# shellcheck source=tests/build/_darwin-cross-smoke/_corefoundation.bash
+source "$smoke_dir/_corefoundation.bash"
+# shellcheck source=tests/build/_darwin-cross-smoke/_frameworks.bash
+source "$smoke_dir/_frameworks.bash"
 # shellcheck source=tests/build/_darwin-cross-smoke/_cocoa-and-appkit.bash
 source "$smoke_dir/_cocoa-and-appkit.bash"
 # shellcheck source=tests/build/_darwin-cross-smoke/_foundation-and-v8.bash

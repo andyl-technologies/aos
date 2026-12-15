@@ -4,8 +4,9 @@
 //! duplicates UTF-8 path conversion, exclusive atomic file creation, bounded
 //! regular-file reads, or streaming O(1)-memory byte-equality checks.
 
+use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 
@@ -46,6 +47,49 @@ pub(crate) async fn write_new_async(path: &Path, bytes: Vec<u8>) -> Result<()> {
     tokio::task::spawn_blocking(move || write_new(&owned, &bytes))
         .await
         .context("joining atomic file write worker")?
+}
+
+/// Atomically writes `bytes` to `path` with mode `0o644` on a blocking worker
+/// thread, replacing any existing file at `path`.
+///
+/// # Errors
+///
+/// Returns an error if joining the blocking worker fails or atomic publication
+/// fails.
+pub(crate) async fn write_atomic_async(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        aos_fs::write_atomic(&path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
+            .with_context(|| format!("atomically writing {}", path.display()))
+    })
+    .await
+    .context("joining atomic bundle write worker")?
+}
+
+/// Atomically copies `source` to a new `0o644` regular file at `destination`,
+/// failing if `destination` already exists.
+///
+/// Streams through [`aos_fs::StagedFile`] and publishes with
+/// [`aos_fs::OverwritePolicy::FailIfExists`] and [`aos_fs::Durability::Full`]
+/// so interrupted copies never expose a partial destination file.
+///
+/// # Errors
+///
+/// Returns an error if opening `source`, staging, copying, syncing, or
+/// non-overwriting atomic publication fails.
+pub(crate) fn copy_new(source: &Path, destination: &Path) -> Result<()> {
+    let mut input =
+        fs::File::open(source).with_context(|| format!("opening {}", source.display()))?;
+    let mut staged =
+        aos_fs::StagedFile::new(destination, aos_fs::AtomicWriteOptions::new().mode(0o644))
+            .with_context(|| format!("staging copy to {}", destination.display()))?;
+    io::copy(&mut input, &mut staged)
+        .with_context(|| format!("copying {} to {}", source.display(), destination.display()))?;
+    staged
+        .persist(
+            aos_fs::OverwritePolicy::FailIfExists,
+            aos_fs::Durability::Full,
+        )
+        .with_context(|| format!("publishing {}", destination.display()))
 }
 
 /// Opens and reads a regular file without following symlinks, enforcing a

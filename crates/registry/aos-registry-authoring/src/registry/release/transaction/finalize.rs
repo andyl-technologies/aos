@@ -21,6 +21,19 @@ use super::super::verify_surface::{
 };
 use super::{FinalizedRegistryRelease, PREPARED_SCHEMA, PreparedRegistryRelease};
 
+struct StagedReleaseTree<'repo> {
+    tree: git2::Tree<'repo>,
+    parent: git2::Commit<'repo>,
+    predecessor: Option<git2::Commit<'repo>>,
+}
+
+struct SignedReleaseObjects {
+    commit_oid: git2::Oid,
+    tag_oid: git2::Oid,
+    signer_key_ids: Vec<String>,
+    provider_operation_ids: Vec<String>,
+}
+
 impl PreparedRegistryRelease {
     /// Binds a locally authored tree to the same finalizer used by release plans.
     ///
@@ -87,6 +100,55 @@ impl PreparedRegistryRelease {
         verify_catalog_metadata(&self.directory)?;
         let repository = Repository::open(&self.directory)
             .with_context(|| format!("opening prepared registry {}", self.directory.display()))?;
+        let head_ref = self.prepared_branch_ref(&repository)?;
+
+        let staged = self.stage_release_tree(&repository)?;
+        let signed = self
+            .sign_release_commit_and_tag(&repository, &staged, identity, signer)
+            .await?;
+
+        // Persist honest provider evidence before installing either ref so a
+        // retry can reuse the exact signatures and audit operation identities.
+        recovery::write(&recovery::SignedFinalizationReceipt {
+            prepared: self.clone(),
+            identity: identity.clone(),
+            commit: signed.commit_oid.to_string(),
+            tag_object: signed.tag_oid.to_string(),
+            signer_key_ids: signed.signer_key_ids.clone(),
+            provider_operation_ids: signed.provider_operation_ids.clone(),
+        })?;
+
+        self.install_finalized_refs(&repository, &head_ref, signed.commit_oid, signed.tag_oid)?;
+
+        let version = semver::Version::parse(&self.release)?;
+        let artifacts = RegistryReleaseLifecycle::complete_signed_release(
+            &self.directory,
+            &version,
+            false,
+            &aos_cli_ui::output::Printer::new(0, true, false),
+        )
+        .await
+        .context("generating finalized registry static surface")?;
+        let static_surface = collect_static_surface(&self.directory)?;
+
+        Ok(FinalizedRegistryRelease {
+            registry: self.registry.clone(),
+            release: self.release.clone(),
+            plan_digest: self.plan_digest.clone(),
+            commit: signed.commit_oid.to_string(),
+            tag_object: signed.tag_oid.to_string(),
+            signer_key_ids: signed.signer_key_ids,
+            provider_operation_ids: signed.provider_operation_ids,
+            surfaces: self.surfaces.clone(),
+            static_surface,
+            source_branch: self.source_branch.clone(),
+            container: self.container.clone(),
+            full_pack: artifacts.full_pack,
+            deltas: artifacts.deltas,
+        })
+    }
+
+    fn prepared_branch_ref(&self, repository: &Repository) -> Result<String> {
         let head = repository.head()?;
         let head_ref = head
             .name()
@@ -99,7 +161,13 @@ impl PreparedRegistryRelease {
         {
             bail!("prepared registry release tag already exists");
         }
+        Ok(head_ref)
+    }
 
+    fn stage_release_tree<'repo>(
+        &self,
+        repository: &'repo Repository,
+    ) -> Result<StagedReleaseTree<'repo>> {
         let mut index = repository
             .index()
             .context("opening prepared registry index")?;
@@ -118,11 +186,6 @@ impl PreparedRegistryRelease {
         if parent.tree_id() == tree_oid {
             bail!("prepared registry finalization has no tree change");
         }
-        let signature = identity.signature()?;
-        let message = format!(
-            "release {}\n\nAOS-Release-Plan: {}",
-            self.release, self.plan_digest
-        );
         let predecessor = self
             .predecessor_commit
             .as_ref()
@@ -130,15 +193,37 @@ impl PreparedRegistryRelease {
                 repository.find_commit(git2::Oid::from_str_ext(commit, repository.object_format())?)
             })
             .transpose()?;
-        let mut parents = vec![&parent];
-        if let Some(predecessor) = &predecessor
-            && parent.id() != predecessor.id()
-            && !repository.graph_descendant_of(parent.id(), predecessor.id())?
-        {
+        let include_predecessor = match &predecessor {
+            Some(predecessor) if parent.id() != predecessor.id() => {
+                !repository.graph_descendant_of(parent.id(), predecessor.id())?
+            }
+            _ => false,
+        };
+        Ok(StagedReleaseTree {
+            tree,
+            parent,
+            predecessor: include_predecessor.then_some(predecessor).flatten(),
+        })
+    }
+
+    async fn sign_release_commit_and_tag(
+        &self,
+        repository: &Repository,
+        staged: &StagedReleaseTree<'_>,
+        identity: &RegistryCommitIdentity,
+        signer: &mut dyn RegistryObjectSigner,
+    ) -> Result<SignedReleaseObjects> {
+        let signature = identity.signature()?;
+        let message = format!(
+            "release {}\n\nAOS-Release-Plan: {}",
+            self.release, self.plan_digest
+        );
+        let mut parents = vec![&staged.parent];
+        if let Some(predecessor) = &staged.predecessor {
             parents.push(predecessor);
         }
         let commit_buffer = repository
-            .commit_create_buffer(&signature, &signature, &message, &tree, &parents)
+            .commit_create_buffer(&signature, &signature, &message, &staged.tree, &parents)
             .context("building unsigned registry release commit")?;
         let commit_payload = commit_buffer.to_vec();
         let commit_response = request_signature(
@@ -174,20 +259,24 @@ impl PreparedRegistryRelease {
             .write(git2::ObjectType::Tag, &signed_tag)
             .context("writing signed registry release tag")?;
 
-        // Persist honest provider evidence before installing either ref so a
-        // retry can reuse the exact signatures and audit operation identities.
-        recovery::write(&recovery::SignedFinalizationReceipt {
-            prepared: self.clone(),
-            identity: identity.clone(),
-            commit: commit_oid.to_string(),
-            tag_object: tag_oid.to_string(),
-            signer_key_ids: vec![commit_response.key_id.clone(), tag_response.key_id.clone()],
+        Ok(SignedReleaseObjects {
+            commit_oid,
+            tag_oid,
+            signer_key_ids: vec![commit_response.key_id, tag_response.key_id],
             provider_operation_ids: vec![
-                commit_response.provider_operation_id.clone(),
-                tag_response.provider_operation_id.clone(),
+                commit_response.provider_operation_id,
+                tag_response.provider_operation_id,
             ],
-        })?;
+        })
+    }
 
+    fn install_finalized_refs(
+        &self,
+        repository: &Repository,
+        head_ref: &str,
+        commit_oid: git2::Oid,
+        tag_oid: git2::Oid,
+    ) -> Result<()> {
         require_head(&self.directory, &self.base_commit)?;
         if let Some(predecessor) = &self.predecessor_commit {
             require_git_oid(predecessor)?;
@@ -206,43 +295,14 @@ impl PreparedRegistryRelease {
             false,
             "aos canonical registry release tag",
         )?;
-        let mut branch = repository.find_reference(&head_ref)?;
+        let mut branch = repository.find_reference(head_ref)?;
         if branch.target().map(|target| target.to_string()).as_deref()
             != Some(self.base_commit.as_str())
         {
             bail!("prepared registry branch moved during signing");
         }
         branch.set_target(commit_oid, "aos canonical registry release commit")?;
-
-        let version = semver::Version::parse(&self.release)?;
-        let artifacts = RegistryReleaseLifecycle::complete_signed_release(
-            &self.directory,
-            &version,
-            false,
-            &aos_cli_ui::output::Printer::new(0, true, false),
-        )
-        .await
-        .context("generating finalized registry static surface")?;
-        let static_surface = collect_static_surface(&self.directory)?;
-
-        Ok(FinalizedRegistryRelease {
-            registry: self.registry.clone(),
-            release: self.release.clone(),
-            plan_digest: self.plan_digest.clone(),
-            commit: commit_oid.to_string(),
-            tag_object: tag_oid.to_string(),
-            signer_key_ids: vec![commit_response.key_id, tag_response.key_id],
-            provider_operation_ids: vec![
-                commit_response.provider_operation_id,
-                tag_response.provider_operation_id,
-            ],
-            surfaces: self.surfaces.clone(),
-            static_surface,
-            source_branch: self.source_branch.clone(),
-            container: self.container.clone(),
-            full_pack: artifacts.full_pack,
-            deltas: artifacts.deltas,
-        })
+        Ok(())
     }
 
     fn validate_for_finalization(&self, identity: &RegistryCommitIdentity) -> Result<()> {

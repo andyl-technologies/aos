@@ -200,6 +200,8 @@
     mkdir -p "$TMPDIR/self-test-root"
     cp -r ${matrixCohortSelfTestPackage} \
       "$TMPDIR/self-test-root/_qualification_native_adapter_self_test"
+    cp ${../../tests/fleet/_native_activation_evidence_model.py} \
+      "$TMPDIR/self-test-root/_native_activation_evidence_model.py"
 
     PYTHONPATH="$out/share/aos-release:$TMPDIR/self-test-root" \
       PYTHONPYCACHEPREFIX=$TMPDIR/qualification-native-adapter-cohort-test-pycache \

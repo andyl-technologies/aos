@@ -390,7 +390,9 @@ impl Drop for PinnedSystemdManager {
     }
 }
 
-pub(super) async fn read_manager_incarnation(conn: &zbus::Connection) -> Result<ManagerIncarnation> {
+pub(super) async fn read_manager_incarnation(
+    conn: &zbus::Connection,
+) -> Result<ManagerIncarnation> {
     let proxy = zbus::fdo::DBusProxy::new(conn).await?;
     let service =
         zbus::names::BusName::try_from("org.freedesktop.systemd1").map_err(zbus::Error::from)?;
@@ -406,36 +408,6 @@ pub(super) fn is_already_subscribed(error: &zbus::Error) -> bool {
     matches!(error, zbus::Error::MethodError(name, _, _) if name.as_str() == SYSTEMD_ALREADY_SUBSCRIBED)
 }
 
-pub(super) fn lock_pinned_registry(
-    registry: &Mutex<PinnedJobRegistry>,
-) -> std::sync::MutexGuard<'_, PinnedJobRegistry> {
-    registry
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-pub(super) fn route_pinned_completion(jobs: &Mutex<PinnedJobRegistry>, path_key: String, result: JobResult) {
-    let mut registry = lock_pinned_registry(jobs);
-    let waiters = registry.waiters.remove(&path_key).unwrap_or_default();
-    for sender in waiters.into_values() {
-        let _ = sender.send(result.clone());
-    }
-
-    if registry.active_submissions == 0 {
-        return;
-    }
-    if registry.completed.contains_key(&path_key)
-        || registry.completed.len() < PINNED_COMPLETION_LIMIT
-    {
-        registry.completed.insert(path_key, result);
-        return;
-    }
-
-    registry.overflowed = true;
-    registry.completed.clear();
-    registry.waiters.clear();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -445,7 +417,10 @@ mod tests {
 
     #[test]
     fn encode_uri_path_segment_preserves_safe_chars_and_encodes_specials() {
-        assert_eq!(encode_uri_path_segment("foo-bar_1.service"), "foo-bar_1.service");
+        assert_eq!(
+            encode_uri_path_segment("foo-bar_1.service"),
+            "foo-bar_1.service"
+        );
         assert_eq!(encode_uri_path_segment("app@prod/1"), "app%40prod%2F1");
         assert_eq!(encode_uri_path_segment("a b%c"), "a%20b%25c");
     }
@@ -468,16 +443,17 @@ mod tests {
     fn require_unit_revision_enforces_single_exact_receipt_marker() {
         let expected_uri =
             unit_revision_receipt_uri("demo.service", VALID_SHA).expect("expected uri");
-        let other_uri = unit_revision_receipt_uri(
-            "demo.service",
-            &format!("sha256:{}", "f".repeat(64)),
-        )
-        .expect("other uri");
+        let other_uri =
+            unit_revision_receipt_uri("demo.service", &format!("sha256:{}", "f".repeat(64)))
+                .expect("other uri");
 
         // Exact single AOS receipt alongside unrelated documentation passes.
         require_unit_revision(
             "demo.service",
-            &["https://example.invalid/docs".to_string(), expected_uri.clone()],
+            &[
+                "https://example.invalid/docs".to_string(),
+                expected_uri.clone(),
+            ],
             VALID_SHA,
         )
         .expect("exact match must pass");
@@ -546,4 +522,3 @@ mod tests {
         assert!(reg.waiters.is_empty());
     }
 }
-

@@ -277,6 +277,31 @@ pub(crate) fn outcome_with_reported_versions(
     }
 }
 
+/// Evaluates batch `HEAD` / `stat` results, returning the store hashes that
+/// reported `404` while failing closed on transport errors or unexpected
+/// `4xx`/`5xx` status codes.
+pub(crate) fn classify_head_batch_missing(
+    operation: &str,
+    store_hashes: &[&str],
+    urls: &[String],
+    results: Vec<Result<TransferResult>>,
+) -> Result<Vec<String>> {
+    let mut missing = Vec::new();
+    for (i, result) in results.into_iter().enumerate() {
+        let head = result.with_context(|| format!("{operation} {}", urls[i]))?;
+        if head.status == 404 {
+            missing.push(store_hashes[i].to_string());
+        } else if head.status >= 400 {
+            anyhow::bail!(
+                "{operation} {} returned unexpected status {}",
+                urls[i],
+                head.status
+            );
+        }
+    }
+    Ok(missing)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

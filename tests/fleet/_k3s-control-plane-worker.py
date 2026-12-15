@@ -1,8 +1,7 @@
 # Fleet test script extracted from tests/fleet/k3s-control-plane-worker.nix.
 # Embedded via builtins.readFile after k3s-lifecycle.py, tool path exports,
-# and _k3s-fleet-helpers.py.
+# _guest_fs_common.py, and _k3s-fleet-helpers.py.
 
-import base64
 import hashlib
 import json
 import shlex
@@ -229,10 +228,10 @@ assert controlplane.succeed(
 # An operator cannot mint a package-to-provider grant. The removed legacy
 # option is deliberately unknown to the fixed point, so a forged mapping
 # is rejected before planning and the admitted object remains unchanged.
-generation_before_forgery = controlplane.succeed(
-    f"{JQ} -er .current "
-    "/var/lib/profiles/system/state.json"
-).strip()
+generation_before_forgery = guest_read_json(
+    controlplane, "/var/lib/profiles/system/state.json"
+)["current"]
+assert generation_before_forgery is not None
 forged_module = """{
   aos.apm.desiredPackages = [ "k3s-control-plane" "longhorn-manager" ];
   longhorn = {
@@ -256,12 +255,9 @@ forged_module = """{
   };
 }
 """
-encoded_forgery = base64.b64encode(forged_module.encode()).decode()
+guest_write_file(controlplane, "/run/k3s-forged-grant.nix", forged_module)
 controlplane.succeed(
-    "printf '%s' '" + encoded_forgery + "' | base64 -d "
-    "> /run/k3s-forged-grant.nix && "
-    f"{APM} config replace k3s-control-plane.nix "
-    "/run/k3s-forged-grant.nix"
+    f"{APM} config replace k3s-control-plane.nix /run/k3s-forged-grant.nix"
 )
 status, stdout, stderr = controlplane.execute(
     f"{APM} config apply --eval-root /run/k3s-forged-grant-eval",
@@ -269,10 +265,10 @@ status, stdout, stderr = controlplane.execute(
 )
 assert status != 0, (stdout, stderr)
 assert "resourceGrants" in stdout + stderr, (stdout, stderr)
-assert controlplane.succeed(
-    f"{JQ} -er .current "
-    "/var/lib/profiles/system/state.json"
-).strip() == generation_before_forgery
+assert (
+    guest_read_json(controlplane, "/var/lib/profiles/system/state.json")["current"]
+    == generation_before_forgery
+)
 assert controlplane.succeed(
     f"{K3S_PKG}/bin/kubectl "
     "--kubeconfig=/etc/rancher/k3s/k3s.yaml "

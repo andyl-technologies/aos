@@ -14,6 +14,8 @@ use aos_package_maintenance::run::{GateResultsV1, Outcome, PackageUpdateRunV1};
 use aos_package_maintenance::workflow::{ActorClass, GateOutcome, RunState, TaskStatus};
 use tokio::time::Instant;
 
+use crate::git::run_git;
+
 use super::confinement::{
     ConfinementBackend, ConfinementProfile, ConfinementProvider, wait_with_timeout,
 };
@@ -175,7 +177,7 @@ fn verify_worktree_patch_digest(
     run_id: &str,
     expected_digest: aos_core::Sha256Digest,
 ) -> Result<()> {
-    let untracked = git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
+    let untracked = run_git(root, &["ls-files", "--others", "--exclude-standard", "-z"])?;
     if !untracked.status.success() {
         bail!("Git could not inspect untracked files in the candidate worktree");
     }
@@ -184,7 +186,7 @@ fn verify_worktree_patch_digest(
             "worktree has unadopted untracked files; run `aos maintain accept {run_id} --adopt-worktree` before running quick gates"
         );
     }
-    let live_diff = git(
+    let live_diff = run_git(
         root,
         &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
     )?;
@@ -229,7 +231,7 @@ pub(super) fn final_gates(
         Path::new(&run.worktree),
         &["rev-parse", "--verify", "HEAD^{commit}"],
     )?;
-    let status = git(
+    let status = run_git(
         Path::new(&run.worktree),
         &["status", "--porcelain=v2", "-z"],
     )?;
@@ -531,12 +533,8 @@ fn verified_existing(
     Ok(record)
 }
 
-fn git(root: &Path, arguments: &[&str]) -> Result<std::process::Output> {
-    crate::git::run_git(root, arguments)
-}
-
 fn git_status(root: &Path) -> Result<Vec<u8>> {
-    let output = git(root, &["status", "--porcelain=v2", "-z"])?;
+    let output = run_git(root, &["status", "--porcelain=v2", "-z"])?;
     if !output.status.success() {
         bail!("Git could not verify the candidate worktree after planned gates");
     }
@@ -575,7 +573,7 @@ mod tests {
 
         // Attempt-0 edit retained.
         std::fs::write(root.join("pkg.nix"), "version = \"1.1\";\n")?;
-        let diff = git(
+        let diff = crate::git::run_git(
             root,
             &["diff", "--no-ext-diff", "--full-index", "HEAD", "--"],
         )?;

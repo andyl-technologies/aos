@@ -44,15 +44,14 @@ mod tests;
 #[cfg(feature = "tokio")]
 pub use async_run::{
     AsyncProcessGroupGuard, read_async_bounded, read_async_bounded_draining, run_bounded_async,
+    run_bounded_async_with_stdin,
 };
 pub use error::ProcError;
 pub use executable::{
     ExecutablePolicy, validate_executable, validate_executable_with_policy,
     validate_store_executable, validate_store_executable_in,
 };
-pub use git::{
-    hermetic_git, noninteractive_git, run_git_bounded, run_noninteractive_git_bounded,
-};
+pub use git::{hermetic_git, noninteractive_git, run_git_bounded, run_noninteractive_git_bounded};
 pub use group::{
     ProcessGroupGuard, kill_process_group_gracefully, terminate_pgid, terminate_pgid_immediately,
 };

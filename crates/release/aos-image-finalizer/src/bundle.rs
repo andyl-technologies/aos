@@ -19,7 +19,7 @@ use crate::disk::LogicalDiskV1;
 use crate::finalize::PreparedFilesystemsV1;
 use crate::formats::DiskFormatsV1;
 use crate::input::{VerifiedInput, digest_regular_file};
-use crate::io_util::path_text;
+use crate::io_util::{copy_new, path_text, write_atomic_async};
 use crate::metadata::{
     ArtifactFact, DiskMetadata, EfiMetadata, ImageMetadata, RootMetadata, artifact_fact,
     uki_metadata,
@@ -505,24 +505,4 @@ impl OwnedMetadataInputs {
         };
         canonical::to_vec(&value)
     }
-}
-
-async fn write_atomic_async(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
-    tokio::task::spawn_blocking(move || {
-        aos_fs::write_atomic(&path, &bytes, aos_fs::AtomicWriteOptions::new().mode(0o644))
-            .with_context(|| format!("atomically writing {}", path.display()))
-    })
-    .await
-    .context("joining atomic bundle write worker")?
-}
-
-fn copy_new(source: &Path, destination: &Path) -> Result<()> {
-    let mut input = fs::File::open(source)?;
-    let mut output = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)?;
-    std::io::copy(&mut input, &mut output)?;
-    output.sync_all()?;
-    Ok(())
 }

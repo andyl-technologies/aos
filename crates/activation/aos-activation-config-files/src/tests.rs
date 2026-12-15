@@ -269,3 +269,41 @@ fn pending_same_path_removal_accepts_retained_prior_destination_evidence() {
     assert!(!root.path().join("example").exists());
     assert!(!receipt_path.exists());
 }
+
+fn find_bin(name: &str) -> Option<std::path::PathBuf> {
+    std::env::var_os("PATH").and_then(|paths| {
+        std::env::split_paths(&paths)
+            .map(|dir| dir.join(name))
+            .find(|candidate| candidate.is_file())
+    })
+}
+
+fn sh_command(script: &str) -> Option<Command> {
+    let shell = find_bin("sh")?;
+    let mut command = Command::new(shell);
+    command.args(["-c", script]);
+    Some(command)
+}
+
+#[test]
+fn account_lookup_runner_kills_on_timeout_and_output_overflow() {
+    if let Some(sleep) = find_bin("sleep") {
+        let mut command = Command::new(sleep);
+        command.arg("30");
+        let error = run_bounded_command(&mut command, Duration::from_millis(120), 64, 64)
+            .expect_err("sleeping subprocess must time out");
+        assert_eq!(error.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    if let Some(mut loud_stdout) = sh_command("printf '0123456789abcdef'; sleep 30") {
+        let error = run_bounded_command(&mut loud_stdout, Duration::from_secs(5), 8, 64)
+            .expect_err("oversized stdout must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+
+    if let Some(mut loud_stderr) = sh_command("printf '0123456789abcdef' >&2; sleep 30") {
+        let error = run_bounded_command(&mut loud_stderr, Duration::from_secs(5), 64, 8)
+            .expect_err("oversized stderr must fail closed");
+        assert_eq!(error.kind(), std::io::ErrorKind::FileTooLarge);
+    }
+}

@@ -27,10 +27,17 @@ build compiler. For cross-compiled GnuPG-ecosystem packages that probe
 Family-specific recipe helpers outside `_language-builders.nix` handle repeated
 packaging patterns without duplicating phase boilerplate:
 
+- `pkgs/build-support/_archive-package.nix` builds archive-unpacking packages
+  that unpack a source archive, apply optional patches and checks, and install
+  files directly with `overrideAttrs` preservation.
+- `pkgs/build-support/_go-env.nix` emits an offline Go environment shell
+  snippet configuring `GOPATH`, `GOCACHE`, `GOPROXY=off`, `CGO_ENABLED`,
+  optional `GOFLAGS`, cross-compilation `GOOS`/`GOARCH`, and optional
+  `$GOPATH/src` workspace linking (`gopathImportPath`).
 - `pkgs/build-support/_make-package.nix` builds plain-Makefile packages with
   configurable subdirectories (`makeDir`), shared/per-phase flags and targets,
-  optional check phases (`doCheck` / `doCrossCheck`), and `overrideAttrs`
-  preservation.
+  optional `patchPhase` and `configurePhase`, optional check phases (`doCheck`
+  / `doCrossCheck` / `checkAfterInstall`), and `overrideAttrs` preservation.
 - `pkgs/build-support/_perl-module.nix` packages pure-Perl CPAN modules,
   validates module loading against `buildPackages.perl` and native dependency
   counterparts during cross-builds, and records the target runtime closure in

@@ -156,6 +156,56 @@ pub fn ensure_trailing_slash(base: &str) -> String {
     }
 }
 
+/// Strips an ASCII case-insensitive `<scheme>://` prefix from `url`, returning
+/// the slice immediately following `://`.
+///
+/// Matches the scheme name ASCII case-insensitively per RFC 3986. Accepts
+/// `scheme` either as a bare RFC 3986 scheme name (such as `"https"`) or with
+/// a trailing `"://"` delimiter (such as `"https://"`). Returns `None` if
+/// `scheme` is not a valid RFC 3986 scheme (`ALPHA *( ALPHA / DIGIT / "+" /
+/// "-" / "." )`) or if `url` does not begin with `<scheme>://`.
+///
+/// Performs prefix matching on raw UTF-8 bytes before slicing at a verified
+/// ASCII boundary, so multi-byte UTF-8 characters anywhere in `url` never
+/// trigger char-boundary panics.
+#[must_use]
+pub fn strip_scheme_ascii_case<'a>(url: &'a str, scheme: &str) -> Option<&'a str> {
+    let bare = scheme.strip_suffix("://").unwrap_or(scheme);
+    let bare_bytes = bare.as_bytes();
+    let first = *bare_bytes.first()?;
+    if !first.is_ascii_alphabetic()
+        || !bare_bytes[1..]
+            .iter()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
+    {
+        return None;
+    }
+
+    let url_bytes = url.as_bytes();
+    let sep_start = bare_bytes.len();
+    let rest_start = sep_start.checked_add(3)?;
+    if url_bytes.len() < rest_start {
+        return None;
+    }
+    if !url_bytes[..sep_start].eq_ignore_ascii_case(bare_bytes)
+        || &url_bytes[sep_start..rest_start] != b"://"
+    {
+        return None;
+    }
+
+    url.get(rest_start..)
+}
+
+/// Reports whether `url` begins with `<scheme>://`, matching `scheme`
+/// ASCII case-insensitively per RFC 3986.
+///
+/// Accepts `scheme` either as a bare RFC 3986 scheme name (such as `"https"`)
+/// or with a trailing `"://"` delimiter (such as `"https://"`).
+#[must_use]
+pub fn has_scheme_ascii_case(url: &str, scheme: &str) -> bool {
+    strip_scheme_ascii_case(url, scheme).is_some()
+}
+
 /// Redacts embedded userinfo credentials from a URL or DSN string.
 ///
 /// Operates purely on the string form (`scheme://user:pass@host...` becomes
@@ -353,6 +403,75 @@ mod tests {
             "https://hub.example/prefix/"
         );
         assert_eq!(ensure_trailing_slash(""), "/");
+    }
+
+    #[test]
+    fn scheme_ascii_case_matches_and_strips_case_insensitively() {
+        for (url, scheme, expected) in [
+            ("https://example.com/a", "https", Some("example.com/a")),
+            ("HTTPS://example.com/a", "https", Some("example.com/a")),
+            ("HtTpS://example.com/a", "HTTPS", Some("example.com/a")),
+            ("HTTPS://example.com/a", "https://", Some("example.com/a")),
+            ("HTTP://localhost:8080/x", "http", Some("localhost:8080/x")),
+            ("FILE:///srv/registry", "file", Some("/srv/registry")),
+            ("File:///srv/registry", "file://", Some("/srv/registry")),
+            ("S3://bucket/prefix", "s3", Some("bucket/prefix")),
+            (
+                "SSH://git@example.com/repo",
+                "ssh",
+                Some("git@example.com/repo"),
+            ),
+            (
+                "git+https://example.com/r",
+                "GIT+HTTPS",
+                Some("example.com/r"),
+            ),
+            ("https://", "https", Some("")),
+            ("HTTPS://exämple.com/🚀", "https", Some("exämple.com/🚀")),
+        ] {
+            assert_eq!(
+                strip_scheme_ascii_case(url, scheme),
+                expected,
+                "strip_scheme_ascii_case({url:?}, {scheme:?})"
+            );
+            assert_eq!(
+                has_scheme_ascii_case(url, scheme),
+                expected.is_some(),
+                "has_scheme_ascii_case({url:?}, {scheme:?})"
+            );
+        }
+
+        // Reject mismatched schemes, missing `://`, invalid schemes, and
+        // multi-byte UTF-8 prefixes that cross the expected byte offset.
+        for (url, scheme) in [
+            ("http://example.com", "https"),
+            ("https:example.com", "https"),
+            ("https:/example.com", "https"),
+            ("httpss://example.com", "https"),
+            ("https://example.com", ""),
+            ("https://example.com", "://"),
+            ("https://example.com", "https://://"),
+            ("https://example.com", "1https"),
+            ("https://example.com", "ht_tps"),
+            ("https://example.com", "ht/tps"),
+            ("https://example.com", "htéps"),
+            ("é://example.com", "https"),
+            ("ééé://example.com", "https"),
+            ("🚀://example.com", "https"),
+            ("🚀🚀://example.com", "https"),
+            ("h", "https"),
+            ("", "https"),
+        ] {
+            assert_eq!(
+                strip_scheme_ascii_case(url, scheme),
+                None,
+                "expected None for ({url:?}, {scheme:?})"
+            );
+            assert!(
+                !has_scheme_ascii_case(url, scheme),
+                "expected false for ({url:?}, {scheme:?})"
+            );
+        }
     }
 
     #[test]

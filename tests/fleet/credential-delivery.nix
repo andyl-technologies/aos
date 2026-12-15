@@ -39,5 +39,7 @@ in {
       APM = ${builtins.toJSON "${pkgs.aos.apm}/bin/apm"}
       FIND = ${builtins.toJSON "${pkgs.findutils}/bin/find"}
     ''
+    + builtins.readFile ./_guest_fs_common.py
+    + "\n"
     + builtins.readFile ./_credential-delivery.py;
 }

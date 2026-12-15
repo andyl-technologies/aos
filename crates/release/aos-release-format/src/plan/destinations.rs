@@ -122,7 +122,9 @@ impl PlannedSurface {
                 &["https://", "file://"],
                 "surface read-back origin",
             )?;
-        } else if !self.origin.starts_with("https://") && !self.origin.starts_with("file://") {
+        } else if !aos_core::net::has_scheme_ascii_case(&self.origin, "https")
+            && !aos_core::net::has_scheme_ascii_case(&self.origin, "file")
+        {
             bail!(
                 "surface {} requires an anonymous read-back origin",
                 self.role
@@ -133,7 +135,9 @@ impl PlannedSurface {
 }
 
 fn require_origin(value: &str, allowed: &[&str], label: &str) -> Result<()> {
-    if !allowed.iter().any(|scheme| value.starts_with(scheme))
+    if !allowed
+        .iter()
+        .any(|scheme| aos_core::net::has_scheme_ascii_case(value, scheme))
         || value.ends_with('/')
         || value.contains('?')
         || value.contains('#')

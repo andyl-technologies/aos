@@ -9,6 +9,7 @@
   callPackage,
   bash,
 }: let
+  mkGoEnv = import ../build-support/_go-env.nix;
   version = "1.35.1-k3s1";
   srcVersion = "1.35.1+k3s1";
   src = fetchurl {
@@ -115,19 +116,14 @@ in
       {
         name = "build";
         script = ''
-          export GOPATH="${goModules}"
-          export GOCACHE="''${GOCACHE:-$TMPDIR/go-cache}"
-          export CGO_ENABLED=1
+          ${mkGoEnv {
+            cgoEnabled = true;
+            goFlags = "-mod=readonly";
+            gopath = "${goModules}";
+          }}
           # Kine queries SQLite's dbstat virtual table for datastore status.
           # Match the feature flags in K3s's source build script.
           export CGO_CFLAGS="''${CGO_CFLAGS:--O2 -g} -DSQLITE_ENABLE_DBSTAT_VTAB=1 -DSQLITE_USE_ALLOCA=1"
-          export GOPROXY=off
-          export GOFLAGS="-mod=readonly"
-          if [ -n "''${AOS_CROSS_COMPILING:-}" ]; then
-            export GOOS="$AOS_GOOS"
-            export GOARCH="$AOS_GOARCH"
-          fi
-          mkdir -p "$GOCACHE"
 
           # Build from cmd/server, NOT from the repo root. The root
           # main.go (cmd/k3s/main.go) is a thin multi-call shim that

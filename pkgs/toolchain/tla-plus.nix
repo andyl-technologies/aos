@@ -42,8 +42,9 @@
 
   sources = import ./_tla-plus/sources.nix {inherit fetchurl;};
   inherit (sources) activation mail jline juniversalchardet gson errorProneAnnotations lsp4j prettier4j apiguardian;
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "tla-plus";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -75,179 +76,171 @@ in
     buildDeps = [buildJdk buildPackages.python3];
     runtimeDeps = [jdk bash];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          cp -R ${tlaSource}/tlatools/org.lamport.tlatools/src tla-src
+    sourceRoot = ".";
+    unpackCmd = ''
+      cp -R ${tlaSource}/tlatools/org.lamport.tlatools/src tla-src
 
-          # Extract only the module sources that are compiled. The archives
-          # also carry build wrappers, test fixtures, and prebuilt native
-          # libraries that the build must not see.
-          tar xf ${activation.src} ${activation.dir}/activation/src/main \
-            ${activation.dir}/LICENSE.md ${activation.dir}/NOTICE.md
-          tar xf ${mail.src} ${mail.dir}/mail/src/main ${mail.dir}/smtp/src/main \
-            ${mail.dir}/LICENSE.md ${mail.dir}/NOTICE.md
-          tar xf ${jline.src} ${jline.dir}/LICENSE.txt \
-            ${jline.dir}/terminal/src/main ${jline.dir}/reader/src/main \
-            ${jline.dir}/console/src/main ${jline.dir}/builtins/src/main \
-            ${jline.dir}/native/src/main/java
-          tar xf ${juniversalchardet.src} ${juniversalchardet.dir}/src/main/java
-          tar xf ${gson.src} ${gson.dir}/LICENSE ${gson.dir}/gson/src/main
-          tar xf ${errorProneAnnotations.src} \
-            ${errorProneAnnotations.dir}/annotations/src/main/java
-          tar xf ${lsp4j.src} ${lsp4j.dir}/LICENSE ${lsp4j.dir}/NOTICE \
-            ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc/src/main/java \
-            ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc.debug/src/main/java
-          mkdir lsp4j-debug
-          (cd lsp4j-debug && ${buildJdk}/bin/jar xf ${sources.lsp4jDebugSources} org)
-          tar xf ${prettier4j.src} ${prettier4j.dir}/LICENSE ${prettier4j.dir}/src/main/java
-          tar xf ${apiguardian.src} ${apiguardian.dir}/src/main/java
+      # Extract only the module sources that are compiled. The archives
+      # also carry build wrappers, test fixtures, and prebuilt native
+      # libraries that the build must not see.
+      tar xf ${activation.src} ${activation.dir}/activation/src/main \
+        ${activation.dir}/LICENSE.md ${activation.dir}/NOTICE.md
+      tar xf ${mail.src} ${mail.dir}/mail/src/main ${mail.dir}/smtp/src/main \
+        ${mail.dir}/LICENSE.md ${mail.dir}/NOTICE.md
+      tar xf ${jline.src} ${jline.dir}/LICENSE.txt \
+        ${jline.dir}/terminal/src/main ${jline.dir}/reader/src/main \
+        ${jline.dir}/console/src/main ${jline.dir}/builtins/src/main \
+        ${jline.dir}/native/src/main/java
+      tar xf ${juniversalchardet.src} ${juniversalchardet.dir}/src/main/java
+      tar xf ${gson.src} ${gson.dir}/LICENSE ${gson.dir}/gson/src/main
+      tar xf ${errorProneAnnotations.src} \
+        ${errorProneAnnotations.dir}/annotations/src/main/java
+      tar xf ${lsp4j.src} ${lsp4j.dir}/LICENSE ${lsp4j.dir}/NOTICE \
+        ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc/src/main/java \
+        ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc.debug/src/main/java
+      mkdir lsp4j-debug
+      (cd lsp4j-debug && ${buildJdk}/bin/jar xf ${sources.lsp4jDebugSources} org)
+      tar xf ${prettier4j.src} ${prettier4j.dir}/LICENSE ${prettier4j.dir}/src/main/java
+      tar xf ${apiguardian.src} ${apiguardian.dir}/src/main/java
 
-          python3 ${./_tla-plus/payload-guard.py} "TLA+" tla-src \
-            ${activation.dir} ${mail.dir} ${jline.dir} ${juniversalchardet.dir} \
-            ${gson.dir} ${errorProneAnnotations.dir} ${lsp4j.dir} lsp4j-debug \
-            ${prettier4j.dir} ${apiguardian.dir}
-        '';
+      python3 ${./_tla-plus/payload-guard.py} "TLA+" tla-src \
+        ${activation.dir} ${mail.dir} ${jline.dir} ${juniversalchardet.dir} \
+        ${gson.dir} ${errorProneAnnotations.dir} ${lsp4j.dir} lsp4j-debug \
+        ${prettier4j.dir} ${apiguardian.dir}
+    '';
+
+    buildPhase = ''
+      export JAVA_HOME="${buildJdk}"
+      export PATH="${buildJdk}/bin:$PATH"
+
+      # Compile every Java file below the given source roots into one
+      # class directory. Module descriptors are skipped because the
+      # libraries are bundled onto a single classpath.
+      compile_java() {
+        output=$1
+        classpath=$2
+        shift 2
+        mkdir -p "$output"
+        find "$@" -name '*.java' ! -name module-info.java -print > "$output.sources"
+        javac --release 11 -encoding UTF-8 -nowarn -cp "$classpath" \
+          -d "$output" @"$output.sources"
       }
-      {
-        name = "build";
-        script = ''
-          export JAVA_HOME="${buildJdk}"
-          export PATH="${buildJdk}/bin:$PATH"
 
-          # Compile every Java file below the given source roots into one
-          # class directory. Module descriptors are skipped because the
-          # libraries are bundled onto a single classpath.
-          compile_java() {
-            output=$1
-            classpath=$2
-            shift 2
-            mkdir -p "$output"
-            find "$@" -name '*.java' ! -name module-info.java -print > "$output.sources"
-            javac --release 11 -encoding UTF-8 -nowarn -cp "$classpath" \
-              -d "$output" @"$output.sources"
-          }
+      # Maven and Gradle normally generate these version classes.
+      mkdir -p mail-generated/javax/mail gson-generated/com/google/gson/internal
+      sed 's|version = .*;|version = "${mail.version}";|' \
+        ${mail.dir}/mail/src/main/resources/javax/mail/Version.java \
+        > mail-generated/javax/mail/Version.java
+      sed 's|''${project.version}|${gson.version}|' \
+        ${gson.dir}/gson/src/main/java-templates/com/google/gson/internal/GsonBuildConfig.java \
+        > gson-generated/com/google/gson/internal/GsonBuildConfig.java
 
-          # Maven and Gradle normally generate these version classes.
-          mkdir -p mail-generated/javax/mail gson-generated/com/google/gson/internal
-          sed 's|version = .*;|version = "${mail.version}";|' \
-            ${mail.dir}/mail/src/main/resources/javax/mail/Version.java \
-            > mail-generated/javax/mail/Version.java
-          sed 's|''${project.version}|${gson.version}|' \
-            ${gson.dir}/gson/src/main/java-templates/com/google/gson/internal/GsonBuildConfig.java \
-            > gson-generated/com/google/gson/internal/GsonBuildConfig.java
+      # Compile-only dependencies, which upstream also leaves out of
+      # tla2tools.jar.
+      compile_java apiguardian-classes "" ${apiguardian.dir}/src/main/java
+      compile_java error-prone-classes "" \
+        ${errorProneAnnotations.dir}/annotations/src/main/java
+      compile_java chardet-classes "" ${juniversalchardet.dir}/src/main/java
+      compile_java jline-native-classes "" ${jline.dir}/native/src/main/java
 
-          # Compile-only dependencies, which upstream also leaves out of
-          # tla2tools.jar.
-          compile_java apiguardian-classes "" ${apiguardian.dir}/src/main/java
-          compile_java error-prone-classes "" \
-            ${errorProneAnnotations.dir}/annotations/src/main/java
-          compile_java chardet-classes "" ${juniversalchardet.dir}/src/main/java
-          compile_java jline-native-classes "" ${jline.dir}/native/src/main/java
+      # Bundled libraries.
+      compile_java activation-classes "" ${activation.dir}/activation/src/main/java
+      compile_java mail-classes activation-classes \
+        ${mail.dir}/mail/src/main/java ${mail.dir}/smtp/src/main/java mail-generated
+      compile_java gson-classes error-prone-classes \
+        ${gson.dir}/gson/src/main/java gson-generated
+      compile_java jsonrpc-classes gson-classes \
+        ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc/src/main/java
+      compile_java jsonrpc-debug-classes gson-classes:jsonrpc-classes \
+        ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc.debug/src/main/java
+      compile_java lsp4j-debug-classes \
+        gson-classes:jsonrpc-classes:jsonrpc-debug-classes lsp4j-debug
+      compile_java prettier4j-classes apiguardian-classes \
+        ${prettier4j.dir}/src/main/java
+      compile_java jline-terminal-classes jline-native-classes \
+        ${jline.dir}/terminal/src/main/java
+      compile_java jline-reader-classes jline-terminal-classes \
+        ${jline.dir}/reader/src/main/java
+      compile_java jline-builtins-classes \
+        jline-terminal-classes:jline-reader-classes:chardet-classes \
+        ${jline.dir}/builtins/src/main/java
+      compile_java jline-console-classes \
+        jline-terminal-classes:jline-reader-classes:jline-builtins-classes \
+        ${jline.dir}/console/src/main/java
 
-          # Bundled libraries.
-          compile_java activation-classes "" ${activation.dir}/activation/src/main/java
-          compile_java mail-classes activation-classes \
-            ${mail.dir}/mail/src/main/java ${mail.dir}/smtp/src/main/java mail-generated
-          compile_java gson-classes error-prone-classes \
-            ${gson.dir}/gson/src/main/java gson-generated
-          compile_java jsonrpc-classes gson-classes \
-            ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc/src/main/java
-          compile_java jsonrpc-debug-classes gson-classes:jsonrpc-classes \
-            ${lsp4j.dir}/org.eclipse.lsp4j.jsonrpc.debug/src/main/java
-          compile_java lsp4j-debug-classes \
-            gson-classes:jsonrpc-classes:jsonrpc-debug-classes lsp4j-debug
-          compile_java prettier4j-classes apiguardian-classes \
-            ${prettier4j.dir}/src/main/java
-          compile_java jline-terminal-classes jline-native-classes \
-            ${jline.dir}/terminal/src/main/java
-          compile_java jline-reader-classes jline-terminal-classes \
-            ${jline.dir}/reader/src/main/java
-          compile_java jline-builtins-classes \
-            jline-terminal-classes:jline-reader-classes:chardet-classes \
-            ${jline.dir}/builtins/src/main/java
-          compile_java jline-console-classes \
-            jline-terminal-classes:jline-reader-classes:jline-builtins-classes \
-            ${jline.dir}/console/src/main/java
+      bundled="activation-classes mail-classes gson-classes jsonrpc-classes"
+      bundled="$bundled jsonrpc-debug-classes lsp4j-debug-classes prettier4j-classes"
+      bundled="$bundled jline-terminal-classes jline-reader-classes"
+      bundled="$bundled jline-builtins-classes jline-console-classes"
+      classpath=$(printf '%s\n' $bundled | paste -sd: -)
 
-          bundled="activation-classes mail-classes gson-classes jsonrpc-classes"
-          bundled="$bundled jsonrpc-debug-classes lsp4j-debug-classes prettier4j-classes"
-          bundled="$bundled jline-terminal-classes jline-reader-classes"
-          bundled="$bundled jline-builtins-classes jline-console-classes"
-          classpath=$(printf '%s\n' $bundled | paste -sd: -)
+      compile_java tla-classes "$classpath" tla-src
 
-          compile_java tla-classes "$classpath" tla-src
+      # Library resources: JavaMail providers and mailcap, jline terminal
+      # capabilities and provider registrations, and builtins help texts.
+      cp -R ${mail.dir}/mail/src/main/resources/. tla-classes/
+      cp -R ${mail.dir}/smtp/src/main/resources/. tla-classes/
+      cp -R ${activation.dir}/activation/src/main/resources/. tla-classes/
+      # JavaMail's own manifest would shadow the tla2tools.jar manifest.
+      rm tla-classes/javax/mail/Version.java tla-classes/META-INF/MANIFEST.MF
+      cp -R ${jline.dir}/terminal/src/main/resources/. tla-classes/
+      cp -R ${jline.dir}/builtins/src/main/resources/. tla-classes/
+      cp -R ${gson.dir}/gson/src/main/resources/. tla-classes/
+      for classes in $bundled; do
+        cp -R "$classes"/. tla-classes/
+      done
 
-          # Library resources: JavaMail providers and mailcap, jline terminal
-          # capabilities and provider registrations, and builtins help texts.
-          cp -R ${mail.dir}/mail/src/main/resources/. tla-classes/
-          cp -R ${mail.dir}/smtp/src/main/resources/. tla-classes/
-          cp -R ${activation.dir}/activation/src/main/resources/. tla-classes/
-          # JavaMail's own manifest would shadow the tla2tools.jar manifest.
-          rm tla-classes/javax/mail/Version.java tla-classes/META-INF/MANIFEST.MF
-          cp -R ${jline.dir}/terminal/src/main/resources/. tla-classes/
-          cp -R ${jline.dir}/builtins/src/main/resources/. tla-classes/
-          cp -R ${gson.dir}/gson/src/main/resources/. tla-classes/
-          for classes in $bundled; do
-            cp -R "$classes"/. tla-classes/
-          done
+      # Retain TLA+ non-Java resources alongside their compiled classes.
+      find tla-src -type f ! -name '*.java' -print | while IFS= read -r source; do
+        relative=''${source#tla-src/}
+        mkdir -p "tla-classes/$(dirname "$relative")"
+        cp "$source" "tla-classes/$relative"
+      done
+    '';
 
-          # Retain TLA+ non-Java resources alongside their compiled classes.
-          find tla-src -type f ! -name '*.java' -print | while IFS= read -r source; do
-            relative=''${source#tla-src/}
-            mkdir -p "tla-classes/$(dirname "$relative")"
-            cp "$source" "tla-classes/$relative"
-          done
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          licenses="$out/share/licenses/tla-plus"
-          mkdir -p "$out/bin" "$out/lib" "$licenses"
-          cat > tla-manifest <<MANIFEST
-          Main-Class: tlc2.TLC
-          Implementation-Title: TLA+ Tools
-          Implementation-Version: ${version}
-          Build-TimeStamp: ${releaseTimestamp}
-          X-Git-Tag: v${version}
-          X-Git-Revision: ${revision}
-          X-Git-ShortRevision: ${builtins.substring 0 7 revision}
-          MANIFEST
-          jar --create --file "$out/lib/tla2tools.jar" --manifest tla-manifest \
-            --date=1980-01-01T00:00:02Z -C tla-classes .
+    installPhase = ''
+      licenses="$out/share/licenses/tla-plus"
+      mkdir -p "$out/bin" "$out/lib" "$licenses"
+      cat > tla-manifest <<MANIFEST
+      Main-Class: tlc2.TLC
+      Implementation-Title: TLA+ Tools
+      Implementation-Version: ${version}
+      Build-TimeStamp: ${releaseTimestamp}
+      X-Git-Tag: v${version}
+      X-Git-Revision: ${revision}
+      X-Git-ShortRevision: ${builtins.substring 0 7 revision}
+      MANIFEST
+      jar --create --file "$out/lib/tla2tools.jar" --manifest tla-manifest \
+        --date=1980-01-01T00:00:02Z -C tla-classes .
 
-          cp ${tlaSource}/tlatools/org.lamport.tlatools/doc/License.txt "$licenses/TLA-LICENSE.txt"
-          cp tla-src/org/apache/commons/math3/CommonsMath-LICENSE.txt "$licenses/"
-          cp tla-src/org/apache/commons/math3/CommonsMath-NOTICE.txt "$licenses/"
-          cp ${mail.dir}/LICENSE.md "$licenses/JavaMail-LICENSE.md"
-          cp ${mail.dir}/NOTICE.md "$licenses/JavaMail-NOTICE.md"
-          cp ${activation.dir}/LICENSE.md "$licenses/Activation-LICENSE.md"
-          cp ${activation.dir}/NOTICE.md "$licenses/Activation-NOTICE.md"
-          cp ${jline.dir}/LICENSE.txt "$licenses/JLine-LICENSE.txt"
-          cp ${gson.dir}/LICENSE "$licenses/Gson-LICENSE"
-          cp ${lsp4j.dir}/LICENSE "$licenses/LSP4J-LICENSE"
-          cp ${lsp4j.dir}/NOTICE "$licenses/LSP4J-NOTICE"
-          cp ${prettier4j.dir}/LICENSE "$licenses/prettier4j-LICENSE"
+      cp ${tlaSource}/tlatools/org.lamport.tlatools/doc/License.txt "$licenses/TLA-LICENSE.txt"
+      cp tla-src/org/apache/commons/math3/CommonsMath-LICENSE.txt "$licenses/"
+      cp tla-src/org/apache/commons/math3/CommonsMath-NOTICE.txt "$licenses/"
+      cp ${mail.dir}/LICENSE.md "$licenses/JavaMail-LICENSE.md"
+      cp ${mail.dir}/NOTICE.md "$licenses/JavaMail-NOTICE.md"
+      cp ${activation.dir}/LICENSE.md "$licenses/Activation-LICENSE.md"
+      cp ${activation.dir}/NOTICE.md "$licenses/Activation-NOTICE.md"
+      cp ${jline.dir}/LICENSE.txt "$licenses/JLine-LICENSE.txt"
+      cp ${gson.dir}/LICENSE "$licenses/Gson-LICENSE"
+      cp ${lsp4j.dir}/LICENSE "$licenses/LSP4J-LICENSE"
+      cp ${lsp4j.dir}/NOTICE "$licenses/LSP4J-NOTICE"
+      cp ${prettier4j.dir}/LICENSE "$licenses/prettier4j-LICENSE"
 
-          for entry in 'tlc tlc2.TLC' 'sany tla2sany.SANY' \
-            'pcal pcal.trans' 'tlatex tla2tex.TLA'; do
-            set -- $entry
-            if test "$1" = tlc; then
-              java_flags=-XX:+UseParallelGC
-            else
-              java_flags=
-            fi
-            cat > "$out/bin/$1" <<WRAPPER
-          #!${bash}/bin/bash
-          exec ${jdk}/bin/java $java_flags -cp $out/lib/tla2tools.jar $2 "\$@"
-          WRAPPER
-            chmod +x "$out/bin/$1"
-          done
-        '';
-      }
-    ];
+      for entry in 'tlc tlc2.TLC' 'sany tla2sany.SANY' \
+        'pcal pcal.trans' 'tlatex tla2tex.TLA'; do
+        set -- $entry
+        if test "$1" = tlc; then
+          java_flags=-XX:+UseParallelGC
+        else
+          java_flags=
+        fi
+        cat > "$out/bin/$1" <<WRAPPER
+      #!${bash}/bin/bash
+      exec ${jdk}/bin/java $java_flags -cp $out/lib/tla2tools.jar $2 "\$@"
+      WRAPPER
+        chmod +x "$out/bin/$1"
+      done
+    '';
 
     meta = {
       description = "TLA+ tools — TLC model checker, SANY parser, PlusCal translator";

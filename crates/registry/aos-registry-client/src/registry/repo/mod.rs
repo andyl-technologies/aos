@@ -39,8 +39,8 @@ pub use extract::extract_tree_dir;
 pub use graph::{VerifiedObjectGraph, missing_objects_blocking};
 pub use refs::{
     commit_signature, hash_tag_object, is_ancestor, is_ancestor_blocking, object_body_blocking,
-    rev_parse, rev_parse_blocking, rev_parse_commit, semver_tag_object_map, set_reference,
-    tag_names, tag_signature,
+    rev_parse, rev_parse_blocking, rev_parse_commit, semver_tag_object_map,
+    semver_tag_object_map_blocking, set_reference, tag_names, tag_signature,
 };
 
 /// Open the SHA-256 repository at `repo_dir` on the current thread.

@@ -33,169 +33,189 @@ pub(in crate::registry_ops) struct PackageTomlInput<'a> {
 ///
 /// A fresh file is rendered through the TOML value serializer; an existing
 /// file is parsed and the version/platform entry is upserted, preserving
-/// unrelated versions and platforms. Panics if an existing `versions` array
-/// entry is not a table.
+/// unrelated versions and platforms.
 pub(in crate::registry_ops) fn build_package_toml(
     existing: &str,
     input: &PackageTomlInput<'_>,
 ) -> Result<String> {
-    let PackageTomlInput {
-        coordinate:
-            crate::registry_ops::PackageCoordinate {
-                name,
-                version,
-                platform,
-            },
-        info,
-        description,
-        homepage,
-        license,
-        maintainer,
-        sysroot,
-        previous,
-        image_infos,
-        source_info,
-    } = *input;
-    let desc = description.context("package description is required")?;
-    let lic = license.context("package license is required")?;
-    let maint = maintainer.context("package maintainer is required")?;
-    let source_drv = source_info
+    let desc = input
+        .description
+        .context("package description is required")?;
+    let lic = input.license.context("package license is required")?;
+    let maint = input.maintainer.context("package maintainer is required")?;
+    let source_drv = input
+        .source_info
         .map(|source| source.path.as_str())
         .unwrap_or_default();
-    let source_nar_hash = source_info
+    let source_nar_hash = input
+        .source_info
         .map(|source| source.nar_hash.as_str())
         .unwrap_or_default();
     let mut platform_table =
-        package_platform_table(info, image_infos, source_drv, source_nar_hash)?;
-    if sysroot {
+        package_platform_table(input.info, input.image_infos, source_drv, source_nar_hash)?;
+    if input.sysroot {
         let table = platform_table
             .as_table_mut()
             .context("new sysroot platform metadata is not a TOML table")?;
         record_feature_gate(table, FEATURE_IMAGE_ARTIFACT_CONTRACT_V1)?;
     }
+
     if existing.is_empty() {
-        let mut package = toml::map::Map::new();
-        package.insert("name".into(), toml::Value::String(name.to_string()));
-        package.insert("description".into(), toml::Value::String(desc.to_string()));
-        if sysroot {
-            package.insert("sysroot".into(), toml::Value::Boolean(true));
-        }
-        if let Some(hp) = homepage {
-            package.insert("homepage".into(), toml::Value::String(hp.to_string()));
-        }
-        package.insert("license".into(), toml::Value::String(lic.to_string()));
-        package.insert("maintainer".into(), toml::Value::String(maint.to_string()));
-
-        let mut version_table = toml::map::Map::new();
-        version_table.insert("version".into(), toml::Value::String(version.to_string()));
-        if let Some(prev) = previous {
-            version_table.insert("previous".into(), toml::Value::String(prev.to_string()));
-        }
-        let mut platforms = toml::map::Map::new();
-        platforms.insert(platform.to_string(), platform_table);
-        version_table.insert("platforms".into(), toml::Value::Table(platforms));
-
-        let mut root = toml::map::Map::new();
-        root.insert("package".into(), toml::Value::Table(package));
-        root.insert(
-            "versions".into(),
-            toml::Value::Array(vec![toml::Value::Table(version_table)]),
-        );
-        Ok(toml::to_string_pretty(&toml::Value::Table(root))?)
+        build_fresh_package_toml(input, desc, lic, maint, platform_table)
     } else {
-        // Parse existing, add/update the version+platform entry.
-        let mut toml_val: toml::Value =
-            toml::from_str(existing).context("parsing existing package TOML")?;
-
-        // Metadata describes the package across versions. Explicit values on
-        // a later publication replace stale catalog values as well as the
-        // historical placeholders emitted by older clients.
-        if let Some(pkg) = toml_val.get_mut("package").and_then(|v| v.as_table_mut()) {
-            if let Some(description) = description {
-                pkg.insert(
-                    "description".into(),
-                    toml::Value::String(description.to_string()),
-                );
-            }
-            if let Some(homepage) = homepage {
-                pkg.insert("homepage".into(), toml::Value::String(homepage.to_string()));
-            }
-            if let Some(license) = license {
-                pkg.insert("license".into(), toml::Value::String(license.to_string()));
-            }
-            if let Some(maintainer) = maintainer {
-                pkg.insert(
-                    "maintainer".into(),
-                    toml::Value::String(maintainer.to_string()),
-                );
-            }
-            if sysroot {
-                pkg.insert("sysroot".into(), toml::Value::Boolean(true));
-            }
-        }
-
-        // Ensure versions array exists.
-        let versions = toml_val.get_mut("versions").and_then(|v| v.as_array_mut());
-
-        if let Some(versions) = versions {
-            // Find existing version entry.
-            let existing_idx = versions.iter().position(|v| {
-                v.get("version")
-                    .and_then(|ver| ver.as_str())
-                    .map(|ver| ver == version)
-                    .unwrap_or(false)
-            });
-
-            if let Some(idx) = existing_idx {
-                // Update existing version entry.
-                let ver_entry = &mut versions[idx];
-                let ver_table = ver_entry
-                    .as_table_mut()
-                    .context("existing package versions entry is not a TOML table")?;
-                if let Some(prev) = previous {
-                    ver_table.insert("previous".into(), toml::Value::String(prev.to_string()));
-                }
-                let platforms = ver_table
-                    .entry("platforms")
-                    .or_insert_with(|| toml::Value::Table(toml::map::Map::new()));
-                platforms
-                    .as_table_mut()
-                    .context("existing package platforms metadata is not a TOML table")?
-                    .insert(platform.to_string(), platform_table);
-            } else {
-                // Add new version entry.
-                let mut ver_table = toml::map::Map::new();
-                ver_table.insert("version".into(), toml::Value::String(version.to_string()));
-                if let Some(prev) = previous {
-                    ver_table.insert("previous".into(), toml::Value::String(prev.to_string()));
-                }
-                let mut platforms = toml::map::Map::new();
-                platforms.insert(platform.to_string(), platform_table);
-                ver_table.insert("platforms".into(), toml::Value::Table(platforms));
-                versions.push(toml::Value::Table(ver_table));
-            }
-        } else {
-            // No versions array yet - add one.
-            let mut ver_table = toml::map::Map::new();
-            ver_table.insert("version".into(), toml::Value::String(version.to_string()));
-            if let Some(prev) = previous {
-                ver_table.insert("previous".into(), toml::Value::String(prev.to_string()));
-            }
-            let mut platforms = toml::map::Map::new();
-            platforms.insert(platform.to_string(), platform_table);
-            ver_table.insert("platforms".into(), toml::Value::Table(platforms));
-
-            toml_val
-                .as_table_mut()
-                .context("existing package metadata root is not a TOML table")?
-                .insert(
-                    "versions".into(),
-                    toml::Value::Array(vec![toml::Value::Table(ver_table)]),
-                );
-        }
-
-        Ok(toml::to_string_pretty(&toml_val)?)
+        merge_existing_package_toml(existing, input, platform_table)
     }
+}
+
+fn build_fresh_package_toml(
+    input: &PackageTomlInput<'_>,
+    desc: &str,
+    lic: &str,
+    maint: &str,
+    platform_table: toml::Value,
+) -> Result<String> {
+    let mut package = toml::map::Map::new();
+    package.insert(
+        "name".into(),
+        toml::Value::String(input.coordinate.name.to_string()),
+    );
+    package.insert("description".into(), toml::Value::String(desc.to_string()));
+    if input.sysroot {
+        package.insert("sysroot".into(), toml::Value::Boolean(true));
+    }
+    if let Some(hp) = input.homepage {
+        package.insert("homepage".into(), toml::Value::String(hp.to_string()));
+    }
+    package.insert("license".into(), toml::Value::String(lic.to_string()));
+    package.insert("maintainer".into(), toml::Value::String(maint.to_string()));
+
+    let version_table = new_version_table(
+        input.coordinate.version,
+        input.previous,
+        input.coordinate.platform,
+        platform_table,
+    );
+
+    let mut root = toml::map::Map::new();
+    root.insert("package".into(), toml::Value::Table(package));
+    root.insert("versions".into(), toml::Value::Array(vec![version_table]));
+    Ok(toml::to_string_pretty(&toml::Value::Table(root))?)
+}
+
+fn merge_existing_package_toml(
+    existing: &str,
+    input: &PackageTomlInput<'_>,
+    platform_table: toml::Value,
+) -> Result<String> {
+    let mut toml_val: toml::Value =
+        toml::from_str(existing).context("parsing existing package TOML")?;
+
+    // Metadata describes the package across versions. Explicit values on a
+    // later publication replace stale catalog values as well as the historical
+    // placeholders emitted by older clients.
+    if let Some(pkg) = toml_val.get_mut("package").and_then(|v| v.as_table_mut()) {
+        update_package_header(pkg, input);
+    }
+
+    upsert_version_platform(
+        &mut toml_val,
+        input.coordinate.version,
+        input.previous,
+        input.coordinate.platform,
+        platform_table,
+    )?;
+
+    Ok(toml::to_string_pretty(&toml_val)?)
+}
+
+fn update_package_header(
+    pkg: &mut toml::map::Map<String, toml::Value>,
+    input: &PackageTomlInput<'_>,
+) {
+    if let Some(description) = input.description {
+        pkg.insert(
+            "description".into(),
+            toml::Value::String(description.to_string()),
+        );
+    }
+    if let Some(homepage) = input.homepage {
+        pkg.insert("homepage".into(), toml::Value::String(homepage.to_string()));
+    }
+    if let Some(license) = input.license {
+        pkg.insert("license".into(), toml::Value::String(license.to_string()));
+    }
+    if let Some(maintainer) = input.maintainer {
+        pkg.insert(
+            "maintainer".into(),
+            toml::Value::String(maintainer.to_string()),
+        );
+    }
+    if input.sysroot {
+        pkg.insert("sysroot".into(), toml::Value::Boolean(true));
+    }
+}
+
+fn upsert_version_platform(
+    toml_val: &mut toml::Value,
+    version: &str,
+    previous: Option<&str>,
+    platform: &str,
+    platform_table: toml::Value,
+) -> Result<()> {
+    let Some(versions) = toml_val.get_mut("versions").and_then(|v| v.as_array_mut()) else {
+        let ver_table = new_version_table(version, previous, platform, platform_table);
+        toml_val
+            .as_table_mut()
+            .context("existing package metadata root is not a TOML table")?
+            .insert("versions".into(), toml::Value::Array(vec![ver_table]));
+        return Ok(());
+    };
+
+    let existing_idx = versions.iter().position(|v| {
+        v.get("version")
+            .and_then(|ver| ver.as_str())
+            .is_some_and(|ver| ver == version)
+    });
+
+    if let Some(idx) = existing_idx {
+        let ver_table = versions[idx]
+            .as_table_mut()
+            .context("existing package versions entry is not a TOML table")?;
+        if let Some(prev) = previous {
+            ver_table.insert("previous".into(), toml::Value::String(prev.to_string()));
+        }
+        ver_table
+            .entry("platforms")
+            .or_insert_with(|| toml::Value::Table(toml::map::Map::new()))
+            .as_table_mut()
+            .context("existing package platforms metadata is not a TOML table")?
+            .insert(platform.to_string(), platform_table);
+    } else {
+        versions.push(new_version_table(
+            version,
+            previous,
+            platform,
+            platform_table,
+        ));
+    }
+    Ok(())
+}
+
+fn new_version_table(
+    version: &str,
+    previous: Option<&str>,
+    platform: &str,
+    platform_table: toml::Value,
+) -> toml::Value {
+    let mut ver_table = toml::map::Map::new();
+    ver_table.insert("version".into(), toml::Value::String(version.to_string()));
+    if let Some(prev) = previous {
+        ver_table.insert("previous".into(), toml::Value::String(prev.to_string()));
+    }
+    let mut platforms = toml::map::Map::new();
+    platforms.insert(platform.to_string(), platform_table);
+    ver_table.insert("platforms".into(), toml::Value::Table(platforms));
+    toml::Value::Table(ver_table)
 }
 
 /// Records one non-`out` derivation output beside an authored platform entry.
@@ -311,32 +331,48 @@ pub(crate) fn record_native_artifacts(
     coordinate: crate::registry_ops::PackageCoordinate<'_>,
     record: &NativeArtifactsRecord<'_>,
 ) -> Result<String> {
+    validate_native_artifacts_record(coordinate.version, record)?;
+
+    let mut document: toml::Value = toml::from_str(existing)?;
+    let entry = locate_native_platform_entry(&mut document, coordinate)?;
+
+    apply_native_artifact_fields(entry, record)?;
+    apply_native_feature_gates(entry)?;
+
+    toml::to_string_pretty(&document).context("encoding native package catalog entry")
+}
+
+fn validate_native_artifacts_record(
+    version: &str,
+    record: &NativeArtifactsRecord<'_>,
+) -> Result<()> {
+    aos_registry_format::native_dependencies::check_version_requirement(
+        version,
+        record.version_requirement,
+    )?;
+    aos_registry_format::native_dependencies::check_resolution_metadata(
+        record.os_version,
+        record.dependencies,
+    )?;
+    record.deployment.validate()?;
+    if let Some(documentation) = record.documentation {
+        documentation.validate()?;
+    }
+    if let Some(qualification) = record.qualification {
+        qualification.validate()?;
+    }
+    Ok(())
+}
+
+fn locate_native_platform_entry<'a>(
+    document: &'a mut toml::Value,
+    coordinate: crate::registry_ops::PackageCoordinate<'_>,
+) -> Result<&'a mut toml::map::Map<String, toml::Value>> {
     let crate::registry_ops::PackageCoordinate {
         name,
         version,
         platform,
     } = coordinate;
-    let NativeArtifactsRecord {
-        deployment,
-        documentation,
-        qualification,
-        version_requirement,
-        os_version,
-        dependencies,
-    } = *record;
-    aos_registry_format::native_dependencies::check_version_requirement(
-        version,
-        version_requirement,
-    )?;
-    aos_registry_format::native_dependencies::check_resolution_metadata(os_version, dependencies)?;
-    deployment.validate()?;
-    if let Some(documentation) = documentation {
-        documentation.validate()?;
-    }
-    if let Some(qualification) = qualification {
-        qualification.validate()?;
-    }
-    let mut document: toml::Value = toml::from_str(existing)?;
     if document
         .get("package")
         .and_then(|package| package.get("name"))
@@ -345,7 +381,7 @@ pub(crate) fn record_native_artifacts(
     {
         bail!("native artifact package coordinate differs from catalog");
     }
-    let entry = document
+    document
         .get_mut("versions")
         .and_then(toml::Value::as_array_mut)
         .and_then(|versions| {
@@ -357,48 +393,67 @@ pub(crate) fn record_native_artifacts(
         .and_then(toml::Value::as_table_mut)
         .and_then(|platforms| platforms.get_mut(platform))
         .and_then(toml::Value::as_table_mut)
-        .with_context(|| format!("package {name} {version} is missing platform {platform}"))?;
-    entry.insert("deployment".into(), toml::Value::try_from(deployment)?);
-    if let Some(requirement) = version_requirement {
-        entry.insert(
-            "version_requirement".into(),
-            toml::Value::String(requirement.into()),
-        );
-    } else {
-        entry.remove("version_requirement");
-    }
-    if let Some(requirement) = os_version {
-        entry.insert("osVersion".into(), toml::Value::String(requirement.into()));
-    } else {
-        entry.remove("osVersion");
-    }
-    if dependencies.is_empty() {
+        .with_context(|| format!("package {name} {version} is missing platform {platform}"))
+}
+
+fn apply_native_artifact_fields(
+    entry: &mut toml::map::Map<String, toml::Value>,
+    record: &NativeArtifactsRecord<'_>,
+) -> Result<()> {
+    entry.insert(
+        "deployment".into(),
+        toml::Value::try_from(record.deployment)?,
+    );
+    upsert_optional_string(entry, "version_requirement", record.version_requirement);
+    upsert_optional_string(entry, "osVersion", record.os_version);
+    if record.dependencies.is_empty() {
         entry.remove("module_dependencies");
     } else {
         entry.insert(
             "module_dependencies".into(),
-            toml::Value::try_from(dependencies)?,
+            toml::Value::try_from(record.dependencies)?,
         );
     }
-    if let Some(documentation) = documentation {
-        entry.insert(
-            "module_documentation".into(),
-            toml::Value::try_from(documentation)?,
-        );
-    } else {
-        entry.remove("module_documentation");
-    }
-    if let Some(qualification) = qualification {
-        entry.insert(
-            "qualification".into(),
-            toml::Value::try_from(qualification)?,
-        );
-    } else {
-        entry.remove("qualification");
-    }
+    upsert_optional_value(entry, "module_documentation", record.documentation)?;
+    upsert_optional_value(entry, "qualification", record.qualification)?;
     // Republishing the native coordinate retires the former projection.
     entry.remove("documentation");
     entry.remove("contract");
+    Ok(())
+}
+
+fn upsert_optional_string(
+    entry: &mut toml::map::Map<String, toml::Value>,
+    key: &str,
+    value: Option<&str>,
+) {
+    match value {
+        Some(value) => {
+            entry.insert(key.into(), toml::Value::String(value.into()));
+        }
+        None => {
+            entry.remove(key);
+        }
+    }
+}
+
+fn upsert_optional_value<T: serde::Serialize>(
+    entry: &mut toml::map::Map<String, toml::Value>,
+    key: &str,
+    value: Option<&T>,
+) -> Result<()> {
+    match value {
+        Some(value) => {
+            entry.insert(key.into(), toml::Value::try_from(value)?);
+        }
+        None => {
+            entry.remove(key);
+        }
+    }
+    Ok(())
+}
+
+fn apply_native_feature_gates(entry: &mut toml::map::Map<String, toml::Value>) -> Result<()> {
     let features = BTreeSet::from([
         aos_registry_format::consumer::FEATURE_NATIVE_PACKAGE_MODULES_V1.to_string(),
     ]);
@@ -416,7 +471,7 @@ pub(crate) fn record_native_artifacts(
     merge_feature_gate(&mut gate, "requires-features", &features)?;
     merge_minimum_format(&mut gate, "native references")?;
     entry.insert("references".into(), toml::Value::Table(gate));
-    toml::to_string_pretty(&document).context("encoding native package catalog entry")
+    Ok(())
 }
 
 fn merge_feature_gate(

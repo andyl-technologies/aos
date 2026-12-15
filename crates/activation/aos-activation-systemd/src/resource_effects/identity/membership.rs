@@ -176,7 +176,11 @@ pub(super) fn write_membership_snapshot(
 
 // A replacement policy can consume a managed group, never adopt an external
 // group merely because its name or numeric ID happens to match.
-pub(super) fn managed_group_current(root: &Path, group: &str, owned_state: &OwnedState) -> Result<bool> {
+pub(super) fn managed_group_current(
+    root: &Path,
+    group: &str,
+    owned_state: &OwnedState,
+) -> Result<bool> {
     Ok(owned_state.complete
         && owned_state.operation == "group"
         && owned_state

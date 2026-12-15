@@ -4,8 +4,7 @@ use crate::ChannelCommand;
 use crate::registry::{channel, objectstore};
 use crate::registry_ops::config::{registry_dir, resolve_registry_name};
 use crate::registry_ops::git::{
-    ensure_commit_identity, git2_identity, refresh_registry_object_store, semver_tag_versions,
-    update_ref,
+    ensure_commit_identity, git2_identity, refresh_registry_object_store, update_ref,
 };
 use crate::registry_ops::signing::resolve_producer_signing_key;
 use crate::registry_ops::tags::{assert_release_tag_exists, format_git_tz, release_commit};
@@ -13,6 +12,7 @@ use anyhow::{Context, Result};
 use aos_cli_ui::output::{OutputMode, Printer};
 use aos_registry_client::config::ApmConfig;
 use aos_registry_client::registry::channel::PartitionMap;
+pub(in crate::registry_ops) use aos_registry_client::registry::repo::semver_tag_object_map_blocking as semver_tag_object_map;
 use aos_registry_format::channel::{PartitionTag, parse_partition_target};
 pub(in crate::registry_ops) use aos_registry_format::channel::{
     ensure_channel_advance_fix_forward, select_partitions_for_advance,
@@ -404,18 +404,6 @@ pub(in crate::registry_ops) fn read_channel_partition_map(
             )
         })?;
         map.set(bucket as usize, version.clone())?;
-    }
-    Ok(map)
-}
-
-/// Map each release tag's object id to its release version.
-pub(in crate::registry_ops) fn semver_tag_object_map(
-    dir: &Path,
-) -> Result<BTreeMap<String, semver::Version>> {
-    let mut map = BTreeMap::new();
-    for version in semver_tag_versions(dir)? {
-        let oid = assert_release_tag_exists(dir, &version)?;
-        map.insert(oid, version);
     }
     Ok(map)
 }

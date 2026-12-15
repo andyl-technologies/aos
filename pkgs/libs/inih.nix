@@ -53,8 +53,9 @@
     if stdenv.hostPlatform.isDarwin
     then "-dynamiclib -Wl,-install_name,$out/lib/${sharedLibrary}"
     else "-shared -Wl,-soname,${sharedLibrary}";
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "inih";
     smokeTest = lib.qualification.cCompileProbe {
@@ -80,51 +81,38 @@ in
     src = upstream.components.main.sources.source;
     update = upstream.update;
 
-    buildDeps = [];
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd inih-r${version}
-        '';
-      }
-      {
-        name = "build";
-        script = ''
-          $CC -c -fPIC -o ini.o ini.c
-          $CC ${sharedFlags} -o ${sharedLibrary} ini.o
-          $AR rcs libinih.a ini.o
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/include $out/lib $out/lib/pkgconfig
+    sourceRoot = "inih-r${version}";
 
-          cp ini.h $out/include/
+    buildPhase = ''
+      $CC -c -fPIC -o ini.o ini.c
+      $CC ${sharedFlags} -o ${sharedLibrary} ini.o
+      $AR rcs libinih.a ini.o
+    '';
 
-          cp ${sharedLibrary} $out/lib/
-          ln -s ${sharedLibrary} $out/lib/${sharedLink}
-          cp libinih.a $out/lib/
+    installPhase = ''
+      mkdir -p $out/include $out/lib $out/lib/pkgconfig
 
-          cat > $out/lib/pkgconfig/inih.pc << PCEOF
-          prefix=$out
-          libdir=$out/lib
-          includedir=$out/include
+      cp ini.h $out/include/
 
-          Name: inih
-          Description: simple .INI file parser
-          Version: ${version}
-          Libs: -L$out/lib -linih
-          Cflags: -I$out/include
-          PCEOF
-        '';
-      }
-    ];
+      cp ${sharedLibrary} $out/lib/
+      ln -s ${sharedLibrary} $out/lib/${sharedLink}
+      cp libinih.a $out/lib/
+
+      cat > $out/lib/pkgconfig/inih.pc << PCEOF
+      prefix=$out
+      libdir=$out/lib
+      includedir=$out/include
+
+      Name: inih
+      Description: simple .INI file parser
+      Version: ${version}
+      Libs: -L$out/lib -linih
+      Cflags: -I$out/include
+      PCEOF
+    '';
 
     meta = {
       description = "Simple .INI file parser library";

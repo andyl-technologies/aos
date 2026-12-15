@@ -217,7 +217,8 @@ fn validate_remote(remote: &str) -> Result<()> {
         || remote.len() > 2048
         || remote.bytes().any(|byte| byte.is_ascii_control())
         || remote.contains('@')
-        || !(remote.starts_with("https://") || remote.starts_with("ssh://"))
+        || !(aos_core::net::has_scheme_ascii_case(remote, "https")
+            || aos_core::net::has_scheme_ascii_case(remote, "ssh"))
     {
         bail!("canonical remote is empty, unsafe, or unsupported");
     }

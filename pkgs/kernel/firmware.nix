@@ -5,9 +5,10 @@
   fetchurl,
   gnumake,
 }: let
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
   version = "20260110";
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "firmware";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -40,42 +41,32 @@ in
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf $src
-          cd linux-firmware-${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p $out/lib/firmware
+    sourceRoot = "linux-firmware-${version}";
 
-          # Install selected firmware families needed for server/cloud usage.
-          # Network adapters
-          cp -a intel $out/lib/firmware/ 2>/dev/null || true
-          cp -a i915 $out/lib/firmware/ 2>/dev/null || true
-          cp -a iwlwifi* $out/lib/firmware/ 2>/dev/null || true
-          cp -a mellanox $out/lib/firmware/ 2>/dev/null || true
-          cp -a bnx2 $out/lib/firmware/ 2>/dev/null || true
-          cp -a bnx2x $out/lib/firmware/ 2>/dev/null || true
-          cp -a bnxt $out/lib/firmware/ 2>/dev/null || true
+    installPhase = ''
+      mkdir -p $out/lib/firmware
 
-          # Storage controllers
-          cp -a qed $out/lib/firmware/ 2>/dev/null || true
-          cp -a qla2xxx $out/lib/firmware/ 2>/dev/null || true
-          cp -a cxgb4 $out/lib/firmware/ 2>/dev/null || true
-          cp -a amd $out/lib/firmware/ 2>/dev/null || true
-          cp -a amd-ucode $out/lib/firmware/ 2>/dev/null || true
-          cp -a intel-ucode $out/lib/firmware/ 2>/dev/null || true
+      # Install selected firmware families needed for server/cloud usage.
+      # Network adapters
+      cp -a intel $out/lib/firmware/ 2>/dev/null || true
+      cp -a i915 $out/lib/firmware/ 2>/dev/null || true
+      cp -a iwlwifi* $out/lib/firmware/ 2>/dev/null || true
+      cp -a mellanox $out/lib/firmware/ 2>/dev/null || true
+      cp -a bnx2 $out/lib/firmware/ 2>/dev/null || true
+      cp -a bnx2x $out/lib/firmware/ 2>/dev/null || true
+      cp -a bnxt $out/lib/firmware/ 2>/dev/null || true
 
-          # Install the WHENCE and LICENSE files
-          cp WHENCE LICENCE.* $out/lib/firmware/ 2>/dev/null || true
-        '';
-      }
-    ];
+      # Storage controllers
+      cp -a qed $out/lib/firmware/ 2>/dev/null || true
+      cp -a qla2xxx $out/lib/firmware/ 2>/dev/null || true
+      cp -a cxgb4 $out/lib/firmware/ 2>/dev/null || true
+      cp -a amd $out/lib/firmware/ 2>/dev/null || true
+      cp -a amd-ucode $out/lib/firmware/ 2>/dev/null || true
+      cp -a intel-ucode $out/lib/firmware/ 2>/dev/null || true
+
+      # Install the WHENCE and LICENSE files
+      cp WHENCE LICENCE.* $out/lib/firmware/ 2>/dev/null || true
+    '';
 
     meta = {
       description = "linux-firmware — firmware files for Linux kernel drivers";

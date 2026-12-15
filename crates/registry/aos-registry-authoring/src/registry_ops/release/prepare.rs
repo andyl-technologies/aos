@@ -276,20 +276,25 @@ async fn finalize_or_resume_release_artifacts(
         Path::new(&options.signing_key),
         &key_id,
     )?;
-    let repository = git2::Repository::open(dir)?;
-    let signature = git2_identity(&repository)?;
-    let identity = RegistryCommitIdentity {
-        name: signature
-            .name()
-            .context("registry author identity lacks a name")?
-            .to_string(),
-        email: signature
-            .email()
-            .context("registry author identity lacks an email")?
-            .to_string(),
-        unix_seconds: signature.when().seconds(),
-        offset_minutes: signature.when().offset_minutes(),
-    };
+    let dir_owned = dir.to_path_buf();
+    let identity = tokio::task::spawn_blocking(move || -> Result<RegistryCommitIdentity> {
+        let repository = git2::Repository::open(&dir_owned)?;
+        let signature = git2_identity(&repository)?;
+        Ok(RegistryCommitIdentity {
+            name: signature
+                .name()
+                .context("registry author identity lacks a name")?
+                .to_string(),
+            email: signature
+                .email()
+                .context("registry author identity lacks an email")?
+                .to_string(),
+            unix_seconds: signature.when().seconds(),
+            offset_minutes: signature.when().offset_minutes(),
+        })
+    })
+    .await
+    .context("joining registry author identity task")??;
     let finalized =
         RegistryReleaseLifecycle::finalize_prepared(&prepared, &identity, &mut signer).await?;
     Ok(RegistryReleaseArtifacts {

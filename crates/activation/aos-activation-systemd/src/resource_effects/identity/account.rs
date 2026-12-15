@@ -221,8 +221,7 @@ fn build_new_account_rows(
     name(group)?;
     let groups = database(root, "group")?;
     let gid: u32 = lookup(&groups, group)?[2].parse()?;
-    let (login, nologin) =
-        shells.context("managed principal requires pinned shell executables")?;
+    let (login, nologin) = shells.context("managed principal requires pinned shell executables")?;
     for shell in [login, nologin] {
         ensure!(
             normalized_path(shell)?.starts_with("/nix/store"),
@@ -235,8 +234,7 @@ fn build_new_account_rows(
     );
     normalized_home(&value.home_directory)?;
     ensure!(
-        !value.description.contains([':', '\n', '\r', '\0'])
-            && !value.home_directory.contains(':'),
+        !value.description.contains([':', '\n', '\r', '\0']) && !value.home_directory.contains(':'),
         "invalid account database field"
     );
     let shell = principal_shell(value, login, nologin)?;

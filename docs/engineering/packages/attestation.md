@@ -8,7 +8,7 @@ measured boot (PCRs 7, 11, 12). See
 
 | Piece | Location |
 | --- | --- |
-| Event log, PCR extension, quotes, and replay | `crates/packages/aos-package-attestation/src/lib.rs` |
+| Event log, PCR extension, quotes, and replay | `crates/packages/aos-package-attestation/src/` (`event_log/`, `quote.rs`, `tpm.rs`, `enrollment.rs`, `primitives.rs`, `paths.rs`) |
 | Generation evidence record | `crates/packages/aos-package-manager/src/attestation/native/` |
 | Package measurement tuple | `aos_registry_format::measurement` |
 | Registry feature flag | `attestation-v1` in `aos_registry_format::consumer` |

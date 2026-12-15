@@ -143,7 +143,7 @@ impl QualificationExecutorRequest {
             .collect::<std::collections::BTreeSet<_>>();
         for object in &self.objects {
             require_identifier(&object.artifact_id, "qualification object id")?;
-            if !object.url.starts_with("https://")
+            if !aos_core::net::has_scheme_ascii_case(&object.url, "https")
                 || object.url.contains('@')
                 || object.url.contains('#')
                 || object.url.contains('?')

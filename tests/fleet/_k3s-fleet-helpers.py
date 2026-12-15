@@ -1,14 +1,10 @@
 # Shared K3s fleet test helpers for tests/fleet/k3s-*.nix.
-# Embedded via builtins.readFile after k3s-lifecycle.py and tool path exports
-# (APM, COREUTILS_PKG, IPROUTE2_PKG).
-
-import base64
-import shlex
+# Embedded via builtins.readFile after k3s-lifecycle.py, tool path exports
+# (APM, COREUTILS_PKG, IPROUTE2_PKG), and _guest_fs_common.py.
 
 
 def apply_k3s_module(machine, name, module, replace=False):
     """Add or replace a host configuration module and activate it via apm."""
-    encoded = base64.b64encode(module.encode()).decode()
     path = f"/run/{name}.nix"
     cache = f"/run/{name}-cache"
     edit = (
@@ -16,9 +12,9 @@ def apply_k3s_module(machine, name, module, replace=False):
         if replace
         else f"{APM} config add {path} --name {name}.nix"
     )
+    guest_write_file(machine, path, module)
     machine.succeed(
         f"mkdir -p {cache} && "
-        f"printf '%s' '{encoded}' | base64 -d > {path} && "
         f"XDG_CACHE_HOME={cache} {edit} && "
         f"XDG_CACHE_HOME={cache} {APM} config apply "
         f"--eval-root /run/{name}-eval || {{ "
@@ -87,11 +83,12 @@ def bootstrap_k3s_cluster(
 
     machines = (server, worker)
     for machine in machines:
-        machine.succeed(
-            "mkdir -p /run/credentials/@system && "
-            f"printf %s {shlex.quote(token)} > "
-            "/run/credentials/@system/k3s-token && "
-            "chmod 0600 /run/credentials/@system/k3s-token"
+        machine.succeed("mkdir -p /run/credentials/@system")
+        guest_write_file(
+            machine,
+            "/run/credentials/@system/k3s-token",
+            token,
+            mode="0600",
         )
 
     for machine in machines:

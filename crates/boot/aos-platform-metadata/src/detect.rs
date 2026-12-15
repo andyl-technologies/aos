@@ -164,10 +164,15 @@ pub fn platform_capability(platform: &str) -> Option<PlatformCapability> {
     PlatformId::parse(platform).ok().map(PlatformId::capability)
 }
 
+const MAX_DMI_ATTR_BYTES: usize = 4096;
+
 /// Read a `/sys/class/dmi/id/<key>` value, trimmed, or `""` when absent.
 fn read_dmi(sysfs_root: &Path, key: &str) -> String {
     let path = sysfs_root.join("sys/class/dmi/id").join(key);
-    std::fs::read_to_string(path)
+    std::fs::File::open(path)
+        .ok()
+        .and_then(|file| aos_core::io::read_bounded(file, MAX_DMI_ATTR_BYTES).ok())
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .map(|s| s.trim().to_string())
         .unwrap_or_default()
 }
