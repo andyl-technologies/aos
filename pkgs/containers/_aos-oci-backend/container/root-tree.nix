@@ -95,7 +95,7 @@ in
     rootArguments = lib.concatMapStringsSep " " lib.escapeShellArg (map builtins.toString packageRoots);
 
     explicitScripts = facadeCommon.explicitFacadeScripts {
-      binDir = "$root/usr/bin";
+      binDir = "facade-bin";
       entriesFile = "entries.jsonl";
       collisionsFile = "collisions.jsonl";
       explicitEntries = explicitFacade;
@@ -111,7 +111,7 @@ in
     extraSymlinkScript =
       lib.concatMapStringsSep "\n" (link: ''
         mkdir -p "$(dirname "$root${link.path}")"
-        ln -s ${lib.escapeShellArg link.target} "$root${link.path}"
+        ln -sfn ${lib.escapeShellArg link.target} "$root${link.path}"
       '')
       extraSymlinks;
   in
@@ -220,7 +220,9 @@ in
             : > entries.jsonl
             : > collisions.jsonl
             ${facadeCommon.facadeHelperScript}
+            ln -s "$root/usr/bin" facade-bin
             ${explicitScripts}
+            rm -f facade-bin
             populate_facade_tree "$root/usr/bin" entries.jsonl collisions.jsonl "" ${rootArguments}
             rm -f entries.jsonl collisions.jsonl
 

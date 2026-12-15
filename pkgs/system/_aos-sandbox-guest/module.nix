@@ -473,7 +473,10 @@ in {
       aos-sandbox-config = {
         enable = true;
         bootstrap = true;
-        autoStart = true;
+        # Started by systemd via `multi-user.target.wants` after
+        # `aos-container-startup.service` finishes; `autoStart = true` would
+        # deadlock `aos-container-startup.service` waiting on itself.
+        autoStart = false;
         lifecycle = {
           description = "Adopt host-layered AOS sandbox Nix configuration";
           execution_model = "oneshot";

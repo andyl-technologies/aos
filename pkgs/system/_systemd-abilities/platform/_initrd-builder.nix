@@ -460,6 +460,7 @@
           AOS_MASKED_UNITS_JSON=${lib.escapeShellArg (builtins.toJSON maskedUnits)} \
           AOS_HANDOFF_JSON=${lib.escapeShellArg (builtins.toJSON handoff)} \
           AOS_DEPLOYMENT_BUNDLE=${deploymentBundle} \
+          out="$out" \
           "$CONFIG_SHELL" ${./_create-initrd-cpio.sh}
         '';
       }

@@ -32,7 +32,7 @@
     };
 
     handler.program = package;
-    effects.settings = lib.mkIf (config.aos.kernel.sysctl != {}) {
+    effects.settings = lib.mkIf ((config.aos.boot.stage or "host") == "host" && config.aos.kernel.sysctl != {}) {
       input.values = config.aos.kernel.sysctl;
       after = config.aos.kernel.tunablePrerequisites;
     };
