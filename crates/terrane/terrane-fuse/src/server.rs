@@ -34,7 +34,7 @@ use rustix::fs::{OFlags, fcntl_getfl, fcntl_setfl};
 use rustix::io::{pread, read as fd_read, write as fd_write};
 use terrane_core::base::{ContentRef, Digest};
 use terrane_host_ipc::{
-    CacheRequest, CacheResponse, IpcError, recv_cache_response, send_cache_request,
+    CacheRequest, CacheResponse, IpcError, LeaseRenewal, recv_cache_response, send_cache_request,
 };
 use terrane_index::IndexView;
 use terrane_mount::mount::FileKind;
@@ -538,6 +538,62 @@ impl UnixCacheClient {
             }
         }
         Ok(last_count)
+    }
+
+    /// Renews an existing live host-cache lease, optionally updating its TTL
+    /// (`ttl_secs`, clamped by `terrane-cached` to `MAX_LEASE_TTL_SECS`) and
+    /// either replacing (`replace_keys = true`) or appending
+    /// (`replace_keys = false`) its pinned key set.
+    ///
+    /// Automatically paginates key sets larger than [`Self::LEASE_BATCH_KEYS`]:
+    /// the first frame applies `replace_keys` and `ttl_secs`, and subsequent
+    /// frames append remaining keys with `replace_keys = false` and
+    /// `ttl_secs = None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`FuseError`] if the RPC fails or `terrane-cached` rejects the
+    /// renewal.
+    pub fn renew_lease(
+        &self,
+        lease_id: u64,
+        keys: &[Digest],
+        ttl_secs: Option<u64>,
+        replace_keys: bool,
+    ) -> Result<LeaseRenewal, FuseError> {
+        let mut chunks = keys.chunks(Self::LEASE_BATCH_KEYS);
+        let first_batch = chunks.next().unwrap_or(&[]);
+
+        let send_one = |batch: &[Digest],
+                        batch_ttl: Option<u64>,
+                        batch_replace: bool|
+         -> Result<LeaseRenewal, FuseError> {
+            let req = CacheRequest::RenewLease {
+                lease_id,
+                keys: batch.to_vec(),
+                ttl_secs: batch_ttl,
+                replace_keys: batch_replace,
+            };
+            let (resp, _) = self.round_trip(&req, true, None)?;
+            match resp {
+                CacheResponse::LeaseRenewed {
+                    key_count, expiry, ..
+                } => Ok(LeaseRenewal { key_count, expiry }),
+                CacheResponse::Error { message, .. } => Err(FuseError::Io {
+                    op: "RenewLease",
+                    source: io::Error::other(message),
+                }),
+                _ => Err(FuseError::Protocol {
+                    detail: "unexpected CacheResponse for RenewLease",
+                }),
+            }
+        };
+
+        let mut renewal = send_one(first_batch, ttl_secs, replace_keys)?;
+        for batch in chunks {
+            renewal = send_one(batch, None, false)?;
+        }
+        Ok(renewal)
     }
 }
 

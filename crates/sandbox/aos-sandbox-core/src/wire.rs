@@ -14,8 +14,9 @@ use crate::authz::{Grant, Response, Share, Subject};
 use crate::init_proto::DEFAULT_LIMIT;
 use crate::lifecycle::Op;
 use crate::spec::{
-    Allow, Attachment, SchemaError, Spec, as_object, field_err, get_array_items, get_bool_or,
-    get_opt_str, get_opt_u32, get_str, get_str_list, get_u32, get_u64, parse_env_entry,
+    Allow, Attachment, MAX_ENV, SchemaError, Spec, as_object, field_err, get_array_items,
+    get_bool_or, get_opt_str, get_opt_u32, get_str, get_str_list, get_u32, get_u64,
+    parse_env_entry,
 };
 
 /// Maximum wire frame payload size in bytes (`2 MiB`).
@@ -668,6 +669,26 @@ fn parse_job_action(value: &Value) -> Result<JobAction, SchemaError> {
     }
 }
 
+/// Validates an `exec` command environment variable name.
+///
+/// Rejects empty names, names exceeding 128 bytes, `'='`, `'\0'`, and any
+/// ASCII control character, while allowing valid lowercase and uppercase
+/// names such as `http_proxy` or `LC_ALL`.
+#[must_use]
+pub fn valid_exec_env_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && !name.contains('=')
+        && !name.contains('\0')
+        && !name.chars().any(|c| c.is_ascii_control())
+}
+
+/// Validates an `exec` command environment variable value (`<= 4096` bytes, no NUL).
+#[must_use]
+pub fn valid_exec_env_value(value: &str) -> bool {
+    value.len() <= 4096 && !value.contains('\0')
+}
+
 fn parse_exec_command(obj: &Map<String, Value>) -> Result<ExecCommand, SchemaError> {
     let limit = match obj.get("limit") {
         None | Some(Value::Null) => DEFAULT_LIMIT,
@@ -675,12 +696,24 @@ fn parse_exec_command(obj: &Map<String, Value>) -> Result<ExecCommand, SchemaErr
             .as_u64()
             .ok_or_else(|| field_err("limit", "expected non-negative integer"))?,
     };
+    let env_items = get_array_items(obj, "env")?;
+    if env_items.len() > MAX_ENV {
+        return Err(field_err("env", "too many environment entries"));
+    }
+    let mut env = Vec::with_capacity(env_items.len());
+    for item in env_items {
+        let (name, value) = parse_env_entry(item)?;
+        if !valid_exec_env_name(&name) {
+            return Err(field_err("env", "invalid environment variable name"));
+        }
+        if !valid_exec_env_value(&value) {
+            return Err(field_err("env", "invalid environment variable value"));
+        }
+        env.push((name, value));
+    }
     Ok(ExecCommand {
         argv: get_str_list(obj, "argv")?,
-        env: get_array_items(obj, "env")?
-            .into_iter()
-            .map(parse_env_entry)
-            .collect::<Result<Vec<_>, _>>()?,
+        env,
         user: get_opt_u32(obj, "user")?,
         group: get_opt_u32(obj, "group")?,
         workdir: get_opt_str(obj, "workdir")?.map(str::to_string),
@@ -755,5 +788,92 @@ impl WireResult {
             Self::Invalid => 9,
             Self::Refused => 10,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parse_exec_command_validates_env_count_names_and_values() {
+        let valid_req = json!({
+            "version": 1,
+            "do": "exec",
+            "sandbox": 7,
+            "argv": ["env"],
+            "env": [
+                {"name": "LC_ALL", "value": "C.UTF-8"},
+                {"name": "http_proxy", "value": "http://10.207.0.1:3128"},
+                {"name": "_CUSTOM_1", "value": ""}
+            ]
+        });
+        assert!(Request::from_json(&valid_req).is_ok());
+
+        // Count > MAX_ENV must be rejected.
+        let too_many_env: Vec<Value> = (0..=MAX_ENV)
+            .map(|i| json!({"name": format!("VAR_{i}"), "value": "x"}))
+            .collect();
+        let req = json!({
+            "version": 1,
+            "do": "exec",
+            "sandbox": 7,
+            "argv": ["env"],
+            "env": too_many_env
+        });
+        assert!(Request::from_json(&req).is_err());
+
+        // Malformed env names must be rejected.
+        let overlong_name = "A".repeat(129);
+        for bad_name in [
+            "",
+            "FOO=BAR",
+            "FOO\0BAR",
+            "FOO\nBAR",
+            "FOO\rBAR",
+            "FOO\x1bBAR",
+            overlong_name.as_str(),
+        ] {
+            let req = json!({
+                "version": 1,
+                "do": "exec",
+                "sandbox": 7,
+                "argv": ["env"],
+                "env": [{"name": bad_name, "value": "ok"}]
+            });
+            assert!(
+                Request::from_json(&req).is_err(),
+                "expected env name {bad_name:?} to be rejected"
+            );
+        }
+
+        // Malformed env values (NUL or > 4096 bytes) must be rejected.
+        let overlong_val = "x".repeat(4097);
+        for bad_val in ["abc\0def", overlong_val.as_str()] {
+            let req = json!({
+                "version": 1,
+                "do": "exec",
+                "sandbox": 7,
+                "argv": ["env"],
+                "env": [{"name": "OK", "value": bad_val}]
+            });
+            assert!(
+                Request::from_json(&req).is_err(),
+                "expected env value len={} to be rejected",
+                bad_val.len()
+            );
+        }
+
+        // Exact 4096-byte value is permitted.
+        let max_val = "x".repeat(4096);
+        let req = json!({
+            "version": 1,
+            "do": "exec",
+            "sandbox": 7,
+            "argv": ["env"],
+            "env": [{"name": "OK", "value": max_val}]
+        });
+        assert!(Request::from_json(&req).is_ok());
     }
 }

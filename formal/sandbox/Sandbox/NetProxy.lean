@@ -262,26 +262,56 @@ def toIpv4Mapped? : IpAddr → Option Nat
 
 /-- Whether an IPv6 address (`s0..s7`) is strictly publicly routable global
 unicast (`2000::/3`, excluding loopback, unspecified, multicast, link-local
-`fe80::/10`, ULA `fc00::/7`, deprecated site-local `fec0::/10`, documentation
-`2001:db8::/32`, `::/96`, `::ffff:0:0/96`, and NAT64 `64:ff9b::/96`). -/
+`fe80::/10`, ULA `fc00::/7`, deprecated site-local `fec0::/10`, IETF protocol
+assignments / Teredo / benchmarking / ORCHID `2001::/23`, documentation
+`2001:db8::/32` and `3fff::/20` (RFC 9637), 6to4 `2002::/16`, `::/96`,
+`::ffff:0:0/96`, and NAT64 `64:ff9b::/96`). -/
 def isGlobalUnicastV6 (s0 s1 s2 s3 s4 s5 s6 s7 : Nat) : Bool :=
   -- Must lie in global unicast 2000::/3 (`0x2000..=0x3fff`), which automatically
   -- excludes ::, ::1, ::/96, ::ffff:0:0/96, 64:ff9b::/96, fc00::/7, fe80::/10,
-  -- fec0::/10, and ff00::/8. Also exclude documentation 2001:db8::/32 (`0x2001`, `0x0db8`).
+  -- fec0::/10, and ff00::/8. Also exclude 2001::/23 (`0x2001`, `< 0x0200`),
+  -- documentation 2001:db8::/32 (`0x2001`, `0x0db8`), 6to4 2002::/16 (`0x2002`),
+  -- and RFC 9637 documentation 3fff::/20 (`0x3fff`, `< 0x1000`).
   decide (8192 ≤ s0 ∧ s0 < 16384) &&
+    !(s0 == 8193 && decide (s1 < 512)) &&
     !(s0 == 8193 && s1 == 3512) &&
+    !(s0 == 8194) &&
+    !(s0 == 16383 && decide (s1 < 4096)) &&
     decide (s1 < 65536 ∧ s2 < 65536 ∧ s3 < 65536 ∧ s4 < 65536 ∧ s5 < 65536 ∧ s6 < 65536 ∧ s7 < 65536)
 
+/-- IPv4 ranges unconditionally forbidden by the host proxy even under explicit
+`Target.cidr` allow rules: unspecified (`0.0.0.0/8`), loopback (`127.0.0.0/8`),
+link-local/IMDS (`169.254.0.0/16`), multicast (`224.0.0.0/4`), and
+reserved/broadcast (`240.0.0.0/4`). -/
+def alwaysForbiddenV4 : List Cidr :=
+  [⟨0, 8⟩, ⟨2130706432, 8⟩, ⟨2851995648, 16⟩, ⟨3758096384, 4⟩, ⟨4026531840, 4⟩]
+
+/-- Whether an IPv4 address lies in an always-forbidden host-local, metadata,
+multicast, or reserved range. -/
+def isIpv4AlwaysForbidden (addr : Nat) : Bool :=
+  alwaysForbiddenV4.any fun range => range.contains addr
+
+/-- Whether an IPv6 address is unconditionally forbidden (either an
+IPv4-mapped address whose payload is always-forbidden, or any non-global-unicast
+IPv6 address). -/
+def isIpv6AlwaysForbidden (s0 s1 s2 s3 s4 s5 s6 s7 : Nat) : Bool :=
+  match toIpv4Mapped? (.v6 s0 s1 s2 s3 s4 s5 s6 s7) with
+  | some mapped => isIpv4AlwaysForbidden mapped
+  | none => !isGlobalUnicastV6 s0 s1 s2 s3 s4 s5 s6 s7
+
 /-- Whether an IPv4 address + TCP port is permitted by `net`.
-`Target.sandbox` is always denied on the shared host proxy. -/
+Always-forbidden ranges and `Target.sandbox` are unconditionally denied on the
+shared host proxy. -/
 def isIpv4Allowed (net : Spec.Network) (addr : Nat) (port : Nat) : Bool :=
-  net.allow.any fun rule =>
-    (match rule.proto with | none => true | some .tcp => true | some .udp => false) &&
-    (match rule.port with | none => true | some p => p == port) &&
-    (match rule.target with
-     | .internet => Addr.internet addr
-     | .cidr range => range.contains addr
-     | .sandbox _ => false)
+  if isIpv4AlwaysForbidden addr then false
+  else
+    net.allow.any fun rule =>
+      (match rule.proto with | none => true | some .tcp => true | some .udp => false) &&
+      (match rule.port with | none => true | some p => p == port) &&
+      (match rule.target with
+       | .internet => Addr.internet addr
+       | .cidr range => range.contains addr
+       | .sandbox _ => false)
 
 /-- Whether `(ip, port)` is permitted for TCP egress under `net`. -/
 def isIpAllowed (net : Spec.Network) (ip : IpAddr) (port : Nat) (allowV6 : Bool) : Bool :=
@@ -307,6 +337,11 @@ theorem ipv4Mapped_equiv (net : Spec.Network) {a : Nat} (ha : a < 4294967296)
   have hrec : a / 65536 * 65536 + a % 65536 = a := by omega
   simp [hhi, hlo, hrec]
 
+theorem always_forbidden_v4_denied_even_with_cidr (net : Spec.Network) {a port : Nat}
+    {allowV6 : Bool} (hForb : isIpv4AlwaysForbidden a = true) :
+    isIpAllowed net (.v4 a) port allowV6 = false := by
+  simp [isIpAllowed, isIpv4Allowed, hForb]
+
 theorem internet_excludes_reserved_v4 {net : Spec.Network} {a port : Nat} {allowV6 : Bool}
     (hOnlyInternet : ∀ r ∈ net.allow, r.target = .internet)
     {range : Cidr} (hRes : range ∈ Addr.reserved) (hIn : range.contains a = true) :
@@ -316,11 +351,13 @@ theorem internet_excludes_reserved_v4 {net : Spec.Network} {a port : Nat} {allow
     have hany : Addr.reserved.any (·.contains a) = true :=
       List.any_eq_true.mpr ⟨range, hRes, hIn⟩
     simp [hany]
-  unfold isIpAllowed isIpv4Allowed
-  rw [List.any_eq_false]
-  intro rule hmem
-  have hT := hOnlyInternet rule hmem
-  simp [hT, hNotInt]
+  dsimp only [isIpAllowed, isIpv4Allowed]
+  split
+  · rfl
+  · rw [List.any_eq_false]
+    intro rule hmem
+    have hT := hOnlyInternet rule hmem
+    simp [hT, hNotInt]
 
 theorem internet_excludes_reserved_mapped {net : Spec.Network} {a port : Nat} {allowV6 : Bool}
     (ha : a < 4294967296)
@@ -337,19 +374,23 @@ theorem sandbox_target_denied_on_proxy {net : Spec.Network} {ip : IpAddr} {port 
   cases ip with
   | v4 a =>
     dsimp only [isIpAllowed, isIpv4Allowed]
-    rw [List.any_eq_false]
-    intro r hmem
-    obtain ⟨id, hT⟩ := hOnlySandbox r hmem
-    simp [hT]
+    split
+    · rfl
+    · rw [List.any_eq_false]
+      intro r hmem
+      obtain ⟨id, hT⟩ := hOnlySandbox r hmem
+      simp [hT]
   | v6 s0 s1 s2 s3 s4 s5 s6 s7 =>
     dsimp only [isIpAllowed]
     cases toIpv4Mapped? (.v6 s0 s1 s2 s3 s4 s5 s6 s7) with
     | some mapped =>
       dsimp only [isIpv4Allowed]
-      rw [List.any_eq_false]
-      intro r hmem
-      obtain ⟨id, hT⟩ := hOnlySandbox r hmem
-      simp [hT]
+      split
+      · rfl
+      · rw [List.any_eq_false]
+        intro r hmem
+        obtain ⟨id, hT⟩ := hOnlySandbox r hmem
+        simp [hT]
     | none =>
       dsimp only
       by_cases hcond : (!allowV6 || !isGlobalUnicastV6 s0 s1 s2 s3 s4 s5 s6 s7) = true

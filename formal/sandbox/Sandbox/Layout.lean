@@ -140,6 +140,9 @@ inductive Runtime where
   | sockets
   | socket (name : Text)
   | resolvConf
+  | childSocket
+  | buildSocket
+  | reapiSocket
 
 def Runtime.relative : Runtime → Text
   | .root => t!"root"
@@ -153,6 +156,9 @@ def Runtime.relative : Runtime → Text
   | .sockets => t!"sockets"
   | .socket name => t!"sockets/" ++ name
   | .resolvConf => t!"resolv.conf"
+  | .childSocket => t!"child.sock"
+  | .buildSocket => t!"build.sock"
+  | .reapiSocket => t!"reapi.sock"
 
 def Runtime.path (id : Nat) (item : Runtime) : Text :=
   runDir id ++ t!"/" ++ item.relative
@@ -176,6 +182,15 @@ def view (owner id : Nat) (name : Text) : Text :=
 
 /-- The slice of every sandbox unit. -/
 def slice : Text := t!"aos-sandbox.slice"
+
+/-- Computes the systemd cgroupv2 slice name for a sandbox given its ancestor
+chain (ordered root-to-parent) and optional `selfId` when the sandbox itself
+may spawn nested children (`aos-sandbox-p<P>-p<C>.slice`). -/
+def sandboxSliceForChain (ancestors : List Nat) (selfId : Option Nat) : Text :=
+  let ids := ancestors ++ match selfId with | some id => [id] | none => []
+  if ids.isEmpty then slice
+  else
+    t!"aos-sandbox" ++ (ids.flatMap fun id => t!"-p" ++ decimal id) ++ t!".slice"
 
 /-- A sandbox's unit. -/
 def unit (id : Nat) : Text :=

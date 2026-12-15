@@ -348,10 +348,14 @@ pub fn install(subnet: Cidr, id: u64, forward: &[Rule], host: &[Rule]) -> Vec<St
 }
 
 /// Renders the atomic `nft -f -` transaction installing or replacing sandbox `id`'s chains,
-/// optionally appending a host-input rule in `h_<ID>` that stamps
-/// `meta mark set (0x80000000 | id)` onto TCP connections targeting
-/// `<gateway>:<net_proxy_port>` so `aos-net-proxy` can authenticate the caller
-/// unforgeably via `getsockopt(SOL_SOCKET, SO_MARK)` with zero guest credentials.
+/// optionally:
+/// - adding an `input` hook rule dropping non-`sbx*` TCP traffic to
+///   `<gateway>:<net_proxy_port>` so non-sandbox interfaces cannot reach the
+///   `SO_MARK`-authenticated proxy port, and
+/// - appending a host-input rule in `h_<ID>` that stamps
+///   `meta mark set (0x80000000 | id)` onto TCP connections targeting
+///   `<gateway>:<net_proxy_port>` so `aos-net-proxy` can authenticate the caller
+///   unforgeably via `getsockopt(SOL_SOCKET, SO_MARK)` with zero guest credentials.
 #[must_use]
 pub fn install_with_proxy(
     subnet: Cidr,
@@ -364,6 +368,12 @@ pub fn install_with_proxy(
     let e_chain = egress_chain(id);
     let h_chain = host_chain(id);
     let mut lines = static_lines(subnet);
+    if let Some(port) = net_proxy_port {
+        lines.push(format!(
+            "add rule {TABLE} input iifname != \"sbx*\" ip daddr {} tcp dport {port} drop",
+            format_dotted(gateway)
+        ));
+    }
     lines.extend(chain_lines(&e_chain, forward));
     lines.extend(chain_lines(&h_chain, host));
     if let Some(port) = net_proxy_port
@@ -388,9 +398,28 @@ pub fn install_with_proxy(
 /// Renders the idempotent `nft -f -` transaction removing sandbox `id`'s chains.
 #[must_use]
 pub fn remove(subnet: Cidr, id: u64) -> Vec<String> {
+    remove_with_proxy(subnet, id, 0, None)
+}
+
+/// Renders the idempotent `nft -f -` transaction removing sandbox `id`'s chains
+/// while preserving the non-`sbx*` proxy-port drop rule in `input` when
+/// `net_proxy_port` is configured.
+#[must_use]
+pub fn remove_with_proxy(
+    subnet: Cidr,
+    id: u64,
+    gateway: u32,
+    net_proxy_port: Option<u16>,
+) -> Vec<String> {
     let e_chain = egress_chain(id);
     let h_chain = host_chain(id);
     let mut lines = static_lines(subnet);
+    if let Some(port) = net_proxy_port {
+        lines.push(format!(
+            "add rule {TABLE} input iifname != \"sbx*\" ip daddr {} tcp dport {port} drop",
+            format_dotted(gateway)
+        ));
+    }
     lines.extend(chain_lines(&e_chain, &[]));
     lines.extend(chain_lines(&h_chain, &[]));
     lines.push(format!(
@@ -661,4 +690,39 @@ pub fn unpublish_endpoints(published: &[(Endpoint, u64)], id: u64) -> Vec<(Endpo
         .copied()
         .filter(|(_, owner)| *owner != id)
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addr::parse_dotted;
+
+    #[test]
+    fn install_and_remove_with_proxy_block_non_sandbox_interfaces() {
+        let subnet = Cidr::parse("10.207.0.0/24").unwrap();
+        let gw = parse_dotted("10.207.0.1").unwrap();
+        let addr = parse_dotted("10.207.0.5").unwrap();
+        let net = Network::default();
+        let forward = egress(addr, &BTreeMap::new(), &net);
+        let host = host_in(addr, gw, &net);
+
+        let with_proxy = install_with_proxy(subnet, 42, &forward, &host, gw, Some(3128));
+        let expected_drop = "add rule inet aos_sbx input iifname != \"sbx*\" ip daddr 10.207.0.1 tcp dport 3128 drop";
+        assert!(with_proxy.iter().any(|line| line == expected_drop));
+        assert!(with_proxy.iter().any(|line| {
+            line == "add rule inet aos_sbx h_42 ip daddr 10.207.0.1 meta l4proto tcp th dport 3128 meta mark set 0x8000002a accept"
+        }));
+
+        // Without proxy port, no non-sbx* drop rule is emitted.
+        let without_proxy = install(subnet, 42, &forward, &host);
+        assert!(
+            !without_proxy
+                .iter()
+                .any(|line| line.contains("iifname != \"sbx*\""))
+        );
+
+        // Removing a sandbox while proxy is active preserves the non-sbx* drop rule.
+        let rm_with_proxy = remove_with_proxy(subnet, 42, gw, Some(3128));
+        assert!(rm_with_proxy.iter().any(|line| line == expected_drop));
+    }
 }

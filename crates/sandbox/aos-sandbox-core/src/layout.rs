@@ -25,15 +25,57 @@ pub const fn take_id(next: u64) -> Option<(u64, u64)> {
     }
 }
 
+/// Numeric identifier of a sandbox (`0..MAX_ID`).
+pub type SandboxId = u64;
+
 /// Slice holding every sandbox service unit.
 pub const SLICE: &str = "aos-sandbox.slice";
 
-/// Returns the nested systemd cgroupv2 slice name placing children of sandbox
-/// `parent_id` directly beneath [`SLICE`] (`aos-sandbox-sbx-<P>.slice`),
-/// hard-capping descendant RAM/CPU/tasks inside `parent_id`'s slice.
+/// Computes the systemd cgroupv2 slice name for a sandbox given its ancestor
+/// chain (ordered root-to-parent) and optional `self_id` when the sandbox
+/// itself may spawn nested children.
+///
+/// Systemd encodes cgroupv2 slice parentage via `-`-delimited prefixes:
+///
+/// ```text
+/// aos-sandbox.slice                   (ancestors = [],     self_id = None)
+/// └── aos-sandbox-p<P>.slice          (ancestors = [],     self_id = Some(P))
+///     ├── aos-sandbox-<P>.service     (root nesting parent P)
+///     ├── aos-sandbox-<L>.service     (leaf child L: ancestors = [P], self_id = None)
+///     └── aos-sandbox-p<P>-p<C>.slice (nesting child C: ancestors = [P], self_id = Some(C))
+///         ├── aos-sandbox-<C>.service
+///         └── aos-sandbox-<G>.service (leaf grandchild G: ancestors = [P, C], self_id = None)
+/// ```
+///
+/// Each `p<ID>` segment contains no internal `-`, so systemd places every
+/// descendant slice strictly beneath its parent's slice with no spurious
+/// intermediate slice.
+#[must_use]
+pub fn sandbox_slice_for_chain(ancestors: &[SandboxId], self_id: Option<SandboxId>) -> String {
+    if ancestors.is_empty() && self_id.is_none() {
+        return SLICE.to_string();
+    }
+    let mut name = String::from("aos-sandbox");
+    for &id in ancestors {
+        name.push_str(&format!("-p{id}"));
+    }
+    if let Some(id) = self_id {
+        name.push_str(&format!("-p{id}"));
+    }
+    name.push_str(".slice");
+    name
+}
+
+/// Returns the nested systemd cgroupv2 slice name placing direct leaf children
+/// of root parent `parent_id` directly beneath [`SLICE`]
+/// (`aos-sandbox-p<P>.slice`), hard-capping descendant RAM/CPU/tasks inside
+/// `parent_id`'s slice.
+///
+/// Equivalent to `sandbox_slice_for_chain(&[parent_id], None)`. For deeper
+/// hierarchies or nesting parents themselves, call [`sandbox_slice_for_chain`].
 #[must_use]
 pub fn child_slice(parent_id: u64) -> String {
-    format!("aos-sandbox-sbx-{parent_id}.slice")
+    sandbox_slice_for_chain(&[parent_id], None)
 }
 
 /// Interface name inside every sandbox's network namespace.
@@ -233,4 +275,35 @@ pub fn socket_unit(id: u64, name: &str) -> String {
 #[must_use]
 pub fn interface(id: u64) -> String {
     format!("sbx{id}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_slice_for_chain_encodes_systemd_cgroup_hierarchy() {
+        assert_eq!(sandbox_slice_for_chain(&[], None), "aos-sandbox.slice");
+        assert_eq!(
+            sandbox_slice_for_chain(&[], Some(10)),
+            "aos-sandbox-p10.slice"
+        );
+        assert_eq!(
+            sandbox_slice_for_chain(&[10], None),
+            "aos-sandbox-p10.slice"
+        );
+        assert_eq!(child_slice(10), "aos-sandbox-p10.slice");
+        assert_eq!(
+            sandbox_slice_for_chain(&[10], Some(20)),
+            "aos-sandbox-p10-p20.slice"
+        );
+        assert_eq!(
+            sandbox_slice_for_chain(&[10, 20], None),
+            "aos-sandbox-p10-p20.slice"
+        );
+        assert_eq!(
+            sandbox_slice_for_chain(&[10, 20], Some(30)),
+            "aos-sandbox-p10-p20-p30.slice"
+        );
+    }
 }

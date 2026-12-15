@@ -27,7 +27,7 @@ use aos_sandbox_core::store_plan::{StoreAction, StoreGraph, closure, procedure};
 use serde_json::Value;
 
 use crate::rootfs::{is_mountpoint, parse_helper_args, read_stdin_json, with_idmap_fsuid};
-use crate::sys::{mount_idmapped_bind, openat2_beneath_no_symlinks};
+use crate::sys::{make_mount_shared, mount_idmapped_bind, openat2_beneath_no_symlinks};
 
 /// Store staging strategy used by `aos-sbx-store`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -753,25 +753,8 @@ fn prepare_broker_readonly_store_mount(
     if !is_mountpoint(&store_stage) {
         mount_idmapped_bind(&store_stage, &store_stage, None, false, false, false, false)
             .map_err(|e| (1, format!("bind-mount broker /nix/store stage: {e}")))?;
-        if let Ok(c_dst) = CString::new(store_stage.as_os_str().as_bytes()) {
-            // SAFETY: Setting dedicated shared propagation on the staging mount we own.
-            unsafe {
-                let _ = libc::mount(
-                    std::ptr::null(),
-                    c_dst.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_PRIVATE,
-                    std::ptr::null(),
-                );
-                let _ = libc::mount(
-                    std::ptr::null(),
-                    c_dst.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_SHARED,
-                    std::ptr::null(),
-                );
-            }
-        }
+        make_mount_shared(&store_stage)
+            .map_err(|e| (1, format!("mark broker /nix/store stage MS_SHARED: {e}")))?;
     }
 
     if let Some(init_path) = &job.init
@@ -917,25 +900,8 @@ fn prepare_local_store_mounts(
         // Give `/run/aos-sandbox/<id>/store` its own dedicated shared peer group
         // before `systemd-nspawn --bind=...:/nix/store` binds it into the
         // container, so live `store add`/`store remove` propagates atomically.
-        if let Ok(c_dst) = CString::new(store_stage.as_os_str().as_bytes()) {
-            // SAFETY: Setting mount propagation flags on the staging mount we just created.
-            unsafe {
-                let _ = libc::mount(
-                    std::ptr::null(),
-                    c_dst.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_PRIVATE,
-                    std::ptr::null(),
-                );
-                let _ = libc::mount(
-                    std::ptr::null(),
-                    c_dst.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_SHARED,
-                    std::ptr::null(),
-                );
-            }
-        }
+        make_mount_shared(&store_stage)
+            .map_err(|e| (1, format!("mark local /nix/store stage MS_SHARED: {e}")))?;
     }
 
     // Pre-create mountpoint placeholder for `policy.init` inside the writable store stage.

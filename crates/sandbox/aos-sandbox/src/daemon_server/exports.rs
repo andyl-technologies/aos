@@ -11,6 +11,7 @@ use aos_sandbox_core::authz::Response;
 use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::layout::{Item, host_lock};
 use aos_sandbox_core::lifecycle::Op;
+use aos_sandbox_core::nesting::{domain_allowed, effective_disclosure_domain};
 use aos_sandbox_core::spec::{
     AttachSource, valid_subpath, valid_terrane_domain, valid_terrane_ref,
 };
@@ -22,7 +23,7 @@ use crate::state::list_sandboxes;
 use crate::sys::FileLock;
 use crate::terrane_bridge::publish_dir_to_terrane;
 
-use super::context::{LockMode, RequestCtx};
+use super::context::{CallerOrigin, LockMode, RequestCtx};
 use super::helpers::run_helper;
 use super::storage::{handle_list_named_entries, handle_simple_rootfs_op};
 
@@ -62,7 +63,16 @@ async fn handle_export_terrane(
     terrane_req: &Value,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
-    let Some(_auth) = ctx
+    if matches!(ctx.origin, CallerOrigin::Sandbox { .. }) {
+        ctx.send_simple_audited(
+            stream,
+            "export",
+            Some(id),
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+    let Some(auth) = ctx
         .lock_and_authorize(id, "export", Op::Export, LockMode::Exclusive, true, stream)
         .await?
     else {
@@ -86,6 +96,36 @@ async fn handle_export_terrane(
                 "version": 1,
                 "result": "invalid",
                 "problems": [{"problem": "attachmentTerrane", "subject": ref_raw}],
+            }),
+        );
+        return Ok(());
+    }
+
+    let sbx_domain = match effective_disclosure_domain(
+        &auth.sbx.spec,
+        auth.sbx.meta.disclosure_taint.as_deref(),
+    ) {
+        Ok(dom) => dom,
+        Err(_) => {
+            ctx.send_simple_audited(
+                stream,
+                "export",
+                Some(id),
+                WireResult::Decided(Response::Denied),
+            );
+            return Ok(());
+        }
+    };
+
+    // Disclosure non-downgrade: never export a `private/X`-tainted sandbox into
+    // `"public"` or a distinct `"private/Y"` domain.
+    if !domain_allowed(domain, &sbx_domain) {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": [{"refusal": "domain-escalation", "subject": domain}],
             }),
         );
         return Ok(());

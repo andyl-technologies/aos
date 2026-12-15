@@ -5,7 +5,7 @@
 
 use crate::alloc::host_uid;
 use crate::confine::{DENIED_SYSCALLS, DROPPED_CAPS, FAMILIES};
-use crate::layout::{Runtime, SLICE, child_slice, netns};
+use crate::layout::{Runtime, SLICE, netns, sandbox_slice_for_chain};
 use crate::spec::{InitMode, Spec};
 
 /// Host-supplied parameters for rendering a sandbox's transient unit.
@@ -21,13 +21,44 @@ pub struct UnitHost {
     pub init: String,
 }
 
-/// Renders the systemd transient unit properties for `host` and `spec`.
+/// Renders the systemd transient unit properties for `host` and `spec`,
+/// deriving the slice name from `spec.nesting`.
+///
+/// For multi-level nested hierarchies where the daemon knows the full ancestor
+/// chain, call [`properties_with_slice`] with the slice produced by
+/// [`crate::layout::sandbox_slice_for_chain`].
 #[must_use]
 pub fn properties(host: &UnitHost, spec: &Spec) -> Vec<(String, String)> {
-    let slice_name = spec
-        .nesting
-        .parent
-        .map_or_else(|| SLICE.to_string(), child_slice);
+    properties_with_slice(host, spec, None)
+}
+
+/// Renders the systemd transient unit properties for `host` and `spec`,
+/// optionally overriding the systemd `Slice=` property with `slice_override`.
+///
+/// When `slice_override` is `None`:
+/// - a non-nesting root sandbox (`parent = None, max_depth = 0`) uses [`SLICE`];
+/// - a nesting root parent (`parent = None, max_depth > 0`) uses
+///   `aos-sandbox-p<id>.slice`;
+/// - a leaf child (`parent = Some(p), max_depth = 0`) uses `aos-sandbox-p<p>.slice`;
+/// - a nesting child (`parent = Some(p), max_depth > 0`) uses
+///   `aos-sandbox-p<p>-p<id>.slice`.
+#[must_use]
+pub fn properties_with_slice(
+    host: &UnitHost,
+    spec: &Spec,
+    slice_override: Option<&str>,
+) -> Vec<(String, String)> {
+    let slice_name = match slice_override {
+        Some(explicit) => explicit.to_string(),
+        None => {
+            let self_id = (spec.nesting.max_depth > 0).then_some(host.id);
+            match spec.nesting.parent {
+                Some(parent_id) => sandbox_slice_for_chain(&[parent_id], self_id),
+                None if self_id.is_some() => sandbox_slice_for_chain(&[], self_id),
+                None => SLICE.to_string(),
+            }
+        }
+    };
     let mut props = vec![
         (
             "Description".to_string(),
@@ -147,4 +178,111 @@ pub fn argv(host: &UnitHost, spec: &Spec) -> Vec<String> {
         args.push("--ephemeral".to_string());
     }
     args
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nesting::NestingSpec;
+    use crate::spec::{Limits, Network};
+
+    fn sample_host(id: u64) -> UnitHost {
+        UnitHost {
+            id,
+            slot: 0,
+            uid_base: 1_073_741_824,
+            init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+        }
+    }
+
+    fn sample_spec(nesting: NestingSpec) -> Spec {
+        Spec {
+            version: 1,
+            name: "s".to_string(),
+            base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+            roots: Vec::new(),
+            limits: Limits {
+                memory: 268_435_456,
+                cpu: 200,
+                tasks: 256,
+                disk: 1_073_741_824,
+            },
+            fuse: false,
+            network: Network::default(),
+            attachments: Vec::new(),
+            secrets: Vec::new(),
+            sockets: Vec::new(),
+            caches: Vec::new(),
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: Vec::new(),
+            init_mode: InitMode::Systemd,
+            nesting,
+        }
+    }
+
+    fn slice_prop(props: &[(String, String)]) -> &str {
+        props
+            .iter()
+            .find(|(k, _)| k == "Slice")
+            .map(|(_, v)| v.as_str())
+            .unwrap()
+    }
+
+    #[test]
+    fn unit_properties_assign_nested_slice_hierarchy() {
+        let leaf_root = sample_spec(NestingSpec::default());
+        assert_eq!(
+            slice_prop(&properties(&sample_host(10), &leaf_root)),
+            "aos-sandbox.slice"
+        );
+
+        let nesting_root = sample_spec(NestingSpec {
+            max_depth: 2,
+            max_children: 4,
+            parent: None,
+            disk_pool: 4096,
+            build_broker: false,
+        });
+        assert_eq!(
+            slice_prop(&properties(&sample_host(10), &nesting_root)),
+            "aos-sandbox-p10.slice"
+        );
+
+        let leaf_child = sample_spec(NestingSpec {
+            max_depth: 0,
+            max_children: 0,
+            parent: Some(10),
+            disk_pool: 0,
+            build_broker: false,
+        });
+        assert_eq!(
+            slice_prop(&properties(&sample_host(11), &leaf_child)),
+            "aos-sandbox-p10.slice"
+        );
+
+        let nesting_child = sample_spec(NestingSpec {
+            max_depth: 1,
+            max_children: 2,
+            parent: Some(10),
+            disk_pool: 2048,
+            build_broker: false,
+        });
+        assert_eq!(
+            slice_prop(&properties(&sample_host(12), &nesting_child)),
+            "aos-sandbox-p10-p12.slice"
+        );
+
+        // Explicit full ancestor-chain slice override for grandchildren.
+        let grandchild_slice = sandbox_slice_for_chain(&[10, 12], None);
+        assert_eq!(
+            slice_prop(&properties_with_slice(
+                &sample_host(13),
+                &leaf_child,
+                Some(&grandchild_slice)
+            )),
+            "aos-sandbox-p10-p12.slice"
+        );
+    }
 }

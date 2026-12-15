@@ -1487,10 +1487,17 @@ pub fn open_under_allowed_roots_as_user(
     }
     if pid == 0 {
         drop(parent_sock);
-        // SAFETY: Dropping supplementary groups, GID, and UID in child.
+        // SAFETY: Dropping supplementary groups, GID, and UID in child; fail closed on any error.
         unsafe {
-            let _ = libc::setgroups(groups.len(), groups.as_ptr());
-            if libc::setgid(gid) != 0 || libc::setuid(uid) != 0 {
+            let groups_ptr = if groups.is_empty() {
+                std::ptr::null()
+            } else {
+                groups.as_ptr()
+            };
+            if libc::setgroups(groups.len(), groups_ptr) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+            {
                 libc::_exit(1);
             }
         }
@@ -1594,4 +1601,373 @@ pub fn lchown_path(path: &Path, uid: u32, gid: u32) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Opens a Unix domain socket inode at `rel` beneath `anchor` using
+/// `openat2(O_PATH | O_NOFOLLOW | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`
+/// and verifies via `fstat` that the opened inode is a socket (`S_IFSOCK`).
+///
+/// Rejects every symlink (intermediate or leaf), magiclink, path escape, or
+/// non-socket file type.
+///
+/// # Errors
+/// Returns an I/O error if `rel` traverses any symlink, escapes `anchor`,
+/// does not exist, cannot be traversed, or is not a Unix domain socket.
+pub fn verify_socket_beneath_anchor(anchor: &Path, rel: &str) -> io::Result<OwnedFd> {
+    let fd = openat2_beneath_no_symlinks(anchor, rel, (libc::O_PATH | libc::O_NOFOLLOW) as u64)?;
+    // SAFETY: `fstat` on our newly opened `O_PATH` descriptor.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd.as_raw_fd(), &raw mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
+        return Err(io::Error::from_raw_os_error(libc::ENOTSOCK));
+    }
+    Ok(fd)
+}
+
+/// Forks a short-lived helper that drops to `(uid, gid, groups)`, validates the
+/// full `target` socket path beneath `allowed_roots` using
+/// `openat2(O_PATH | O_NOFOLLOW | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)`,
+/// verifies via `fstat` that the leaf inode is `S_IFSOCK`, and returns the
+/// pinned `O_PATH` file descriptor over `SCM_RIGHTS`.
+///
+/// # Errors
+/// Returns an I/O error if `target` is outside `allowed_roots`, contains any
+/// symlink (including a leaf symlink), is not a socket, or is inaccessible as
+/// `(uid, gid, groups)`.
+pub fn verify_socket_under_allowed_roots_as_user(
+    allowed_roots: &[aos_sandbox_core::host_policy::Root],
+    home: &str,
+    target: &str,
+    uid: u32,
+    gid: u32,
+    groups: &[u32],
+) -> io::Result<OwnedFd> {
+    let (anchor, rel) = match_allowed_root(allowed_roots, home, target).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("socket path `{target}` is outside allowed roots"),
+        )
+    })?;
+
+    let mut sv = [-1i32; 2];
+    // SAFETY: Creating an `AF_UNIX` `SOCK_SEQPACKET` socketpair for SCM_RIGHTS handoff.
+    if unsafe {
+        libc::socketpair(
+            libc::AF_UNIX,
+            libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+            0,
+            sv.as_mut_ptr(),
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `socketpair` returned two valid descriptors.
+    let (parent_sock, child_sock) =
+        unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+
+    // SAFETY: Forking short-lived privilege-dropping socket verifier child.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid == 0 {
+        drop(parent_sock);
+        // SAFETY: Dropping supplementary groups, GID, and UID in child; fail closed on any error.
+        unsafe {
+            let groups_ptr = if groups.is_empty() {
+                std::ptr::null()
+            } else {
+                groups.as_ptr()
+            };
+            if libc::setgroups(groups.len(), groups_ptr) != 0
+                || libc::setgid(gid) != 0
+                || libc::setuid(uid) != 0
+            {
+                libc::_exit(1);
+            }
+        }
+        match verify_socket_beneath_anchor(&anchor, &rel) {
+            Ok(fd) => {
+                let ok = send_msg_with_fds(child_sock.as_fd(), b"S", &[fd.as_raw_fd()]).is_ok();
+                // SAFETY: Exit child without running Rust destructors.
+                unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+            }
+            Err(err) => {
+                let code = err.raw_os_error().unwrap_or(1).clamp(1, 125);
+                // SAFETY: Exit child with errno status.
+                unsafe { libc::_exit(code) };
+            }
+        }
+    }
+
+    drop(child_sock);
+    let mut marker = [0u8; 4];
+    let recv = recv_msg_with_fds(parent_sock.as_fd(), &mut marker, 1);
+    let status = waitpid_reap(pid)?;
+    if !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+        let code = if libc::WIFEXITED(status) {
+            libc::WEXITSTATUS(status)
+        } else {
+            libc::EACCES
+        };
+        return Err(io::Error::from_raw_os_error(code));
+    }
+    let (n, fds) = recv?;
+    if n == 0 || marker[0] != b'S' {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket verifier helper did not return descriptor",
+        ));
+    }
+    fds.into_iter().next().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "socket verifier helper sent no descriptor",
+        )
+    })
+}
+
+/// Parses field 22 (`starttime` in clock ticks since boot) from a Linux
+/// `/proc/<pid>/stat` line, safely skipping arbitrary characters (including
+/// spaces and nested parentheses) inside field 2 (`(comm)`).
+///
+/// # Errors
+/// Returns [`io::ErrorKind::InvalidData`] if the line is malformed or lacks
+/// field 22.
+pub fn parse_proc_stat_starttime(stat_line: &str) -> io::Result<u64> {
+    let close_paren = stat_line.rfind(')').ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed /proc/<pid>/stat: missing ')'",
+        )
+    })?;
+    let after_comm = &stat_line[close_paren + 1..];
+    // Field 3 (`state`) is index 0 after `')'`, so field 22 (`starttime`) is index 19.
+    let field = after_comm.split_ascii_whitespace().nth(19).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "malformed /proc/<pid>/stat: missing field 22 (starttime)",
+        )
+    })?;
+    field.parse::<u64>().map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("invalid /proc/<pid>/stat starttime `{field}`: {e}"),
+        )
+    })
+}
+
+/// Reads `/proc/<pid>/stat` field 22 (`starttime`) for `pid`.
+///
+/// Rejects `pid <= 1` and values above `i32::MAX` so PID 0/1 or negative
+/// cast-wrap process groups can never be targeted.
+///
+/// # Errors
+/// Returns an I/O error if `pid` is out of range, `/proc/<pid>/stat` cannot be
+/// read, or field 22 cannot be parsed.
+pub fn read_proc_starttime(pid: u32) -> io::Result<u64> {
+    if pid <= 1 || i32::try_from(pid).is_err() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing invalid target PID {pid}"),
+        ));
+    }
+    let raw = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    parse_proc_stat_starttime(&raw)
+}
+
+/// Sends POSIX signal `sig` to `pid` only after verifying its process identity
+/// via `pidfd_open(2)` + `/proc/<pid>/stat` field 22 (`starttime`) comparison,
+/// delivering the signal via `pidfd_send_signal(2)` so PID reuse cannot direct
+/// a root signal at an unrelated process.
+///
+/// Fails closed if `pid <= 1`, `pid > i32::MAX`, `expected_starttime` is
+/// `None`, or the live starttime does not match `expected_starttime`. Falls
+/// back to verified `kill(2)` only when `pidfd_open(2)` returns `ENOSYS`.
+///
+/// # Errors
+/// Returns an I/O error if the PID is invalid, starttime is missing or
+/// mismatched, the process has exited, or signal delivery fails.
+pub fn send_verified_signal(
+    pid: u32,
+    expected_starttime: Option<u64>,
+    sig: libc::c_int,
+) -> io::Result<()> {
+    if pid <= 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal invalid PID {pid}"),
+        ));
+    }
+    let raw_pid = i32::try_from(pid).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("PID {pid} exceeds pid_t range"),
+        )
+    })?;
+    let expected = expected_starttime.ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing to signal PID {pid} without recorded starttime"),
+        )
+    })?;
+
+    // SAFETY: `pidfd_open(raw_pid, 0)` pins the kernel `struct pid` before we
+    // re-check `/proc/<pid>/stat` starttime.
+    let pidfd_raw = unsafe { libc::syscall(libc::SYS_pidfd_open, raw_pid, 0u32) };
+    if pidfd_raw >= 0 {
+        // SAFETY: `pidfd_open` succeeded and returned a fresh owned file descriptor.
+        let pidfd = unsafe { OwnedFd::from_raw_fd(pidfd_raw as RawFd) };
+        let actual = read_proc_starttime(pid)?;
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("PID {pid} starttime mismatch (expected {expected}, got {actual})"),
+            ));
+        }
+        // SAFETY: `pidfd` is a valid pidfd pinning the verified process; `siginfo = NULL`, `flags = 0`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pidfd.as_raw_fd(),
+                sig,
+                std::ptr::null::<libc::siginfo_t>(),
+                0u32,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+
+    let open_err = io::Error::last_os_error();
+    if open_err.raw_os_error() == Some(libc::ENOSYS) {
+        let actual = read_proc_starttime(pid)?;
+        if actual != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("PID {pid} starttime mismatch (expected {expected}, got {actual})"),
+            ));
+        }
+        // SAFETY: `pidfd_open` is unavailable (`ENOSYS`) and `/proc/<pid>/stat` starttime matched.
+        if unsafe { libc::kill(raw_pid, sig) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        return Ok(());
+    }
+
+    Err(open_err)
+}
+
+/// Returns `true` only when `pid` is currently alive and its `/proc/<pid>/stat`
+/// starttime matches `expected_starttime` (verified via `pidfd_open` + signal 0).
+#[must_use]
+pub fn is_verified_process_alive(pid: u32, expected_starttime: Option<u64>) -> bool {
+    send_verified_signal(pid, expected_starttime, 0).is_ok()
+}
+
+/// Detaches `path` into a private peer group (`MS_PRIVATE`) and then marks it
+/// shared (`MS_SHARED`) so child mount events propagate into slave container
+/// bind mounts.
+///
+/// # Errors
+/// Returns an I/O error if `path` contains a NUL byte or either `mount(2)`
+/// propagation syscall fails.
+pub fn make_mount_shared(path: &Path) -> io::Result<()> {
+    let c_dst = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL byte in mount path"))?;
+    // SAFETY: Valid NUL-terminated path for mount propagation flags (`MS_PRIVATE`, then `MS_SHARED`).
+    unsafe {
+        if libc::mount(
+            std::ptr::null(),
+            c_dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_PRIVATE,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::mount(
+            std::ptr::null(),
+            c_dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_SHARED,
+            std::ptr::null(),
+        ) != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn parse_proc_stat_starttime_handles_spaces_and_parens_in_comm() {
+        // 22 fields total: pid (comm) state(3) .. itrealvalue(21) starttime(22)
+        let line = "4242 (weird (comm) name) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654321 23 24";
+        assert_eq!(parse_proc_stat_starttime(line).unwrap(), 987_654_321);
+        assert!(parse_proc_stat_starttime("4242 no-paren").is_err());
+        assert!(parse_proc_stat_starttime("4242 (short) S 1 2 3").is_err());
+    }
+
+    #[test]
+    fn verified_signal_checks_pid_bounds_and_starttime() {
+        let self_pid = std::process::id();
+        let st = read_proc_starttime(self_pid).unwrap();
+        assert!(is_verified_process_alive(self_pid, Some(st)));
+        assert!(!is_verified_process_alive(
+            self_pid,
+            Some(st.wrapping_add(1))
+        ));
+        assert!(!is_verified_process_alive(self_pid, None));
+        assert!(send_verified_signal(0, Some(st), 0).is_err());
+        assert!(send_verified_signal(1, Some(st), 0).is_err());
+        assert!(send_verified_signal(u32::MAX, Some(st), 0).is_err());
+    }
+
+    #[test]
+    fn verify_socket_beneath_anchor_accepts_real_socket_and_rejects_symlinks_and_non_sockets() {
+        let tmp = tempfile::tempdir().unwrap();
+        let anchor = tmp.path().join("allowed");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(anchor.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let real_sock = anchor.join("sub/agent.sock");
+        let _listener = UnixListener::bind(&real_sock).unwrap();
+        assert!(verify_socket_beneath_anchor(&anchor, "sub/agent.sock").is_ok());
+
+        // Leaf symlink to a real socket must be rejected (`RESOLVE_NO_SYMLINKS` / `O_NOFOLLOW`).
+        let leaf_link = anchor.join("sub/leaf-link.sock");
+        symlink(&real_sock, &leaf_link).unwrap();
+        assert!(verify_socket_beneath_anchor(&anchor, "sub/leaf-link.sock").is_err());
+
+        // Intermediate directory symlink must be rejected.
+        let dir_link = anchor.join("dir-link");
+        symlink(anchor.join("sub"), &dir_link).unwrap();
+        assert!(verify_socket_beneath_anchor(&anchor, "dir-link/agent.sock").is_err());
+
+        // Regular file and directory must be rejected with ENOTSOCK.
+        fs::write(anchor.join("regular"), b"not-a-socket").unwrap();
+        let reg_err = verify_socket_beneath_anchor(&anchor, "regular").unwrap_err();
+        assert_eq!(reg_err.raw_os_error(), Some(libc::ENOTSOCK));
+        let dir_err = verify_socket_beneath_anchor(&anchor, "sub").unwrap_err();
+        assert_eq!(dir_err.raw_os_error(), Some(libc::ENOTSOCK));
+
+        // Escape outside anchor must be rejected.
+        let outside_sock = outside.join("escape.sock");
+        let _outside_listener = UnixListener::bind(&outside_sock).unwrap();
+        assert!(verify_socket_beneath_anchor(&anchor, "../outside/escape.sock").is_err());
+    }
 }

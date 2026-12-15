@@ -140,17 +140,58 @@ pub fn host_patterns_attenuated(parent: &[HostPattern], child: &[HostPattern]) -
 /// Returns `true` only when `addr` is a publicly routable global unicast IPv6
 /// address (`2000::/3`, strictly excluding loopback, unspecified, multicast,
 /// link-local `fe80::/10`, ULA `fc00::/7`, deprecated site-local `fec0::/10`,
-/// documentation `2001:db8::/32`, `::/96`, `::ffff:0:0/96`, and NAT64
-/// `64:ff9b::/96`).
+/// IETF protocol assignments / Teredo / benchmarking / ORCHID `2001::/23`,
+/// documentation `2001:db8::/32` and `3fff::/20` (RFC 9637), 6to4 `2002::/16`,
+/// `::/96`, `::ffff:0:0/96`, and NAT64 `64:ff9b::/96`).
 #[must_use]
 pub const fn is_global_unicast_ipv6(addr: Ipv6Addr) -> bool {
     let segs = addr.segments();
     let in_global_unicast = segs[0] >= 0x2000 && segs[0] < 0x4000;
-    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
-    in_global_unicast && !is_doc
+    let is_ietf_2001_23 = segs[0] == 0x2001 && segs[1] < 0x0200;
+    let is_doc_rfc3849 = segs[0] == 0x2001 && segs[1] == 0x0db8;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_doc_rfc9637 = segs[0] == 0x3fff && segs[1] < 0x1000;
+    in_global_unicast && !is_ietf_2001_23 && !is_doc_rfc3849 && !is_6to4 && !is_doc_rfc9637
+}
+
+/// Returns `true` when an IPv4 address lies in a host-local, metadata,
+/// multicast, or reserved range that the host proxy must unconditionally deny
+/// even if an explicit `Target::Cidr` allow rule covers it:
+/// - `0.0.0.0/8` (unspecified / "this network")
+/// - `127.0.0.0/8` (loopback)
+/// - `169.254.0.0/16` (link-local / cloud IMDS)
+/// - `224.0.0.0/4` (multicast)
+/// - `240.0.0.0/4` (reserved / limited broadcast)
+#[must_use]
+pub const fn is_ipv4_always_forbidden(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 0 || a == 127 || (a == 169 && b == 254) || a >= 224
+}
+
+/// Returns `true` when an IPv6 address must be unconditionally denied by the
+/// host proxy: either an IPv4-mapped address (`::ffff:a.b.c.d`) whose IPv4
+/// payload satisfies [`is_ipv4_always_forbidden`], or any non-global-unicast
+/// IPv6 address (`!is_global_unicast_ipv6(ip)`).
+#[must_use]
+pub const fn is_ipv6_always_forbidden(ip: Ipv6Addr) -> bool {
+    let s = ip.segments();
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0xffff {
+        let v4 = Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        is_ipv4_always_forbidden(v4)
+    } else {
+        !is_global_unicast_ipv6(ip)
+    }
 }
 
 fn is_ipv4_allowed(net: &Network, addr: u32, port: u16) -> bool {
+    if is_ipv4_always_forbidden(Ipv4Addr::from(addr)) {
+        return false;
+    }
     net.allow.iter().any(|rule| {
         if !rule.proto.is_none_or(|p| p == Proto::Tcp) {
             return false;
@@ -169,7 +210,10 @@ fn is_ipv4_allowed(net: &Network, addr: u32, port: u16) -> bool {
 /// Returns whether TCP egress to `(ip, port)` is permitted by `net`.
 ///
 /// Mirrors `Sandbox.NetProxy.isIpAllowed`:
-/// - IPv4 `Target::Internet` rejects all nine [`crate::addr::RESERVED`] ranges.
+/// - IPv4 addresses matching [`is_ipv4_always_forbidden`] (loopback,
+///   unspecified, link-local/IMDS, multicast, reserved/broadcast) are
+///   unconditionally denied even under explicit `Target::Cidr` rules.
+/// - IPv4 `Target::Internet` rejects all fifteen RFC 6890 [`crate::addr::RESERVED`] ranges.
 /// - IPv4-mapped IPv6 (`::ffff:a.b.c.d`) is unwrapped and checked identically
 ///   to IPv4 regardless of `allow_ipv6`.
 /// - Native IPv6 is permitted only when `allow_ipv6` is `true`, the address is
@@ -386,7 +430,7 @@ pub fn authorize_arbitrary_url(
 /// Returns `""` in `CacheOnly` and `MirrorByHash` modes so guest URLs never
 /// influence coalescing or caching.
 #[must_use]
-pub fn singleflight_route<'a>(mode: FetchModeKind, guest_url: &'a str) -> &'a str {
+pub fn singleflight_route(mode: FetchModeKind, guest_url: &str) -> &str {
     match mode {
         FetchModeKind::CacheOnly | FetchModeKind::MirrorByHash => "",
         FetchModeKind::AttenuatedNetwork { .. } => guest_url,
@@ -397,4 +441,124 @@ pub fn singleflight_route<'a>(mode: FetchModeKind, guest_url: &'a str) -> &'a st
 #[must_use]
 pub const fn ipv4_mapped_v6(v4: Ipv4Addr) -> Ipv6Addr {
     v4.to_ipv6_mapped()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::addr::Cidr;
+
+    #[test]
+    fn ipv6_global_unicast_excludes_special_and_documentation_prefixes() {
+        for forbidden in [
+            "2001::1",           // Teredo (2001::/32 inside 2001::/23)
+            "2001:2::1",         // Benchmarking (2001:2::/48)
+            "2001:10::1",        // ORCHID (2001:10::/28)
+            "2001:20::1",        // ORCHIDv2 (2001:20::/28)
+            "2001:1ff:ffff::1",  // End of 2001::/23
+            "2001:db8::1",       // Documentation RFC 3849
+            "2002:7f00:0001::1", // 6to4 embedding 127.0.0.1 (2002::/16)
+            "3fff::1",           // Documentation RFC 9637 (3fff::/20)
+            "3fff:0fff:ffff::1", // End of 3fff::/20
+            "::1",               // Loopback
+            "fc00::1",           // ULA
+            "fe80::1",           // Link-local
+            "ff02::1",           // Multicast
+            "64:ff9b::7f00:1",   // NAT64
+        ] {
+            let v6: Ipv6Addr = forbidden.parse().unwrap();
+            assert!(
+                !is_global_unicast_ipv6(v6),
+                "expected {forbidden} to be rejected as non-global unicast"
+            );
+            assert!(
+                is_ipv6_always_forbidden(v6),
+                "expected {forbidden} to be always forbidden"
+            );
+        }
+
+        for allowed in [
+            "2001:200::1",          // First block after 2001::/23
+            "2001:4860:4860::8888", // Google public DNS
+            "2606:2800:220:1::1",   // Public global unicast
+            "3fff:1000::1",         // First block after 3fff::/20
+        ] {
+            let v6: Ipv6Addr = allowed.parse().unwrap();
+            assert!(
+                is_global_unicast_ipv6(v6),
+                "expected {allowed} to be global unicast"
+            );
+            assert!(!is_ipv6_always_forbidden(v6));
+        }
+
+        // IPv4-mapped IPv6 defers to IPv4 always-forbidden rules.
+        assert!(is_ipv6_always_forbidden(ipv4_mapped_v6(Ipv4Addr::new(
+            127, 0, 0, 1
+        ))));
+        assert!(is_ipv6_always_forbidden(ipv4_mapped_v6(Ipv4Addr::new(
+            169, 254, 169, 254
+        ))));
+        assert!(!is_ipv6_always_forbidden(ipv4_mapped_v6(Ipv4Addr::new(
+            93, 184, 216, 34
+        ))));
+        assert!(!is_ipv6_always_forbidden(ipv4_mapped_v6(Ipv4Addr::new(
+            10, 50, 0, 5
+        ))));
+    }
+
+    #[test]
+    fn always_forbidden_ipv4_denied_even_with_explicit_cidr() {
+        let wide_cidr_net = Network {
+            dns: true,
+            allow: vec![Allow {
+                target: Target::Cidr(Cidr { base: 0, bits: 0 }),
+                port: Some(443),
+                proto: Some(Proto::Tcp),
+            }],
+            publish: Vec::new(),
+        };
+
+        for forbidden in [
+            Ipv4Addr::new(0, 0, 0, 0),
+            Ipv4Addr::new(0, 1, 2, 3),
+            Ipv4Addr::new(127, 0, 0, 1),
+            Ipv4Addr::new(127, 255, 255, 254),
+            Ipv4Addr::new(169, 254, 169, 254),
+            Ipv4Addr::new(169, 254, 0, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+            Ipv4Addr::new(239, 255, 255, 250),
+            Ipv4Addr::new(240, 0, 0, 1),
+            Ipv4Addr::new(255, 255, 255, 255),
+        ] {
+            assert!(is_ipv4_always_forbidden(forbidden));
+            assert!(
+                !is_ip_allowed(&wide_cidr_net, IpAddr::V4(forbidden), 443, false),
+                "expected {forbidden} to be denied even under 0.0.0.0/0 CIDR"
+            );
+            assert!(
+                !is_ip_allowed(
+                    &wide_cidr_net,
+                    IpAddr::V6(ipv4_mapped_v6(forbidden)),
+                    443,
+                    true
+                ),
+                "expected ::ffff:{forbidden} to be denied even under 0.0.0.0/0 CIDR"
+            );
+        }
+
+        // Explicit private/test CIDR targets outside the always-forbidden set remain allowed.
+        for allowed in [
+            Ipv4Addr::new(10, 50, 0, 5),
+            Ipv4Addr::new(192, 0, 2, 20),
+            Ipv4Addr::new(93, 184, 216, 34),
+        ] {
+            assert!(!is_ipv4_always_forbidden(allowed));
+            assert!(is_ip_allowed(
+                &wide_cidr_net,
+                IpAddr::V4(allowed),
+                443,
+                false
+            ));
+        }
+    }
 }

@@ -18,6 +18,7 @@ use std::fs::{self, File};
 use std::io::Write as _;
 use std::os::unix::ffi::OsStrExt as _;
 use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;
@@ -28,14 +29,16 @@ use aos_sandbox_core::store_plan::{StoreGraph, is_closed};
 use serde::{Deserialize, Serialize};
 use terrane_core::base::{ContentRef, Digest};
 use terrane_core::tree::Node;
+use terrane_host_ipc::{IpcError, IpcErrorCode, renew_cache_lease_at_socket};
 use terrane_index::{IndexBuilder, IndexView};
 use terrane_surfaces::nix::catalog::{NixBinding, NixBindingWalMeta};
 
 use crate::rootfs::is_mountpoint;
-use crate::sys::mount_idmapped_bind;
-use crate::terrane_bridge::{
-    extend_cache_lease, release_cache_lease, try_acquire_cache_lease_delegated,
+use crate::sys::{
+    is_verified_process_alive, make_mount_shared, mount_idmapped_bind, read_proc_starttime,
+    send_verified_signal,
 };
+use crate::terrane_bridge::{release_cache_lease, try_acquire_cache_lease_delegated};
 
 /// Default system UID for the unprivileged `terrane-fuse` daemon on AOS.
 pub const DEFAULT_TERRANE_FUSE_UID: u32 = 424;
@@ -327,6 +330,11 @@ pub fn scoped_nix_parent_dir(id: u64) -> PathBuf {
 pub struct ScopedStoreState {
     /// PID of the running `terrane-fuse --mode following` daemon.
     pub fuse_pid: u32,
+    /// `/proc/<fuse_pid>/stat` field 22 (`starttime`) captured when `fuse_pid`
+    /// was spawned so subsequent `SIGHUP`/`SIGTERM` signals are verified via
+    /// `pidfd_open` against PID reuse.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proc_starttime: Option<u64>,
     /// Delegated `terrane-cached` lease ID used by `terrane-fuse` (`--lease`).
     pub lease_id: Option<u64>,
     /// Immutable disclosure domain (`"public"` or `"private/<name>"`).
@@ -380,9 +388,10 @@ pub fn load_scoped_store_state(path: &Path) -> Result<Option<ScopedStoreState>, 
 }
 
 /// Prepares an `MS_SHARED` parent staging mount at `nix_parent` (e.g.
-/// `/run/aos-sandbox/<id>/nix`) and creates its child `store/` mountpoint so
-/// `MOVE_MOUNT_BENEATH` reloads on `<nix_parent>/store` propagate atomically
-/// into a container bound with `--bind-ro=<nix_parent>:/nix`.
+/// `/run/aos-sandbox/<id>/nix`) and creates its child `store/` and `var/`
+/// mountpoints so `MOVE_MOUNT_BENEATH` reloads on `<nix_parent>/store`
+/// propagate atomically into a container bound with `--bind-ro=<nix_parent>:/nix`
+/// while systemd-mode sandboxes can bind writable `/nix/var` on top of `var/`.
 ///
 /// # Errors
 /// Returns an error string if directory creation or bind/propagation setup fails.
@@ -394,43 +403,32 @@ pub fn prepare_shared_nix_parent(nix_parent: &Path) -> Result<PathBuf, String> {
     if !is_mountpoint(nix_parent) {
         mount_idmapped_bind(nix_parent, nix_parent, None, false, false, false, false)
             .map_err(|e| format!("bind-mount shared nix parent {}: {e}", nix_parent.display()))?;
-        let c_dst = CString::new(nix_parent.as_os_str().as_bytes())
-            .map_err(|_| format!("NUL byte in path {}", nix_parent.display()))?;
-        // SAFETY: Converting our dedicated staging bind mount to a fresh `MS_SHARED` peer group.
-        unsafe {
-            let _ = libc::mount(
-                std::ptr::null(),
-                c_dst.as_ptr(),
-                std::ptr::null(),
-                libc::MS_PRIVATE,
-                std::ptr::null(),
-            );
-            let _ = libc::mount(
-                std::ptr::null(),
-                c_dst.as_ptr(),
-                std::ptr::null(),
-                libc::MS_SHARED,
-                std::ptr::null(),
-            );
-        }
+        make_mount_shared(nix_parent).map_err(|e| {
+            format!(
+                "mark shared nix parent {} MS_SHARED: {e}",
+                nix_parent.display()
+            )
+        })?;
     }
 
     let store_mp = nix_parent.join("store");
     fs::create_dir_all(&store_mp)
         .map_err(|e| format!("mkdir scoped store mountpoint {}: {e}", store_mp.display()))?;
     let _ = fs::set_permissions(&store_mp, fs::Permissions::from_mode(0o755));
+
+    let var_mp = nix_parent.join("var");
+    fs::create_dir_all(&var_mp)
+        .map_err(|e| format!("mkdir scoped nix/var mountpoint {}: {e}", var_mp.display()))?;
+    let _ = fs::set_permissions(&var_mp, fs::Permissions::from_mode(0o755));
+
     Ok(store_mp)
 }
 
-/// Stops an active scoped `terrane-fuse` daemon, detaches its FUSE mountpoint,
-/// and releases its delegated `terrane-cached` lease cleanly.
+/// Stops an active scoped `terrane-fuse` daemon (verified via `pidfd_open` +
+/// `/proc/<pid>/stat` starttime), detaches its FUSE mountpoint, and releases
+/// its delegated `terrane-cached` lease cleanly.
 pub fn teardown_scoped_store(state: &ScopedStoreState) {
-    if state.fuse_pid > 1 {
-        // SAFETY: Sending SIGTERM to the recorded `terrane-fuse` worker PID on teardown.
-        unsafe {
-            let _ = libc::kill(state.fuse_pid as libc::pid_t, libc::SIGTERM);
-        }
-    }
+    let _ = send_verified_signal(state.fuse_pid, state.proc_starttime, libc::SIGTERM);
     if is_mountpoint(&state.mountpoint)
         && let Ok(c_mp) = CString::new(state.mountpoint.as_os_str().as_bytes())
     {
@@ -460,17 +458,24 @@ pub struct ScopedStoreMountSpec<'a> {
     pub slot_uid: u32,
     /// Host GID corresponding to guest GID 0 for this sandbox slot.
     pub slot_gid: u32,
-    /// Host UID of the unprivileged `terrane-fuse` process receiving the delegated lease.
+    /// Host UID of the `terrane-fuse` process receiving the lease (note:
+    /// `terrane-fuse --mode following` runs as root for `MOVE_MOUNT_BENEATH`
+    /// `CAP_SYS_ADMIN` and `0o700` runtime directory traversal).
     pub fuse_uid: u32,
     /// Optional PID of an already-running `terrane-fuse --mode following` daemon
     /// to reload via `SIGHUP` (`MOVE_MOUNT_BENEATH`) instead of spawning a new one.
     pub existing_fuse_pid: Option<u32>,
-    /// Existing delegated `terrane-cached` lease ID held by `existing_fuse_pid`.
+    /// Recorded `/proc/<existing_fuse_pid>/stat` field 22 (`starttime`) used to
+    /// verify process identity via `pidfd_open` before signaling `SIGHUP`/`SIGTERM`.
+    pub existing_proc_starttime: Option<u64>,
+    /// Existing `terrane-cached` lease ID held by `existing_fuse_pid`.
     ///
-    /// On live reload, [`mount_or_reload_scoped_store`] extends this exact lease
-    /// via `CacheRequest::ExtendLease` BEFORE atomically swapping `.trnindex`
-    /// and sending `SIGHUP`, so `terrane-fuse`'s startup `--lease` pins every
-    /// newly added store file with zero lease leaks.
+    /// On live reload, [`mount_or_reload_scoped_store`] renews this lease via
+    /// `CacheRequest::RenewLease` (`replace_keys = true`, renewing the 24h TTL)
+    /// BEFORE atomically swapping `.trnindex` and sending verified `SIGHUP`. If
+    /// the lease expired (`IpcErrorCode::PermissionDenied` / `NotFound`), it
+    /// falls back to tearing down the old `terrane-fuse` and cold-starting with
+    /// a fresh lease.
     pub existing_lease_id: Option<u64>,
 }
 
@@ -479,10 +484,23 @@ pub struct ScopedStoreMountSpec<'a> {
 pub struct ActiveScopedStore {
     /// PID of the `terrane-fuse` daemon serving the mount.
     pub fuse_pid: u32,
-    /// Delegated `terrane-cached` lease ID pinning the closure keys, if acquired.
+    /// Recorded `/proc/<fuse_pid>/stat` field 22 (`starttime`) for PID-reuse-safe signaling.
+    pub proc_starttime: Option<u64>,
+    /// `terrane-cached` lease ID pinning the closure keys, if acquired.
     pub lease_id: Option<u64>,
     /// Domain-scoped `terrane-cached` IPC directory used for this mount.
     pub cache_ipc_dir: PathBuf,
+}
+
+fn detach_mountpoint_best_effort(mountpoint: &Path) {
+    if is_mountpoint(mountpoint)
+        && let Ok(c_mp) = CString::new(mountpoint.as_os_str().as_bytes())
+    {
+        // SAFETY: Lazy-detaching a superseded or timed-out scoped FUSE mountpoint.
+        unsafe {
+            let _ = libc::umount2(c_mp.as_ptr(), libc::MNT_DETACH);
+        }
+    }
 }
 
 /// Persists `compiled` to `spec.index_path`, pins its keys on the
@@ -490,65 +508,113 @@ pub struct ActiveScopedStore {
 /// `terrane-fuse --mode following` process or spawns a fresh `terrane-fuse`
 /// server with `--passthrough --uid <slot_uid> --gid <slot_gid>`.
 ///
-/// # Reload ordering invariant
+/// # Reload & cold-start ordering invariants
 ///
-/// When reloading an active `terrane-fuse` process (`existing_fuse_pid` alive):
-/// 1. Extend `existing_lease_id` via `CacheRequest::ExtendLease` first so all
-///    new content/sealed keys are pinned under `terrane-fuse`'s active `--lease`.
+/// When reloading an active `terrane-fuse` process (`existing_fuse_pid` verified
+/// alive via `pidfd_open` + `/proc/<pid>/stat` starttime):
+/// 1. Renew `existing_lease_id` via `CacheRequest::RenewLease` (`ttl_secs = 24h`,
+///    `replace_keys = true`) BEFORE swapping `.trnindex`. If `terrane-cached`
+///    rejects the renewal as expired/missing (`IpcErrorCode::PermissionDenied`
+///    for `LeaseRequired` or `IpcErrorCode::NotFound`), terminate the old
+///    `terrane-fuse` and fall through cleanly to cold start.
 /// 2. Atomically replace `spec.index_path` (temp + `sync_all` + `rename`).
-/// 3. Signal `SIGHUP` so `terrane-fuse` swaps the mount via `MOVE_MOUNT_BENEATH`.
+/// 3. Deliver verified `SIGHUP` via `pidfd_send_signal` so `terrane-fuse` swaps
+///    the mount via `MOVE_MOUNT_BENEATH`.
+///
+/// On cold start, a fresh lease is acquired BEFORE writing `.trnindex`, and
+/// readiness waits up to 3 seconds for `is_mountpoint(spec.mountpoint)`, failing
+/// closed (killing/reaping the child and releasing the lease) on timeout.
 ///
 /// # Errors
 ///
-/// Returns an error string if the domain is invalid, extending/acquiring the
-/// lease fails, writing the index fails, or spawning/reloading `terrane-fuse`
-/// fails.
+/// Returns an error string if the domain is invalid, renewing/acquiring the
+/// lease fails, writing the index fails, spawning/reloading `terrane-fuse`
+/// fails, or `terrane-fuse` does not mount before the readiness deadline.
 pub fn mount_or_reload_scoped_store(
     spec: &ScopedStoreMountSpec<'_>,
     compiled: &CompiledScopedStore,
 ) -> Result<ActiveScopedStore, String> {
     let cache_ipc_dir = domain_cache_ipc_dir(spec.terrane_ipc_dir, spec.domain)?;
+    let cache_sock = cache_ipc_dir.join("cache.sock");
 
-    if let Some(pid) = spec.existing_fuse_pid {
-        // SAFETY: `kill(pid, 0)` checks whether the tracked `terrane-fuse` PID is still live.
-        let alive = unsafe { libc::kill(pid as libc::pid_t, 0) == 0 };
-        if alive {
-            // 1. Extend the running `terrane-fuse`'s existing `--lease` BEFORE swapping `.trnindex`.
-            if let Some(lid) = spec.existing_lease_id {
-                extend_cache_lease(&cache_ipc_dir, lid, &compiled.lease_keys)?;
+    if let Some(pid) = spec.existing_fuse_pid
+        && is_verified_process_alive(pid, spec.existing_proc_starttime)
+    {
+        let mut fallback_cold_start = false;
+        if let Some(lid) = spec.existing_lease_id {
+            match renew_cache_lease_at_socket(
+                &cache_sock,
+                lid,
+                &compiled.lease_keys,
+                Some(SCOPED_STORE_LEASE_TTL_SECS),
+                true,
+            ) {
+                Ok(_) => {}
+                Err(IpcError::Remote {
+                    code: IpcErrorCode::PermissionDenied | IpcErrorCode::NotFound,
+                    ..
+                }) => {
+                    // Lease expired (>24h, wired as `PermissionDenied` for `LeaseRequired`)
+                    // or was revoked: tear down the old `terrane-fuse` server and recover
+                    // cleanly via cold start.
+                    let _ = send_verified_signal(pid, spec.existing_proc_starttime, libc::SIGTERM);
+                    detach_mountpoint_best_effort(spec.mountpoint);
+                    fallback_cold_start = true;
+                }
+                Err(err) => {
+                    return Err(format!("renew terrane-cached lease {lid}: {err}"));
+                }
             }
+        }
+
+        if !fallback_cold_start {
             // 2. Atomically swap `.trnindex`.
             write_atomic_scoped_index(spec.index_path, &compiled.index_bytes)?;
-            // 3. Signal `SIGHUP` to trigger atomic `MOVE_MOUNT_BENEATH` reload.
-            // SAFETY: Sending SIGHUP to the live `terrane-fuse --mode following` PID.
-            let rc = unsafe { libc::kill(pid as libc::pid_t, libc::SIGHUP) };
-            if rc == 0 {
+            // 3. Deliver verified `SIGHUP` via `pidfd_send_signal` to trigger `MOVE_MOUNT_BENEATH`.
+            if send_verified_signal(pid, spec.existing_proc_starttime, libc::SIGHUP).is_ok() {
                 return Ok(ActiveScopedStore {
                     fuse_pid: pid,
+                    proc_starttime: spec.existing_proc_starttime,
                     lease_id: spec.existing_lease_id,
                     cache_ipc_dir,
                 });
             }
+            // Process exited between liveness probe and SIGHUP; clean up and cold-start.
+            detach_mountpoint_best_effort(spec.mountpoint);
+            if let Some(lid) = spec.existing_lease_id {
+                release_cache_lease(&cache_ipc_dir, lid);
+            }
         }
     }
 
-    write_atomic_scoped_index(spec.index_path, &compiled.index_bytes)?;
-
+    // Cold-start ordering invariant: acquire the cache lease BEFORE writing `.trnindex`.
+    // Keep lease ownership bound to the spawning UID (`None`) because `terrane-fuse`
+    // runs under the same UID (root in production for `MOVE_MOUNT_BENEATH` `CAP_SYS_ADMIN`
+    // and traversal of `0o700` `/run/aos-sandbox/<id>`).
     let lease_id = try_acquire_cache_lease_delegated(
         &cache_ipc_dir,
         &compiled.lease_keys,
         SCOPED_STORE_LEASE_TTL_SECS,
-        Some(spec.fuse_uid),
+        None,
     )?;
 
-    fs::create_dir_all(spec.mountpoint).map_err(|e| {
-        format!(
-            "create scoped store mountpoint {}: {e}",
-            spec.mountpoint.display()
-        )
-    })?;
+    if let Err(err) = write_atomic_scoped_index(spec.index_path, &compiled.index_bytes) {
+        if let Some(lid) = lease_id {
+            release_cache_lease(&cache_ipc_dir, lid);
+        }
+        return Err(err);
+    }
 
-    let cache_sock = cache_ipc_dir.join("cache.sock");
+    if let Err(err) = fs::create_dir_all(spec.mountpoint) {
+        if let Some(lid) = lease_id {
+            release_cache_lease(&cache_ipc_dir, lid);
+        }
+        return Err(format!(
+            "create scoped store mountpoint {}: {err}",
+            spec.mountpoint.display()
+        ));
+    }
+
     let mut cmd = Command::new("terrane-fuse");
     cmd.arg("--index")
         .arg(spec.index_path)
@@ -569,6 +635,13 @@ pub fn mount_or_reload_scoped_store(
     if let Some(lid) = lease_id {
         cmd.arg("--lease").arg(lid.to_string());
     }
+    // SAFETY: Detaching `terrane-fuse` into its own session after fork.
+    unsafe {
+        cmd.pre_exec(|| {
+            let _ = libc::setsid();
+            Ok(())
+        });
+    }
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -583,8 +656,18 @@ pub fn mount_or_reload_scoped_store(
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if is_mountpoint(spec.mountpoint) {
+            let pid = child.id();
+            let proc_starttime = read_proc_starttime(pid).ok();
+            // Reap `terrane-fuse` asynchronously when it eventually exits on SIGTERM
+            // so long-lived callers (e.g. `aos-sandboxd`) never accumulate zombies.
+            let _ = thread::Builder::new()
+                .name(format!("terrane-fuse-reap-{pid}"))
+                .spawn(move || {
+                    let _ = child.wait();
+                });
             return Ok(ActiveScopedStore {
-                fuse_pid: child.id(),
+                fuse_pid: pid,
+                proc_starttime,
                 lease_id,
                 cache_ipc_dir,
             });
@@ -601,11 +684,16 @@ pub fn mount_or_reload_scoped_store(
         thread::sleep(Duration::from_millis(15));
     }
 
-    Ok(ActiveScopedStore {
-        fuse_pid: child.id(),
-        lease_id,
-        cache_ipc_dir,
-    })
+    let _ = child.kill();
+    let _ = child.wait();
+    detach_mountpoint_best_effort(spec.mountpoint);
+    if let Some(lid) = lease_id {
+        release_cache_lease(&cache_ipc_dir, lid);
+    }
+    Err(format!(
+        "timed out waiting for terrane-fuse to mount {}",
+        spec.mountpoint.display()
+    ))
 }
 
 #[cfg(test)]
@@ -720,7 +808,7 @@ mod tests {
     }
 
     #[test]
-    fn scoped_store_state_persists_and_reload_extends_existing_lease_before_sighup() {
+    fn scoped_store_state_persists_and_reload_renews_existing_lease_before_sighup() {
         use std::os::fd::AsFd as _;
         use std::os::unix::net::UnixListener;
         use terrane_host_ipc::{
@@ -731,6 +819,7 @@ mod tests {
         let state_path = dir.path().join("scoped-store.json");
         let saved = ScopedStoreState {
             fuse_pid: 4242,
+            proc_starttime: Some(123_456),
             lease_id: Some(77),
             domain: "public".to_string(),
             cache_ipc_dir: dir.path().to_path_buf(),
@@ -744,31 +833,43 @@ mod tests {
         let loaded = load_scoped_store_state(&state_path).unwrap().unwrap();
         assert_eq!(loaded, saved);
 
-        // Spin up a mock `cache.sock` recording every RPC during a live reload.
+        // Spin up a mock `cache.sock` recording the `RenewLease` RPC during a live reload.
         let sock_path = dir.path().join("cache.sock");
+        let index_path = dir.path().join("store.trnindex");
+        let index_path_for_mock = index_path.clone();
         let listener = UnixListener::bind(&sock_path).unwrap();
         let mock_handle = thread::spawn(move || {
             let (stream, _) = listener.accept().unwrap();
             let req = recv_cache_request(stream.as_fd()).unwrap();
             match req {
-                CacheRequest::ExtendLease { lease_id, keys } => {
+                CacheRequest::RenewLease {
+                    lease_id,
+                    keys,
+                    ttl_secs,
+                    replace_keys,
+                } => {
+                    // Reload ordering invariant: lease renewal happens BEFORE `.trnindex` is written.
+                    assert!(!index_path_for_mock.exists());
+                    assert_eq!(ttl_secs, Some(SCOPED_STORE_LEASE_TTL_SECS));
+                    assert!(replace_keys);
                     let count = keys.len() as u64;
                     send_cache_response(
                         stream.as_fd(),
-                        &CacheResponse::LeaseExtended {
+                        &CacheResponse::LeaseRenewed {
                             lease_id,
                             key_count: count,
+                            expiry: 999_999,
                         },
                         None,
                     )
                     .unwrap();
                     (lease_id, count)
                 }
-                other => panic!("expected ExtendLease on reload, got {other:?}"),
+                other => panic!("expected RenewLease on reload, got {other:?}"),
             }
         });
 
-        // Spawn a benign dummy child process (`sleep`) so reload sends SIGHUP to a live PID.
+        // Spawn a benign dummy child process (`sleep`) so reload sends verified SIGHUP to a live PID.
         let mut child = Command::new("sleep")
             .arg("5")
             .stdin(Stdio::null())
@@ -776,6 +877,7 @@ mod tests {
             .stderr(Stdio::null())
             .spawn()
             .unwrap();
+        let starttime = read_proc_starttime(child.id()).unwrap();
 
         let h_dep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
         let mut closed = BTreeMap::new();
@@ -788,7 +890,6 @@ mod tests {
         })
         .unwrap();
 
-        let index_path = dir.path().join("store.trnindex");
         let active = mount_or_reload_scoped_store(
             &ScopedStoreMountSpec {
                 domain: "public",
@@ -799,20 +900,124 @@ mod tests {
                 slot_gid: 1_048_576,
                 fuse_uid: DEFAULT_TERRANE_FUSE_UID,
                 existing_fuse_pid: Some(child.id()),
+                existing_proc_starttime: Some(starttime),
                 existing_lease_id: Some(77),
             },
             &compiled,
         )
         .unwrap();
 
-        let (extended_id, extended_count) = mock_handle.join().unwrap();
-        assert_eq!(extended_id, 77);
-        assert!(extended_count >= 1);
+        let (renewed_id, renewed_count) = mock_handle.join().unwrap();
+        assert_eq!(renewed_id, 77);
+        assert!(renewed_count >= 1);
         assert_eq!(active.fuse_pid, child.id());
+        assert_eq!(active.proc_starttime, Some(starttime));
         assert_eq!(active.lease_id, Some(77));
         assert!(index_path.is_file());
 
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[test]
+    fn reload_recovers_from_expired_lease_by_acquiring_fresh_lease_before_index() {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::net::UnixListener;
+        use terrane_host_ipc::{
+            CacheRequest, CacheResponse, recv_cache_request, send_cache_response,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("cache.sock");
+        let index_path = dir.path().join("store.trnindex");
+        let index_path_for_mock = index_path.clone();
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let mock_handle = thread::spawn(move || {
+            // 1. First connection: RenewLease fails with LeaseRequired (wire code PermissionDenied).
+            let (s1, _) = listener.accept().unwrap();
+            let req1 = recv_cache_request(s1.as_fd()).unwrap();
+            assert!(matches!(
+                req1,
+                CacheRequest::RenewLease {
+                    lease_id: 77,
+                    replace_keys: true,
+                    ..
+                }
+            ));
+            send_cache_response(
+                s1.as_fd(),
+                &CacheResponse::Error {
+                    code: IpcErrorCode::PermissionDenied,
+                    message: "live lease required".to_string(),
+                },
+                None,
+            )
+            .unwrap();
+
+            // 2. Cold-start fallback: AcquireLease MUST happen BEFORE `.trnindex` is written.
+            let (s2, _) = listener.accept().unwrap();
+            let req2 = recv_cache_request(s2.as_fd()).unwrap();
+            assert!(!index_path_for_mock.exists());
+            assert!(matches!(req2, CacheRequest::AcquireLease { .. }));
+            send_cache_response(
+                s2.as_fd(),
+                &CacheResponse::LeaseAcquired {
+                    lease_id: 88,
+                    expiry: 999_999,
+                },
+                None,
+            )
+            .unwrap();
+
+            // 3. When spawning `terrane-fuse` fails (not in test PATH), the fresh lease is released.
+            let (s3, _) = listener.accept().unwrap();
+            let req3 = recv_cache_request(s3.as_fd()).unwrap();
+            assert!(matches!(req3, CacheRequest::ReleaseLease { lease_id: 88 }));
+            send_cache_response(s3.as_fd(), &CacheResponse::LeaseReleased, None).unwrap();
+        });
+
+        let mut child = Command::new("sleep")
+            .arg("10")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let starttime = read_proc_starttime(child.id()).unwrap();
+
+        let h_dep = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mut closed = BTreeMap::new();
+        closed.insert(
+            h_dep.as_bytes().to_vec(),
+            sample_binding(h_dep, "glibc-2.40", Vec::new()),
+        );
+        let compiled = compile_scoped_store_index(&closed, &BTreeMap::new(), |cref| match cref {
+            ContentRef::Inline(d) | ContentRef::Chunked(d) => *d,
+        })
+        .unwrap();
+
+        // Expect `terrane-fuse` spawn/mount failure in unit test sandbox after acquiring + releasing lease 88.
+        let res = mount_or_reload_scoped_store(
+            &ScopedStoreMountSpec {
+                domain: "public",
+                terrane_ipc_dir: dir.path(),
+                index_path: &index_path,
+                mountpoint: &dir.path().join("nix/store"),
+                slot_uid: 1_048_576,
+                slot_gid: 1_048_576,
+                fuse_uid: DEFAULT_TERRANE_FUSE_UID,
+                existing_fuse_pid: Some(child.id()),
+                existing_proc_starttime: Some(starttime),
+                existing_lease_id: Some(77),
+            },
+            &compiled,
+        );
+        assert!(res.is_err());
+
+        // Old `sleep` child was terminated by verified SIGTERM during LeaseRequired fallback.
+        let status = child.wait().unwrap();
+        assert!(!status.success());
+        mock_handle.join().unwrap();
     }
 }

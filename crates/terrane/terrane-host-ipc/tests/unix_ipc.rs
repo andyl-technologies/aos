@@ -153,6 +153,18 @@ fn cache_ipc_round_trips_all_verbs_and_open_sealed_fd() {
             lease_id: 7,
             keys: vec![id, Digest::new([0x43; 32])],
         },
+        CacheRequest::RenewLease {
+            lease_id: 7,
+            keys: vec![id],
+            ttl_secs: Some(3600),
+            replace_keys: true,
+        },
+        CacheRequest::RenewLease {
+            lease_id: 7,
+            keys: Vec::new(),
+            ttl_secs: None,
+            replace_keys: false,
+        },
         CacheRequest::ReleaseLease { lease_id: 7 },
         CacheRequest::OpenSealed {
             lease_id: 7,
@@ -270,4 +282,85 @@ fn incremental_scm_rights_rejects_excess_fds_immediately() {
             actual: 1
         })
     ));
+}
+
+#[test]
+fn renew_cache_lease_round_trips_and_propagates_remote_errors() {
+    use std::thread;
+    use terrane_host_ipc::{LeaseRenewal, renew_cache_lease};
+
+    let (client, server) =
+        UnixStream::pair().unwrap_or_else(|err| panic!("socketpair failed: {err}"));
+    let key = Digest::new([0x77; 32]);
+
+    let srv = thread::spawn(move || {
+        let req1 =
+            recv_cache_request(server.as_fd()).unwrap_or_else(|e| panic!("recv renew 1: {e}"));
+        assert_eq!(
+            req1,
+            CacheRequest::RenewLease {
+                lease_id: 12,
+                keys: vec![key],
+                ttl_secs: Some(120),
+                replace_keys: true,
+            }
+        );
+        send_cache_response(
+            server.as_fd(),
+            &CacheResponse::LeaseRenewed {
+                lease_id: 12,
+                key_count: 1,
+                expiry: 500,
+            },
+            None,
+        )
+        .unwrap_or_else(|e| panic!("send LeaseRenewed: {e}"));
+
+        let req2 =
+            recv_cache_request(server.as_fd()).unwrap_or_else(|e| panic!("recv renew 2: {e}"));
+        assert_eq!(
+            req2,
+            CacheRequest::RenewLease {
+                lease_id: 12,
+                keys: Vec::new(),
+                ttl_secs: Some(60),
+                replace_keys: false,
+            }
+        );
+        send_cache_response(
+            server.as_fd(),
+            &CacheResponse::Error {
+                code: IpcErrorCode::PermissionDenied,
+                message: "lease unauthorized".to_owned(),
+            },
+            None,
+        )
+        .unwrap_or_else(|e| panic!("send Error: {e}"));
+    });
+
+    let renewal = renew_cache_lease(client.as_fd(), 12, &[key], Some(120), true)
+        .unwrap_or_else(|e| panic!("renew ok: {e}"));
+    assert_eq!(
+        renewal,
+        LeaseRenewal {
+            key_count: 1,
+            expiry: 500,
+        }
+    );
+
+    let err = match renew_cache_lease(client.as_fd(), 12, &[], Some(60), false) {
+        Err(err) => err,
+        Ok(other) => panic!("expected remote error, got {other:?}"),
+    };
+    assert!(matches!(
+        err,
+        IpcError::Remote {
+            code: IpcErrorCode::PermissionDenied,
+            ..
+        }
+    ));
+
+    if let Err(err) = srv.join() {
+        panic!("server thread panicked: {err:?}");
+    }
 }

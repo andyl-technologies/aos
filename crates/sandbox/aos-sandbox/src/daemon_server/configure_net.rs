@@ -16,20 +16,24 @@ use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::layout::{STATE_ROOT, host_lock};
 use aos_sandbox_core::lifecycle::Op;
+use aos_sandbox_core::nesting::{effective_disclosure_domain, is_strict_ancestor};
 use aos_sandbox_core::report::AuditRecord;
 use aos_sandbox_core::spec::{Allow, Spec};
 use aos_sandbox_core::wire::WireResult;
 use serde_json::{Value, json};
 
 use crate::ipc::write_json_frame;
-use crate::state::{LoadedSandbox, list_sandboxes, write_spec};
+use crate::state::{LoadedSandbox, list_sandboxes, write_meta, write_spec};
 use crate::sys::FileLock;
 use crate::xfs::set_project_quota;
 
 use super::DaemonConfig;
 use super::config_modules::{list_config_modules, parse_config_modules, write_config_modules};
-use super::context::{LockMode, RequestCtx, owner_refusals, references_valid};
+use super::context::{CallerOrigin, LockMode, RequestCtx, owner_refusals, references_valid};
 use super::helpers::{helper_exists, run_helper};
+use super::nesting::{
+    check_nesting_attenuation, parent_map, send_nesting_refusals, sticky_taint_for_domain,
+};
 
 /// Handles a `configure` request for a stopped sandbox, including dry-run checks.
 pub(crate) async fn handle_configure(
@@ -66,10 +70,33 @@ pub(crate) async fn handle_configure(
     else {
         return Ok(());
     };
-    let sbx = auth.sbx;
+    let mut sbx = auth.sbx;
 
     if dry_run {
         handle_configure_dry_run(ctx, id, &sbx, &new_spec, stream);
+        return Ok(());
+    }
+
+    // `nesting.parent` is immutable after creation so a nested child can never
+    // be detached from its ancestor chain or reparented via `configure`.
+    if new_spec.nesting.parent != sbx.spec.nesting.parent {
+        ctx.audit_and_send(
+            stream,
+            AuditRecord {
+                verb: "configure".to_string(),
+                sandbox: Some(id),
+                peer_uid: ctx.cred.uid,
+                peer_pid: ctx.cred.pid,
+                result: WireResult::Refused,
+                created: None,
+                detail: Some("parent-immutable".to_string()),
+            },
+            json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": ["parent-immutable"],
+            }),
+        );
         return Ok(());
     }
 
@@ -79,6 +106,15 @@ pub(crate) async fn handle_configure(
         return Ok(());
     }
 
+    let effective_domain =
+        match effective_disclosure_domain(&new_spec, sbx.meta.disclosure_taint.as_deref()) {
+            Ok(dom) => dom,
+            Err(_) => {
+                ctx.send_simple_audited(stream, "configure", Some(id), WireResult::Invalid);
+                return Ok(());
+            }
+        };
+
     let refusals = owner_refusals(ctx.policy, &ctx.authz_pol, sbx.meta.owner, &new_spec);
     if !refusals.is_empty() {
         ctx.audit_refusals(stream, "configure", Some(id), &refusals);
@@ -86,6 +122,34 @@ pub(crate) async fn handle_configure(
     }
 
     let all = list_sandboxes().unwrap_or_default();
+
+    // Enforce full ancestor-chain monotonic attenuation under `host_lock()`.
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        let parents = parent_map(&all);
+        if !is_strict_ancestor(&parents, parent_id, id) {
+            ctx.send_simple_audited(
+                stream,
+                "configure",
+                Some(id),
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        let direct_parent = sbx.spec.nesting.parent.unwrap_or(parent_id);
+        let nesting_refusals = check_nesting_attenuation(
+            &all,
+            parent_id,
+            direct_parent,
+            Some(id),
+            &new_spec,
+            sbx.meta.disclosure_taint.as_deref(),
+            None,
+        );
+        if !nesting_refusals.is_empty() {
+            send_nesting_refusals(ctx, stream, "configure", Some(id), &nesting_refusals);
+            return Ok(());
+        }
+    }
     if new_spec.name != sbx.spec.name
         && all.values().any(|other| {
             other.meta.id != id
@@ -150,6 +214,19 @@ pub(crate) async fn handle_configure(
         }
     }
 
+    if let Some(taint) = sticky_taint_for_domain(&effective_domain)
+        && sbx.meta.disclosure_taint.as_deref() != Some(taint.as_str())
+    {
+        sbx.meta.disclosure_taint = Some(taint);
+        if let Err(err) = write_meta(&sbx.meta) {
+            let _ = write_json_frame(
+                stream,
+                &json!({"version": 1, "result": "failed", "step": "configure", "message": err.to_string()}),
+            );
+            return Ok(());
+        }
+    }
+
     if let Err(err) = write_spec(id, &new_spec).and_then(|()| match &config_modules {
         Some(mods) => write_config_modules(id, mods),
         None => Ok(()),
@@ -172,11 +249,29 @@ fn handle_configure_dry_run(
     stream: &mut UnixStream,
 ) {
     let problems: Vec<Value> = new_spec.problems().iter().map(|p| p.to_json()).collect();
-    let refusals: Vec<Value> = owner_refusals(ctx.policy, &ctx.authz_pol, sbx.meta.owner, new_spec)
-        .iter()
-        .map(|r| r.to_json())
-        .collect();
+    let mut refusals: Vec<Value> =
+        owner_refusals(ctx.policy, &ctx.authz_pol, sbx.meta.owner, new_spec)
+            .iter()
+            .map(|r| r.to_json())
+            .collect();
+    if new_spec.nesting.parent != sbx.spec.nesting.parent {
+        refusals.push(json!("parent-immutable"));
+    }
     let all = list_sandboxes().unwrap_or_default();
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        let direct_parent = sbx.spec.nesting.parent.unwrap_or(parent_id);
+        for r in check_nesting_attenuation(
+            &all,
+            parent_id,
+            direct_parent,
+            Some(id),
+            new_spec,
+            sbx.meta.disclosure_taint.as_deref(),
+            None,
+        ) {
+            refusals.push(json!(r.code()));
+        }
+    }
     let mut conflicts = Vec::new();
     if new_spec.name != sbx.spec.name
         && all.values().any(|other| {
@@ -349,6 +444,16 @@ async fn handle_net_rule_change(
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let verb = if is_allow { "allow" } else { "deny" };
+    // Acquire `host_lock()` BEFORE per-sandbox lock when mutating from `child.sock`
+    // so ancestor-chain attenuation is evaluated atomically without lock inversion.
+    let _host_lock = if is_allow && matches!(ctx.origin, CallerOrigin::Sandbox { .. }) {
+        Some(
+            FileLock::lock_exclusive(Path::new(&host_lock()))
+                .map_err(|e| format!("lock host: {e}"))?,
+        )
+    } else {
+        None
+    };
     let Some(mut auth) = ctx
         .lock_and_authorize(id, verb, Op::Rules, LockMode::Exclusive, true, stream)
         .await?
@@ -376,6 +481,32 @@ async fn handle_net_rule_change(
             return Ok(());
         }
         let all = list_sandboxes().unwrap_or_default();
+        if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+            let parents = parent_map(&all);
+            if !is_strict_ancestor(&parents, parent_id, id) {
+                ctx.send_simple_audited(
+                    stream,
+                    verb,
+                    Some(id),
+                    WireResult::Decided(Response::NotFound),
+                );
+                return Ok(());
+            }
+            let direct_parent = auth.sbx.spec.nesting.parent.unwrap_or(parent_id);
+            let nesting_refusals = check_nesting_attenuation(
+                &all,
+                parent_id,
+                direct_parent,
+                Some(id),
+                &auth.sbx.spec,
+                auth.sbx.meta.disclosure_taint.as_deref(),
+                None,
+            );
+            if !nesting_refusals.is_empty() {
+                send_nesting_refusals(ctx, stream, verb, Some(id), &nesting_refusals);
+                return Ok(());
+            }
+        }
         if !references_valid(&all, auth.sbx.meta.owner, &auth.sbx.spec) {
             ctx.send_simple_audited(
                 stream,

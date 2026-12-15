@@ -7,12 +7,14 @@
 use std::fs;
 use std::io;
 use std::os::fd::OwnedFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use aos_sandbox_core::layout::unit;
+use aos_sandbox_core::layout::{run_dir, sandbox_dir, unit};
 use aos_sandbox_core::report::UnitState;
-use aos_sandbox_core::spec::Spec;
-use aos_sandbox_core::unit::{UnitHost, argv as unit_argv, properties as unit_properties};
+use aos_sandbox_core::spec::{InitMode, Limits, Spec};
+use aos_sandbox_core::unit::{
+    UnitHost, argv as unit_argv, properties_with_slice as unit_properties_with_slice,
+};
 use zbus::Connection;
 use zbus::zvariant::{Fd as ZFd, OwnedObjectPath, Value};
 
@@ -63,15 +65,52 @@ impl SystemdClient {
         Ok(Self { conn })
     }
 
+    /// Configures runtime cgroupv2 resource ceilings (`MemoryMax`,
+    /// `MemorySwapMax=0`, `CPUQuotaPerSecUSec`, `TasksMax`) on nested systemd
+    /// slice `slice_name` via `SetUnitProperties`, ensuring the parent sandbox
+    /// and all of its nested descendants share a single hard-capped cgroup
+    /// subtree.
+    ///
+    /// # Errors
+    /// Returns an error if the systemd D-Bus `SetUnitProperties` call fails.
+    pub async fn set_slice_limits(&self, slice_name: &str, limits: &Limits) -> Result<(), String> {
+        let props: Vec<(String, Value<'_>)> = vec![
+            ("MemoryAccounting".to_string(), Value::Bool(true)),
+            ("CPUAccounting".to_string(), Value::Bool(true)),
+            ("TasksAccounting".to_string(), Value::Bool(true)),
+            ("MemoryMax".to_string(), Value::U64(limits.memory)),
+            ("MemorySwapMax".to_string(), Value::U64(0)),
+            (
+                "CPUQuotaPerSecUSec".to_string(),
+                Value::U64(limits.cpu.saturating_mul(10_000)),
+            ),
+            ("TasksMax".to_string(), Value::U64(limits.tasks)),
+        ];
+        self.conn
+            .call_method(
+                Some("org.freedesktop.systemd1"),
+                "/org/freedesktop/systemd1",
+                Some("org.freedesktop.systemd1.Manager"),
+                "SetUnitProperties",
+                &(slice_name, true, props),
+            )
+            .await
+            .map_err(|e| format!("SetUnitProperties({slice_name}): {e}"))?;
+        Ok(())
+    }
+
     /// Starts the transient `systemd-nspawn` service for a sandbox, passing
     /// `exec_sock` via `ExtraFileDescriptors` so PID 1 inherits it as FD 3.
     /// When `has_host_config` is `true`, uses the extended 300-second startup
     /// timeout for first-boot `/run/host/config/modules` convergence.
     /// When `host_registry` points to an existing directory on the host,
     /// bind-mounts it read-only at `/run/host/registry` for offline `apm install`.
+    /// When `slice_override` is `Some`, assigns the unit to that explicit
+    /// ancestor-chain slice (`aos-sandbox-p<...>.slice`).
     ///
     /// # Errors
     /// Returns an error if `StartTransientUnit` or waiting for the start job fails.
+    #[allow(clippy::too_many_arguments)]
     pub async fn start_sandbox_unit(
         &self,
         host: &UnitHost,
@@ -80,6 +119,7 @@ impl SystemdClient {
         exec_sock: OwnedFd,
         has_host_config: bool,
         host_registry: Option<&str>,
+        slice_override: Option<&str>,
     ) -> Result<(), String> {
         let unit_name = unit(host.id);
         let _ = self.reset_failed_unit(&unit_name).await;
@@ -90,7 +130,7 @@ impl SystemdClient {
         let mut device_allow: Vec<(String, String)> = Vec::new();
         let mut log_extra_fields: Vec<Vec<u8>> = Vec::new();
 
-        for (key, val) in unit_properties(host, spec) {
+        for (key, val) in unit_properties_with_slice(host, spec, slice_override) {
             match key.as_str() {
                 "MemoryMax" | "MemorySwapMax" | "TasksMax" | "LimitCORE" => {
                     let num = val
@@ -651,8 +691,9 @@ pub fn build_nspawn_argv_with_scoped_nix(
         let old_init_bind = format!("--bind-ro={}", host.init);
         let new_init_bind = format!("--bind-ro={}:/run/host/init", host.init);
 
+        let mut nix_bind_idx: Option<usize> = None;
         let mut seen_sep = false;
-        for arg in &mut full_argv {
+        for (idx, arg) in full_argv.iter_mut().enumerate() {
             if arg == "--" {
                 seen_sep = true;
                 continue;
@@ -660,11 +701,31 @@ pub fn build_nspawn_argv_with_scoped_nix(
             if !seen_sep {
                 if *arg == old_ro || *arg == old_rw {
                     *arg = new_nix_bind.clone();
+                    nix_bind_idx = Some(idx);
                 } else if *arg == old_init_bind {
                     *arg = new_init_bind.clone();
                 }
             } else if *arg == host.init {
                 *arg = "/run/host/init".to_string();
+            }
+        }
+
+        // For systemd-mode containers, `--bind-ro=<nix_parent>:/nix` hides the
+        // rootfs's `/nix/var` mountpoint. Bind the sandbox's writable `nix-var`
+        // directory onto `/nix/var` right after `--bind-ro=...:/nix` so
+        // `/nix/var/nix/db/db.sqlite` remains writable.
+        if spec.init_mode == InitMode::Systemd {
+            let rw_nix_var = PathBuf::from(run_dir(host.id)).join("rw/nix-var");
+            let var_src = if rw_nix_var.is_dir() {
+                rw_nix_var
+            } else {
+                PathBuf::from(sandbox_dir(host.id)).join("nix-var")
+            };
+            let var_bind = format!("--bind={}:/nix/var", var_src.display());
+            if let Some(idx) = nix_bind_idx {
+                full_argv.insert(idx + 1, var_bind);
+            } else if let Some(sep_idx) = full_argv.iter().position(|arg| arg == "--") {
+                full_argv.insert(sep_idx, var_bind);
             }
         }
     }
@@ -767,7 +828,26 @@ mod tests {
         assert!(standard.contains(&format!("--bind-ro={}", host.init)));
         assert_eq!(standard.last(), Some(&host.init));
 
-        // Scoped FUSE mode binds MS_SHARED `/run/aos-sandbox/7/nix:/nix` and relocates init to `/run/host/init`.
+        // Scoped FUSE + Systemd mode binds writable `nix-var` onto `/nix/var` right after `/nix`.
+        let scoped_systemd = build_nspawn_argv_with_scoped_nix(
+            "systemd-nspawn",
+            &host,
+            &spec,
+            None,
+            Some(Path::new("/run/aos-sandbox/7/nix")),
+        );
+        let nix_pos = scoped_systemd
+            .iter()
+            .position(|a| a == "--bind-ro=/run/aos-sandbox/7/nix:/nix")
+            .unwrap();
+        let var_pos = scoped_systemd
+            .iter()
+            .position(|a| a.starts_with("--bind=") && a.ends_with("/nix-var:/nix/var"))
+            .unwrap();
+        assert_eq!(var_pos, nix_pos + 1);
+
+        // Scoped FUSE + Ephemeral mode binds MS_SHARED `/run/aos-sandbox/7/nix:/nix`,
+        // omits `/nix/var`, and relocates init to `/run/host/init`.
         spec.init_mode = aos_sandbox_core::spec::InitMode::Ephemeral;
         let scoped = build_nspawn_argv_with_scoped_nix(
             "systemd-nspawn",
@@ -778,6 +858,7 @@ mod tests {
         );
         assert!(scoped.contains(&"--bind-ro=/run/aos-sandbox/7/nix:/nix".to_string()));
         assert!(!scoped.iter().any(|a| a.ends_with(":/nix/store")));
+        assert!(!scoped.iter().any(|a| a.ends_with(":/nix/var")));
         assert!(scoped.contains(&format!("--bind-ro={}:/run/host/init", host.init)));
         assert_eq!(
             &scoped[scoped.len() - 3..],

@@ -10,8 +10,8 @@ use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::Duration;
 
+use aos_sandbox_core::nesting::effective_disclosure_domain;
 use aos_sandbox_core::net_proxy::encode_so_mark;
-use aos_sandbox_core::spec::parse_terrane_base;
 use serde_json::{Value, json};
 
 use crate::ipc::{read_json_frame, write_json_frame};
@@ -58,8 +58,8 @@ pub(crate) fn sync_sandbox_policy(
         return Ok(());
     }
     let id = sbx.meta.id;
-    let domain =
-        parse_terrane_base(&sbx.spec.base).map_or_else(|| "public".to_string(), |(dom, _)| dom);
+    let domain = effective_disclosure_domain(&sbx.spec, sbx.meta.disclosure_taint.as_deref())
+        .map_err(|e| format!("compute sandbox {id} disclosure domain: {e}"))?;
     let is_online = !sbx.spec.network.is_offline();
     let connect_allowed = config.net_proxy_connect_enabled && is_online;
     let allow_fetch_network = config.net_proxy_allow_fod_network && is_online;

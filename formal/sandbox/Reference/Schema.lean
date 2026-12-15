@@ -119,6 +119,17 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
   let network ← match j.getObjVal? "network" with
     | .ok network => parseNetwork network
     | .error _ => pure ⟨false, [], []⟩
+  let initMode ← match fieldOpt String j "initMode" with
+    | none | some "systemd" => pure Spec.InitMode.systemd
+    | some "ephemeral" => pure Spec.InitMode.ephemeral
+    | some other => throw s!"unknown initMode {other}"
+  let (nestingMaxDepth, nestingBuildBroker, nestingParent) :=
+    match j.getObjVal? "nesting" with
+    | .ok nj =>
+      (fieldOr Nat nj "maxDepth" 0,
+       fieldOr Bool nj "buildBroker" false,
+       fieldOpt Nat nj "parent")
+    | .error _ => (0, false, none)
   return {
     version := ← j.getObjValAs? Nat "version"
     name := ← textField j "name"
@@ -136,6 +147,10 @@ def parseSpec (j : Json) : Except String Spec.Spec := do
     group := fieldOr Nat j "group" 0
     workdir := (textOpt j "workdir").getD t!"/work"
     env := ← (items j "env").mapM parseEnv
+    initMode
+    nestingMaxDepth
+    nestingBuildBroker
+    nestingParent
   }
 
 def parseRoots (j : Json) (key : String) : List HostPolicy.Root :=

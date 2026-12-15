@@ -483,6 +483,7 @@ def parseNestingPolicy (j : Json) : Except String NestingPolicy := do
     maxDepth := ← j.getObjValAs? Nat "maxDepth"
     maxChildren := ← j.getObjValAs? Nat "maxChildren"
     diskPool := ← j.getObjValAs? Nat "diskPool"
+    buildBroker := fieldOr Bool j "buildBroker" false
   }
 
 def run (j : Json) : Except String Json := do

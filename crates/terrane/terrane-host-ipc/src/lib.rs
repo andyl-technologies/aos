@@ -47,9 +47,10 @@ pub use spec_codec::{
     sealer_socket_path,
 };
 pub use transport::{
-    MAX_IPC_FRAME, PeerCredentials, ReceivedFrame, peer_credentials, recv_cache_request,
-    recv_cache_response, recv_frame, recv_frame_with_max_fds, recv_frame_with_max_fds_until,
-    recv_sealer_request, recv_sealer_request_until, recv_sealer_response, send_cache_request,
+    LEASE_BATCH_KEYS, LeaseRenewal, MAX_IPC_FRAME, PeerCredentials, ReceivedFrame,
+    peer_credentials, recv_cache_request, recv_cache_response, recv_frame, recv_frame_with_max_fds,
+    recv_frame_with_max_fds_until, recv_sealer_request, recv_sealer_request_until,
+    recv_sealer_response, renew_cache_lease, renew_cache_lease_at_socket, send_cache_request,
     send_cache_response, send_frame, send_sealer_request, send_sealer_response, try_recv_with_fds,
     try_send_with_fd, verify_peer_uid, verify_peer_uid_fd,
 };

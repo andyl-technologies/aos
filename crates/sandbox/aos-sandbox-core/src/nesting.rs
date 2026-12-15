@@ -7,12 +7,15 @@
 //! remains strictly host-only (`Sandbox.Authz.sandbox_peer_refused`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::addr::{Cidr, RESERVED};
-use crate::spec::{Allow, AttachSource, Network, SchemaError, SecretSource, Spec, Target};
+use crate::spec::{
+    Allow, AttachSource, Network, SchemaError, SecretSource, Spec, Target, parse_terrane_base,
+};
 
 /// Hierarchical nesting parameters attached to a sandbox [`Spec`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -126,9 +129,10 @@ impl NestingSpec {
 pub enum NestingRefusal {
     /// Parent has `max_depth == 0` or child requested `max_depth >= parent.max_depth`.
     DepthExhausted,
-    /// Parent has reached `max_children` active descendants.
+    /// Parent has reached `max_children` active descendants or child requested
+    /// `max_children > parent.max_children`.
     ChildLimitReached,
-    /// Child disk request exceeds parent's remaining `disk_pool` budget.
+    /// Child disk request (plus its own `disk_pool`) exceeds parent's remaining `disk_pool` budget.
     DiskPoolExhausted,
     /// Child requested more memory than its parent's limit.
     MemoryExceeded,
@@ -137,12 +141,18 @@ pub enum NestingRefusal {
     /// Child requested more tasks than its parent's limit.
     TasksExceeded,
     /// Child requested host-authority resources (`AttachSource::Host`,
-    /// `SecretSource::File`, host `sockets`, or `network.publish`).
+    /// `SecretSource::File`, `Cache.seed`, host `sockets`, or `network.publish`).
     HostAuthorityForbidden,
     /// Child requested DNS or egress rules outside its parent's network envelope.
     NetworkEscalation,
-    /// Child requested a disclosure domain outside its parent's domain.
+    /// Child base or Terrane attachment requested a disclosure domain outside its parent's domain.
     DomainEscalation,
+    /// Child requested `build_broker = true` while parent has `build_broker = false`.
+    BuildBrokerEscalation,
+    /// Child requested `fuse = true` while parent has `fuse = false`.
+    FuseEscalation,
+    /// Child requested a Nix store root outside its parent's allowed root closure.
+    RootEscalation,
 }
 
 impl NestingRefusal {
@@ -159,9 +169,20 @@ impl NestingRefusal {
             Self::HostAuthorityForbidden => "host-authority-forbidden",
             Self::NetworkEscalation => "network-escalation",
             Self::DomainEscalation => "domain-escalation",
+            Self::BuildBrokerEscalation => "build-broker-escalation",
+            Self::FuseEscalation => "fuse-escalation",
+            Self::RootEscalation => "root-escalation",
         }
     }
 }
+
+impl fmt::Display for NestingRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for NestingRefusal {}
 
 /// Returns whether a parent in `parent_domain` may spawn a child operating in
 /// `child_domain`.
@@ -194,6 +215,91 @@ fn normalize_private_domain(domain: &str) -> &str {
         .strip_prefix("private/")
         .or_else(|| domain.strip_prefix("private:"))
         .unwrap_or(domain)
+}
+
+fn canonicalize_domain(domain: &str) -> Result<String, String> {
+    if domain == "public" {
+        Ok("public".to_string())
+    } else if is_valid_private_domain(domain) {
+        Ok(format!("private/{}", normalize_private_domain(domain)))
+    } else {
+        Err(format!("invalid disclosure domain `{domain}`"))
+    }
+}
+
+/// Computes the lattice join of two disclosure domains (`public <= private/X`;
+/// disjoint `private/A` and `private/B` fail closed).
+///
+/// # Errors
+/// Returns an error if either domain is malformed or if the two domains are
+/// distinct `private/*` domains with no common upper bound.
+pub fn join_disclosure_domains(a: &str, b: &str) -> Result<String, String> {
+    let ca = canonicalize_domain(a)?;
+    let cb = canonicalize_domain(b)?;
+    if ca == "public" {
+        Ok(cb)
+    } else if cb == "public" || ca == cb {
+        Ok(ca)
+    } else {
+        Err(format!("disjoint disclosure domains: `{ca}` and `{cb}`"))
+    }
+}
+
+/// Computes the effective disclosure domain for a sandbox by taking the
+/// disclosure-lattice join over:
+/// - `spec.base` (if it is a `terrane:` reference),
+/// - every `AttachSource::Terrane { domain, .. }` entry in `spec.attachments`, and
+/// - `persisted_taint` (if a sticky private domain taint was previously recorded).
+///
+/// Defaults to `"public"` when no private domain is present.
+///
+/// # Errors
+/// Fails closed with an error string if `spec.base` is a malformed `terrane:`
+/// reference, any domain is invalid, or two sources introduce disjoint private
+/// domains (`private/A` and `private/B`).
+pub fn effective_disclosure_domain(
+    spec: &Spec,
+    persisted_taint: Option<&str>,
+) -> Result<String, String> {
+    let mut effective = "public".to_string();
+
+    if let Some((base_domain, _)) = parse_terrane_base(&spec.base) {
+        effective = join_disclosure_domains(&effective, &base_domain)?;
+    } else if spec.base.starts_with("terrane:") {
+        return Err(format!("invalid Terrane base specifier `{}`", spec.base));
+    }
+
+    for att in &spec.attachments {
+        if let AttachSource::Terrane { domain, .. } = &att.source {
+            effective = join_disclosure_domains(&effective, domain)?;
+        }
+    }
+
+    if let Some(taint) = persisted_taint {
+        effective = join_disclosure_domains(&effective, taint)?;
+    }
+
+    Ok(effective)
+}
+
+/// Checks that every store root requested by a nested child lies within its
+/// parent's allowed root set (`parent_allowed_roots`).
+///
+/// # Errors
+/// Returns [`NestingRefusal::RootEscalation`] if any entry in `child_roots` is
+/// absent from `parent_allowed_roots`.
+pub fn check_child_roots_attenuated(
+    parent_allowed_roots: &BTreeSet<String>,
+    child_roots: &[String],
+) -> Result<(), NestingRefusal> {
+    if child_roots
+        .iter()
+        .all(|root| parent_allowed_roots.contains(root))
+    {
+        Ok(())
+    } else {
+        Err(NestingRefusal::RootEscalation)
+    }
 }
 
 /// Returns `true` when `child` CIDR lies completely within `parent` CIDR.
@@ -238,8 +344,8 @@ pub fn network_attenuated(parent: &Network, child: &Network) -> bool {
 }
 
 /// Returns `true` when `spec` uses zero host-authority surfaces (no
-/// `AttachSource::Host`, no `SecretSource::File`, no host `sockets`, and no
-/// `network.publish`).
+/// `AttachSource::Host`, no `SecretSource::File`, no `Cache.seed`, no host
+/// `sockets`, and no `network.publish`).
 #[must_use]
 pub fn child_host_authority_free(spec: &Spec) -> bool {
     let no_host_attach = spec
@@ -250,7 +356,12 @@ pub fn child_host_authority_free(spec: &Spec) -> bool {
         .secrets
         .iter()
         .all(|s| !matches!(s.source, SecretSource::File(_)));
-    no_host_attach && no_file_secrets && spec.sockets.is_empty() && spec.network.publish.is_empty()
+    let no_cache_seeds = spec.caches.iter().all(|c| c.seed.is_none());
+    no_host_attach
+        && no_file_secrets
+        && no_cache_seeds
+        && spec.sockets.is_empty()
+        && spec.network.publish.is_empty()
 }
 
 /// Evaluates all monotonic attenuation rules for spawning `child_spec` under
@@ -271,10 +382,14 @@ pub fn check_child_attenuated(
     if pn.max_depth == 0 || cn.max_depth >= pn.max_depth {
         refusals.push(NestingRefusal::DepthExhausted);
     }
-    if active_children >= pn.max_children {
+    if active_children >= pn.max_children || cn.max_children > pn.max_children {
         refusals.push(NestingRefusal::ChildLimitReached);
     }
-    if used_disk.saturating_add(child_spec.limits.disk) > pn.disk_pool {
+    let disk_exceeded = used_disk
+        .checked_add(child_spec.limits.disk)
+        .and_then(|total| total.checked_add(cn.disk_pool))
+        .is_none_or(|total| total > pn.disk_pool);
+    if disk_exceeded {
         refusals.push(NestingRefusal::DiskPoolExhausted);
     }
     if child_spec.limits.memory > parent_spec.limits.memory {
@@ -286,13 +401,23 @@ pub fn check_child_attenuated(
     if child_spec.limits.tasks > parent_spec.limits.tasks {
         refusals.push(NestingRefusal::TasksExceeded);
     }
+    if cn.build_broker && !pn.build_broker {
+        refusals.push(NestingRefusal::BuildBrokerEscalation);
+    }
+    if child_spec.fuse && !parent_spec.fuse {
+        refusals.push(NestingRefusal::FuseEscalation);
+    }
     if !child_host_authority_free(child_spec) {
         refusals.push(NestingRefusal::HostAuthorityForbidden);
     }
     if !network_attenuated(&parent_spec.network, &child_spec.network) {
         refusals.push(NestingRefusal::NetworkEscalation);
     }
-    if !domain_allowed(parent_domain, child_domain) {
+    let terrane_attachments_ok = child_spec.attachments.iter().all(|att| match &att.source {
+        AttachSource::Terrane { domain, .. } => domain_allowed(parent_domain, domain),
+        AttachSource::Host(_) | AttachSource::Export { .. } => true,
+    });
+    if !domain_allowed(parent_domain, child_domain) || !terrane_attachments_ok {
         refusals.push(NestingRefusal::DomainEscalation);
     }
     refusals
@@ -540,5 +665,231 @@ mod tests {
         assert_eq!(subtree_descendants(&parents, 2), vec![4]);
         assert_eq!(subtree_descendants(&parents, 9), Vec::<u64>::new());
         assert_eq!(cascade_teardown_order(&parents, 1), vec![4, 2, 3, 1]);
+    }
+
+    #[test]
+    fn h2_hardening_rejects_cache_seed_domain_pool_fanout_broker_fuse_and_roots() {
+        use crate::spec::Cache;
+
+        let parent = sample_spec(1024 * 1024 * 1024, 1024, 2, 4, 4096);
+        let child = sample_spec(512 * 1024 * 1024, 1024, 1, 2, 1024);
+
+        // Cache seed is host authority and must be refused for children.
+        let mut seeded_child = child.clone();
+        seeded_child.caches.push(Cache {
+            path: "/var/cache/bazel".to_string(),
+            seed: Some("/srv/cache/bazel".to_string()),
+        });
+        assert!(!child_host_authority_free(&seeded_child));
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &seeded_child, "public")
+                .contains(&NestingRefusal::HostAuthorityForbidden)
+        );
+
+        // Unseeded private cache remains permitted.
+        let mut unseeded_child = child.clone();
+        unseeded_child.caches.push(Cache {
+            path: "/var/cache/go".to_string(),
+            seed: None,
+        });
+        assert!(child_host_authority_free(&unseeded_child));
+        assert!(child_attenuated(
+            &parent,
+            "public",
+            0,
+            0,
+            &unseeded_child,
+            "public"
+        ));
+
+        // Terrane attachment domain escalation must be refused even when child_domain is public.
+        let mut bad_terrane_att = child.clone();
+        bad_terrane_att.attachments.push(Attachment {
+            name: "secret-tree".to_string(),
+            source: AttachSource::Terrane {
+                reference: "heads/main".to_string(),
+                domain: "private/team-b".to_string(),
+                subpath: String::new(),
+                follow: false,
+            },
+            write: false,
+            noexec: true,
+        });
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &bad_terrane_att, "public")
+                .contains(&NestingRefusal::DomainEscalation)
+        );
+        assert!(
+            check_child_attenuated(&parent, "private/team-a", 0, 0, &bad_terrane_att, "public")
+                .contains(&NestingRefusal::DomainEscalation)
+        );
+        assert!(child_attenuated(
+            &parent,
+            "private/team-b",
+            0,
+            0,
+            &bad_terrane_att,
+            "public"
+        ));
+
+        // Child max_children > parent max_children must be refused.
+        let mut fanout_child = child.clone();
+        fanout_child.nesting.max_children = 5;
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &fanout_child, "public")
+                .contains(&NestingRefusal::ChildLimitReached)
+        );
+
+        // Child sub-pool (disk_pool) must be accounted against parent's disk_pool.
+        let mut pool_child = child.clone();
+        pool_child.limits.disk = 2048;
+        pool_child.nesting.disk_pool = 2049;
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &pool_child, "public")
+                .contains(&NestingRefusal::DiskPoolExhausted)
+        );
+        // Exact fit: used(1024) + disk(1024) + sub_pool(2048) == 4096.
+        pool_child.limits.disk = 1024;
+        pool_child.nesting.disk_pool = 2048;
+        assert!(child_attenuated(
+            &parent,
+            "public",
+            0,
+            1024,
+            &pool_child,
+            "public"
+        ));
+
+        // Overflow on disk arithmetic must fail closed.
+        let mut overflow_child = child.clone();
+        overflow_child.nesting.disk_pool = u64::MAX;
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 1, &overflow_child, "public")
+                .contains(&NestingRefusal::DiskPoolExhausted)
+        );
+
+        // build_broker escalation must be refused unless parent has build_broker.
+        let mut broker_child = child.clone();
+        broker_child.nesting.build_broker = true;
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &broker_child, "public")
+                .contains(&NestingRefusal::BuildBrokerEscalation)
+        );
+        let mut broker_parent = parent.clone();
+        broker_parent.nesting.build_broker = true;
+        assert!(child_attenuated(
+            &broker_parent,
+            "public",
+            0,
+            0,
+            &broker_child,
+            "public"
+        ));
+
+        // fuse escalation must be refused unless parent has fuse.
+        let mut fuse_child = child.clone();
+        fuse_child.fuse = true;
+        assert!(
+            check_child_attenuated(&parent, "public", 0, 0, &fuse_child, "public")
+                .contains(&NestingRefusal::FuseEscalation)
+        );
+        let mut fuse_parent = parent.clone();
+        fuse_parent.fuse = true;
+        assert!(child_attenuated(
+            &fuse_parent,
+            "public",
+            0,
+            0,
+            &fuse_child,
+            "public"
+        ));
+
+        // check_child_roots_attenuated enforces subset of parent's allowed roots.
+        let allowed_roots: BTreeSet<String> = [
+            "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a".to_string(),
+            "/nix/store/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb-b".to_string(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(
+            check_child_roots_attenuated(
+                &allowed_roots,
+                &["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-a".to_string()]
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            check_child_roots_attenuated(
+                &allowed_roots,
+                &["/nix/store/cccccccccccccccccccccccccccccccc-c".to_string()]
+            ),
+            Err(NestingRefusal::RootEscalation)
+        );
+    }
+
+    #[test]
+    fn effective_disclosure_domain_joins_base_attachments_and_persisted_taint() {
+        let mut spec = sample_spec(1024 * 1024 * 1024, 1024, 0, 0, 0);
+        assert_eq!(
+            effective_disclosure_domain(&spec, None).as_deref(),
+            Ok("public")
+        );
+        assert_eq!(
+            effective_disclosure_domain(&spec, Some("private/team-a")).as_deref(),
+            Ok("private/team-a")
+        );
+
+        spec.base = "terrane:private/team-a:heads/main".to_string();
+        assert_eq!(
+            effective_disclosure_domain(&spec, None).as_deref(),
+            Ok("private/team-a")
+        );
+        assert_eq!(
+            effective_disclosure_domain(&spec, Some("public")).as_deref(),
+            Ok("private/team-a")
+        );
+        assert_eq!(
+            effective_disclosure_domain(&spec, Some("private/team-a")).as_deref(),
+            Ok("private/team-a")
+        );
+        // Disjoint persisted taint must fail closed.
+        assert!(effective_disclosure_domain(&spec, Some("private/team-b")).is_err());
+
+        // Public base + private attachment -> private domain.
+        spec.base = "terrane:heads/base".to_string();
+        spec.attachments.push(Attachment {
+            name: "repo".to_string(),
+            source: AttachSource::Terrane {
+                reference: "heads/main".to_string(),
+                domain: "private/alpha".to_string(),
+                subpath: String::new(),
+                follow: false,
+            },
+            write: false,
+            noexec: true,
+        });
+        assert_eq!(
+            effective_disclosure_domain(&spec, None).as_deref(),
+            Ok("private/alpha")
+        );
+
+        // Two attachments from disjoint private domains must fail closed.
+        spec.attachments.push(Attachment {
+            name: "other".to_string(),
+            source: AttachSource::Terrane {
+                reference: "heads/main".to_string(),
+                domain: "private/beta".to_string(),
+                subpath: String::new(),
+                follow: false,
+            },
+            write: false,
+            noexec: true,
+        });
+        assert!(effective_disclosure_domain(&spec, None).is_err());
+
+        // Malformed terrane base fails closed.
+        let mut bad_base = sample_spec(1024 * 1024 * 1024, 1024, 0, 0, 0);
+        bad_base.base = "terrane:bad-domain:heads/main".to_string();
+        assert!(effective_disclosure_domain(&bad_base, None).is_err());
     }
 }

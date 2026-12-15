@@ -42,8 +42,8 @@ namespace Sandbox.Nesting
 
 open Addr Spec
 
-/-- Per-sandbox nesting limits controlling descendant depth, fan-out, and
-aggregate child disk usage. -/
+/-- Per-sandbox nesting limits controlling descendant depth, fan-out, aggregate
+child disk usage, and attenuated build-broker access. -/
 structure NestingPolicy where
   /-- Maximum remaining nesting depth; `0` disables child creation. -/
   maxDepth : Nat
@@ -51,6 +51,8 @@ structure NestingPolicy where
   maxChildren : Nat
   /-- Total disk quota pool (in bytes) shared across direct children. -/
   diskPool : Nat
+  /-- Whether the sandbox is granted the attenuated `aos-build-broker` sockets. -/
+  buildBroker : Bool := false
   deriving Repr, DecidableEq
 
 /-! ## Disclosure domains -/
@@ -145,14 +147,26 @@ def secretHostAuthorityFree (sec : Spec.Secret) : Bool :=
   | .file _ => false
   | .supplied => true
 
+/-- Whether a build cache carries no direct host seed directory authority. -/
+def cacheHostAuthorityFree (cache : Spec.Cache) : Bool :=
+  cache.seed.isNone
+
 /-- Whether a child spec carries no direct host authority:
-no `AttachSource.host`, no `SecretSource.file`, no forwarded host `sockets`,
-and no published host ports. -/
+no `AttachSource.host`, no `SecretSource.file`, no `Cache.seed`, no forwarded
+host `sockets`, and no published host ports. -/
 def childHostAuthorityFree (spec : Spec.Spec) : Bool :=
   spec.attachments.all attachmentHostAuthorityFree &&
     spec.secrets.all secretHostAuthorityFree &&
+    spec.caches.all cacheHostAuthorityFree &&
     spec.sockets.isEmpty &&
     spec.network.publish.isEmpty
+
+/-- Whether a child attachment's disclosure domain (for Terrane attachments) is
+permitted under `parentDomain`. -/
+def attachmentDomainAllowed (parentDomain : String) (att : Spec.Attachment) : Bool :=
+  match att.source with
+  | .terrane _ domain _ _ => domainAllowed parentDomain (String.ofList domain)
+  | _ => true
 
 /-- Full attenuation predicate governing nested child creation. -/
 def childAttenuated
@@ -162,13 +176,17 @@ def childAttenuated
   decide (0 < parentNesting.maxDepth) &&
     decide (childNesting.maxDepth < parentNesting.maxDepth) &&
     decide (activeChildren < parentNesting.maxChildren) &&
-    decide (usedDisk + childSpec.limits.disk ≤ parentNesting.diskPool) &&
+    decide (childNesting.maxChildren ≤ parentNesting.maxChildren) &&
+    decide (usedDisk + childSpec.limits.disk + childNesting.diskPool ≤ parentNesting.diskPool) &&
     decide (childSpec.limits.memory ≤ parentSpec.limits.memory) &&
     decide (childSpec.limits.cpu ≤ parentSpec.limits.cpu) &&
     decide (childSpec.limits.tasks ≤ parentSpec.limits.tasks) &&
+    (!childNesting.buildBroker || parentNesting.buildBroker) &&
+    (!childSpec.fuse || parentSpec.fuse) &&
     childHostAuthorityFree childSpec &&
     networkAttenuated parentSpec.network childSpec.network &&
-    domainAllowed parentDomain childDomain
+    domainAllowed parentDomain childDomain &&
+    childSpec.attachments.all (attachmentDomainAllowed parentDomain)
 
 /-! ## Tree visibility and cascade teardown -/
 
@@ -297,7 +315,8 @@ theorem child_attenuated_depth_strict
       childSpec childNesting childDomain = true) :
     0 < parentNesting.maxDepth ∧ childNesting.maxDepth < parentNesting.maxDepth := by
   simp only [childAttenuated, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1.1.1.1.1.1.1.1.1, h.1.1.1.1.1.1.1.1.2⟩
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨hPos, hLt⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩ := h
+  exact ⟨hPos, hLt⟩
 
 /-- A valid chain of nested sandboxes where each step strictly decreases
 `maxDepth`. -/
@@ -320,7 +339,8 @@ theorem nesting_chain_bounded {root : NestingPolicy} {chain : List NestingPolicy
     omega
 
 /-- An admitted child carries zero direct host authority: no host attachments,
-no host-file secrets, no forwarded host sockets, and no published host ports. -/
+no host-file secrets, no host cache seeds, no forwarded host sockets, and no
+published host ports. -/
 theorem child_attenuated_host_authority_free
     {parentSpec childSpec : Spec.Spec} {parentNesting childNesting : NestingPolicy}
     {parentDomain childDomain : String} {activeChildren usedDisk : Nat}
@@ -329,20 +349,27 @@ theorem child_attenuated_host_authority_free
     childHostAuthorityFree childSpec = true ∧
       (∀ att ∈ childSpec.attachments, ∀ path, att.source ≠ .host path) ∧
       (∀ sec ∈ childSpec.secrets, ∀ path, sec.source ≠ .file path) ∧
+      (∀ cache ∈ childSpec.caches, cache.seed = none) ∧
       childSpec.sockets = [] ∧
       childSpec.network.publish = [] := by
   simp only [childAttenuated, Bool.and_eq_true] at h
-  have hfree := h.1.1.2
+  obtain ⟨⟨⟨⟨_, hfree⟩, _⟩, _⟩, _⟩ := h
   have hparts := hfree
   simp only [childHostAuthorityFree, Bool.and_eq_true, List.all_eq_true,
     List.isEmpty_iff] at hparts
-  refine ⟨hfree, ?_, ?_, hparts.1.2, hparts.2⟩
+  obtain ⟨⟨⟨⟨hatts, hsecs⟩, hcaches⟩, hsocks⟩, hpub⟩ := hparts
+  refine ⟨hfree, ?_, ?_, ?_, hsocks, hpub⟩
   · intro att hatt path hhost
-    have := hparts.1.1.1 att hatt
+    have := hatts att hatt
     simp [attachmentHostAuthorityFree, hhost] at this
   · intro sec hsec path hfile
-    have := hparts.1.1.2 sec hsec
+    have := hsecs sec hsec
     simp [secretHostAuthorityFree, hfile] at this
+  · intro cache hcache
+    have := hcaches cache hcache
+    cases hs : cache.seed with
+    | none => rfl
+    | some _ => simp [cacheHostAuthorityFree, hs] at this
 
 /-- Disclosure domains never escalate across nested child creation: a `"public"`
 parent can never spawn any `"private/*"` child, and `"private/<a>"` can never
@@ -362,6 +389,21 @@ theorem child_attenuated_domain_non_escalating
   · intro a b hne
     simp [childAttenuated, domainAllowed_private_distinct hne]
 
+/-- Every Terrane attachment on an admitted child lies within its parent's
+disclosure domain. -/
+theorem child_attenuated_terrane_attachments_domain
+    {parentSpec childSpec : Spec.Spec} {parentNesting childNesting : NestingPolicy}
+    {parentDomain childDomain : String} {activeChildren usedDisk : Nat}
+    (h : childAttenuated parentSpec parentNesting parentDomain activeChildren usedDisk
+      childSpec childNesting childDomain = true) :
+    ∀ att ∈ childSpec.attachments, ∀ ref domain subpath follow,
+      att.source = .terrane ref domain subpath follow →
+      domainAllowed parentDomain (String.ofList domain) = true := by
+  simp only [childAttenuated, Bool.and_eq_true, List.all_eq_true] at h
+  intro att hatt ref domain subpath follow hsrc
+  have := h.2 att hatt
+  simpa [attachmentDomainAllowed, hsrc] using this
+
 /-- An admitted nested child can never publish host ports. -/
 theorem child_attenuated_no_publish
     {parentSpec childSpec : Spec.Spec} {parentNesting childNesting : NestingPolicy}
@@ -369,7 +411,7 @@ theorem child_attenuated_no_publish
     (h : childAttenuated parentSpec parentNesting parentDomain activeChildren usedDisk
       childSpec childNesting childDomain = true) :
     childSpec.network.publish = [] :=
-  (child_attenuated_host_authority_free h).2.2.2.2
+  (child_attenuated_host_authority_free h).2.2.2.2.2
 
 /-- Child DNS access is monotonic: an admitted child can enable DNS only when
 its parent has DNS enabled. -/
@@ -381,12 +423,12 @@ theorem child_attenuated_dns_monotonic
     (childDns : childSpec.network.dns = true) :
     parentSpec.network.dns = true := by
   simp only [childAttenuated, networkAttenuated, Bool.and_eq_true, Bool.or_eq_true] at h
-  rcases h.1.2.1.1 with hnot | hpar
+  obtain ⟨⟨⟨_, ⟨⟨hnot | hpar, _⟩, _⟩⟩, _⟩, _⟩ := h
   · simp [childDns] at hnot
   · exact hpar
 
-/-- Resource ceilings are monotonic and stay within the parent's nesting
-budgets. -/
+/-- Resource ceilings, fan-out, sub-pool budgets, `buildBroker`, and `fuse` are
+all monotonic across nested child creation. -/
 theorem child_attenuated_limits_monotonic
     {parentSpec childSpec : Spec.Spec} {parentNesting childNesting : NestingPolicy}
     {parentDomain childDomain : String} {activeChildren usedDisk : Nat}
@@ -395,10 +437,22 @@ theorem child_attenuated_limits_monotonic
     childSpec.limits.memory ≤ parentSpec.limits.memory ∧
       childSpec.limits.cpu ≤ parentSpec.limits.cpu ∧
       childSpec.limits.tasks ≤ parentSpec.limits.tasks ∧
-      usedDisk + childSpec.limits.disk ≤ parentNesting.diskPool ∧
-      activeChildren < parentNesting.maxChildren := by
-  simp only [childAttenuated, Bool.and_eq_true, decide_eq_true_eq] at h
-  exact ⟨h.1.1.1.1.1.2, h.1.1.1.1.2, h.1.1.1.2, h.1.1.1.1.1.1.2, h.1.1.1.1.1.1.1.2⟩
+      usedDisk + childSpec.limits.disk + childNesting.diskPool ≤ parentNesting.diskPool ∧
+      activeChildren < parentNesting.maxChildren ∧
+      childNesting.maxChildren ≤ parentNesting.maxChildren ∧
+      (childNesting.buildBroker = true → parentNesting.buildBroker = true) ∧
+      (childSpec.fuse = true → parentSpec.fuse = true) := by
+  simp only [childAttenuated, Bool.and_eq_true, Bool.or_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, hAct⟩, hMaxC⟩, hDisk⟩, hMem⟩, hCpu⟩, hTasks⟩, hBroker⟩, hFuse⟩, _⟩, _⟩, _⟩, _⟩ := h
+  refine ⟨hMem, hCpu, hTasks, hDisk, hAct, hMaxC, ?_, ?_⟩
+  · intro hb
+    rcases hBroker with hnot | hp
+    · simp [hb] at hnot
+    · exact hp
+  · intro hf
+    rcases hFuse with hnot | hp
+    · simp [hf] at hnot
+    · exact hp
 
 /-- Global `daemon.sock` remains strictly host-only: any process inside a
 sandbox (`uid ≥ sandboxUids`) is still refused on every `dispatch` and `share`

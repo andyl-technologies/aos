@@ -813,10 +813,60 @@ impl HostCacheDaemon {
         keys: Vec<Digest>,
         peer_uid: Option<u32>,
     ) -> Result<u64, CacheDaemonError> {
+        self.renew_lease_for_uid(lease_id, keys, None, false, peer_uid)
+            .await
+            .map(|(key_count, _)| key_count)
+    }
+
+    /// Renews an existing live lease's expiry and/or updates its pinned key set
+    /// without peer UID filtering, returning `(key_count, expiry)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::InvalidArgument`] if limits are violated,
+    /// `ttl_secs` is `Some(0)`, or a key is pending deletion,
+    /// [`CacheDaemonError::LeaseRequired`] if no live lease has `lease_id`, or
+    /// [`CacheDaemonError`] if durable persistence fails.
+    pub async fn renew_lease(
+        &self,
+        lease_id: u64,
+        keys: Vec<Digest>,
+        ttl_secs: Option<u64>,
+        replace_keys: bool,
+    ) -> Result<(u64, u64), CacheDaemonError> {
+        self.renew_lease_for_uid(lease_id, keys, ttl_secs, replace_keys, None)
+            .await
+    }
+
+    /// Renews an existing live lease owned by `peer_uid` (or root UID `0`),
+    /// optionally refreshing `expiry` (clamped to [`MAX_LEASE_TTL_SECS`]) and
+    /// either replacing (`replace_keys = true`) or appending (`replace_keys = false`)
+    /// its pinned key set, returning `(key_count, expiry)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CacheDaemonError::InvalidArgument`] if limits are violated,
+    /// `ttl_secs` is `Some(0)`, or a key is pending deletion,
+    /// [`CacheDaemonError::LeaseRequired`] if no live lease with `lease_id` is
+    /// authorized for `peer_uid`, or [`CacheDaemonError`] if durable
+    /// persistence fails.
+    pub async fn renew_lease_for_uid(
+        &self,
+        lease_id: u64,
+        keys: Vec<Digest>,
+        ttl_secs: Option<u64>,
+        replace_keys: bool,
+        peer_uid: Option<u32>,
+    ) -> Result<(u64, u64), CacheDaemonError> {
+        if ttl_secs == Some(0) {
+            return Err(CacheDaemonError::InvalidArgument {
+                detail: format!("lease ttl_secs must be in 1..={MAX_LEASE_TTL_SECS}"),
+            });
+        }
         if keys.len() > MAX_LEASE_KEYS {
             return Err(CacheDaemonError::InvalidArgument {
                 detail: format!(
-                    "extend lease key count {} exceeds per-RPC maximum {MAX_LEASE_KEYS}",
+                    "renew lease key count {} exceeds per-RPC maximum {MAX_LEASE_KEYS}",
                     keys.len()
                 ),
             });
@@ -825,7 +875,7 @@ impl HostCacheDaemon {
         let _persist_guard = self.lease_persist_lock.lock().await;
         let now = self.clock.now_secs();
 
-        let (prev_keys, new_len, snapshot, access_advanced) = {
+        let (prev_keys, prev_expiry, new_len, new_expiry, snapshot, access_advanced) = {
             let mut st = self.lock_state()?;
             if !st.lease_authorized_for_uid(lease_id, peer_uid) {
                 return Err(CacheDaemonError::LeaseRequired);
@@ -848,18 +898,29 @@ impl HostCacheDaemon {
             };
 
             let prev_keys = st.leases[pos].keys.clone();
-            let mut merged: BTreeSet<Digest> = prev_keys.iter().copied().collect();
+            let prev_expiry = st.leases[pos].expiry;
+
+            let mut next_set: BTreeSet<Digest> = if replace_keys {
+                BTreeSet::new()
+            } else {
+                prev_keys.iter().copied().collect()
+            };
             for key in &keys {
-                merged.insert(*key);
+                next_set.insert(*key);
             }
-            if merged.len() > MAX_LEASE_TOTAL_KEYS {
+            if next_set.len() > MAX_LEASE_TOTAL_KEYS {
                 return Err(CacheDaemonError::InvalidArgument {
                     detail: format!(
                         "total lease key count {} exceeds maximum {MAX_LEASE_TOTAL_KEYS}",
-                        merged.len()
+                        next_set.len()
                     ),
                 });
             }
+
+            let new_expiry = match ttl_secs {
+                Some(ttl) => now.saturating_add(ttl.min(MAX_LEASE_TTL_SECS)),
+                None => prev_expiry,
+            };
 
             let mut access_advanced = false;
             for key in &keys {
@@ -868,16 +929,19 @@ impl HostCacheDaemon {
                 }
             }
 
-            let merged_vec: Vec<Digest> = merged.into_iter().collect();
-            let new_len = merged_vec.len() as u64;
+            let next_vec: Vec<Digest> = next_set.into_iter().collect();
+            let new_len = next_vec.len() as u64;
             let prev_lease = st.leases[pos].clone();
             st.unindex_lease(&prev_lease);
-            st.leases[pos].keys = merged_vec;
+            st.leases[pos].keys = next_vec;
+            st.leases[pos].expiry = new_expiry;
             let updated_lease = st.leases[pos].clone();
             st.index_lease(&updated_lease);
             (
                 prev_keys,
+                prev_expiry,
                 new_len,
+                new_expiry,
                 st.leases_with_owners_snapshot(),
                 access_advanced,
             )
@@ -890,6 +954,7 @@ impl HostCacheDaemon {
                 let failed_lease = st.leases[pos].clone();
                 st.unindex_lease(&failed_lease);
                 st.leases[pos].keys = prev_keys;
+                st.leases[pos].expiry = prev_expiry;
                 let restored_lease = st.leases[pos].clone();
                 st.index_lease(&restored_lease);
             }
@@ -898,7 +963,7 @@ impl HostCacheDaemon {
         if access_advanced {
             self.flush_access_log_async().await;
         }
-        Ok(new_len)
+        Ok((new_len, new_expiry))
     }
 
     /// Releases a live lease into its grace period, serializing persistence to
@@ -2718,5 +2783,134 @@ mod tests {
             assert!(st.lease_pin_counts.is_empty());
             assert!(st.lease_key_expiries.is_empty());
         }
+    }
+
+    #[tokio::test]
+    async fn lease_renewal_updates_expiry_prunes_keys_and_enforces_uid() {
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+        let (sealer_client, _sealer_thread) = start_test_sealer(dir.path());
+        let upstream = Arc::new(MapUpstream::new());
+        let clock = Arc::new(ManualHostClock::new(10));
+
+        let payload_a = b"old-pinned-generation-payload-alpha";
+        let chunk_a = upstream.insert(Kind::Chunk, payload_a);
+        let fid_a = file_id(payload_a);
+
+        let payload_b = b"new-pinned-generation-payload-bravo";
+        let chunk_b = upstream.insert(Kind::Chunk, payload_b);
+        let fid_b = file_id(payload_b);
+
+        let daemon = HostCacheDaemon::open(
+            HostCacheConfig::new(dir.path().to_path_buf(), 1024 * 1024, 15),
+            sealer_client,
+            Arc::clone(&upstream) as Arc<dyn UpstreamFetcher>,
+            Arc::clone(&clock) as Arc<dyn HostClock>,
+        )
+        .unwrap_or_else(|e| panic!("open daemon: {e}"));
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+        daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_a), fid_a)
+            .await
+            .unwrap_or_else(|e| panic!("seal a: {e}"));
+        daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_b), fid_b)
+            .await
+            .unwrap_or_else(|e| panic!("seal b: {e}"));
+
+        // Acquire initial lease at t=10 for 60s (expiry = 70) owned by UID 1000.
+        let (lease_id, initial_expiry) = daemon
+            .acquire_lease_for_uid(vec![chunk_a, fid_a], 60, Some(1000))
+            .await
+            .unwrap_or_else(|e| panic!("acquire: {e}"));
+        assert_eq!(initial_expiry, 70);
+
+        // Unauthorized UID 1001 cannot renew or replace keys.
+        assert!(matches!(
+            daemon
+                .renew_lease_for_uid(lease_id, vec![chunk_b], Some(120), true, Some(1001))
+                .await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
+
+        // Zero TTL is rejected fail-closed.
+        assert!(matches!(
+            daemon
+                .renew_lease_for_uid(lease_id, Vec::new(), Some(0), false, Some(1000))
+                .await,
+            Err(CacheDaemonError::InvalidArgument { .. })
+        ));
+
+        // Advance to t=50 and renew TTL with an excessive value: clamped to MAX_LEASE_TTL_SECS.
+        clock.advance(40);
+        let (count, clamped_expiry) = daemon
+            .renew_lease_for_uid(
+                lease_id,
+                Vec::new(),
+                Some(MAX_LEASE_TTL_SECS.saturating_mul(10)),
+                false,
+                Some(1000),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("renew ttl: {e}"));
+        assert_eq!(count, 2);
+        assert_eq!(clamped_expiry, 50 + MAX_LEASE_TTL_SECS);
+
+        // Advance past original expiry (t=80 > 70): lease is still live and pins chunk_a.
+        clock.advance(30);
+        let got_a = daemon
+            .read_range_for_uid(lease_id, ContentRef::Inline(chunk_a), 0, 3, Some(1000))
+            .await
+            .unwrap_or_else(|e| panic!("read chunk_a past old expiry: {e}"));
+        assert_eq!(got_a, b"old");
+
+        // Replace keys with [chunk_b, fid_b] and shorten/reset TTL to 120s (expiry = 200)
+        // as root UID 0 (matching host daemon renewing a delegated lease).
+        let (replaced_count, replaced_expiry) = daemon
+            .renew_lease_for_uid(lease_id, vec![chunk_b, fid_b], Some(120), true, Some(0))
+            .await
+            .unwrap_or_else(|e| panic!("replace keys: {e}"));
+        assert_eq!(replaced_count, 2);
+        assert_eq!(replaced_expiry, 200);
+
+        // Old keys are pruned and unpinned immediately; new keys are pinned and readable.
+        {
+            let st = daemon
+                .lock_state()
+                .unwrap_or_else(|e| panic!("lock state: {e}"));
+            assert!(!st.is_lease_pinned(80, &chunk_a));
+            assert!(!st.is_lease_pinned(80, &fid_a));
+            assert!(st.is_lease_pinned(80, &chunk_b));
+            assert!(st.is_lease_pinned(80, &fid_b));
+        }
+        assert!(matches!(
+            daemon
+                .read_range_for_uid(lease_id, ContentRef::Inline(chunk_a), 0, 3, Some(1000))
+                .await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
+        assert!(matches!(
+            daemon
+                .open_sealed_or_assemble_for_uid(1, lease_id, fid_a, None, Some(1000))
+                .await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
+        let got_b = daemon
+            .read_range_for_uid(lease_id, ContentRef::Inline(chunk_b), 0, 3, Some(1000))
+            .await
+            .unwrap_or_else(|e| panic!("read chunk_b after replace: {e}"));
+        assert_eq!(got_b, b"new");
+
+        // Once expired (t=200), renewal fails closed with LeaseRequired.
+        clock.advance(120);
+        assert!(matches!(
+            daemon
+                .renew_lease_for_uid(lease_id, vec![chunk_b], Some(60), false, Some(1000))
+                .await,
+            Err(CacheDaemonError::LeaseRequired)
+        ));
     }
 }

@@ -5,12 +5,15 @@
 
 use std::fs;
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use aos_sandbox_core::authz::Response;
 use aos_sandbox_core::helpers::HelperCall;
-use aos_sandbox_core::layout::{Item, sandbox_dir};
+use aos_sandbox_core::layout::{Item, host_lock, sandbox_dir};
 use aos_sandbox_core::lifecycle::Op;
+use aos_sandbox_core::nesting::{
+    domain_allowed, effective_disclosure_domain, is_strict_ancestor, join_disclosure_domains,
+};
 use aos_sandbox_core::report::AuditRecord;
 use aos_sandbox_core::spec::{AttachSource, Attachment, valid_terrane_domain, valid_terrane_ref};
 use aos_sandbox_core::wire::WireResult;
@@ -18,10 +21,14 @@ use serde_json::{Value, json};
 
 use crate::ipc::write_json_frame;
 use crate::snapshot_terrane::{publish_snapshot_to_terrane, restore_snapshot_from_terrane};
-use crate::state::{LoadedSandbox, list_named_entries, list_sandboxes, write_spec};
+use crate::state::{LoadedSandbox, list_named_entries, list_sandboxes, write_meta, write_spec};
+use crate::sys::FileLock;
 
-use super::context::{LockMode, RequestCtx, owner_refusals, references_valid};
+use super::context::{CallerOrigin, LockMode, RequestCtx, owner_refusals, references_valid};
 use super::helpers::{run_bind_sync_helper, run_helper, run_store_sync_helper};
+use super::nesting::{
+    check_nesting_attenuation, parent_map, send_nesting_refusals, sticky_taint_for_domain,
+};
 
 /// Shared helper for exclusive, single-helper rootfs/tree operations.
 #[allow(clippy::too_many_arguments)]
@@ -151,6 +158,36 @@ pub(crate) async fn handle_snapshot_publish(
                 "version": 1,
                 "result": "invalid",
                 "problems": [{"problem": "attachmentTerrane", "subject": dest_ref}],
+            }),
+        );
+        return Ok(());
+    }
+
+    let sbx_domain = match effective_disclosure_domain(
+        &auth.sbx.spec,
+        auth.sbx.meta.disclosure_taint.as_deref(),
+    ) {
+        Ok(dom) => dom,
+        Err(_) => {
+            ctx.send_simple_audited(
+                stream,
+                "snapshot-publish",
+                Some(id),
+                WireResult::Decided(Response::Denied),
+            );
+            return Ok(());
+        }
+    };
+
+    // Disclosure non-downgrade: a sandbox tainted with `private/X` may only
+    // publish into `private/X`, never into `public` or a distinct `private/Y`.
+    if !domain_allowed(domain, &sbx_domain) {
+        let _ = write_json_frame(
+            stream,
+            &json!({
+                "version": 1,
+                "result": "refused",
+                "refusals": [{"refusal": "domain-escalation", "subject": domain}],
             }),
         );
         return Ok(());
@@ -322,6 +359,26 @@ async fn handle_restore_from_terrane(
         return Ok(());
     }
 
+    let joined_domain = match effective_disclosure_domain(
+        &auth.sbx.spec,
+        auth.sbx.meta.disclosure_taint.as_deref(),
+    )
+    .and_then(|cur| join_disclosure_domains(&cur, domain))
+    {
+        Ok(dom) => dom,
+        Err(_) => {
+            let _ = write_json_frame(
+                stream,
+                &json!({
+                    "version": 1,
+                    "result": "refused",
+                    "refusals": [{"refusal": "domain-escalation", "subject": domain}],
+                }),
+            );
+            return Ok(());
+        }
+    };
+
     let allowed = ctx.policy.terrane.enabled
         && !ctx.policy.terrane.store.is_empty()
         && (ctx.policy.terrane.domains.is_empty()
@@ -403,6 +460,12 @@ async fn handle_restore_from_terrane(
         )?;
 
         auth.sbx.spec.roots = manifest.roots.clone();
+        if let Some(taint) = sticky_taint_for_domain(&joined_domain)
+            && auth.sbx.meta.disclosure_taint.as_deref() != Some(taint.as_str())
+        {
+            auth.sbx.meta.disclosure_taint = Some(taint);
+            write_meta(&auth.sbx.meta).map_err(|e| format!("write restored meta: {e}"))?;
+        }
         write_spec(id, &auth.sbx.spec).map_err(|e| format!("write restored spec: {e}"))?;
         Ok(())
     })();
@@ -488,6 +551,14 @@ pub(crate) async fn handle_roots(
     remove: Vec<String>,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
+    let _host_lock = if matches!(ctx.origin, CallerOrigin::Sandbox { .. }) {
+        Some(
+            FileLock::lock_exclusive(Path::new(&host_lock()))
+                .map_err(|e| format!("lock host: {e}"))?,
+        )
+    } else {
+        None
+    };
     let Some(mut auth) = ctx
         .lock_and_authorize(id, "roots", Op::Update, LockMode::Exclusive, true, stream)
         .await?
@@ -506,6 +577,34 @@ pub(crate) async fn handle_roots(
     if !problems.is_empty() {
         ctx.audit_problems(stream, "roots", Some(id), &problems);
         return Ok(());
+    }
+
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        let all = list_sandboxes().unwrap_or_default();
+        let parents = parent_map(&all);
+        if !is_strict_ancestor(&parents, parent_id, id) {
+            ctx.send_simple_audited(
+                stream,
+                "roots",
+                Some(id),
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        let direct_parent = auth.sbx.spec.nesting.parent.unwrap_or(parent_id);
+        let nesting_refusals = check_nesting_attenuation(
+            &all,
+            parent_id,
+            direct_parent,
+            Some(id),
+            &auth.sbx.spec,
+            auth.sbx.meta.disclosure_taint.as_deref(),
+            None,
+        );
+        if !nesting_refusals.is_empty() {
+            send_nesting_refusals(ctx, stream, "roots", Some(id), &nesting_refusals);
+            return Ok(());
+        }
     }
 
     if !ctx.audit_ok_or_unavailable(stream, "roots", Some(id), None, None) {
@@ -539,6 +638,14 @@ pub(crate) async fn handle_attach(
         .get("refresh")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let _host_lock = if !refresh && matches!(ctx.origin, CallerOrigin::Sandbox { .. }) {
+        Some(
+            FileLock::lock_exclusive(Path::new(&host_lock()))
+                .map_err(|e| format!("lock host: {e}"))?,
+        )
+    } else {
+        None
+    };
     let Some(mut auth) = ctx
         .lock_and_authorize(id, "attach", Op::Attach, LockMode::Exclusive, true, stream)
         .await?
@@ -609,6 +716,17 @@ pub(crate) async fn handle_attach(
         return Ok(());
     }
 
+    let effective_domain = match effective_disclosure_domain(
+        &auth.sbx.spec,
+        auth.sbx.meta.disclosure_taint.as_deref(),
+    ) {
+        Ok(dom) => dom,
+        Err(_) => {
+            ctx.send_simple_audited(stream, "attach", Some(id), WireResult::Invalid);
+            return Ok(());
+        }
+    };
+
     let refusals = owner_refusals(
         ctx.policy,
         &ctx.authz_pol,
@@ -621,6 +739,33 @@ pub(crate) async fn handle_attach(
     }
 
     let all = list_sandboxes().unwrap_or_default();
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        let parents = parent_map(&all);
+        if !is_strict_ancestor(&parents, parent_id, id) {
+            ctx.send_simple_audited(
+                stream,
+                "attach",
+                Some(id),
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        let direct_parent = auth.sbx.spec.nesting.parent.unwrap_or(parent_id);
+        let nesting_refusals = check_nesting_attenuation(
+            &all,
+            parent_id,
+            direct_parent,
+            Some(id),
+            &auth.sbx.spec,
+            auth.sbx.meta.disclosure_taint.as_deref(),
+            None,
+        );
+        if !nesting_refusals.is_empty() {
+            send_nesting_refusals(ctx, stream, "attach", Some(id), &nesting_refusals);
+            return Ok(());
+        }
+    }
+
     if !references_valid(&all, auth.sbx.meta.owner, &auth.sbx.spec) {
         ctx.send_simple_audited(
             stream,
@@ -633,6 +778,13 @@ pub(crate) async fn handle_attach(
 
     if !ctx.audit_ok_or_unavailable(stream, "attach", Some(id), None, None) {
         return Ok(());
+    }
+
+    if let Some(taint) = sticky_taint_for_domain(&effective_domain)
+        && auth.sbx.meta.disclosure_taint.as_deref() != Some(taint.as_str())
+    {
+        auth.sbx.meta.disclosure_taint = Some(taint);
+        write_meta(&auth.sbx.meta).map_err(|e| format!("write meta: {e}"))?;
     }
 
     write_spec(id, &auth.sbx.spec).map_err(|e| format!("write spec: {e}"))?;

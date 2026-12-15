@@ -25,7 +25,7 @@ use serde_json::Value;
 
 use crate::sys::atomic_write_file;
 
-/// Immutable creation metadata persisted in `meta.json`.
+/// Creation and sticky disclosure metadata persisted in `meta.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Meta {
     /// Numeric sandbox identifier.
@@ -36,6 +36,11 @@ pub struct Meta {
     pub slot: u64,
     /// Creation timestamp (seconds since UNIX epoch).
     pub created: u64,
+    /// Sticky private disclosure domain (`"private/<name>"`) recorded whenever
+    /// this sandbox was seeded, restored, attached, or forked from a private
+    /// Terrane domain, preventing subsequent disclosure downgrade.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disclosure_taint: Option<String>,
 }
 
 /// Complete on-disk record loaded for one existing sandbox directory.
