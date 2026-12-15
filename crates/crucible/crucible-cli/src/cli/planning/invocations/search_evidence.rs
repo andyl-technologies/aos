@@ -56,6 +56,7 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
 
     Ok(SearchDriverPlan {
         campaign_deployment: None,
+        local_developer_mode: args.local,
         scenario,
         strategy_arg: args.strategy,
         engine_strategy,

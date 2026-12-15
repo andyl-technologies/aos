@@ -51,6 +51,7 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
 
     Ok(FuzzDriverPlan {
         campaign_deployment: None,
+        local_developer_mode: args.local,
         family,
         runs: args.runs,
         coverage: args.coverage,

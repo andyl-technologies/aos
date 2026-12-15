@@ -11,7 +11,8 @@ use crate::cli_triage_debug::{
     run_remote_guest_channel, run_remote_guest_fork,
 };
 use crate::cli_verify_serve::{
-    load_guarded_campaign_deployment, production_session_lifecycle_config, serve_shutdown_signal,
+    CliQemuHostAuthority, production_session_lifecycle_config, resolve_cli_qemu_host_authority,
+    serve_shutdown_signal,
 };
 
 pub(super) struct LocalDebugTarget {
@@ -183,8 +184,13 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     }
 
     let debug_authorization = local_debug_authorization_policy(plan.read_only);
-    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &plan.guest_assets)?;
+    let authority = resolve_cli_qemu_host_authority(
+        plan.campaign_deployment.as_deref(),
+        plan.local_developer_mode,
+        &plan.artifact_dir,
+    )?;
+    let mut lifecycle =
+        qemu_lifecycle_config_for_authority(backend, &authority, &plan.guest_assets)?;
     lifecycle = production_session_lifecycle_config(lifecycle, &debug_authorization);
     if let Some(stride) = plan.checkpoint_stride {
         lifecycle = lifecycle.with_checkpoint_stride(stride);
@@ -200,8 +206,7 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     } else {
         None
     };
-    let host = deployment.host;
-    let resources = deployment.resources;
+    let resources = authority.resources();
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -221,7 +226,7 @@ pub(super) fn run_ephemeral_local_qemu_debug(
             debug_authorization,
             lifecycle,
             formal_oracles,
-            host,
+            authority,
             resources,
         },
         shutdown_signal,
@@ -239,7 +244,7 @@ struct EphemeralLocalDebugRequest<'a> {
         Arc<ResolvedFormalOracles>,
         Arc<crucible_session::SessionFormalTraceSink>,
     )>,
-    host: crucible_daemon::LinuxQemuAttemptHostConfig,
+    authority: CliQemuHostAuthority,
     resources: crucible_campaign::AttemptResourceLimits,
 }
 
@@ -270,7 +275,7 @@ where
         debug_authorization,
         lifecycle,
         formal_oracles,
-        host,
+        authority,
         resources,
     } = request;
     // The ephemeral loopback server must admit session control (`control-attach`,
@@ -303,18 +308,13 @@ where
                     },
                 )?;
             let session_config = lifecycle.clone().with_run_state_root(isolated.path());
-            let loop_instance = crucible_daemon::build_guarded_interactive_qemu_session(
-                scenario,
-                source,
-                session_config,
-                host.clone(),
-                resources,
-            )
-            .map_err(
-                |error| crucible_control_api::LifecycleApiError::LoopFactory {
-                    message: format!("build local debug QEMU session: {error}"),
-                },
-            )?;
+            let loop_instance = authority
+                .build_interactive_qemu_session(scenario, source, session_config, resources)
+                .map_err(
+                    |error| crucible_control_api::LifecycleApiError::LoopFactory {
+                        message: format!("build local debug QEMU session: {error}"),
+                    },
+                )?;
             Ok((loop_instance, SessionLifetimeRetention::new(isolated)))
         },
     )
@@ -374,6 +374,11 @@ where
         requested_backend: Backend::Qemu,
         resolved_backend: None,
         reason: BackendSelectionReason::RemoteDaemon,
+        custody_tier: if plan.local_developer_mode {
+            crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+        } else {
+            crucible_daemon::QemuProcessIsolationTier::ProductionGuarded
+        },
         daemon: Some(daemon_url.clone()),
         daemon_security: None,
         remote_uses_control_api: true,

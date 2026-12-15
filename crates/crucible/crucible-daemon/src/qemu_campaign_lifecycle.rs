@@ -101,7 +101,8 @@ pub use genesis::{
 mod interactive_session;
 pub use interactive_session::{
     InteractiveQemuSessionError, build_guarded_interactive_qemu_session,
-    build_guarded_resumed_qemu_session,
+    build_guarded_resumed_qemu_session, build_local_developer_interactive_qemu_session,
+    build_local_developer_resumed_qemu_session,
 };
 
 mod owner;
@@ -232,7 +233,8 @@ pub use campaign_run::{
     GuardedDefaultCampaignResumeProof, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError,
     GuardedDefaultCampaignRunRequest, GuardedDefaultCampaignSavepoint,
     GuardedDefaultCampaignSupervisorError, GuardedDefaultCampaignWatchFrame,
-    run_guarded_default_campaign, validate_remote_resume_replay_closure,
+    run_guarded_default_campaign, run_local_developer_default_campaign,
+    validate_remote_resume_replay_closure,
 };
 
 #[cfg(test)]

@@ -45,6 +45,8 @@ pub(crate) struct LiveQemuArtifactEvidence {
 pub(crate) struct LiveQemuArtifactRecipe<'a> {
     /// Closed producer name that selects replay semantics.
     pub(crate) producer: &'a str,
+    /// Host process-isolation custody tier used when capturing this artifact.
+    pub(crate) custody_tier: crucible_daemon::QemuProcessIsolationTier,
     /// Terminal predicate used by the producer.
     pub(crate) terminal_condition: RunTerminalCondition,
     /// Optional virtual-time ceiling used by the producer.
@@ -149,6 +151,7 @@ pub(crate) fn live_qemu_artifact_evidence_from_run(
     };
     let contract = LiveQemuReplayContract {
         producer: recipe.producer.to_string(),
+        custody_tier: recipe.custody_tier,
         execution_owner: report.execution_owner,
         execution_mode: recipe.execution_mode,
         initial_configuration: format_content_hash_ref(initial.id()),
@@ -692,6 +695,7 @@ pub(crate) fn run_reproduction_artifact_bytes(
         let live_evidence = live_qemu_artifact_evidence_from_run(
             LiveQemuArtifactRecipe {
                 producer,
+                custody_tier: run_plan.custody_tier(),
                 terminal_condition: run_plan.terminal_condition,
                 max_virtual_time_ticks: run_plan.max_virtual_time_ticks,
                 max_quanta: run_plan.max_quanta,
@@ -747,6 +751,7 @@ pub(crate) fn live_finding_reproduction_artifact_bytes(
     let live = live_qemu_artifact_evidence_from_run(
         LiveQemuArtifactRecipe {
             producer,
+            custody_tier: run_plan.custody_tier(),
             terminal_condition: run_plan.terminal_condition,
             max_virtual_time_ticks: run_plan.max_virtual_time_ticks,
             max_quanta: run_plan.max_quanta,

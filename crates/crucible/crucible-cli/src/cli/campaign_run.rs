@@ -8,9 +8,6 @@ use super::*;
 
 use std::sync::Arc;
 
-use super::packaged_executor::{
-    load_campaign_run_deployment, resolve_guarded_campaign_deployment_path,
-};
 use crucible_campaign::{
     AttemptResourceLimits, CampaignState, ObservationCondition, ObservationStopSatisfaction,
     StopCondition, StopOutcome,
@@ -22,7 +19,7 @@ use crucible_daemon::campaign_store_composition::{DirectoryBlobBackend, Immutabl
 use crucible_daemon::qemu_campaign_lifecycle::{
     GuardedCampaignReplayClosure, GuardedDefaultCampaignObservationSource,
     GuardedDefaultCampaignRun, GuardedDefaultCampaignRunRequest, GuardedDefaultCampaignSavepoint,
-    GuardedDefaultCampaignWatchFrame, run_guarded_default_campaign,
+    GuardedDefaultCampaignWatchFrame,
 };
 
 #[path = "campaign_run/checkpoint_store.rs"]
@@ -73,10 +70,16 @@ pub(super) fn run_local_qemu_campaign_workflow(
     ergonomics_plan: Option<&DeterminismErgonomicsPlan>,
     run_plan: &RunInvocationPlan,
 ) -> Result<BackendCommandOutcome, CliError> {
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &run_plan.guest_assets)?
-        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
-            run_plan.scenario.scenario_form(),
-        ));
+    let authority = resolve_cli_qemu_host_authority(
+        run_plan.campaign_deployment.as_deref(),
+        run_plan.local_developer_mode,
+        &run_plan.artifact_dir,
+    )?;
+    let mut lifecycle =
+        qemu_lifecycle_config_for_authority(backend, &authority, &run_plan.guest_assets)?
+            .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
+                run_plan.scenario.scenario_form(),
+            ));
     if let Some(store_root) = &run_plan.save_store_root {
         let artifacts: Arc<dyn crucible_engine::DagStore> =
             Arc::new(crucible_engine::LocalDagStore::new(store_root));
@@ -112,14 +115,17 @@ pub(super) fn run_local_qemu_interactive_workflow(
         ));
     }
 
-    let deployment_path =
-        resolve_guarded_campaign_deployment_path(run_plan.campaign_deployment.as_deref())?;
-    let deployment = load_campaign_run_deployment(&deployment_path)?;
-    let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &run_plan.guest_assets)?
-        .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
-            run_plan.scenario.scenario_form(),
-        ));
+    let authority = resolve_cli_qemu_host_authority(
+        run_plan.campaign_deployment.as_deref(),
+        run_plan.local_developer_mode,
+        &run_plan.artifact_dir,
+    )?;
+    let resources = guarded_run_resources(authority.resources(), run_plan.max_quanta)?;
+    let mut lifecycle =
+        qemu_lifecycle_config_for_authority(backend, &authority, &run_plan.guest_assets)?
+            .with_run_ceiling_ticks(scenario_run_ceiling_ticks(
+                run_plan.scenario.scenario_form(),
+            ));
     if let Some(store_root) = &run_plan.save_store_root {
         let artifacts: Arc<dyn crucible_engine::DagStore> =
             Arc::new(crucible_engine::LocalDagStore::new(store_root));
@@ -138,7 +144,6 @@ pub(super) fn run_local_qemu_interactive_workflow(
     } else {
         None
     };
-    let host = deployment.host;
     let mut control_plane = LifecycleControlPlane::new_with_fallible_source_factory(
         "crucible-cli-interactive-qemu",
         Vec::new(),
@@ -149,18 +154,13 @@ pub(super) fn run_local_qemu_interactive_workflow(
                         "guarded interactive QEMU sessions require an inline scenario form",
                     ),
                 })?;
-            crucible_daemon::build_guarded_interactive_qemu_session(
-                scenario,
-                source,
-                lifecycle.clone(),
-                host.clone(),
-                resources,
-            )
-            .map_err(
-                |error| crucible_control_api::LifecycleApiError::LoopFactory {
-                    message: error.to_string(),
-                },
-            )
+            authority
+                .build_interactive_qemu_session(scenario, source, lifecycle.clone(), resources)
+                .map_err(
+                    |error| crucible_control_api::LifecycleApiError::LoopFactory {
+                        message: error.to_string(),
+                    },
+                )
         },
     )
     .with_terminal_session_retention(true);
@@ -181,6 +181,7 @@ pub(super) fn run_local_qemu_interactive_workflow(
     append_qemu_control_plane_execution_proof(
         &mut outcome,
         backend,
+        backend_plan.custody_tier,
         "interactive-session-default-path",
     );
     Ok(outcome)

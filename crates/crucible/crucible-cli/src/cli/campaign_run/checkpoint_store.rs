@@ -203,6 +203,7 @@ mod tests {
             marker: None,
             out: Some(PathBuf::from("/tmp/example/boot.crucible-savepoint")),
             checkpoint_store: Some(PathBuf::from("/tmp/custom-checkpoints")),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         };
         let plan = plan_save_invocation(
@@ -303,6 +304,8 @@ mod tests {
         };
         let mut resume_plan = ResumeInvocationPlan {
             campaign_deployment: None,
+            local_developer_mode: false,
+            artifact_dir: temp.path().join("artifacts"),
             savepoint: ResumeSavepointRef::CheckpointHash(saved_checkpoint.id),
             store_root: temp.path().join("dag-store"),
             checkpoint_store: Some(store_dir.clone()),

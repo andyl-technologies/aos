@@ -4,7 +4,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 pub(super) struct ChildProcessContractRaw {
-    pub(in crate::spawn) cgroup_procs: RawFd,
+    pub(in crate::spawn) cgroup_procs: Option<RawFd>,
     pub(in crate::spawn) cancellation_event: RawFd,
     pub(in crate::spawn) maximum_file_bytes: u64,
     pub(in crate::spawn) credentials: Option<QemuChildCredentials>,
@@ -89,20 +89,22 @@ pub(super) fn install_guarded_launch_image_pins(
 pub(super) fn install_attempt_process_contract(
     contract: ChildProcessContractRaw,
 ) -> io::Result<()> {
-    let attached = unsafe {
-        // SAFETY: `cgroup_procs` is a live descriptor supplied by the parent,
-        // and the static two-byte buffer remains valid for the syscall.
-        libc::write(
-            contract.cgroup_procs,
-            CGROUP_ATTACH_SELF.as_ptr().cast(),
-            CGROUP_ATTACH_SELF.len(),
-        )
-    };
-    if attached < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if attached != 2 {
-        return Err(io::Error::from_raw_os_error(libc::EIO));
+    if let Some(cgroup_procs) = contract.cgroup_procs {
+        let attached = unsafe {
+            // SAFETY: `cgroup_procs` is a live descriptor supplied by the parent,
+            // and the static two-byte buffer remains valid for the syscall.
+            libc::write(
+                cgroup_procs,
+                CGROUP_ATTACH_SELF.as_ptr().cast(),
+                CGROUP_ATTACH_SELF.len(),
+            )
+        };
+        if attached < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if attached != 2 {
+            return Err(io::Error::from_raw_os_error(libc::EIO));
+        }
     }
 
     let mut cancellation = libc::pollfd {

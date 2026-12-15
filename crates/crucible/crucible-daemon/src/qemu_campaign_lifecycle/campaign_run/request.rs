@@ -25,13 +25,13 @@ impl GuardedDefaultCampaignObservationSource {
 }
 
 /// Immutable inputs and resource authority for one guarded default campaign.
-pub struct GuardedDefaultCampaignRunRequest {
+pub struct GuardedDefaultCampaignRunRequest<H = LinuxQemuAttemptHostConfig> {
     pub(super) scenario: ScenarioDefForm,
     pub(super) seed: Seed,
     pub(super) engine_build_id: String,
     pub(super) qemu_build_id: String,
     pub(super) lifecycle: ProductionVmLifecycleConfig,
-    pub(super) host: LinuxQemuAttemptHostConfig,
+    pub(super) host: H,
     pub(super) resources: AttemptResourceLimits,
     pub(super) cancellation: ExecutionCancellation,
     pub(super) initial_schedule: Schedule,
@@ -46,7 +46,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) supplemental_finding_oracle: Option<Arc<dyn GuardedCampaignFindingOracle>>,
 }
 
-impl GuardedDefaultCampaignRunRequest {
+impl GuardedDefaultCampaignRunRequest<LinuxQemuAttemptHostConfig> {
     /// Creates one request from explicit modeled identity and guarded host inputs.
     #[must_use]
     pub fn new(
@@ -56,6 +56,56 @@ impl GuardedDefaultCampaignRunRequest {
         qemu_build_id: impl Into<String>,
         lifecycle: ProductionVmLifecycleConfig,
         host: LinuxQemuAttemptHostConfig,
+        resources: AttemptResourceLimits,
+    ) -> Self {
+        Self::with_host_config(
+            scenario,
+            seed,
+            engine_build_id,
+            qemu_build_id,
+            lifecycle,
+            host,
+            resources,
+        )
+    }
+}
+
+impl GuardedDefaultCampaignRunRequest<crucible_qemu_host::LocalUnprivilegedAttemptHostConfig> {
+    /// Creates one explicit single-developer unprivileged local campaign request.
+    ///
+    /// This constructor can only be executed through
+    /// [`crate::qemu_campaign_lifecycle::run_local_developer_default_campaign`]
+    /// and can never satisfy [`crate::qemu_campaign_lifecycle::run_guarded_default_campaign`].
+    #[must_use]
+    pub fn new_local_developer_unprivileged(
+        scenario: ScenarioDefForm,
+        seed: Seed,
+        engine_build_id: impl Into<String>,
+        qemu_build_id: impl Into<String>,
+        lifecycle: ProductionVmLifecycleConfig,
+        host: crucible_qemu_host::LocalUnprivilegedAttemptHostConfig,
+        resources: AttemptResourceLimits,
+    ) -> Self {
+        Self::with_host_config(
+            scenario,
+            seed,
+            engine_build_id,
+            qemu_build_id,
+            lifecycle,
+            host,
+            resources,
+        )
+    }
+}
+
+impl<H> GuardedDefaultCampaignRunRequest<H> {
+    fn with_host_config(
+        scenario: ScenarioDefForm,
+        seed: Seed,
+        engine_build_id: impl Into<String>,
+        qemu_build_id: impl Into<String>,
+        lifecycle: ProductionVmLifecycleConfig,
+        host: H,
         resources: AttemptResourceLimits,
     ) -> Self {
         Self {

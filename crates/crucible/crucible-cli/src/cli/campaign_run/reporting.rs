@@ -40,7 +40,12 @@ pub(super) fn campaign_run_outcome(
         run_plan,
         &report,
     )?;
-    append_qemu_control_plane_execution_proof(&mut outcome, backend, "run-campaign-default-path");
+    append_qemu_control_plane_execution_proof(
+        &mut outcome,
+        backend,
+        backend_plan.custody_tier,
+        "run-campaign-default-path",
+    );
     outcome.stdout.push(format!(
         "campaign-run\tcampaign={}\tsnapshot={}\tobservation={}\tconfiguration={}\tstop={}\tattempts={}\tdefaults={}",
         campaign.campaign().as_str(),

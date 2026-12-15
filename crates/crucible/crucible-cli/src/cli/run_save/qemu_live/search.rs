@@ -11,15 +11,16 @@ use crucible_daemon::qemu_campaign_lifecycle::{
     GuardedCampaignExplorationStrategy, GuardedCampaignFindingOracle,
     GuardedCampaignFindingOracleError, GuardedCampaignFindingOracleEvaluation,
     GuardedCampaignFindingOracleSource, GuardedCampaignTimeoutEvidence,
-    GuardedDefaultCampaignObservation, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunRequest,
-    run_guarded_default_campaign,
+    GuardedDefaultCampaignObservation, GuardedDefaultCampaignRun,
 };
 
+#[derive(Clone)]
 enum QemuSearchSupplementalOracleSource {
     Named(SearchScheduleNamedTruthsPlan),
     Retained(SearchRetainedEvidencePlan),
 }
 
+#[derive(Clone)]
 struct QemuSearchSupplementalOracle {
     scenario: crucible_engine::ScenarioDefForm,
     source: QemuSearchSupplementalOracleSource,
@@ -148,6 +149,7 @@ fn search_finding_reproduction_artifact_bytes(
         LiveQemuArtifactEvidence {
             contract: LiveQemuReplayContract {
                 producer: String::from("campaign-search"),
+                custody_tier: backend_plan.custody_tier,
                 execution_owner: RunExecutionOwner::Campaign,
                 execution_mode: RunExecutionMode::ToCompletion,
                 initial_configuration: format_content_hash_ref(
@@ -307,23 +309,26 @@ fn run_local_qemu_search_scenario(
             ));
         }
     };
+    let authority = crate::cli_verify_serve::resolve_cli_qemu_host_authority(
+        plan.campaign_deployment.as_deref(),
+        plan.local_developer_mode,
+        &plan.artifact_dir,
+    )?;
     let coverage = plan.engine_strategy == crucible_engine::SearchStrategy::CoverageGuided;
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
     let lifecycle = crucible_daemon::with_production_qemu_coverage(
-        production_qemu_lifecycle_config(backend, &plan.guest_assets)?,
+        qemu_lifecycle_config_for_authority(backend, &authority, &plan.guest_assets)?,
         coverage,
     )
     .with_run_ceiling_ticks(LIVE_EXPLORATION_RUN_CEILING_TICKS)
     .with_quantum_budget(LIVE_EXPLORATION_QUANTUM_LIMIT)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
-    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
-    let verify_determinism_findings = deployment.verify_determinism_findings;
-    if deployment.resources.maximum_execution_quanta() < LIVE_EXPLORATION_QUANTUM_LIMIT {
+    if authority.resources().maximum_execution_quanta() < LIVE_EXPLORATION_QUANTUM_LIMIT {
         return Err(backend_error(format!(
             "campaign deployment admits {} execution quanta, below the search requirement of {}",
-            deployment.resources.maximum_execution_quanta(),
+            authority.resources().maximum_execution_quanta(),
             LIVE_EXPLORATION_QUANTUM_LIMIT,
         )));
     }
@@ -351,23 +356,31 @@ fn run_local_qemu_search_scenario(
         exploration.with_execution_quanta_timeout(LIVE_EXPLORATION_QUANTUM_LIMIT)
     })
     .map_err(|error| campaign_search_error("build bounded exploration contract", error))?;
-    let mut request = GuardedDefaultCampaignRunRequest::new(
+    let oracle = QemuSearchSupplementalOracle::from_plan(plan)?;
+    let campaign = crate::cli_verify_serve::run_default_campaign_with_authority(
+        &authority,
         scenario.clone(),
         scenario.scenario_def().seed(),
         env!("CARGO_PKG_VERSION"),
         qemu_build_id,
         lifecycle,
-        deployment.host,
-        deployment.resources,
+        authority.resources(),
+        |mut request| {
+            request = request.with_exploration(exploration).with_watch_frames();
+            if let Some(oracle) = oracle.clone() {
+                request = request.with_supplemental_finding_oracle(Box::new(oracle));
+            }
+            request
+        },
+        |mut request| {
+            request = request.with_exploration(exploration).with_watch_frames();
+            if let Some(oracle) = oracle.clone() {
+                request = request.with_supplemental_finding_oracle(Box::new(oracle));
+            }
+            request
+        },
     )
-    .with_exploration(exploration)
-    .with_watch_frames();
-    request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);
-    if let Some(oracle) = QemuSearchSupplementalOracle::from_plan(plan)? {
-        request = request.with_supplemental_finding_oracle(Box::new(oracle));
-    }
-    let campaign = run_guarded_default_campaign(request)
-        .map_err(|error| campaign_search_error("execute shared campaign search", error))?;
+    .map_err(|error| campaign_search_error("execute shared campaign search", error))?;
 
     campaign_search_outcome(
         thin_plan,
@@ -514,7 +527,12 @@ fn campaign_search_outcome(
         });
     }
     outcome.canonical_log_digest = canonical_log_digest(&outcome.canonical_log);
-    append_qemu_control_plane_execution_proof(&mut outcome, backend, "search-campaign");
+    append_qemu_control_plane_execution_proof(
+        &mut outcome,
+        backend,
+        backend_plan.custody_tier,
+        "search-campaign",
+    );
     Ok(QemuSearchExecution {
         outcome,
         materialized_states: campaign.observations().len() as u64,

@@ -140,6 +140,7 @@ pub(crate) enum BackendExecutionEvidence {
     LocalProduction {
         build_id: String,
         plugin_abi: String,
+        custody_tier: crucible_daemon::QemuProcessIsolationTier,
     },
     RemoteDaemon {
         daemon: String,

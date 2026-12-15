@@ -19,7 +19,11 @@ fn hot_fork_child_provisioning_retains_original_empty_pair_authority() -> Result
         &contract,
     )?;
     let foreign = QemuChildProcessContract::from_unvalidated_test_descriptors(
-        contract.cgroup_procs.try_clone()?,
+        contract
+            .cgroup_procs
+            .as_ref()
+            .ok_or("test contract missing cgroup_procs")?
+            .try_clone()?,
         contract.cancellation_event.try_clone()?,
         u32::MAX,
         u64::MAX,
@@ -155,7 +159,11 @@ fn retained_source_helper_preserves_original_attempt_and_ready_file_authority()
     assert_eq!(&placement, CGROUP_ATTACH_SELF);
 
     let foreign = QemuChildProcessContract::for_test(
-        contract.cgroup_procs.try_clone()?,
+        contract
+            .cgroup_procs
+            .as_ref()
+            .ok_or("test contract missing cgroup_procs")?
+            .try_clone()?,
         contract.cancellation_event.try_clone()?,
         current_file_size_limit()?,
     );

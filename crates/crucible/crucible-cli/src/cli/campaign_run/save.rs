@@ -24,11 +24,12 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
     }
 
     let run_plan = &save_plan.run_plan;
-    let deployment_path =
-        resolve_guarded_campaign_deployment_path(run_plan.campaign_deployment.as_deref())?;
-    let deployment = load_campaign_run_deployment(&deployment_path)?;
-    let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let verify_determinism_findings = deployment.verify_determinism_findings;
+    let authority = resolve_cli_qemu_host_authority(
+        run_plan.campaign_deployment.as_deref(),
+        run_plan.local_developer_mode,
+        &run_plan.artifact_dir,
+    )?;
+    let resources = guarded_run_resources(authority.resources(), run_plan.max_quanta)?;
     let qemu_build_id = match backend {
         ResolvedLocalBackend::Qemu { qemu_build_id, .. } => qemu_build_id.clone(),
         #[cfg(any(test, feature = "test-double"))]
@@ -44,7 +45,8 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
     let checkpoint_root = resolve_save_checkpoint_store_root(save_plan);
     let checkpoints =
         open_durable_exact_checkpoint_store(&checkpoint_root, resources.maximum_disk_bytes())?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &run_plan.guest_assets)?;
+    let mut lifecycle =
+        qemu_lifecycle_config_for_authority(backend, &authority, &run_plan.guest_assets)?;
     if let Some(store_root) = &run_plan.save_store_root {
         let artifacts: Arc<dyn crucible_engine::DagStore> =
             Arc::new(crucible_engine::LocalDagStore::new(store_root));
@@ -56,27 +58,36 @@ pub(in super::super) fn run_local_qemu_campaign_save_workflow(
     let seed = run_plan
         .request_seed
         .unwrap_or_else(|| scenario.scenario_def().seed());
-    let request = GuardedDefaultCampaignRunRequest::new(
+    let report = run_default_campaign_with_authority(
+        &authority,
         scenario,
         seed,
         env!("CARGO_PKG_VERSION"),
         qemu_build_id,
         lifecycle,
-        deployment.host,
         resources,
+        |request| {
+            request
+                .with_discovery_stop(stop.clone())
+                .with_reached_stop_savepoint_capture(Arc::clone(&checkpoints))
+        },
+        |request| {
+            request
+                .with_discovery_stop(stop.clone())
+                .with_reached_stop_savepoint_capture(Arc::clone(&checkpoints))
+        },
     )
-    .with_discovery_stop(stop.clone())
-    .with_reached_stop_savepoint_capture(Arc::clone(&checkpoints));
-    let request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);
-    let report = run_guarded_default_campaign(request)
-        .map_err(|error| {
-            campaign_run_error("capture savepoint through shared campaign owner", error)
-        })
-        .and_then(|campaign| campaign_save_workflow_report(save_plan, &campaign, &stop))?;
+    .map_err(|error| campaign_run_error("capture savepoint through shared campaign owner", error))
+    .and_then(|campaign| campaign_save_workflow_report(save_plan, &campaign, &stop))?;
 
     let mut outcome =
         finish_save_workflow_outcome(thin_plan, backend_plan, ergonomics_plan, save_plan, report)?;
-    append_qemu_control_plane_execution_proof(&mut outcome, backend, "save-campaign-default-path");
+    append_qemu_control_plane_execution_proof(
+        &mut outcome,
+        backend,
+        backend_plan.custody_tier,
+        "save-campaign-default-path",
+    );
     Ok(outcome)
 }
 

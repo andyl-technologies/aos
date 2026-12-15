@@ -56,6 +56,8 @@ pub(crate) fn plan_verify_invocation(
         mode,
         store_root: store_root.to_path_buf(),
         campaign_deployment: None,
+        local_developer_mode: args.local,
+        artifact_dir: PathBuf::from("./.crucible"),
         requested_runs: args.runs,
         reductions,
         compare_canonical_logs: true,

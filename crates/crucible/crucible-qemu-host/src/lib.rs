@@ -68,6 +68,8 @@ mod live_plugin_gate;
 #[cfg(not(target_os = "linux"))]
 #[path = "live_plugin_gate/unsupported.rs"]
 mod live_plugin_gate;
+#[cfg(target_os = "linux")]
+mod local_developer_host;
 #[cfg(unix)]
 mod mapped_quantum;
 mod node;
@@ -178,6 +180,12 @@ pub use live_plugin_gate::{
 pub use live_plugin_gate::{
     LivePluginInstallGateConfig, LivePluginInstallGateError, LivePluginInstallReport,
     run_live_plugin_install_gate,
+};
+#[cfg(target_os = "linux")]
+pub use local_developer_host::{
+    DEFAULT_LOCAL_DEVELOPER_FINISH_TIMEOUT, LocalUnprivilegedAttemptCancellationSignal,
+    LocalUnprivilegedAttemptHostConfig, LocalUnprivilegedAttemptHostFactory,
+    LocalUnprivilegedAttemptHostOwner,
 };
 #[cfg(unix)]
 pub use mapped_quantum::{QemuMappedQuantumShmemHotPath, QemuMappedQuantumShmemHotPathError};
@@ -340,8 +348,8 @@ pub use shutdown::{
 pub(crate) use spawn::spawn_prepared_qemu_child_with_fds_in_directory_guarded;
 #[cfg(target_os = "linux")]
 pub use spawn::{
-    QemuChildProcessContract, QemuPreparedRunDirectory, QemuSpawnError, QemuSpawnHostResources,
-    QemuSpawnSetupResources, QemuSpawnedChild,
+    QemuChildProcessContract, QemuPreparedRunDirectory, QemuProcessIsolationTier, QemuSpawnError,
+    QemuSpawnHostResources, QemuSpawnSetupResources, QemuSpawnedChild,
 };
 pub use storage_array::{
     StorageArrayError, StorageArrayMemberWrite, StorageArrayWritePlan, plan_storage_array_write,

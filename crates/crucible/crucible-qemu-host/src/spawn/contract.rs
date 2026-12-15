@@ -2,6 +2,29 @@
 
 use super::*;
 
+/// Host process-containment tier bound to one [`QemuChildProcessContract`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum QemuProcessIsolationTier {
+    /// Operator-provisioned production custody: delegated cgroup v2, distinct
+    /// non-root child UID/GID, and ext4 project-quota storage enforcement.
+    ProductionGuarded,
+    /// Single-developer unprivileged local mode: same-UID child process without
+    /// UID separation or ext4 project quotas; cgroup v2 attachment is optional
+    /// and best-effort when a writable user cgroup is delegated.
+    LocalDeveloperUnprivileged,
+}
+
+impl QemuProcessIsolationTier {
+    /// Returns the stable machine-readable label for this custody tier.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ProductionGuarded => "production-guarded",
+            Self::LocalDeveloperUnprivileged => "local-developer-unprivileged",
+        }
+    }
+}
+
 /// Owned pre-exec contract for one attempt-contained child process.
 ///
 /// The cgroup descriptors pin the attempt directory and its `cgroup.procs`
@@ -19,8 +42,9 @@ use super::*;
 /// to another attempt with equal numeric limits.
 #[derive(Debug)]
 pub struct QemuChildProcessContract {
+    pub(super) isolation_tier: QemuProcessIsolationTier,
     pub(super) cgroup_directory: Option<OwnedFd>,
-    pub(super) cgroup_procs: OwnedFd,
+    pub(super) cgroup_procs: Option<OwnedFd>,
     pub(super) cancellation_event: OwnedFd,
     /// Attempt-wide sticky cancellation that mints per-node eventfds; absent
     /// only for unvalidated test contracts.
@@ -28,7 +52,8 @@ pub struct QemuChildProcessContract {
     pub(super) maximum_vcpus: u32,
     pub(super) maximum_resident_bytes: u64,
     pub(super) maximum_writable_bytes: u64,
-    pub(super) credentials: Option<QemuChildCredentials>,
+    pub(super) switch_credentials: Option<QemuChildCredentials>,
+    pub(super) peer_credentials: Option<(libc::uid_t, libc::gid_t)>,
     pub(super) attempt_binding: Arc<AttemptResourceBinding>,
     pub(super) exact_checkpoint_root: Option<crucible_engine::ContentHash>,
 }
@@ -162,6 +187,12 @@ pub(super) fn current_supplementary_groups() -> Result<Vec<libc::gid_t>, QemuSpa
 }
 
 impl QemuChildProcessContract {
+    /// Returns the host process-containment tier bound to this contract.
+    #[must_use]
+    pub const fn isolation_tier(&self) -> QemuProcessIsolationTier {
+        self.isolation_tier
+    }
+
     /// Duplicates the sticky cancellation event for one bounded QMP operation.
     ///
     /// The returned descriptor observes the same eventfd counter as the child
@@ -205,7 +236,9 @@ impl QemuChildProcessContract {
             })?;
         let cgroup_procs = self
             .cgroup_procs
-            .try_clone()
+            .as_ref()
+            .map(OwnedFd::try_clone)
+            .transpose()
             .map_err(|source| QemuSpawnError::Io {
                 operation: "duplicate generation cgroup.procs descriptor",
                 source,
@@ -219,6 +252,7 @@ impl QemuChildProcessContract {
                 })?;
 
         Ok(Self {
+            isolation_tier: self.isolation_tier,
             cgroup_directory,
             cgroup_procs,
             cancellation_event,
@@ -226,7 +260,8 @@ impl QemuChildProcessContract {
             maximum_vcpus: self.maximum_vcpus,
             maximum_resident_bytes: self.maximum_resident_bytes,
             maximum_writable_bytes: self.maximum_writable_bytes,
-            credentials: self.credentials,
+            switch_credentials: self.switch_credentials,
+            peer_credentials: self.peer_credentials,
             attempt_binding: Arc::clone(&self.attempt_binding),
             exact_checkpoint_root: self.exact_checkpoint_root,
         })
@@ -285,11 +320,11 @@ impl QemuChildProcessContract {
         )
     }
 
-    /// Builds one child-side containment and credential contract.
+    /// Builds one production-guarded child-side containment and credential contract.
     ///
     /// # Errors
     ///
-    /// Returns [`QemuSpawnError`] when either descriptor is invalid.
+    /// Returns [`QemuSpawnError`] when any descriptor is invalid.
     pub(crate) fn new(
         cgroup_directory: OwnedFd,
         cgroup_procs: OwnedFd,
@@ -303,14 +338,72 @@ impl QemuChildProcessContract {
         validate_cgroup_procs_fd(&cgroup_procs)?;
         validate_cancellation_eventfd(cancellation_event.as_raw_fd())?;
         Ok(Self {
+            isolation_tier: QemuProcessIsolationTier::ProductionGuarded,
             cgroup_directory: Some(cgroup_directory),
-            cgroup_procs,
+            cgroup_procs: Some(cgroup_procs),
             cancellation_event,
             cancellation_fanout: None,
             maximum_vcpus: cgroup_limits.maximum_vcpus(),
             maximum_resident_bytes: cgroup_limits.maximum_resident_bytes(),
             maximum_writable_bytes,
-            credentials: Some(credentials),
+            switch_credentials: Some(credentials),
+            peer_credentials: Some((credentials.user_id, credentials.group_id)),
+            attempt_binding: Arc::new(AttemptResourceBinding),
+            exact_checkpoint_root,
+        })
+    }
+
+    /// Builds one explicit single-developer unprivileged process contract.
+    ///
+    /// Unlike [`Self::new`], this constructor never installs `ProductionGuarded`
+    /// custody, never switches child UID/GID in `pre_exec`, and allows absent
+    /// cgroup descriptors when no delegated user cgroup v2 is available. It
+    /// still validates any supplied cgroup descriptors, validates the
+    /// nonblocking cancellation eventfd, binds `peer_credentials` to the
+    /// current `(euid, egid)` for `SO_PEERCRED` socket and trace checks, and
+    /// enforces `PR_SET_PDEATHSIG`, `PR_SET_NO_NEW_PRIVS`, and `RLIMIT_FSIZE`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuSpawnError`] when a supplied cgroup descriptor or
+    /// cancellation eventfd is invalid, or any numeric ceiling is zero.
+    pub(crate) fn new_local_developer_unprivileged(
+        cgroup_directory: Option<OwnedFd>,
+        cgroup_procs: Option<OwnedFd>,
+        cancellation_event: OwnedFd,
+        maximum_vcpus: u32,
+        maximum_resident_bytes: u64,
+        maximum_writable_bytes: u64,
+        exact_checkpoint_root: Option<crucible_engine::ContentHash>,
+    ) -> Result<Self, QemuSpawnError> {
+        if maximum_vcpus == 0 || maximum_resident_bytes == 0 || maximum_writable_bytes == 0 {
+            return Err(invalid_input(
+                "validate local developer process contract",
+                "vCPU, resident-memory, and writable-byte ceilings must be nonzero",
+            ));
+        }
+        if let Some(directory) = cgroup_directory.as_ref() {
+            validate_cgroup_directory_fd(directory)?;
+        }
+        if let Some(procs) = cgroup_procs.as_ref() {
+            validate_cgroup_procs_fd(procs)?;
+        }
+        validate_cancellation_eventfd(cancellation_event.as_raw_fd())?;
+
+        let peer_user_id = rustix::process::geteuid().as_raw();
+        let peer_group_id = rustix::process::getegid().as_raw();
+
+        Ok(Self {
+            isolation_tier: QemuProcessIsolationTier::LocalDeveloperUnprivileged,
+            cgroup_directory,
+            cgroup_procs,
+            cancellation_event,
+            cancellation_fanout: None,
+            maximum_vcpus,
+            maximum_resident_bytes,
+            maximum_writable_bytes,
+            switch_credentials: None,
+            peer_credentials: Some((peer_user_id, peer_group_id)),
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root,
         })
@@ -409,14 +502,16 @@ impl QemuChildProcessContract {
         exact_checkpoint_root: Option<crucible_engine::ContentHash>,
     ) -> Self {
         Self {
+            isolation_tier: QemuProcessIsolationTier::ProductionGuarded,
             cgroup_directory: None,
-            cgroup_procs,
+            cgroup_procs: Some(cgroup_procs),
             cancellation_event,
             cancellation_fanout: None,
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
-            credentials: None,
+            switch_credentials: None,
+            peer_credentials: None,
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root,
         }
@@ -439,14 +534,16 @@ impl QemuChildProcessContract {
         maximum_writable_bytes: u64,
     ) -> Self {
         Self {
+            isolation_tier: QemuProcessIsolationTier::ProductionGuarded,
             cgroup_directory: Some(cgroup_directory),
-            cgroup_procs,
+            cgroup_procs: Some(cgroup_procs),
             cancellation_event,
             cancellation_fanout: None,
             maximum_vcpus,
             maximum_resident_bytes,
             maximum_writable_bytes,
-            credentials: None,
+            switch_credentials: None,
+            peer_credentials: None,
             attempt_binding: Arc::new(AttemptResourceBinding),
             exact_checkpoint_root: None,
         }
@@ -464,7 +561,7 @@ impl QemuChildProcessContract {
                 operation: "duplicate hot-fork cgroup directory",
                 source: io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "test-only process contract has no cgroup directory",
+                    "process contract has no cgroup directory",
                 ),
             })?
             .try_clone()
@@ -474,6 +571,14 @@ impl QemuChildProcessContract {
             })?;
         let cgroup_procs = self
             .cgroup_procs
+            .as_ref()
+            .ok_or_else(|| QemuSpawnError::Io {
+                operation: "duplicate hot-fork cgroup.procs descriptor",
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "process contract has no cgroup.procs descriptor",
+                ),
+            })?
             .try_clone()
             .map_err(|source| QemuSpawnError::Io {
                 operation: "duplicate hot-fork cgroup.procs descriptor",

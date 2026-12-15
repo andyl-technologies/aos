@@ -12,6 +12,7 @@ const LIVE_QEMU_REPLAY_CONTRACT_SCHEMA: &str = "crucible.live-qemu-replay-contra
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct LiveQemuReplayContract {
     pub(crate) producer: String,
+    pub(crate) custody_tier: crucible_daemon::QemuProcessIsolationTier,
     pub(crate) execution_owner: RunExecutionOwner,
     pub(crate) execution_mode: RunExecutionMode,
     pub(crate) initial_configuration: String,
@@ -72,6 +73,7 @@ impl LiveQemuReplayContract {
         let mut text = String::new();
         artifact_line(&mut text, &["schema", LIVE_QEMU_REPLAY_CONTRACT_SCHEMA]);
         artifact_line(&mut text, &["producer", &self.producer]);
+        artifact_line(&mut text, &["custody_tier", self.custody_tier.label()]);
         artifact_line(
             &mut text,
             &[
@@ -222,6 +224,7 @@ impl LiveQemuReplayContract {
         })?;
         let mut schema = None;
         let mut producer = None;
+        let mut custody_tier = None;
         let mut execution = None;
         let mut initial = None;
         let mut terminal = None;
@@ -249,6 +252,25 @@ impl LiveQemuReplayContract {
                     require_field_count(line_index, tag, &fields, 2)?;
                     validate_required_field("live replay producer", &fields[1])?;
                     set_once(&mut producer, line_index, tag, fields[1].clone())?;
+                }
+                "custody_tier" => {
+                    require_field_count(line_index, tag, &fields, 2)?;
+                    let parsed = match fields[1].as_str() {
+                        "production-guarded" => {
+                            crucible_daemon::QemuProcessIsolationTier::ProductionGuarded
+                        }
+                        "local-developer-unprivileged" => {
+                            crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+                        }
+                        other => {
+                            return Err(artifact_line_error(
+                                line_index,
+                                tag,
+                                &format!("unknown custody tier `{other}`"),
+                            ));
+                        }
+                    };
+                    set_once(&mut custody_tier, line_index, tag, parsed)?;
                 }
                 "execution" => {
                     require_field_count(line_index, tag, &fields, 3)?;
@@ -446,6 +468,8 @@ impl LiveQemuReplayContract {
         }
         let contract = Self {
             producer,
+            custody_tier: custody_tier
+                .unwrap_or(crucible_daemon::QemuProcessIsolationTier::ProductionGuarded),
             execution_owner,
             execution_mode,
             initial_configuration,

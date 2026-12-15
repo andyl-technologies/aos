@@ -23,6 +23,8 @@ pub(crate) struct LiveQemuReplayResources {
 pub(crate) fn run_live_qemu_artifact_replay(
     backend: &ResolvedLocalBackend,
     campaign_deployment: Option<&Path>,
+    local_developer_mode: bool,
+    artifact_dir: &Path,
     scenario: crucible_engine::ScenarioDefForm,
     schedule: &crucible_engine::Schedule,
     contract: &LiveQemuReplayContract,
@@ -62,6 +64,8 @@ pub(crate) fn run_live_qemu_artifact_replay(
         request_seed: Some(scenario_def.seed()),
         save_store_root: None,
         campaign_deployment: campaign_deployment.map(Path::to_path_buf),
+        local_developer_mode,
+        artifact_dir: artifact_dir.to_path_buf(),
         scenario: RunScenarioRef::BuiltInExample {
             name: String::from("artifact-replay"),
             form: scenario.clone(),
@@ -103,7 +107,13 @@ pub(crate) fn run_live_qemu_artifact_replay(
     } else {
         None
     };
-    let mut config = production_qemu_lifecycle_config(backend, &resources.guest_assets)?;
+    let authority = crate::cli_verify_serve::resolve_cli_qemu_host_authority(
+        campaign_deployment,
+        local_developer_mode,
+        artifact_dir,
+    )?;
+    let mut config =
+        qemu_lifecycle_config_for_authority(backend, &authority, &resources.guest_assets)?;
     if let Some((_, shared_sink)) = &formal_oracles {
         config = config
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
@@ -137,12 +147,7 @@ pub(crate) fn run_live_qemu_artifact_replay(
             config = config.with_fault_replay(trace);
         }
         let report = run_interactive_control_artifact_replay(
-            backend,
-            campaign_deployment,
-            &scenario,
-            schedule,
-            contract,
-            config,
+            backend, &authority, &scenario, schedule, contract, config,
         )?;
         if let Some((resolved, shared_sink)) = formal_oracles {
             let _evaluation = resolved.drain_and_evaluate(&shared_sink, report.final_quanta)?;
@@ -202,7 +207,7 @@ pub(crate) fn run_live_qemu_artifact_replay(
 
 fn run_interactive_control_artifact_replay(
     _backend: &ResolvedLocalBackend,
-    campaign_deployment: Option<&Path>,
+    authority: &crate::cli_verify_serve::CliQemuHostAuthority,
     scenario: &crucible_engine::ScenarioDefForm,
     terminal_schedule: &crucible_engine::Schedule,
     contract: &LiveQemuReplayContract,
@@ -297,19 +302,20 @@ fn run_interactive_control_artifact_replay(
         control_log,
     };
 
-    let deployment = load_guarded_campaign_deployment(campaign_deployment)?;
     let resources = crate::cli_verify_serve::campaign_run::guarded_run_resources(
-        deployment.resources,
+        authority.resources(),
         Some(contract.final_quanta),
     )?;
-    let quantum_loop = crucible_daemon::build_guarded_interactive_qemu_session(
-        &initial_configuration.def,
-        &captured_scenario,
-        config,
-        deployment.host,
-        resources,
-    )
-    .map_err(|error| backend_error(format!("build guarded interactive replay session: {error}")))?;
+    let quantum_loop = authority
+        .build_interactive_qemu_session(
+            &initial_configuration.def,
+            &captured_scenario,
+            config,
+            resources,
+        )
+        .map_err(|error| {
+            backend_error(format!("build guarded interactive replay session: {error}"))
+        })?;
     let nodes = captured_scenario
         .world()
         .vm_nodes()
@@ -550,6 +556,7 @@ mod tests {
             .scenario;
         LiveQemuReplayContract {
             producer: String::from("campaign-run"),
+            custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
             execution_owner: RunExecutionOwner::Campaign,
             execution_mode: RunExecutionMode::ToCompletion,
             initial_configuration: String::from("blake3:initial"),

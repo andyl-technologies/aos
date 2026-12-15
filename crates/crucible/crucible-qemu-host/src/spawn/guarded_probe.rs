@@ -294,10 +294,13 @@ pub(super) fn install_guarded_helper_authority_with_probe_pin(
         libc::getpid()
     };
     let contract = ChildProcessContractRaw {
-        cgroup_procs: process_contract.cgroup_procs.as_raw_fd(),
+        cgroup_procs: process_contract
+            .cgroup_procs
+            .as_ref()
+            .map(AsRawFd::as_raw_fd),
         cancellation_event: process_contract.cancellation_event.as_raw_fd(),
         maximum_file_bytes: process_contract.maximum_writable_bytes,
-        credentials: process_contract.credentials,
+        credentials: process_contract.switch_credentials,
     };
     let directory = PreparedRunDirectoryRaw {
         directory: run_directory.directory.as_raw_fd(),

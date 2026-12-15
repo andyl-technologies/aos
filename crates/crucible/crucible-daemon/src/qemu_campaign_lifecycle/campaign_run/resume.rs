@@ -97,8 +97,8 @@ pub(super) enum DefaultRunResumeProgress {
     Continuing(Box<DefaultRunResumeProof>),
 }
 
-pub(super) fn validate_resume_source<E>(
-    request: &GuardedDefaultCampaignRunRequest,
+pub(super) fn validate_resume_source<E, C>(
+    request: &GuardedDefaultCampaignRunRequest<C>,
 ) -> Result<(), GuardedDefaultCampaignRunError<E>>
 where
     E: Error + 'static,

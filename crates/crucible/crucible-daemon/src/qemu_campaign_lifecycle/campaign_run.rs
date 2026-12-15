@@ -74,7 +74,6 @@ mod resume;
 mod run_types;
 
 use bootstrap::apply_campaign_control;
-pub use bootstrap::run_guarded_default_campaign;
 pub(super) use bootstrap::run_guarded_default_campaign_with_host;
 #[cfg(any(test, feature = "test-support"))]
 use bootstrap::run_guarded_default_campaign_with_runner;
@@ -83,6 +82,7 @@ use bootstrap::{
     campaign_run_exact_checkpoint_store, run_guarded_default_campaign_with_repository,
     run_guarded_default_campaign_with_store, validate_initial_replay,
 };
+pub use bootstrap::{run_guarded_default_campaign, run_local_developer_default_campaign};
 use driver_loop::*;
 use executor::{SynchronousCampaignExecutor, SynchronousCampaignExecutorError};
 use exploration::{

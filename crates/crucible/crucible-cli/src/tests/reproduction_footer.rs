@@ -52,6 +52,7 @@ pub(super) fn cli_failure_artifact_writer_emits_replay_and_debug_commands()
             bisect: None,
             bounded_scheduler_preemption: false,
             formal_oracle: FormalOracleArgs::default(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         },
     )?;

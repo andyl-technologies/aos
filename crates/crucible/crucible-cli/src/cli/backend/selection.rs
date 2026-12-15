@@ -9,6 +9,7 @@ pub(in super::super) struct BackendSelectionPlan {
     pub(in super::super) requested_backend: Backend,
     pub(in super::super) resolved_backend: Option<ResolvedLocalBackend>,
     pub(in super::super) reason: BackendSelectionReason,
+    pub(in super::super) custody_tier: crucible_daemon::QemuProcessIsolationTier,
     pub(in super::super) daemon: Option<String>,
     pub(in super::super) daemon_security: Option<DaemonMutualTlsPaths>,
     pub(in super::super) remote_uses_control_api: bool,
@@ -221,7 +222,9 @@ fn plan_backend_selection_unconditional_with_discovery(
     environment: &impl QemuDiscoveryEnvironment,
     package_set: &impl AosQemuPackageSet,
 ) -> Result<BackendSelectionPlan, CliError> {
+    cli.validate_local_mode_conflicts()?;
     let subcommand = CliSubcommand::from_command(&cli.command);
+    let custody_tier = cli.custody_tier();
     if matches!(cli.command, Commands::Serve(_)) && cli.daemon.is_some() {
         return Err(usage_error(
             "serve hosts the daemon and cannot itself use --daemon",
@@ -255,6 +258,7 @@ fn plan_backend_selection_unconditional_with_discovery(
             requested_backend: cli.backend,
             resolved_backend: None,
             reason: BackendSelectionReason::RemoteDaemon,
+            custody_tier,
             daemon: Some(daemon.clone()),
             daemon_security,
             remote_uses_control_api: true,
@@ -295,6 +299,7 @@ fn plan_backend_selection_unconditional_with_discovery(
         requested_backend: cli.backend,
         resolved_backend: Some(resolved_backend),
         reason,
+        custody_tier,
         daemon: None,
         daemon_security: None,
         remote_uses_control_api: false,

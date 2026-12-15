@@ -105,10 +105,256 @@ struct GuestSelectableBoundaryDiagnosticsDeployment {
 }
 
 /// Guarded host capability loaded for one campaign run.
+#[derive(Clone, Debug)]
 pub(crate) struct GuardedCampaignRunDeployment {
     pub(crate) host: crucible_daemon::LinuxQemuAttemptHostConfig,
     pub(crate) resources: crucible_campaign::AttemptResourceLimits,
     pub(crate) verify_determinism_findings: bool,
+}
+
+/// Explicit single-developer unprivileged local host configuration (`--local`).
+#[derive(Clone, Debug)]
+pub(crate) struct LocalDeveloperQemuDeployment {
+    pub(crate) host: crucible_daemon::LocalUnprivilegedAttemptHostConfig,
+    pub(crate) resources: crucible_campaign::AttemptResourceLimits,
+    pub(crate) run_state_root: PathBuf,
+    pub(crate) verify_determinism_findings: bool,
+}
+
+/// Host custody authority selected for one local QEMU CLI invocation.
+#[derive(Clone, Debug)]
+pub(crate) enum CliQemuHostAuthority {
+    /// Operator-provisioned production custody loaded from a deployment file.
+    ProductionGuarded(GuardedCampaignRunDeployment),
+    /// Explicit single-developer unprivileged local mode (`--local`).
+    LocalDeveloperUnprivileged(LocalDeveloperQemuDeployment),
+}
+
+const LOCAL_DEVELOPER_DEFAULT_VCPUS: u32 = 16;
+const LOCAL_DEVELOPER_DEFAULT_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const LOCAL_DEVELOPER_DEFAULT_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const LOCAL_DEVELOPER_DEFAULT_EXECUTION_QUANTA: u64 = 1_000_000;
+
+impl CliQemuHostAuthority {
+    /// Returns the process-isolation custody tier for this authority.
+    #[must_use]
+    pub(crate) const fn custody_tier(&self) -> crucible_daemon::QemuProcessIsolationTier {
+        match self {
+            Self::ProductionGuarded(_) => {
+                crucible_daemon::QemuProcessIsolationTier::ProductionGuarded
+            }
+            Self::LocalDeveloperUnprivileged(_) => {
+                crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+            }
+        }
+    }
+
+    /// Returns the admitted resource ceilings for this authority.
+    #[must_use]
+    pub(crate) const fn resources(&self) -> crucible_campaign::AttemptResourceLimits {
+        match self {
+            Self::ProductionGuarded(deployment) => deployment.resources,
+            Self::LocalDeveloperUnprivileged(deployment) => deployment.resources,
+        }
+    }
+
+    /// Returns the local-developer default `run_state_root` override, if in `--local` mode.
+    #[must_use]
+    pub(crate) fn local_run_state_root(&self) -> Option<&Path> {
+        match self {
+            Self::ProductionGuarded(_) => None,
+            Self::LocalDeveloperUnprivileged(deployment) => Some(&deployment.run_state_root),
+        }
+    }
+
+    /// Builds a fresh interactive QEMU lifecycle loop under this authority's tier.
+    pub(crate) fn build_interactive_qemu_session(
+        &self,
+        scenario: &crucible_engine::ScenarioDef,
+        source: &crucible_engine::ScenarioDefForm,
+        lifecycle_config: crucible_daemon::ProductionVmLifecycleConfig,
+        resources: crucible_campaign::AttemptResourceLimits,
+    ) -> Result<
+        crucible_daemon::ProductionVmLifecycleLoop,
+        crucible_daemon::InteractiveQemuSessionError,
+    > {
+        match self {
+            Self::ProductionGuarded(deployment) => {
+                crucible_daemon::build_guarded_interactive_qemu_session(
+                    scenario,
+                    source,
+                    lifecycle_config,
+                    deployment.host.clone(),
+                    resources,
+                )
+            }
+            Self::LocalDeveloperUnprivileged(deployment) => {
+                crucible_daemon::build_local_developer_interactive_qemu_session(
+                    scenario,
+                    source,
+                    lifecycle_config,
+                    deployment.host.clone(),
+                    resources,
+                )
+            }
+        }
+    }
+
+    /// Restores an interactive QEMU lifecycle loop from an exact checkpoint under this tier.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build_resumed_qemu_session(
+        &self,
+        checkpoints: &crucible_daemon::ExactCheckpointStore,
+        checkpoint: crucible_campaign::ExactCheckpointId,
+        scenario: &crucible_engine::ScenarioDef,
+        source: &crucible_engine::ScenarioDefForm,
+        configuration: &crucible_engine::Configuration,
+        lifecycle_config: crucible_daemon::ProductionVmLifecycleConfig,
+        resources: crucible_campaign::AttemptResourceLimits,
+    ) -> Result<
+        crucible_daemon::ProductionVmLifecycleLoop,
+        crucible_daemon::InteractiveQemuSessionError,
+    > {
+        match self {
+            Self::ProductionGuarded(deployment) => {
+                crucible_daemon::build_guarded_resumed_qemu_session(
+                    checkpoints,
+                    checkpoint,
+                    scenario,
+                    source,
+                    configuration,
+                    lifecycle_config,
+                    deployment.host.clone(),
+                    resources,
+                )
+            }
+            Self::LocalDeveloperUnprivileged(deployment) => {
+                crucible_daemon::build_local_developer_resumed_qemu_session(
+                    checkpoints,
+                    checkpoint,
+                    scenario,
+                    source,
+                    configuration,
+                    lifecycle_config,
+                    deployment.host.clone(),
+                    resources,
+                )
+            }
+        }
+    }
+}
+
+/// Resolves either production-guarded deployment authority or explicit `--local` developer mode.
+///
+/// Omitting both `--campaign-deployment` and `--local` stays strictly fail-closed
+/// through [`resolve_guarded_campaign_deployment_path`].
+pub(crate) fn resolve_cli_qemu_host_authority(
+    explicit_deployment: Option<&Path>,
+    local_developer_mode: bool,
+    artifact_dir: &Path,
+) -> Result<CliQemuHostAuthority, CliError> {
+    if local_developer_mode {
+        if explicit_deployment.is_some() {
+            return Err(usage_error(
+                "--local cannot be combined with --campaign-deployment",
+            ));
+        }
+        return build_local_developer_qemu_deployment(artifact_dir)
+            .map(CliQemuHostAuthority::LocalDeveloperUnprivileged);
+    }
+
+    let path = resolve_guarded_campaign_deployment_path(explicit_deployment)?;
+    load_campaign_run_deployment(&path).map(CliQemuHostAuthority::ProductionGuarded)
+}
+
+/// Builds the private disk-backed local developer host configuration under `artifact_dir`.
+// crucible-lint: allow host-nondeterminism-state -- local developer directories are operational host paths and never enter modeled campaign identity.
+pub(crate) fn build_local_developer_qemu_deployment(
+    artifact_dir: &Path,
+) -> Result<LocalDeveloperQemuDeployment, CliError> {
+    let absolute_artifact_dir = if artifact_dir.is_absolute() {
+        artifact_dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| {
+                backend_error(format!(
+                    "resolve current working directory for --local artifact root: {error}"
+                ))
+            })?
+            .join(artifact_dir)
+    };
+    let attempt_root = absolute_artifact_dir.join("local-attempts");
+    let run_state_root = match std::env::var_os("CRUCIBLE_RUN_STATE_ROOT") {
+        Some(value) if !value.is_empty() => PathBuf::from(value),
+        _ => {
+            let root = absolute_artifact_dir.join("local-run-state");
+            ensure_private_local_directory(&root)?;
+            root
+        }
+    };
+
+    let namespace = format!("local-dev-{}", std::process::id());
+    let host = crucible_daemon::LocalUnprivilegedAttemptHostConfig::new(
+        attempt_root,
+        namespace,
+        crucible_daemon::DEFAULT_LOCAL_DEVELOPER_FINISH_TIMEOUT,
+    )
+    .map_err(|error| {
+        backend_error(format!(
+            "configure --local developer QEMU host authority: {error}"
+        ))
+    })?;
+    let vcpus =
+        std::thread::available_parallelism().map_or(LOCAL_DEVELOPER_DEFAULT_VCPUS, |count| {
+            u32::try_from(count.get())
+                .unwrap_or(LOCAL_DEVELOPER_DEFAULT_VCPUS)
+                .clamp(LOCAL_DEVELOPER_DEFAULT_VCPUS, 64)
+        });
+    let resources = crucible_campaign::AttemptResourceLimits::new(
+        vcpus,
+        LOCAL_DEVELOPER_DEFAULT_RESIDENT_BYTES,
+        LOCAL_DEVELOPER_DEFAULT_DISK_BYTES,
+        LOCAL_DEVELOPER_DEFAULT_EXECUTION_QUANTA,
+    )
+    .map_err(|error| {
+        backend_error(format!(
+            "configure --local developer QEMU resource ceilings: {error}"
+        ))
+    })?;
+
+    Ok(LocalDeveloperQemuDeployment {
+        host,
+        resources,
+        run_state_root,
+        verify_determinism_findings: false,
+    })
+}
+
+fn ensure_private_local_directory(path: &Path) -> Result<(), CliError> {
+    fs::create_dir_all(path).map_err(|error| {
+        backend_error(format!(
+            "create --local private directory `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    let opened = rustix::fs::open(
+        path,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )
+    .map_err(|error| {
+        backend_error(format!(
+            "open --local private directory `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    rustix::fs::fchmod(&opened, Mode::from_bits_truncate(0o700)).map_err(|error| {
+        backend_error(format!(
+            "set 0o700 permissions on --local private directory `{}`: {error}",
+            path.display()
+        ))
+    })?;
+    Ok(())
 }
 
 /// Prepared packaged executor and its authenticated coordinator tuning.
@@ -1090,6 +1336,236 @@ qemu_profile = "deterministic-tcg-v1"
         assert_ne!(
             packaged_store_namespace(state),
             packaged_store_namespace(Path::new("/var/lib/crucible/other-state"))
+        );
+    }
+
+    #[test]
+    fn cli_host_authority_fails_closed_when_both_local_and_deployment_are_omitted() {
+        let artifact_dir = tempfile::tempdir().expect("artifact dir");
+        // Only run the default-absent check when no system deployment exists on the host.
+        if !Path::new(DEFAULT_CAMPAIGN_DEPLOYMENT_PATH).is_file()
+            && std::env::var_os(CAMPAIGN_DEPLOYMENT_ENV).is_none()
+        {
+            let error = resolve_cli_qemu_host_authority(None, false, artifact_dir.path())
+                .expect_err("omitting both --local and --campaign-deployment must fail closed");
+            assert!(
+                error
+                    .to_string()
+                    .contains("local QEMU execution requires guarded campaign host authority")
+            );
+            assert!(error.to_string().contains("--campaign-deployment PATH"));
+        }
+
+        let conflict = resolve_cli_qemu_host_authority(
+            Some(Path::new("/tmp/deploy.toml")),
+            true,
+            artifact_dir.path(),
+        )
+        .expect_err("--local combined with --campaign-deployment must fail closed");
+        assert!(
+            conflict
+                .to_string()
+                .contains("--local cannot be combined with --campaign-deployment")
+        );
+    }
+
+    #[test]
+    fn cli_host_authority_local_mode_creates_private_run_state_and_reports_unprivileged_tier() {
+        let base = std::env::current_dir().expect("cwd");
+        let artifact_dir = tempfile::Builder::new()
+            .prefix("crucible-cli-local-auth-test-")
+            .tempdir_in(base)
+            .expect("disk-backed artifact dir");
+        let authority = resolve_cli_qemu_host_authority(None, true, artifact_dir.path())
+            .expect("resolve --local authority");
+
+        assert_eq!(
+            authority.custody_tier(),
+            crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+        );
+        let run_state = authority
+            .local_run_state_root()
+            .expect("--local authority must expose run_state_root");
+        if std::env::var_os("CRUCIBLE_RUN_STATE_ROOT").is_none() {
+            assert_eq!(run_state, artifact_dir.path().join("local-run-state"));
+            let mode = fs::metadata(run_state)
+                .expect("local run-state metadata")
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o700);
+        }
+    }
+
+    #[test]
+    fn qemu_live_proof_records_custody_tier_in_stdout_while_keeping_canonical_log_identical() {
+        let backend = ResolvedLocalBackend::Qemu {
+            qemu: PathBuf::from("/usr/bin/qemu-system-x86_64"),
+            plugin: PathBuf::from("/usr/lib/libcrucible_qemu_plugin.so"),
+            qemu_build_id: format!("blake3:{}", "a".repeat(64)),
+            qemu_atomic_patch_hash: String::from("patch-hash"),
+            plugin_abi: required_qemu_plugin_abi(),
+            shmem_abi_version: crucible_engine::SHMEM_ABI_VERSION.to_string(),
+            qemu_source: QemuDiscoverySource::Flag,
+            plugin_source: QemuDiscoverySource::Flag,
+        };
+        let empty_outcome = || BackendCommandOutcome {
+            subcommand: CliSubcommand::Run,
+            status: BackendCommandStatus::Passed,
+            exit_code: 0,
+            stdout: Vec::new(),
+            stderr: Vec::new(),
+            canonical_log: Vec::new(),
+            canonical_log_digest: String::new(),
+            artifact_digest: String::new(),
+            terminal_savepoint: None,
+            savepoint_oracle: None,
+            save_boundary_evidence: None,
+            savepoint_replay_closure: None,
+            savepoint_exact_checkpoint: None,
+            reproduction_artifact: None,
+            side_reproduction_artifacts: Vec::new(),
+            host_scheduler_preemption: Vec::new(),
+        };
+
+        let mut production_outcome = empty_outcome();
+        let mut local_outcome = empty_outcome();
+        append_qemu_control_plane_execution_proof(
+            &mut production_outcome,
+            &backend,
+            crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
+            "run-campaign-default-path",
+        );
+        append_qemu_control_plane_execution_proof(
+            &mut local_outcome,
+            &backend,
+            crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged,
+            "run-campaign-default-path",
+        );
+
+        assert!(
+            production_outcome.stdout[0].contains("custody_tier=production-guarded"),
+            "production stdout must record custody_tier=production-guarded"
+        );
+        assert!(
+            local_outcome.stdout[0].contains("custody_tier=local-developer-unprivileged"),
+            "local stdout must record custody_tier=local-developer-unprivileged"
+        );
+        assert_eq!(
+            production_outcome.canonical_log, local_outcome.canonical_log,
+            "canonical_log must stay byte-identical across custody tiers"
+        );
+        assert_eq!(
+            production_outcome.canonical_log_digest, local_outcome.canonical_log_digest,
+            "canonical_log_digest must stay byte-identical across custody tiers"
+        );
+    }
+
+    #[test]
+    fn cli_local_flag_acceptance_rejection_and_conflict_matrix() {
+        let accepted: &[&[&str]] = &[
+            &["crucible", "run", "--local", "scenario.scn"],
+            &["crucible", "verify", "--local", "scenario.scn"],
+            &["crucible", "replay", "--local", "case.crucible"],
+            &["crucible", "debug", "--local", "case.crucible"],
+            &[
+                "crucible",
+                "save",
+                "--local",
+                "scenario.scn",
+                "--at",
+                "quiescence",
+                "--label",
+                "boot",
+            ],
+            &["crucible", "resume", "--local", "boot.savepoint"],
+            &["crucible", "search", "--local", "scenario.scn"],
+            &["crucible", "fuzz", "--local", "family.toml"],
+        ];
+        for argv in accepted {
+            let cli = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|error| panic!("expected `{argv:?}` to parse: {error}"));
+            assert!(
+                cli.local_developer_mode(),
+                "expected local_developer_mode for {argv:?}"
+            );
+            assert_eq!(
+                cli.custody_tier(),
+                crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+            );
+            cli.validate_local_mode_conflicts()
+                .unwrap_or_else(|error| panic!("unexpected conflict for `{argv:?}`: {error}"));
+        }
+
+        for argv in [
+            &["crucible", "serve", "--local"][..],
+            &["crucible", "selftest", "--local"][..],
+            &["crucible", "campaign", "--local", "list"][..],
+        ] {
+            let error = Cli::try_parse_from(argv)
+                .expect_err(&format!("expected `{argv:?}` to reject --local"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::UnknownArgument);
+        }
+
+        for argv in [
+            &[
+                "crucible",
+                "run",
+                "--local",
+                "--campaign-deployment",
+                "/tmp/deploy.toml",
+                "scenario.scn",
+            ][..],
+            &[
+                "crucible",
+                "run",
+                "--local",
+                "--daemon",
+                "127.0.0.1:9000",
+                "scenario.scn",
+            ][..],
+        ] {
+            let error = Cli::try_parse_from(argv)
+                .expect_err(&format!("expected `{argv:?}` to reject conflict"));
+            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        }
+
+        let global_deployment_conflict = Cli::try_parse_from([
+            "crucible",
+            "--campaign-deployment",
+            "/tmp/deploy.toml",
+            "run",
+            "--local",
+            "scenario.scn",
+        ])
+        .expect("parse global --campaign-deployment before subcommand");
+        let error = global_deployment_conflict
+            .validate_local_mode_conflicts()
+            .expect_err("global campaign_deployment conflict must fail closed");
+        assert_eq!(error.exit_code(), 64);
+        assert!(
+            error
+                .to_string()
+                .contains("--local cannot be combined with --campaign-deployment")
+        );
+
+        let global_daemon_conflict = Cli::try_parse_from([
+            "crucible",
+            "--daemon",
+            "127.0.0.1:9000",
+            "run",
+            "--local",
+            "scenario.scn",
+        ])
+        .expect("parse global --daemon before subcommand");
+        let error = global_daemon_conflict
+            .validate_local_mode_conflicts()
+            .expect_err("global daemon conflict must fail closed");
+        assert_eq!(error.exit_code(), 64);
+        assert!(
+            error
+                .to_string()
+                .contains("--local cannot be combined with --daemon")
         );
     }
 }

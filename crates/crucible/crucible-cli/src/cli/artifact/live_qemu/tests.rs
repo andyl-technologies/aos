@@ -10,6 +10,7 @@ fn campaign_branch_contract() -> LiveQemuReplayContract {
 
     LiveQemuReplayContract {
         producer: String::from("campaign-run"),
+        custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
         execution_owner: RunExecutionOwner::Campaign,
         execution_mode: RunExecutionMode::ToCompletion,
         initial_configuration: format_content_hash_ref(initial.id()),
@@ -121,7 +122,22 @@ fn rejected_contract(contract: &LiveQemuReplayContract, reason: &str) -> CliErro
 fn live_qemu_replay_contract_round_trips_canonically() -> Result<(), CliError> {
     let contract = campaign_branch_contract();
     let encoded = contract.encode();
+    let encoded_text = std::str::from_utf8(&encoded)
+        .unwrap_or_else(|error| panic!("encoded contract should be UTF-8: {error}"));
+    assert!(encoded_text.contains("custody_tier\tproduction-guarded\n"));
     assert_eq!(LiveQemuReplayContract::decode(&encoded)?, contract);
+
+    let mut local_contract = contract;
+    local_contract.custody_tier =
+        crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged;
+    let local_encoded = local_contract.encode();
+    let local_text = std::str::from_utf8(&local_encoded)
+        .unwrap_or_else(|error| panic!("encoded local contract should be UTF-8: {error}"));
+    assert!(local_text.contains("custody_tier\tlocal-developer-unprivileged\n"));
+    assert_eq!(
+        LiveQemuReplayContract::decode(&local_encoded)?,
+        local_contract
+    );
     Ok(())
 }
 

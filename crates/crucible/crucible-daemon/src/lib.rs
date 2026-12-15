@@ -328,7 +328,13 @@ pub use crucible_measurement::{
     evaluate_crucible_observation_measurement_publication, project_crucible_objective_values,
     verify_crucible_measurement_publication,
 };
-pub use crucible_qemu_host::LinuxQemuAttemptHostConfig;
+#[cfg(target_os = "linux")]
+pub use crucible_qemu_host::{
+    DEFAULT_LOCAL_DEVELOPER_FINISH_TIMEOUT, LinuxQemuAttemptHostConfig,
+    LocalUnprivilegedAttemptCancellationSignal, LocalUnprivilegedAttemptHostConfig,
+    LocalUnprivilegedAttemptHostFactory, LocalUnprivilegedAttemptHostOwner,
+    QemuProcessIsolationTier,
+};
 pub use crucible_qemu_runner::{
     QemuAttemptExecutionRouter, QemuAttemptExecutionRouterError, QemuAttemptStartVerifier,
     QemuOrdinaryResumeRunner, QemuSelectedOriginResumeRunner, QemuSelectedOriginVerifier,
@@ -571,6 +577,7 @@ pub use qemu_campaign_lifecycle::{
     QemuFreshDriveOutcome, QemuFreshExecutionRunnerError, QemuFreshGenesisCheckpointCandidate,
     QemuFreshGenesisCheckpointError, QemuFreshStartMaterialization, QemuFreshStartReplayError,
     build_guarded_interactive_qemu_session, build_guarded_resumed_qemu_session,
+    build_local_developer_interactive_qemu_session, build_local_developer_resumed_qemu_session,
 };
 pub(crate) use qemu_campaign_lifecycle::{
     QemuAttemptProductionVmLifecycleFactory, QemuFreshAttemptLifecycleFactory,
@@ -627,9 +634,10 @@ pub(crate) use qemu_lifecycle_launcher::QemuAttemptProductionVmNodeLauncher;
 pub use qemu_resource_guard::{
     ComposedQemuAttemptResourceGuard, ComposedQemuAttemptResourceGuardFactory,
     LinuxQemuAttemptHostResourceFactory, LinuxQemuAttemptHostResourceOwner,
-    MAX_QEMU_ATTEMPT_GENERATION_NODES, QemuAttemptCancellationSignal, QemuAttemptGenerationLease,
-    QemuAttemptGenerationResourceOwner, QemuAttemptHostResourceFactory,
-    QemuAttemptHostResourceOwner, SharedQemuAttemptHostResourceFactory,
+    LocalUnprivilegedAttemptHostResourceOwner, MAX_QEMU_ATTEMPT_GENERATION_NODES,
+    QemuAttemptCancellationSignal, QemuAttemptGenerationLease, QemuAttemptGenerationResourceOwner,
+    QemuAttemptHostResourceFactory, QemuAttemptHostResourceOwner,
+    SharedQemuAttemptHostResourceFactory,
 };
 pub use repository_admission::RepositoryAttemptAdmission;
 

@@ -8,6 +8,7 @@ pub(super) use artifact_capture::*;
 
 #[path = "verify_serve/packaged_executor.rs"]
 mod packaged_executor;
+pub(crate) use packaged_executor::{CliQemuHostAuthority, resolve_cli_qemu_host_authority};
 pub(crate) fn load_guarded_campaign_deployment(
     explicit: Option<&Path>,
 ) -> Result<packaged_executor::GuardedCampaignRunDeployment, CliError> {
@@ -17,14 +18,81 @@ pub(crate) fn load_guarded_campaign_deployment(
 
 /// Applies the deployment's paired-replay policy to one guarded campaign request.
 #[must_use]
-pub(crate) fn apply_guarded_campaign_determinism_policy(
-    request: crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest,
+pub(crate) fn apply_guarded_campaign_determinism_policy<H>(
+    request: crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest<H>,
     verify_determinism_findings: bool,
-) -> crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest {
+) -> crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest<H> {
     if verify_determinism_findings {
         request.with_determinism_finding_verification()
     } else {
         request
+    }
+}
+
+/// Runs one default campaign using the selected host custody authority.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_default_campaign_with_authority(
+    authority: &CliQemuHostAuthority,
+    scenario: crucible_engine::ScenarioDefForm,
+    seed: crucible_engine::Seed,
+    engine_build_id: &str,
+    qemu_build_id: String,
+    lifecycle: crucible_daemon::ProductionVmLifecycleConfig,
+    resources: crucible_campaign::AttemptResourceLimits,
+    configure: impl FnOnce(
+        crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest<
+            crucible_daemon::LinuxQemuAttemptHostConfig,
+        >,
+    )
+        -> crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest<
+        crucible_daemon::LinuxQemuAttemptHostConfig,
+    >,
+    configure_local: impl FnOnce(
+        crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest<
+            crucible_daemon::LocalUnprivilegedAttemptHostConfig,
+        >,
+    ) -> crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest<
+        crucible_daemon::LocalUnprivilegedAttemptHostConfig,
+    >,
+) -> Result<
+    crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRun,
+    crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunError,
+> {
+    match authority {
+        CliQemuHostAuthority::ProductionGuarded(deployment) => {
+            let request =
+                crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest::new(
+                    scenario,
+                    seed,
+                    engine_build_id,
+                    qemu_build_id,
+                    lifecycle,
+                    deployment.host.clone(),
+                    resources,
+                );
+            let request = apply_guarded_campaign_determinism_policy(
+                configure(request),
+                deployment.verify_determinism_findings,
+            );
+            crucible_daemon::qemu_campaign_lifecycle::run_guarded_default_campaign(request)
+        }
+        CliQemuHostAuthority::LocalDeveloperUnprivileged(deployment) => {
+            let request =
+                crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest::new_local_developer_unprivileged(
+                    scenario,
+                    seed,
+                    engine_build_id,
+                    qemu_build_id,
+                    lifecycle,
+                    deployment.host.clone(),
+                    resources,
+                );
+            let request = apply_guarded_campaign_determinism_policy(
+                configure_local(request),
+                deployment.verify_determinism_findings,
+            );
+            crucible_daemon::qemu_campaign_lifecycle::run_local_developer_default_campaign(request)
+        }
     }
 }
 
@@ -200,6 +268,8 @@ pub(super) fn verify_run_invocation_plan(
         scenario,
         save_store_root: None,
         campaign_deployment: None,
+        local_developer_mode: false,
+        artifact_dir: PathBuf::from("./.crucible"),
         request_seed: Some(request_seed),
         terminal_condition: RunTerminalCondition::Quiescence,
         max_virtual_time: None,
@@ -289,6 +359,7 @@ pub(super) fn verify_witness_from_run_report(
             let live = live_qemu_artifact_evidence_from_run(
                 LiveQemuArtifactRecipe {
                     producer: "campaign-run",
+                    custody_tier: run_plan.custody_tier(),
                     terminal_condition: run_plan.terminal_condition,
                     max_virtual_time_ticks: run_plan.max_virtual_time_ticks,
                     max_quanta: run_plan.max_quanta,

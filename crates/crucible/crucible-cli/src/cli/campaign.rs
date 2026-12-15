@@ -543,6 +543,7 @@ fn run_campaign_debug_command(
             record_transcript: None,
             guest_idle_timeout: None,
             formal_oracle: debug.formal_oracle.clone(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
             verb: Some(DebugVerbArgs::ForkDebug),
         };
@@ -578,6 +579,7 @@ fn run_campaign_debug_command(
         record_transcript: None,
         guest_idle_timeout: None,
         formal_oracle: debug.formal_oracle.clone(),
+        local: false,
         guest_assets: GuestAssetArgs::default(),
         verb: Some(DebugVerbArgs::AttachGdb),
     };

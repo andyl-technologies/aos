@@ -95,6 +95,8 @@ pub(crate) struct RunInvocationPlan {
     pub(crate) scenario: RunScenarioRef,
     pub(crate) save_store_root: Option<PathBuf>,
     pub(crate) campaign_deployment: Option<PathBuf>,
+    pub(crate) local_developer_mode: bool,
+    pub(crate) artifact_dir: PathBuf,
     pub(crate) request_seed: Option<crucible_engine::Seed>,
     pub(crate) terminal_condition: RunTerminalCondition,
     pub(crate) max_virtual_time: Option<String>,
@@ -113,6 +115,16 @@ pub(crate) struct RunInvocationPlan {
     pub(crate) invalid_scenario_exit_code: i32,
     pub(crate) formal_oracle: FormalOracleArgs,
     pub(crate) guest_assets: GuestAssetOverrides,
+}
+
+impl RunInvocationPlan {
+    pub(crate) const fn custody_tier(&self) -> crucible_daemon::QemuProcessIsolationTier {
+        if self.local_developer_mode {
+            crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+        } else {
+            crucible_daemon::QemuProcessIsolationTier::ProductionGuarded
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -170,6 +182,8 @@ impl SaveOutputTarget {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ResumeInvocationPlan {
     pub(crate) campaign_deployment: Option<PathBuf>,
+    pub(crate) local_developer_mode: bool,
+    pub(crate) artifact_dir: PathBuf,
     pub(crate) savepoint: ResumeSavepointRef,
     pub(crate) store_root: PathBuf,
     pub(crate) checkpoint_store: Option<PathBuf>,
@@ -187,6 +201,7 @@ pub(crate) struct ResumeInvocationPlan {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SearchDriverPlan {
     pub(crate) campaign_deployment: Option<PathBuf>,
+    pub(crate) local_developer_mode: bool,
     pub(crate) scenario: RunScenarioRef,
     pub(crate) strategy_arg: SearchStrategyArg,
     pub(crate) engine_strategy: crucible_engine::SearchStrategy,
@@ -253,6 +268,7 @@ pub(crate) struct LocalDoubleSearchCounterexample {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FuzzDriverPlan {
     pub(crate) campaign_deployment: Option<PathBuf>,
+    pub(crate) local_developer_mode: bool,
     pub(crate) family: FuzzFamilyRef,
     pub(crate) runs: u64,
     pub(crate) coverage: FuzzCoverageArg,
@@ -548,6 +564,8 @@ pub(crate) struct VerifyInvocationPlan {
     pub(crate) mode: VerifyMode,
     pub(crate) store_root: PathBuf,
     pub(crate) campaign_deployment: Option<PathBuf>,
+    pub(crate) local_developer_mode: bool,
+    pub(crate) artifact_dir: PathBuf,
     pub(crate) requested_runs: usize,
     pub(crate) reductions: Vec<VerifyReductionPlan>,
     pub(crate) compare_canonical_logs: bool,

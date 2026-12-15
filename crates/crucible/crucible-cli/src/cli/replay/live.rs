@@ -295,6 +295,8 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
     let (_run_plan, report) = run_live_qemu_artifact_replay(
         backend,
         cli.campaign_deployment.as_deref(),
+        cli.local_developer_mode(),
+        &cli.artifact_dir,
         scenario,
         model.schedule(),
         &contract,
@@ -619,17 +621,20 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         None
     };
 
-    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+    let authority = crate::cli_verify_serve::resolve_cli_qemu_host_authority(
         cli.campaign_deployment.as_deref(),
+        cli.local_developer_mode(),
+        &cli.artifact_dir,
     )?;
     let resources =
-        crate::cli_verify_serve::campaign_run::guarded_run_resources(deployment.resources, None)?;
+        crate::cli_verify_serve::campaign_run::guarded_run_resources(authority.resources(), None)?;
     let artifacts: std::sync::Arc<dyn crucible_engine::DagStore> = std::sync::Arc::new(
         crucible_engine::LocalDagStore::new(default_run_store_root(cli)),
     );
-    let mut lifecycle = production_qemu_lifecycle_config(backend, &GuestAssetOverrides::default())?
-        .with_world_artifacts(artifacts.clone())
-        .with_signal_artifacts(artifacts);
+    let mut lifecycle =
+        qemu_lifecycle_config_for_authority(backend, &authority, &GuestAssetOverrides::default())?
+            .with_world_artifacts(artifacts.clone())
+            .with_signal_artifacts(artifacts);
     if let Some((_, shared_sink)) = &formal_oracles {
         lifecycle = lifecycle
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
@@ -670,26 +675,27 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         }
         _ => crucible_campaign::StopCondition::Terminal,
     };
-    let mut request =
-        crucible_daemon::qemu_campaign_lifecycle::GuardedDefaultCampaignRunRequest::new(
-            model.scenario_form().clone(),
-            model.seed(),
-            env!("CARGO_PKG_VERSION"),
-            qemu_build_id,
-            lifecycle,
-            deployment.host,
-            resources,
-        )
-        .with_initial_replay(model.schedule().clone(), None)
-        .with_discovery_stop(stop);
-    if deployment.verify_determinism_findings {
-        request = request.with_determinism_finding_verification();
-    }
-
-    let campaign = crucible_daemon::qemu_campaign_lifecycle::run_guarded_default_campaign(request)
-        .map_err(|error| {
-            backend_error(format!("campaign finding live-QEMU replay failed: {error}"))
-        })?;
+    let schedule = model.schedule().clone();
+    let campaign = crate::cli_verify_serve::run_default_campaign_with_authority(
+        &authority,
+        model.scenario_form().clone(),
+        model.seed(),
+        env!("CARGO_PKG_VERSION"),
+        qemu_build_id,
+        lifecycle,
+        resources,
+        |request| {
+            request
+                .with_initial_replay(schedule.clone(), None)
+                .with_discovery_stop(stop.clone())
+        },
+        |request| {
+            request
+                .with_initial_replay(schedule.clone(), None)
+                .with_discovery_stop(stop.clone())
+        },
+    )
+    .map_err(|error| backend_error(format!("campaign finding live-QEMU replay failed: {error}")))?;
     if let Some((resolved, shared_sink)) = formal_oracles {
         let _evaluation =
             resolved.drain_and_evaluate(&shared_sink, campaign.evidence().quanta())?;

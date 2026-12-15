@@ -50,6 +50,7 @@ fn live_qemu_capture_rejects_missing_authoritative_final_snapshot()
     let error = live_qemu_artifact_evidence_from_run(
         LiveQemuArtifactRecipe {
             producer: "run",
+            custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
             terminal_condition: RunTerminalCondition::Stopped,
             max_virtual_time_ticks: None,
             max_quanta: None,
@@ -98,6 +99,7 @@ fn batch_campaign_capture_uses_its_distinct_terminal_boundary()
     let evidence = live_qemu_artifact_evidence_from_run(
         LiveQemuArtifactRecipe {
             producer: "campaign-run",
+            custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
             terminal_condition: RunTerminalCondition::Quiescence,
             max_virtual_time_ticks: None,
             max_quanta: None,

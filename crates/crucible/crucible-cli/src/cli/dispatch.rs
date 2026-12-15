@@ -68,6 +68,12 @@ pub(super) fn cli_parse_error_exit_code(error: &clap::Error) -> i32 {
 }
 
 pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
+    cli.validate_local_mode_conflicts()?;
+    if cli.local_developer_mode() {
+        eprintln!(
+            "warning: running in --local developer mode (unprivileged: no UID separation or ext4 project quota)"
+        );
+    }
     let thin_plan = plan_cli_invocation(cli);
     if let Commands::Campaign(args) = &cli.command {
         return run_campaign_invocation(cli, args);
@@ -101,6 +107,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         Commands::Run(args) => {
             let mut plan = plan_run_invocation(args, &run_store_root)?;
             plan.campaign_deployment = cli.campaign_deployment.clone();
+            plan.artifact_dir = cli.artifact_dir.clone();
             if let Some(seed) = run_identity_seed {
                 pin_run_invocation_seed(&mut plan, seed)?;
             }
@@ -112,6 +119,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         Commands::Verify(args) => {
             let mut plan = plan_verify_invocation(args, &run_store_root)?;
             plan.campaign_deployment = cli.campaign_deployment.clone();
+            plan.artifact_dir = cli.artifact_dir.clone();
             Some(plan)
         }
         _ => None,
@@ -120,6 +128,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         Commands::Save(args) => {
             let mut plan = plan_save_invocation(args, &run_store_root, &cli.artifact_dir)?;
             plan.run_plan.campaign_deployment = cli.campaign_deployment.clone();
+            plan.run_plan.artifact_dir = cli.artifact_dir.clone();
             if let Some(seed) = run_identity_seed {
                 pin_run_invocation_seed(&mut plan.run_plan, seed)?;
             }
@@ -131,6 +140,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
         Commands::Resume(args) => {
             let mut plan = plan_resume_invocation(args, &run_store_root)?;
             plan.campaign_deployment = cli.campaign_deployment.clone();
+            plan.artifact_dir = cli.artifact_dir.clone();
             Some(plan)
         }
         _ => None,
@@ -236,7 +246,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                 let backend = backend_plan.resolved_backend.as_ref().ok_or_else(|| {
                     backend_error("local resume completed without a resolved backend")
                 })?;
-                let evidence = observe_local_backend_execution(backend)?;
+                let evidence = observe_local_backend_execution(backend, backend_plan.custody_tier)?;
                 validate_backend_execution_evidence(&backend_plan, &evidence)?;
                 if emit_human && backend_plan.should_announce(cli.quiet) {
                     println!("{}", backend_plan.announcement());
@@ -286,7 +296,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                 let backend = backend_plan.resolved_backend.as_ref().ok_or_else(|| {
                     backend_error("local search completed without a resolved backend")
                 })?;
-                let evidence = observe_local_backend_execution(backend)?;
+                let evidence = observe_local_backend_execution(backend, backend_plan.custody_tier)?;
                 validate_backend_execution_evidence(&backend_plan, &evidence)?;
                 if emit_human && backend_plan.should_announce(cli.quiet) {
                     println!("{}", backend_plan.announcement());
@@ -312,7 +322,8 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                     let backend = backend_plan.resolved_backend.as_ref().ok_or_else(|| {
                         backend_error("local fuzz completed without a resolved backend")
                     })?;
-                    let evidence = observe_local_backend_execution(backend)?;
+                    let evidence =
+                        observe_local_backend_execution(backend, backend_plan.custody_tier)?;
                     validate_backend_execution_evidence(&backend_plan, &evidence)?;
                     if emit_human && backend_plan.should_announce(cli.quiet) {
                         println!("{}", backend_plan.announcement());
@@ -333,7 +344,8 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
                     let backend = backend_plan.resolved_backend.as_ref().ok_or_else(|| {
                         backend_error("local fuzz completed without a resolved backend")
                     })?;
-                    let evidence = observe_local_backend_execution(backend)?;
+                    let evidence =
+                        observe_local_backend_execution(backend, backend_plan.custody_tier)?;
                     validate_backend_execution_evidence(&backend_plan, &evidence)?;
                     if emit_human && backend_plan.should_announce(cli.quiet) {
                         println!("{}", backend_plan.announcement());

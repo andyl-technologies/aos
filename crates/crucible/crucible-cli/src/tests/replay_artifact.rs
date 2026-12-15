@@ -6,6 +6,7 @@ use std::sync::Mutex;
 #[test]
 pub(super) fn cli_search_fuzz_help_surface_lists_wip_flags() {
     let mut command = Cli::command();
+    command.build();
     for (name, needles) in [
         (
             "search",
@@ -2446,6 +2447,7 @@ pub(super) async fn cli_interactive_terminal_sampling_precedes_shutdown_without_
     let evidence = live_qemu_artifact_evidence_from_run(
         LiveQemuArtifactRecipe {
             producer: "run",
+            custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
             terminal_condition: plan.terminal_condition,
             max_virtual_time_ticks: plan.max_virtual_time_ticks,
             max_quanta: plan.max_quanta,

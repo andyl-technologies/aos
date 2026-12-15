@@ -17,8 +17,28 @@ pub fn run_guarded_default_campaign(
     run_guarded_default_campaign_with_host(request, host)
 }
 
-pub(in super::super) fn run_guarded_default_campaign_with_host<H>(
-    request: GuardedDefaultCampaignRunRequest,
+/// Executes one explicit single-developer unprivileged local campaign run.
+///
+/// Uses [`crucible_qemu_host::LocalUnprivilegedAttemptHostFactory`] instead of
+/// the production cgroup/project-quota allocator while preserving the exact
+/// same campaign repository, scheduler, replay closure, and observation flow.
+///
+/// # Errors
+///
+/// Returns [`GuardedDefaultCampaignRunError`] under the same conditions as
+/// [`run_guarded_default_campaign`].
+pub fn run_local_developer_default_campaign(
+    request: GuardedDefaultCampaignRunRequest<
+        crucible_qemu_host::LocalUnprivilegedAttemptHostConfig,
+    >,
+) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError> {
+    let host = crucible_qemu_host::LocalUnprivilegedAttemptHostFactory::open(request.host.clone())
+        .map_err(GuardedDefaultCampaignRunError::Host)?;
+    run_guarded_default_campaign_with_host(request, host)
+}
+
+pub(in super::super) fn run_guarded_default_campaign_with_host<H, C>(
+    request: GuardedDefaultCampaignRunRequest<C>,
     host: H,
 ) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError>
 where
@@ -165,8 +185,8 @@ where
     )
 }
 
-pub(super) fn run_guarded_default_campaign_with_repository<R>(
-    request: GuardedDefaultCampaignRunRequest,
+pub(super) fn run_guarded_default_campaign_with_repository<R, C>(
+    request: GuardedDefaultCampaignRunRequest<C>,
     runner: R,
     execution_evidence: QemuAttemptExecutionEvidence,
     repository: Arc<CampaignRepository>,
@@ -423,8 +443,8 @@ where
     )
 }
 
-pub(super) fn campaign_run_exact_checkpoint_store<E>(
-    request: &GuardedDefaultCampaignRunRequest,
+pub(super) fn campaign_run_exact_checkpoint_store<E, C>(
+    request: &GuardedDefaultCampaignRunRequest<C>,
 ) -> Result<Arc<ExactCheckpointStore>, GuardedDefaultCampaignRunError<E>>
 where
     E: Error + 'static,
@@ -459,8 +479,8 @@ where
         )
 }
 
-fn default_run_lineage<E>(
-    request: &GuardedDefaultCampaignRunRequest,
+fn default_run_lineage<E, C>(
+    request: &GuardedDefaultCampaignRunRequest<C>,
     scenario_content: crucible_campaign::ScenarioArtifactId,
     genesis_content: crucible_campaign::ConfigurationArtifactId,
 ) -> Result<CampaignLineage, GuardedDefaultCampaignRunError<E>>
@@ -498,8 +518,8 @@ where
     .map_err(GuardedDefaultCampaignRunError::Codec)
 }
 
-pub(super) fn validate_initial_replay<E>(
-    request: &GuardedDefaultCampaignRunRequest,
+pub(super) fn validate_initial_replay<E, C>(
+    request: &GuardedDefaultCampaignRunRequest<C>,
 ) -> Result<(), GuardedDefaultCampaignRunError<E>>
 where
     E: Error + 'static,

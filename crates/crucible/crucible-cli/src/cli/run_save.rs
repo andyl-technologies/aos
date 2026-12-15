@@ -371,6 +371,7 @@ pub(super) fn run_local_qemu_resume_workflow(
         append_qemu_control_plane_execution_proof(
             &mut outcome,
             backend,
+            backend_plan.custody_tier,
             "resume-campaign-default-path",
         );
         return Ok(outcome);

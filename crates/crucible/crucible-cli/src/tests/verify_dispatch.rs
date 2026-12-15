@@ -994,6 +994,7 @@ pub(super) fn cli_backend_selection_rejects_execution_identity_divergence()
         evidence_override: Some(BackendExecutionEvidence::LocalProduction {
             build_id: content_address_bytes(b"different-qemu-build"),
             plugin_abi: required_qemu_plugin_abi(),
+            custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
         }),
         ..RecordingBackendCommandRunner::default()
     };
@@ -1044,7 +1045,10 @@ pub(super) fn cli_backend_execution_observation_reloads_invoked_artifact_identit
     };
     *qemu_build_id = content_address_bytes(b"identity-not-present-in-invoked-artifacts");
 
-    let observed = observe_local_backend_execution(&executed_backend)?;
+    let observed = observe_local_backend_execution(
+        &executed_backend,
+        crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
+    )?;
     let error = validate_backend_execution_evidence(
         &BackendSelectionPlan {
             resolved_backend: Some(executed_backend),
@@ -1411,6 +1415,7 @@ pub(super) fn cli_determinism_ergonomics_failure_artifact_carries_resolved_seed_
             bisect: None,
             bounded_scheduler_preemption: false,
             formal_oracle: FormalOracleArgs::default(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         },
     )?;
@@ -1607,6 +1612,7 @@ pub(super) fn cli_replay_validates_reproduction_artifact() -> Result<(), Box<dyn
             bisect: None,
             bounded_scheduler_preemption: false,
             formal_oracle: FormalOracleArgs::default(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         },
     )?;
@@ -2726,6 +2732,7 @@ pub(super) fn cli_replay_rejects_build_identity_mismatch_with_identity_exit()
             bisect: None,
             bounded_scheduler_preemption: false,
             formal_oracle: FormalOracleArgs::default(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         },
     ) {
@@ -2771,6 +2778,7 @@ pub(super) fn cli_replay_rejects_selected_qemu_file_identity_mismatch_with_ident
             bisect: None,
             bounded_scheduler_preemption: false,
             formal_oracle: FormalOracleArgs::default(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         },
     ) {
@@ -2837,6 +2845,7 @@ pub(super) fn cli_replay_rejects_duplicate_singleton_lines() -> Result<(), Box<d
             bisect: None,
             bounded_scheduler_preemption: false,
             formal_oracle: FormalOracleArgs::default(),
+            local: false,
             guest_assets: GuestAssetArgs::default(),
         },
     ) {

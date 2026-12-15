@@ -65,6 +65,7 @@ impl BackendSelectionPlan {
             ) => Some(BackendExecutionEvidence::LocalProduction {
                 build_id: qemu_build_id.clone(),
                 plugin_abi: plugin_abi.clone(),
+                custody_tier: self.custody_tier,
             }),
             (BackendExecutionTarget::RemoteDaemon, None, Some(daemon)) => {
                 Some(BackendExecutionEvidence::RemoteDaemon {
@@ -78,6 +79,7 @@ impl BackendSelectionPlan {
 
 pub(crate) fn observe_local_backend_execution(
     backend: &ResolvedLocalBackend,
+    custody_tier: crucible_daemon::QemuProcessIsolationTier,
 ) -> Result<BackendExecutionEvidence, CliError> {
     match backend {
         #[cfg(any(test, feature = "test-double"))]
@@ -87,6 +89,7 @@ pub(crate) fn observe_local_backend_execution(
             Ok(BackendExecutionEvidence::LocalProduction {
                 build_id: observed.qemu_build_id,
                 plugin_abi: observed.plugin_abi,
+                custody_tier,
             })
         }
     }

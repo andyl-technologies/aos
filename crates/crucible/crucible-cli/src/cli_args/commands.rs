@@ -35,6 +35,13 @@ pub(crate) struct RunArgs {
     /// Stream the live status line alongside the trace.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) watch: bool,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
     #[command(flatten)]
@@ -94,6 +101,13 @@ pub(crate) struct VerifyArgs {
     /// Diff two existing reproduction artifacts instead of running.
     #[arg(long, value_names = ["a", "b"], num_args = 2)]
     pub(crate) compare: Vec<PathBuf>,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
     #[command(flatten)]
@@ -169,6 +183,13 @@ pub(crate) struct SaveArgs {
     /// Durable exact checkpoint store directory.
     #[arg(long, value_name = "dir")]
     pub(crate) checkpoint_store: Option<PathBuf>,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
 }
@@ -198,6 +219,13 @@ pub(crate) struct ResumeArgs {
     /// Durable exact checkpoint store directory.
     #[arg(long, value_name = "dir")]
     pub(crate) checkpoint_store: Option<PathBuf>,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
 }
@@ -219,6 +247,13 @@ pub(crate) struct ReplayArgs {
     /// Inject and require authenticated bounded host scheduler preemption during live QEMU replay.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) bounded_scheduler_preemption: bool,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
     #[command(flatten)]
@@ -256,6 +291,13 @@ pub(crate) struct SearchArgs {
     /// Load backend-retained assertion evidence.
     #[arg(long, value_name = "path")]
     pub(crate) retained_evidence: Option<PathBuf>,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
 }
@@ -294,6 +336,13 @@ pub(crate) struct FuzzArgs {
     /// Write the signed findings ledger to this path.
     #[arg(long, value_name = "path")]
     pub(crate) findings_out: Option<PathBuf>,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
 }
@@ -458,6 +507,13 @@ pub(crate) struct DebugArgs {
     /// Fail when the guest agent produces no response for this duration.
     #[arg(long, value_name = "dur")]
     pub(crate) guest_idle_timeout: Option<String>,
+    /// Run locally as the current unprivileged user without a guarded deployment file.
+    #[arg(
+        long,
+        action = ArgAction::SetTrue,
+        conflicts_with_all = ["campaign_deployment", "daemon"]
+    )]
+    pub(crate) local: bool,
     #[command(flatten)]
     pub(crate) formal_oracle: FormalOracleArgs,
     #[command(flatten)]

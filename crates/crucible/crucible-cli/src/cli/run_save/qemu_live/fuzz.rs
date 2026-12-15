@@ -5,7 +5,6 @@ use super::*;
 use crucible_campaign::{StopCondition, StopOutcome};
 use crucible_daemon::qemu_campaign_lifecycle::{
     GuardedCampaignExploration, GuardedCampaignExplorationStrategy, GuardedDefaultCampaignRun,
-    GuardedDefaultCampaignRunRequest, run_guarded_default_campaign,
 };
 
 #[path = "fuzz/corpus.rs"]
@@ -23,30 +22,32 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
         .as_ref()
         .ok_or_else(|| backend_error("local QEMU fuzz requires a resolved backend"))?;
     let family = load_fuzz_family(plan)?;
+    let authority = crate::cli_verify_serve::resolve_cli_qemu_host_authority(
+        plan.campaign_deployment.as_deref(),
+        plan.local_developer_mode,
+        &plan.artifact_dir,
+    )?;
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
     let config = crucible_daemon::with_production_qemu_coverage(
-        production_qemu_lifecycle_config(backend, &plan.guest_assets)?,
+        qemu_lifecycle_config_for_authority(backend, &authority, &plan.guest_assets)?,
         true,
     )
     .with_run_ceiling_ticks(LIVE_FUZZ_RUN_CEILING_TICKS)
     .with_quantum_budget(LIVE_FUZZ_QUANTUM_LIMIT)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
-    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
-    let verify_determinism_findings = deployment.verify_determinism_findings;
-    if deployment.resources.maximum_execution_quanta() < LIVE_FUZZ_QUANTUM_LIMIT {
+    if authority.resources().maximum_execution_quanta() < LIVE_FUZZ_QUANTUM_LIMIT {
         return Err(backend_error(format!(
             "campaign deployment admits {} execution quanta, below the fuzz requirement of {}",
-            deployment.resources.maximum_execution_quanta(),
+            authority.resources().maximum_execution_quanta(),
             LIVE_FUZZ_QUANTUM_LIMIT,
         )));
     }
     let execution_context = QemuFuzzExecutionContext {
         config: &config,
-        host: &deployment.host,
-        resources: deployment.resources,
-        verify_determinism_findings,
+        authority: &authority,
+        resources: authority.resources(),
         plan,
         backend_plan,
     };
@@ -148,7 +149,12 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
         execution.findings,
         execution.reproduction_artifacts,
     )?;
-    append_qemu_control_plane_execution_proof(&mut outcome, backend, "fuzz-live-campaign");
+    append_qemu_control_plane_execution_proof(
+        &mut outcome,
+        backend,
+        backend_plan.custody_tier,
+        "fuzz-live-campaign",
+    );
     Ok(outcome)
 }
 
@@ -286,9 +292,8 @@ fn qemu_fuzz_campaign_stop_label(stop: &StopOutcome) -> String {
 
 struct QemuFuzzExecutionContext<'a> {
     config: &'a production_api::ProductionVmLifecycleConfig,
-    host: &'a crucible_daemon::LinuxQemuAttemptHostConfig,
+    authority: &'a crate::cli_verify_serve::CliQemuHostAuthority,
     resources: crucible_campaign::AttemptResourceLimits,
-    verify_determinism_findings: bool,
     plan: &'a FuzzDriverPlan,
     backend_plan: &'a BackendSelectionPlan,
 }
@@ -465,7 +470,9 @@ fn execute_qemu_fuzz_iterations(
             .sample_coverage_guided(context.plan.config, sequence, &guidance)
             .map_err(|error| backend_error(format!("sample QEMU fuzz family: {error}")))?;
         let form = pinned.into_form();
-        let run_plan = qemu_fuzz_iteration_plan(sequence, form.clone());
+        let mut run_plan = qemu_fuzz_iteration_plan(sequence, form.clone());
+        run_plan.local_developer_mode = context.plan.local_developer_mode;
+        run_plan.artifact_dir = context.plan.artifact_dir.clone();
         let parent = select_qemu_fuzz_parent(
             &execution.corpus_candidates,
             &form,
@@ -481,26 +488,36 @@ fn execute_qemu_fuzz_iterations(
         )
         .and_then(|exploration| exploration.with_execution_quanta_timeout(LIVE_FUZZ_QUANTUM_LIMIT))
         .map_err(|error| backend_error(format!("build QEMU fuzz exploration: {error}")))?;
-        let request = GuardedDefaultCampaignRunRequest::new(
+        let campaign = crate::cli_verify_serve::run_default_campaign_with_authority(
+            context.authority,
             form.clone(),
             form.scenario_def().seed(),
             env!("CARGO_PKG_VERSION"),
             qemu_build_id(context.backend_plan)?,
             context.config.clone(),
-            context.host.clone(),
             context.resources,
-        );
-        let request = match parent {
-            Some(candidate) => request.with_initial_replay(
-                candidate.artifact.schedule().clone(),
-                Some(candidate.replay_closure.clone()),
-            ),
-            None => request,
-        }
-        .with_exploration(exploration);
-        let request =
-            apply_guarded_campaign_determinism_policy(request, context.verify_determinism_findings);
-        let campaign = run_guarded_default_campaign(request).map_err(|error| {
+            |request| {
+                let request = match parent {
+                    Some(candidate) => request.with_initial_replay(
+                        candidate.artifact.schedule().clone(),
+                        Some(candidate.replay_closure.clone()),
+                    ),
+                    None => request,
+                };
+                request.with_exploration(exploration)
+            },
+            |request| {
+                let request = match parent {
+                    Some(candidate) => request.with_initial_replay(
+                        candidate.artifact.schedule().clone(),
+                        Some(candidate.replay_closure.clone()),
+                    ),
+                    None => request,
+                };
+                request.with_exploration(exploration)
+            },
+        )
+        .map_err(|error| {
             backend_error(format!(
                 "execute QEMU fuzz iteration {sequence} through campaign owner: {}",
                 crate::cli_verify_serve::campaign_run::format_error_chain(&error),
@@ -756,6 +773,8 @@ fn qemu_fuzz_iteration_plan(
         request_seed: Some(scenario.seed()),
         save_store_root: None,
         campaign_deployment: None,
+        local_developer_mode: false,
+        artifact_dir: PathBuf::from("./.crucible"),
         scenario: RunScenarioRef::BuiltInExample {
             name: format!("fuzz-iteration-{sequence}"),
             form,

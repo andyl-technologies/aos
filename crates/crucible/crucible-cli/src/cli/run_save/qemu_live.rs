@@ -160,6 +160,7 @@ fn validate_live_qemu_probe_evidence(
     let observed = BackendExecutionEvidence::LocalProduction {
         build_id: evidence.qemu_build_id.clone(),
         plugin_abi: evidence.plugin_abi.clone(),
+        custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
     };
     let plan = BackendSelectionPlan {
         subcommand: CliSubcommand::Selftest,
@@ -167,6 +168,7 @@ fn validate_live_qemu_probe_evidence(
         requested_backend: Backend::Qemu,
         resolved_backend: Some(backend.clone()),
         reason: BackendSelectionReason::ExplicitQemu,
+        custody_tier: crucible_daemon::QemuProcessIsolationTier::ProductionGuarded,
         daemon: None,
         daemon_security: None,
         remote_uses_control_api: false,
@@ -289,17 +291,25 @@ pub(crate) fn run_local_qemu_verify_workflow(
         .map(|plan| crucible_engine::Seed::from_u64(plan.seed.value))
         .unwrap_or_else(|| scenario.scenario_def().seed());
     let seeded_scenario = reseed_run_scenario_ref(scenario, request_seed)?;
+    let authority = crate::cli_verify_serve::resolve_cli_qemu_host_authority(
+        verify_plan.campaign_deployment.as_deref(),
+        verify_plan.local_developer_mode,
+        &verify_plan.artifact_dir,
+    )?;
     let mut witnesses = Vec::with_capacity(verify_plan.reductions.len());
     for reduction in &verify_plan.reductions {
         let mut run_plan =
             verify_run_invocation_plan(seeded_scenario.clone(), request_seed, reduction.clone());
         run_plan.campaign_deployment = verify_plan.campaign_deployment.clone();
+        run_plan.local_developer_mode = verify_plan.local_developer_mode;
+        run_plan.artifact_dir = verify_plan.artifact_dir.clone();
         run_plan.guest_assets = verify_plan.guest_assets.clone();
         run_plan.startup_commands = vec![SessionCommandKind::Start, SessionCommandKind::Continue];
         run_plan.initial_control_commands = vec![SessionCommandKind::Query];
         run_plan.collect_execution_fingerprints = false;
         let (lifecycle, preemption_evidence) = verify_qemu_lifecycle_config(
             backend,
+            &authority,
             seeded_scenario.scenario_form(),
             reduction.host_profile,
             &verify_plan.store_root,
@@ -350,6 +360,7 @@ pub(crate) fn run_local_qemu_verify_workflow(
     append_qemu_control_plane_execution_proof(
         &mut outcome,
         backend,
+        authority.custody_tier(),
         "verify-campaign-default-path",
     );
     Ok(outcome)
@@ -444,6 +455,7 @@ pub(crate) fn scenario_run_ceiling_ticks(scenario: &crucible_engine::ScenarioDef
 
 fn verify_qemu_lifecycle_config(
     backend: &ResolvedLocalBackend,
+    authority: &crate::cli_verify_serve::CliQemuHostAuthority,
     scenario: &crucible_engine::ScenarioDefForm,
     profile: VerifyHostProfile,
     store_root: &Path,
@@ -465,7 +477,7 @@ fn verify_qemu_lifecycle_config(
     let artifacts: Arc<dyn crucible_engine::DagStore> = Arc::new(
         crucible_engine::LocalDagStore::new(store_root.to_path_buf()),
     );
-    let mut config = production_qemu_lifecycle_config(backend, guest_assets)?
+    let mut config = qemu_lifecycle_config_for_authority(backend, authority, guest_assets)?
         .with_run_ceiling_ticks(scenario_run_ceiling_ticks(scenario))
         .with_maximum_host_workers(profile.executor_workers)
         .with_world_artifacts(artifacts.clone())
@@ -720,9 +732,29 @@ pub(crate) fn required_scheduler_preemption_snapshot(
     Ok(snapshot)
 }
 
+pub(crate) fn qemu_lifecycle_config_for_authority(
+    backend: &ResolvedLocalBackend,
+    authority: &crate::cli_verify_serve::CliQemuHostAuthority,
+    overrides: &GuestAssetOverrides,
+) -> Result<production_api::ProductionVmLifecycleConfig, CliError> {
+    production_qemu_lifecycle_config_with_run_state_root(
+        backend,
+        overrides,
+        authority.local_run_state_root().map(Path::to_path_buf),
+    )
+}
+
 pub(crate) fn production_qemu_lifecycle_config(
     backend: &ResolvedLocalBackend,
     overrides: &GuestAssetOverrides,
+) -> Result<production_api::ProductionVmLifecycleConfig, CliError> {
+    production_qemu_lifecycle_config_with_run_state_root(backend, overrides, None)
+}
+
+fn production_qemu_lifecycle_config_with_run_state_root(
+    backend: &ResolvedLocalBackend,
+    overrides: &GuestAssetOverrides,
+    local_run_state_root: Option<PathBuf>,
 ) -> Result<production_api::ProductionVmLifecycleConfig, CliError> {
     let (qemu, plugin) = match backend {
         ResolvedLocalBackend::Qemu { qemu, plugin, .. } => (qemu, plugin),
@@ -748,7 +780,12 @@ pub(crate) fn production_qemu_lifecycle_config(
     let run_state_root = overrides
         .run_state_root
         .clone()
-        .or_else(|| std::env::var_os("CRUCIBLE_RUN_STATE_ROOT").map(PathBuf::from))
+        .or_else(|| {
+            std::env::var_os("CRUCIBLE_RUN_STATE_ROOT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .or(local_run_state_root)
         .ok_or_else(|| {
             backend_error(
                 "production QEMU lifecycle requires --run-state-root or CRUCIBLE_RUN_STATE_ROOT for durable process recovery",
@@ -813,6 +850,7 @@ pub(crate) fn production_qemu_lifecycle_config(
 pub(crate) fn append_qemu_control_plane_execution_proof(
     outcome: &mut BackendCommandOutcome,
     backend: &ResolvedLocalBackend,
+    custody_tier: crucible_daemon::QemuProcessIsolationTier,
     operation: &'static str,
 ) {
     let (qemu_build_id, plugin_abi) = match backend {
@@ -825,7 +863,8 @@ pub(crate) fn append_qemu_control_plane_execution_proof(
         ResolvedLocalBackend::Double => return,
     };
     outcome.stdout.push(format!(
-        "qemu-live\toperation={operation}\tqemu_build_id={qemu_build_id}\tplugin_abi={plugin_abi}"
+        "qemu-live\toperation={operation}\tqemu_build_id={qemu_build_id}\tplugin_abi={plugin_abi}\tcustody_tier={}",
+        custody_tier.label(),
     ));
     outcome.canonical_log.push(CanonicalLogEntry {
         sequence: outcome.canonical_log.len() as u64,

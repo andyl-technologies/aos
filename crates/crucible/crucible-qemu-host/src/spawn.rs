@@ -66,8 +66,8 @@ const GUARDED_IMAGE_TOOL_POLL_INTERVAL: Duration = Duration::from_millis(2);
 pub(crate) use contract::QemuChildCredentials;
 use contract::*;
 pub use contract::{
-    QemuChildProcessContract, QemuGuardedImagePreparationError, QemuSpawnError,
-    QemuSpawnHostResources, QemuSpawnSetupResources, QemuSpawnedChild,
+    QemuChildProcessContract, QemuGuardedImagePreparationError, QemuProcessIsolationTier,
+    QemuSpawnError, QemuSpawnHostResources, QemuSpawnSetupResources, QemuSpawnedChild,
 };
 use guarded_probe::*;
 pub(crate) use guarded_probe::{guarded_qemu_process_command, run_guarded_qemu_setup_probe};
@@ -213,10 +213,10 @@ fn spawn_process_with_resources(
         libc::getpid()
     };
     let process_contract = process_contract.map(|contract| ChildProcessContractRaw {
-        cgroup_procs: contract.cgroup_procs.as_raw_fd(),
+        cgroup_procs: contract.cgroup_procs.as_ref().map(AsRawFd::as_raw_fd),
         cancellation_event: contract.cancellation_event.as_raw_fd(),
         maximum_file_bytes: contract.maximum_writable_bytes,
-        credentials: contract.credentials,
+        credentials: contract.switch_credentials,
     });
     let pinned_run_directory = PreparedRunDirectoryRaw {
         directory: run_directory.directory.as_raw_fd(),

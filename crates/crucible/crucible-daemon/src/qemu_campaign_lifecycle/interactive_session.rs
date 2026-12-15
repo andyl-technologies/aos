@@ -13,13 +13,18 @@ use crate::crucible_qemu_session::{
 use crate::qemu_lifecycle_launcher::{
     DebugReplayCandidateFactory, QemuAttemptProductionVmNodeLauncher,
 };
+use crate::qemu_resource_guard::QemuAttemptSelectedHostResourceFactory;
 use crate::{
     ProductionVmLifecycleConfig, ProductionVmLifecycleLoop, QemuAttemptGenerationResourceOwner,
+    QemuAttemptHostResourceFactory,
 };
 use crucible_campaign::{AttemptResourceLimits, ExactCheckpointId, ExecutionRetentionIntent};
 use crucible_control_api::LifecycleApiError;
 use crucible_engine::{Configuration, ScenarioDef, ScenarioDefForm};
-use crucible_qemu_host::{LinuxQemuAttemptHostConfig, QemuVmRealizationError};
+use crucible_qemu_host::{
+    LinuxQemuAttemptHostConfig, LocalUnprivilegedAttemptHostConfig,
+    LocalUnprivilegedAttemptHostFactory, QemuVmRealizationError,
+};
 use thiserror::Error;
 
 use super::{
@@ -79,6 +84,46 @@ pub fn build_guarded_interactive_qemu_session(
 
     let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
         .map_err(InteractiveQemuSessionError::Host)?;
+    build_interactive_qemu_session_with_host(scenario, source, lifecycle_config, host, resources)
+}
+
+/// Builds one fresh interactive QEMU lifecycle using explicit local developer mode.
+///
+/// The returned lifecycle and any debugger `replay_candidate()` worlds it spawns
+/// run strictly on [`LocalUnprivilegedAttemptHostFactory`] without touching
+/// production guarded host allocators.
+///
+/// # Errors
+///
+/// Returns [`InteractiveQemuSessionError`] under the same conditions as
+/// [`build_guarded_interactive_qemu_session`].
+pub fn build_local_developer_interactive_qemu_session(
+    scenario: &ScenarioDef,
+    source: &ScenarioDefForm,
+    lifecycle_config: ProductionVmLifecycleConfig,
+    host_config: LocalUnprivilegedAttemptHostConfig,
+    resources: AttemptResourceLimits,
+) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError> {
+    validate_source(scenario, source)?;
+    validate_fresh_qemu_scenario_resources(source, resources)
+        .map_err(InteractiveQemuSessionError::ScenarioResources)?;
+
+    let host = LocalUnprivilegedAttemptHostFactory::open(host_config)
+        .map_err(InteractiveQemuSessionError::Host)?;
+    build_interactive_qemu_session_with_host(scenario, source, lifecycle_config, host, resources)
+}
+
+fn build_interactive_qemu_session_with_host<H>(
+    scenario: &ScenarioDef,
+    source: &ScenarioDefForm,
+    lifecycle_config: ProductionVmLifecycleConfig,
+    host: H,
+    resources: AttemptResourceLimits,
+) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError>
+where
+    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory + Send + 'static,
+    H::Owner: Send + 'static,
+{
     let resource_guards = SharedInteractiveResourceGuardFactory::new(
         ComposedQemuAttemptResourceGuardFactory::new(host),
     );
@@ -131,6 +176,71 @@ pub fn build_guarded_resumed_qemu_session(
 
     let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
         .map_err(InteractiveQemuSessionError::Host)?;
+    build_resumed_qemu_session_with_host(
+        checkpoints,
+        checkpoint,
+        scenario,
+        source,
+        configuration,
+        lifecycle_config,
+        host,
+        resources,
+    )
+}
+
+/// Restores one QEMU lifecycle from a durable exact checkpoint in explicit local developer mode.
+///
+/// # Errors
+///
+/// Returns [`InteractiveQemuSessionError`] under the same conditions as
+/// [`build_guarded_resumed_qemu_session`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_local_developer_resumed_qemu_session(
+    checkpoints: &ExactCheckpointStore,
+    checkpoint: ExactCheckpointId,
+    scenario: &ScenarioDef,
+    source: &ScenarioDefForm,
+    configuration: &Configuration,
+    lifecycle_config: ProductionVmLifecycleConfig,
+    host_config: LocalUnprivilegedAttemptHostConfig,
+    resources: AttemptResourceLimits,
+) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError> {
+    validate_source(scenario, source)?;
+    if configuration.def != *scenario {
+        return Err(InteractiveQemuSessionError::ScenarioIdentityMismatch);
+    }
+    validate_fresh_qemu_scenario_resources(source, resources)
+        .map_err(InteractiveQemuSessionError::ScenarioResources)?;
+
+    let host = LocalUnprivilegedAttemptHostFactory::open(host_config)
+        .map_err(InteractiveQemuSessionError::Host)?;
+    build_resumed_qemu_session_with_host(
+        checkpoints,
+        checkpoint,
+        scenario,
+        source,
+        configuration,
+        lifecycle_config,
+        host,
+        resources,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_resumed_qemu_session_with_host<H>(
+    checkpoints: &ExactCheckpointStore,
+    checkpoint: ExactCheckpointId,
+    scenario: &ScenarioDef,
+    source: &ScenarioDefForm,
+    configuration: &Configuration,
+    lifecycle_config: ProductionVmLifecycleConfig,
+    host: H,
+    resources: AttemptResourceLimits,
+) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError>
+where
+    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory + Send + 'static,
+    H::Owner: Send + 'static,
+{
     let resource_guards = SharedInteractiveResourceGuardFactory::new(
         ComposedQemuAttemptResourceGuardFactory::new(host),
     );
@@ -163,15 +273,24 @@ pub fn build_guarded_resumed_qemu_session(
         .map_err(InteractiveQemuSessionError::Lifecycle)
 }
 
-#[derive(Clone)]
-struct SharedInteractiveResourceGuardFactory {
-    inner: Arc<Mutex<ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory>>>,
+struct SharedInteractiveResourceGuardFactory<H> {
+    inner: Arc<Mutex<ComposedQemuAttemptResourceGuardFactory<H>>>,
 }
 
-impl SharedInteractiveResourceGuardFactory {
-    fn new(
-        inner: ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory>,
-    ) -> Self {
+impl<H> Clone for SharedInteractiveResourceGuardFactory<H> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<H> SharedInteractiveResourceGuardFactory<H>
+where
+    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory + Send + 'static,
+    H::Owner: Send + 'static,
+{
+    fn new(inner: ComposedQemuAttemptResourceGuardFactory<H>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
@@ -205,8 +324,13 @@ impl SharedInteractiveResourceGuardFactory {
     }
 }
 
-impl QemuAttemptResourceGuardFactory for SharedInteractiveResourceGuardFactory {
-    type Guard = <ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory> as QemuAttemptResourceGuardFactory>::Guard;
+impl<H> QemuAttemptResourceGuardFactory for SharedInteractiveResourceGuardFactory<H>
+where
+    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory + Send + 'static,
+    H::Owner: Send + 'static,
+{
+    type Guard =
+        <ComposedQemuAttemptResourceGuardFactory<H> as QemuAttemptResourceGuardFactory>::Guard;
 
     fn begin(
         &mut self,

@@ -410,3 +410,135 @@ fn cli_process_rejects_normative_conflicts_and_incomplete_alternatives()
     }
     Ok(())
 }
+
+#[test]
+fn cli_help_exposes_local_mode_on_single_developer_subcommands_only() -> Result<(), Box<dyn Error>>
+{
+    for subcommand in [
+        "run", "verify", "replay", "save", "resume", "debug", "search", "fuzz",
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args([subcommand, "--help"])
+            .output()?;
+        assert!(
+            output.status.success(),
+            "crucible {subcommand} --help should exit 0"
+        );
+        let stdout = String::from_utf8(output.stdout)?;
+        assert!(
+            stdout.contains("--local"),
+            "{subcommand} --help must expose --local:\n{stdout}",
+        );
+    }
+
+    for (label, args) in [
+        (
+            "serve",
+            &["serve", "--listen", "127.0.0.1:0", "--local"][..],
+        ),
+        ("selftest", &["selftest", "--local"][..]),
+        ("campaign", &["campaign", "--local", "list"][..]),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args(args)
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{label} must reject --local with exit 64; stderr=`{}`",
+            String::from_utf8_lossy(&output.stderr),
+        );
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("unexpected argument '--local'"),
+            "{label} must report --local as an unexpected argument:\n{stderr}",
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn cli_local_mode_conflicts_with_campaign_deployment_and_daemon() -> Result<(), Box<dyn Error>> {
+    for (label, args) in [
+        (
+            "run --local --campaign-deployment",
+            &[
+                "run",
+                "scenario.toml",
+                "--local",
+                "--campaign-deployment",
+                "/tmp/deploy.toml",
+            ][..],
+        ),
+        (
+            "global --campaign-deployment then run --local",
+            &[
+                "--campaign-deployment",
+                "/tmp/deploy.toml",
+                "run",
+                "scenario.toml",
+                "--local",
+            ][..],
+        ),
+        (
+            "run --local --daemon",
+            &[
+                "run",
+                "scenario.toml",
+                "--local",
+                "--daemon",
+                "http://127.0.0.1:8080",
+            ][..],
+        ),
+        (
+            "global --daemon then verify --local",
+            &[
+                "--daemon",
+                "http://127.0.0.1:8080",
+                "verify",
+                "scenario.toml",
+                "--local",
+            ][..],
+        ),
+        (
+            "replay --local --campaign-deployment",
+            &[
+                "replay",
+                "artifact.bin",
+                "--local",
+                "--campaign-deployment",
+                "/tmp/deploy.toml",
+            ][..],
+        ),
+        (
+            "debug --local --daemon",
+            &[
+                "debug",
+                "artifact.bin",
+                "--local",
+                "--daemon",
+                "http://127.0.0.1:8080",
+            ][..],
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
+            .args(args)
+            .output()?;
+        assert_eq!(
+            output.status.code(),
+            Some(64),
+            "{label} must exit 64; stdout=`{}` stderr=`{}`",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        );
+        assert!(output.stdout.is_empty(), "{label} wrote stdout");
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(
+            stderr.contains("cannot be used with") || stderr.contains("cannot be combined with"),
+            "{label} must explain the conflict:\n{stderr}",
+        );
+    }
+
+    Ok(())
+}

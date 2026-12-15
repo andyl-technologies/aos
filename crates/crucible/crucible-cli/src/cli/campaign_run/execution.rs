@@ -34,11 +34,12 @@ pub(super) fn execute_local_qemu_campaign_with_cancellation(
         None
     };
 
-    let deployment_path =
-        resolve_guarded_campaign_deployment_path(run_plan.campaign_deployment.as_deref())?;
-    let deployment = load_campaign_run_deployment(&deployment_path)?;
-    let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let verify_determinism_findings = deployment.verify_determinism_findings;
+    let authority = resolve_cli_qemu_host_authority(
+        run_plan.campaign_deployment.as_deref(),
+        run_plan.local_developer_mode,
+        &run_plan.artifact_dir,
+    )?;
+    let resources = guarded_run_resources(authority.resources(), run_plan.max_quanta)?;
     let qemu_build_id = match backend {
         ResolvedLocalBackend::Qemu { qemu_build_id, .. } => qemu_build_id.clone(),
         #[cfg(any(test, feature = "test-double"))]
@@ -52,29 +53,40 @@ pub(super) fn execute_local_qemu_campaign_with_cancellation(
     let seed = run_plan
         .request_seed
         .unwrap_or_else(|| scenario.scenario_def().seed());
-    let request = GuardedDefaultCampaignRunRequest::new(
+    let stop = guarded_discovery_stop(run_plan)?;
+    let watch = run_plan.watch_streams_live_status;
+
+    let configure_request = |mut request: GuardedDefaultCampaignRunRequest<_>| {
+        request = request.with_discovery_stop(stop.clone());
+        if let Some(cancellation) = cancellation.clone() {
+            request = request.with_execution_cancellation(cancellation);
+        }
+        if watch {
+            request = request.with_watch_frames();
+        }
+        request
+    };
+    let campaign = run_default_campaign_with_authority(
+        &authority,
         scenario,
         seed,
         env!("CARGO_PKG_VERSION"),
         qemu_build_id,
         lifecycle,
-        deployment.host,
         resources,
+        configure_request,
+        |mut request| {
+            request = request.with_discovery_stop(stop.clone());
+            if let Some(cancellation) = cancellation.clone() {
+                request = request.with_execution_cancellation(cancellation);
+            }
+            if watch {
+                request = request.with_watch_frames();
+            }
+            request
+        },
     )
-    .with_discovery_stop(guarded_discovery_stop(run_plan)?);
-    let request = match cancellation {
-        Some(cancellation) => request.with_execution_cancellation(cancellation),
-        None => request,
-    };
-    let request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);
-    let request = if run_plan.watch_streams_live_status {
-        request.with_watch_frames()
-    } else {
-        request
-    };
-
-    let campaign = run_guarded_default_campaign(request)
-        .map_err(|error| campaign_run_error("execute shared campaign owner", error))?;
+    .map_err(|error| campaign_run_error("execute shared campaign owner", error))?;
     if let Some((resolved, shared_sink)) = formal_oracles {
         let _evaluation =
             resolved.drain_and_evaluate(&shared_sink, campaign.evidence().quanta())?;

@@ -248,6 +248,50 @@ struct Cli {
     command: Commands,
 }
 
+impl Cli {
+    pub(crate) fn local_developer_mode(&self) -> bool {
+        match &self.command {
+            Commands::Run(args) => args.local,
+            Commands::Verify(args) => args.local,
+            Commands::Save(args) => args.local,
+            Commands::Resume(args) => args.local,
+            Commands::Replay(args) => args.local,
+            Commands::Search(args) => args.local,
+            Commands::Fuzz(args) => args.local,
+            Commands::Debug(args) => args.local,
+            Commands::Selftest(_)
+            | Commands::Triage(_)
+            | Commands::Serve(_)
+            | Commands::Campaign(_)
+            | Commands::Store(_)
+            | Commands::Completions(_) => false,
+        }
+    }
+
+    pub(crate) fn custody_tier(&self) -> crucible_daemon::QemuProcessIsolationTier {
+        if self.local_developer_mode() {
+            crucible_daemon::QemuProcessIsolationTier::LocalDeveloperUnprivileged
+        } else {
+            crucible_daemon::QemuProcessIsolationTier::ProductionGuarded
+        }
+    }
+
+    pub(crate) fn validate_local_mode_conflicts(&self) -> Result<(), CliError> {
+        if !self.local_developer_mode() {
+            return Ok(());
+        }
+        if self.campaign_deployment.is_some() {
+            return Err(usage_error(
+                "--local cannot be combined with --campaign-deployment",
+            ));
+        }
+        if self.daemon.is_some() {
+            return Err(usage_error("--local cannot be combined with --daemon"));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 enum Backend {
     /// Discover the best local backend.

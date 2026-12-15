@@ -64,6 +64,8 @@ pub(crate) fn plan_run_invocation(
         scenario,
         save_store_root: Some(store_root.to_path_buf()),
         campaign_deployment: None,
+        local_developer_mode: args.local,
+        artifact_dir: PathBuf::from("./.crucible"),
         request_seed: None,
         terminal_condition,
         max_virtual_time: args.max_virtual_time.clone(),
@@ -199,13 +201,15 @@ pub(crate) fn plan_save_invocation(
         interactive: false,
         save_on: RunSaveOnArg::Never,
         watch: false,
+        local: args.local,
         formal_oracle: FormalOracleArgs::default(),
         guest_assets: args.guest_assets.clone(),
         stage: StageArgs::default(),
         #[cfg(any(test, feature = "test-double"))]
         emit_mock_failure_artifact: false,
     };
-    let run_plan = plan_run_invocation(&run_args, store_root)?;
+    let mut run_plan = plan_run_invocation(&run_args, store_root)?;
+    run_plan.artifact_dir = artifact_dir.to_path_buf();
     validate_save_selector_for_scenario(selector.as_ref(), run_plan.scenario.scenario_form())?;
     let output = args
         .out
@@ -350,6 +354,8 @@ pub(crate) fn plan_resume_invocation(
 
     Ok(ResumeInvocationPlan {
         campaign_deployment: None,
+        local_developer_mode: args.local,
+        artifact_dir: PathBuf::from("./.crucible"),
         savepoint,
         store_root: store_root.to_path_buf(),
         checkpoint_store: args.checkpoint_store.clone(),

@@ -72,6 +72,10 @@ impl BackendCommandRunner for LocalBackendCommandRunner {
                     ));
                 }
                 #[cfg(any(test, feature = "test-double"))]
+                ResolvedLocalBackend::Double if run_plan.local_developer_mode => {
+                    return Err(backend_error("--local requires the QEMU backend"));
+                }
+                #[cfg(any(test, feature = "test-double"))]
                 ResolvedLocalBackend::Double => {
                     run_local_double_workflow(thin_plan, backend_plan, ergonomics_plan, run_plan)
                 }
@@ -100,7 +104,7 @@ impl BackendCommandRunner for LocalBackendCommandRunner {
         };
         Ok(BackendCommandExecution {
             outcome,
-            evidence: observe_local_backend_execution(backend)?,
+            evidence: observe_local_backend_execution(backend, backend_plan.custody_tier)?,
         })
     }
 
@@ -118,6 +122,12 @@ impl BackendCommandRunner for LocalBackendCommandRunner {
             return Err(backend_error(
                 "--campaign-deployment selects local guarded execution and cannot be combined with --daemon",
             ));
+        }
+        if run_plan.is_some_and(|plan| plan.local_developer_mode)
+            || verify_plan.is_some_and(|plan| plan.local_developer_mode)
+            || save_plan.is_some_and(|plan| plan.run_plan.local_developer_mode)
+        {
+            return Err(usage_error("--local cannot be combined with --daemon"));
         }
         if let Some(plan) = run_plan {
             plan.formal_oracle.reject_for_remote_daemon("run")?;
