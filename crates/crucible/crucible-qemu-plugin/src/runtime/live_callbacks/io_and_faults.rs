@@ -146,7 +146,7 @@ impl LiveVcpuTimeCallbackState {
             sampled_raw_icount,
             "device-current",
         )?;
-        let device_deadline = PluginShmemOrdering::device_completion_deadline_tick(self.slot.get());
+        let device_deadline = self.effective_device_completion_deadline_tick();
         if device_deadline == 0 {
             // The host publishes the deterministic deadline before signalling
             // the wake fd. QEMU re-fires this callback after that wake, so this

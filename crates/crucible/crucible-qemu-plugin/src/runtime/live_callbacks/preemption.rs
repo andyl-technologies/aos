@@ -87,7 +87,7 @@ impl LiveVcpuTimeCallbackState {
             });
         }
         let effective_ceiling = if PluginShmemOrdering::device_io_active(self.slot.get()) {
-            match PluginShmemOrdering::device_completion_deadline_tick(self.slot.get()) {
+            match self.effective_device_completion_deadline_tick() {
                 0 => ceiling.min(self.last_icount.load(Ordering::Acquire)),
                 deadline => ceiling.min(first_boundary_at_or_after(current_icount, deadline)),
             }

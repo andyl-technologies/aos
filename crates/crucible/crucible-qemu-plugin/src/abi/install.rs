@@ -268,6 +268,7 @@ pub(super) fn install_owned_boundary(
     let read_rr_cursor = resolve_qemu_rr_cursor_symbol();
     let icount_raw = resolve_qemu_icount_raw_symbol();
     let force_vcpu_exit = resolve_qemu_force_vcpu_exit_symbol();
+    let force_vcpu_tb_exit = resolve_qemu_force_vcpu_tb_exit_symbol();
     let wait_idle_wake = resolve_qemu_crucible_wait_idle_wake_symbol();
     let request_vmstop = resolve_qemu_request_vmstop_symbol();
     let register_wake_fd = resolve_qemu_register_wake_fd_symbol();
@@ -335,6 +336,7 @@ pub(super) fn install_owned_boundary(
     let capabilities = crate::runtime::LiveInstallCapabilities {
         icount_raw: runtime_apis.icount_raw(),
         force_vcpu_exit: runtime_apis.force_vcpu_exit(),
+        force_vcpu_tb_exit,
         idle_wake_wait: runtime_apis.idle_wake_wait(),
         request_vmstop,
         inject_preemption,

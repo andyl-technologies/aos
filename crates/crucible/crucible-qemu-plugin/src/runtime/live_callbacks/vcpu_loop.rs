@@ -91,9 +91,7 @@ impl LiveVcpuTimeCallbackState {
         let (ceiling_icount, _) = self.scheduler_advance()?;
         let device_io_holding_ticks = PluginShmemOrdering::device_io_active(self.slot.get());
         let device_completion_deadline_tick = if device_io_holding_ticks {
-            Some(PluginShmemOrdering::device_completion_deadline_tick(
-                self.slot.get(),
-            ))
+            Some(self.effective_device_completion_deadline_tick())
         } else {
             None
         };
@@ -186,7 +184,7 @@ impl LiveVcpuTimeCallbackState {
             let device_io_frozen = request.plan().cause() == IdleWakeCause::DeviceIoFreeze;
             if device_io_frozen
                 && (!PluginShmemOrdering::device_io_active(self.slot.get())
-                    || PluginShmemOrdering::device_completion_deadline_tick(self.slot.get()) != 0)
+                    || self.effective_device_completion_deadline_tick() != 0)
             {
                 // The host published a completion deadline or released the
                 // device-I/O hold after `compute_idle_wake_plan` sampled the

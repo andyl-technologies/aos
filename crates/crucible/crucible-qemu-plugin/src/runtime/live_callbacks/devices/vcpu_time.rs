@@ -44,6 +44,24 @@ impl LiveVcpuTimeCallbackState {
         }
     }
 
+    /// Forces the current vCPU to exit its active TCG translation block so the
+    /// sim loop re-reads `max_advance_icount` before retiring another instruction.
+    ///
+    /// Prefers `qemu_plugin_crucible_force_vcpu_tb_exit()`, which also trips
+    /// `neg.icount_decr.u16.high = -1` so chained TBs stop immediately instead of
+    /// running to the end of the round-robin switch quantum. Falls back to
+    /// `qemu_plugin_force_vcpu_exit()` when the symbol is absent or returns a
+    /// non-zero status (for example `-EINVAL` when invoked from a main-loop
+    /// coroutine wake with `current_cpu == NULL`).
+    fn force_vcpu_exit_for_device_submit(&self) {
+        if let Some(force_tb_exit) = self.force_vcpu_tb_exit
+            && force_tb_exit() == 0
+        {
+            return;
+        }
+        (self.force_vcpu_exit)();
+    }
+
     pub(super) fn block_submit(
         &self,
         epoch: u64,
@@ -70,7 +88,7 @@ impl LiveVcpuTimeCallbackState {
         // request frame. Leave the active TCG reservation now so the sim loop
         // re-reads max-advance and freezes at this exact request boundary until
         // the host pins the deterministic completion deadline.
-        (self.force_vcpu_exit)();
+        self.force_vcpu_exit_for_device_submit();
         Ok(())
     }
 
@@ -167,7 +185,7 @@ impl LiveVcpuTimeCallbackState {
         // hold are release-published, revoke the current TCG reservation so
         // max-advance can freeze at this request coordinate until the host
         // publishes its deterministic completion deadline.
-        (self.force_vcpu_exit)();
+        self.force_vcpu_exit_for_device_submit();
         Ok(())
     }
 
@@ -230,7 +248,7 @@ impl LiveVcpuTimeCallbackState {
                 output_capacity,
             )
             .map_err(LiveVcpuTimeCallbackError::live_device)?;
-        (self.force_vcpu_exit)();
+        self.force_vcpu_exit_for_device_submit();
         Ok(())
     }
 

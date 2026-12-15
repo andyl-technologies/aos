@@ -1151,3 +1151,197 @@ fn live_block_poll_out_of_order_preserves_transport_event_and_history_ordering()
     assert_eq!(devices.freeze.pending_requests(), 0);
     assert_eq!(slot.snapshot().device_io_active, 0);
 }
+
+#[test]
+fn pipelined_block_request_freezes_max_advance_until_host_drains_outbound_ring() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static PIPELINED_ICOUNT_RAW: Cell<u64> = const { Cell::new(30) };
+    }
+    extern "C" fn pipelined_icount_raw() -> u64 {
+        PIPELINED_ICOUNT_RAW.get()
+    }
+
+    PIPELINED_ICOUNT_RAW.set(30);
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 50_000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let layout = RegionLayout::for_config(RegionConfig::new(1, 4))
+        .unwrap_or_else(|error| panic!("test region layout should validate: {error}"));
+    let header = RegionHeader::new(layout);
+    let deadline = crate::ExactDeadlineReader::require(Some(test_deadline))
+        .unwrap_or_else(|error| panic!("test deadline should bind: {error}"));
+    let advance = crate::QueuedIdleAdvance::require(Some(test_advance))
+        .unwrap_or_else(|error| panic!("test advance should bind: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let (teardown_sender, teardown_receiver) = std::sync::mpsc::channel();
+    std::mem::forget(teardown_receiver);
+    let state = LiveVcpuTimeCallbackState::new(
+        pipelined_icount_raw,
+        crate::runtime::live_callbacks::test_support::test_force_vcpu_exit,
+        crate::runtime::live_callbacks::test_support::test_idle_wake_wait(),
+        crate::runtime::live_callbacks::test_support::test_request_vmstop,
+        crate::runtime::live_callbacks::test_support::test_preemption_injector(),
+        1,
+        0,
+        deadline,
+        advance,
+        crate::runtime::live_callbacks::test_support::test_virtual_timer_witness(),
+        Box::new(crate::runtime::live_callbacks::TestFaultCommandBridge::empty()),
+        &header,
+        &slot,
+        Arc::new(LiveCallbackQuiescence::new()),
+        LiveRuntimeTeardownRouter::new(teardown_sender),
+    )
+    .and_then(|state| state.attach_devices(0, block, ninep, 1, storage.accelerator_rings()))
+    .unwrap_or_else(|error| panic!("test live state should attach devices: {error}"));
+
+    // Submit Request A (write) at raw icount 30 (logical 1_500), then simulate
+    // the host pinning d_A = 10_000 and dequeuing Request A from outbound ring.
+    let write_data = [0x5a_u8; 4];
+    state
+        .block_submit(0, 0, 1, 0, Some(&write_data), write_data.len())
+        .unwrap_or_else(|error| panic!("request A should submit: {error}"));
+    assert_eq!(slot.snapshot().device_io_active, 1);
+    assert_eq!(state.effective_device_completion_deadline_tick(), 0);
+    assert_eq!(state.max_advance_icount(), Ok(30));
+
+    let d_a: u64 = 10_000;
+    slot.store_device_completion_deadline_tick(d_a);
+    let dequeued_a = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request A should dequeue: {error}"));
+    assert!(dequeued_a.is_some());
+    assert_eq!(storage.block_out_header.read_index(), 1);
+    assert_eq!(storage.block_out_header.write_index(), 1);
+    assert_eq!(state.effective_device_completion_deadline_tick(), d_a);
+    assert_eq!(
+        state.max_advance_icount(),
+        Ok(d_a / crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
+    );
+
+    // Advance guest to raw icount 40 (logical 2_000) and pipeline Request B
+    // (flush) while Request A's deadline d_A is still non-zero in the slot.
+    PIPELINED_ICOUNT_RAW.set(40);
+    state
+        .block_submit(0, 1, 2, 0, None, 0)
+        .unwrap_or_else(|error| panic!("request B should submit: {error}"));
+    assert_eq!(slot.snapshot().device_io_active, 1);
+    assert_eq!(slot.device_completion_deadline_tick(), d_a);
+    assert_eq!(storage.block_out_header.read_index(), 1);
+    assert_eq!(storage.block_out_header.write_index(), 2);
+
+    // Unconsumed frame in outbound ring must force effective deadline to 0 and
+    // freeze max_advance_icount at current_icount (0 instructions advance).
+    assert_eq!(state.effective_device_completion_deadline_tick(), 0);
+    assert_eq!(state.max_advance_icount(), Ok(40));
+    assert_eq!(state.exact_event_tick(), Ok(u64::MAX));
+
+    // Host pins min(d_A, d_B) = 3_000 before advancing outbound read_index.
+    let d_b: u64 = 3_000;
+    slot.store_device_completion_deadline_tick(d_b);
+    let dequeued_b = storage
+        .block_out_header
+        .dequeue(&storage.block_out_entries)
+        .unwrap_or_else(|error| panic!("request B should dequeue: {error}"));
+    assert!(dequeued_b.is_some());
+    assert_eq!(storage.block_out_header.read_index(), 2);
+    assert_eq!(storage.block_out_header.write_index(), 2);
+
+    assert_eq!(state.effective_device_completion_deadline_tick(), d_b);
+    assert_eq!(
+        state.max_advance_icount(),
+        Ok(d_b / crucible_qemu_shmem::TICKS_PER_INSTRUCTION)
+    );
+    assert_eq!(state.exact_event_tick(), Ok(d_b));
+}
+
+#[test]
+fn block_submit_prefers_force_vcpu_tb_exit_and_falls_back_on_error() {
+    use std::cell::Cell;
+
+    thread_local! {
+        static TB_EXIT_CALLS: Cell<usize> = const { Cell::new(0) };
+        static TB_EXIT_STATUS: Cell<c_int> = const { Cell::new(0) };
+        static FALLBACK_EXIT_CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+    extern "C" fn stub_force_vcpu_tb_exit() -> c_int {
+        TB_EXIT_CALLS.set(TB_EXIT_CALLS.get() + 1);
+        TB_EXIT_STATUS.get()
+    }
+    extern "C" fn stub_force_vcpu_exit() {
+        FALLBACK_EXIT_CALLS.set(FALLBACK_EXIT_CALLS.get() + 1);
+    }
+
+    TB_EXIT_CALLS.set(0);
+    TB_EXIT_STATUS.set(0);
+    FALLBACK_EXIT_CALLS.set(0);
+
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 10_000, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let layout = RegionLayout::for_config(RegionConfig::new(1, 4))
+        .unwrap_or_else(|error| panic!("test region layout should validate: {error}"));
+    let header = RegionHeader::new(layout);
+    let deadline = crate::ExactDeadlineReader::require(Some(test_deadline))
+        .unwrap_or_else(|error| panic!("test deadline should bind: {error}"));
+    let advance = crate::QueuedIdleAdvance::require(Some(test_advance))
+        .unwrap_or_else(|error| panic!("test advance should bind: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let (teardown_sender, teardown_receiver) = std::sync::mpsc::channel();
+    std::mem::forget(teardown_receiver);
+    let mut state = LiveVcpuTimeCallbackState::new(
+        test_icount_raw,
+        stub_force_vcpu_exit,
+        crate::runtime::live_callbacks::test_support::test_idle_wake_wait(),
+        crate::runtime::live_callbacks::test_support::test_request_vmstop,
+        crate::runtime::live_callbacks::test_support::test_preemption_injector(),
+        1,
+        0,
+        deadline,
+        advance,
+        crate::runtime::live_callbacks::test_support::test_virtual_timer_witness(),
+        Box::new(crate::runtime::live_callbacks::TestFaultCommandBridge::empty()),
+        &header,
+        &slot,
+        Arc::new(LiveCallbackQuiescence::new()),
+        LiveRuntimeTeardownRouter::new(teardown_sender),
+    )
+    .and_then(|state| state.attach_devices(0, block, ninep, 1, storage.accelerator_rings()))
+    .unwrap_or_else(|error| panic!("test live state should attach devices: {error}"))
+    .with_force_vcpu_tb_exit(Some(stub_force_vcpu_tb_exit));
+
+    // When `force_vcpu_tb_exit` succeeds (returns 0), do not call fallback.
+    state
+        .block_submit(0, 0, 2, 0, None, 0)
+        .unwrap_or_else(|error| panic!("first block submit should succeed: {error}"));
+    assert_eq!(TB_EXIT_CALLS.get(), 1);
+    assert_eq!(FALLBACK_EXIT_CALLS.get(), 0);
+
+    // When `force_vcpu_tb_exit` returns `-EINVAL` (e.g. main-loop coroutine
+    // with `current_cpu == NULL`), fall back cleanly to `force_vcpu_exit`.
+    TB_EXIT_STATUS.set(-libc::EINVAL);
+    state
+        .block_submit(0, 1, 2, 0, None, 0)
+        .unwrap_or_else(|error| panic!("second block submit should succeed: {error}"));
+    assert_eq!(TB_EXIT_CALLS.get(), 2);
+    assert_eq!(FALLBACK_EXIT_CALLS.get(), 1);
+
+    // When `force_vcpu_tb_exit` is absent (`None`), call `force_vcpu_exit`.
+    state = state.with_force_vcpu_tb_exit(None);
+    state
+        .block_submit(0, 2, 2, 0, None, 0)
+        .unwrap_or_else(|error| panic!("third block submit should succeed: {error}"));
+    assert_eq!(TB_EXIT_CALLS.get(), 2);
+    assert_eq!(FALLBACK_EXIT_CALLS.get(), 2);
+}

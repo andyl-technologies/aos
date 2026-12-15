@@ -369,6 +369,39 @@ pub const fn resolve_qemu_force_vcpu_exit_symbol() -> Option<QemuForceVcpuExitFn
     None
 }
 
+/// Resolves QEMU's immediate translation-block exit export from the loaded process.
+#[cfg(unix)]
+#[must_use]
+pub fn resolve_qemu_force_vcpu_tb_exit_symbol() -> Option<QemuForceVcpuTbExitFn> {
+    // SAFETY: `dlsym` receives a static NUL-terminated symbol name and returns
+    // either null or a process symbol address. QEMU's patch defines this symbol
+    // with the exact `extern "C" fn() -> c_int` ABI used by
+    // `QemuForceVcpuTbExitFn`.
+    let symbol = unsafe {
+        libc::dlsym(
+            libc::RTLD_DEFAULT,
+            QEMU_PLUGIN_CRUCIBLE_FORCE_VCPU_TB_EXIT_SYMBOL_C
+                .as_ptr()
+                .cast(),
+        )
+    };
+    if symbol.is_null() {
+        None
+    } else {
+        // SAFETY: Non-null `symbol` was resolved for
+        // `qemu_plugin_crucible_force_vcpu_tb_exit`, whose patched QEMU
+        // declaration is `int qemu_plugin_crucible_force_vcpu_tb_exit(void)`.
+        Some(unsafe { std::mem::transmute::<*mut c_void, QemuForceVcpuTbExitFn>(symbol) })
+    }
+}
+
+/// Resolves QEMU's immediate translation-block exit export from the loaded process.
+#[cfg(not(unix))]
+#[must_use]
+pub const fn resolve_qemu_force_vcpu_tb_exit_symbol() -> Option<QemuForceVcpuTbExitFn> {
+    None
+}
+
 /// Resolves QEMU's native VM-stop request export from the loaded process.
 #[cfg(unix)]
 #[must_use]

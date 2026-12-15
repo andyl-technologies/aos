@@ -68,7 +68,7 @@ type QemuReadMemoryVaddrFn = extern "C" fn(u64, *mut GByteArray, usize) -> bool;
 type QemuWriteMemoryVaddrFn = extern "C" fn(u64, *const u8, usize) -> bool;
 type QemuWriteMemoryVaddrForVcpuFn = extern "C" fn(c_uint, u64, *const u8, usize) -> bool;
 type QemuFaultReadyMarkerFn = extern "C" fn(*const c_char, usize, u64) -> c_int;
-pub(in crate::runtime) type QemuForceVcpuTbExitFn = extern "C" fn() -> c_int;
+pub(in crate::runtime) use crate::QemuForceVcpuTbExitFn;
 type GArrayFreeFn = extern "C" fn(*mut GArray, bool) -> *mut c_char;
 pub(super) type GByteArrayNewFn = extern "C" fn() -> *mut GByteArray;
 pub(super) type GByteArrayFreeFn = extern "C" fn(*mut GByteArray, bool) -> *mut u8;

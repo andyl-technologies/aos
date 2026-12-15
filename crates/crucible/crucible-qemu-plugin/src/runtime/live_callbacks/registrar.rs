@@ -7,6 +7,7 @@ use super::*;
 pub(crate) struct LiveVcpuTimeCallbackCapabilities {
     pub(crate) icount_raw: QemuIcountRawFn,
     pub(crate) force_vcpu_exit: QemuForceVcpuExitFn,
+    pub(crate) force_vcpu_tb_exit: Option<crate::QemuForceVcpuTbExitFn>,
     pub(crate) idle_wake_wait: QemuIdleWakeWait,
     pub(crate) request_vmstop: crate::QemuRequestVmstopFn,
     pub(crate) inject_preemption: Option<crate::QemuInjectPreemptionFn>,
@@ -228,6 +229,7 @@ impl LiveVcpuTimeCallbackRegistrar {
         Ok(RequiredLiveVcpuTimeCapabilities {
             icount_raw: self.capabilities.icount_raw,
             force_vcpu_exit: self.capabilities.force_vcpu_exit,
+            force_vcpu_tb_exit: self.capabilities.force_vcpu_tb_exit,
             idle_wake_wait: self.capabilities.idle_wake_wait,
             request_vmstop: self.capabilities.request_vmstop,
             preemption_injector,
@@ -287,6 +289,7 @@ impl OwnedCallbackRegistrar for LiveVcpuTimeCallbackRegistrar {
                 args.fault_node_hash(),
                 capabilities.icount_raw,
                 capabilities.force_vcpu_exit,
+                capabilities.force_vcpu_tb_exit,
                 capabilities.request_vmstop,
                 capabilities.preemption_injector,
                 (capabilities.icount_raw)(),
@@ -434,6 +437,7 @@ impl OwnedCallbackRegistrar for LiveVcpuTimeCallbackRegistrar {
 pub(super) struct RequiredLiveVcpuTimeCapabilities {
     icount_raw: QemuIcountRawFn,
     force_vcpu_exit: QemuForceVcpuExitFn,
+    force_vcpu_tb_exit: Option<crate::QemuForceVcpuTbExitFn>,
     idle_wake_wait: QemuIdleWakeWait,
     request_vmstop: crate::QemuRequestVmstopFn,
     preemption_injector: PluginPreemptionInjector,

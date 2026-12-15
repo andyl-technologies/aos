@@ -160,6 +160,7 @@ impl FailClosedOwnedCallbackRegistrar {
                 LiveVcpuTimeCallbackCapabilities {
                     icount_raw: capabilities.icount_raw,
                     force_vcpu_exit: capabilities.force_vcpu_exit,
+                    force_vcpu_tb_exit: capabilities.force_vcpu_tb_exit,
                     idle_wake_wait: capabilities.idle_wake_wait,
                     request_vmstop: capabilities.request_vmstop,
                     inject_preemption: capabilities.inject_preemption,

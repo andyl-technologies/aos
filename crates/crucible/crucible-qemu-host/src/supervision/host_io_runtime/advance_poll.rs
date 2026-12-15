@@ -47,6 +47,28 @@ impl QemuLiveHostIoRuntime {
             .host_publication_signal())
     }
 
+    /// Reports whether the attached block servicer's outbound `SLOT_BLK_IO` ring
+    /// still holds unconsumed guest request frames.
+    pub(super) fn block_outbound_has_unconsumed_frames(
+        &mut self,
+    ) -> Result<bool, QemuAsyncDriverRuntimeError> {
+        if self.block.is_none() {
+            return Ok(false);
+        }
+        let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+        let pair = self
+            .region
+            .node_directed_ring_pair_mut(
+                self.vm_slot,
+                self.vm_slot,
+                blk_slot,
+                blk_slot,
+                self.vm_slot,
+            )
+            .map_err(map_slot_error)?;
+        Ok(pair.first.header.read_index() != pair.first.header.write_index())
+    }
+
     /// Polls the node slot for a quantum boundary within a bounded attempt count.
     ///
     /// Signals the plugin wake eventfd once before polling.
@@ -229,6 +251,22 @@ impl QemuLiveHostIoRuntime {
             self.wait_observation.observe_remaining(remaining);
             if remaining.is_zero() {
                 return Ok(QemuAsyncWaitOutcome::TimedOut);
+            }
+            // Do not sleep on the host-publication futex while block I/O just
+            // progressed, a worker pass is in flight, or outbound request
+            // frames remain queued. QEMU freezes while unconsumed block
+            // requests sit in the ring and will not publish a new signal until
+            // the host pins and drains the burst.
+            let block_in_flight = self
+                .block
+                .as_ref()
+                .is_some_and(|block| block.worker.work_in_flight());
+            if block_progress || block_in_flight || self.block_outbound_has_unconsumed_frames()? {
+                backstop_timeouts = 0;
+                if block_in_flight {
+                    thread::yield_now();
+                }
+                continue;
             }
             self.observe_pending_wait("advance-pending", &snapshot, None, remaining);
             if self.wait_for_node_publication(publication_signal, remaining) {

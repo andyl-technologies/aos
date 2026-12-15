@@ -22,11 +22,12 @@ impl LiveVcpuTimeCallbackState {
         let mut earliest = u64::MAX;
 
         if PluginShmemOrdering::device_io_active(slot) {
-            // Zero means the host has not published a completion deadline yet.
-            // Suppress inbound network deliveries while frozen so pre-enqueued
-            // replay frames cannot advance virtual time ahead of the device
-            // completion deadline.
-            let deadline = PluginShmemOrdering::device_completion_deadline_tick(slot);
+            // Zero means the host has not published a completion deadline yet
+            // (or an unconsumed block request is still queued in the outbound
+            // ring). Suppress inbound network deliveries while frozen so
+            // pre-enqueued replay frames cannot advance virtual time ahead of
+            // the device completion deadline.
+            let deadline = self.effective_device_completion_deadline_tick();
             if deadline == 0 {
                 return Ok(u64::MAX);
             }

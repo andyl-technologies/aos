@@ -18,6 +18,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
         LiveVcpuTimeCallbackCapabilities {
             icount_raw: test_icount_raw,
             force_vcpu_exit: test_force_vcpu_exit,
+            force_vcpu_tb_exit: None,
             idle_wake_wait: QemuIdleWakeWait::test_stub(test_wait_idle_wake),
             request_vmstop: test_request_vmstop,
             inject_preemption: None,
@@ -61,6 +62,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
         LiveVcpuTimeCallbackCapabilities {
             icount_raw: test_icount_raw,
             force_vcpu_exit: test_force_vcpu_exit,
+            force_vcpu_tb_exit: None,
             idle_wake_wait: QemuIdleWakeWait::test_stub(test_wait_idle_wake),
             request_vmstop: test_request_vmstop,
             inject_preemption: Some(super::super::test_support::accept_preemption),
@@ -120,6 +122,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
         LiveVcpuTimeCallbackCapabilities {
             icount_raw: test_icount_raw,
             force_vcpu_exit: test_force_vcpu_exit,
+            force_vcpu_tb_exit: None,
             idle_wake_wait: QemuIdleWakeWait::test_stub(test_wait_idle_wake),
             request_vmstop: test_request_vmstop,
             inject_preemption: Some(super::super::test_support::accept_preemption),
@@ -161,6 +164,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
         LiveVcpuTimeCallbackCapabilities {
             icount_raw: test_icount_raw,
             force_vcpu_exit: test_force_vcpu_exit,
+            force_vcpu_tb_exit: None,
             idle_wake_wait: QemuIdleWakeWait::test_stub(test_wait_idle_wake),
             request_vmstop: test_request_vmstop,
             inject_preemption: Some(super::super::test_support::accept_preemption),
@@ -202,6 +206,7 @@ fn live_registrar_preflight_names_each_missing_capability() {
         LiveVcpuTimeCallbackCapabilities {
             icount_raw: test_icount_raw,
             force_vcpu_exit: test_force_vcpu_exit,
+            force_vcpu_tb_exit: None,
             idle_wake_wait: QemuIdleWakeWait::test_stub(test_wait_idle_wake),
             request_vmstop: test_request_vmstop,
             inject_preemption: Some(super::super::test_support::accept_preemption),
