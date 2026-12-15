@@ -10,10 +10,14 @@
 //! - [`terrane_seal_profile`], [`terrane_cached_profile`], and
 //!   [`terrane_compact_profile`] provide default-deny (`EPERM`) allowlists
 //!   tailored to `terrane-seal`, `terrane-cached`, and `terrane-compact`.
+//! - [`net_proxy_profile`] provides a hardened default-deny (`EPERM`) allowlist
+//!   for `aos-net-proxy` with argument-filtered `clone`, `socket`, `prctl`, and
+//!   `ioctl`, plus `ENOSYS` on `clone3` for glibc `pthread_create` fallback.
 
 use crate::bpf::{
     FS_IOC_ENABLE_VERITY, FS_IOC_FSSETXATTR, FS_IOC_GETFLAGS, FS_IOC_MEASURE_VERITY,
     FS_IOC_SETFLAGS, FS_IOC32_SETFLAGS, SYS_FILE_SETATTR, SeccompAllowlist, SeccompDenylist,
+    SyscallArg,
 };
 
 // Unified Linux syscall numbers (>= 424) identical across x86_64 and aarch64
@@ -25,6 +29,31 @@ const SYS_FACCESSAT2: u32 = 439;
 const SYS_EPOLL_PWAIT2: u32 = 441;
 const SYS_FUTEX_WAITV: u32 = 449;
 const SYS_FCHMODAT2: u32 = 452;
+
+// Linux `<linux/sched.h>` `clone(2)` flag constants (architecture-independent
+// across `x86_64` and `aarch64`). Defined explicitly so newer flags like
+// `CLONE_NEWTIME` remain available across `libc` versions.
+const CLONE_NEWTIME: u32 = 0x0000_0080;
+const CLONE_THREAD: u32 = 0x0001_0000;
+const CLONE_NEWNS: u32 = 0x0002_0000;
+const CLONE_UNTRACED: u32 = 0x0080_0000;
+const CLONE_NEWCGROUP: u32 = 0x0200_0000;
+const CLONE_NEWUTS: u32 = 0x0400_0000;
+const CLONE_NEWIPC: u32 = 0x0800_0000;
+const CLONE_NEWUSER: u32 = 0x1000_0000;
+const CLONE_NEWPID: u32 = 0x2000_0000;
+const CLONE_NEWNET: u32 = 0x4000_0000;
+
+// Reject every namespace-creation flag and `CLONE_UNTRACED` on `clone(2)`.
+const NET_PROXY_CLONE_FORBIDDEN_FLAGS: u32 = CLONE_NEWNS
+    | CLONE_NEWUTS
+    | CLONE_NEWIPC
+    | CLONE_NEWUSER
+    | CLONE_NEWPID
+    | CLONE_NEWNET
+    | CLONE_NEWCGROUP
+    | CLONE_NEWTIME
+    | CLONE_UNTRACED;
 
 // `libc` 0.2 omits `SYS_sendfile` and `SYS_fadvise64` on `aarch64-unknown-linux-gnu`
 // even though Linux's asm-generic UAPI defines `__NR_sendfile = 71` and
@@ -179,19 +208,57 @@ pub fn terrane_compact_profile() -> SeccompAllowlist {
         .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
 }
 
-/// Builds the default-deny (`EPERM`) seccomp allowlist for `aos-net-proxy`.
+/// Builds the hardened default-deny (`EPERM`) seccomp allowlist for
+/// `aos-net-proxy`.
 ///
 /// Installed **after** `aos-net-proxy` has bound its TCP `:3128`, `fetch.sock`,
 /// and `admin.sock` listeners and loaded host CA certificates, so `bind` and
-/// `listen` are omitted from the runtime allowlist. Permits `accept4`,
-/// outbound `connect`, `getsockopt` (for `SO_MARK`/`SO_PEERCRED`/`SO_PEERPIDFD`),
-/// `sendmsg`/`recvmsg` (for `SCM_RIGHTS` FD handoff), DNS `sendmmsg`/`recvmmsg`,
-/// and non-blocking socket `ioctl`s (`FIONBIO`, `FIOCLEX`).
+/// `listen` are omitted from the runtime allowlist.
+///
+/// Hardening beyond the base runtime profile:
+/// - `SYS_clone3` returns `ENOSYS` so glibc `pthread_create` falls back to
+///   `SYS_clone` without allowing uninspectable pointer-argument `clone3`
+///   process/namespace creation.
+/// - `SYS_clone` inspects `args[0]` (`flags` on both `x86_64` and `aarch64`),
+///   requiring `CLONE_THREAD` (with zero upper 32 bits) and rejecting every
+///   namespace-creation flag (`CLONE_NEW*`) plus `CLONE_UNTRACED`.
+/// - `SYS_socket` restricts `args[0]` (`domain`) to canonical `AF_UNIX`,
+///   `AF_INET`, and `AF_INET6`.
+/// - `SYS_prctl` restricts `args[0]` (`option`) to canonical `PR_SET_NAME` and
+///   `PR_GET_NAME` (`PR_SET_NO_NEW_PRIVS` runs before seccomp installation).
+/// - `SYS_ioctl` permits only `FIONBIO` and `FIOCLEX`.
+///
+/// Permits `accept4`, outbound `connect`, `getsockopt` (for
+/// `SO_MARK`/`SO_PEERCRED`/`SO_PEERPIDFD`), `sendmsg`/`recvmsg` (for
+/// `SCM_RIGHTS` FD handoff), and DNS `sendmmsg`/`recvmmsg`.
 #[must_use]
 pub fn net_proxy_profile() -> SeccompAllowlist {
-    base_runtime_allowlist()
-        .allow_syscalls([
+    core_runtime_allowlist()
+        // Return ENOSYS for `clone3` so glibc `pthread_create` falls back to
+        // `SYS_clone`, whose scalar `flags` argument (`args[0]`) is inspectable
+        // by classic BPF.
+        .deny_syscall_with_errno(SYS_CLONE3, libc::ENOSYS as u16)
+        .allow_syscall_arg_mask(
+            libc::SYS_clone as u32,
+            SyscallArg::Arg0,
+            CLONE_THREAD,
+            NET_PROXY_CLONE_FORBIDDEN_FLAGS,
+        )
+        .allow_syscall_arg_values(
             libc::SYS_socket as u32,
+            SyscallArg::Arg0,
+            [
+                libc::AF_UNIX as u32,
+                libc::AF_INET as u32,
+                libc::AF_INET6 as u32,
+            ],
+        )
+        .allow_syscall_arg_values(
+            libc::SYS_prctl as u32,
+            SyscallArg::Arg0,
+            [libc::PR_SET_NAME as u32, libc::PR_GET_NAME as u32],
+        )
+        .allow_syscalls([
             libc::SYS_accept4 as u32,
             libc::SYS_connect as u32,
             libc::SYS_sendto as u32,
@@ -210,7 +277,20 @@ pub fn net_proxy_profile() -> SeccompAllowlist {
         .allow_ioctl_commands([libc::FIONBIO as u32, libc::FIOCLEX as u32])
 }
 
+/// Shared runtime allowlist for profiles that permit unconditional `clone`,
+/// `clone3`, and `prctl` (`terrane-seal` and `terrane-cached`).
 fn base_runtime_allowlist() -> SeccompAllowlist {
+    core_runtime_allowlist().allow_syscalls([
+        libc::SYS_clone as u32,
+        SYS_CLONE3,
+        libc::SYS_prctl as u32,
+    ])
+}
+
+/// Core runtime allowlist excluding `clone`, `clone3`, `socket`, and `prctl` so
+/// hardened profiles can attach argument filters or errno overrides without
+/// adding those syscalls unconditionally.
+fn core_runtime_allowlist() -> SeccompAllowlist {
     let allowlist = SeccompAllowlist::new().allow_syscalls([
         // File and directory operations.
         libc::SYS_read as u32,
@@ -295,22 +375,20 @@ fn base_runtime_allowlist() -> SeccompAllowlist {
         libc::SYS_geteuid as u32,
         libc::SYS_getgid as u32,
         libc::SYS_getegid as u32,
-        // Thread creation and naming (`pthread_create` for Rust/Tokio worker
-        // pools uses `clone`/`clone3` + `rseq` + `prlimit64`; Rust thread
-        // naming uses `prctl(PR_SET_NAME)`). Namespace and process-spawn
-        // primitives (`unshare`, `setns`, `fork`, `vfork`, `execve`) remain
-        // excluded from the allowlist.
+        // Thread runtime helpers (`pthread_create` for Rust/Tokio worker pools
+        // uses `rseq` + `prlimit64` alongside `clone`/`clone3` and `prctl`,
+        // which are added either unconditionally in `base_runtime_allowlist`
+        // or with argument filters in hardened profiles). Namespace and
+        // process-spawn primitives (`unshare`, `setns`, `fork`, `vfork`,
+        // `execve`) remain excluded from the allowlist.
         libc::SYS_set_tid_address as u32,
         libc::SYS_set_robust_list as u32,
         libc::SYS_rseq as u32,
-        libc::SYS_clone as u32,
-        SYS_CLONE3,
         libc::SYS_prlimit64 as u32,
         libc::SYS_sched_yield as u32,
         libc::SYS_sched_getaffinity as u32,
         libc::SYS_sched_getscheduler as u32,
         libc::SYS_sched_getparam as u32,
-        libc::SYS_prctl as u32,
         libc::SYS_membarrier as u32,
         libc::SYS_uname as u32,
         libc::SYS_sysinfo as u32,
@@ -913,5 +991,373 @@ mod tests {
             .compile()
             .unwrap_or_else(|err| panic!("compile terrane compact allowlist: {err}"));
         run_in_forked_child(&compact, verify_live_multithreaded_tsync);
+    }
+
+    #[test]
+    fn clone_uapi_constants_match_linux_headers() {
+        assert_eq!(CLONE_NEWTIME, 0x0000_0080);
+        assert_eq!(CLONE_THREAD, libc::CLONE_THREAD as u32);
+        assert_eq!(CLONE_NEWNS, libc::CLONE_NEWNS as u32);
+        assert_eq!(CLONE_UNTRACED, libc::CLONE_UNTRACED as u32);
+        assert_eq!(CLONE_NEWCGROUP, libc::CLONE_NEWCGROUP as u32);
+        assert_eq!(CLONE_NEWUTS, libc::CLONE_NEWUTS as u32);
+        assert_eq!(CLONE_NEWIPC, libc::CLONE_NEWIPC as u32);
+        assert_eq!(CLONE_NEWUSER, libc::CLONE_NEWUSER as u32);
+        assert_eq!(CLONE_NEWPID, libc::CLONE_NEWPID as u32);
+        assert_eq!(CLONE_NEWNET, libc::CLONE_NEWNET as u32);
+    }
+
+    #[test]
+    fn net_proxy_profile_enforces_hardened_clone_socket_and_prctl_filters() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+        let enosys = seccomp_ret_errno(libc::ENOSYS as u16);
+
+        let program = net_proxy_profile()
+            .compile()
+            .unwrap_or_else(|err| panic!("compile net_proxy_profile: {err}"));
+        assert!(program.len() <= BPF_MAXINSNS);
+        assert_all_quota_escapes_denied(&program);
+
+        // Post-bind listener setup, namespace, and exec primitives stay denied.
+        for denied_nr in [
+            libc::SYS_bind as u32,
+            libc::SYS_listen as u32,
+            libc::SYS_unshare as u32,
+            libc::SYS_setns as u32,
+            libc::SYS_execve as u32,
+        ] {
+            assert_eq!(
+                evaluate_bpf(&program, arch, denied_nr, [0; 6]),
+                eperm,
+                "net_proxy_profile must deny syscall {denied_nr}"
+            );
+        }
+        #[cfg(target_arch = "x86_64")]
+        assert_eq!(
+            evaluate_bpf(&program, arch, libc::SYS_fork as u32, [0; 6]),
+            eperm
+        );
+
+        // `SYS_clone3` must fail with `ENOSYS` so glibc `pthread_create` falls
+        // back to `SYS_clone`.
+        assert_eq!(
+            evaluate_bpf(&program, arch, SYS_CLONE3, [0; 6]),
+            enosys,
+            "net_proxy_profile must return ENOSYS for SYS_clone3"
+        );
+
+        // `SYS_clone`: allow standard glibc `pthread_create` thread flags.
+        let pthread_clone_flags = (libc::CLONE_VM
+            | libc::CLONE_FS
+            | libc::CLONE_FILES
+            | libc::CLONE_SYSVSEM
+            | libc::CLONE_SIGHAND
+            | libc::CLONE_THREAD
+            | libc::CLONE_SETTLS
+            | libc::CLONE_PARENT_SETTID
+            | libc::CLONE_CHILD_CLEARTID) as u32;
+        assert_eq!(
+            evaluate_bpf(
+                &program,
+                arch,
+                libc::SYS_clone as u32,
+                [u64::from(pthread_clone_flags), 0, 0, 0, 0, 0],
+            ),
+            SECCOMP_RET_ALLOW,
+            "standard glibc pthread_create clone flags must be allowed"
+        );
+
+        // `SYS_clone`: reject fork-equivalent (`SIGCHLD`, missing `CLONE_THREAD`),
+        // empty flags, nonzero upper 32 bits, and every forbidden namespace or
+        // tracing-evasion flag even when combined with `CLONE_THREAD`.
+        assert_eq!(
+            evaluate_bpf(
+                &program,
+                arch,
+                libc::SYS_clone as u32,
+                [libc::SIGCHLD as u64, 0, 0, 0, 0, 0],
+            ),
+            eperm,
+            "fork-equivalent clone(SIGCHLD) must be rejected"
+        );
+        assert_eq!(
+            evaluate_bpf(&program, arch, libc::SYS_clone as u32, [0; 6]),
+            eperm,
+            "clone(0) missing CLONE_THREAD must be rejected"
+        );
+        assert_eq!(
+            evaluate_bpf(
+                &program,
+                arch,
+                libc::SYS_clone as u32,
+                [(1u64 << 32) | u64::from(pthread_clone_flags), 0, 0, 0, 0, 0],
+            ),
+            eperm,
+            "clone with nonzero upper 32 bits must be rejected"
+        );
+        for forbidden_flag in [
+            CLONE_NEWNS,
+            CLONE_NEWUTS,
+            CLONE_NEWIPC,
+            CLONE_NEWUSER,
+            CLONE_NEWPID,
+            CLONE_NEWNET,
+            CLONE_NEWCGROUP,
+            CLONE_NEWTIME,
+            CLONE_UNTRACED,
+        ] {
+            let flags = u64::from(pthread_clone_flags | forbidden_flag);
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_clone as u32,
+                    [flags, 0, 0, 0, 0, 0],
+                ),
+                eperm,
+                "clone with forbidden flag {forbidden_flag:#x} must be rejected"
+            );
+        }
+
+        // `SYS_socket`: allow only canonical `AF_UNIX`, `AF_INET`, `AF_INET6`.
+        for allowed_domain in [libc::AF_UNIX, libc::AF_INET, libc::AF_INET6] {
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [allowed_domain as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW,
+                "socket domain {allowed_domain} must be allowed"
+            );
+            let non_canonical = (1u64 << 32) | (allowed_domain as u64);
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [non_canonical, libc::SOCK_STREAM as u64, 0, 0, 0, 0],
+                ),
+                eperm,
+                "socket domain {allowed_domain} with nonzero upper 32 bits must be rejected"
+            );
+        }
+        for denied_domain in [libc::AF_NETLINK, libc::AF_PACKET, libc::AF_VSOCK] {
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_socket as u32,
+                    [denied_domain as u64, libc::SOCK_RAW as u64, 0, 0, 0, 0],
+                ),
+                eperm,
+                "socket domain {denied_domain} must be rejected"
+            );
+        }
+
+        // `SYS_prctl`: allow only canonical `PR_SET_NAME` and `PR_GET_NAME`.
+        for allowed_option in [libc::PR_SET_NAME, libc::PR_GET_NAME] {
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_prctl as u32,
+                    [allowed_option as u64, 0, 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW,
+                "prctl option {allowed_option} must be allowed"
+            );
+            let non_canonical = (1u64 << 32) | (allowed_option as u64);
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_prctl as u32,
+                    [non_canonical, 0, 0, 0, 0, 0],
+                ),
+                eperm,
+                "prctl option {allowed_option} with nonzero upper 32 bits must be rejected"
+            );
+        }
+        for denied_option in [
+            libc::PR_SET_DUMPABLE,
+            libc::PR_SET_PDEATHSIG,
+            libc::PR_SET_NO_NEW_PRIVS,
+        ] {
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_prctl as u32,
+                    [denied_option as u64, 0, 0, 0, 0, 0],
+                ),
+                eperm,
+                "prctl option {denied_option} must be rejected"
+            );
+        }
+
+        // `SYS_ioctl`: allow only `FIONBIO` and `FIOCLEX`.
+        for allowed_cmd in [libc::FIONBIO as u32, libc::FIOCLEX as u32] {
+            assert_eq!(
+                evaluate_bpf(
+                    &program,
+                    arch,
+                    libc::SYS_ioctl as u32,
+                    [0, u64::from(allowed_cmd), 0, 0, 0, 0],
+                ),
+                SECCOMP_RET_ALLOW
+            );
+        }
+        assert_eq!(
+            evaluate_bpf(
+                &program,
+                arch,
+                libc::SYS_ioctl as u32,
+                [0, u64::from(FS_IOC_GETFLAGS), 0, 0, 0, 0],
+            ),
+            eperm
+        );
+    }
+
+    fn verify_live_net_proxy_profile(program: &SeccompProgram) -> i32 {
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        extern "C" fn thread_worker(arg: *mut libc::c_void) -> *mut libc::c_void {
+            // SAFETY: `arg` points to `worker_status` on the joining thread's
+            // stack, which outlives this worker thread.
+            let status = unsafe { &*arg.cast::<AtomicU32>() };
+
+            let name = c"proxy-worker";
+            let set_rc = unsafe { libc::prctl(libc::PR_SET_NAME, name.as_ptr(), 0, 0, 0) };
+            if set_rc != 0 {
+                status.store(2, Ordering::Release);
+                return std::ptr::null_mut();
+            }
+
+            let mut buf = [0u8; 16];
+            let get_rc = unsafe { libc::prctl(libc::PR_GET_NAME, buf.as_mut_ptr(), 0, 0, 0) };
+            if get_rc != 0 {
+                status.store(3, Ordering::Release);
+                return std::ptr::null_mut();
+            }
+
+            let dump_rc = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) };
+            if dump_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                status.store(4, Ordering::Release);
+                return std::ptr::null_mut();
+            }
+
+            status.store(1, Ordering::Release);
+            std::ptr::null_mut()
+        }
+
+        if program.install().is_err() {
+            return 1;
+        }
+
+        // `SYS_clone3` must return `ENOSYS`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::c_long::from(SYS_CLONE3),
+                std::ptr::null::<libc::c_void>(),
+                0usize,
+            )
+        };
+        if rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::ENOSYS) {
+            return 2;
+        }
+
+        // `pthread_create` must succeed via glibc's `clone3 -> ENOSYS -> clone`
+        // fallback, and the spawned thread must be able to set/get its name
+        // while inheriting the `PR_SET_DUMPABLE` denial.
+        let worker_status = AtomicU32::new(0);
+        let mut tid: libc::pthread_t = 0;
+        let create_rc = unsafe {
+            libc::pthread_create(
+                &raw mut tid,
+                std::ptr::null(),
+                thread_worker,
+                (&raw const worker_status).cast_mut().cast::<libc::c_void>(),
+            )
+        };
+        if create_rc != 0 {
+            return 3;
+        }
+        if unsafe { libc::pthread_join(tid, std::ptr::null_mut()) } != 0 {
+            return 4;
+        }
+        if worker_status.load(Ordering::Acquire) != 1 {
+            return 5;
+        }
+
+        // Fork-equivalent `SYS_clone(SIGCHLD)` must fail with `EPERM`.
+        let clone_rc = unsafe {
+            libc::syscall(
+                libc::SYS_clone,
+                libc::SIGCHLD as libc::c_ulong,
+                0usize,
+                std::ptr::null_mut::<libc::c_int>(),
+                std::ptr::null_mut::<libc::c_int>(),
+                0usize,
+            )
+        };
+        if clone_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 6;
+        }
+
+        // Allowed socket domains (`AF_UNIX`, `AF_INET`, `AF_INET6`) must not be
+        // blocked by seccomp (`EAFNOSUPPORT` on IPv6-disabled hosts is fine).
+        for (exit_code, domain, sock_type) in [
+            (7, libc::AF_UNIX, libc::SOCK_STREAM),
+            (8, libc::AF_INET, libc::SOCK_DGRAM),
+            (9, libc::AF_INET6, libc::SOCK_DGRAM),
+        ] {
+            let fd = unsafe { libc::socket(domain, sock_type, 0) };
+            if fd >= 0 {
+                unsafe { libc::close(fd) };
+            } else if io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) {
+                return exit_code;
+            }
+        }
+
+        // Denied socket domains must fail with `EPERM`.
+        for (exit_code, domain) in [(10, libc::AF_NETLINK), (11, libc::AF_PACKET)] {
+            let fd = unsafe { libc::socket(domain, libc::SOCK_RAW, 0) };
+            if fd != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                if fd >= 0 {
+                    unsafe { libc::close(fd) };
+                }
+                return exit_code;
+            }
+        }
+
+        // Denied `prctl` options must fail with `EPERM`.
+        for (exit_code, option, arg2) in [
+            (12, libc::PR_SET_DUMPABLE, 0usize),
+            (13, libc::PR_SET_PDEATHSIG, libc::SIGTERM as usize),
+        ] {
+            let pr_rc = unsafe { libc::prctl(option, arg2, 0, 0, 0) };
+            if pr_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+                return exit_code;
+            }
+        }
+
+        // `bind` and `listen` must fail with `EPERM` even on invalid fd `-1`.
+        let listen_rc = unsafe { libc::listen(-1, 1) };
+        if listen_rc != -1 || io::Error::last_os_error().raw_os_error() != Some(libc::EPERM) {
+            return 14;
+        }
+
+        0
+    }
+
+    #[test]
+    fn live_kernel_enforces_net_proxy_profile_in_forked_child() {
+        let program = net_proxy_profile()
+            .compile()
+            .unwrap_or_else(|err| panic!("compile net_proxy_profile: {err}"));
+        run_in_forked_child(&program, verify_live_net_proxy_profile);
     }
 }

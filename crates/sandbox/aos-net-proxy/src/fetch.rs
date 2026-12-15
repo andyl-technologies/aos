@@ -4,25 +4,28 @@
 //! `UnverifiedRawForUnpack`), Bazel REAPI v2 `RemoteAsset/FetchBlob`, and
 //! OCI/NAR blob fetches through one shared host-side pipeline:
 //!
-//! 1. **Domain-partitioned CAS fast-path** (`FetchBlobStore::get_verified`).
-//! 2. **Domain + policy partitioned singleflight** preventing cross-tenant
-//!    side-channel coalescing while deduplicating concurrent fetches within the
-//!    same disclosure domain and effective network policy.
-//! 3. **Bounded per-sandbox and global concurrency semaphores**.
+//! 1. **Domain-partitioned CAS fast-path** (`FetchBlobStore::get_verified` /
+//!    lock-held `open_verified_fd`).
+//! 2. **Domain + policy + route partitioned singleflight** with an RAII drop
+//!    guard preventing cross-tenant coalescing, tarpit sharing across distinct
+//!    URL lists, or stale entries after leader cancellation.
+//! 3. **Bounded per-sandbox and global concurrency semaphores** plus total
+//!    transfer deadlines.
 //! 4. **Host-pinned mirrors by-hash** (`<mirror>/by-hash/<alg>/<hex>`) with
-//!    scoped [`MirrorAuthProvider`] headers stripped on any cross-origin redirect.
+//!    scoped [`MirrorAuthProvider`] headers, `allow_private_ip`, and
+//!    `EgressClass::Mirror` stripped on any cross-origin redirect.
 //! 5. **Multi-URL failover** (`urls: &[String]`) with per-hop URL hygiene,
 //!    manual redirects (no `https -> http` downgrade), DNS resolution, IP
 //!    validation & pinning, and streaming triple-hashing (`sha256` + `sha512` +
 //!    `blake3`).
 
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs;
 use std::io::Write;
 use std::net::SocketAddr;
 use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,9 +34,10 @@ use tokio::sync::{Mutex, Semaphore, watch};
 
 use super::policy::{
     EgressAuthorizer, FetchEgressMode, FetchRequestContext, MirrorEndpoint, ParsedTarget,
-    parse_expected_digest, parse_target_url, policy_fingerprint, resolve_redirect_url,
-    validate_domain,
+    egress_class_for_domain, parse_expected_digest, parse_target_url, policy_fingerprint,
+    resolve_redirect_url, singleflight_route, validate_domain,
 };
+use super::store::{create_exclusive_staging_file, ensure_private_staging_dir};
 use super::traits::{
     DnsResolver, EgressClass, FetchBlobRef, FetchBlobStore, FetchDigest, FetchFdReply,
     FetchHashAlg, HttpClient, MirrorAuthProvider, PinnedHttpRequest, ProxyAuditEvent, ProxyError,
@@ -50,6 +54,8 @@ pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_HEADER_TIMEOUT: Duration = Duration::from_secs(30);
 /// Default per-chunk body read timeout (`60 s`).
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
+/// Default total end-to-end transfer deadline per URL attempt (`10 min`).
+pub const DEFAULT_MAX_TRANSFER_DURATION: Duration = Duration::from_secs(600);
 /// Default maximum concurrent upstream fetches per sandbox.
 pub const DEFAULT_MAX_INFLIGHT_PER_SANDBOX: usize = 8;
 /// Default maximum concurrent upstream fetches across the host.
@@ -70,6 +76,8 @@ pub struct FetchProxyConfig {
     pub header_timeout: Duration,
     /// Per-chunk body read timeout.
     pub read_timeout: Duration,
+    /// Maximum total wall-clock duration permitted for a single URL transfer.
+    pub max_transfer_duration: Duration,
     /// Maximum concurrent upstream fetches per sandbox.
     pub max_inflight_per_sandbox: usize,
     /// Maximum concurrent upstream fetches globally.
@@ -87,6 +95,7 @@ impl Default for FetchProxyConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             header_timeout: DEFAULT_HEADER_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
+            max_transfer_duration: DEFAULT_MAX_TRANSFER_DURATION,
             max_inflight_per_sandbox: DEFAULT_MAX_INFLIGHT_PER_SANDBOX,
             max_inflight_global: DEFAULT_MAX_INFLIGHT_GLOBAL,
             raw_staging_dir: None,
@@ -98,10 +107,83 @@ impl Default for FetchProxyConfig {
 struct InflightKey {
     domain: String,
     policy_fp: [u8; 32],
+    route_hash: [u8; 32],
     expected: FetchDigest,
 }
 
 type InflightOutcome = Result<FetchBlobRef, ProxyError>;
+type InflightMap = BTreeMap<InflightKey, watch::Receiver<Option<InflightOutcome>>>;
+
+struct InflightLeaderGuard<'a> {
+    inflight: &'a std::sync::Mutex<InflightMap>,
+    key: Option<InflightKey>,
+    tx: Option<watch::Sender<Option<InflightOutcome>>>,
+}
+
+impl InflightLeaderGuard<'_> {
+    fn finish(mut self, outcome: &InflightOutcome) {
+        if let Some(key) = self.key.take()
+            && let Ok(mut map) = self.inflight.lock()
+        {
+            map.remove(&key);
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(Some(outcome.clone()));
+        }
+    }
+}
+
+impl Drop for InflightLeaderGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take()
+            && let Ok(mut map) = self.inflight.lock()
+        {
+            map.remove(&key);
+        }
+        let _ = self.tx.take();
+    }
+}
+
+struct UnlinkOnDrop {
+    path: Option<PathBuf>,
+}
+
+impl UnlinkOnDrop {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UnlinkOnDrop {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn singleflight_route_hash(mode: &FetchEgressMode, urls: &[String]) -> [u8; 32] {
+    let kind = mode.kind();
+    let mut hasher = blake3::Hasher::new();
+    let mut any_route = false;
+    for raw in urls {
+        let route = singleflight_route(kind, raw.trim());
+        if !route.is_empty() {
+            any_route = true;
+            hasher.update(&(route.len() as u64).to_be_bytes());
+            hasher.update(route.as_bytes());
+        }
+    }
+    if any_route {
+        *hasher.finalize().as_bytes()
+    } else {
+        [0u8; 32]
+    }
+}
 
 /// Shared multi-tenant content-addressed fetch proxy.
 pub struct FetchProxy {
@@ -114,7 +196,7 @@ pub struct FetchProxy {
     observer: Arc<dyn ProxyObserver>,
     global_sem: Arc<Semaphore>,
     per_sandbox_sems: Mutex<BTreeMap<u64, Arc<Semaphore>>>,
-    inflight: Mutex<BTreeMap<InflightKey, watch::Receiver<Option<InflightOutcome>>>>,
+    inflight: std::sync::Mutex<InflightMap>,
 }
 
 impl FetchProxy {
@@ -140,7 +222,7 @@ impl FetchProxy {
             observer,
             global_sem: Arc::new(Semaphore::new(global_permits)),
             per_sandbox_sems: Mutex::new(BTreeMap::new()),
-            inflight: Mutex::new(BTreeMap::new()),
+            inflight: std::sync::Mutex::new(BTreeMap::new()),
         }
     }
 
@@ -154,6 +236,55 @@ impl FetchProxy {
     #[must_use]
     pub fn http_client(&self) -> &Arc<dyn HttpClient> {
         &self.http
+    }
+
+    /// Returns the underlying [`FetchBlobStore`].
+    #[must_use]
+    pub fn store(&self) -> &Arc<dyn FetchBlobStore> {
+        &self.store
+    }
+
+    /// Resolves a content-addressed fetch (`FetchMode::VerifiedFlat`) and opens
+    /// a pinned read-only FD while holding the store's eviction lock when backed
+    /// by disk storage.
+    ///
+    /// # Errors
+    /// Returns [`ProxyError`] when validation, policy, fetch, or storage fails.
+    pub async fn fetch_verified_fd(
+        &self,
+        ctx: &FetchRequestContext,
+        urls: &[String],
+        hash_alg: FetchHashAlg,
+        expected_raw: &str,
+    ) -> Result<(FetchBlobRef, Option<OwnedFd>), ProxyError> {
+        validate_domain(&ctx.disclosure_domain)?;
+        let expected = parse_expected_digest(hash_alg, expected_raw)?;
+
+        // Fast-path lock-held FD open on CAS hit (eliminates eviction-vs-open race).
+        if let Some((blob, fd_opt)) = self
+            .store
+            .open_verified_fd(&ctx.disclosure_domain, &expected)
+            .await?
+        {
+            self.observer.record(ProxyAuditEvent::CacheHit {
+                sandbox_id: ctx.sandbox_id,
+                domain: ctx.disclosure_domain.clone(),
+                hash_alg,
+            });
+            return Ok((blob, fd_opt));
+        }
+
+        let blob = self
+            .fetch_verified(ctx, urls, hash_alg, expected_raw)
+            .await?;
+        if let Some((refreshed, fd_opt)) = self
+            .store
+            .open_verified_fd(&ctx.disclosure_domain, &expected)
+            .await?
+        {
+            return Ok((refreshed, fd_opt));
+        }
+        Ok((blob, None))
     }
 
     /// Resolves a content-addressed fetch (`FetchMode::VerifiedFlat`) with
@@ -187,48 +318,59 @@ impl FetchProxy {
             return Ok(hit);
         }
 
-        // 2. Domain + policy partitioned singleflight.
+        // 2. Domain + policy + route partitioned singleflight with RAII drop guard.
         let sf_key = InflightKey {
             domain: ctx.disclosure_domain.clone(),
             policy_fp: policy_fingerprint(ctx, &self.config.mode),
+            route_hash: singleflight_route_hash(&self.config.mode, urls),
             expected: expected.clone(),
         };
 
-        let (leader_tx, follower_rx) = {
-            let mut map = self.inflight.lock().await;
-            if let Some(existing_rx) = map.get(&sf_key) {
-                (None, Some(existing_rx.clone()))
-            } else {
-                let (tx, rx) = watch::channel(None);
-                map.insert(sf_key.clone(), rx);
-                (Some(tx), None)
-            }
-        };
-
-        if let Some(mut rx) = follower_rx {
-            loop {
-                if let Some(outcome) = rx.borrow().clone() {
-                    return outcome;
+        for attempt in 0..2 {
+            let (guard, follower_rx) = {
+                let mut map = self.inflight.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(existing_rx) = map.get(&sf_key) {
+                    (None, Some(existing_rx.clone()))
+                } else {
+                    let (tx, rx) = watch::channel(None);
+                    map.insert(sf_key.clone(), rx);
+                    (
+                        Some(InflightLeaderGuard {
+                            inflight: &self.inflight,
+                            key: Some(sf_key.clone()),
+                            tx: Some(tx),
+                        }),
+                        None,
+                    )
                 }
-                if rx.changed().await.is_err() {
-                    return Err(ProxyError::LeaderDropped);
+            };
+
+            if let Some(mut rx) = follower_rx {
+                let follower_outcome = loop {
+                    if let Some(outcome) = rx.borrow().clone() {
+                        break outcome;
+                    }
+                    if rx.changed().await.is_err() {
+                        break Err(ProxyError::LeaderDropped);
+                    }
+                };
+                if matches!(follower_outcome, Err(ProxyError::LeaderDropped)) && attempt == 0 {
+                    // Leader was cancelled before publishing; retry once as a fresh leader.
+                    continue;
                 }
+                return follower_outcome;
             }
+
+            let outcome = self
+                .fetch_verified_leader(ctx, urls, hash_alg, &expected)
+                .await;
+            if let Some(leader_guard) = guard {
+                leader_guard.finish(&outcome);
+            }
+            return outcome;
         }
 
-        let outcome = self
-            .fetch_verified_leader(ctx, urls, hash_alg, &expected)
-            .await;
-
-        {
-            let mut map = self.inflight.lock().await;
-            map.remove(&sf_key);
-        }
-        if let Some(tx) = leader_tx {
-            let _ = tx.send(Some(outcome.clone()));
-        }
-
-        outcome
+        Err(ProxyError::LeaderDropped)
     }
 
     async fn fetch_verified_leader(
@@ -357,6 +499,24 @@ impl FetchProxy {
         hash_alg: FetchHashAlg,
         expected: &FetchDigest,
     ) -> Result<FetchBlobRef, ProxyError> {
+        tokio::time::timeout(
+            self.config.max_transfer_duration,
+            self.fetch_single_url_verified_inner(ctx, raw_url, mirror, hash_alg, expected),
+        )
+        .await
+        .map_err(|_| ProxyError::Timeout {
+            stage: "total".to_string(),
+        })?
+    }
+
+    async fn fetch_single_url_verified_inner(
+        &self,
+        ctx: &FetchRequestContext,
+        raw_url: &str,
+        mirror: Option<&MirrorEndpoint>,
+        hash_alg: FetchHashAlg,
+        expected: &FetchDigest,
+    ) -> Result<FetchBlobRef, ProxyError> {
         let (mut resp, pinned_addr, redirects) = self
             .execute_validated_http_get(ctx, raw_url, mirror)
             .await?;
@@ -442,8 +602,9 @@ impl FetchProxy {
     }
 
     /// Streams an unverified raw archive directly into an unlinked staging file
-    /// under `raw_staging_dir` and returns its read-only [`FetchFdReply`] for
-    /// two-stage `unpack=1` / `r:*` NAR verification inside an offline worker.
+    /// under `raw_staging_dir` (or a private `0o700` per-process staging
+    /// directory) and returns its read-only [`FetchFdReply`] for two-stage
+    /// `unpack=1` / `r:*` NAR verification inside an offline worker.
     ///
     /// Never writes into or reads from the verified content-addressed cache.
     ///
@@ -463,23 +624,20 @@ impl FetchProxy {
         }
         let _permits = self.acquire_permits(ctx.sandbox_id).await?;
 
-        let staging_dir = self
-            .config
-            .raw_staging_dir
-            .clone()
-            .unwrap_or_else(std::env::temp_dir);
-        fs::create_dir_all(&staging_dir).map_err(|err| ProxyError::Storage {
-            message: format!("mkdir raw staging {}: {err}", staging_dir.display()),
-        })?;
+        let staging_dir = ensure_private_staging_dir(self.config.raw_staging_dir.as_deref())?;
 
         let mut last_err = None;
         for raw_url in urls {
-            match self
-                .fetch_single_url_raw_fd(ctx, raw_url, &staging_dir)
-                .await
-            {
-                Ok(reply) => return Ok(reply),
-                Err(err) => {
+            match tokio::time::timeout(
+                self.config.max_transfer_duration,
+                self.fetch_single_url_raw_fd(ctx, raw_url, &staging_dir),
+            )
+            .await
+            .map_err(|_| ProxyError::Timeout {
+                stage: "total".to_string(),
+            }) {
+                Ok(Ok(reply)) => return Ok(reply),
+                Ok(Err(err)) | Err(err) => {
                     last_err = Some(err);
                 }
             }
@@ -493,24 +651,13 @@ impl FetchProxy {
         &self,
         ctx: &FetchRequestContext,
         raw_url: &str,
-        staging_dir: &PathBuf,
+        staging_dir: &Path,
     ) -> Result<FetchFdReply, ProxyError> {
         let (mut resp, pinned_addr, redirects) =
             self.execute_validated_http_get(ctx, raw_url, None).await?;
 
-        let tmp_name = format!(
-            "raw-{}-{}.tmp",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_nanos())
-        );
-        let tmp_path = staging_dir.join(tmp_name);
-
-        let mut file = File::create(&tmp_path).map_err(|err| ProxyError::Storage {
-            message: format!("create raw staging {}: {err}", tmp_path.display()),
-        })?;
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600));
+        let (tmp_path, mut file) = create_exclusive_staging_file(staging_dir, "raw")?;
+        let mut unlink_guard = UnlinkOnDrop::new(tmp_path.clone());
 
         let mut sha256_h = Sha256::new();
         let mut sha512_h = Sha512::new();
@@ -518,18 +665,9 @@ impl FetchProxy {
         let mut total_bytes = 0u64;
 
         while let Some(chunk_res) = resp.body.next_chunk().await {
-            let chunk = match chunk_res {
-                Ok(c) => c,
-                Err(err) => {
-                    drop(file);
-                    let _ = fs::remove_file(&tmp_path);
-                    return Err(err);
-                }
-            };
+            let chunk = chunk_res?;
             total_bytes = total_bytes.saturating_add(chunk.len() as u64);
             if total_bytes > self.config.max_bytes {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
                 return Err(ProxyError::SizeLimitExceeded {
                     max_bytes: self.config.max_bytes,
                 });
@@ -537,37 +675,27 @@ impl FetchProxy {
             sha256_h.update(&chunk);
             sha512_h.update(&chunk);
             blake3_h.update(&chunk);
-            if let Err(err) = file.write_all(&chunk) {
-                drop(file);
-                let _ = fs::remove_file(&tmp_path);
-                return Err(ProxyError::Storage {
-                    message: format!("write raw staging: {err}"),
-                });
-            }
+            file.write_all(&chunk).map_err(|err| ProxyError::Storage {
+                message: format!("write raw staging: {err}"),
+            })?;
         }
-        if let Err(err) = file.flush() {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(ProxyError::Storage {
-                message: format!("flush raw staging: {err}"),
-            });
-        }
+        file.flush().map_err(|err| ProxyError::Storage {
+            message: format!("flush raw staging: {err}"),
+        })?;
         drop(file);
 
-        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o444));
+        let _ = fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o400));
         let ro_file = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp_path)
-            .map_err(|err| {
-                let _ = fs::remove_file(&tmp_path);
-                ProxyError::Storage {
-                    message: format!("reopen raw staging read-only: {err}"),
-                }
+            .map_err(|err| ProxyError::Storage {
+                message: format!("reopen raw staging read-only: {err}"),
             })?;
         // Unlink immediately so the inode is unindexed and reclaimed automatically
         // once both proxy and broker close their FDs.
         let _ = fs::remove_file(&tmp_path);
+        unlink_guard.disarm();
 
         self.observer
             .record(ProxyAuditEvent::UpstreamFetchSucceeded {
@@ -597,10 +725,20 @@ impl FetchProxy {
         let allow_http = self.config.mode.allow_http();
         let max_url_len = self.config.mode.max_url_len();
         let mut target = parse_target_url(raw_url, allow_http, max_url_len)?;
+        let started_from_mirror = mirror.is_some();
         let initial_mirror_origin = mirror.and_then(MirrorEndpoint::origin);
+        let mut active_mirror = mirror;
 
         for hop in 0..=self.config.max_redirects {
-            if mirror.is_none()
+            // Strip mirror privilege (`allow_private_ip`, mirror auth headers,
+            // and `EgressClass::Mirror`) immediately upon any cross-origin redirect.
+            if active_mirror.is_some()
+                && initial_mirror_origin.as_deref() != Some(target.origin.as_str())
+            {
+                active_mirror = None;
+            }
+
+            if !started_from_mirror
                 && let Err(err) =
                     self.authorizer
                         .authorize_arbitrary_url(ctx, &self.config.mode, &target)
@@ -613,13 +751,16 @@ impl FetchProxy {
                 return Err(err);
             }
 
-            let pinned_addr = self.resolve_and_pin(ctx, &target, mirror).await?;
+            // Cross-origin redirects from a host-pinned mirror lose `allow_private_ip`
+            // and must resolve exclusively to publicly routable internet addresses.
+            let redirected_public_mirror = (started_from_mirror && active_mirror.is_none())
+                .then(|| MirrorEndpoint::public(target.origin.clone()));
+            let resolve_mirror = active_mirror.or(redirected_public_mirror.as_ref());
+            let pinned_addr = self.resolve_and_pin(ctx, &target, resolve_mirror).await?;
 
             // Attach MirrorAuthProvider headers ONLY on the mirror's original origin
             // (strictly stripped on any cross-origin redirect and never on guest URLs).
-            let extra_headers = if let Some(ep) = mirror
-                && initial_mirror_origin.as_deref() == Some(target.origin.as_str())
-            {
+            let extra_headers = if let Some(ep) = active_mirror {
                 self.mirror_auth
                     .headers_for_mirror(&ep.base_url, &target.url)
                     .await?
@@ -627,17 +768,12 @@ impl FetchProxy {
                 Vec::new()
             };
 
-            let egress_class = if let Some(ep) = mirror {
+            let egress_class = if let Some(ep) = active_mirror {
                 EgressClass::Mirror {
                     origin: ep.origin().unwrap_or_else(|| ep.base_url.clone()),
                 }
-            } else if ctx.is_public() {
-                EgressClass::PublicInternet
             } else {
-                let tag = hex::encode(blake3::hash(ctx.disclosure_domain.as_bytes()).as_bytes());
-                EgressClass::PrivateDomain {
-                    domain_tag: tag[..16].to_string(),
-                }
+                egress_class_for_domain(&ctx.disclosure_domain)
             };
 
             let req = PinnedHttpRequest {

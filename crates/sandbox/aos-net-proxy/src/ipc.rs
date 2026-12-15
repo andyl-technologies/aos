@@ -3,30 +3,32 @@
 //!
 //! Protocol (length-prefixed JSON + optional `SCM_RIGHTS` read-only FD):
 //! - Request frame: `4-byte BE length` + UTF-8 JSON object containing
-//!   `version`, `sandboxId`, `disclosureDomain`, `network`, `allowFetchNetwork`,
-//!   `urls`, `hashAlg`, `expectedDigest`, `mode`.
+//!   `version`, `sandboxId`, mandatory non-empty `disclosureDomain`, `network`,
+//!   `allowFetchNetwork`, `urls`, `hashAlg`, `expectedDigest`, `mode`.
 //! - Response frame: `4-byte BE length` + UTF-8 JSON object sent via `sendmsg`
 //!   with one read-only `O_RDONLY | O_CLOEXEC` file descriptor in `SCM_RIGHTS`
 //!   on `"result": "ok"`, or zero FDs on `"result": "error"`.
-//! - The receiver calls `recvmsg` with `MSG_CMSG_CLOEXEC` and verifies the
-//!   received FD via `fstat` (`S_IFREG` + exact `st_size == size`).
+//! - The receiver calls `recvmsg` with `MSG_CMSG_CLOEXEC`, checks `MSG_CTRUNC`,
+//!   wraps every received FD in `OwnedFd` (rejecting `>1` FD with zero leaks),
+//!   and verifies the FD via `fstat` (`S_IFREG` + exact `st_size == size`).
 
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, IoSlice, IoSliceMut, Write};
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::UnixStream as StdUnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use aos_sandbox_core::spec::Network;
 use serde_json::{Value, json};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
 
-use super::fetch::FetchProxy;
-use super::policy::FetchRequestContext;
-use super::store::DiskFetchBlobStore;
+use super::fetch::{DEFAULT_MAX_TRANSFER_DURATION, FetchProxy};
+use super::policy::{FetchRequestContext, validate_domain};
+use super::store::{DiskFetchBlobStore, create_exclusive_staging_file, ensure_private_staging_dir};
 use super::traits::{
     BoxFuture, FetchBlobRef, FetchFdReply, FetchHashAlg, FetchMode, FetchProxyClient,
     PeerAuthenticator, PeerIdentity, ProxyError,
@@ -34,6 +36,13 @@ use super::traits::{
 
 /// Maximum JSON request/response frame size on `fetch.sock` (`256 KiB`).
 pub const MAX_FETCH_IPC_FRAME_BYTES: usize = 256 * 1024;
+
+/// Default server-side `SO_RCVTIMEO` / `SO_SNDTIMEO` on `fetch.sock` (`30 s`).
+pub const DEFAULT_FETCH_IPC_IO_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Number of `RawFd` slots allocated in the `recvmsg` control buffer so excess
+/// descriptors sent by a misbehaving peer are received, wrapped, and closed cleanly.
+const MAX_CMSG_FDS: usize = 8;
 
 /// Serves the host-only `fetch.sock` listener until `shutdown_rx` becomes `true`.
 ///
@@ -76,6 +85,8 @@ async fn handle_fetch_conn(
         message: format!("convert UnixStream: {err}"),
     })?;
     let _ = std_stream.set_nonblocking(false);
+    let _ = std_stream.set_read_timeout(Some(DEFAULT_FETCH_IPC_IO_TIMEOUT));
+    let _ = std_stream.set_write_timeout(Some(DEFAULT_FETCH_IPC_IO_TIMEOUT));
 
     // Only authorized host broker/daemon processes may call fetch.sock — never sandboxes.
     match peer_auth.authenticate_unix(std_stream.as_fd()) {
@@ -150,8 +161,13 @@ async fn dispatch_fetch_request(
     let disclosure_domain = req
         .get("disclosureDomain")
         .and_then(Value::as_str)
-        .unwrap_or("public")
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| ProxyError::Ipc {
+            message: "missing non-empty `disclosureDomain`".to_string(),
+        })?
         .to_string();
+    validate_domain(&disclosure_domain)?;
+
     let net_val = req.get("network").ok_or_else(|| ProxyError::Ipc {
         message: "missing `network`".to_string(),
     })?;
@@ -208,10 +224,15 @@ async fn dispatch_fetch_request(
                     message: "missing `expectedDigest`".to_string(),
                 })?;
 
-            let blob = proxy
-                .fetch_verified(&ctx, &urls, hash_alg, expected)
+            let (blob, locked_fd) = proxy
+                .fetch_verified_fd(&ctx, &urls, hash_alg, expected)
                 .await?;
-            let fd = open_blob_ref_readonly_fd(&blob, proxy.config().raw_staging_dir.as_deref())?;
+            let fd = match locked_fd {
+                Some(fd) => fd,
+                None => {
+                    open_blob_ref_readonly_fd(&blob, proxy.config().raw_staging_dir.as_deref())?
+                }
+            };
             Ok(FetchFdReply {
                 domain: blob.domain,
                 size: blob.size,
@@ -233,34 +254,28 @@ fn open_blob_ref_readonly_fd(
         return DiskFetchBlobStore::open_readonly_fd(path);
     }
     if let Some(bytes) = &blob.inline_bytes {
-        // Materialize in-memory test blobs into an unlinked read-only FD.
-        let dir = staging_dir.map_or_else(std::env::temp_dir, Path::to_path_buf);
-        fs::create_dir_all(&dir).map_err(|err| ProxyError::Storage {
-            message: format!("mkdir {}: {err}", dir.display()),
-        })?;
-        let tmp = dir.join(format!(
-            "memfd-fallback-{}-{}.tmp",
-            std::process::id(),
-            hex::encode(&blob.sha256[..8])
-        ));
-        let mut f = File::create(&tmp).map_err(|err| ProxyError::Storage {
-            message: format!("create staging {}: {err}", tmp.display()),
-        })?;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-        f.write_all(bytes).map_err(|err| ProxyError::Storage {
-            message: format!("write staging: {err}"),
-        })?;
-        f.flush().map_err(|err| ProxyError::Storage {
-            message: format!("flush staging: {err}"),
-        })?;
+        // Materialize in-memory test blobs into an unlinked read-only FD inside
+        // a private `0o700` staging directory using `O_CREAT | O_EXCL | O_NOFOLLOW`.
+        let dir = ensure_private_staging_dir(staging_dir)?;
+        let (tmp, mut f) = create_exclusive_staging_file(&dir, "memfd-fallback")?;
+        if let Err(err) = f.write_all(bytes).and_then(|()| f.flush()) {
+            drop(f);
+            let _ = fs::remove_file(&tmp);
+            return Err(ProxyError::Storage {
+                message: format!("write staging: {err}"),
+            });
+        }
         drop(f);
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444));
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o400));
         let ro = fs::OpenOptions::new()
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)
-            .map_err(|err| ProxyError::Storage {
-                message: format!("reopen staging: {err}"),
+            .map_err(|err| {
+                let _ = fs::remove_file(&tmp);
+                ProxyError::Storage {
+                    message: format!("reopen staging: {err}"),
+                }
             })?;
         let _ = fs::remove_file(&tmp);
         return Ok(OwnedFd::from(ro));
@@ -321,6 +336,10 @@ impl FetchProxyClient for UnixFetchProxyClient {
                     StdUnixStream::connect(&socket_path).map_err(|err| ProxyError::Ipc {
                         message: format!("connect {}: {err}", socket_path.display()),
                     })?;
+                let _ = stream.set_write_timeout(Some(DEFAULT_FETCH_IPC_IO_TIMEOUT));
+                let _ = stream.set_read_timeout(Some(
+                    DEFAULT_MAX_TRANSFER_DURATION + DEFAULT_FETCH_IPC_IO_TIMEOUT,
+                ));
                 send_frame_with_optional_fd(&stream, &req, None)?;
                 let (reply, fd_opt) = recv_frame_with_optional_fd(&stream)?;
 
@@ -347,8 +366,12 @@ impl FetchProxyClient for UnixFetchProxyClient {
                 let domain = reply
                     .get("domain")
                     .and_then(Value::as_str)
-                    .unwrap_or("public")
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| ProxyError::Ipc {
+                        message: "fetch proxy reply missing non-empty `domain`".to_string(),
+                    })?
                     .to_string();
+                validate_domain(&domain)?;
                 let sha256 = parse_hex_32(reply.get("sha256").and_then(Value::as_str))?;
                 let sha512 = parse_hex_64(reply.get("sha512").and_then(Value::as_str))?;
                 let blake3 = parse_hex_32(reply.get("blake3").and_then(Value::as_str))?;
@@ -425,7 +448,7 @@ fn verify_regular_fd_size(fd: RawFd, expected_size: u64) -> Result<(), ProxyErro
     Ok(())
 }
 
-fn send_frame_with_optional_fd(
+pub(crate) fn send_frame_with_optional_fd(
     stream: &StdUnixStream,
     val: &Value,
     fd: Option<RawFd>,
@@ -500,7 +523,7 @@ fn send_frame_with_optional_fd(
     Ok(())
 }
 
-fn recv_frame_with_optional_fd(
+pub(crate) fn recv_frame_with_optional_fd(
     stream: &StdUnixStream,
 ) -> Result<(Value, Option<OwnedFd>), ProxyError> {
     let mut hdr = [0u8; 4];
@@ -528,11 +551,13 @@ fn recv_exact_with_fd(
     fd_out: &mut Option<OwnedFd>,
 ) -> Result<(), ProxyError> {
     let mut offset = 0usize;
+    let cmsg_hdr_len = unsafe { libc::CMSG_LEN(0) } as usize;
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE((MAX_CMSG_FDS * std::mem::size_of::<RawFd>()) as u32) } as usize;
+
     while offset < buf.len() {
         let mut iov = [IoSliceMut::new(&mut buf[offset..])];
-        // SAFETY: `CMSG_SPACE` returns required buffer size for one RawFd.
-        let mut cmsg_buf =
-            vec![0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize];
+        let mut cmsg_buf = vec![0u8; cmsg_space];
         let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
         msg.msg_iov = iov.as_mut_ptr().cast::<libc::iovec>();
         msg.msg_iovlen = 1;
@@ -556,27 +581,50 @@ fn recv_exact_with_fd(
             });
         }
 
-        // Extract any SCM_RIGHTS FD received on this chunk.
-        // SAFETY: `msg` was populated by `recvmsg`.
+        // Wrap EVERY received SCM_RIGHTS descriptor in `OwnedFd` before
+        // checking `MSG_CTRUNC` or multi-FD violations so zero FDs ever leak.
+        let mut received_fds: Vec<OwnedFd> = Vec::new();
+        // SAFETY: `msg` was populated by `recvmsg` and `cmsg_len` is kernel-bounded
+        // within `cmsg_buf`.
         unsafe {
             let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
             while !cmsg.is_null() {
                 if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                    let mut raw_fd: RawFd = -1;
-                    std::ptr::copy_nonoverlapping(
-                        libc::CMSG_DATA(cmsg),
-                        (&raw mut raw_fd).cast::<u8>(),
-                        std::mem::size_of::<RawFd>(),
-                    );
-                    if raw_fd >= 0 {
-                        let owned = OwnedFd::from_raw_fd(raw_fd);
-                        if fd_out.is_none() {
-                            *fd_out = Some(owned);
+                    let payload_len = (*cmsg).cmsg_len.saturating_sub(cmsg_hdr_len);
+                    let fd_count = payload_len / std::mem::size_of::<RawFd>();
+                    let data_ptr = libc::CMSG_DATA(cmsg);
+                    for idx in 0..fd_count {
+                        let mut raw_fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            data_ptr.add(idx * std::mem::size_of::<RawFd>()),
+                            (&raw mut raw_fd).cast::<u8>(),
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        if raw_fd >= 0 {
+                            received_fds.push(OwnedFd::from_raw_fd(raw_fd));
                         }
                     }
                 }
                 cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
             }
+        }
+
+        if (msg.msg_flags & libc::MSG_CTRUNC) != 0 {
+            // Dropping `received_fds` closes every descriptor cleanly.
+            return Err(ProxyError::Ipc {
+                message: "SCM_RIGHTS control message truncated (MSG_CTRUNC)".to_string(),
+            });
+        }
+
+        let total_fds = received_fds.len() + usize::from(fd_out.is_some());
+        if total_fds > 1 {
+            // Dropping `received_fds` closes all extra descriptors cleanly.
+            return Err(ProxyError::Ipc {
+                message: format!("received {total_fds} SCM_RIGHTS descriptors, expected at most 1"),
+            });
+        }
+        if let Some(fd) = received_fds.into_iter().next() {
+            *fd_out = Some(fd);
         }
 
         offset += n as usize;

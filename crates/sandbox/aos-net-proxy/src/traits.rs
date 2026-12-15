@@ -507,6 +507,10 @@ pub trait FetchBlobWriter: Send {
     fn abort<'a>(self: Box<Self>) -> BoxFuture<'a, Result<(), ProxyError>>;
 }
 
+/// Verified blob metadata paired with an optional lock-held read-only FD
+/// returned by [`FetchBlobStore::open_verified_fd`].
+pub type OpenedVerifiedBlob = (FetchBlobRef, Option<OwnedFd>);
+
 /// Pluggable domain-partitioned content-addressed blob store.
 pub trait FetchBlobStore: Send + Sync {
     /// Looks up a previously verified blob strictly within `domain` by its
@@ -522,6 +526,28 @@ pub trait FetchBlobStore: Send + Sync {
         &'a self,
         max_bytes: u64,
     ) -> BoxFuture<'a, Result<Box<dyn FetchBlobWriter + Send>, ProxyError>>;
+
+    /// Atomically looks up a verified blob in `domain` and, when stored on disk,
+    /// opens its read-only file descriptor while holding the cache eviction lock
+    /// so concurrent FIFO eviction cannot unlink the file before `open(2)`.
+    ///
+    /// Returns `Ok(Some((blob, Some(fd))))` when a pinned on-disk FD was opened
+    /// under lock, `Ok(Some((blob, None)))` for in-memory test stores, or
+    /// `Ok(None)` on cache miss.
+    fn open_verified_fd<'a>(
+        &'a self,
+        domain: &'a str,
+        expected: &'a FetchDigest,
+    ) -> BoxFuture<'a, Result<Option<OpenedVerifiedBlob>, ProxyError>> {
+        let domain_owned = domain.to_string();
+        let expected_owned = expected.clone();
+        Box::pin(async move {
+            let Some(blob) = self.get_verified(&domain_owned, &expected_owned).await? else {
+                return Ok(None);
+            };
+            Ok(Some((blob, None)))
+        })
+    }
 }
 
 /// Optional scoped authentication provider attached **exclusively** to

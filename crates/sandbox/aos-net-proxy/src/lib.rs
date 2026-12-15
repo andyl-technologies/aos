@@ -43,11 +43,12 @@ pub mod traits;
 mod tests;
 
 use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use aos_sandbox_core::addr::Cidr;
 use serde::{Deserialize, Serialize};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::watch;
@@ -61,15 +62,16 @@ pub use hyper_client::{HyperPinnedHttpClient, HyperPoolConfig};
 pub use ipc::{UnixFetchProxyClient, serve_fetch_socket};
 pub use peer_auth::KernelPeerAuthenticator;
 pub use policy::{
-    EgressAuthorizer, FetchEgressMode, FetchRequestContext, MirrorEndpoint, ParsedTarget,
-    SandboxNetworkAuthorizer, SandboxProxyPolicy, parse_expected_digest, parse_sri_digest,
+    DEFAULT_SANDBOX_SUBNET, EgressAuthorizer, FetchEgressMode, FetchRequestContext, MirrorEndpoint,
+    ParsedTarget, SandboxNetworkAuthorizer, SandboxProxyPolicy, canonical_ip,
+    collect_local_interface_ips, egress_class_for_domain, parse_expected_digest, parse_sri_digest,
     parse_target_url, policy_fingerprint, resolve_redirect_url, validate_domain,
 };
 pub use sni::{SniParseOutcome, parse_client_hello_sni};
 pub use store::{DEFAULT_DISK_CACHE_MAX_BYTES, DiskFetchBlobStore, MemoryFetchBlobStore};
 pub use terrane_store::{
-    H2UnixTerraneCasBackend, MemoryTerraneCasBackend, TerraneBlobIndexEntry, TerraneCasBackend,
-    TerraneFetchBlobStore,
+    DEFAULT_TERRANE_RPC_TIMEOUT, H2UnixTerraneCasBackend, MemoryTerraneCasBackend,
+    StreamedBlobHashes, TerraneBlobIndexEntry, TerraneCasBackend, TerraneFetchBlobStore,
 };
 pub use traits::{
     AsyncStream, BodyStream, BoxAsyncStream, BoxBodyStream, BoxFuture, DnsResolver, EgressClass,
@@ -127,6 +129,10 @@ pub struct NetProxyDaemonConfig {
     /// CAS + ActionCache backing [`TerraneFetchBlobStore`].
     #[serde(default)]
     pub terrane_reapi_socket: Option<PathBuf>,
+    /// Optional IPv4 sandbox subnet CIDR (e.g. `"10.200.0.0/16"`) blocked as
+    /// an outbound destination and verified on accepted `CONNECT` peer IPs.
+    #[serde(default)]
+    pub sandbox_subnet: Option<String>,
     /// Host-level egress mode (`cache-only`, `mirror-by-hash-only`, or `attenuated-network`).
     #[serde(default)]
     pub egress: FetchEgressMode,
@@ -173,8 +179,30 @@ impl Default for NetProxyDaemonConfig {
             allowed_peer_uids: default_allowed_uids(),
             extra_ca_bundle: None,
             terrane_reapi_socket: None,
+            sandbox_subnet: None,
             egress: FetchEgressMode::CacheOnly,
         }
+    }
+}
+
+static BIND_UMASK_LOCK: Mutex<()> = Mutex::new(());
+
+struct UmaskGuard {
+    prev: libc::mode_t,
+}
+
+impl UmaskGuard {
+    fn restrict(mask: libc::mode_t) -> Self {
+        // SAFETY: caller holds `BIND_UMASK_LOCK` and `Drop` always restores `prev`.
+        let prev = unsafe { libc::umask(mask) };
+        Self { prev }
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: restoring the exact previous process umask saved by `restrict`.
+        let _ = unsafe { libc::umask(self.prev) };
     }
 }
 
@@ -192,26 +220,71 @@ pub struct NetProxyServer {
 }
 
 impl NetProxyServer {
-    /// Binds a Unix socket cleanly (removing any stale socket path and applying
-    /// mode `mode`, e.g. `0o600` or `0o660`).
+    /// Binds a Unix socket cleanly without a world-accessible TOCTOU window:
+    /// ensures the parent directory is non-world-accessible (`0o700` for
+    /// owner-only sockets or `0o750` when group bits are requested), binds
+    /// under a temporary `0o177` umask, and applies `mode & 0o770`.
     ///
     /// # Errors
     /// Returns [`ProxyError::Ipc`] if directory creation, binding, or chmod fails.
     pub fn bind_unix_socket(path: &Path, mode: u32) -> Result<UnixListener, ProxyError> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| ProxyError::Ipc {
-                message: format!("mkdir {}: {err}", parent.display()),
-            })?;
+        let safe_mode = mode & 0o770;
+        let dir_mode = if (safe_mode & 0o070) != 0 {
+            0o750
+        } else {
+            0o700
+        };
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            if let Ok(meta) = std::fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(ProxyError::Ipc {
+                        message: format!(
+                            "socket parent {} must be a real directory",
+                            parent.display()
+                        ),
+                    });
+                }
+                if (meta.mode() & 0o007) != 0 {
+                    // Best-effort tighten world bits when owned by current euid.
+                    let _ = std::fs::set_permissions(
+                        parent,
+                        std::fs::Permissions::from_mode(meta.mode() & 0o770),
+                    );
+                }
+            } else {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(dir_mode)
+                    .create(parent)
+                    .map_err(|err| ProxyError::Ipc {
+                        message: format!("mkdir {}: {err}", parent.display()),
+                    })?;
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(dir_mode))
+                    .map_err(|err| ProxyError::Ipc {
+                        message: format!("chmod {}: {err}", parent.display()),
+                    })?;
+            }
         }
         let _ = std::fs::remove_file(path);
-        let listener = UnixListener::bind(path).map_err(|err| ProxyError::Ipc {
-            message: format!("bind {}: {err}", path.display()),
-        })?;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).map_err(|err| {
-            ProxyError::Ipc {
+
+        // Bind under `umask(0o077)` with an RAII guard so the socket inode is
+        // never born group- or world-accessible (and concurrent directory
+        // creations keep owner execute bits intact even across panics).
+        let listener = {
+            let _lock = BIND_UMASK_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let _umask = UmaskGuard::restrict(0o077);
+            UnixListener::bind(path).map_err(|err| ProxyError::Ipc {
+                message: format!("bind {}: {err}", path.display()),
+            })?
+        };
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(safe_mode)).map_err(
+            |err| ProxyError::Ipc {
                 message: format!("chmod {}: {err}", path.display()),
-            }
-        })?;
+            },
+        )?;
         Ok(listener)
     }
 
@@ -276,12 +349,22 @@ impl NetProxyServer {
             None => None,
         };
 
+        let sandbox_subnet = match &cfg.sandbox_subnet {
+            Some(raw) => Some(Cidr::parse(raw).ok_or_else(|| ProxyError::PolicyDenied {
+                reason: format!("invalid `sandboxSubnet` CIDR `{raw}`"),
+            })?),
+            None => Some(DEFAULT_SANDBOX_SUBNET),
+        };
+
         let disk_store = DiskFetchBlobStore::new(cfg.cache_dir.clone(), cfg.cache_max_bytes)?;
         let store: Arc<dyn FetchBlobStore> = match &cfg.terrane_reapi_socket {
             Some(reapi_sock) => {
                 let backend: Arc<dyn TerraneCasBackend> =
                     Arc::new(H2UnixTerraneCasBackend::new(reapi_sock.clone()));
-                Arc::new(TerraneFetchBlobStore::new(disk_store, backend))
+                Arc::new(
+                    TerraneFetchBlobStore::new(disk_store, backend)
+                        .with_max_blob_bytes(cfg.max_fetch_bytes),
+                )
             }
             None => Arc::new(disk_store),
         };
@@ -291,7 +374,8 @@ impl NetProxyServer {
         })?);
         let dns: Arc<dyn DnsResolver> = Arc::new(TokioDnsResolver);
         let dialer: Arc<dyn TcpDialer> = Arc::new(TokioPinnedTcpDialer);
-        let authorizer: Arc<dyn EgressAuthorizer> = Arc::new(SandboxNetworkAuthorizer);
+        let authorizer: Arc<dyn EgressAuthorizer> =
+            Arc::new(SandboxNetworkAuthorizer::from_host(sandbox_subnet));
         let mirror_auth: Arc<dyn MirrorAuthProvider> = Arc::new(NoopMirrorAuth);
         let observer: Arc<dyn ProxyObserver> = Arc::new(TracingObserver);
         let peer_auth: Arc<dyn PeerAuthenticator> = Arc::new(KernelPeerAuthenticator::new(
@@ -299,7 +383,7 @@ impl NetProxyServer {
             aos_sandbox_core::host_policy::MIN_UID_BASE as u32,
         ));
 
-        let registry = Arc::new(PolicyRegistry::new());
+        let registry = Arc::new(PolicyRegistry::with_http_client(Arc::clone(&http)));
         let fetch_proxy = Arc::new(FetchProxy::new(
             FetchProxyConfig {
                 mode: cfg.egress.clone(),
@@ -321,9 +405,14 @@ impl NetProxyServer {
                 head_timeout: connect::DEFAULT_HEAD_TIMEOUT,
                 sni_timeout: connect::DEFAULT_SNI_TIMEOUT,
                 dial_timeout: Duration::from_secs(10),
+                tunnel_idle_timeout: connect::DEFAULT_TUNNEL_IDLE_TIMEOUT,
                 tunnel_max_lifetime: connect::DEFAULT_TUNNEL_MAX_LIFETIME,
+                plain_http_max_duration: connect::DEFAULT_PLAIN_HTTP_MAX_DURATION,
+                max_connections: connect::DEFAULT_MAX_CONNECTIONS,
                 max_tunnels: connect::DEFAULT_MAX_CONNECT_TUNNELS,
+                max_tunnels_per_sandbox: connect::DEFAULT_MAX_TUNNELS_PER_SANDBOX,
                 plain_http_max_bytes: connect::DEFAULT_PLAIN_HTTP_MAX_BYTES,
+                sandbox_subnet,
             },
             Arc::clone(&registry),
             Arc::clone(&peer_auth),

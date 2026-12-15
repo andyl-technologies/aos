@@ -296,10 +296,34 @@ impl TcpDialer for DuplexDialer {
 
 #[test]
 fn cgroup_and_sni_parsers_handle_valid_and_malformed_inputs() {
-    let cg = "0::/system.slice/aos-sandbox-42.service\n";
+    let cg = "0::/aos-sandbox.slice/aos-sandbox-42.service\n";
     assert_eq!(parse_sandbox_id_from_cgroup_text(cg), Some(42));
     assert_eq!(
+        parse_sandbox_id_from_cgroup_text(
+            "0::/aos-sandbox.slice/aos-sandbox-p10.slice/aos-sandbox-42.service/payload\n"
+        ),
+        Some(42)
+    );
+    assert_eq!(
+        parse_sandbox_id_from_cgroup_text("0::/system.slice/aos-sandbox-42.service\n"),
+        None
+    );
+    assert_eq!(
         parse_sandbox_id_from_cgroup_text("0::/system.slice/sshd.service\n"),
+        None
+    );
+    assert_eq!(
+        parse_sandbox_id_from_cgroup_text(
+            "0::/user.slice/user-1000.slice/aos-sandbox-42.service\n"
+        ),
+        None
+    );
+    assert_eq!(
+        parse_sandbox_id_from_cgroup_text("0::/aos-sandbox.slice/nested/aos-sandbox-42.service\n"),
+        None
+    );
+    assert_eq!(
+        parse_sandbox_id_from_cgroup_text("0::/aos-sandbox.slice/aos-sandbox-42.service/evil\n"),
         None
     );
 
@@ -408,7 +432,7 @@ async fn ssrf_ipv4_mapped_ipv6_redirect_downgrade_and_dns_off_are_blocked() {
             },
             ..FetchProxyConfig::default()
         },
-        Arc::new(SandboxNetworkAuthorizer),
+        Arc::new(SandboxNetworkAuthorizer::new()),
         dns,
         http.clone(),
         store,
@@ -554,7 +578,7 @@ async fn multi_url_failover_cas_domain_isolation_and_mirror_auth_stripping() {
             },
             ..FetchProxyConfig::default()
         },
-        Arc::new(SandboxNetworkAuthorizer),
+        Arc::new(SandboxNetworkAuthorizer::new()),
         dns.clone(),
         http.clone(),
         store.clone(),
@@ -614,7 +638,7 @@ async fn multi_url_failover_cas_domain_isolation_and_mirror_auth_stripping() {
             },
             ..FetchProxyConfig::default()
         },
-        Arc::new(SandboxNetworkAuthorizer),
+        Arc::new(SandboxNetworkAuthorizer::new()),
         dns,
         http.clone(),
         store,
@@ -648,6 +672,7 @@ async fn connect_proxy_enforces_sni_match_and_live_revocation() {
         connect_allowed: true,
         require_sni_match: true,
         allow_fetch_network: false,
+        assigned_ip: None,
     };
     registry.upsert(policy.clone(), false).await;
 
@@ -672,7 +697,7 @@ async fn connect_proxy_enforces_sni_match_and_live_revocation() {
         },
         registry.clone(),
         Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(42))),
-        Arc::new(SandboxNetworkAuthorizer),
+        Arc::new(SandboxNetworkAuthorizer::new()),
         dns.clone(),
         Arc::new(DuplexDialer::new(up_proxy)),
         Arc::new(MockHttpClient::new(BTreeMap::new())),
@@ -725,7 +750,7 @@ async fn connect_proxy_enforces_sni_match_and_live_revocation() {
         },
         registry.clone(),
         Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(42))),
-        Arc::new(SandboxNetworkAuthorizer),
+        Arc::new(SandboxNetworkAuthorizer::new()),
         dns,
         Arc::new(DuplexDialer::new(up_proxy2)),
         Arc::new(MockHttpClient::new(BTreeMap::new())),
@@ -912,7 +937,7 @@ async fn fetch_socket_scm_rights_and_admin_socket_roundtrip() {
             raw_staging_dir: Some(dir.path().join("staging")),
             ..FetchProxyConfig::default()
         },
-        Arc::new(SandboxNetworkAuthorizer),
+        Arc::new(SandboxNetworkAuthorizer::new()),
         Arc::new(MockDns {
             records: BTreeMap::new(),
         }),
@@ -962,6 +987,7 @@ async fn fetch_socket_scm_rights_and_admin_socket_roundtrip() {
         connect_allowed: true,
         require_sni_match: true,
         allow_fetch_network: true,
+        assigned_ip: Some(Ipv4Addr::new(10, 200, 0, 2)),
     };
     let reply = send_admin_rpc(
         &admin_sock,
@@ -1082,4 +1108,1424 @@ async fn terrane_fetch_blob_store_domain_partitioning_l2_promotion_and_corruptio
         .await
         .unwrap_err();
     assert!(matches!(err, ProxyError::HashMismatch { .. }));
+}
+
+// ---------------------------------------------------------------------------
+// Phase 14 hardening unit tests (H3, H4, H5, H6, H8, M1, M2, M4, M5, M6, M11, L1-L3, L5)
+// ---------------------------------------------------------------------------
+
+struct RecordingEvictionHttp {
+    evicted: Mutex<Vec<EgressClass>>,
+    inner: MockHttpClient,
+}
+
+impl RecordingEvictionHttp {
+    fn new(routes: BTreeMap<String, MockHttpReply>) -> Self {
+        Self {
+            evicted: Mutex::new(Vec::new()),
+            inner: MockHttpClient::new(routes),
+        }
+    }
+}
+
+impl HttpClient for RecordingEvictionHttp {
+    fn send<'a>(
+        &'a self,
+        request: PinnedHttpRequest,
+    ) -> BoxFuture<'a, Result<PinnedHttpResponse, ProxyError>> {
+        self.inner.send(request)
+    }
+
+    fn evict_egress_class<'a>(&'a self, class: &'a EgressClass) -> BoxFuture<'a, ()> {
+        let class_owned = class.clone();
+        Box::pin(async move {
+            self.evicted.lock().await.push(class_owned);
+        })
+    }
+}
+
+struct BlockingBody {
+    first_chunk: Option<Bytes>,
+    gate: Arc<tokio::sync::Notify>,
+}
+
+impl BodyStream for BlockingBody {
+    fn next_chunk<'a>(&'a mut self) -> BoxFuture<'a, Option<Result<Bytes, ProxyError>>> {
+        Box::pin(async move {
+            if let Some(chunk) = self.first_chunk.take() {
+                return Some(Ok(chunk));
+            }
+            self.gate.notified().await;
+            None
+        })
+    }
+}
+
+struct BlockingHttpClient {
+    head_gate: Option<Arc<tokio::sync::Notify>>,
+    body_gate: Arc<tokio::sync::Notify>,
+    started: Arc<tokio::sync::Notify>,
+    calls: AtomicUsize,
+}
+
+impl HttpClient for BlockingHttpClient {
+    fn send<'a>(
+        &'a self,
+        _request: PinnedHttpRequest,
+    ) -> BoxFuture<'a, Result<PinnedHttpResponse, ProxyError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.started.notify_waiters();
+            if let Some(gate) = &self.head_gate {
+                gate.notified().await;
+            }
+            Ok(PinnedHttpResponse {
+                status: 200,
+                location: None,
+                content_length: None,
+                content_type: Some("application/octet-stream".to_string()),
+                body: Box::new(BlockingBody {
+                    first_chunk: Some(Bytes::from_static(b"part1")),
+                    gate: Arc::clone(&self.body_gate),
+                }) as BoxBodyStream,
+            })
+        })
+    }
+}
+
+#[tokio::test]
+async fn h3_plain_http_streaming_severed_on_revocation_and_private_pool_evicted() {
+    let evict_http = Arc::new(RecordingEvictionHttp::new(BTreeMap::new()));
+    let registry = Arc::new(PolicyRegistry::with_http_client(evict_http.clone()));
+
+    let priv_policy = SandboxProxyPolicy {
+        sandbox_id: 501,
+        disclosure_domain: "private/acme".to_string(),
+        network: internet_network(),
+        host_allowlist: Vec::new(),
+        connect_allowed: true,
+        require_sni_match: true,
+        allow_fetch_network: true,
+        assigned_ip: Some(Ipv4Addr::new(10, 200, 0, 5)),
+    };
+    registry.upsert(priv_policy.clone(), false).await;
+    assert!(evict_http.evicted.lock().await.is_empty());
+
+    // Revoking via upsert(..., true) evicts the private domain's egress class.
+    registry.upsert(priv_policy.clone(), true).await;
+    let evicted = evict_http.evicted.lock().await.clone();
+    assert_eq!(
+        evicted,
+        vec![crate::egress_class_for_domain("private/acme")]
+    );
+
+    // Removing the sandbox also evicts its private domain's egress class.
+    assert!(registry.remove(501).await);
+    assert_eq!(evict_http.evicted.lock().await.len(), 2);
+
+    // Now test plain HTTP streaming body revocation on `ConnectProxy`.
+    let pub_policy = SandboxProxyPolicy {
+        sandbox_id: 502,
+        disclosure_domain: "public".to_string(),
+        network: internet_network(),
+        host_allowlist: Vec::new(),
+        connect_allowed: true,
+        require_sni_match: true,
+        allow_fetch_network: true,
+        assigned_ip: None,
+    };
+    registry.upsert(pub_policy.clone(), false).await;
+
+    let body_gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let slow_http = Arc::new(BlockingHttpClient {
+        head_gate: None,
+        body_gate: Arc::clone(&body_gate),
+        started: Arc::clone(&started),
+        calls: AtomicUsize::new(0),
+    });
+
+    let proxy = Arc::new(ConnectProxy::new(
+        ConnectProxyConfig {
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: Vec::new(),
+                allow_http: true,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
+            ..ConnectProxyConfig::default()
+        },
+        registry.clone(),
+        Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(502))),
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns::single(
+            "slow.example",
+            IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+        )),
+        Arc::new(DuplexDialer::new(tokio::io::duplex(64).0)),
+        slow_http,
+        Arc::new(NoopObserver),
+    ));
+
+    let (mut client, proxy_side) = tokio::io::duplex(4096);
+    let task = tokio::spawn({
+        let p = proxy.clone();
+        async move { p.handle_authenticated_stream(502, proxy_side).await }
+    });
+
+    client
+        .write_all(b"GET http://slow.example/big.bin HTTP/1.1\r\nHost: slow.example\r\n\r\n")
+        .await
+        .unwrap();
+
+    // Read response head + first chunk while stream is blocked waiting for second chunk.
+    let mut head_and_part = [0u8; 256];
+    let n = client.read(&mut head_and_part).await.unwrap();
+    let text = std::str::from_utf8(&head_and_part[..n]).unwrap();
+    assert!(text.contains("HTTP/1.1 200"), "{text}");
+
+    // Live revocation severs the in-flight plain HTTP body stream immediately!
+    registry.upsert(pub_policy, true).await;
+    let res = tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .expect("plain HTTP stream must terminate immediately on revocation")
+        .unwrap();
+    assert!(matches!(res, Err(ProxyError::PolicyDenied { .. })));
+}
+
+#[test]
+fn h4_authorizer_blocks_sandbox_subnet_and_local_interface_ips_even_on_cidr() {
+    use crate::policy::{EgressAuthorizer, parse_fib_trie_local_ipv4, parse_if_inet6_local_ipv6};
+    use std::collections::BTreeSet;
+
+    let wide_cidr_ctx = FetchRequestContext {
+        sandbox_id: Some(1),
+        disclosure_domain: "public".to_string(),
+        network: Network {
+            dns: true,
+            allow: vec![Allow {
+                target: Target::Cidr(Cidr { base: 0, bits: 0 }),
+                port: None,
+                proto: Some(Proto::Tcp),
+            }],
+            publish: Vec::new(),
+        },
+        allow_fetch_network: true,
+    };
+    let mode = FetchEgressMode::AttenuatedNetwork {
+        mirrors: Vec::new(),
+        allow_http: true,
+        allow_ipv6: true,
+        allow_tainted_explicit_cidr: true,
+        max_url_len: 2048,
+    };
+    let authz = SandboxNetworkAuthorizer::with_local_ips(
+        Some(crate::DEFAULT_SANDBOX_SUBNET),
+        [
+            IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 50, 0, 1)),
+            IpAddr::V6("2606:2800:220:1::99".parse().unwrap()),
+        ],
+    );
+
+    // Sandbox subnet (10.200.0.0/16) and IPv4-mapped form are rejected even under 0.0.0.0/0 CIDR.
+    for blocked in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 2)), 80),
+        SocketAddr::new(
+            IpAddr::V6(Ipv4Addr::new(10, 200, 0, 5).to_ipv6_mapped()),
+            443,
+        ),
+        // Local host interface IPs are rejected even under 0.0.0.0/0 CIDR.
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 50, 0, 1)), 8080),
+        SocketAddr::new(IpAddr::V6("2606:2800:220:1::99".parse().unwrap()), 443),
+    ] {
+        let err = authz
+            .authorize_resolved_addr(&wide_cidr_ctx, &mode, blocked, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, ProxyError::PolicyDenied { .. }),
+            "expected {blocked} to be blocked, got {err:?}"
+        );
+    }
+
+    // Non-local external and non-subnet CIDR targets remain permitted.
+    assert!(
+        authz
+            .authorize_resolved_addr(
+                &wide_cidr_ctx,
+                &mode,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 10)), 443),
+                None,
+            )
+            .is_ok()
+    );
+    assert!(
+        authz
+            .authorize_resolved_addr(
+                &wide_cidr_ctx,
+                &mode,
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 50, 0, 2)), 443),
+                None,
+            )
+            .is_ok()
+    );
+
+    // Verify /proc/net/fib_trie & /proc/net/if_inet6 parsers.
+    let sample_fib = "\
+Local:
+  +-- 10.200.0.0/16 2 0 2
+     |-- 10.200.0.1
+        /32 host LOCAL
+     |-- 198.51.100.1
+        /32 host LOCAL
+     |-- 198.51.100.3
+        /32 link BROADCAST
+";
+    let mut parsed = BTreeSet::new();
+    parse_fib_trie_local_ipv4(sample_fib, &mut parsed);
+    assert!(parsed.contains(&IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1))));
+    assert!(parsed.contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1))));
+    assert!(!parsed.contains(&IpAddr::V4(Ipv4Addr::new(198, 51, 100, 3))));
+
+    let sample_if6 = "00000000000000000000000000000001 01 80 10 80 lo\n26062800022000010000000000000099 02 40 00 80 eth0\n";
+    parse_if_inet6_local_ipv6(sample_if6, &mut parsed);
+    assert!(parsed.contains(&IpAddr::V6(Ipv6Addr::LOCALHOST)));
+    assert!(parsed.contains(&IpAddr::V6("2606:2800:220:1::99".parse().unwrap())));
+}
+
+#[tokio::test]
+async fn h5_mirror_strips_allow_private_ip_cross_origin_and_blocks_loopback_imds_ipv6() {
+    use crate::policy::EgressAuthorizer;
+
+    let authz = SandboxNetworkAuthorizer::new();
+    let ctx = public_ctx(1);
+    let mirror_priv = MirrorEndpoint::internal("https://mirror.internal/cas");
+    let mode_no_v6 = FetchEgressMode::MirrorByHashOnly {
+        mirrors: vec![mirror_priv.clone()],
+        allow_http: false,
+        allow_ipv6: false,
+    };
+    let mode_with_v6 = FetchEgressMode::MirrorByHashOnly {
+        mirrors: vec![mirror_priv.clone()],
+        allow_http: false,
+        allow_ipv6: true,
+    };
+
+    // Even with allow_private_ip = true, loopback, unspecified, IMDS, multicast,
+    // sandbox subnet, link-local IPv6, and disallowed IPv6 MUST fail closed.
+    for bad in [
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254)), 80),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(224, 0, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 1)), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 443),
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), 443),
+        SocketAddr::new(IpAddr::V6("fe80::1".parse().unwrap()), 443),
+        SocketAddr::new(IpAddr::V6("ff02::1".parse().unwrap()), 443),
+    ] {
+        assert!(
+            authz
+                .authorize_resolved_addr(&ctx, &mode_with_v6, bad, Some(&mirror_priv))
+                .is_err(),
+            "expected mirror to reject {bad}"
+        );
+    }
+    // IPv6 ULA/global rejected when allow_ipv6 == false, allowed when allow_ipv6 == true.
+    let ula = SocketAddr::new(IpAddr::V6("fd00::5".parse().unwrap()), 443);
+    assert!(
+        authz
+            .authorize_resolved_addr(&ctx, &mode_no_v6, ula, Some(&mirror_priv))
+            .is_err()
+    );
+    assert!(
+        authz
+            .authorize_resolved_addr(&ctx, &mode_with_v6, ula, Some(&mirror_priv))
+            .is_ok()
+    );
+
+    // Cross-origin redirect from allow_private_ip=true mirror to another private IP
+    // MUST be denied (allow_private_ip stripped), while redirect to public CDN
+    // switches EgressClass away from EgressClass::Mirror.
+    let payload = Bytes::from_static(b"cross-origin-mirror-payload");
+    let sha_hex = hex::encode(Sha256::digest(&payload));
+    let mut records = BTreeMap::new();
+    records.insert(
+        "mirror.internal".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5))],
+    );
+    records.insert(
+        "secret.internal".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 99))],
+    );
+    records.insert(
+        "cdn.public".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    );
+
+    let mirror_url = format!("https://mirror.internal/cas/by-hash/sha256/{sha_hex}");
+    let mut routes_priv_redir = BTreeMap::new();
+    routes_priv_redir.insert(
+        mirror_url.clone(),
+        MockHttpReply {
+            status: 302,
+            location: Some("https://secret.internal/stolen".to_string()),
+            body: Bytes::new(),
+        },
+    );
+    let http_priv = Arc::new(MockHttpClient::new(routes_priv_redir));
+    let proxy_priv = FetchProxy::new(
+        FetchProxyConfig {
+            mode: mode_no_v6.clone(),
+            ..FetchProxyConfig::default()
+        },
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns {
+            records: records.clone(),
+        }),
+        http_priv.clone(),
+        Arc::new(MemoryFetchBlobStore::default()),
+        Arc::new(NoopMirrorAuth),
+        Arc::new(NoopObserver),
+    );
+    let err = proxy_priv
+        .fetch_verified(&ctx, &[], FetchHashAlg::Sha256, &sha_hex)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::PolicyDenied { .. }));
+    // Only hop 0 (`mirror.internal`) was called; `secret.internal` was blocked before send.
+    assert_eq!(http_priv.calls.load(Ordering::SeqCst), 1);
+
+    // Cross-origin redirect to public CDN succeeds and switches EgressClass away from Mirror.
+    let mut routes_pub_redir = BTreeMap::new();
+    routes_pub_redir.insert(
+        mirror_url,
+        MockHttpReply {
+            status: 302,
+            location: Some("https://cdn.public/blob".to_string()),
+            body: Bytes::new(),
+        },
+    );
+    routes_pub_redir.insert(
+        "https://cdn.public/blob".to_string(),
+        MockHttpReply {
+            status: 200,
+            location: None,
+            body: payload,
+        },
+    );
+    let http_pub = Arc::new(MockHttpClient::new(routes_pub_redir));
+    let proxy_pub = FetchProxy::new(
+        FetchProxyConfig {
+            mode: mode_no_v6,
+            ..FetchProxyConfig::default()
+        },
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns { records }),
+        http_pub.clone(),
+        Arc::new(MemoryFetchBlobStore::default()),
+        Arc::new(NoopMirrorAuth),
+        Arc::new(NoopObserver),
+    );
+    let _ = proxy_pub
+        .fetch_verified(&ctx, &[], FetchHashAlg::Sha256, &sha_hex)
+        .await
+        .unwrap();
+    let seen = http_pub.seen_requests.lock().await;
+    assert_eq!(seen.len(), 2);
+    assert!(matches!(seen[0].egress_class, EgressClass::Mirror { .. }));
+    assert_eq!(seen[1].egress_class, EgressClass::PublicInternet);
+}
+
+#[tokio::test]
+async fn h6_strict_sni_parser_reassembly_duplicates_framing_and_ip_literal_connect() {
+    // 1. Multi-record TLS ClientHello fragment reassembly (split across 3 records).
+    let single = build_tls_client_hello(Some("pq.example.org"));
+    let hs = &single[5..];
+    let mut fragmented = Vec::new();
+    for piece in hs.chunks(17) {
+        fragmented.push(0x16);
+        fragmented.extend_from_slice(&[0x03, 0x03]);
+        fragmented.extend_from_slice(&(piece.len() as u16).to_be_bytes());
+        fragmented.extend_from_slice(piece);
+    }
+    assert_eq!(
+        parse_client_hello_sni(&fragmented),
+        SniParseOutcome::Found("pq.example.org".to_string())
+    );
+    // Partial prefix requests more bytes cleanly.
+    assert!(matches!(
+        parse_client_hello_sni(&fragmented[..25]),
+        SniParseOutcome::NeedMore(_)
+    ));
+
+    // 2. Reject invalid record minor version (> 0x03).
+    let mut bad_ver = single.clone();
+    bad_ver[2] = 0x04;
+    assert_eq!(
+        parse_client_hello_sni(&bad_ver),
+        SniParseOutcome::NotTlsClientHello
+    );
+
+    // 3. Reject trailing bytes inside handshake record (`4 + hs_len != hs.len()`).
+    let mut trailing_hs = single.clone();
+    trailing_hs.push(0x99);
+    let new_rec_len = (trailing_hs.len() - 5) as u16;
+    trailing_hs[3..5].copy_from_slice(&new_rec_len.to_be_bytes());
+    assert_eq!(
+        parse_client_hello_sni(&trailing_hs),
+        SniParseOutcome::NotTlsClientHello
+    );
+
+    // 4. Reject duplicate 0x0000 (server_name) extensions.
+    let make_sni_ext = |host: &str| {
+        let nb = host.as_bytes();
+        let entry_len = 1 + 2 + nb.len();
+        let body_len = 2 + entry_len;
+        let mut ext = Vec::new();
+        ext.extend_from_slice(&0x0000u16.to_be_bytes());
+        ext.extend_from_slice(&(body_len as u16).to_be_bytes());
+        ext.extend_from_slice(&(entry_len as u16).to_be_bytes());
+        ext.push(0x00);
+        ext.extend_from_slice(&(nb.len() as u16).to_be_bytes());
+        ext.extend_from_slice(nb);
+        ext
+    };
+    let wrap_ch = |exts: &[u8], cs: &[u8], comp: &[u8]| {
+        let mut ch = Vec::new();
+        ch.extend_from_slice(&[0x03, 0x03]);
+        ch.extend_from_slice(&[0xbb; 32]);
+        ch.push(0);
+        ch.extend_from_slice(&(cs.len() as u16).to_be_bytes());
+        ch.extend_from_slice(cs);
+        ch.push(comp.len() as u8);
+        ch.extend_from_slice(comp);
+        ch.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        ch.extend_from_slice(exts);
+        let mut hs = vec![
+            0x01,
+            ((ch.len() >> 16) & 0xff) as u8,
+            ((ch.len() >> 8) & 0xff) as u8,
+            (ch.len() & 0xff) as u8,
+        ];
+        hs.extend_from_slice(&ch);
+        let mut rec = vec![0x16, 0x03, 0x01];
+        rec.extend_from_slice(&(hs.len() as u16).to_be_bytes());
+        rec.extend_from_slice(&hs);
+        rec
+    };
+
+    let mut dup_exts = make_sni_ext("good.example");
+    dup_exts.extend_from_slice(&make_sni_ext("evil.example"));
+    assert_eq!(
+        parse_client_hello_sni(&wrap_ch(&dup_exts, &[0x13, 0x01], &[0x00])),
+        SniParseOutcome::NotTlsClientHello
+    );
+
+    // 5. Reject duplicate 0x00 (host_name) entries inside one SNI extension.
+    let mut dup_names_list = Vec::new();
+    for h in ["good.example", "evil.example"] {
+        dup_names_list.push(0x00);
+        dup_names_list.extend_from_slice(&(h.len() as u16).to_be_bytes());
+        dup_names_list.extend_from_slice(h.as_bytes());
+    }
+    let mut dup_name_ext = Vec::new();
+    dup_name_ext.extend_from_slice(&0x0000u16.to_be_bytes());
+    dup_name_ext.extend_from_slice(&((2 + dup_names_list.len()) as u16).to_be_bytes());
+    dup_name_ext.extend_from_slice(&(dup_names_list.len() as u16).to_be_bytes());
+    dup_name_ext.extend_from_slice(&dup_names_list);
+    assert_eq!(
+        parse_client_hello_sni(&wrap_ch(&dup_name_ext, &[0x13, 0x01], &[0x00])),
+        SniParseOutcome::NotTlsClientHello
+    );
+
+    // 6. Reject empty/odd cipher suites and empty compression methods.
+    assert_eq!(
+        parse_client_hello_sni(&wrap_ch(&make_sni_ext("a.test"), &[], &[0x00])),
+        SniParseOutcome::NotTlsClientHello
+    );
+    assert_eq!(
+        parse_client_hello_sni(&wrap_ch(
+            &make_sni_ext("a.test"),
+            &[0x13, 0x01, 0x02],
+            &[0x00]
+        )),
+        SniParseOutcome::NotTlsClientHello
+    );
+    assert_eq!(
+        parse_client_hello_sni(&wrap_ch(&make_sni_ext("a.test"), &[0x13, 0x01], &[])),
+        SniParseOutcome::NotTlsClientHello
+    );
+
+    // 7. Reject IP-literal CONNECT when require_sni_match == true.
+    let registry = Arc::new(PolicyRegistry::new());
+    registry
+        .upsert(
+            SandboxProxyPolicy {
+                sandbox_id: 601,
+                disclosure_domain: "public".to_string(),
+                network: internet_network(),
+                host_allowlist: Vec::new(),
+                connect_allowed: true,
+                require_sni_match: true,
+                allow_fetch_network: false,
+                assigned_ip: None,
+            },
+            false,
+        )
+        .await;
+    let (up_proxy, _up_server) = tokio::io::duplex(256);
+    let proxy = Arc::new(ConnectProxy::new(
+        ConnectProxyConfig {
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: Vec::new(),
+                allow_http: false,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
+            ..ConnectProxyConfig::default()
+        },
+        registry,
+        Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(601))),
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns {
+            records: BTreeMap::new(),
+        }),
+        Arc::new(DuplexDialer::new(up_proxy)),
+        Arc::new(MockHttpClient::new(BTreeMap::new())),
+        Arc::new(NoopObserver),
+    ));
+    let (mut client, proxy_side) = tokio::io::duplex(4096);
+    let task = tokio::spawn({
+        let p = proxy.clone();
+        async move { p.handle_authenticated_stream(601, proxy_side).await }
+    });
+    client
+        .write_all(b"CONNECT 93.184.216.34:443 HTTP/1.1\r\nHost: 93.184.216.34:443\r\n\r\n")
+        .await
+        .unwrap();
+    let mut reply = [0u8; 256];
+    let n = client.read(&mut reply).await.unwrap();
+    assert!(
+        std::str::from_utf8(&reply[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ProxyError::PolicyDenied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn h8_h2_unix_terrane_cas_streams_multi_chunk_bytestream_without_full_ram_buffering() {
+    use crate::{H2UnixTerraneCasBackend, TerraneCasBackend, TerraneFetchBlobStore};
+    use prost::Message as _;
+
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestBsWriteReq {
+        #[prost(string, tag = "1")]
+        resource_name: String,
+        #[prost(int64, tag = "2")]
+        write_offset: i64,
+        #[prost(bool, tag = "3")]
+        finish_write: bool,
+        #[prost(bytes = "vec", tag = "10")]
+        data: Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestBsWriteResp {
+        #[prost(int64, tag = "1")]
+        committed_size: i64,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestBsReadReq {
+        #[prost(string, tag = "1")]
+        resource_name: String,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestBsReadResp {
+        #[prost(bytes = "vec", tag = "10")]
+        data: Vec<u8>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestDigest {
+        #[prost(string, tag = "1")]
+        hash: String,
+        #[prost(int64, tag = "2")]
+        size_bytes: i64,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestActionResult {
+        #[prost(bytes = "vec", tag = "5")]
+        stdout_raw: Vec<u8>,
+        #[prost(int32, tag = "4")]
+        exit_code: i32,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestUpdateAr {
+        #[prost(string, tag = "1")]
+        instance_name: String,
+        #[prost(message, optional, tag = "2")]
+        action_digest: Option<TestDigest>,
+        #[prost(message, optional, tag = "3")]
+        action_result: Option<TestActionResult>,
+    }
+    #[derive(Clone, PartialEq, prost::Message)]
+    struct TestGetAr {
+        #[prost(string, tag = "1")]
+        instance_name: String,
+        #[prost(message, optional, tag = "2")]
+        action_digest: Option<TestDigest>,
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("reapi.sock");
+    let listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+
+    type AcStore = Mutex<BTreeMap<(String, String), Vec<u8>>>;
+    let cas: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+    let ac: Arc<AcStore> = Arc::new(Mutex::new(BTreeMap::new()));
+    let write_frame_count = Arc::new(AtomicUsize::new(0));
+
+    let server_task = tokio::spawn({
+        let cas = Arc::clone(&cas);
+        let ac = Arc::clone(&ac);
+        let write_frame_count = Arc::clone(&write_frame_count);
+        async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cas = Arc::clone(&cas);
+                let ac = Arc::clone(&ac);
+                let write_frame_count = Arc::clone(&write_frame_count);
+                tokio::spawn(async move {
+                    let Ok(mut conn) = h2::server::handshake(stream).await else {
+                        return;
+                    };
+                    while let Some(Ok((req, mut respond))) = conn.accept().await {
+                        let cas = Arc::clone(&cas);
+                        let ac = Arc::clone(&ac);
+                        let write_frame_count = Arc::clone(&write_frame_count);
+                        tokio::spawn(async move {
+                            let path = req.uri().path().to_string();
+                            let mut body = req.into_body();
+                            let mut dec =
+                                crate::terrane_store::GrpcFrameDecoder::new(8 * 1024 * 1024);
+                            let mut frames = Vec::new();
+                            while let Some(Ok(chunk)) = body.data().await {
+                                let len = chunk.len();
+                                dec.push(&chunk);
+                                let _ = body.flow_control().release_capacity(len);
+                                while let Ok(Some(f)) = dec.next_frame() {
+                                    frames.push(f);
+                                }
+                            }
+
+                            let ok_resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            let Ok(mut send) = respond.send_response(ok_resp, false) else {
+                                return;
+                            };
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+
+                            let encode_frame = |m: &[u8]| {
+                                let mut out = Vec::with_capacity(5 + m.len());
+                                out.push(0u8);
+                                out.extend_from_slice(&(m.len() as u32).to_be_bytes());
+                                out.extend_from_slice(m);
+                                Bytes::from(out)
+                            };
+
+                            match path.as_str() {
+                                "/google.bytestream.ByteStream/Write" => {
+                                    let mut key = String::new();
+                                    let mut acc = Vec::new();
+                                    for f in frames {
+                                        write_frame_count.fetch_add(1, Ordering::SeqCst);
+                                        let msg = TestBsWriteReq::decode(f.as_ref()).unwrap();
+                                        if !msg.resource_name.is_empty() {
+                                            let parts: Vec<&str> =
+                                                msg.resource_name.split('/').collect();
+                                            let hash = parts[parts.len() - 2];
+                                            let dom = parts[0];
+                                            key = format!("{dom}/{hash}");
+                                        }
+                                        acc.extend_from_slice(&msg.data);
+                                    }
+                                    let committed = acc.len() as i64;
+                                    cas.lock().await.insert(key, acc);
+                                    let resp_bytes = TestBsWriteResp {
+                                        committed_size: committed,
+                                    }
+                                    .encode_to_vec();
+                                    let _ = send.send_data(encode_frame(&resp_bytes), false);
+                                }
+                                "/google.bytestream.ByteStream/Read" => {
+                                    let req_msg =
+                                        TestBsReadReq::decode(frames[0].as_ref()).unwrap();
+                                    let parts: Vec<&str> =
+                                        req_msg.resource_name.split('/').collect();
+                                    let hash = parts[parts.len() - 2];
+                                    let dom = parts[0];
+                                    let key = format!("{dom}/{hash}");
+                                    if let Some(blob) = cas.lock().await.get(&key).cloned() {
+                                        // Stream back in 100 KiB chunks to exercise incremental decoding.
+                                        for piece in blob.chunks(100 * 1024) {
+                                            let msg = TestBsReadResp {
+                                                data: piece.to_vec(),
+                                            }
+                                            .encode_to_vec();
+                                            let mut frame = encode_frame(&msg);
+                                            while !frame.is_empty() {
+                                                send.reserve_capacity(frame.len());
+                                                let Some(Ok(cap)) = std::future::poll_fn(|cx| {
+                                                    send.poll_capacity(cx)
+                                                })
+                                                .await
+                                                else {
+                                                    break;
+                                                };
+                                                if cap == 0 {
+                                                    continue;
+                                                }
+                                                let take = cap.min(frame.len());
+                                                let _ = send.send_data(frame.split_to(take), false);
+                                            }
+                                        }
+                                    } else {
+                                        trailers.insert(
+                                            "grpc-status",
+                                            http::HeaderValue::from_static("5"),
+                                        );
+                                    }
+                                }
+                                "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult" =>
+                                {
+                                    let msg = TestUpdateAr::decode(frames[0].as_ref()).unwrap();
+                                    let h = msg.action_digest.unwrap().hash;
+                                    let raw = msg.action_result.unwrap().stdout_raw;
+                                    ac.lock().await.insert((msg.instance_name, h), raw);
+                                    let _ = send.send_data(encode_frame(&[]), false);
+                                }
+                                "/build.bazel.remote.execution.v2.ActionCache/GetActionResult" => {
+                                    let msg = TestGetAr::decode(frames[0].as_ref()).unwrap();
+                                    let h = msg.action_digest.unwrap().hash;
+                                    if let Some(raw) =
+                                        ac.lock().await.get(&(msg.instance_name, h)).cloned()
+                                    {
+                                        let ar = TestActionResult {
+                                            stdout_raw: raw,
+                                            exit_code: 0,
+                                        }
+                                        .encode_to_vec();
+                                        let _ = send.send_data(encode_frame(&ar), false);
+                                    } else {
+                                        trailers.insert(
+                                            "grpc-status",
+                                            http::HeaderValue::from_static("5"),
+                                        );
+                                    }
+                                }
+                                _ => {}
+                            }
+                            let _ = send.send_trailers(trailers);
+                        });
+                    }
+                });
+            }
+        }
+    });
+
+    // Build a 600 KiB payload (> 2x 256 KiB ByteStream chunk size).
+    let payload: Vec<u8> = (0..(600 * 1024)).map(|i| (i % 251) as u8).collect();
+    let sha256: [u8; 32] = Sha256::digest(&payload).into();
+    let sha512: [u8; 64] = sha2::Sha512::digest(&payload).into();
+    let blake3: [u8; 32] = *blake3::hash(&payload).as_bytes();
+
+    let backend: Arc<dyn TerraneCasBackend> =
+        Arc::new(H2UnixTerraneCasBackend::new(&sock_path).with_rpc_timeout(Duration::from_secs(5)));
+
+    let store1 = TerraneFetchBlobStore::new(
+        DiskFetchBlobStore::new(dir.path().join("l1-a"), 4 * 1024 * 1024).unwrap(),
+        Arc::clone(&backend),
+    )
+    .with_strict_backend(true);
+
+    let mut w = store1.begin_write(2 * 1024 * 1024).await.unwrap();
+    w.write_chunk(&payload).await.unwrap();
+    let committed = w.commit("public", sha256, sha512, blake3).await.unwrap();
+    assert_eq!(committed.size, payload.len() as u64);
+    // 600 KiB / 256 KiB = 3 streamed ByteStream.Write frames!
+    assert_eq!(write_frame_count.load(Ordering::SeqCst), 3);
+
+    // Cold second store streams 600 KiB back incrementally over ByteStream.Read and verifies all 3 hashes!
+    let store2 = TerraneFetchBlobStore::new(
+        DiskFetchBlobStore::new(dir.path().join("l1-b"), 4 * 1024 * 1024).unwrap(),
+        backend,
+    )
+    .with_strict_backend(true);
+
+    let hit = store2
+        .get_verified("public", &FetchDigest::Blake3(blake3))
+        .await
+        .unwrap()
+        .expect("streamed L2 ByteStream.Read hit must materialize");
+    assert_eq!(hit.sha256, sha256);
+    assert_eq!(hit.size, payload.len() as u64);
+    assert_eq!(std::fs::read(hit.path.unwrap()).unwrap(), payload);
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn m1_connect_proxy_quotas_idle_timeout_head_validation_and_reject_get_https() {
+    let registry = Arc::new(PolicyRegistry::new());
+    registry
+        .upsert(
+            SandboxProxyPolicy {
+                sandbox_id: 701,
+                disclosure_domain: "public".to_string(),
+                network: internet_network(),
+                host_allowlist: Vec::new(),
+                connect_allowed: true,
+                require_sni_match: true,
+                allow_fetch_network: false,
+                assigned_ip: None,
+            },
+            false,
+        )
+        .await;
+
+    let dns = Arc::new(MockDns::single(
+        "crates.io",
+        IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34)),
+    ));
+
+    let make_proxy = |up_proxy: tokio::io::DuplexStream, idle: Duration, per_sbx: usize| {
+        Arc::new(ConnectProxy::new(
+            ConnectProxyConfig {
+                mode: FetchEgressMode::AttenuatedNetwork {
+                    mirrors: Vec::new(),
+                    allow_http: true,
+                    allow_ipv6: false,
+                    allow_tainted_explicit_cidr: false,
+                    max_url_len: 2048,
+                },
+                tunnel_idle_timeout: idle,
+                tunnel_max_lifetime: Duration::from_secs(30),
+                max_tunnels_per_sandbox: per_sbx,
+                ..ConnectProxyConfig::default()
+            },
+            registry.clone(),
+            Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(701))),
+            Arc::new(SandboxNetworkAuthorizer::new()),
+            dns.clone(),
+            Arc::new(DuplexDialer::new(up_proxy)),
+            Arc::new(MockHttpClient::new(BTreeMap::new())),
+            Arc::new(NoopObserver),
+        ))
+    };
+
+    // 1. Reject `GET https://...` on plain HTTP proxy (no host-side TLS termination).
+    let (up, _) = tokio::io::duplex(256);
+    let proxy = make_proxy(up, Duration::from_secs(5), 4);
+    let (mut client, side) = tokio::io::duplex(4096);
+    let task = tokio::spawn({
+        let p = proxy.clone();
+        async move { p.handle_authenticated_stream(701, side).await }
+    });
+    client
+        .write_all(b"GET https://crates.io/index HTTP/1.1\r\nHost: crates.io\r\n\r\n")
+        .await
+        .unwrap();
+    let mut buf = [0u8; 256];
+    let n = client.read(&mut buf).await.unwrap();
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(matches!(
+        task.await.unwrap(),
+        Err(ProxyError::PolicyDenied { .. })
+    ));
+
+    // 2. Reject malformed HTTP/1.1 heads: missing Host, mismatched Host, Transfer-Encoding,
+    //    non-zero Content-Length, and invalid HTTP version.
+    for bad_req in [
+        "GET http://crates.io/a HTTP/1.1\r\n\r\n",
+        "GET http://crates.io/a HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        "GET http://crates.io/a HTTP/1.1\r\nHost: crates.io\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "GET http://crates.io/a HTTP/1.1\r\nHost: crates.io\r\nContent-Length: 5\r\n\r\n",
+        "GET http://crates.io/a HTTP/2.0\r\nHost: crates.io\r\n\r\n",
+    ] {
+        let (up, _) = tokio::io::duplex(256);
+        let p = make_proxy(up, Duration::from_secs(5), 4);
+        let (mut c, s) = tokio::io::duplex(4096);
+        let t = tokio::spawn(async move { p.handle_authenticated_stream(701, s).await });
+        c.write_all(bad_req.as_bytes()).await.unwrap();
+        let mut r = [0u8; 256];
+        let n = c.read(&mut r).await.unwrap();
+        assert!(
+            std::str::from_utf8(&r[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 400"),
+            "expected 400 for {bad_req:?}"
+        );
+        assert!(t.await.unwrap().is_err());
+    }
+
+    // 3. Pipelined TLS ClientHello in same write as CONNECT head is preserved,
+    //    AND real idle timeout closes tunnel cleanly well before max_lifetime,
+    //    AND per-sandbox concurrency cap (1) rejects a second concurrent stream.
+    let (up_proxy, mut up_server) = tokio::io::duplex(4096);
+    let p_idle = make_proxy(up_proxy, Duration::from_millis(120), 1);
+    let (mut c1, s1) = tokio::io::duplex(4096);
+    let t1 = tokio::spawn({
+        let p = p_idle.clone();
+        async move { p.handle_authenticated_stream(701, s1).await }
+    });
+
+    let hello = build_tls_client_hello(Some("crates.io"));
+    let mut pipelined = b"CONNECT crates.io:443 HTTP/1.1\r\nHost: crates.io:443\r\n\r\n".to_vec();
+    pipelined.extend_from_slice(&hello);
+    c1.write_all(&pipelined).await.unwrap();
+
+    let mut resp = [0u8; 128];
+    let n = c1.read(&mut resp).await.unwrap();
+    assert!(
+        std::str::from_utf8(&resp[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 200")
+    );
+
+    // Upstream receives the exact pipelined ClientHello bytes!
+    let mut got_hello = vec![0u8; hello.len()];
+    up_server.read_exact(&mut got_hello).await.unwrap();
+    assert_eq!(got_hello, hello);
+
+    // While tunnel 1 is active, a second request for sandbox 701 hits per-sandbox quota (503).
+    let (mut c2, s2) = tokio::io::duplex(1024);
+    let t2 = tokio::spawn({
+        let p = p_idle.clone();
+        async move { p.handle_authenticated_stream(701, s2).await }
+    });
+    let n2 = c2.read(&mut resp).await.unwrap();
+    assert!(
+        std::str::from_utf8(&resp[..n2])
+            .unwrap()
+            .starts_with("HTTP/1.1 503")
+    );
+    assert!(matches!(
+        t2.await.unwrap(),
+        Err(ProxyError::ConcurrencyLimitExceeded { .. })
+    ));
+
+    // Tunnel 1 closes automatically on idle timeout (~120 ms, << 30 s max_lifetime).
+    tokio::time::timeout(Duration::from_secs(2), t1)
+        .await
+        .expect("tunnel must close on idle timeout")
+        .unwrap()
+        .unwrap();
+}
+
+#[test]
+fn m2_recv_rejects_multiple_scm_rights_fds_without_leaking() {
+    use std::io::IoSlice;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::net::UnixStream as StdUnixStream;
+
+    let make_pipe = || -> (OwnedFd, OwnedFd) {
+        let mut fds = [0 as libc::c_int; 2];
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        assert_eq!(rc, 0);
+        unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) }
+    };
+
+    let (tx, rx) = StdUnixStream::pair().unwrap();
+    let (p1_r, p1_w) = make_pipe();
+    let (p2_r, p2_w) = make_pipe();
+    let raw_fds = [p1_w.as_raw_fd(), p2_w.as_raw_fd()];
+
+    let body = serde_json::to_vec(&json!({"version": 1, "result": "ok"})).unwrap();
+    let mut frame = Vec::with_capacity(4 + body.len());
+    frame.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    frame.extend_from_slice(&body);
+
+    let iov = [IoSlice::new(&frame)];
+    let cmsg_space =
+        unsafe { libc::CMSG_SPACE((2 * std::mem::size_of::<libc::c_int>()) as u32) } as usize;
+    let mut cmsg_buf = vec![0u8; cmsg_space];
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = iov.as_ptr().cast_mut().cast::<libc::iovec>();
+    msg.msg_iovlen = 1;
+    msg.msg_control = cmsg_buf.as_mut_ptr().cast::<libc::c_void>();
+    msg.msg_controllen = cmsg_buf.len();
+    unsafe {
+        let cmsg = libc::CMSG_FIRSTHDR(&msg);
+        (*cmsg).cmsg_level = libc::SOL_SOCKET;
+        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+        (*cmsg).cmsg_len = libc::CMSG_LEN((2 * std::mem::size_of::<libc::c_int>()) as u32) as usize;
+        std::ptr::copy_nonoverlapping(
+            raw_fds.as_ptr().cast::<u8>(),
+            libc::CMSG_DATA(cmsg),
+            2 * std::mem::size_of::<libc::c_int>(),
+        );
+        let sent = libc::sendmsg(tx.as_raw_fd(), &msg, libc::MSG_NOSIGNAL);
+        assert_eq!(sent as usize, frame.len());
+    }
+    // Drop sender copies of both write ends so ONLY the copies queued in the
+    // kernel SCM_RIGHTS message remain open until `recv_frame_with_optional_fd`.
+    drop(p1_w);
+    drop(p2_w);
+
+    let err = crate::ipc::recv_frame_with_optional_fd(&rx).unwrap_err();
+    assert!(matches!(err, ProxyError::Ipc { .. }));
+
+    // If every received FD was closed cleanly, reading either non-blocking pipe
+    // read end MUST return 0 (EOF), never EAGAIN!
+    for (idx, r_fd) in [p1_r, p2_r].into_iter().enumerate() {
+        let mut byte = [0u8; 1];
+        let n = unsafe { libc::read(r_fd.as_raw_fd(), byte.as_mut_ptr().cast(), 1) };
+        assert_eq!(
+            n, 0,
+            "received SCM_RIGHTS pipe write end #{idx} leaked (read returned {n})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn m4_connect_proxy_verifies_peer_ip_against_assigned_ip_and_subnet() {
+    let registry = Arc::new(PolicyRegistry::new());
+    let policy = SandboxProxyPolicy {
+        sandbox_id: 801,
+        disclosure_domain: "public".to_string(),
+        network: internet_network(),
+        host_allowlist: Vec::new(),
+        connect_allowed: true,
+        require_sni_match: true,
+        allow_fetch_network: false,
+        assigned_ip: Some(Ipv4Addr::new(10, 200, 0, 10)),
+    };
+    // Verify JSON roundtrip preserves assignedIp.
+    let parsed = crate::policy_from_json(&policy_to_json(&policy)).unwrap();
+    assert_eq!(parsed.assigned_ip, Some(Ipv4Addr::new(10, 200, 0, 10)));
+
+    registry.upsert(policy, false).await;
+
+    let proxy = Arc::new(ConnectProxy::new(
+        ConnectProxyConfig {
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: Vec::new(),
+                allow_http: false,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
+            sandbox_subnet: Some(crate::DEFAULT_SANDBOX_SUBNET),
+            ..ConnectProxyConfig::default()
+        },
+        registry,
+        Arc::new(StaticPeerAuth(PeerIdentity::Sandbox(801))),
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns {
+            records: BTreeMap::new(),
+        }),
+        Arc::new(DuplexDialer::new(tokio::io::duplex(64).0)),
+        Arc::new(MockHttpClient::new(BTreeMap::new())),
+        Arc::new(NoopObserver),
+    ));
+
+    // Wrong sandbox IP inside subnet -> rejected fail-closed!
+    let (mut c1, s1) = tokio::io::duplex(1024);
+    let err = proxy
+        .handle_authenticated_stream_with_peer(
+            801,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 200, 0, 11))),
+            s1,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, ProxyError::PeerAuthFailed { .. }));
+    let mut r = [0u8; 128];
+    let n = c1.read(&mut r).await.unwrap();
+    assert!(
+        std::str::from_utf8(&r[..n])
+            .unwrap()
+            .starts_with("HTTP/1.1 403")
+    );
+
+    // Peer IP outside sandbox subnet -> rejected fail-closed!
+    let (_c2, s2) = tokio::io::duplex(1024);
+    let err2 = proxy
+        .handle_authenticated_stream_with_peer(
+            801,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 5))),
+            s2,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err2, ProxyError::PeerAuthFailed { .. }));
+}
+
+#[tokio::test]
+async fn m5_singleflight_partitions_by_route_and_cleans_up_on_leader_cancel() {
+    let payload = Bytes::from_static(b"singleflight-route-payload");
+    let sha_hex = hex::encode(Sha256::digest(&payload));
+
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let blocking_http = Arc::new(BlockingHttpClient {
+        head_gate: Some(Arc::clone(&gate)),
+        body_gate: Arc::new(tokio::sync::Notify::new()),
+        started: Arc::clone(&started),
+        calls: AtomicUsize::new(0),
+    });
+
+    let mut records = BTreeMap::new();
+    records.insert(
+        "slow-attacker.example".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))],
+    );
+    records.insert(
+        "fast-good.example".to_string(),
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))],
+    );
+
+    let proxy = Arc::new(FetchProxy::new(
+        FetchProxyConfig {
+            mode: FetchEgressMode::AttenuatedNetwork {
+                mirrors: Vec::new(),
+                allow_http: false,
+                allow_ipv6: false,
+                allow_tainted_explicit_cidr: false,
+                max_url_len: 2048,
+            },
+            max_transfer_duration: Duration::from_secs(5),
+            ..FetchProxyConfig::default()
+        },
+        Arc::new(SandboxNetworkAuthorizer::new()),
+        Arc::new(MockDns { records }),
+        blocking_http.clone(),
+        Arc::new(MemoryFetchBlobStore::default()),
+        Arc::new(NoopMirrorAuth),
+        Arc::new(NoopObserver),
+    ));
+
+    // Launch leader on URL A and wait until it is in-flight.
+    let leader_task = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        let sha = sha_hex.clone();
+        async move {
+            p.fetch_verified(
+                &public_ctx(901),
+                &["https://slow-attacker.example/tarpit".to_string()],
+                FetchHashAlg::Sha256,
+                &sha,
+            )
+            .await
+        }
+    });
+    started.notified().await;
+    assert_eq!(blocking_http.calls.load(Ordering::SeqCst), 1);
+
+    // A second request with a DIFFERENT URL must NOT coalesce onto URL A's leader!
+    let other_task = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        let sha = sha_hex.clone();
+        async move {
+            p.fetch_verified(
+                &public_ctx(902),
+                &["https://fast-good.example/good".to_string()],
+                FetchHashAlg::Sha256,
+                &sha,
+            )
+            .await
+        }
+    });
+    started.notified().await;
+    assert_eq!(
+        blocking_http.calls.load(Ordering::SeqCst),
+        2,
+        "distinct URLs in AttenuatedNetwork must not coalesce"
+    );
+
+    // Abort BOTH leaders — RAII Drop guard MUST clear `inflight` so a subsequent
+    // call for the same key is not stuck with `LeaderDropped`.
+    leader_task.abort();
+    other_task.abort();
+    let _ = leader_task.await;
+    let _ = other_task.await;
+
+    // Next call starts cleanly as a new leader (calls increments to 3).
+    let retry_task = tokio::spawn({
+        let p = Arc::clone(&proxy);
+        let sha = sha_hex.clone();
+        async move {
+            p.fetch_verified(
+                &public_ctx(903),
+                &["https://slow-attacker.example/tarpit".to_string()],
+                FetchHashAlg::Sha256,
+                &sha,
+            )
+            .await
+        }
+    });
+    started.notified().await;
+    assert_eq!(blocking_http.calls.load(Ordering::SeqCst), 3);
+    retry_task.abort();
+}
+
+#[tokio::test]
+async fn m6_disk_store_startup_scan_enforces_budget_and_0400_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = b"persisted-blob-one-123456"; // 25 bytes
+    let p2 = b"persisted-blob-two-abcdef"; // 25 bytes
+    let sha1: [u8; 32] = Sha256::digest(p1).into();
+    let b3_1: [u8; 32] = *blake3::hash(p1).as_bytes();
+    let sha2: [u8; 32] = Sha256::digest(p2).into();
+    let b3_2: [u8; 32] = *blake3::hash(p2).as_bytes();
+
+    let store1 = DiskFetchBlobStore::new(dir.path().to_path_buf(), 32).unwrap();
+    let mut w1 = store1.begin_write(1024).await.unwrap();
+    w1.write_chunk(p1).await.unwrap();
+    let b1 = w1.commit("public", sha1, [0x11; 64], b3_1).await.unwrap();
+    let mode = std::fs::metadata(b1.path.as_ref().unwrap())
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o400, "committed blobs must be 0o400");
+
+    // Restarted store scans existing domain blobs and restores `total_bytes`.
+    let restarted = DiskFetchBlobStore::new(dir.path().to_path_buf(), 32).unwrap();
+    assert_eq!(restarted.total_bytes().await, p1.len() as u64);
+
+    // Lock-held open_verified_fd returns a pinned readable FD.
+    let (_, fd_opt) = restarted
+        .open_verified_fd("public", &FetchDigest::Sha256(sha1))
+        .await
+        .unwrap()
+        .expect("restarted store must open verified FD");
+    assert!(fd_opt.is_some());
+
+    // Committing p2 on the restarted store evicts p1 because startup scan restored `total_bytes`!
+    let mut w2 = restarted.begin_write(1024).await.unwrap();
+    w2.write_chunk(p2).await.unwrap();
+    let _ = w2.commit("public", sha2, [0x22; 64], b3_2).await.unwrap();
+    assert_eq!(restarted.total_bytes().await, p2.len() as u64);
+    assert!(
+        restarted
+            .get_verified("public", &FetchDigest::Sha256(sha1))
+            .await
+            .unwrap()
+            .is_none(),
+        "restarted store must FIFO-evict old persisted blob when budget exceeded"
+    );
+}
+
+#[tokio::test]
+async fn m11_l1_l3_l5_cache_only_connect_mandatory_domain_socket_mode_and_ipv6_brackets() {
+    use crate::policy::EgressAuthorizer;
+    use std::os::unix::fs::PermissionsExt;
+
+    // M11: Reject outbound CONNECT in CacheOnly mode.
+    let authz = SandboxNetworkAuthorizer::new();
+    let policy = SandboxProxyPolicy {
+        sandbox_id: 1001,
+        disclosure_domain: "public".to_string(),
+        network: internet_network(),
+        host_allowlist: Vec::new(),
+        connect_allowed: true,
+        require_sni_match: true,
+        allow_fetch_network: false,
+        assigned_ip: None,
+    };
+    assert!(
+        authz
+            .authorize_connect(
+                &policy,
+                &FetchEgressMode::CacheOnly,
+                "crates.io",
+                443,
+                false,
+                Some("crates.io"),
+            )
+            .is_err()
+    );
+
+    // L1: Missing or empty disclosureDomain is rejected by policy_from_json.
+    assert!(
+        crate::policy_from_json(&json!({
+            "sandboxId": 1,
+            "network": internet_network().to_json(),
+        }))
+        .is_err()
+    );
+    assert!(
+        crate::policy_from_json(&json!({
+            "sandboxId": 1,
+            "disclosureDomain": "",
+            "network": internet_network().to_json(),
+        }))
+        .is_err()
+    );
+
+    // L3: bind_unix_socket creates private parent dir (0o700) and masks world bits.
+    let dir = tempfile::tempdir().unwrap();
+    let nested_dir = dir.path().join("private-run");
+    let sock_path = nested_dir.join("admin.sock");
+    let _listener = crate::NetProxyServer::bind_unix_socket(&sock_path, 0o607).unwrap();
+    let dir_mode = std::fs::metadata(&nested_dir).unwrap().permissions().mode() & 0o777;
+    let sock_mode = std::fs::metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700);
+    assert_eq!(sock_mode, 0o600);
+
+    // L5: IPv6 literal bracket consistency across MirrorEndpoint::origin,
+    //     parse_target_url, and build_hyper_request (H1 & H2, default & custom ports).
+    let ep = MirrorEndpoint::internal("https://[fd00::1]/cas");
+    let parsed =
+        crate::parse_target_url("https://[fd00::1]/cas/by-hash/sha256/aa", false, 2048).unwrap();
+    assert_eq!(ep.origin().as_deref(), Some("https://[fd00::1]:443"));
+    assert_eq!(parsed.origin, "https://[fd00::1]:443");
+
+    let req_default = PinnedHttpRequest {
+        method: "GET".to_string(),
+        url: "https://[2606:2800:220:1::1]/blob".to_string(),
+        scheme: aos_sandbox_core::net_proxy::HttpScheme::Https,
+        host_header: "2606:2800:220:1::1".to_string(),
+        pinned_addr: SocketAddr::new(IpAddr::V6("2606:2800:220:1::1".parse().unwrap()), 443),
+        egress_class: EgressClass::PublicInternet,
+        extra_headers: Vec::new(),
+        connect_timeout: Duration::from_secs(5),
+        header_timeout: Duration::from_secs(5),
+        read_timeout: Duration::from_secs(5),
+        max_bytes: 1024,
+    };
+    let h1 = crate::hyper_client::build_hyper_request(&req_default, false).unwrap();
+    assert_eq!(h1.headers().get("host").unwrap(), "[2606:2800:220:1::1]");
+    let h2 = crate::hyper_client::build_hyper_request(&req_default, true).unwrap();
+    assert_eq!(h2.uri().to_string(), "https://[2606:2800:220:1::1]/blob");
+
+    let mut req_custom = req_default;
+    req_custom.url = "https://[2606:2800:220:1::1]:8443/blob".to_string();
+    let h1_port = crate::hyper_client::build_hyper_request(&req_custom, false).unwrap();
+    assert_eq!(
+        h1_port.headers().get("host").unwrap(),
+        "[2606:2800:220:1::1]:8443"
+    );
+    let h2_port = crate::hyper_client::build_hyper_request(&req_custom, true).unwrap();
+    assert_eq!(
+        h2_port.uri().to_string(),
+        "https://[2606:2800:220:1::1]:8443/blob"
+    );
 }
