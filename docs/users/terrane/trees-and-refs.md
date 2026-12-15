@@ -4,9 +4,10 @@ Terrane models every stored filesystem snapshot as a history-independent Prolly
 Merkle tree and every branch or tag as a conflict-free replicated data type
 (CRDT) inside the unified catalog namespace `ns = "refs"`.
 
-## NAR-compatible tree model
+## Filesystem tree model
 
-Every directory tree obeys the NAR data model (`Terrane.Tree`):
+Every directory tree uses Terrane's minimal, deterministic tree model
+(`Terrane.Tree`):
 
 - **Regular file**: exact byte stream plus a single boolean executable bit
   (derived on ingest solely from POSIX owner-execute `0100`; checked out as
