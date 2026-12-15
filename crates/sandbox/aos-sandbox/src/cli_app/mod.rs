@@ -52,6 +52,28 @@ pub struct CliRunOptions {
     pub json: bool,
 }
 
+/// Guest-side path where a parent sandbox's attenuated daemon socket is
+/// bind-mounted when `spec.nesting.max_depth > 0`.
+pub const IN_SANDBOX_DAEMON_SOCKET: &str = "/run/host/sandbox.sock";
+
+/// Resolves the daemon Unix socket path:
+/// 1. Explicit `AOS_SANDBOX_SOCKET` override when set and non-empty.
+/// 2. `/run/host/sandbox.sock` when present (running inside a nested-capable sandbox).
+/// 3. Host default `/run/aos-sandbox/daemon.sock`.
+#[must_use]
+pub fn resolve_daemon_socket_path() -> PathBuf {
+    if let Ok(explicit) = std::env::var("AOS_SANDBOX_SOCKET")
+        && !explicit.is_empty()
+    {
+        return PathBuf::from(explicit);
+    }
+    let guest_sock = PathBuf::from(IN_SANDBOX_DAEMON_SOCKET);
+    if guest_sock.exists() {
+        return guest_sock;
+    }
+    PathBuf::from(daemon_socket())
+}
+
 /// Runs the `aos-sandbox` CLI and returns the POSIX process exit code.
 #[must_use]
 pub fn run_cli(args: &[String]) -> i32 {
@@ -260,8 +282,7 @@ pub fn run_cli_with_options(program: &str, args: &[String], options: CliRunOptio
         }
     };
 
-    let sock_path =
-        PathBuf::from(std::env::var("AOS_SANDBOX_SOCKET").unwrap_or_else(|_| daemon_socket()));
+    let sock_path = resolve_daemon_socket_path();
     let json_output = options.json || has_flag(&invocation, "json");
     let client = CliClient::new(&sock_path, program, json_output);
 

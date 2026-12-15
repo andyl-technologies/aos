@@ -4,7 +4,7 @@
 
 use serde_json::{Map, Value};
 
-use crate::addr::{Cidr, LOOPBACK, RESERVED, block_size};
+use crate::addr::{Cidr, LINK_LOCAL, LOOPBACK, RESERVED, UNSPECIFIED, block_size};
 use crate::alloc::{UID_SPAN, address as alloc_address, gateway as alloc_gateway};
 use crate::authz::AuthzPolicy;
 use crate::spec::{
@@ -218,6 +218,8 @@ impl HostPolicy {
             return false;
         };
 
+        let forbidden_dests = [self.subnet, UNSPECIFIED, LOOPBACK, LINK_LOCAL];
+
         self.uid_base >= MIN_UID_BASE
             && uid_end < uid_space - 1
             && self.capacity >= 1
@@ -225,7 +227,12 @@ impl HostPolicy {
             && self.capacity.saturating_add(2) <= block_size(self.subnet.bits)
             && RESERVED.iter().any(|range| self.subnet.within(*range))
             && valid_store_path(&self.init)
-            && self.destinations.iter().all(|range| range.valid())
+            && self.destinations.iter().all(|range| {
+                range.valid()
+                    && !forbidden_dests
+                        .iter()
+                        .any(|forbidden| range.overlaps(*forbidden))
+            })
     }
 
     /// Returns whether an owner (with administrator flag `admin`) may publish `publish`.
@@ -496,4 +503,65 @@ fn parse_roots(obj: &Map<String, Value>, key: &str) -> Result<Vec<Root>, SchemaE
             }
         })
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_policy(destinations: Vec<Cidr>) -> HostPolicy {
+        HostPolicy {
+            users: 100,
+            admins: 10,
+            uid_base: 1_073_741_824,
+            project_base: 5_000,
+            subnet: Cidr::parse("10.207.0.0/24").unwrap(),
+            capacity: 4,
+            pool: 42_949_672_960,
+            max_per_user: 2,
+            max_disk: 21_474_836_480,
+            max_memory: 8_589_934_592,
+            max_cpu: 400,
+            max_tasks: 8_192,
+            bases: vec!["/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string()],
+            attach_roots: vec![Root::Home],
+            secret_roots: Vec::new(),
+            socket_roots: Vec::new(),
+            destinations,
+            internet: true,
+            publish_low: 8000,
+            publish_high: 8999,
+            init: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-aos-sbx-init".to_string(),
+            terrane: TerranePolicy::default(),
+            host_registry: None,
+        }
+    }
+
+    #[test]
+    fn host_policy_valid_rejects_forbidden_destination_cidrs() {
+        let valid_pol = sample_policy(vec![
+            Cidr::parse("10.50.0.0/16").unwrap(),
+            Cidr::parse("192.0.2.0/24").unwrap(),
+        ]);
+        assert!(valid_pol.valid());
+
+        for bad_dest in [
+            "10.207.0.0/24",   // Exact subnet overlap
+            "10.207.0.128/25", // Sub-range of subnet
+            "10.0.0.0/8",      // Super-range containing subnet
+            "0.0.0.0/0",       // Super-range covering everything
+            "0.0.0.0/8",       // Unspecified
+            "0.1.0.0/16",      // Inside unspecified
+            "127.0.0.0/8",     // Loopback
+            "127.0.0.1/32",    // Localhost
+            "169.254.0.0/16",  // Link-local / IMDS
+            "169.254.169.254", // Cloud IMDS host
+        ] {
+            let pol = sample_policy(vec![Cidr::parse(bad_dest).unwrap()]);
+            assert!(
+                !pol.valid(),
+                "expected destination {bad_dest} to invalidate HostPolicy"
+            );
+        }
+    }
 }

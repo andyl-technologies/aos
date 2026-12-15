@@ -6,7 +6,7 @@ use terrane_authz::Verb;
 use terrane_catalog::GENESIS_HASH;
 use terrane_surfaces::nix::{self, ProductionDecompressor};
 
-use super::auth::{SurfaceAuthContext, auth_error_http, check_auth, status_response};
+use super::auth::{SurfaceAuthContext, auth_error_http_for_policy, check_auth, status_response};
 use super::{SurfaceId, SurfaceRegistry, SurfaceWriter};
 
 impl SurfaceRegistry {
@@ -37,7 +37,7 @@ impl SurfaceRegistry {
             auth,
             writer_out,
         ) {
-            return auth_error_http(err);
+            return auth_error_http_for_policy(err, &self.nix_policy);
         }
 
         let nix_method = match *method {

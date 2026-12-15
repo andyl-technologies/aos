@@ -8,9 +8,11 @@ import Sandbox.Confine
 
 A running sandbox is one transient systemd service, `Layout.unit`, whose
 process is `systemd-nspawn`. The daemon starts it with `StartTransientUnit`,
-passing `properties` and, as `ExecStart`, `argv`. Both are pure functions of
-the spec, the sandbox's identifier and slot, and two host constants; the
-daemon recomputes them at every start and keeps neither.
+passing `properties` (or `propertiesWithSlice` for multi-level nested cgroup
+hierarchies via `Layout.sandboxSliceForChain`) and, as `ExecStart`, `argv`.
+Both are pure functions of the spec, the sandbox's identifier and slot, and
+two host constants; the daemon recomputes them at every start and keeps
+neither.
 
 The daemon starts the unit with an empty environment, so no
 `SYSTEMD_NSPAWN_*` switch reaches nspawn, and passes the bound listener of
@@ -20,10 +22,15 @@ to PID 1 as file descriptor 3.
 What is fixed and what a spec chooses:
 
 * Every option is drawn from the closed set `Key`. A spec supplies values
-  only: limits, the store mode, and one option per secret and socket
-  directory. No text from a spec is ever an option name, and every argument
-  but the last begins with `--` (`argv_options`), so no value can be read as
-  an option.
+  only: limits, `/nix/store` mount mode (read-only under `InitMode.ephemeral`
+  or `nestingBuildBroker`, read-write per-sandbox staging otherwise), optional
+  per-sandbox attenuated nesting/broker Unix socket binds (`child.sock`,
+  `build.sock`, `reapi.sock`), and one option per secret and socket directory.
+  No text from a spec is ever an option name, and every argument except the
+  PID 1 store path begins with `--` (`argv_options`), so no value can be read
+  as an option.
+* Under `InitMode.ephemeral`, `--ephemeral` is passed after `host.init` so
+  `aos-sbx-init` runs directly as PID 1 without guest `systemd`.
 * The hardening options are the same for every spec (`argv_hardened`), and
   the user namespace is the one the slot determines.
 * `/dev/fuse` is allowed exactly when the spec asks (`fuse_iff`).
@@ -49,10 +56,23 @@ structure Host where
 
 /-! ## Unit properties -/
 
-/-- The unit's properties, as systemd names and values. -/
-def properties (host : Host) (spec : Spec) : List (Text × Text) :=
+/-- The unit's properties, as systemd names and values, with an optional
+explicit systemd `Slice=` override (for multi-level ancestor chains computed
+via `Layout.sandboxSliceForChain`). -/
+def propertiesWithSlice (host : Host) (spec : Spec) (sliceOverride : Option Text) :
+    List (Text × Text) :=
+  let sliceName := match sliceOverride with
+    | some explicit => explicit
+    | none =>
+      let selfId := if spec.nestingMaxDepth > 0 then some host.id else none
+      match spec.nestingParent with
+      | some parentId => sandboxSliceForChain [parentId] selfId
+      | none =>
+        match selfId with
+        | some _ => sandboxSliceForChain [] selfId
+        | none => slice
   [(t!"Description", t!"AOS sandbox " ++ decimal host.id),
-   (t!"Slice", slice),
+   (t!"Slice", sliceName),
    (t!"Type", t!"notify"),
    (t!"NotifyAccess", t!"main"),
    (t!"Delegate", t!"yes"),
@@ -72,10 +92,14 @@ def properties (host : Host) (spec : Spec) : List (Text × Text) :=
    (t!"LogExtraFields", t!"AOS_SANDBOX=" ++ decimal host.id)] ++
   if spec.fuse then [(t!"DeviceAllow", t!"/dev/fuse rwm")] else []
 
+/-- The unit's properties, deriving `Slice=` from `spec`'s nesting fields. -/
+def properties (host : Host) (spec : Spec) : List (Text × Text) :=
+  propertiesWithSlice host spec none
+
 /-- `/dev/fuse` is allowed exactly when the spec asks for it. -/
 theorem fuse_iff (host : Host) (spec : Spec) :
     (t!"DeviceAllow", t!"/dev/fuse rwm") ∈ properties host spec ↔ spec.fuse = true := by
-  cases fuse : spec.fuse <;> simp [properties, fuse]
+  cases fuse : spec.fuse <;> simp [properties, propertiesWithSlice, fuse]
 
 /-! ## nspawn arguments -/
 
@@ -158,8 +182,13 @@ def hardening (host : Host) : List Opt :=
    ⟨.restrictAddressFamilies, some (join t!" " Confine.families)⟩]
 
 /-- The options that place the sandbox: its root, its name, and the host
-files it sees. -/
+files and attenuated per-sandbox runtime sockets it sees. -/
 def placement (host : Host) (spec : Spec) : List Opt :=
+  let storeOpt : Opt :=
+    if spec.nestingBuildBroker || spec.initMode == .ephemeral then
+      ⟨.bindRo, some (Runtime.path host.id .store ++ t!":/nix/store")⟩
+    else
+      ⟨.bind, some (Runtime.path host.id .store ++ t!":/nix/store")⟩
   [⟨.quiet, none⟩,
    ⟨.notifyReady, some t!"yes"⟩,
    ⟨.killSignal, some t!"SIGRTMIN+3"⟩,
@@ -170,13 +199,20 @@ def placement (host : Host) (spec : Spec) : List Opt :=
    ⟨.timezone, some t!"off"⟩,
    ⟨.linkJournal, some t!"no"⟩,
    ⟨.bindRo, some (Runtime.path host.id .resolvConf ++ t!":/etc/resolv.conf")⟩,
-   ⟨.bind, some (Runtime.path host.id .store ++ t!":/nix/store")⟩,
+   storeOpt,
    ⟨.bindRo, some host.init⟩,
    ⟨.bindRo, some (Runtime.path host.id .mnt ++ t!":/mnt")⟩,
    ⟨.bindRo, some (Runtime.path host.id .config ++ t!":/run/host/config")⟩,
    ⟨.bindRo, some (Runtime.path host.id .hostProfile ++ t!":/run/host/profile")⟩] ++
   (if spec.sockets.isEmpty then []
    else [⟨.bindRo, some (Runtime.path host.id .sockets ++ t!":/run/host/sockets")⟩]) ++
+  (if spec.nestingMaxDepth > 0 then
+     [⟨.bind, some (Runtime.path host.id .childSocket ++ t!":/run/host/sandbox.sock")⟩]
+   else []) ++
+  (if spec.nestingBuildBroker then
+     [⟨.bind, some (Runtime.path host.id .buildSocket ++ t!":/run/host/build.sock")⟩,
+      ⟨.bind, some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock")⟩]
+   else []) ++
   spec.secrets.map fun secret =>
     ⟨.loadCredential, some (secret.name ++ t!":" ++ Runtime.path host.id (.secret secret.name))⟩
 
@@ -185,26 +221,32 @@ def options (host : Host) (spec : Spec) : List Opt :=
   hardening host ++ placement host spec ++ [⟨.endOfOptions, none⟩]
 
 /-- The arguments after `systemd-nspawn`: the options, then the program to
-run as PID 1. -/
+run as PID 1 (and `--ephemeral` under `InitMode.ephemeral`). -/
 def argv (host : Host) (spec : Spec) : List Text :=
-  (options host spec).map Opt.render ++ [host.init]
+  (options host spec).map Opt.render ++ [host.init] ++
+    if spec.initMode == .ephemeral then [t!"--ephemeral"] else []
 
 /-- No spec changes a hardening option. -/
 theorem argv_hardened (host : Host) (spec : Spec) :
     ∀ opt ∈ hardening host, opt.render ∈ argv host spec := by
   intro opt mem
   simp only [argv, options, List.map_append, List.mem_append, List.mem_map]
-  exact .inl (.inl (.inl ⟨opt, mem, rfl⟩))
+  exact .inl (.inl (.inl (.inl ⟨opt, mem, rfl⟩)))
 
-/-- Every argument but the program is an option beginning with `--`, so no
-value from a spec is ever read as an option of its own. -/
+/-- Every argument except the PID 1 program is an option beginning with `--`,
+so no value from a spec is ever read as an option of its own. -/
 theorem argv_options (host : Host) (spec : Spec) :
     ∀ arg ∈ argv host spec, arg = host.init ∨ arg.take 2 = t!"--" := by
   intro arg mem
   simp only [argv, List.mem_append, List.mem_map, List.mem_singleton] at mem
-  rcases mem with ⟨opt, _, rfl⟩ | rfl
+  rcases mem with (⟨opt, _, rfl⟩ | rfl) | heph
   · exact .inr rfl
   · exact .inl rfl
+  · split at heph
+    · simp only [List.mem_singleton] at heph
+      subst heph
+      exact .inr rfl
+    · simp at heph
 
 /-- The user namespace is the slot's range. -/
 theorem argv_users (host : Host) (spec : Spec) :
@@ -215,11 +257,15 @@ theorem argv_users (host : Host) (spec : Spec) :
     (by simp [hardening])
   simpa [Opt.render, Key.text] using mem
 
-/-- The program is the last argument and follows `--`. -/
+/-- The program follows `--`, followed only by `--ephemeral` in ephemeral mode. -/
 theorem argv_program (host : Host) (spec : Spec) :
-    ∃ before, argv host spec = before ++ [t!"--", host.init] := by
-  refine ⟨(hardening host ++ placement host spec).map Opt.render, ?_⟩
-  simp [argv, options, Opt.render, Key.text]
+    ∃ before after,
+      argv host spec = before ++ [t!"--", host.init] ++ after ∧
+      (after = [] ∨ after = [t!"--ephemeral"]) := by
+  refine ⟨(hardening host ++ placement host spec).map Opt.render,
+    if spec.initMode == .ephemeral then [t!"--ephemeral"] else [], ?_, ?_⟩
+  · simp [argv, options, Opt.render, Key.text, List.append_assoc]
+  · cases spec.initMode <;> simp
 
 /-- Every sandbox unit enforces closed device policy, zero core dumps, zero
 swap, exact spec limits, dedicated network namespace, and sandbox log
@@ -233,7 +279,7 @@ theorem properties_hardened (host : Host) (spec : Spec) :
       (t!"TasksMax", decimal spec.limits.tasks) ∈ properties host spec ∧
       (t!"NetworkNamespacePath", netns host.id) ∈ properties host spec ∧
       (t!"LogNamespace", t!"aos-sandbox") ∈ properties host spec := by
-  simp [properties]
+  simp [properties, propertiesWithSlice]
 
 /-- Every sandbox's nspawn command line disables settings files, sets
 no-new-privileges, drops `Confine.droppedCaps`, denies `Confine.deniedSyscalls`,
@@ -254,43 +300,63 @@ theorem argv_confinement_flags (host : Host) (spec : Spec) :
   · simpa [Opt.render, Key.text] using argv_hardened host spec
       ⟨.restrictAddressFamilies, some (join t!" " Confine.families)⟩ (by simp [hardening])
 
-/-- No sandbox ever receives a host `/nix/store` bind mount or a host
-`nix-daemon` socket: the only read-write `--bind` is the sandbox's own isolated
-XFS-quota store staging mount (`Runtime.store`), never the host daemon socket. -/
+/-- No sandbox ever receives a direct host `/nix/store` bind mount or the host
+`nix-daemon` socket: every read-write `--bind` option targets only the
+sandbox's own isolated per-sandbox staging store (`Runtime.store`) or its
+per-sandbox attenuated nesting/broker Unix sockets (`Runtime.childSocket`,
+`Runtime.buildSocket`, `Runtime.reapiSocket`). -/
 theorem argv_no_host_nix_daemon (host : Host) (spec : Spec)
     (hinit : host.init ≠ t!"/nix/store") :
     ⟨.bindRo, some t!"/nix/store"⟩ ∉ options host spec ∧
     ∀ opt ∈ options host spec, opt.key = .bind →
-      opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") := by
+      opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") ∨
+      opt.value = some (Runtime.path host.id .childSocket ++ t!":/run/host/sandbox.sock") ∨
+      opt.value = some (Runtime.path host.id .buildSocket ++ t!":/run/host/build.sock") ∨
+      opt.value = some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock") := by
   have hnot : ⟨.bindRo, some t!"/nix/store"⟩ ∉ options host spec := by
     intro hmem
     simp only [options, hardening, placement, List.mem_append, List.mem_cons,
       List.not_mem_nil, List.mem_map, or_false] at hmem
     rcases hmem with ((h1 | h2) | h3)
     · simp at h1
-    · rcases h2 with ((h | h) | h)
+    · rcases h2 with ((((h | h) | h) | h) | h)
       · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals try (simp [Runtime.path, runDir, runRoot, Runtime.relative] at h)
-        exact hinit h.symm
+        · split at h <;> simp at h
+        · exact hinit h.symm
       · split at h <;> simp [Runtime.path, runDir, runRoot, Runtime.relative] at h
+      · split at h <;> simp at h
+      · split at h <;> simp at h
       · rcases h with ⟨_, _, h⟩
         simp at h
     · simp at h3
   have hbind : ∀ opt ∈ options host spec, opt.key = .bind →
-      opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") := by
+      opt.value = some (Runtime.path host.id .store ++ t!":/nix/store") ∨
+      opt.value = some (Runtime.path host.id .childSocket ++ t!":/run/host/sandbox.sock") ∨
+      opt.value = some (Runtime.path host.id .buildSocket ++ t!":/run/host/build.sock") ∨
+      opt.value = some (Runtime.path host.id .reapiSocket ++ t!":/run/host/reapi.sock") := by
     intro opt hmem hkey
     simp only [options, hardening, placement, List.mem_append, List.mem_cons,
       List.not_mem_nil, List.mem_map, or_false] at hmem
     rcases hmem with ((h1 | h2) | h3)
     · rcases h1 with h | h | h | h | h | h | h | h | h <;> subst h <;> simp at hkey
-    · rcases h2 with ((h | h) | h)
+    · rcases h2 with ((((h | h) | h) | h) | h)
       · rcases h with h | h | h | h | h | h | h | h | h | h | h | h | h | h | h
         all_goals subst h
         all_goals try simp at hkey
-        rfl
+        left; split <;> rfl
       · split at h
         · simp at h
         · simp at h; subst h; simp at hkey
+      · split at h
+        · simp at h; subst h; right; left; rfl
+        · simp at h
+      · split at h
+        · simp at h
+          rcases h with rfl | rfl
+          · right; right; left; rfl
+          · right; right; right; rfl
+        · simp at h
       · rcases h with ⟨_, _, rfl⟩
         simp at hkey
     · subst h3; simp at hkey

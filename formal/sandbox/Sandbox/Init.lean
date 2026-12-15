@@ -204,26 +204,29 @@ def set (env : List (Text × Value)) (entry : Text × Value) : List (Text × Val
   env.filter (fun old => old.1 != entry.1) ++ [entry]
 
 /-- A command's whole environment. Later sources replace earlier ones: fixed
-defaults, the account, the terminal type, the spec's secrets and sockets,
-the spec's variables, and last the request's. -/
+account defaults, the terminal type, the spec's variables, the request's
+variables, and finally host-managed bindings (the spec's secrets and sockets,
+and `CREDENTIALS_DIRECTORY`) so callers cannot overwrite them. -/
 def environment (spec : Spec) (account : Account) (command : Wire.Command) (term : Option Text) :
     List (Text × Value) :=
   let fixed : List (Text × Value) :=
     [(t!"PATH", .literal t!"/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"),
      (t!"HOME", .literal account.home), (t!"USER", .literal account.name),
-     (t!"LOGNAME", .literal account.name), (t!"SHELL", .literal account.shell),
-     (t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")]
+     (t!"LOGNAME", .literal account.name), (t!"SHELL", .literal account.shell)]
   let terminal : List (Text × Value) :=
     match command.tty, term with
     | true, some term => [(t!"TERM", .literal term)]
     | _, _ => []
+  let literal (entries : List (Text × Text)) : List (Text × Value) :=
+    entries.map fun entry => (entry.1, .literal entry.2)
   let secrets := spec.secrets.filterMap fun secret =>
     secret.env.map fun name => (name, Value.credential secret.name)
   let sockets := spec.sockets.filterMap fun socket =>
     socket.env.map fun name => (name, Value.literal (t!"/run/host/sockets/" ++ socket.name))
-  let literal (entries : List (Text × Text)) : List (Text × Value) :=
-    entries.map fun entry => (entry.1, .literal entry.2)
-  (fixed ++ terminal ++ secrets ++ sockets ++ literal spec.env ++ literal command.env).foldl set []
+  let credentialsDir : List (Text × Value) :=
+    [(t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")]
+  (fixed ++ terminal ++ literal spec.env ++ literal command.env ++ secrets ++ sockets ++
+    credentialsDir).foldl set []
 
 /-- After a variable is set, it has that value and appears once. -/
 theorem set_lookup (env : List (Text × Value)) (entry : Text × Value) :
@@ -286,6 +289,17 @@ theorem environment_keys_nodup (spec : Spec) (account : Account) (command : Wire
     | nil => intro base h; exact h
     | cons x xs ih => intro base h; exact ih (set base x) (set_keys_nodup h x)
   exact foldl_nodup _ [] List.nodup_nil
+
+/-- `CREDENTIALS_DIRECTORY` is always set to `/run/host/credentials` regardless
+of `spec.env` or `command.env`. -/
+theorem environment_credentials_dir (spec : Spec) (account : Account) (command : Wire.Command)
+    (term : Option Text) :
+    ((environment spec account command term).filter fun old =>
+      old.1 == t!"CREDENTIALS_DIRECTORY") =
+      [(t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")] := by
+  unfold environment
+  simp only [List.foldl_append, List.foldl_cons, List.foldl_nil]
+  simpa using set_lookup _ (t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")
 
 /-- When `command.tty = false`, `TERM` is never injected from the host's `term`. -/
 theorem workdir_and_identity_defaults (spec : Spec) (command : Wire.Command) :

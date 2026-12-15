@@ -92,6 +92,7 @@ rust_test(
     crate = ":terraned_lib",
     proc_macro_deps = ["@aos_crates//:async-trait"],
     deps = aos_crates_deps([
+        "h2",
         "lzma-rs",
         "rcgen",
         "reqwest",

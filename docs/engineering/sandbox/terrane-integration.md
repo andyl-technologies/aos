@@ -35,12 +35,16 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
   `uid`/`gid`/`mode`. On restore, every relative path is validated under Linux
   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` before replaying whiteouts,
   opaque xattrs, and ownership/modes.
-- **Real `terrane-store` + `.idx` index filtering.** `terrane_bridge.rs` reads
-  and writes directly through `terrane_store::FsStore`, uses sibling `.idx`
-  indexes to demand-load only the packs needed for the resolved commit closure,
-  verifies both raw and Zstd frames with `HardenedZstdCodec`, and appends
-  immutable signed L0 WAL segments (`WalKey::Segment`) for `ns = "refs"` on
-  publication.
+- **Real `terrane-store` + demand-driven `.idx` / `ObjectStore::get_range` frame loading.**
+  `terrane_bridge.rs` reads and writes directly through `terrane_store::FsStore`,
+  caches each pack's sibling `.idx` at most once per resolve operation (shared
+  across commit-DAG ancestor loading, Prolly tree loading, and narrowed subpath
+  file content loading), and fetches only the exact needed frame byte ranges via
+  `ObjectStore::get_range` (falling back cleanly to verified full-pack
+  `ObjectStore::get` reads when a sibling `.idx` is absent). Both raw and Zstd
+  frames are verified with `HardenedZstdCodec` and domain-separated BLAKE3
+  object digests, and publications append immutable signed L0 WAL segments
+  (`WalKey::Segment`) for `ns = "refs"`.
 - **Issuer trust enforcement.** When `aos.sandbox.terrane.issuers` is
   configured, resolved commits fail closed if their Ed25519 signing key is not
   in the trusted issuer set (or the host daemon's local signer key).
@@ -62,49 +66,61 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
   sandbox's project quota) and prune obsolete commit directories automatically
   on refresh, detach, and stop.
 
-## Unified local `/nix/store`, guest `systemd` PID 1, and in-sandbox `nix-daemon`
+## Unified read-only `/nix/store`, guest `systemd` PID 1, and `aos-build-broker`
 
-Every sandbox uses one unified, self-contained Nix store model and boots guest
-`systemd` as PID 1 — there is no host `nix-daemon` proxy (`aos-sbx-nixproxy` is
-retired) and no `--store` mode switching:
+Sandboxes run with zero `nix-daemon` inside the guest (`aos-sandbox-nix-daemon`,
+`nix-daemon.service`, and `nixbld1..32` are retired) and no host `nix-daemon`
+proxy (`aos-sbx-nixproxy` is retired). See [Build broker and nesting](build-broker.md)
+for the complete zero-`nix-daemon` execution architecture.
 
-- **Static seccomp trampoline + guest `systemd` PID 1.** `aos-sbx-init`
+- **Static seccomp trampoline + two PID 1 modes.** `aos-sbx-init`
   (statically linked with `allowedReferences = []`) installs the 3-rule BPF
-  seccomp filter first, forks its `exec.sock` (FD 3) command/PTY agent into
-  `/sys/fs/cgroup/aos-agent.scope` (preventing cgroupv2 `EBUSY` on root
-  `cgroup.subtree_control`), closes FD 3, and `execve`s `/lib/systemd/systemd`
-  as PID 1. `systemd-nspawn` runs with `--notify-ready=yes` (host `Type=notify`
-  waits until guest `multi-user.target` is ready) and
-  `--kill-signal=SIGRTMIN+3` (clean guest `poweroff.target` on `stop`).
-- **Multi-user guest services and in-sandbox `nix-daemon`.** The default base
-  root tree (`pkgs.aos-sandbox-base`) ships `root`, `sandbox` (UID 1000),
-  `systemd-journal`, `nixbld1..32` (UIDs 30001..30032, group `nixbld` GID
-  30000), and `nobody`, alongside `systemd-journald` and socket-activated
-  `nix-daemon.socket` / `nix-daemon.service`. `nix-daemon.service` runs under
-  `PrivateMounts=yes` via `aos-sandbox-nix-daemon`, which unmounts container
-  `/proc/*` submounts only inside its private mount namespace and launches
-  `nix-daemon` inside an identity-mapped (`0..65535`) child user namespace so
-  per-derivation `sandbox = true` builds (`sandbox-fallback = false`,
-  `build-users-group = nixbld`) can mount isolated per-build `procfs` and
-  configure loopback inside their own nested build namespaces while keeping
-  outer sandbox `/proc` masks intact, `CAP_NET_ADMIN` absent on the sandbox's
-  outer network namespace, and all seccomp rules (`NETLINK_NETFILTER` blocked)
-  enforced.
-- **Writable XFS-quota `/nix/store` + live closure propagation.**
-  `aos-sbx-store` mounts a writable, XFS-quota-charged `/nix/store` staging
-  directory (`/run/aos-sandbox/<id>/store`, owned by container `0:30000` mode
-  `1775`, slave-bound into the container via `--bind=...:/nix/store`), mounts
-  registered read-only closure dependencies and base closures
-  (`/etc/aos-sandbox-roots`) underneath it with `MS_SHARED` live propagation,
-  seeds `/nix/var/nix/db/db.sqlite`, and **never binds the host `nix-daemon`
-  socket** (proved unconditionally in `Sandbox.Unit.argv_no_host_nix_daemon`).
-- All in-sandbox builds execute inside the sandbox's own cgroup (`MemoryMax`,
-  `CPUQuota`, `TasksMax`), XFS project quota (`maxDisk`), and network namespace
-  (`nftables` egress rules, including Fixed-Output Derivations). Nothing a
-  sandbox builds can mutate the host `/nix/store`, and removing the sandbox
-  reclaims 100% of un-promoted transient build artifacts immediately.
-- Outputs that should outlive the sandbox are promoted explicitly to Terrane
-  (`aos sandbox export terrane`) or immutable workspace exports.
+  seccomp filter first. In `InitMode::Systemd`, it forks its `exec.sock` (FD 3)
+  command/PTY agent into `/sys/fs/cgroup/aos-agent.scope` and `execve`s
+  `/lib/systemd/systemd` as PID 1. In `InitMode::Ephemeral` (`--ephemeral`),
+  it remains PID 1, signals `READY=1` directly over `NOTIFY_SOCKET`, and serves
+  build commands with minimal startup overhead.
+- **Host build broker (`/run/host/build.sock` & `/run/host/reapi.sock`).**
+  Guest `/etc/nix/nix.conf`, `/etc/systemd/system.conf`, `/etc/profile`,
+  `apply-host-config`, and `host-config-ctl` route Nix commands to
+  `NIX_REMOTE=unix:///run/host/build.sock`, served by `aos-build-broker` with
+  an immutable per-sandbox `BuildScope`, `0700` `/run/aos-sandbox/<id>` runtime
+  directories, `SO_PEERCRED` slot UID range binding (`--allowed-uid-range`),
+  domain-partitioned `.broker-store/<domain>/`, default-deny direct guest
+  `ActionCache/UpdateActionResult` writes, and host-side
+  `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` output promotion.
+  Upstream REAPI CAS access targets `terraned`'s dedicated `0660` socket at
+  `/run/terraned/reapi/reapi.sock` (`2750` `terraned:terrane-reapi`, GID `426`,
+  non-overlapping with `terrane-compact` `425`, with `SO_PEERCRED` UID/GID
+  allowlist), backed by durable multi-domain `terraned` REAPI WAL persistence
+  (`ns = "reapi-cas"` and `ns = "reapi-ac"`) and streaming L2 ByteStream
+  transfers in `TerraneFetchBlobStore`. Promoted Nix build outputs emit native
+  signed `ns = "nix"` `WalSegment` records and `TRNPACK` delta packs under
+  `<wal_dir>` (writer `aos-build-broker`, retiring the ad-hoc
+  `aos-nix-binding:v1:*` ActionCache shim) while uploading verified NAR blobs to
+  REAPI CAS for L2 hits.
+- **Scoped read-only `/nix/store` + atomic `terrane-fuse` reloads.**
+  `aos-sbx-store` supports `StoreMode::Broker` (strictly read-only `/nix/store`
+  without writable `nix-store-upper/` or SQLite DB seeding), and
+  `scoped_store.rs` synthesizes reference-closed `.trnindex` views over
+  per-domain `(terrane-cached, terrane-seal)` pairs (`domains/public`,
+  `domains/private/<name>`). To guarantee atomic `MOVE_MOUNT_BENEATH` reloads
+  into running containers without detaching PID 1 or leaking cache leases:
+  - The host stages an `MS_SHARED` parent mount at `/run/aos-sandbox/<id>/nix`,
+    mounts `terrane-fuse --mode following` on the child `/run/aos-sandbox/<id>/nix/store`,
+    binds `--bind-ro=/run/aos-sandbox/<id>/nix:/nix` into `systemd-nspawn`, and
+    relocates `aos-sbx-init` to `/run/host/init` outside `/nix/store`.
+  - Active FUSE state (including `fusePid` and delegated `leaseId`) is persisted
+    in `/run/aos-sandbox/<id>/scoped-store.json`. On live reload, the host calls
+    `CacheRequest::ExtendLease` on the running daemon's existing `leaseId`
+    **before** atomically replacing `.trnindex` and sending `SIGHUP`, so newly
+    exposed store files are already pinned under `terrane-fuse`'s startup
+    `--lease` without acquiring a second orphaned lease.
+  - `Sandbox.Unit.argv_no_host_nix_daemon` guarantees that neither a direct host
+    `/nix/store` bind mount nor the legacy host `/nix/var/nix/daemon-socket/socket`
+    is ever bound into any sandbox; every read-write `--bind` targets only the
+    sandbox's own isolated `Runtime.store` or its per-sandbox attenuated
+    `child.sock`, `build.sock`, and `reapi.sock` sockets.
 
 ## Formal invariants
 
@@ -115,7 +131,7 @@ The Sandbox Lean model (`formal/sandbox/`) verifies:
 | `Sandbox.Spec` | `valid_terrane_attachments` | Every Terrane attachment uses canonical `public` or `private/<name>` disclosure domains, a valid ref or digest, clean subpath, and `write = false`. |
 | `Sandbox.HostPolicy` | `permits_terrane` | Host policy accepts a Terrane attachment only when Terrane is enabled, a store URL is configured, and the domain is permitted. |
 | `Sandbox.Attach` | `terrane_read_only` | `openOne` refuses every writable Terrane mount (`write = true`) regardless of host policy. |
-| `Sandbox.Unit` | `argv_no_host_nix_daemon` | `Unit.argv` never emits `--bind=...:/nix/var/nix/daemon-socket/socket` for any spec. |
+| `Sandbox.Unit` | `argv_no_host_nix_daemon` | `Unit.argv` never emits `--bind-ro=/nix/store` or a host `nix-daemon` bind mount; read-write `--bind` options target only `Runtime.store` and the sandbox's own `child.sock`, `build.sock`, or `reapi.sock`. |
 
 ## Host configuration
 

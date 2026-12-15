@@ -55,6 +55,7 @@
 
   helperPath = lib.concatStringsSep ":" (
     [
+      "${package}/bin"
       "${package}/libexec/aos-sandbox"
       "${dependencies.util-linux}/bin"
       "${dependencies.util-linux}/sbin"
@@ -152,8 +153,101 @@
 
   identityOps = config.aos.abilities.identity.operations;
   fileEffects = config.aos.abilities.configuration.operations.file.effects;
+  dirEffects = config.aos.abilities.filesystem.operations.directory.effects;
   kmodEffect = config.aos.abilities.kernelModules.operations.ensure.effects.aos-sandbox;
   serviceEffects = config.aos.abilities.serviceManagement.operations.realize.effects;
+
+  netProxyNeedsHostNetwork = cfg.netProxy.connectAllowed || cfg.netProxy.mode != "cache-only";
+
+  netProxyReapiGroup =
+    if (options.aos ? terrane) && config.aos.terrane.enable
+    then config.aos.terrane.gateway.reapiUnixGroup
+    else "terrane-reapi";
+
+  netProxyEgressConfig =
+    if cfg.netProxy.mode == "cache-only"
+    then {mode = "cache-only";}
+    else if cfg.netProxy.mode == "mirror-by-hash"
+    then {
+      mode = "mirror-by-hash-only";
+      mirrors = cfg.netProxy.mirrors;
+      allowHttp = cfg.netProxy.allowHttp;
+      allowIpv6 = cfg.netProxy.allowIpv6;
+    }
+    else {
+      mode = "attenuated-network";
+      mirrors = cfg.netProxy.mirrors;
+      allowHttp = cfg.netProxy.allowHttp;
+      allowIpv6 = cfg.netProxy.allowIpv6;
+      allowTaintedExplicitCidr = cfg.netProxy.allowTaintedExplicitCidr;
+    };
+
+  netProxyConfigJson = builtins.toJSON (
+    {
+      fetchSocket = "/run/aos-net-proxy/fetch.sock";
+      adminSocket = "/run/aos-net-proxy/admin.sock";
+      cacheDir = "/var/lib/aos-net-proxy/cache";
+      cacheMaxBytes = cfg.netProxy.cacheMaxBytes;
+      maxFetchBytes = cfg.netProxy.maxFetchBytes;
+      maxRedirects = cfg.netProxy.maxRedirects;
+      allowedPeerUids = [0];
+      extraCaBundle = cfg.netProxy.extraCaBundle;
+      terraneReapiSocket = cfg.netProxy.terraneReapiSocket;
+      egress = netProxyEgressConfig;
+    }
+    // lib.optionalAttrs cfg.netProxy.connectAllowed {
+      listenTcp = "${gatewayIp}:${toString cfg.netProxy.listenPort}";
+    }
+  );
+
+  netProxyHardening = {
+    allow_privilege_escalation = false;
+    ambient_privileges = [];
+    privilege_bounds = {
+      kind = "restricted";
+      privileges = [];
+    };
+    resource_control_delegation = false;
+    resource_control_access = "read-only";
+    device_access_scope = "private";
+    host_clock_mutation = false;
+    host_name_mutation = false;
+    operating_system_log_access = false;
+    operating_system_extension_access = false;
+    operating_system_tunable_access = false;
+    lock_execution_personality = true;
+    writable_executable_memory = false;
+    remove_interprocess_communication = false;
+    isolation_domains = [];
+    isolation_domain_creation = "denied";
+    network_families = ["ipv4"] ++ lib.optional cfg.netProxy.allowIpv6 "ipv6" ++ ["local"];
+    memory_pressure_adjustment = 0;
+    permit_realtime = false;
+    permit_elevated_file_identity = false;
+    process_visibility = "self";
+    operation_architectures = [];
+    operation_allow = [];
+    operation_deny = [];
+    denied_operation_action = "return-permission-denied";
+    operation_profile = "system-service";
+    isolated_identity_mapping = "none";
+  };
+
+  netProxyIsolation = {
+    privilege = "unprivileged";
+    filesystem = "read-only-system";
+    home_access = "inaccessible";
+    network =
+      if netProxyNeedsHostNetwork
+      then "host"
+      else "private";
+    process_visibility = "private";
+    termination_scope = "all-processes";
+    temporary_directory = "private";
+    devices = [];
+    host_paths = [];
+    permit_core_dumps = false;
+  };
 
   configModuleType = lib.types.submodule {
     options = {
@@ -290,7 +384,6 @@ in {
         handler = {
           program = abilityProgram;
           phase = "startup";
-          timeoutMs = 300000;
         };
       };
     }
@@ -304,6 +397,10 @@ in {
           forwardPolicy = lib.mkDefault "accept";
           trustedInterfaces = ["lo" "sbx*"];
         };
+      })
+
+      (lib.optionalAttrs (options ? nix-daemon && cfg.buildBroker.enable && cfg.buildBroker.retireHostNixDaemon) {
+        nix-daemon.enable = lib.mkForce false;
       })
 
       {
@@ -331,27 +428,64 @@ in {
               base != "" && builtins.elem base cfg.bases) (builtins.attrNames enabledSandboxes);
             message = "every declarative aos.sandbox.sandboxes.<name>.base must be non-empty and listed in aos.sandbox.bases";
           }
+          {
+            assertion =
+              cfg.netProxy.terraneReapiSocket
+              == null
+              || builtins.dirOf cfg.netProxy.terraneReapiSocket != "/run";
+            message = "aos.sandbox.netProxy.terraneReapiSocket must live in a dedicated subdirectory (e.g. /run/terraned/reapi/reapi.sock), not directly under /run, because mounting /run read-write defeats ProtectSystem=strict";
+          }
+          {
+            assertion = !(cfg.netProxy.enable && cfg.netProxy.mode == "cache-only" && cfg.netProxy.connectAllowed);
+            message = "aos.sandbox.netProxy.connectAllowed cannot be true when aos.sandbox.netProxy.mode = \"cache-only\"";
+          }
+          {
+            assertion = !cfg.netProxy.enable || (cfg.netProxy.memoryMaxBytes > 0 && cfg.netProxy.openFiles > 0);
+            message = "aos.sandbox.netProxy.memoryMaxBytes and openFiles must be positive";
+          }
         ];
 
-        # Native host identities for sandbox users & admins.
+        # Native host identities for sandbox users, admins, and unprivileged `aos-net-proxy`.
         aos.abilities.identity.operations = {
-          group.effects = {
-            aos-sandbox-users = {
-              lifetime = "persistent";
-              input = {
-                name = cfg.usersGroup;
-                requested_id = cfg.usersGid;
+          group.effects =
+            {
+              aos-sandbox-users = {
+                lifetime = "persistent";
+                input = {
+                  name = cfg.usersGroup;
+                  requested_id = cfg.usersGid;
+                };
+              };
+              aos-sandbox-admins = {
+                lifetime = "persistent";
+                input = {
+                  name = cfg.adminsGroup;
+                  requested_id = cfg.adminsGid;
+                };
+              };
+            }
+            // lib.optionalAttrs cfg.netProxy.enable {
+              aos-net-proxy = {
+                lifetime = "persistent";
+                input = {
+                  name = cfg.netProxy.group;
+                  requested_id = cfg.netProxy.gid;
+                };
               };
             };
-            aos-sandbox-admins = {
+          principal.effects = lib.optionalAttrs cfg.netProxy.enable {
+            aos-net-proxy = {
               lifetime = "persistent";
               input = {
-                name = cfg.adminsGroup;
-                requested_id = cfg.adminsGid;
+                name = cfg.netProxy.user;
+                requested_id = cfg.netProxy.uid;
+                primary_group = identityOps.group.effects.aos-net-proxy.outputs.name;
+                description = "AOS shared sandbox network trust boundary proxy";
+                home_directory = "/var/lib/aos-net-proxy";
               };
             };
           };
-          membership.effects = lib.optionalAttrs (enabledSandboxes != {}) {
+          membership.effects = {
             aos-sandbox-admins-root = {
               lifetime = "persistent";
               input = {
@@ -363,14 +497,33 @@ in {
           };
         };
 
+        aos.abilities.filesystem.operations.directory.effects = lib.optionalAttrs cfg.netProxy.enable {
+          aos-net-proxy-runtime.input = {
+            path = "/run/aos-net-proxy";
+            mode = "0750";
+            owner = identityOps.principal.effects.aos-net-proxy.outputs.name;
+            group = identityOps.group.effects.aos-net-proxy.outputs.name;
+          };
+          aos-net-proxy-state = {
+            lifetime = "persistent";
+            input = {
+              path = "/var/lib/aos-net-proxy";
+              mode = "0700";
+              owner = identityOps.principal.effects.aos-net-proxy.outputs.name;
+              group = identityOps.group.effects.aos-net-proxy.outputs.name;
+            };
+          };
+        };
+
         # Native kernel module loading (`dummy`, `nf_conntrack_netlink`).
         aos.abilities.kernelModules.operations.ensure.effects.aos-sandbox.input = {
           modules = ["dummy" "nf_conntrack_netlink"];
           required = false;
         };
 
-        # Host sysctls required by `Confine.hostSysctls`, merged into the shared
-        # `aos.kernel.sysctl` effect (never duplicating `kernelTunables` effects).
+        # Host sysctls required by `Confine.hostSysctls` and `aos-net-proxy`
+        # SO_MARK attribution (`net.ipv4.tcp_fwmark_accept`), merged into the
+        # shared `aos.kernel.sysctl` effect.
         aos.kernel.sysctl = {
           "dev.tty.legacy_tiocsti" = lib.mkDefault "0";
           "kernel.unprivileged_bpf_disabled" = lib.mkDefault "1";
@@ -378,54 +531,59 @@ in {
           "kernel.kptr_restrict" = lib.mkDefault "1";
           "kernel.yama.ptrace_scope" = lib.mkDefault "1";
           "net.ipv4.ip_forward" = "1";
+          "net.ipv4.tcp_fwmark_accept" = "1";
         };
 
-        # Host policy JSON, journald namespaces, and sandbox slice via native file effects.
-        aos.abilities.configuration.operations.file.effects = {
-          aos-sandbox-policy = cfgFile "/etc/aos/sandbox/policy.json" "0644" (policyJson + "\n");
+        # Host policy JSON, net-proxy config, journald namespaces, and sandbox slice via native file effects.
+        aos.abilities.configuration.operations.file.effects =
+          {
+            aos-sandbox-policy = cfgFile "/etc/aos/sandbox/policy.json" "0644" (policyJson + "\n");
 
-          aos-sandbox-journald = cfgFile "/etc/systemd/journald@aos-sandbox.conf" "0644" ''
-            [Journal]
-            Storage=volatile
-            RuntimeMaxUse=64M
-            RateLimitIntervalSec=0
-            RateLimitBurst=0
-          '';
+            aos-sandbox-journald = cfgFile "/etc/systemd/journald@aos-sandbox.conf" "0644" ''
+              [Journal]
+              Storage=volatile
+              RuntimeMaxUse=64M
+              RateLimitIntervalSec=0
+              RateLimitBurst=0
+            '';
 
-          aos-sandbox-journald-audit = cfgFile "/etc/systemd/journald@aos-audit.conf" "0644" ''
-            [Journal]
-            Storage=persistent
-            SystemMaxUse=128M
-            RateLimitIntervalSec=0
-            RateLimitBurst=0
-          '';
+            aos-sandbox-journald-audit = cfgFile "/etc/systemd/journald@aos-audit.conf" "0644" ''
+              [Journal]
+              Storage=persistent
+              SystemMaxUse=128M
+              RateLimitIntervalSec=0
+              RateLimitBurst=0
+            '';
 
-          aos-sandbox-journald-audit-socket = cfgFile "/etc/systemd/system/systemd-journald@aos-audit.socket.d/override.conf" "0644" ''
-            [Unit]
-            StopWhenUnneeded=no
-
-            [Socket]
-            SocketMode=0600
-            SocketUser=0
-            SocketGroup=0
-          '';
-
-          aos-sandbox-journald-sandbox-socket = cfgFile "/etc/systemd/system/systemd-journald@aos-sandbox.socket.d/override.conf" "0644" ''
-            [Unit]
-            StopWhenUnneeded=no
-          '';
-
-          aos-sandbox-slice =
-            (cfgFile "/etc/systemd/system/aos-sandbox.slice" "0644" ''
+            aos-sandbox-journald-audit-socket = cfgFile "/etc/systemd/system/systemd-journald@aos-audit.socket.d/override.conf" "0644" ''
               [Unit]
-              Description=Slice containing all AOS local sandboxes
+              StopWhenUnneeded=no
 
-              [Slice]
-              MemoryMax=${cfg.sliceMemoryMax}
-              CPUQuota=${cfg.sliceCpuQuota}
-            '')
-            // {lifetime = "persistent";};
-        };
+              [Socket]
+              SocketMode=0600
+              SocketUser=0
+              SocketGroup=0
+            '';
+
+            aos-sandbox-journald-sandbox-socket = cfgFile "/etc/systemd/system/systemd-journald@aos-sandbox.socket.d/override.conf" "0644" ''
+              [Unit]
+              StopWhenUnneeded=no
+            '';
+
+            aos-sandbox-slice =
+              (cfgFile "/etc/systemd/system/aos-sandbox.slice" "0644" ''
+                [Unit]
+                Description=Slice containing all AOS local sandboxes
+
+                [Slice]
+                MemoryMax=${cfg.sliceMemoryMax}
+                CPUQuota=${cfg.sliceCpuQuota}
+              '')
+              // {lifetime = "persistent";};
+          }
+          // lib.optionalAttrs cfg.netProxy.enable {
+            aos-net-proxy-config = cfgFile "/etc/aos/sandbox/net-proxy.json" "0644" (netProxyConfigJson + "\n");
+          };
 
         # Native host services: gateway interface, gateway DNS stub, and `aos-sandboxd`.
         aos.services = {
@@ -493,6 +651,91 @@ in {
             policy.hardening = permissiveHardening;
           };
 
+          aos-net-proxy = lib.mkIf cfg.netProxy.enable {
+            enable = true;
+            autoStart = true;
+            activationInputs = [
+              fileEffects.aos-net-proxy-config.outputs.resource
+            ];
+            activationAfter = [
+              serviceEffects.aos-sbx-gateway.outputs.resource
+              identityOps.principal.effects.aos-net-proxy.outputs.name
+              identityOps.group.effects.aos-net-proxy.outputs.name
+              dirEffects.aos-net-proxy-runtime.outputs.resource
+              dirEffects.aos-net-proxy-state.outputs.resource
+            ];
+            lifecycle = {
+              description = "AOS shared sandbox SO_MARK CONNECT and content-addressed fetch proxy";
+              execution_model = "foreground";
+              environment_files = [];
+              condition = [];
+              pre_start = [];
+              start = [
+                (command "${package}/bin/aos-net-proxy" [
+                  "--config"
+                  "/etc/aos/sandbox/net-proxy.json"
+                ])
+              ];
+              post_start = [];
+              stop = [];
+              post_stop = [];
+              restart = "on-failure";
+              restart_delay_millis = 1000;
+              remain_after_exit = false;
+              start_timeout_millis = 30000;
+              stop_timeout_millis = 15000;
+            };
+            dependencies = {
+              after =
+                ["aos-sbx-gateway.service"]
+                ++ lib.optionals (cfg.terrane.enable && cfg.netProxy.terraneReapiSocket != null) [
+                  "terrane-accounts.service"
+                  "terraned.service"
+                ];
+              requires = ["aos-sbx-gateway.service"];
+              before = ["aos-sandboxd.service"];
+              wanted_by = ["multi-user.target"];
+            };
+            storage.mounts =
+              [
+                {
+                  name = "runtime";
+                  source = dirEffects.aos-net-proxy-runtime.outputs.path;
+                  access = "read-write";
+                }
+                {
+                  name = "state";
+                  source = dirEffects.aos-net-proxy-state.outputs.path;
+                  access = "read-write";
+                }
+              ]
+              ++ lib.optional (cfg.netProxy.terraneReapiSocket != null) {
+                name = "terrane-reapi";
+                source = builtins.dirOf cfg.netProxy.terraneReapiSocket;
+                access = "read-write";
+              };
+            identity = {
+              principal = identityOps.principal.effects.aos-net-proxy.outputs.name;
+              primary_group = identityOps.group.effects.aos-net-proxy.outputs.name;
+              supplementary_groups =
+                lib.optional (cfg.terrane.enable && cfg.netProxy.terraneReapiSocket != null) netProxyReapiGroup;
+              ephemeral = false;
+              file_creation_mask = "0027";
+            };
+            resources = {
+              memory_max_bytes = {
+                kind = "maximum";
+                value = cfg.netProxy.memoryMaxBytes;
+              };
+              open_files = {
+                kind = "maximum";
+                value = cfg.netProxy.openFiles;
+              };
+            };
+            isolation = netProxyIsolation;
+            policy.hardening = netProxyHardening;
+          };
+
           aos-sandboxd = {
             enable = true;
             autoStart = true;
@@ -500,12 +743,14 @@ in {
               fileEffects.aos-sandbox-policy.outputs.resource
               fileEffects.aos-sandbox-slice.outputs.resource
             ];
-            activationAfter = [
-              serviceEffects.aos-sbx-gateway.outputs.resource
-              serviceEffects.aos-sbx-dns.outputs.resource
-              identityOps.group.effects.aos-sandbox-users.outputs.name
-              identityOps.group.effects.aos-sandbox-admins.outputs.name
-            ];
+            activationAfter =
+              [
+                serviceEffects.aos-sbx-gateway.outputs.resource
+                serviceEffects.aos-sbx-dns.outputs.resource
+                identityOps.group.effects.aos-sandbox-users.outputs.name
+                identityOps.group.effects.aos-sandbox-admins.outputs.name
+              ]
+              ++ lib.optional cfg.netProxy.enable serviceEffects.aos-net-proxy.outputs.resource;
             lifecycle = {
               description = "AOS local sandbox daemon";
               execution_model = "foreground";
@@ -531,16 +776,19 @@ in {
                   "systemd-journald@aos-audit.socket"
                   "systemd-journald@aos-sandbox.socket"
                 ]
+                ++ lib.optional cfg.netProxy.enable "aos-net-proxy.service"
                 ++ lib.optionals cfg.terrane.enable [
                   "terrane-cached.service"
                   "terraned.service"
                 ];
-              wants = [
-                "aos-sbx-gateway.service"
-                "aos-sbx-dns.service"
-                "systemd-journald@aos-audit.socket"
-                "systemd-journald@aos-sandbox.socket"
-              ];
+              wants =
+                [
+                  "aos-sbx-gateway.service"
+                  "aos-sbx-dns.service"
+                  "systemd-journald@aos-audit.socket"
+                  "systemd-journald@aos-sandbox.socket"
+                ]
+                ++ lib.optional cfg.netProxy.enable "aos-net-proxy.service";
               wanted_by = ["multi-user.target"];
             };
             socket_activation = {
@@ -567,10 +815,126 @@ in {
               };
             };
             environment = {
+              variables =
+                {
+                  AOS_SANDBOX_HELPER_PATH = helperPath;
+                  AOS_SANDBOX_NSPAWN = "${dependencies.systemd}/bin/systemd-nspawn";
+                  AOS_SANDBOX_SOCKET_PROXYD = "${dependencies.systemd}/lib/systemd/systemd-socket-proxyd";
+                  PATH = helperPath;
+                }
+                // lib.optionalAttrs (cfg.buildBroker.walDir != null) {
+                  AOS_BUILD_BROKER_WAL_DIR = cfg.buildBroker.walDir;
+                }
+                // lib.optionalAttrs (cfg.buildBroker.reapiSocketPath != null) {
+                  AOS_TERRANE_REAPI_SOCKET = cfg.buildBroker.reapiSocketPath;
+                }
+                // lib.optionalAttrs cfg.netProxy.enable (
+                  {
+                    AOS_NET_PROXY_ADMIN_SOCKET = "/run/aos-net-proxy/admin.sock";
+                    AOS_NET_PROXY_FETCH_SOCKET = "/run/aos-net-proxy/fetch.sock";
+                    AOS_NET_PROXY_CONNECT_ENABLED =
+                      if cfg.netProxy.connectAllowed
+                      then "1"
+                      else "0";
+                    AOS_NET_PROXY_REQUIRE_SNI_MATCH =
+                      if cfg.netProxy.requireSniMatch
+                      then "1"
+                      else "0";
+                    AOS_NET_PROXY_ALLOW_FOD_NETWORK =
+                      if cfg.netProxy.allowFodNetwork
+                      then "1"
+                      else "0";
+                    AOS_NET_PROXY_ALLOW_TAINTED_EXPLICIT_CIDR =
+                      if cfg.netProxy.allowTaintedExplicitCidr
+                      then "1"
+                      else "0";
+                  }
+                  // lib.optionalAttrs cfg.netProxy.connectAllowed {
+                    AOS_NET_PROXY_PORT = toString cfg.netProxy.listenPort;
+                  }
+                );
+              search_path = [];
+            };
+            isolation = hostIsolation;
+            policy.hardening = permissiveHardening;
+          };
+
+          aos-build-broker = lib.mkIf cfg.buildBroker.enable {
+            enable = true;
+            autoStart = true;
+            activationAfter =
+              [
+                serviceEffects.aos-sandboxd.outputs.resource
+              ]
+              ++ lib.optional cfg.netProxy.enable serviceEffects.aos-net-proxy.outputs.resource;
+            lifecycle = {
+              description = "AOS unified Nix and REAPI v2 sandbox build broker";
+              execution_model = "foreground";
+              environment_files = [];
+              condition = [];
+              pre_start = [];
+              start = [
+                (command "${package}/bin/aos-build-broker" (
+                  [
+                    "--socket"
+                    cfg.buildBroker.socketPath
+                    "--mode"
+                    "both"
+                    "--domain"
+                    cfg.buildBroker.domain
+                    "--daemon-socket"
+                    "/run/aos-sandbox/daemon.sock"
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.reapiListenSocketPath != null) [
+                    "--reapi-listen-socket"
+                    cfg.buildBroker.reapiListenSocketPath
+                  ]
+                  ++ lib.optionals (cfg.bases != []) [
+                    "--base-image"
+                    (builtins.head cfg.bases)
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.reapiSocketPath != null) [
+                    "--reapi-socket"
+                    cfg.buildBroker.reapiSocketPath
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.walDir != null) [
+                    "--wal-dir"
+                    cfg.buildBroker.walDir
+                  ]
+                  ++ lib.optionals (cfg.buildBroker.networkPolicyPath != null) [
+                    "--network-policy"
+                    cfg.buildBroker.networkPolicyPath
+                  ]
+                  ++ lib.optionals cfg.netProxy.enable [
+                    "--fetch-proxy-socket"
+                    "/run/aos-net-proxy/fetch.sock"
+                  ]
+                  ++ lib.optional (cfg.netProxy.enable && cfg.netProxy.allowFodNetwork) "--allow-fod-network"
+                  ++ lib.optional (cfg.netProxy.enable && cfg.netProxy.allowTaintedExplicitCidr) "--allow-tainted-explicit-cidr"
+                ))
+              ];
+              post_start = [];
+              stop = [];
+              post_stop = [];
+              restart = "on-failure";
+              restart_delay_millis = 1000;
+              remain_after_exit = false;
+              start_timeout_millis = 30000;
+              stop_timeout_millis = 30000;
+            };
+            dependencies = {
+              after =
+                ["aos-sandboxd.service"]
+                ++ lib.optional cfg.netProxy.enable "aos-net-proxy.service"
+                ++ lib.optionals cfg.terrane.enable ["terraned.service"];
+              wants =
+                ["aos-sandboxd.service"]
+                ++ lib.optional cfg.netProxy.enable "aos-net-proxy.service";
+              wanted_by = ["multi-user.target"];
+            };
+            environment = {
               variables = {
-                AOS_SANDBOX_HELPER_PATH = helperPath;
-                AOS_SANDBOX_NSPAWN = "${dependencies.systemd}/bin/systemd-nspawn";
-                AOS_SANDBOX_SOCKET_PROXYD = "${dependencies.systemd}/lib/systemd/systemd-socket-proxyd";
+                AOS_SANDBOX_SOCKET = "/run/aos-sandbox/daemon.sock";
                 PATH = helperPath;
               };
               search_path = [];
@@ -583,6 +947,7 @@ in {
         # One native sandbox ability effect per enabled declarative sandbox.
         aos.abilities.sandbox.operations.ensure.effects =
           lib.mapAttrs (name: sbx: {
+            timeoutMs = 300000;
             after = [
               serviceEffects.aos-sandboxd.outputs.resource
               fileEffects.aos-sandbox-policy.outputs.resource

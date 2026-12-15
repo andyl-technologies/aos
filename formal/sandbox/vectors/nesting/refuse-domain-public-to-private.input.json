@@ -1,0 +1,38 @@
+{
+  "parentSpec": {
+    "version": 1,
+    "name": "parent-pub",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 2147483648,
+      "cpu": 200,
+      "tasks": 2048,
+      "disk": 10737418240
+    }
+  },
+  "parentNesting": {
+    "maxDepth": 2,
+    "maxChildren": 4,
+    "diskPool": 8589934592
+  },
+  "parentDomain": "public",
+  "activeChildren": 0,
+  "usedDisk": 0,
+  "childSpec": {
+    "version": 1,
+    "name": "child-escalated",
+    "base": "/nix/store/7z1c5l2w9kq3-aos-base-image",
+    "limits": {
+      "memory": 1073741824,
+      "cpu": 100,
+      "tasks": 1024,
+      "disk": 2147483648
+    }
+  },
+  "childNesting": {
+    "maxDepth": 1,
+    "maxChildren": 2,
+    "diskPool": 2147483648
+  },
+  "childDomain": "private/team-a"
+}

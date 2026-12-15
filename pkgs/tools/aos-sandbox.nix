@@ -5,6 +5,7 @@
   mkAosCargoPackage,
   aosWorkspaceVendor,
   aos-configuration-provider,
+  aos-filesystem-provider,
   aos-host-policy,
   aos-kernel-tunable-provider,
   bash,
@@ -114,8 +115,8 @@ in
     pname = "aos-sandbox";
     cargoDeps = aosWorkspaceVendor;
     cargoRoot = "crates";
-    cargoFlags = "-p aos-sandbox";
-    cargoTestFlags = "-p aos-sandbox -p aos-sandbox-core";
+    cargoFlags = "-p aos-sandbox -p aos-build-broker -p aos-net-proxy";
+    cargoTestFlags = "-p aos-sandbox -p aos-sandbox-core -p aos-build-broker -p aos-net-proxy";
     doCheck = true;
     module = ./_aos-sandbox;
     moduleDeps = [
@@ -124,6 +125,7 @@ in
       kmod
       aos-kernel-tunable-provider
       aos-configuration-provider
+      aos-filesystem-provider
       nftables
       aos-host-policy
     ];
@@ -146,26 +148,27 @@ in
       util-linux
       xfsprogs
     ];
+    # `initBinary` is a single-file ELF output in `runtimeDeps` so the package
+    # module can reference `dependencies.aos-sbx-init`. Strip non-directory
+    # entries from compiler search paths so `cc1` does not fail with ENOTDIR
+    # on `${initBinary}/include` while compiling C crates (`zstd-sys`).
     preBuild = ''
-      # `initBinary` is a single-file ELF output rather than a directory tree;
-      # strip its non-existent `/include` and `/lib` entries so gcc does not
-      # fail with ENOTDIR when scanning C_INCLUDE_PATH/LIBRARY_PATH.
-      strip_path_entry() {
-        out_path=""
-        old_ifs="$IFS"
+      strip_non_dirs() {
+        _clean=""
+        _old_ifs="$IFS"
         IFS=":"
-        for item in $1; do
-          if [ -n "$item" ] && [ "$item" != "$2" ]; then
-            out_path="''${out_path:+$out_path:}$item"
-          fi
+        for _entry in $1; do
+          [ -d "$_entry" ] || continue
+          _clean="''${_clean:+$_clean:}$_entry"
         done
-        IFS="$old_ifs"
-        printf '%s' "$out_path"
+        IFS="$_old_ifs"
+        printf '%s' "$_clean"
       }
-      C_INCLUDE_PATH="$(strip_path_entry "''${C_INCLUDE_PATH:-}" "${initBinary}/include")"
-      CPLUS_INCLUDE_PATH="$(strip_path_entry "''${CPLUS_INCLUDE_PATH:-}" "${initBinary}/include")"
-      LIBRARY_PATH="$(strip_path_entry "''${LIBRARY_PATH:-}" "${initBinary}/lib")"
-      export C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
+      C_INCLUDE_PATH="$(strip_non_dirs "''${C_INCLUDE_PATH:-}")"
+      CPLUS_INCLUDE_PATH="$(strip_non_dirs "''${CPLUS_INCLUDE_PATH:-}")"
+      LIBRARY_PATH="$(strip_non_dirs "''${LIBRARY_PATH:-}")"
+      PKG_CONFIG_PATH="$(strip_non_dirs "''${PKG_CONFIG_PATH:-}")"
+      export C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH PKG_CONFIG_PATH
     '';
     postInstall = ''
       mkdir -p "$out/libexec/aos-sandbox"

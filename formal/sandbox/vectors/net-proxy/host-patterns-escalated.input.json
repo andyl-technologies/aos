@@ -1,0 +1,19 @@
+{
+  "op": "hostPatterns",
+  "parent": [
+    {
+      "kind": "exact",
+      "value": "github.com"
+    }
+  ],
+  "child": [
+    {
+      "kind": "wildcard",
+      "value": "github.com"
+    }
+  ],
+  "hosts": [
+    "api.github.com",
+    "github.com"
+  ]
+}

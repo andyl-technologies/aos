@@ -86,10 +86,27 @@ def parseAction (j : Json) : Except String Wire.JobAction :=
   | .str "wait" => pure .wait
   | other => Wire.JobAction.kill <$> other.getObjValAs? Nat "kill"
 
+def validExecEnvName (name : Text) : Bool :=
+  !name.isEmpty &&
+    decide (name.length ≤ 128) &&
+    name.all fun c => c != '=' && c.toNat ≥ 32 && c.toNat != 127
+
+def validExecEnvValue (value : Text) : Bool :=
+  decide ((String.ofList value).utf8ByteSize ≤ 4096) &&
+    value.all fun c => c.toNat != 0
+
 def parseCommand (j : Json) : Except String Wire.Command := do
+  let env ← (items j "env").mapM parseEnv
+  if env.length > Spec.maxEnv then
+    throw "too many environment entries"
+  for (name, value) in env do
+    if !validExecEnvName name then
+      throw "invalid environment variable name"
+    if !validExecEnvValue value then
+      throw "invalid environment variable value"
   return {
     argv := textItems j "argv"
-    env := ← (items j "env").mapM parseEnv
+    env
     user := fieldOpt Nat j "user"
     group := fieldOpt Nat j "group"
     workdir := textOpt j "workdir"

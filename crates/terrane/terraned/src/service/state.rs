@@ -309,6 +309,40 @@ pub struct TerranedState {
     /// Pre-verified L0 WAL segment validation cache avoiding repeated Ed25519
     /// signature checks across surface hydrations and store refreshes.
     pub(super) verified_wal_cache: BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
+    /// Non-default REAPI disclosure domain keys (e.g. `"private/team-a"`)
+    /// whose L1/L0 catalog state has been lazily hydrated into
+    /// `surfaces.reapi_domain_states` so repeated reads avoid re-scanning
+    /// while [`hydrate_dirty_surfaces`] refreshes changed WAL/L1 heads.
+    pub hydrated_reapi_domains: BTreeSet<String>,
+}
+
+fn active_recalls_for_parts(
+    gateway_store: &GatewayStore,
+    global_recalls: &RecallSet,
+    domain: &Domain,
+    config: &TerranedConfig,
+) -> RecallSet {
+    let mut entries = global_recalls.entries.clone();
+    if let Some(shelf) = gateway_store.get_shelf(domain) {
+        if let Some(snap) = &shelf.catalog.snapshot
+            && check_freshness(
+                &Ed25519StrictScheme,
+                &config.snapshot_keys,
+                &[],
+                &config.catalog_id(),
+                domain,
+                FreshnessMode::Monotonic,
+                0,
+                0,
+                snap,
+                None,
+            )
+        {
+            entries.extend_from_slice(&snap.recalls.entries);
+        }
+        entries.extend_from_slice(&shelf.catalog.recalls.entries);
+    }
+    RecallSet::new(entries)
 }
 
 impl TerranedState {
@@ -317,27 +351,7 @@ impl TerranedState {
     /// snapshot passes cryptographic `check_freshness` under `config.snapshot_keys`.
     #[must_use]
     pub fn active_recalls_for(&self, domain: &Domain, config: &TerranedConfig) -> RecallSet {
-        let mut entries = self.global_recalls.entries.clone();
-        if let Some(shelf) = self.gateway.store.get_shelf(domain) {
-            if let Some(snap) = &shelf.catalog.snapshot
-                && check_freshness(
-                    &Ed25519StrictScheme,
-                    &config.snapshot_keys,
-                    &[],
-                    &config.catalog_id(),
-                    domain,
-                    FreshnessMode::Monotonic,
-                    0,
-                    0,
-                    snap,
-                    None,
-                )
-            {
-                entries.extend_from_slice(&snap.recalls.entries);
-            }
-            entries.extend_from_slice(&shelf.catalog.recalls.entries);
-        }
-        RecallSet::new(entries)
+        active_recalls_for_parts(&self.gateway.store, &self.global_recalls, domain, config)
     }
 
     pub(super) fn apply_exposure_policies(
@@ -346,6 +360,7 @@ impl TerranedState {
         staging_age: u64,
         max_pack: usize,
         bundle_overrides: &BTreeMap<SurfaceId, TokenBundle>,
+        reapi_domain_bundles: &BTreeMap<Domain, TokenBundle>,
     ) -> Result<(), TerranedError> {
         self.known_domains.insert(Domain::Public);
         self.surfaces.staging_age = staging_age;
@@ -355,6 +370,10 @@ impl TerranedState {
         self.surfaces.oci_policy = SurfaceExposurePolicy::default();
         self.surfaces.actions_policy = SurfaceExposurePolicy::default();
         self.surfaces.exposure_bundles.clear();
+        self.surfaces.reapi_domain_bundles = reapi_domain_bundles.clone();
+        for domain in reapi_domain_bundles.keys() {
+            self.known_domains.insert(domain.clone());
+        }
 
         let mut seen_protocol_surfaces: BTreeSet<SurfaceKind> = BTreeSet::new();
 
@@ -397,6 +416,7 @@ impl TerranedState {
                 selector,
                 freshness,
                 quota_bytes: exposure.quota_bytes,
+                hide_existence: false,
             };
             if let Some(surface_id) = maybe_id {
                 match surface_id {
@@ -697,16 +717,19 @@ fn record_to_basic_variant(rec: &Record) -> Variant {
 /// cryptographically validated L0 WAL segments onto L1 records, filtering
 /// recalled tombstones, superseded entries, and active recalls, and returning
 /// `(winner, all_live_cosigners_for_winner)` per `(ns, key)`.
-fn effective_live_records_for_exposure(
-    state: &mut TerranedState,
+#[allow(clippy::too_many_arguments)]
+fn effective_live_records_from_parts(
+    gateway_store: &GatewayStore,
+    global_recalls: &RecallSet,
+    wal_cache: &mut BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
     config: &TerranedConfig,
     domain: &Domain,
     exposure_selector: Option<&Selector>,
     exposure_freshness: Option<FreshnessMode>,
     now: u64,
 ) -> Vec<(Record, Vec<Digest>)> {
-    let active_recalls = state.active_recalls_for(domain, config);
-    let Some(shelf) = state.gateway.store.get_shelf(domain) else {
+    let active_recalls = active_recalls_for_parts(gateway_store, global_recalls, domain, config);
+    let Some(shelf) = gateway_store.get_shelf(domain) else {
         return Vec::new();
     };
     let catalog_id = config.catalog_id();
@@ -740,7 +763,6 @@ fn effective_live_records_for_exposure(
     let stub_env = Envelope::of(b"", b"", b"", &stub_proof);
     let auth_scheme = WireScheme::new(verify_ed25519_strict, &stub_env);
     let budget = Budget::standard();
-    let wal_cache = &mut state.verified_wal_cache;
 
     let mut l0_records = Vec::new();
     for (writer, objs) in &shelf.catalog.wals {
@@ -938,6 +960,91 @@ fn effective_live_records_for_exposure(
     live_out
 }
 
+fn parse_reapi_domain_key(key: &str) -> Option<Domain> {
+    if key == "public" {
+        Some(Domain::Public)
+    } else if let Some(priv_name) = key.strip_prefix("private/") {
+        Domain::private_from_str(priv_name).ok()
+    } else {
+        None
+    }
+}
+
+fn build_reapi_catalog_state(
+    records: &[(Record, Vec<Digest>)],
+    packs: &PackLruCache,
+    gateway_store: &GatewayStore,
+    domain: &Domain,
+    codec: &HardenedZstdCodec,
+    now: u64,
+) -> ReapiCatalogState {
+    let mut next = ReapiCatalogState {
+        now,
+        ..ReapiCatalogState::default()
+    };
+    for (rec, _) in records {
+        if rec.rkey.ns == REAPI_CAS_NAMESPACE {
+            if let Some(bd) = parse_action_key(&rec.rkey.key)
+                && let Some(cref) = decode_reapi_blob_meta(&rec.val.metadata)
+                && let Some(raw) = read_content_ref(packs, gateway_store, domain, &cref, codec)
+            {
+                next.cas_blobs.insert((bd.alg, bd.hash), raw);
+            }
+        } else if rec.rkey.ns == REAPI_AC_NAMESPACE
+            && let Some(bd) = parse_action_key(&rec.rkey.key)
+            && let Some(cref) = decode_reapi_action_meta(&rec.val.metadata)
+            && let Some(raw) = read_content_ref(packs, gateway_store, domain, &cref, codec)
+        {
+            next.ac_results.insert((bd.alg, bd.hash, bd.size), raw);
+        }
+    }
+    next
+}
+
+/// Lazily hydrates a single non-default REAPI disclosure domain (`domain` !=
+/// `reapi_policy.domain`) from L1 manifest/shards + L0 WAL segments cached in
+/// `gateway_store` and pack bytes in `packs`.
+///
+/// Preserves DoS protection (H8): if the store contains no live REAPI CAS or
+/// ActionCache records for `domain`, returns `None` without inserting into
+/// `hydrated_reapi_domains`, so read-only probes for non-existent
+/// `private/<random>` domains never grow memory unboundedly.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn hydrate_reapi_domain_from_parts(
+    gateway_store: &GatewayStore,
+    global_recalls: &RecallSet,
+    wal_cache: &mut BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
+    hydrated_reapi_domains: &mut BTreeSet<String>,
+    policy: &SurfaceExposurePolicy,
+    packs: &PackLruCache,
+    config: &TerranedConfig,
+    domain: &Domain,
+    domain_key: &str,
+    now: u64,
+) -> Option<ReapiCatalogState> {
+    if !policy.enabled || hydrated_reapi_domains.contains(domain_key) {
+        return None;
+    }
+    gateway_store.get_shelf(domain)?;
+    let records = effective_live_records_from_parts(
+        gateway_store,
+        global_recalls,
+        wal_cache,
+        config,
+        domain,
+        policy.selector.as_ref(),
+        policy.freshness,
+        now,
+    );
+    let codec = HardenedZstdCodec::default();
+    let next = build_reapi_catalog_state(&records, packs, gateway_store, domain, &codec, now);
+    if next.cas_blobs.is_empty() && next.ac_results.is_empty() {
+        return None;
+    }
+    hydrated_reapi_domains.insert(domain_key.to_owned());
+    Some(next)
+}
+
 /// Hydrates all enabled protocol surfaces directly from the unified L1/L0
 /// catalog records and verified pack blobs in `state`.
 pub(super) fn hydrate_all_surfaces(
@@ -968,8 +1075,10 @@ pub(super) fn hydrate_dirty_surfaces(
         if !policy.enabled || !dirty.affects_surface(surface, &policy.domain) {
             continue;
         }
-        let records = effective_live_records_for_exposure(
-            state,
+        let records = effective_live_records_from_parts(
+            &state.gateway.store,
+            &state.global_recalls,
+            &mut state.verified_wal_cache,
             config,
             &policy.domain,
             policy.selector.as_ref(),
@@ -1041,39 +1150,14 @@ pub(super) fn hydrate_dirty_surfaces(
                 state.surfaces.nix_state = next;
             }
             SurfaceId::Reapi => {
-                let mut next = ReapiCatalogState {
+                state.surfaces.reapi_state = build_reapi_catalog_state(
+                    &records,
+                    packs,
+                    &state.gateway.store,
+                    &policy.domain,
+                    &codec,
                     now,
-                    ..ReapiCatalogState::default()
-                };
-                for (rec, _) in &records {
-                    if rec.rkey.ns == REAPI_CAS_NAMESPACE {
-                        if let Some(bd) = parse_action_key(&rec.rkey.key)
-                            && let Some(cref) = decode_reapi_blob_meta(&rec.val.metadata)
-                            && let Some(raw) = read_content_ref(
-                                packs,
-                                &state.gateway.store,
-                                &policy.domain,
-                                &cref,
-                                &codec,
-                            )
-                        {
-                            next.cas_blobs.insert((bd.alg, bd.hash), raw);
-                        }
-                    } else if rec.rkey.ns == REAPI_AC_NAMESPACE
-                        && let Some(bd) = parse_action_key(&rec.rkey.key)
-                        && let Some(cref) = decode_reapi_action_meta(&rec.val.metadata)
-                        && let Some(raw) = read_content_ref(
-                            packs,
-                            &state.gateway.store,
-                            &policy.domain,
-                            &cref,
-                            &codec,
-                        )
-                    {
-                        next.ac_results.insert((bd.alg, bd.hash, bd.size), raw);
-                    }
-                }
-                state.surfaces.reapi_state = next;
+                );
             }
             SurfaceId::Oci => {
                 let mut next = OciCatalogState::empty();
@@ -1152,6 +1236,53 @@ pub(super) fn hydrate_dirty_surfaces(
                     }
                 }
                 state.surfaces.actions_state = next;
+            }
+        }
+    }
+
+    // Refresh any already-hydrated non-default REAPI domains whose WAL/L1 heads
+    // changed during this refresh or gateway write batch. Unaccessed domains
+    // stay lazy until their first authorized request.
+    if state.surfaces.reapi_policy.enabled && !state.hydrated_reapi_domains.is_empty() {
+        let policy = state.surfaces.reapi_policy.clone();
+        let tracked: Vec<String> = state.hydrated_reapi_domains.iter().cloned().collect();
+        for domain_key in tracked {
+            let Some(domain) = parse_reapi_domain_key(&domain_key) else {
+                state.hydrated_reapi_domains.remove(&domain_key);
+                state.surfaces.reapi_domain_states.remove(&domain_key);
+                continue;
+            };
+            if domain == policy.domain {
+                state.hydrated_reapi_domains.remove(&domain_key);
+                state.surfaces.reapi_domain_states.remove(&domain_key);
+                continue;
+            }
+            if !dirty.affects_surface(SurfaceId::Reapi, &domain) {
+                continue;
+            }
+            let records = effective_live_records_from_parts(
+                &state.gateway.store,
+                &state.global_recalls,
+                &mut state.verified_wal_cache,
+                config,
+                &domain,
+                policy.selector.as_ref(),
+                policy.freshness,
+                now,
+            );
+            let next = build_reapi_catalog_state(
+                &records,
+                packs,
+                &state.gateway.store,
+                &domain,
+                &codec,
+                now,
+            );
+            if next.cas_blobs.is_empty() && next.ac_results.is_empty() {
+                state.surfaces.reapi_domain_states.remove(&domain_key);
+                state.hydrated_reapi_domains.remove(&domain_key);
+            } else {
+                state.surfaces.reapi_domain_states.insert(domain_key, next);
             }
         }
     }
@@ -1256,14 +1387,26 @@ mod tests {
 
         assert!(
             state
-                .apply_exposure_policies(std::slice::from_ref(&first), 3600, 1024, &BTreeMap::new())
+                .apply_exposure_policies(
+                    std::slice::from_ref(&first),
+                    3600,
+                    1024,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                )
                 .is_ok()
         );
         assert_eq!(state.surfaces.reapi_policy.retention, Some(120));
         assert_eq!(state.surfaces.effective_staging_age(SurfaceId::Reapi), 120);
         assert_eq!(state.surfaces.effective_staging_age(SurfaceId::Oci), 3600);
 
-        let err = state.apply_exposure_policies(&[first, second_dup], 3600, 1024, &BTreeMap::new());
+        let err = state.apply_exposure_policies(
+            &[first, second_dup],
+            3600,
+            1024,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
         assert!(matches!(
             err,
             Err(TerranedError::DuplicateSurfaceExposure(SurfaceKind::Reapi))

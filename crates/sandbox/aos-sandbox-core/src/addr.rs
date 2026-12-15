@@ -16,47 +16,92 @@ pub struct Cidr {
     pub bits: u8,
 }
 
-/// Reserved IPv4 ranges excluded from the `internet` target keyword.
-pub const RESERVED: [Cidr; 9] = [
-    Cidr { base: 0, bits: 8 }, // 0.0.0.0/8
+/// Reserved IPv4 ranges excluded from the `internet` target keyword (RFC 6890).
+pub const RESERVED: [Cidr; 15] = [
+    Cidr { base: 0, bits: 8 }, // 0.0.0.0/8 (this network)
     Cidr {
         base: 167_772_160,
         bits: 8,
-    }, // 10.0.0.0/8
+    }, // 10.0.0.0/8 (private-use)
     Cidr {
         base: 1_681_915_904,
         bits: 10,
-    }, // 100.64.0.0/10
+    }, // 100.64.0.0/10 (shared address space / CGNAT)
     Cidr {
         base: 2_130_706_432,
         bits: 8,
-    }, // 127.0.0.0/8
+    }, // 127.0.0.0/8 (loopback)
     Cidr {
         base: 2_851_995_648,
         bits: 16,
-    }, // 169.254.0.0/16
+    }, // 169.254.0.0/16 (link-local / cloud IMDS)
     Cidr {
         base: 2_886_729_728,
         bits: 12,
-    }, // 172.16.0.0/12
+    }, // 172.16.0.0/12 (private-use)
+    Cidr {
+        base: 3_221_225_472,
+        bits: 24,
+    }, // 192.0.0.0/24 (IETF protocol assignments)
+    Cidr {
+        base: 3_221_225_984,
+        bits: 24,
+    }, // 192.0.2.0/24 (TEST-NET-1)
+    Cidr {
+        base: 3_227_017_984,
+        bits: 24,
+    }, // 192.88.99.0/24 (6to4 relay anycast, deprecated)
     Cidr {
         base: 3_232_235_520,
         bits: 16,
-    }, // 192.168.0.0/16
+    }, // 192.168.0.0/16 (private-use)
+    Cidr {
+        base: 3_323_068_416,
+        bits: 15,
+    }, // 198.18.0.0/15 (benchmarking)
+    Cidr {
+        base: 3_325_256_704,
+        bits: 24,
+    }, // 198.51.100.0/24 (TEST-NET-2)
+    Cidr {
+        base: 3_405_803_776,
+        bits: 24,
+    }, // 203.0.113.0/24 (TEST-NET-3)
     Cidr {
         base: 3_758_096_384,
         bits: 4,
-    }, // 224.0.0.0/4
+    }, // 224.0.0.0/4 (multicast)
     Cidr {
         base: 4_026_531_840,
         bits: 4,
-    }, // 240.0.0.0/4
+    }, // 240.0.0.0/4 (reserved / broadcast)
 ];
+
+/// Unspecified / "this network" IPv4 range (`0.0.0.0/8`).
+pub const UNSPECIFIED: Cidr = Cidr { base: 0, bits: 8 };
 
 /// Loopback IPv4 range (`127.0.0.0/8`).
 pub const LOOPBACK: Cidr = Cidr {
     base: 2_130_706_432,
     bits: 8,
+};
+
+/// Link-local / cloud metadata IPv4 range (`169.254.0.0/16`).
+pub const LINK_LOCAL: Cidr = Cidr {
+    base: 2_851_995_648,
+    bits: 16,
+};
+
+/// Multicast IPv4 range (`224.0.0.0/4`).
+pub const MULTICAST: Cidr = Cidr {
+    base: 3_758_096_384,
+    bits: 4,
+};
+
+/// Future-reserved and limited broadcast IPv4 range (`240.0.0.0/4`).
+pub const FUTURE_RESERVED: Cidr = Cidr {
+    base: 4_026_531_840,
+    bits: 4,
 };
 
 /// Default loopback host address (`127.0.0.1`).
@@ -96,6 +141,12 @@ impl Cidr {
     #[must_use]
     pub fn within(self, outer: Cidr) -> bool {
         outer.bits <= self.bits && self.bits <= 32 && outer.contains(self.base)
+    }
+
+    /// Returns whether `self` and `other` are both valid and share at least one IPv4 address.
+    #[must_use]
+    pub fn overlaps(self, other: Cidr) -> bool {
+        self.valid() && other.valid() && (self.within(other) || other.within(self))
     }
 
     /// Formats the range in `a.b.c.d/bits` notation.
@@ -187,5 +238,33 @@ mod tests {
         assert!(!is_internet(167_772_162));
         assert!(!is_internet(2_852_039_166)); // 169.254.169.254
         assert!(is_internet(134_744_072)); // 8.8.8.8
+        assert!(is_internet(parse_dotted("93.184.216.34").unwrap()));
+
+        // RFC 6890 non-global ranges must all be excluded from `internet`.
+        for non_global in [
+            "192.0.0.1",
+            "192.0.2.1",
+            "192.88.99.1",
+            "198.18.0.1",
+            "198.19.255.254",
+            "198.51.100.1",
+            "203.0.113.1",
+        ] {
+            let ip = parse_dotted(non_global).unwrap();
+            assert!(!is_internet(ip), "expected {non_global} to be reserved");
+        }
+
+        // Adjacent global addresses outside the RFC 6890 blocks remain internet.
+        for global in ["192.0.1.1", "198.17.255.254", "198.20.0.1", "203.0.114.1"] {
+            let ip = parse_dotted(global).unwrap();
+            assert!(is_internet(ip), "expected {global} to be internet");
+        }
+
+        let net_a = Cidr::parse("10.207.0.0/24").unwrap();
+        let net_b = Cidr::parse("10.207.0.128/25").unwrap();
+        let net_c = Cidr::parse("10.208.0.0/24").unwrap();
+        assert!(net_a.overlaps(net_b));
+        assert!(net_b.overlaps(net_a));
+        assert!(!net_a.overlaps(net_c));
     }
 }

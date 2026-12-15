@@ -264,8 +264,10 @@ table lists another one.
 | `aos-release-engine` | [release/aos-release-engine](../../crates/release/aos-release-engine/Cargo.toml) | Canonical release workflow orchestration and explicit step operations |
 | `aos-release-format` | [release/aos-release-format](../../crates/release/aos-release-format/Cargo.toml) | Pure release contracts and offline verification for canonical publication |
 | `aos-release-signer` | [release/aos-release-signer](../../crates/release/aos-release-signer/Cargo.toml) | File-backed signing process for the release signer-exchange protocol |
+| `aos-build-broker` | [sandbox/aos-build-broker](../../crates/sandbox/aos-build-broker/Cargo.toml) | Unified Nix worker protocol and REAPI v2 execution build broker over ephemeral direct-PID-1 sandboxes |
 | `aos-sandbox` | [sandbox/aos-sandbox](../../crates/sandbox/aos-sandbox/Cargo.toml) | Local isolated sandbox runtime, helper processes, and CLI execution |
 | `aos-sandbox-core` | [sandbox/aos-sandbox-core](../../crates/sandbox/aos-sandbox-core/Cargo.toml) | Pure sandbox domain model, policy, and formal-conformance logic |
+| `aos-sbx-init` | [sandbox/aos-sbx-init](../../crates/sandbox/aos-sbx-init/Cargo.toml) | Statically linked seccomp trampoline, exec agent, and ephemeral direct-PID-1 runner for local sandboxes |
 | `terrane-authz` | [terrane/terrane-authz](../../crates/terrane/terrane-authz/Cargo.toml) | Ref-name patterns, attenuated capability tokens (`RootBlock.claims`, `Caveat::Provenance`), `Terrane-Selector` header, proof-of-possession codecs, and replay protection for Terrane |
 | `terrane-cache-core` | [terrane/terrane-cache-core](../../crates/terrane/terrane-cache-core/Cargo.toml) | Shared cache tree layout helpers for Terrane protocol surfaces |
 | `terrane-cached` | [terrane/terrane-cached](../../crates/terrane/terrane-cached/Cargo.toml) | Host content cache daemon managing verified chunks, durable leases, S3-FIFO eviction, and sealed-file handover |

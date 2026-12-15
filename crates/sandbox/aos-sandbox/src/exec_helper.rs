@@ -25,6 +25,11 @@ use crate::sys::{create_pipe, inspect_descriptor, recv_msg_with_fds, send_msg_wi
 
 const CLIENT_FD: RawFd = 3;
 
+/// Bounded `SO_RCVTIMEO` / `SO_SNDTIMEO` applied to `exec.sock` during the
+/// `aos-sbx-exec` <-> guest PID 1 handshake so a stalled or malicious guest
+/// cannot pin `aos-sandboxd`'s exclusive per-sandbox lock indefinitely.
+const EXEC_SOCK_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// Runs `aos-sbx-exec` (`run` or `dial`).
 ///
 /// # Errors
@@ -88,8 +93,9 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
                     "refused non-PTY file descriptor from sandbox".to_string(),
                 ));
             }
-            write_ok_frame_raw(CLIENT_FD)
-                .map_err(|e| (1, format!("send exec ok frame: {e}")))?;
+            clear_socket_timeouts(init_sock.as_raw_fd())
+                .map_err(|e| (1, format!("clear exec.sock timeout before handoff: {e}")))?;
+            write_ok_frame_raw(CLIENT_FD).map_err(|e| (1, format!("send exec ok frame: {e}")))?;
             send_msg_with_fds(client, b"T", &[init_sock.as_raw_fd(), pty_fd.as_raw_fd()])
                 .map_err(|e| (1, format!("pass PTY FDs to client: {e}")))?;
             Ok(())
@@ -114,6 +120,8 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
                 .map_err(|e| (1, format!("read spawn reply: {e}")))?;
             match Reply::decode(&reply_buf[..n]) {
                 Some(Reply::Started(_)) => {
+                    clear_socket_timeouts(init_sock.as_raw_fd())
+                        .map_err(|e| (1, format!("clear exec.sock timeout before handoff: {e}")))?;
                     write_ok_frame_raw(CLIENT_FD)
                         .map_err(|e| (1, format!("send exec ok frame: {e}")))?;
                     send_msg_with_fds(
@@ -155,8 +163,9 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
             send_msg_with_fds(init_sock.as_fd(), &payload, &[out_w.as_raw_fd()])
                 .map_err(|e| (1, format!("send {action}: {e}")))?;
             drop(out_w);
-            write_ok_frame_raw(CLIENT_FD)
-                .map_err(|e| (1, format!("send job ok frame: {e}")))?;
+            clear_socket_timeouts(init_sock.as_raw_fd())
+                .map_err(|e| (1, format!("clear exec.sock timeout before handoff: {e}")))?;
+            write_ok_frame_raw(CLIENT_FD).map_err(|e| (1, format!("send job ok frame: {e}")))?;
             send_msg_with_fds(client, b"J", &[init_sock.as_raw_fd(), out_r.as_raw_fd()])
                 .map_err(|e| (1, format!("pass job pipe to client: {e}")))?;
             Ok(())
@@ -164,8 +173,9 @@ fn cmd_run(id: u64, job: &Value) -> Result<(), (i32, String)> {
         "wait" | "kill" => {
             send_msg_with_fds(init_sock.as_fd(), &payload, &[])
                 .map_err(|e| (1, format!("send {action}: {e}")))?;
-            write_ok_frame_raw(CLIENT_FD)
-                .map_err(|e| (1, format!("send job ok frame: {e}")))?;
+            clear_socket_timeouts(init_sock.as_raw_fd())
+                .map_err(|e| (1, format!("clear exec.sock timeout before handoff: {e}")))?;
+            write_ok_frame_raw(CLIENT_FD).map_err(|e| (1, format!("send job ok frame: {e}")))?;
             send_msg_with_fds(client, b"W", &[init_sock.as_raw_fd()])
                 .map_err(|e| (1, format!("pass job socket to client: {e}")))?;
             Ok(())
@@ -238,6 +248,34 @@ fn write_ok_frame_raw(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+fn set_socket_timeouts(fd: RawFd, timeout: Duration) -> io::Result<()> {
+    let tv = libc::timeval {
+        tv_sec: i64::try_from(timeout.as_secs()).unwrap_or(i64::MAX),
+        tv_usec: i64::from(timeout.subsec_micros()),
+    };
+    let len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+    for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
+        // SAFETY: `tv` is a valid initialized `libc::timeval` readable for `len` bytes.
+        let rc = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw const tv).cast::<libc::c_void>(),
+                len,
+            )
+        };
+        if rc != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+fn clear_socket_timeouts(fd: RawFd) -> io::Result<()> {
+    set_socket_timeouts(fd, Duration::ZERO)
+}
+
 fn connect_seqpacket(path: &str) -> io::Result<OwnedFd> {
     let cpath = CString::new(path)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in socket path"))?;
@@ -249,6 +287,8 @@ fn connect_seqpacket(path: &str) -> io::Result<OwnedFd> {
     }
     // SAFETY: Valid new socket FD.
     let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+
+    set_socket_timeouts(owned.as_raw_fd(), EXEC_SOCK_TIMEOUT)?;
 
     // SAFETY: Zero-initialized `sockaddr_un` populated within `sun_path` bounds.
     let mut addr: libc::sockaddr_un = unsafe { std::mem::zeroed() };
@@ -270,4 +310,60 @@ fn connect_seqpacket(path: &str) -> io::Result<OwnedFd> {
         return Err(io::Error::last_os_error());
     }
     Ok(owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read_sock_timeout(fd: RawFd, opt: libc::c_int) -> libc::timeval {
+        // SAFETY: Querying `SO_RCVTIMEO`/`SO_SNDTIMEO` into a zeroed `libc::timeval`.
+        let mut tv: libc::timeval = unsafe { std::mem::zeroed() };
+        let mut len = std::mem::size_of::<libc::timeval>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                opt,
+                (&raw mut tv).cast::<libc::c_void>(),
+                &raw mut len,
+            )
+        };
+        assert_eq!(rc, 0);
+        tv
+    }
+
+    #[test]
+    fn exec_sock_timeouts_bound_stalled_peer_and_clear_on_handoff() {
+        let mut sv = [-1i32; 2];
+        // SAFETY: Creating a `SOCK_SEQPACKET` socketpair for testing timeouts.
+        assert_eq!(
+            unsafe {
+                libc::socketpair(
+                    libc::AF_UNIX,
+                    libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC,
+                    0,
+                    sv.as_mut_ptr(),
+                )
+            },
+            0
+        );
+        // SAFETY: Valid socketpair FDs.
+        let (a, _b) = unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+
+        set_socket_timeouts(a.as_raw_fd(), Duration::from_millis(40)).unwrap();
+        let rcv = read_sock_timeout(a.as_raw_fd(), libc::SO_RCVTIMEO);
+        let snd = read_sock_timeout(a.as_raw_fd(), libc::SO_SNDTIMEO);
+        assert!(rcv.tv_sec == 0 && rcv.tv_usec > 0);
+        assert!(snd.tv_sec == 0 && snd.tv_usec > 0);
+
+        let mut buf = [0u8; 16];
+        let err = recv_msg_with_fds(a.as_fd(), &mut buf, 0).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        clear_socket_timeouts(a.as_raw_fd()).unwrap();
+        let cleared = read_sock_timeout(a.as_raw_fd(), libc::SO_RCVTIMEO);
+        assert_eq!(cleared.tv_sec, 0);
+        assert_eq!(cleared.tv_usec, 0);
+    }
 }

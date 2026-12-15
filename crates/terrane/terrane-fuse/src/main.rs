@@ -70,6 +70,28 @@ fn stat_index_file(path: &Path) -> Option<IndexStamp> {
     Some(IndexStamp::from_metadata(&meta))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReloadDecision {
+    /// Loaded index stamp matches the currently mounted generation; skip swap even on `SIGHUP`.
+    SkipUnchanged,
+    /// Loaded index stamp differs from the currently mounted generation; perform `MOVE_MOUNT_BENEATH`.
+    SwapGeneration,
+}
+
+/// Decides whether a loaded structural index with `loaded_stamp` should replace
+/// the currently active generation (`last_stamp`).
+///
+/// Deduplicates identical stamps even when triggered by `SIGHUP`, so a 50 ms
+/// poll firing immediately before `SIGHUP` cannot trigger a redundant second
+/// `MOVE_MOUNT_BENEATH` generation swap.
+fn decide_following_reload(loaded_stamp: IndexStamp, last_stamp: IndexStamp) -> ReloadDecision {
+    if loaded_stamp == last_stamp {
+        ReloadDecision::SkipUnchanged
+    } else {
+        ReloadDecision::SwapGeneration
+    }
+}
+
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliReaderMode {
     Pinned,
@@ -422,33 +444,38 @@ fn run_mounted(
             if sighup || changed {
                 match LoadedIndex::load_file_with_stamp(&cli.index, cli.require_verity) {
                     Ok((next_index, loaded_stamp)) => {
-                        if !sighup && loaded_stamp == last_stamp {
-                            last_failed_probe = None;
-                        } else {
-                            match start_mounted_generation(
-                                next_index, &cache, cli, mode, mountpoint, true,
-                            ) {
-                                Ok(next_gen) => {
-                                    let new_lease_id = next_gen.lease_id;
-                                    let old_gen = std::mem::replace(&mut active, next_gen);
-                                    draining.push(old_gen);
-                                    last_stamp = loaded_stamp;
-                                    last_failed_probe = None;
-                                    tracing::info!(
-                                        index = %cli.index.display(),
-                                        lease_id = new_lease_id,
-                                        draining_generations = draining.len(),
-                                        "replaced following FUSE mount via MOVE_MOUNT_BENEATH"
-                                    );
-                                }
-                                Err(msg) => {
-                                    if sighup || last_failed_probe != Some(loaded_stamp) {
-                                        eprintln!("terrane-fuse: following reload failed: {msg}");
-                                        tracing::warn!(
-                                            error = %msg,
-                                            "following mount replacement failed"
+                        match decide_following_reload(loaded_stamp, last_stamp) {
+                            ReloadDecision::SkipUnchanged => {
+                                last_failed_probe = None;
+                            }
+                            ReloadDecision::SwapGeneration => {
+                                match start_mounted_generation(
+                                    next_index, &cache, cli, mode, mountpoint, true,
+                                ) {
+                                    Ok(next_gen) => {
+                                        let new_lease_id = next_gen.lease_id;
+                                        let old_gen = std::mem::replace(&mut active, next_gen);
+                                        draining.push(old_gen);
+                                        last_stamp = loaded_stamp;
+                                        last_failed_probe = None;
+                                        tracing::info!(
+                                            index = %cli.index.display(),
+                                            lease_id = new_lease_id,
+                                            draining_generations = draining.len(),
+                                            "replaced following FUSE mount via MOVE_MOUNT_BENEATH"
                                         );
-                                        last_failed_probe = Some(loaded_stamp);
+                                    }
+                                    Err(msg) => {
+                                        if sighup || last_failed_probe != Some(loaded_stamp) {
+                                            eprintln!(
+                                                "terrane-fuse: following reload failed: {msg}"
+                                            );
+                                            tracing::warn!(
+                                                error = %msg,
+                                                "following mount replacement failed"
+                                            );
+                                            last_failed_probe = Some(loaded_stamp);
+                                        }
                                     }
                                 }
                             }
@@ -539,5 +566,52 @@ mod tests {
         // `file` must remain valid and owned by us (not closed by validation failure).
         drop(file);
         Ok(())
+    }
+
+    #[test]
+    fn following_reload_deduplicates_identical_stamps_even_on_sighup() {
+        let stamp_v1 = IndexStamp {
+            dev: 1,
+            ino: 100,
+            len: 4096,
+            mtime_secs: 1_700_000_000,
+            mtime_nsec: 123,
+            ctime_secs: 1_700_000_000,
+            ctime_nsec: 123,
+        };
+        let stamp_v2 = IndexStamp {
+            ino: 101,
+            ..stamp_v1
+        };
+        let stamp_v3 = IndexStamp {
+            ino: 102,
+            ..stamp_v1
+        };
+
+        // Initial active generation has stamp_v1.
+        let mut last_stamp = stamp_v1;
+        let mut swaps = 0usize;
+
+        // 1. 50ms poll observes atomic replacement to stamp_v2 -> swaps once.
+        assert_eq!(
+            decide_following_reload(stamp_v2, last_stamp),
+            ReloadDecision::SwapGeneration
+        );
+        last_stamp = stamp_v2;
+        swaps += 1;
+
+        // 2. SIGHUP arrives right after the 50ms poll for the same stamp_v2 ->
+        //    must be deduplicated with no redundant MOVE_MOUNT_BENEATH swap.
+        assert_eq!(
+            decide_following_reload(stamp_v2, last_stamp),
+            ReloadDecision::SkipUnchanged
+        );
+        assert_eq!(swaps, 1);
+
+        // 3. Subsequent atomic replacement to stamp_v3 triggers a swap.
+        assert_eq!(
+            decide_following_reload(stamp_v3, last_stamp),
+            ReloadDecision::SwapGeneration
+        );
     }
 }
