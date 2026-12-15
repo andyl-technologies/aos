@@ -60,8 +60,11 @@ needed. `ScenarioDefForm` is the canonical exchange form used by the CLI.
 ## Artifact injection and production lifecycle
 
 `ProductionVmLifecycleConfig` configures the matched QEMU/plugin processes and
-accepts world and signal artifact stores. Direct integrations use it for inputs
-that ordinary `run`/`verify` do not obtain from `--store`, including normalized
+accepts world and signal artifact stores via `with_world_artifacts` and
+`with_signal_artifacts`. The packaged CLI attaches `--store` to both slots for
+`run`, `verify`, `save`, `resume`, `search`, and `fuzz`; direct Rust
+integrations use these methods when embedding the lifecycle without going
+through the CLI or when supplying an in-memory `DagStore` for normalized
 recordings and spatial/sampler objects.
 
 `build_production_vm_lifecycle_loop_with_launcher` constructs a fresh live

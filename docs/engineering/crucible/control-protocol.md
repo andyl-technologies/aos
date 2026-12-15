@@ -43,7 +43,7 @@ allocating):
 ## Handshake, versioning, and descriptor handover
 
 Two independent versions must match **exactly** (no range negotiation):
-`CONTROL_PROTOCOL_VERSION = 3` (framing/tags) and `ABI_VERSION = 30` (shmem
+`CONTROL_PROTOCOL_VERSION = 3` (framing/tags) and `ABI_VERSION = 31` (shmem
 layout).
 
 ```text

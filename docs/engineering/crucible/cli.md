@@ -16,6 +16,7 @@ status, and completions. The user-facing command and flag reference is
 | Path | Owns |
 |------|------|
 | `crates/crucible/crucible-cli/src/main.rs` | Clap definitions (`Cli`, `Commands`, per-command `Args`), `CliThinWrapperPlan`, `plan_cli_invocation` |
+| `.../cli_args/formal_oracle.rs` | `FormalOracleArgs`: formal-oracle sidecar attachment, trace profile, and channel overrides |
 | `.../cli/dispatch.rs` | Process entry, parse-error exit codes, the dispatch pipeline |
 | `.../null_operation_recorder.rs` | `execute_cli_dispatch_plan` and the null recorder |
 | `.../cli/backend.rs` | `BackendSelectionPlan`, QEMU/plugin discovery and validation, local runners |
@@ -303,12 +304,17 @@ API daemon:
 3. It binds the listener and prints
    `crucible: serving API daemon at <scheme>://<address> mode=<read-only|read-write>`
    unless `-q`.
-4. Without `--production-qemu`, it serves a `LifecycleControlPlane` named
-   `crucible-cli-daemon` whose sessions run `QuiescentLifecycleLoop`. With
-   `--production-qemu`, it resolves the hermetic QEMU backend and serves
-   `crucible-cli-qemu-daemon`, whose generic session factory refuses direct
-   creation (nodes are created only through guarded campaign attempts) and which
-   accepts authenticated campaign resumes. Both validate resume replay closures,
+4. Production builds serve `crucible-cli-daemon` backed by
+   `build_daemon_production_qemu_session` (`.../cli/verify_serve/daemon_sessions.rs`),
+   which resolves the hermetic QEMU backend (eagerly when `--production-qemu`,
+   `--campaign-packaged-executor`, `--qemu-rendezvous-ticks`, or
+   `--qemu-quantum-budget` is set, and lazily otherwise). Direct session creation
+   succeeds when an inline `ScenarioDefForm` is supplied — allocating an
+   isolated per-session `run_state_root` reclaimed on destroy and launching via
+   `crucible_daemon::build_guarded_interactive_qemu_session` — and fails closed
+   only when no inline scenario form is provided. The daemon also accepts
+   authenticated campaign resumes. Test-double builds without production QEMU
+   serve `QuiescentLifecycleLoop`. All modes validate resume replay closures,
    apply `--max-sessions` with `with_max_sessions`, and select
    `LifecycleServerMode::read_only()` for `--read-only`.
 5. It races the server against the shutdown signal. On a signal it triggers
@@ -319,6 +325,29 @@ Serve-time bind and runtime errors are `CliError::Serve` (exit 3). The server's
 multi-client, session-cap, read-only, and shutdown semantics are described in
 [control-api.md](control-api.md#serving); campaign service attachments are
 covered with campaigns.
+
+## Formal-oracle flags
+
+`FormalOracleArgs` (`.../cli_args/formal_oracle.rs`) is flattened into `run`,
+`debug`, `replay`, `campaign replay`, and `campaign debug`. It resolves trace
+channels fail-closed before any VM or session launches and spawns local
+`crucible.formal-oracle.v1` sidecars (combining `--formal-model` or
+`--workload-oracle` with a remote `--daemon` target is rejected as a usage
+error):
+
+| Flag | Values / syntax | Role |
+| --- | --- | --- |
+| `--formal-model` | `<MODEL>` (repeatable) | Attach a built-in Lean formal model served by `crucible-model serve <MODEL>` (`CRUCIBLE_MODEL` overrides the binary path) |
+| `--workload-oracle` | `<PATH>` (repeatable) | Attach an external workload formal oracle executable |
+| `--trace-profile` | `auto` (default), `off`, `lifecycle`, `workload-net`, `workload-storage`, `workload-full`, `engine-verify`, `full-debug` | Baseline formal trace channel mask (`auto` computes the minimal mask required by attached oracles) |
+| `--trace-enable` | `CHAN[:CAP]` (repeatable) | Enable one formal trace channel with an optional byte cap on payload-bearing channels |
+| `--trace-disable` | `CHAN` (repeatable) | Disable one formal trace channel |
+| `--oracle-mode` | `observe` (default), `break`, `fail-closed` | Reaction when a formal oracle reports a violation |
+| `--oracle-encoding` | `ndjson` (default), `binary-v1` | Wire framing negotiated with formal oracle processes |
+| `--abstract-dedup` | `soft` (default), `hard` | Semantic abstract-state deduplication mode for guided exploration |
+
+See [formal-model.md](formal-model.md) for the `crucible.formal-oracle.v1`
+protocol and built-in Lean models.
 
 ## Help text and completions
 

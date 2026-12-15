@@ -133,7 +133,7 @@ concern and depends only on its own layer or lower ones.
 
 | Layer | Crates | Owns |
 | --- | --- | --- |
-| L0 deterministic core | `crucible-determinism` | Seeded decision streams (`DecisionRng`, `DecisionStream`, splitmix64), stable hashing, the isolated single-VM driver in `contract_a` |
+| L0 deterministic core | `crucible-determinism` | Seeded decision streams (`DecisionRng`, `DecisionStream`, `keyed-blake3-v2`), stable hashing, the isolated single-VM driver in `contract_a` |
 | L1 co-simulation transport | `crucible-qemu-shmem`, `crucible-qemu-protocol`, `crucible-device` | Shared-memory ABI, host/plugin protocol, deterministic block, 9p, and network-link sub-node models |
 | L2 QEMU integration | `crucible-qemu-host`, `crucible-qemu-plugin` (in-VM), `crucible-guest` (in-VM), `crucible-qemu-debug-gateway` | Launch validation and QEMU supervision, the in-QEMU plugin, the optional guest emitter, the debugger gateway |
 | L3 engine | `crucible-engine`, `crucible-store`, `crucible-campaign` | Execution model, scheduler, triggers and assertions, temporal graph, content-addressed storage, campaign vocabulary |

@@ -8,11 +8,15 @@ The current CLI exposes both concepts, but its interactive and debugger syntax
 is still lower-level than the target design. Treat this page as an exact surface
 reference, not as a promise of a full debugger UI.
 
-What works today: every executed debugger operation needs a live session on a
-daemon started with `serve --production-qemu`. Start with
-[Remote GDB attachment](#remote-gdb-attachment) and address the session with
-`debug --session <id:epoch:seed>`. A local artifact or savepoint target is
-accepted by the parser but exits `4` without executing an operation; see
+What works today: `crucible debug` supports both local and remote debugging.
+Passing a reproduction artifact or savepoint handle path
+(`crucible debug <ARTIFACT|SAVEPOINT> ...`) runs locally without `--daemon` by
+launching an ephemeral in-process `LifecycleControlPlane` and
+`crucible-qemu-debug-gateway` listener on `127.0.0.1:0`, replaying to the
+target boundary, running the requested debug verb, and tearing the session down
+on exit or `SIGINT`/`SIGTERM`. Only `debug --session <id:epoch:seed>` requires
+a running daemon started with `serve --production-qemu` and `--daemon`; see
+[Remote GDB attachment](#remote-gdb-attachment) and
 [Current limitations](#current-limitations).
 
 The recommended workflow treats the packaged CLI as the source of truth,
@@ -127,10 +131,15 @@ the owner's fixed choice bound.
 
 ## Debug command
 
-`debug` accepts either an artifact/savepoint target or a running session.
-Only the running-session form executes today:
+`debug` accepts either a local reproduction-artifact/savepoint path or a
+running daemon session:
 
 ```sh
+# Local artifact or savepoint target (spawns an ephemeral loopback control plane on 127.0.0.1:0):
+./result/bin/crucible \
+  debug .crucible/repro-failed-<digest>.crucible --node node-a attach-gdb
+
+# Running daemon session target (requires --daemon):
 ./result/bin/crucible [daemon TLS flags] \
   debug --session <id:epoch:seed> --node node-a attach-gdb
 ```
@@ -152,7 +161,17 @@ The command also exposes:
 --read-only
 --allow-mutate
 --checkpoint-stride <n>
+--formal-model <model>
+--workload-oracle <path>
+--oracle-mode <observe|break|fail-closed>
 ```
+
+Local `debug` supports attaching built-in Lean models (`--formal-model`,
+repeatable) and external workload oracles (`--workload-oracle`, repeatable)
+with `--oracle-mode break` for break-on-violation time-travel debugging,
+pausing immediately at the violating quantum boundary so you can inspect or
+rewind from that exact state. Formal-oracle attachment is local-only and is
+rejected when targeting a remote `--daemon`.
 
 Debugger verbs are subcommands:
 
@@ -346,22 +365,23 @@ scheduler quantum; raw QEMU single-instruction stepping remains disabled.
 
 ## Current limitations
 
-- Local artifact, savepoint, and daemonless-session debug execution is not yet
-  implemented. It exits `4` and states that no operation executed instead of
-  returning a successful plan-only result.
-- Executed debugger operations require an attached live production-daemon
-  session. Artifact analysis remains available through `replay`, `verify`, and
-  explicit savepoints.
+- `debug --session <id:epoch:seed>` requires `--daemon`; invoking `--session`
+  locally without a daemon endpoint exits `4` without executing an operation.
+  Local debugging without `--daemon` targets a reproduction artifact or
+  savepoint handle path (`crucible debug <ARTIFACT|SAVEPOINT>`) and tears down
+  its ephemeral loopback session when the command exits.
+- Formal-oracle flags (`--formal-model`, `--workload-oracle`, `--oracle-mode`)
+  are local-only and are rejected when combined with `--daemon`.
+- `--at-failure` requires a reproduction artifact with an embedded live-QEMU
+  replay contract; it is rejected for savepoint handles.
 - `fork-debug` creates a non-canonical branch. Do not use its output as a normal
   replay-oracle artifact.
-- Artifact-targeted `attach-gdb` is unavailable locally; use a live daemon
-  session for the persistent GDB relay.
-- Packaged GDB can inspect registers and threads through a live x86_64 daemon
-  relay. QEMU currently rejects GDB's optional trace-status and detach packets;
+- Packaged GDB can inspect registers and threads through both local and daemon
+  relays. QEMU currently rejects GDB's optional trace-status and detach packets;
   GDB reports those packet errors even though inspection succeeds. After GDB
-  disconnects, the gateway reconnects and revalidates the private QEMU RSP
-  endpoint, so a new `attach-gdb` invocation can inspect the same paused runtime
-  without an intervening `goto`.
+  disconnects on a persistent daemon session, the gateway reconnects and
+  revalidates the private QEMU RSP endpoint, so a new `attach-gdb` invocation
+  can inspect the same paused runtime without an intervening `goto`.
 - The shipped fixtures activate the debug guest agent only after `fork-debug`
   commits the non-canonical branch. The packaged manual matrix requires feature
   negotiation and successful `exec`, PTY, resize, and SSH bridging on both
@@ -382,9 +402,6 @@ scheduler quantum; raw QEMU single-instruction stepping remains disabled.
 - Guest transcripts are operator-owned files. Runtime reposition closes the
   recorded channel; reopen a new channel and choose a new transcript path after
   repositioning.
-
-Until these seams converge, use `verify --bisect`, `replay --check`, and explicit
-savepoints as the primary failure-analysis tools.
 
 ## Failure investigation workflow
 

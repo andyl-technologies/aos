@@ -120,9 +120,9 @@ stream attach; live streams run lock-free).
 | Limit | Value |
 | --- | --- |
 | Concurrent TLS connections / handshake / body read | 256 / 10 s / 15 s |
-| Small RPC / `create-session` / `send` body | 64 KiB / 64 MiB / 16 MiB |
-| `resume-session` body | 512 MiB + 2x closure & observation caps |
-| Aggregate in-flight request bodies | 1 GiB semaphore |
+| Small RPC / `create-session` / `send` body | 64 KiB / 16 MiB / 16 MiB |
+| `resume-session` inline body (`RESUME_SESSION_RPC_INLINE_MAX_BYTES`) | 24 MiB (8 MiB model envelope + 2x hex expansion for 4 MiB replay closure and 4 MiB observation source; larger payloads use 256 KiB chunked transfer or durable artifact references up to 128 MiB, see [host-paged-ram.md](host-paged-ram.md)) |
+| Aggregate in-flight request bodies (`RPC_BODY_IN_FLIGHT_MAX_BYTES`) | 64 MiB semaphore |
 
 Verified by `checks.crucible.phase5.api*`, `crucible-control-api/tests/gate_abi_conformance.rs`,
 and `crucible-control-server`/`crucible-daemon` `gate_control_responsive`.

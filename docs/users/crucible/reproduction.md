@@ -99,9 +99,9 @@ build-identity match. Current production artifacts use the v4 schema, and all
 non-v4 artifacts are rejected. A v4 QEMU
 artifact contains the compact scenario, typed schedule, pure model proof, live
 replay recipe, canonical QEMU event bytes, and typed execution-fingerprint
-evidence. Run, verify, and fuzz artifacts retain the full sample stream. Search
-artifacts retain a declared terminal snapshot containing exactly one
-sample for every VM node:
+evidence. Batch run, verify, and fuzz artifacts retain the full sample stream.
+Search, branch, and interactive session artifacts retain a declared terminal
+snapshot containing exactly one sample for every VM node:
 
 ```sh
 ./result/bin/crucible replay .crucible/repro-failed-<digest>.crucible
@@ -110,16 +110,21 @@ sample for every VM node:
 Replay first executes the required pure `reduce(ScenarioDef, Schedule)`
 preflight. It then launches fresh guest VMs through the packaged QEMU/plugin
 backend, reapplies recorded branch, fault, and network inputs, executes the
-recorded non-interactive startup and initial controls, and
-requires the terminal tuple, event stream, and fingerprint stream to match the
-producer byte-for-byte. There is no production model-only success path.
-Virtual-time- and quantum-bounded runs advance through exact paused quantum
-boundaries, so frontend polling latency cannot change the recorded terminal
-quantum between production and replay.
+recorded startup/control sequence, and requires the terminal tuple, event
+stream, and fingerprint stream to match the producer byte-for-byte. There is no
+production model-only success path. Virtual-time- and quantum-bounded runs
+advance through exact paused quantum boundaries, so frontend polling latency
+cannot change the recorded terminal quantum between production and replay.
 
-Interactive failure-artifact capture is not supported yet. Crucible rejects it
-instead of recording command names without the exact decision/frontier timing
-needed to replay them.
+Interactive artifact capture and replay are supported for fresh, session-owned
+interactive runs that end with an authoritative operator-stopped final snapshot
+(using `stop` so terminal fingerprints are sampled at a paused boundary before
+node retirement). Those artifacts record the actor's deterministic
+`reproduction_commands` control log alongside the genesis initial configuration,
+final snapshot, and terminal all-node fingerprints, and replay them through a
+fresh guarded interactive QEMU session (`prepare_interactive_replay`). Replay
+rejects interactive artifacts that carry a campaign replay closure, a branch
+recipe, a non-genesis initial schedule, or a non-`stopped` terminal outcome.
 
 Compare the artifact's canonical log with a retained log file:
 
