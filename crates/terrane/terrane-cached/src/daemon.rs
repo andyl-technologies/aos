@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{Seek as _, SeekFrom, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -211,6 +211,12 @@ struct DaemonState {
     next_reservation: u64,
     leases: Vec<Lease<Digest>>,
     lease_owners: BTreeMap<u64, u32>,
+    /// Secondary refcount index of active leases referencing each digest for
+    /// `O(log K)` eviction pinning checks.
+    lease_pin_counts: BTreeMap<Digest, usize>,
+    /// Per-digest map of `lease_id -> expiry` supporting exact `now < expiry`
+    /// pin checks without scanning all leases.
+    lease_key_expiries: BTreeMap<Digest, BTreeMap<u64, u64>>,
     next_lease: u64,
     queues: Queues<Digest>,
     sealed_meta: BTreeMap<Digest, SealedInfo>,
@@ -239,6 +245,8 @@ impl DaemonState {
             next_reservation: 1,
             leases: Vec::new(),
             lease_owners: BTreeMap::new(),
+            lease_pin_counts: BTreeMap::new(),
+            lease_key_expiries: BTreeMap::new(),
             next_lease: 1,
             queues: Queues::empty(limit_bytes),
             sealed_meta: BTreeMap::new(),
@@ -272,10 +280,56 @@ impl DaemonState {
         self.ledger.total().saturating_add(self.draining_bytes())
     }
 
+    fn index_lease(&mut self, lease: &Lease<Digest>) {
+        let mut seen = BTreeSet::new();
+        for key in &lease.keys {
+            if !seen.insert(*key) {
+                continue;
+            }
+            *self.lease_pin_counts.entry(*key).or_insert(0) += 1;
+            self.lease_key_expiries
+                .entry(*key)
+                .or_default()
+                .insert(lease.id, lease.expiry);
+        }
+    }
+
+    fn unindex_lease(&mut self, lease: &Lease<Digest>) {
+        let mut seen = BTreeSet::new();
+        for key in &lease.keys {
+            if !seen.insert(*key) {
+                continue;
+            }
+            if let Some(count) = self.lease_pin_counts.get_mut(key) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    self.lease_pin_counts.remove(key);
+                }
+            }
+            if let Some(map) = self.lease_key_expiries.get_mut(key) {
+                map.remove(&lease.id);
+                if map.is_empty() {
+                    self.lease_key_expiries.remove(key);
+                }
+            }
+        }
+    }
+
+    fn update_lease_expiry(&mut self, lease_id: u64, keys: &[Digest], expiry: u64) {
+        for key in keys {
+            if let Some(map) = self.lease_key_expiries.get_mut(key) {
+                map.insert(lease_id, expiry);
+            }
+        }
+    }
+
     fn is_lease_pinned(&self, now: u64, key: &Digest) -> bool {
-        self.leases
-            .iter()
-            .any(|l| l.pins(now) && l.keys.contains(key))
+        if self.lease_pin_counts.get(key).copied().unwrap_or(0) == 0 {
+            return false;
+        }
+        self.lease_key_expiries
+            .get(key)
+            .is_some_and(|expiries| expiries.values().any(|&exp| now < exp))
     }
 
     fn lease_authorized_for_uid(&self, lease_id: u64, peer_uid: Option<u32>) -> bool {
@@ -300,9 +354,19 @@ impl DaemonState {
     }
 
     fn prune_expired_leases(&mut self, now: u64) {
-        self.leases.retain(|l| l.pins(now));
-        let active_ids: BTreeSet<u64> = self.leases.iter().map(|l| l.id).collect();
-        self.lease_owners.retain(|id, _| active_ids.contains(id));
+        let mut expired = Vec::new();
+        self.leases.retain(|l| {
+            if l.pins(now) {
+                true
+            } else {
+                expired.push(l.clone());
+                false
+            }
+        });
+        for lease in &expired {
+            self.unindex_lease(lease);
+            self.lease_owners.remove(&lease.id);
+        }
     }
 
     fn leases_with_owners_snapshot(&self) -> Vec<(Lease<Digest>, Option<u32>)> {
@@ -455,6 +519,7 @@ impl HostCacheDaemon {
             if let Some(uid) = owner_uid {
                 st.lease_owners.insert(lease.id, uid);
             }
+            st.index_lease(&lease);
             st.leases.push(lease);
         }
         st.next_lease = next_lease;
@@ -608,15 +673,14 @@ impl HostCacheDaemon {
             }
             let id = st.next_lease;
             st.next_lease = id.saturating_add(1);
-            st.leases.insert(
-                0,
-                Lease {
-                    id,
-                    keys,
-                    expiry,
-                    released: false,
-                },
-            );
+            let new_lease = Lease {
+                id,
+                keys,
+                expiry,
+                released: false,
+            };
+            st.index_lease(&new_lease);
+            st.leases.insert(0, new_lease);
             if let Some(uid) = owner_uid {
                 st.lease_owners.insert(id, uid);
             }
@@ -625,13 +689,24 @@ impl HostCacheDaemon {
 
         if let Err(err) = self.persist_leases(snapshot).await {
             if let Ok(mut st) = self.lock_state() {
-                st.leases.retain(|l| l.id != lease_id);
+                let mut rolled_back = Vec::new();
+                st.leases.retain(|l| {
+                    if l.id == lease_id {
+                        rolled_back.push(l.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                for lease in &rolled_back {
+                    st.unindex_lease(lease);
+                }
                 st.lease_owners.remove(&lease_id);
             }
             return Err(err);
         }
         if access_advanced {
-            self.flush_access_log();
+            self.flush_access_log_async().await;
         }
         Ok((lease_id, expiry))
     }
@@ -675,29 +750,35 @@ impl HostCacheDaemon {
                 return Err(CacheDaemonError::LeaseRequired);
             }
 
-            let mut prev: Option<(bool, u64)> = None;
+            let mut prev: Option<(bool, u64, Vec<Digest>)> = None;
             for lease in &mut st.leases {
                 if lease.id == lease_id && lease.live(now) {
-                    prev = Some((lease.released, lease.expiry));
+                    prev = Some((lease.released, lease.expiry, lease.keys.clone()));
                     lease.released = true;
                     lease.expiry = grace_expiry;
                 }
             }
-            let Some(prev_state) = prev else {
+            let Some((prev_rel, prev_exp, updated_keys)) = prev else {
                 return Err(CacheDaemonError::NotFound {
                     detail: format!("live lease {lease_id}"),
                 });
             };
-            (prev_state, st.leases_with_owners_snapshot())
+            st.update_lease_expiry(lease_id, &updated_keys, grace_expiry);
+            ((prev_rel, prev_exp), st.leases_with_owners_snapshot())
         };
 
         if let Err(err) = self.persist_leases(snapshot).await {
             if let Ok(mut st) = self.lock_state() {
+                let mut reverted_keys = Vec::new();
                 for lease in &mut st.leases {
                     if lease.id == lease_id {
                         lease.released = prev_state.0;
                         lease.expiry = prev_state.1;
+                        reverted_keys = lease.keys.clone();
                     }
+                }
+                if !reverted_keys.is_empty() {
+                    st.update_lease_expiry(lease_id, &reverted_keys, prev_state.1);
                 }
             }
             return Err(err);
@@ -820,7 +901,7 @@ impl HostCacheDaemon {
             (hid, advanced)
         };
         if access_advanced {
-            self.flush_access_log();
+            self.flush_access_log_async().await;
         }
 
         Ok((handle_id, fd))
@@ -835,10 +916,7 @@ impl HostCacheDaemon {
             .unwrap_or_default()
     }
 
-    /// Atomically persists the debounced LRU access telemetry map to
-    /// `<root>/state/access-log.txt` (`<hex-digest> <epoch-bucket-secs>`).
-    pub fn flush_access_log(&self) {
-        let snapshot = self.access_snapshot();
+    fn write_access_log_snapshot(state_dir: &Path, snapshot: &BTreeMap<Digest, u64>) {
         if snapshot.is_empty() {
             return;
         }
@@ -849,12 +927,33 @@ impl HostCacheDaemon {
             buf.push_str(&ts.to_string());
             buf.push('\n');
         }
-        let state_dir = self.config.root.join("state");
         let tmp = state_dir.join(".access-log.txt.tmp");
         let dst = state_dir.join("access-log.txt");
         if std::fs::write(&tmp, buf.as_bytes()).is_ok() {
             let _ = std::fs::rename(&tmp, &dst);
         }
+    }
+
+    /// Atomically persists the debounced LRU access telemetry map to
+    /// `<root>/state/access-log.txt` (`<hex-digest> <epoch-bucket-secs>`).
+    pub fn flush_access_log(&self) {
+        let snapshot = self.access_snapshot();
+        let state_dir = self.config.root.join("state");
+        Self::write_access_log_snapshot(&state_dir, &snapshot);
+    }
+
+    /// Offloads [`Self::flush_access_log`] file I/O off Tokio worker threads
+    /// via [`tokio::task::spawn_blocking`].
+    async fn flush_access_log_async(&self) {
+        let snapshot = self.access_snapshot();
+        if snapshot.is_empty() {
+            return;
+        }
+        let state_dir = self.config.root.join("state");
+        let _ = tokio::task::spawn_blocking(move || {
+            Self::write_access_log_snapshot(&state_dir, &snapshot);
+        })
+        .await;
     }
 
     async fn open_sealed_fd_blocking(
@@ -1021,7 +1120,7 @@ impl HostCacheDaemon {
             st.record_access(ref_digest, now)
         };
         if access_advanced {
-            self.flush_access_log();
+            self.flush_access_log_async().await;
         }
 
         match content_ref {

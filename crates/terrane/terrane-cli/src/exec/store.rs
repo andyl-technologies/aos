@@ -31,7 +31,7 @@ use terrane_catalog::wal::{
     EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, attribute_segment,
     merkle_root, segment_hash, segment_preimage,
 };
-use terrane_core::base::{Digest, Kind};
+use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::history::{Commit, History};
 use terrane_core::ident::{format_digest, object_id};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
@@ -41,15 +41,18 @@ use terrane_format::commit::{
 };
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
+use terrane_format::manifest::{decode_manifest, read_file};
+use terrane_format::node::{StoredEntry, StoredNode, decode_node};
 use terrane_format::records::StoreRecord;
 use terrane_format::tree_id::{root_id, written_nodes};
 use terrane_format::tree_load::tree_load;
 use terrane_format::wal_keys::WalKey;
 use terrane_jobs::pack_cache::GatewayPackCache;
 use terrane_jobs::runner::JobCredentials;
+use terrane_pack::verify::decode_and_verify_body;
 use terrane_pack::{
-    HardenedZstdCodec, PackBody, PackCodec, PackScanner, ZstdCodec, close_pack, encode_index,
-    index_of, max_decompressed,
+    FRAME_HEADER_SIZE, HardenedZstdCodec, IndexRow, PackBody, PackCodec, PackScanner, ZstdCodec,
+    close_pack, decode_index, encode_index, extract_frame, index_of, max_decompressed,
 };
 use terrane_store::backend::ObjectStore;
 use terrane_store::clock::{Clock, NonceSource, OsNonceSource, SystemClock};
@@ -463,15 +466,20 @@ impl StoreHandle {
                     return Ok(chosen.into_iter().map(|v| v.content_id).collect());
                 }
 
-                let owned_objects;
-                let obj_map = match objects {
-                    Some(map) => map,
+                let ancestors = match objects {
+                    Some(map) => build_commit_ancestors(map),
                     None => {
-                        owned_objects = self.load_all_objects(domain).await?;
-                        &owned_objects
+                        let seeds: Vec<Digest> = named
+                            .iter()
+                            .filter_map(|b| match b.op {
+                                RefOp::Advance { commit_id, .. } => Some(commit_id),
+                                RefOp::Delete { .. } => None,
+                            })
+                            .collect();
+                        let mut loader = self.open_loader(domain).await?;
+                        loader.load_commit_ancestors(&seeds).await?
                     }
                 };
-                let ancestors = build_commit_ancestors(obj_map);
                 let ancestors_of = |cid: &Digest| -> Vec<Digest> {
                     ancestors.get(cid).cloned().unwrap_or_default()
                 };
@@ -550,15 +558,20 @@ impl StoreHandle {
                         .collect());
                 }
 
-                let owned_objects;
-                let obj_map = match objects {
-                    Some(map) => map,
+                let ancestors = match objects {
+                    Some(map) => build_commit_ancestors(map),
                     None => {
-                        owned_objects = self.load_all_objects(domain).await?;
-                        &owned_objects
+                        let seeds: Vec<Digest> = named
+                            .iter()
+                            .filter_map(|b| match b.op {
+                                RefOp::Advance { commit_id, .. } => Some(commit_id),
+                                RefOp::Delete { .. } => None,
+                            })
+                            .collect();
+                        let mut loader = self.open_loader(domain).await?;
+                        loader.load_commit_ancestors(&seeds).await?
                     }
                 };
-                let ancestors = build_commit_ancestors(obj_map);
                 let ancestors_of = |cid: &Digest| -> Vec<Digest> {
                     ancestors.get(cid).cloned().unwrap_or_default()
                 };
@@ -573,6 +586,146 @@ impl StoreHandle {
                 }
                 Ok(out)
             }
+        }
+    }
+
+    /// Resolves the primary active commit digest of `name` using a demand-driven
+    /// [`ObjectLoader`] so only candidate commits and their ancestors are fetched.
+    pub(super) async fn resolve_ref_with_loader(
+        &self,
+        domain: &Domain,
+        name: &RefName,
+        loader: &mut ObjectLoader,
+        selector: Option<&Selector>,
+    ) -> Result<Option<Digest>, CliError> {
+        let heads = self
+            .resolve_ref_heads_with_loader(domain, name, loader, selector)
+            .await?;
+        Ok(heads.into_iter().next())
+    }
+
+    pub(super) async fn resolve_ref_heads_with_loader(
+        &self,
+        domain: &Domain,
+        name: &RefName,
+        loader: &mut ObjectLoader,
+        selector: Option<&Selector>,
+    ) -> Result<Vec<Digest>, CliError> {
+        match loader {
+            ObjectLoader::Eager(map) => {
+                self.resolve_ref_heads(domain, name, Some(map), selector)
+                    .await
+            }
+            ObjectLoader::Direct(_) => match self {
+                Self::Direct(store) => {
+                    let (records, recalls) = load_direct_merged_records(store, domain).await?;
+                    let key_bytes = name.render().into_bytes();
+                    let matching: Vec<&Record> = records
+                        .iter()
+                        .filter(|r| r.rkey.ns == REFS_NAMESPACE && r.rkey.key == key_bytes)
+                        .collect();
+                    if matching.is_empty() {
+                        return Ok(Vec::new());
+                    }
+
+                    let default_sel = default_permissive_selector();
+                    let eff_sel = selector.unwrap_or(&default_sel);
+                    let ordered_tiers = sort_tiers_desc(&eff_sel.tiers);
+
+                    let all_variants = variants_from_records(&matching);
+                    let mut named = Vec::with_capacity(all_variants.len());
+                    for variant in &all_variants {
+                        if let Ok(op) = decode_ref_op(&variant.metadata) {
+                            named.push(RefBinding {
+                                name: name.clone(),
+                                op,
+                                variant: variant.clone(),
+                            });
+                        }
+                    }
+                    if named.is_empty() {
+                        return Ok(Vec::new());
+                    }
+
+                    if name.space() == RefSpace::Tags {
+                        let chosen = select_tiered(
+                            |tier| {
+                                let tier_all: Vec<Variant> = named
+                                    .iter()
+                                    .filter(|b| {
+                                        matches!(b.op, RefOp::Advance { .. })
+                                            && b.variant.kind == EntryKind::Live
+                                            && b.variant
+                                                .satisfies_tier(&eff_sel.required_local, tier)
+                                    })
+                                    .map(|b| b.variant.clone())
+                                    .collect();
+                                let tier_admitted: Vec<Variant> = tier_all
+                                    .iter()
+                                    .filter(|v| !is_recalled(&recalls, v))
+                                    .cloned()
+                                    .collect();
+                                match pick_earliest_variant(&tier_admitted) {
+                                    Some(win) => TierOutcome::Selected(win),
+                                    None if tier_all.is_empty() => TierOutcome::Missed,
+                                    None => TierOutcome::Recalled,
+                                }
+                            },
+                            &ordered_tiers,
+                        );
+                        return Ok(chosen.into_iter().map(|v| v.content_id).collect());
+                    }
+
+                    let seeds: Vec<Digest> = named
+                        .iter()
+                        .filter_map(|b| match b.op {
+                            RefOp::Advance { commit_id, .. } => Some(commit_id),
+                            RefOp::Delete { .. } => None,
+                        })
+                        .collect();
+                    let ancestors = loader.load_commit_ancestors(&seeds).await?;
+                    let ancestors_of = |cid: &Digest| -> Vec<Digest> {
+                        ancestors.get(cid).cloned().unwrap_or_default()
+                    };
+
+                    let primary = resolve_branch_from_tiers(
+                        &eff_sel.required_local,
+                        &recalls,
+                        &ancestors_of,
+                        &all_variants,
+                        &named,
+                        &ordered_tiers,
+                    );
+                    let Some(win) = primary else {
+                        return Ok(Vec::new());
+                    };
+                    let heads = active_heads(&ancestors_of, &recalls, &named);
+                    let mut out = vec![win.content_id];
+                    for b in heads {
+                        if let RefOp::Advance { commit_id, .. } = b.op
+                            && !out.contains(&commit_id)
+                        {
+                            out.push(commit_id);
+                        }
+                    }
+                    Ok(out)
+                }
+                Self::Gateway { .. } => self.resolve_ref_heads(domain, name, None, selector).await,
+            },
+        }
+    }
+
+    /// Opens an on-demand [`ObjectLoader`] for `domain`.
+    ///
+    /// For direct object stores (`file://`, `s3://`, `gs://`), only pack `.idx`
+    /// files are read up front and object frames are fetched on demand via
+    /// [`ObjectStore::get_range`] into a bounded LRU cache.
+    pub(super) async fn open_loader(&self, domain: &Domain) -> Result<ObjectLoader, CliError> {
+        match self {
+            Self::Direct(store) => Ok(ObjectLoader::Direct(
+                DirectObjectLoader::open(Arc::clone(store), domain).await?,
+            )),
+            Self::Gateway { .. } => Ok(ObjectLoader::Eager(self.load_all_objects(domain).await?)),
         }
     }
 
@@ -599,7 +752,9 @@ impl StoreHandle {
         match self {
             Self::Direct(store) => {
                 let (records, _) = load_direct_merged_records(store, domain).await?;
-                let objects = self.load_all_objects(domain).await?;
+                let mut loader = ObjectLoader::Direct(
+                    DirectObjectLoader::open(Arc::clone(store), domain).await?,
+                );
                 let mut seen_names = BTreeSet::new();
                 let mut out = Vec::new();
                 for rec in &records {
@@ -616,7 +771,7 @@ impl StoreHandle {
                         continue;
                     };
                     if let Some(cid) = self
-                        .resolve_ref(domain, &name, Some(&objects), selector)
+                        .resolve_ref_with_loader(domain, &name, &mut loader, selector)
                         .await?
                     {
                         out.push((name, cid));
@@ -1578,6 +1733,670 @@ fn unpack_into(
     Ok(())
 }
 
+/// Default bounded memory cap for [`DirectObjectLoader`]'s verified object LRU
+/// cache (64 MiB).
+pub const DEFAULT_LOADER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Demand-driven, range-backed TRNPACK object loader over an [`ObjectStore`].
+///
+/// Reads only the small `.idx` files for committed main and WAL delta packs
+/// under a disclosure domain (plus `Domain::Public` when the requested domain
+/// is non-public), then fetches, decompresses, and cryptographically verifies
+/// ONLY the exact frame byte range `[offset, offset + 44 + stored_len)` for
+/// each visited object via [`ObjectStore::get_range`].
+///
+/// Verified objects are retained in a deterministic bounded-memory LRU cache
+/// (default [`DEFAULT_LOADER_CACHE_BYTES`]) so read-only CLI commands never
+/// download or buffer unrelated packs.
+pub struct DirectObjectLoader {
+    store: Arc<dyn ObjectStore>,
+    locations: BTreeMap<Digest, (String, IndexRow)>,
+    codec: HardenedZstdCodec,
+    max_cache_bytes: usize,
+    cached_bytes: usize,
+    tick: u64,
+    cache: BTreeMap<Digest, ((Kind, Vec<u8>), u64)>,
+    lru_order: BTreeMap<u64, Digest>,
+}
+
+impl DirectObjectLoader {
+    /// Indexes committed `.idx` files for `domain` (plus `Domain::Public` when
+    /// `domain != Domain::Public`) with the default 64 MiB LRU cache cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if listing or reading pack index files fails.
+    pub async fn open(store: Arc<dyn ObjectStore>, domain: &Domain) -> Result<Self, CliError> {
+        Self::open_with_cache_bytes(store, domain, DEFAULT_LOADER_CACHE_BYTES).await
+    }
+
+    /// Indexes committed `.idx` files for `domain` with an explicit bounded LRU
+    /// cache byte cap.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if listing or reading pack index files fails.
+    pub async fn open_with_cache_bytes(
+        store: Arc<dyn ObjectStore>,
+        domain: &Domain,
+        max_cache_bytes: usize,
+    ) -> Result<Self, CliError> {
+        let mut locations = BTreeMap::new();
+        Self::index_domain_packs(store.as_ref(), domain, &mut locations).await?;
+        if *domain != Domain::Public {
+            Self::index_domain_packs(store.as_ref(), &Domain::Public, &mut locations).await?;
+        }
+        Ok(Self {
+            store,
+            locations,
+            codec: HardenedZstdCodec::default(),
+            max_cache_bytes,
+            cached_bytes: 0,
+            tick: 0,
+            cache: BTreeMap::new(),
+            lru_order: BTreeMap::new(),
+        })
+    }
+
+    async fn index_domain_packs(
+        store: &dyn ObjectStore,
+        domain: &Domain,
+        locations: &mut BTreeMap<Digest, (String, IndexRow)>,
+    ) -> Result<(), CliError> {
+        let dom_str = domain
+            .render()
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+
+        // 1. Committed main packs (`<domain>/packs/`).
+        let pack_prefix = format!("{dom_str}/packs/");
+        let entries = store
+            .list_prefix(&pack_prefix)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+        let mut main_packs: BTreeMap<(Digest, [u8; 16]), String> = BTreeMap::new();
+        let mut main_indices: Vec<((Digest, [u8; 16]), String)> = Vec::new();
+        for entry in entries {
+            match StoreKey::parse(&entry.key) {
+                Ok(StoreKey::Pack { id, nonce, .. }) => {
+                    main_packs.insert((id, nonce), entry.key);
+                }
+                Ok(StoreKey::Index { id, nonce, .. }) => {
+                    main_indices.push(((id, nonce), entry.key));
+                }
+                _ => {}
+            }
+        }
+        for (pair, idx_key) in main_indices {
+            let Some(pack_key) = main_packs.get(&pair) else {
+                continue;
+            };
+            if let Some(res) = store
+                .get(&idx_key)
+                .await
+                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+                && let Ok(index) = decode_index(&res.value)
+            {
+                for row in index.rows {
+                    locations
+                        .entry(row.id)
+                        .or_insert_with(|| (pack_key.clone(), row));
+                }
+            }
+        }
+
+        // 2. Committed WAL delta packs (`<domain>/wal/<writer>/packs/`).
+        let wal_prefix = format!("{dom_str}/wal/");
+        let wal_entries = store
+            .list_prefix(&wal_prefix)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?;
+        type WalPackKey = (Vec<u8>, Digest, [u8; 16]);
+        let mut wal_packs: BTreeMap<WalPackKey, String> = BTreeMap::new();
+        let mut wal_indices: Vec<(WalPackKey, String)> = Vec::new();
+        for entry in wal_entries {
+            match WalKey::parse(&entry.key) {
+                Ok(WalKey::DeltaPack {
+                    writer, id, nonce, ..
+                }) => {
+                    wal_packs.insert((writer, id, nonce), entry.key);
+                }
+                Ok(WalKey::DeltaIndex {
+                    writer, id, nonce, ..
+                }) => {
+                    wal_indices.push(((writer, id, nonce), entry.key));
+                }
+                _ => {}
+            }
+        }
+        for (triple, idx_key) in wal_indices {
+            let Some(pack_key) = wal_packs.get(&triple) else {
+                continue;
+            };
+            if let Some(res) = store
+                .get(&idx_key)
+                .await
+                .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+                && let Ok(index) = decode_index(&res.value)
+            {
+                for row in index.rows {
+                    locations
+                        .entry(row.id)
+                        .or_insert_with(|| (pack_key.clone(), row));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Returns whether `id` is indexed in any committed pack without fetching
+    /// any pack bytes.
+    #[must_use]
+    pub fn contains(&self, id: &Digest) -> bool {
+        self.locations.contains_key(id)
+    }
+
+    /// Returns the total number of indexed objects across all committed packs.
+    #[must_use]
+    pub fn indexed_count(&self) -> usize {
+        self.locations.len()
+    }
+
+    /// Fetches, decompresses, and cryptographically verifies the single object
+    /// `id` via [`ObjectStore::get_range`], using the bounded LRU cache on hits.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if the store range read fails or the frame fails
+    /// decompression, size bounds, or BLAKE3 digest verification.
+    pub async fn get(&mut self, id: &Digest) -> Result<Option<(Kind, Vec<u8>)>, CliError> {
+        if let Some((entry, old_tick)) = self.cache.get(id) {
+            let out = entry.clone();
+            let prev = *old_tick;
+            self.lru_order.remove(&prev);
+            self.tick = self.tick.saturating_add(1);
+            let next = self.tick;
+            if let Some((_, t)) = self.cache.get_mut(id) {
+                *t = next;
+            }
+            self.lru_order.insert(next, *id);
+            return Ok(Some(out));
+        }
+
+        let Some((pack_key, row)) = self.locations.get(id).cloned() else {
+            return Ok(None);
+        };
+        let frame_len = (FRAME_HEADER_SIZE as u64)
+            .checked_add(row.length)
+            .ok_or_else(|| CliError::new(Failure::Corrupt, "pack frame length overflow"))?;
+        let Some(frame_bytes) = self
+            .store
+            .get_range(&pack_key, row.offset, frame_len)
+            .await
+            .map_err(|err| CliError::new(Failure::Unavailable, err.to_string()))?
+        else {
+            return Err(CliError::new(
+                Failure::Corrupt,
+                format!("pack `{pack_key}` missing frame for {}", format_digest(id)),
+            ));
+        };
+        let body = extract_frame(&frame_bytes).ok_or_else(|| {
+            CliError::new(
+                Failure::Corrupt,
+                format!(
+                    "malformed pack frame header for {} in `{pack_key}`",
+                    format_digest(id)
+                ),
+            )
+        })?;
+        if body.kind != row.kind || body.id != *id {
+            return Err(CliError::new(
+                Failure::Corrupt,
+                format!(
+                    "pack frame header mismatch for {} in `{pack_key}`",
+                    format_digest(id)
+                ),
+            ));
+        }
+        let raw = decode_and_verify_body(&body, &self.codec).map_err(|err| {
+            CliError::new(
+                Failure::Corrupt,
+                format!("verify object {}: {err}", format_digest(id)),
+            )
+        })?;
+
+        self.insert_cache(*id, (body.kind, raw.clone()));
+        Ok(Some((body.kind, raw)))
+    }
+
+    fn insert_cache(&mut self, id: Digest, entry: (Kind, Vec<u8>)) {
+        let len = entry.1.len();
+        if let Some((old, old_tick)) = self.cache.remove(&id) {
+            self.cached_bytes = self.cached_bytes.saturating_sub(old.1.len());
+            self.lru_order.remove(&old_tick);
+        }
+        if len > self.max_cache_bytes {
+            return;
+        }
+        while self.cached_bytes.saturating_add(len) > self.max_cache_bytes {
+            let Some((&oldest_tick, _)) = self.lru_order.first_key_value() else {
+                break;
+            };
+            if let Some(evict_id) = self.lru_order.remove(&oldest_tick)
+                && let Some((evicted, _)) = self.cache.remove(&evict_id)
+            {
+                self.cached_bytes = self.cached_bytes.saturating_sub(evicted.1.len());
+            }
+        }
+        self.tick = self.tick.saturating_add(1);
+        let t = self.tick;
+        self.cached_bytes = self.cached_bytes.saturating_add(len);
+        self.lru_order.insert(t, id);
+        self.cache.insert(id, (entry, t));
+    }
+
+    /// Loads and decodes a single [`StoredCommit`] on demand.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if the commit is absent or malformed.
+    pub async fn load_commit(&mut self, id: &Digest) -> Result<StoredCommit, CliError> {
+        let (_, raw) = self.get(id).await?.ok_or_else(|| {
+            CliError::new(
+                Failure::NotFound,
+                format!("commit {} not found", format_digest(id)),
+            )
+        })?;
+        decode_commit(&raw)
+            .map_err(|err| CliError::new(Failure::Corrupt, format!("decode commit: {err}")))
+    }
+
+    /// Loads and canonically verifies ONLY the Prolly [`Node`] objects
+    /// reachable from `tree_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if any reachable node is missing or fails canonical
+    /// Prolly verification in [`tree_load`].
+    pub async fn load_tree(&mut self, tree_id: &Digest) -> Result<Node, CliError> {
+        let mut node_bodies: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        queue.push_back(*tree_id);
+
+        while let Some(nid) = queue.pop_front() {
+            if node_bodies.contains_key(&nid) {
+                continue;
+            }
+            let Some((Kind::Node, raw)) = self.get(&nid).await? else {
+                continue;
+            };
+            if let Ok(parsed) = decode_node(&raw) {
+                match parsed {
+                    StoredNode::Inner { children, .. } => {
+                        for child in children {
+                            if !node_bodies.contains_key(&child.id) {
+                                queue.push_back(child.id);
+                            }
+                        }
+                    }
+                    StoredNode::Leaf(entries) => {
+                        for (_, entry) in entries {
+                            if let StoredEntry::Dir(dir_id) = entry
+                                && !node_bodies.contains_key(&dir_id)
+                            {
+                                queue.push_back(dir_id);
+                            }
+                        }
+                    }
+                }
+            }
+            node_bodies.insert(nid, raw);
+        }
+
+        tree_load(
+            &mut |id| node_bodies.get(id).cloned(),
+            tree_id,
+            MAX_TREE_DEPTH,
+        )
+        .map_err(|err| CliError::new(Failure::Corrupt, format!("load tree: {err}")))
+    }
+
+    /// Loads and verifies ONLY the chunk/manifest objects required to
+    /// materialize `cref`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CliError`] if any required chunk or manifest is missing or corrupt.
+    pub async fn read_file_content(&mut self, cref: &ContentRef) -> Result<Vec<u8>, CliError> {
+        let mut objs: BTreeMap<Digest, Vec<u8>> = BTreeMap::new();
+        match cref {
+            ContentRef::Inline(id) => {
+                if let Some((_, raw)) = self.get(id).await? {
+                    objs.insert(*id, raw);
+                }
+            }
+            ContentRef::Chunked(manifest_id) => {
+                if let Some((_, raw)) = self.get(manifest_id).await? {
+                    if let Ok(m) = decode_manifest(&raw) {
+                        for (chunk_id, _) in m.chunks {
+                            if !objs.contains_key(&chunk_id)
+                                && let Some((_, chunk_raw)) = self.get(&chunk_id).await?
+                            {
+                                objs.insert(chunk_id, chunk_raw);
+                            }
+                        }
+                    }
+                    objs.insert(*manifest_id, raw);
+                }
+            }
+        }
+        read_file(|id| objs.get(id).cloned(), cref)
+            .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))
+    }
+}
+
+/// Demand-driven object loader over either a direct [`DirectObjectLoader`] or
+/// an eager gateway object map.
+pub(super) enum ObjectLoader {
+    Direct(DirectObjectLoader),
+    Eager(BTreeMap<Digest, (Kind, Vec<u8>)>),
+}
+
+impl ObjectLoader {
+    pub(super) fn contains(&self, id: &Digest) -> bool {
+        match self {
+            Self::Direct(loader) => loader.contains(id),
+            Self::Eager(map) => map.contains_key(id),
+        }
+    }
+
+    pub(super) async fn get(&mut self, id: &Digest) -> Result<Option<(Kind, Vec<u8>)>, CliError> {
+        match self {
+            Self::Direct(loader) => loader.get(id).await,
+            Self::Eager(map) => Ok(map.get(id).cloned()),
+        }
+    }
+
+    pub(super) async fn load_commit(&mut self, id: &Digest) -> Result<StoredCommit, CliError> {
+        match self {
+            Self::Direct(loader) => loader.load_commit(id).await,
+            Self::Eager(map) => load_commit_obj(map, id),
+        }
+    }
+
+    pub(super) async fn load_tree(&mut self, tree_id: &Digest) -> Result<Node, CliError> {
+        match self {
+            Self::Direct(loader) => loader.load_tree(tree_id).await,
+            Self::Eager(map) => tree_load(
+                &mut |id| map.get(id).map(|(_, b)| b.clone()),
+                tree_id,
+                MAX_TREE_DEPTH,
+            )
+            .map_err(|err| CliError::new(Failure::Corrupt, format!("load tree: {err}"))),
+        }
+    }
+
+    /// Loads ONLY the commits reachable from `seeds` and computes their
+    /// transitive ancestor map for branch head resolution.
+    pub(super) async fn load_commit_ancestors(
+        &mut self,
+        seeds: &[Digest],
+    ) -> Result<BTreeMap<Digest, Vec<Digest>>, CliError> {
+        if let Self::Eager(map) = self {
+            return Ok(build_commit_ancestors(map));
+        }
+
+        let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        for &cid in seeds {
+            if !parents_map.contains_key(&cid) {
+                queue.push_back(cid);
+            }
+        }
+        while let Some(cid) = queue.pop_front() {
+            if parents_map.contains_key(&cid) {
+                continue;
+            }
+            if let Some((Kind::Commit, raw)) = self.get(&cid).await?
+                && let Ok(commit) = decode_commit(&raw)
+            {
+                for &p in &commit.parents {
+                    if !parents_map.contains_key(&p) {
+                        queue.push_back(p);
+                    }
+                }
+                parents_map.insert(cid, commit.parents);
+            }
+        }
+
+        let mut out = BTreeMap::new();
+        for &cid in parents_map.keys() {
+            let mut visited = BTreeSet::new();
+            let mut q = VecDeque::new();
+            if let Some(ps) = parents_map.get(&cid) {
+                for &p in ps {
+                    if visited.insert(p) {
+                        q.push_back(p);
+                    }
+                }
+            }
+            while let Some(cur) = q.pop_front() {
+                if let Some(ps) = parents_map.get(&cur) {
+                    for &p in ps {
+                        if visited.insert(p) {
+                            q.push_back(p);
+                        }
+                    }
+                }
+            }
+            out.insert(cid, visited.into_iter().collect());
+        }
+        Ok(out)
+    }
+
+    pub(super) async fn resolve_view_tree(
+        &mut self,
+        store: &StoreHandle,
+        domain: &Domain,
+        view: &View,
+        selector: Option<&Selector>,
+    ) -> Result<(Digest, Node), CliError> {
+        let cid = resolve_rev_commit_with_loader(store, domain, &view.rev, self, selector).await?;
+        let commit = self.load_commit(&cid).await?;
+        let root = self.load_tree(&commit.tree).await?;
+        if view.subdir.is_empty() {
+            return Ok((cid, root));
+        }
+        let path_refs: Vec<&[u8]> = view.subdir.iter().map(Vec::as_slice).collect();
+        let sub = root.lookup(&path_refs).cloned().ok_or_else(|| {
+            CliError::new(
+                Failure::NotFound,
+                format!(
+                    "subdir `{}` not found in view",
+                    render_path_bytes(&view.subdir)
+                ),
+            )
+        })?;
+        Ok((cid, sub))
+    }
+
+    pub(super) async fn build_commit_history_trees(
+        &mut self,
+        head: &Digest,
+    ) -> Result<History<Node>, CliError> {
+        let mut pending = BTreeMap::new();
+        let mut queue = VecDeque::new();
+        let mut visited = BTreeSet::new();
+        queue.push_back(*head);
+        visited.insert(*head);
+        while let Some(cid) = queue.pop_front() {
+            let Ok(commit) = self.load_commit(&cid).await else {
+                continue;
+            };
+            let tree = self.load_tree(&commit.tree).await?;
+            for &p in &commit.parents {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+            pending.insert(
+                cid,
+                Commit {
+                    tree,
+                    parents: commit.parents,
+                    author: commit.author,
+                    time: commit.time,
+                    message: commit.message,
+                    token: commit.token,
+                    signer: commit.signer,
+                    signature: commit.signature,
+                },
+            );
+        }
+        Ok(insert_commits_topological(pending))
+    }
+
+    /// Walks ONLY the transitive TRNPACK object closure reachable from
+    /// `root_commit`, fetching each visited object on demand.
+    pub(super) async fn collect_commit_closure(
+        &mut self,
+        root_commit: Digest,
+    ) -> Result<BTreeMap<Digest, (Kind, Vec<u8>)>, CliError> {
+        let mut closure: BTreeMap<Digest, (Kind, Vec<u8>)> = BTreeMap::new();
+        let mut queue: VecDeque<Digest> = VecDeque::new();
+        queue.push_back(root_commit);
+
+        while let Some(id) = queue.pop_front() {
+            if closure.contains_key(&id) {
+                continue;
+            }
+            let Some((kind, raw)) = self.get(&id).await? else {
+                return Err(CliError::new(
+                    Failure::Corrupt,
+                    format!(
+                        "missing reachable object {} while walking promotion closure",
+                        format_digest(&id)
+                    ),
+                ));
+            };
+            let children: Vec<Digest> = match kind {
+                Kind::Commit => {
+                    let commit = decode_commit(&raw)
+                        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                    let mut kids = commit.parents;
+                    kids.push(commit.tree);
+                    kids
+                }
+                Kind::Node => {
+                    let node = decode_node(&raw)
+                        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                    match node {
+                        StoredNode::Leaf(items) => items
+                            .into_iter()
+                            .filter_map(|(_, entry)| match entry {
+                                StoredEntry::File {
+                                    content: ContentRef::Inline(d) | ContentRef::Chunked(d),
+                                    ..
+                                }
+                                | StoredEntry::Dir(d) => Some(d),
+                                StoredEntry::Symlink(_) => None,
+                            })
+                            .collect(),
+                        StoredNode::Inner { children, .. } => {
+                            children.into_iter().map(|c| c.id).collect()
+                        }
+                    }
+                }
+                Kind::Manifest => {
+                    let m = decode_manifest(&raw)
+                        .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
+                    m.chunks.into_iter().map(|(d, _)| d).collect()
+                }
+                Kind::Chunk | Kind::Token | Kind::Pack => Vec::new(),
+            };
+            closure.insert(id, (kind, raw));
+            for child in children {
+                if !closure.contains_key(&child) {
+                    queue.push_back(child);
+                }
+            }
+        }
+        Ok(closure)
+    }
+
+    /// Fetches ONLY the chunk and manifest objects referenced by regular files
+    /// in `tree`, returning a map ready for `read_file`.
+    pub(super) async fn load_tree_file_objects(
+        &mut self,
+        tree: &Node,
+    ) -> Result<BTreeMap<Digest, Vec<u8>>, CliError> {
+        let mut crefs = Vec::new();
+        collect_tree_content_refs(tree, &mut crefs);
+        let mut objs = BTreeMap::new();
+        for cref in crefs {
+            match cref {
+                ContentRef::Inline(id) => {
+                    if !objs.contains_key(&id)
+                        && let Some((_, raw)) = self.get(&id).await?
+                    {
+                        objs.insert(id, raw);
+                    }
+                }
+                ContentRef::Chunked(manifest_id) => {
+                    if !objs.contains_key(&manifest_id)
+                        && let Some((_, raw)) = self.get(&manifest_id).await?
+                    {
+                        if let Ok(m) = decode_manifest(&raw) {
+                            for (chunk_id, _) in m.chunks {
+                                if !objs.contains_key(&chunk_id)
+                                    && let Some((_, chunk_raw)) = self.get(&chunk_id).await?
+                                {
+                                    objs.insert(chunk_id, chunk_raw);
+                                }
+                            }
+                        }
+                        objs.insert(manifest_id, raw);
+                    }
+                }
+            }
+        }
+        Ok(objs)
+    }
+}
+
+fn collect_tree_content_refs(node: &Node, out: &mut Vec<ContentRef>) {
+    match node {
+        Node::Dir(entries) => {
+            for (_, child) in entries {
+                collect_tree_content_refs(child, out);
+            }
+        }
+        Node::File { content, .. } => out.push(*content),
+        Node::Symlink(_) => {}
+    }
+}
+
+pub(super) async fn resolve_rev_commit_with_loader(
+    store: &StoreHandle,
+    domain: &Domain,
+    rev: &Rev,
+    loader: &mut ObjectLoader,
+    selector: Option<&Selector>,
+) -> Result<Digest, CliError> {
+    match rev {
+        Rev::Commit(id) => Ok(*id),
+        Rev::Ref(name) => store
+            .resolve_ref_with_loader(domain, name, loader, selector)
+            .await?
+            .ok_or_else(|| {
+                CliError::new(
+                    Failure::NotFound,
+                    format!("ref {} not found", name.render()),
+                )
+            }),
+    }
+}
+
 pub(super) async fn resolve_rev_commit(
     store: &StoreHandle,
     domain: &Domain,
@@ -1694,42 +2513,6 @@ pub(super) fn build_commit_history_digests(
         }
     }
     insert_commits_topological(pending)
-}
-
-pub(super) fn build_commit_history_trees(
-    objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
-    head: &Digest,
-) -> Result<History<Node>, CliError> {
-    let mut pending = BTreeMap::new();
-    let mut queue = VecDeque::new();
-    let mut visited = BTreeSet::new();
-    queue.push_back(*head);
-    visited.insert(*head);
-    while let Some(cid) = queue.pop_front() {
-        let Ok(commit) = load_commit_obj(objects, &cid) else {
-            continue;
-        };
-        let tree = load_tree_for_commit(objects, &commit)?;
-        for &p in &commit.parents {
-            if visited.insert(p) {
-                queue.push_back(p);
-            }
-        }
-        pending.insert(
-            cid,
-            Commit {
-                tree,
-                parents: commit.parents,
-                author: commit.author,
-                time: commit.time,
-                message: commit.message,
-                token: commit.token,
-                signer: commit.signer,
-                signature: commit.signature,
-            },
-        );
-    }
-    Ok(insert_commits_topological(pending))
 }
 
 pub(super) fn build_signed_commit(

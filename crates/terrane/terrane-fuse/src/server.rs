@@ -25,7 +25,7 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
@@ -256,26 +256,42 @@ pub trait CacheClient: Send + Sync {
     fn release_lease(&self, lease_id: u64) -> Result<(), FuseError>;
 }
 
+/// Maximum number of persistent `terrane-cached` Unix-domain connections kept
+/// open concurrently by [`UnixCacheClient`] so cold S3 `OpenSealed` RPCs never
+/// head-of-line block concurrent FUSE `OPEN`/`RELEASE` calls.
+const UNIX_CACHE_POOL_SIZE: usize = 8;
+
 /// Production Unix-domain-socket [`CacheClient`] speaking `terrane-host-ipc`
-/// CBOR + `SCM_RIGHTS` to `terrane-cached` over a persistent connection.
+/// CBOR + `SCM_RIGHTS` to `terrane-cached` over a bounded pool of persistent
+/// connections.
 ///
-/// Maintaining a single persistent connection across `OpenSealed` and
-/// `CloseHandle` preserves `terrane-cached`'s per-connection handle tracking
-/// and `draining` quota accounting for the full lifetime of open FUSE files.
+/// Each pool slot keeps its connection alive for the lifetime of the client and
+/// tracks which slot opened each `cache_handle_id`, preserving
+/// `terrane-cached`'s per-connection handle ownership and `draining` quota
+/// accounting while allowing up to 8 concurrent RPCs to execute in
+/// parallel without head-of-line blocking.
 #[derive(Debug, Clone)]
 pub struct UnixCacheClient {
     socket_path: PathBuf,
-    conn: Arc<Mutex<Option<UnixStream>>>,
+    slots: Arc<Vec<Mutex<Option<UnixStream>>>>,
+    handle_slots: Arc<Mutex<BTreeMap<u64, usize>>>,
+    next_slot: Arc<AtomicUsize>,
 }
 
 impl UnixCacheClient {
-    /// Creates a new persistent client targeting the `terrane-cached` socket at
-    /// `socket_path`.
+    /// Creates a new pooled persistent client targeting the `terrane-cached`
+    /// socket at `socket_path`.
     #[must_use]
     pub fn new(socket_path: PathBuf) -> Self {
+        let mut slots = Vec::with_capacity(UNIX_CACHE_POOL_SIZE);
+        for _ in 0..UNIX_CACHE_POOL_SIZE {
+            slots.push(Mutex::new(None));
+        }
         Self {
             socket_path,
-            conn: Arc::new(Mutex::new(None)),
+            slots: Arc::new(slots),
+            handle_slots: Arc::new(Mutex::new(BTreeMap::new())),
+            next_slot: Arc::new(AtomicUsize::new(0)),
         }
     }
 
@@ -325,16 +341,13 @@ impl UnixCacheClient {
         }
     }
 
-    fn round_trip(
+    fn round_trip_on_slot(
         &self,
+        slot_idx: usize,
+        mut guard: std::sync::MutexGuard<'_, Option<UnixStream>>,
         req: &CacheRequest,
         retry_on_broken_pipe: bool,
-    ) -> Result<(CacheResponse, Option<OwnedFd>), FuseError> {
-        let mut guard = self.conn.lock().map_err(|_| FuseError::Io {
-            op: "lock(terrane-cached conn)",
-            source: io::Error::other("UnixCacheClient connection mutex poisoned"),
-        })?;
-
+    ) -> Result<(usize, CacheResponse, Option<OwnedFd>), FuseError> {
         let attempts = if retry_on_broken_pipe { 2 } else { 1 };
         let mut last_err: Option<FuseError> = None;
 
@@ -349,7 +362,7 @@ impl UnixCacheClient {
                 });
             };
             match Self::send_and_recv_retrying_eintr(stream.as_fd(), req) {
-                Ok(pair) => return Ok(pair),
+                Ok((resp, fd)) => return Ok((slot_idx, resp, fd)),
                 Err(err) if Self::is_transport_error(&err) => {
                     *guard = None;
                     last_err = Some(FuseError::Ipc(err));
@@ -369,6 +382,52 @@ impl UnixCacheClient {
             source: io::Error::other("terrane-cached IPC failed"),
         }))
     }
+
+    fn round_trip(
+        &self,
+        req: &CacheRequest,
+        retry_on_broken_pipe: bool,
+        preferred_slot: Option<usize>,
+    ) -> Result<(usize, CacheResponse, Option<OwnedFd>), FuseError> {
+        if let Some(idx) = preferred_slot
+            && let Some(slot) = self.slots.get(idx)
+        {
+            let guard = slot.lock().map_err(|_| FuseError::Io {
+                op: "lock(terrane-cached conn)",
+                source: io::Error::other("UnixCacheClient connection mutex poisoned"),
+            })?;
+            return self.round_trip_on_slot(idx, guard, req, retry_on_broken_pipe);
+        }
+
+        let len = self.slots.len();
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % len;
+
+        // First pass: prefer any idle slot that already has an open stream, or
+        // any free slot, without blocking behind slow concurrent RPCs.
+        for offset in 0..len {
+            let idx = (start + offset) % len;
+            match self.slots[idx].try_lock() {
+                Ok(guard) => {
+                    return self.round_trip_on_slot(idx, guard, req, retry_on_broken_pipe);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => continue,
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(FuseError::Io {
+                        op: "lock(terrane-cached conn)",
+                        source: io::Error::other("UnixCacheClient connection mutex poisoned"),
+                    });
+                }
+            }
+        }
+
+        // All slots busy: wait on the round-robin target slot.
+        let guard = self.slots[start].lock().map_err(|_| FuseError::Io {
+            op: "lock(terrane-cached conn)",
+            source: io::Error::other("UnixCacheClient connection mutex poisoned"),
+        })?;
+        self.round_trip_on_slot(start, guard, req, retry_on_broken_pipe)
+    }
+
     /// Acquires a host-cache lease pinning `keys` for `ttl_secs` seconds.
     ///
     /// # Errors
@@ -379,7 +438,7 @@ impl UnixCacheClient {
             keys: keys.to_vec(),
             ttl_secs,
         };
-        let (resp, _) = self.round_trip(&req, true)?;
+        let (_, resp, _) = self.round_trip(&req, true, None)?;
         match resp {
             CacheResponse::LeaseAcquired { lease_id, .. } => Ok(lease_id),
             CacheResponse::Error { message, .. } => Err(FuseError::Io {
@@ -409,12 +468,17 @@ impl CacheClient for UnixCacheClient {
             file_id: *sealed_id,
             content_ref,
         };
-        let (resp, opt_fd) = self.round_trip(&req, true)?;
+        let (slot_idx, resp, opt_fd) = self.round_trip(&req, true, None)?;
         match (resp, opt_fd) {
-            (CacheResponse::SealedOpened { handle_id }, Some(fd)) => Ok(OpenedSealed {
-                cache_handle_id: handle_id,
-                fd,
-            }),
+            (CacheResponse::SealedOpened { handle_id }, Some(fd)) => {
+                if let Ok(mut map) = self.handle_slots.lock() {
+                    map.insert(handle_id, slot_idx);
+                }
+                Ok(OpenedSealed {
+                    cache_handle_id: handle_id,
+                    fd,
+                })
+            }
             (CacheResponse::Error { message, .. }, _) => Err(FuseError::Io {
                 op: "OpenSealed",
                 source: io::Error::other(message),
@@ -426,10 +490,15 @@ impl CacheClient for UnixCacheClient {
     }
 
     fn close_handle(&self, cache_handle_id: u64) -> Result<(), FuseError> {
+        let slot_idx = self
+            .handle_slots
+            .lock()
+            .ok()
+            .and_then(|mut map| map.remove(&cache_handle_id));
         let req = CacheRequest::CloseHandle {
             handle_id: cache_handle_id,
         };
-        let (resp, _) = self.round_trip(&req, false)?;
+        let (_, resp, _) = self.round_trip(&req, false, slot_idx)?;
         match resp {
             CacheResponse::HandleClosed => Ok(()),
             CacheResponse::Error { message, .. } => Err(FuseError::Io {
@@ -444,7 +513,7 @@ impl CacheClient for UnixCacheClient {
 
     fn release_lease(&self, lease_id: u64) -> Result<(), FuseError> {
         let req = CacheRequest::ReleaseLease { lease_id };
-        let (resp, _) = self.round_trip(&req, true)?;
+        let (_, resp, _) = self.round_trip(&req, true, None)?;
         match resp {
             CacheResponse::LeaseReleased => Ok(()),
             CacheResponse::Error { message, .. } => Err(FuseError::Io {

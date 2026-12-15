@@ -55,9 +55,9 @@ pub use gc_model::{
     replay, resolvable_in, uncompacted_valid_wal,
 };
 pub use hotcache::{
-    ExternalShard, HOTCACHE_DOMAIN, Hotcache, bloom_bit_index, bloom_test, build_bloom,
-    build_hotcache_with_shards, hotcache_digest, hotcache_lookup, hotcache_prefix_scan, pack_bits,
-    shard_overlaps_prefix, unpack_bits,
+    ExternalShard, HOTCACHE_DOMAIN, Hotcache, VerifiedHotcache, VerifiedShard, bloom_bit_index,
+    bloom_test, build_bloom, build_hotcache_with_shards, hotcache_digest, hotcache_lookup,
+    hotcache_prefix_scan, pack_bits, shard_overlaps_prefix, unpack_bits,
 };
 pub use multimap::{
     CompactLease, EntryValue, MANIFEST_DOMAIN, MULTIMAP_BOUNDARY_THRESHOLD, MULTIMAP_INNER_DOMAIN,
@@ -91,7 +91,8 @@ pub use provenance::{
     effective_labels, freshness_policy_allowed, hotcache_authorized_select, pick_best_variant,
     select, select_all_admitted_variants, select_all_from_tiers, select_from_tiers, select_prefix,
     select_tiered, selector_admitted_by_token, sort_tiers_desc, tier_selector_labels,
-    valid_signers_for, variant_better, variant_of_record,
+    valid_signers_for, variant_better, variant_of_record, verified_hotcache_authorized_prefix_scan,
+    verified_hotcache_authorized_select, verified_hotcache_authorized_select_all,
 };
 pub use recall::{
     DrainState, FreshnessMode, RECALL_DOMAIN, RecallEntry, RecallSet, RecallTarget,

@@ -37,11 +37,14 @@ use std::sync::Arc;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use terrane_authz::{Ed25519TokenScheme, Envelope};
-use terrane_catalog::hotcache::{HOTCACHE_DOMAIN, Hotcache, build_hotcache_with_shards};
+use terrane_catalog::hotcache::{
+    HOTCACHE_DOMAIN, Hotcache, bloom_bit_index, build_hotcache_with_shards,
+};
 use terrane_catalog::multimap::{
-    CompactLease, Manifest, Record, SHARD_DOMAIN, decode_shard, encode_shard, manifest_hash,
-    overlay_attributed, renew_lease, resolve_latest_manifest_keyed, shard_tree_root,
-    takeover_lease,
+    CompactLease, MULTIMAP_SHARD_LIMIT, Manifest, Record, SHARD_DOMAIN, ZoneShardMeta,
+    composite_key, decode_shard, encode_shard, is_valid_multimap, manifest_hash,
+    overlay_attributed, prolly_boundary_record_key, prolly_leaf_shards, renew_lease,
+    resolve_latest_manifest_keyed, shard_tree_root, takeover_lease,
 };
 use terrane_catalog::pack_dir::{
     PackDirEntry, PackLocation, decode_pack_dir_index, encode_pack_dir_index,
@@ -918,70 +921,130 @@ impl<B: ObjectStore> Compactor<B> {
             return Ok(report);
         }
 
-        // 4. Load existing L1 records and previously published shard IDs from
-        //    the previous manifest so unchanged content-addressed shards are
-        //    reused without re-encoding or re-uploading.
-        let (prev_records, prev_shard_ids, prev_pack_dir_ids) = match &latest_manifest {
-            Some(prev) => self.load_manifest_records_and_ids(prev).await?,
-            None => (Vec::new(), BTreeSet::new(), BTreeSet::new()),
-        };
-
-        // Overlay new WAL entries onto L1 records.
+        // 4–7. Overlay new WAL entries onto L1, apply compaction retention,
+        //      and build the new Hotcache + external Prolly shards.
+        //
+        //      When a prior manifest exists with matching recall_root,
+        //      matching bloom_bits, and no TTL/quota retention rules that can
+        //      evict untouched shards, run O(Delta) zone-map-guided incremental
+        //      Prolly shard compaction: load, merge, and re-cut ONLY shards
+        //      touched by `new_attributed` (expanding right until each run
+        //      closes on a natural Prolly cut or limit boundary), producing a
+        //      `tree_root` and `hotcache_hash` bit-for-bit identical to a full
+        //      L1 rebuild.
+        let store_now = self.verify_store_uuid(lease).await?;
         let dummy_env = empty_envelope();
         let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
-        let overlaid = overlay_attributed(&auth_scheme, &prev_records, &new_attributed)?;
 
-        // 5. Run compaction-driven retention (server-clamped `ns = "access"`
-        //    touches strictly from `trusted_touch_writers`, TTL, priority-LRU).
-        //    Include prior L1 `access` touch records as well as newly folded
-        //    WAL touches so LRU recency survives across compaction ticks.
-        let store_now = self.verify_store_uuid(lease).await?;
-        let mut touch_pairs: Vec<(Variant, u64)> = prev_records
-            .iter()
-            .filter(|rec| rec.rkey.ns.as_slice() == b"access")
-            .map(|rec| (record_to_variant(rec), rec.val.attested_at))
-            .collect();
-        touch_pairs.extend(new_attributed.iter().filter_map(|attr| {
-            terrane_catalog::multimap::record_of_attributed(&auth_scheme, attr)
-                .ok()
-                .map(|rec| (record_to_variant(&rec), attr.server_created_at))
-        }));
-        let trusted_writers = &self.config.trusted_touch_writers;
-        let touches = extract_access_touches(
-            |v| trusted_writers.contains(&v.writer_token_id),
-            &recalls,
-            &touch_pairs,
-        );
-
-        let all_variants: Vec<Variant> = overlaid.iter().map(record_to_variant).collect();
-        let retention_by_ns = &self.config.retention_by_ns;
-        let by_ns_fn = |ns: &[u8]| retention_by_ns.get(ns).copied().unwrap_or_default();
-        let ns_rank_fn = |_: &[u8]| 0u64;
-        let size_of_fn = |v: &Variant| u64::try_from(v.metadata.len()).unwrap_or(u64::MAX);
-        let protected_fn = |_: &[Variant], _: &Variant| false;
-        let prio_fn = |_: &Variant| 0u64;
-        let policy = RetentionPolicy {
-            by_ns: &by_ns_fn,
-            ns_rank: &ns_rank_fn,
-            size_of: &size_of_fn,
-            protected_by_live: &protected_fn,
-            eviction_priority: &prio_fn,
+        let (prev_hc_opt, prev_shard_ids, prev_pack_dir_ids) = match &latest_manifest {
+            Some(prev) => {
+                let (hc, shard_ids, pd_ids) =
+                    self.load_manifest_hotcache_and_pack_dir_ids(prev).await?;
+                (Some(hc), shard_ids, pd_ids)
+            }
+            None => (None, BTreeSet::new(), BTreeSet::new()),
         };
-        let plan = plan_compaction_retention(&policy, &recalls, &touches, store_now, &all_variants);
-        report.variants_evicted = plan.evicted_variants.len();
 
-        let surviving_keys: BTreeSet<(Vec<u8>, Vec<u8>, Digest)> = plan
-            .surviving_variants
-            .iter()
-            .map(|v| (v.ns.clone(), v.key.clone(), v.variant_id))
-            .collect();
-        let retained_records: Vec<Record> = overlaid
-            .into_iter()
-            .filter(|r| {
-                surviving_keys.contains(&(r.rkey.ns.clone(), r.rkey.key.clone(), r.rkey.variant_id))
-            })
-            .collect();
-        report.records_retained = retained_records.len();
+        let mut loaded_shards: BTreeMap<usize, Vec<Record>> = BTreeMap::new();
+        let can_try_incremental = latest_manifest.as_ref().is_some_and(|prev| {
+            !new_attributed.is_empty()
+                && prev.recall_root == recalls.root()
+                && self
+                    .config
+                    .retention_by_ns
+                    .values()
+                    .all(|r| r.idle_ttl.is_none() && r.quota_bytes.is_none())
+        }) && prev_hc_opt
+            .as_ref()
+            .is_some_and(|hc| hc.bloom_bits == self.config.bloom_bits && !hc.shards.is_empty());
+
+        let incremental_result = if can_try_incremental && let Some(prev_hc) = prev_hc_opt.as_ref()
+        {
+            self.try_incremental_l1_compaction(
+                prev_hc,
+                &new_attributed,
+                &recalls,
+                store_now,
+                &auth_scheme,
+                &mut loaded_shards,
+            )
+            .await?
+        } else {
+            None
+        };
+
+        let (hotcache, external_shards) = if let Some((hc, touched_shards, retained_count)) =
+            incremental_result
+        {
+            report.variants_evicted = 0;
+            report.records_retained = retained_count;
+            (hc, touched_shards)
+        } else {
+            let prev_records = if let Some(prev_hc) = prev_hc_opt.as_ref() {
+                self.load_all_manifest_records(prev_hc, &mut loaded_shards)
+                    .await?
+            } else {
+                Vec::new()
+            };
+
+            let overlaid = overlay_attributed(&auth_scheme, &prev_records, &new_attributed)?;
+
+            // Run compaction-driven retention (server-clamped `ns = "access"`
+            // touches strictly from `trusted_touch_writers`, TTL, priority-LRU).
+            let mut touch_pairs: Vec<(Variant, u64)> = prev_records
+                .iter()
+                .filter(|rec| rec.rkey.ns.as_slice() == b"access")
+                .map(|rec| (record_to_variant(rec), rec.val.attested_at))
+                .collect();
+            touch_pairs.extend(new_attributed.iter().filter_map(|attr| {
+                terrane_catalog::multimap::record_of_attributed(&auth_scheme, attr)
+                    .ok()
+                    .map(|rec| (record_to_variant(&rec), attr.server_created_at))
+            }));
+            let trusted_writers = &self.config.trusted_touch_writers;
+            let touches = extract_access_touches(
+                |v| trusted_writers.contains(&v.writer_token_id),
+                &recalls,
+                &touch_pairs,
+            );
+
+            let all_variants: Vec<Variant> = overlaid.iter().map(record_to_variant).collect();
+            let retention_by_ns = &self.config.retention_by_ns;
+            let by_ns_fn = |ns: &[u8]| retention_by_ns.get(ns).copied().unwrap_or_default();
+            let ns_rank_fn = |_: &[u8]| 0u64;
+            let size_of_fn = |v: &Variant| u64::try_from(v.metadata.len()).unwrap_or(u64::MAX);
+            let protected_fn = |_: &[Variant], _: &Variant| false;
+            let prio_fn = |_: &Variant| 0u64;
+            let policy = RetentionPolicy {
+                by_ns: &by_ns_fn,
+                ns_rank: &ns_rank_fn,
+                size_of: &size_of_fn,
+                protected_by_live: &protected_fn,
+                eviction_priority: &prio_fn,
+            };
+            let plan =
+                plan_compaction_retention(&policy, &recalls, &touches, store_now, &all_variants);
+            report.variants_evicted = plan.evicted_variants.len();
+
+            let surviving_keys: BTreeSet<(Vec<u8>, Vec<u8>, Digest)> = plan
+                .surviving_variants
+                .iter()
+                .map(|v| (v.ns.clone(), v.key.clone(), v.variant_id))
+                .collect();
+            let retained_records: Vec<Record> = overlaid
+                .into_iter()
+                .filter(|r| {
+                    surviving_keys.contains(&(
+                        r.rkey.ns.clone(),
+                        r.rkey.key.clone(),
+                        r.rkey.variant_id,
+                    ))
+                })
+                .collect();
+            report.records_retained = retained_records.len();
+
+            build_hotcache_with_shards(&retained_records, self.config.bloom_bits)?
+        };
 
         // 6. Build consolidated `pack-dir` shards covering main packs & all
         //    live WAL delta packs under `<domain>/wal/`.
@@ -994,9 +1057,6 @@ impl<B: ObjectStore> Compactor<B> {
         let pack_dir_root = pack_dir_tree_root(&pack_dir_metas)?;
         let pack_dir_index_bytes = encode_pack_dir_index(&pack_dir_metas)?;
 
-        // 7. Build Prolly multimap shards & Hotcache (single CBOR encode!).
-        let (hotcache, external_shards) =
-            build_hotcache_with_shards(&retained_records, self.config.bloom_bits)?;
         let hc_bytes = hotcache.encode()?;
         let hc_digest = domain_hash(HOTCACHE_DOMAIN, &hc_bytes);
 
@@ -1252,10 +1312,10 @@ impl<B: ObjectStore> Compactor<B> {
         })
     }
 
-    async fn load_manifest_records_and_ids(
+    async fn load_manifest_hotcache_and_pack_dir_ids(
         &self,
         manifest: &Manifest,
-    ) -> Result<(Vec<Record>, BTreeSet<Digest>, BTreeSet<Digest>), CompactError> {
+    ) -> Result<(Hotcache, BTreeSet<Digest>, BTreeSet<Digest>), CompactError> {
         let hc_key = (CatalogKey::Hotcache {
             domain: self.config.domain.clone(),
             digest: manifest.hotcache_hash,
@@ -1299,41 +1359,261 @@ impl<B: ObjectStore> Compactor<B> {
             }
         }
 
-        let mut prev_shard_ids: BTreeSet<Digest> = BTreeSet::new();
-        let mut shard_specs: Vec<(String, Digest)> = Vec::with_capacity(hc.shards.len());
-        for meta in &hc.shards {
-            prev_shard_ids.insert(meta.node_id);
+        let prev_shard_ids: BTreeSet<Digest> = hc.shards.iter().map(|m| m.node_id).collect();
+        Ok((hc, prev_shard_ids, prev_pack_dir_ids))
+    }
+
+    async fn fetch_shard_indices(
+        &self,
+        metas: &[ZoneShardMeta],
+        indices: &[usize],
+        loaded_shards: &mut BTreeMap<usize, Vec<Record>>,
+    ) -> Result<(), CompactError> {
+        let mut specs: Vec<(usize, String, Digest)> = Vec::new();
+        for &idx in indices {
+            if loaded_shards.contains_key(&idx) {
+                continue;
+            }
+            let Some(meta) = metas.get(idx) else {
+                continue;
+            };
             let sh_key = (CatalogKey::HotcacheShard {
                 domain: self.config.domain.clone(),
                 node_id: meta.node_id,
             })
             .render()?;
-            shard_specs.push((sh_key, meta.node_id));
+            specs.push((idx, sh_key, meta.node_id));
+        }
+        if specs.is_empty() {
+            return Ok(());
         }
 
-        let shard_futs: Vec<_> = shard_specs
+        let shard_futs: Vec<_> = specs
             .into_iter()
-            .map(|(sh_key, expected_id)| async move {
+            .map(|(idx, sh_key, expected_id)| async move {
                 let sh_res = self.store.backend().get(&sh_key).await?.ok_or_else(|| {
                     CompactError::CorruptCatalogState {
                         detail: format!("prior manifest shard `{sh_key}` is missing"),
                     }
                 })?;
                 let shard_records = decode_shard(&sh_res.value)?;
-                if domain_hash(SHARD_DOMAIN, &sh_res.value) != expected_id {
+                if !is_valid_multimap(&shard_records)
+                    || domain_hash(SHARD_DOMAIN, &sh_res.value) != expected_id
+                {
                     return Err(CompactError::CorruptCatalogState {
                         detail: format!("prior manifest shard `{sh_key}` digest mismatch"),
                     });
                 }
-                Ok::<_, CompactError>(shard_records)
+                Ok::<_, CompactError>((idx, shard_records))
             })
             .collect();
 
-        let mut records = Vec::new();
         for item in run_bounded(shard_futs, COMPACT_IO_CONCURRENCY).await {
-            records.extend(item?);
+            let (idx, recs) = item?;
+            loaded_shards.insert(idx, recs);
         }
-        Ok((records, prev_shard_ids, prev_pack_dir_ids))
+        Ok(())
+    }
+
+    async fn load_all_manifest_records(
+        &self,
+        hc: &Hotcache,
+        loaded_shards: &mut BTreeMap<usize, Vec<Record>>,
+    ) -> Result<Vec<Record>, CompactError> {
+        let all_indices: Vec<usize> = (0..hc.shards.len()).collect();
+        self.fetch_shard_indices(&hc.shards, &all_indices, loaded_shards)
+            .await?;
+        let mut records = Vec::new();
+        for idx in 0..hc.shards.len() {
+            if let Some(recs) = loaded_shards.get(&idx) {
+                records.extend(recs.iter().cloned());
+            }
+        }
+        Ok(records)
+    }
+
+    /// Zone-map-guided `O(Delta)` incremental Prolly shard compaction.
+    ///
+    /// Loads, merges, and re-cuts ONLY the leaf shards whose key ranges are
+    /// touched by `new_attributed`, expanding each touched run rightward until
+    /// its final Prolly chunk closes on a natural boundary or
+    /// [`MULTIMAP_SHARD_LIMIT`]. Returns `Ok(None)` to fall back to a full L1
+    /// rebuild whenever any variant is evicted (so the Bloom filter and
+    /// retention counters stay bit-for-bit identical to a full rebuild).
+    async fn try_incremental_l1_compaction(
+        &self,
+        prev_hc: &Hotcache,
+        new_attributed: &[AttributedEntry],
+        recalls: &RecallSet,
+        store_now: u64,
+        auth_scheme: &Ed25519TokenScheme<'_>,
+        loaded_shards: &mut BTreeMap<usize, Vec<Record>>,
+    ) -> Result<Option<(Hotcache, Vec<(Digest, Vec<Record>)>, usize)>, CompactError> {
+        let shards = &prev_hc.shards;
+        let n = shards.len();
+        if n == 0 {
+            return Ok(None);
+        }
+
+        // Precompute composite keys for all new WAL entries once.
+        let new_with_ck: Vec<(Vec<u8>, &AttributedEntry)> = new_attributed
+            .iter()
+            .map(|ae| (composite_key(&ae.entry.ns, &ae.entry.key), ae))
+            .collect();
+
+        // Mark every existing shard overlapped by any new key (plus the tail
+        // shard when inserting past the end of the multimap).
+        let mut raw_runs: Vec<(usize, usize)> = Vec::with_capacity(new_with_ck.len());
+        for (ck, _) in &new_with_ck {
+            let pos = shards.partition_point(|m| m.max_key.as_slice() < ck.as_slice());
+            if pos >= n {
+                raw_runs.push((n - 1, n - 1));
+            } else {
+                let mut end = pos;
+                while end + 1 < n && shards[end + 1].min_key.as_slice() <= ck.as_slice() {
+                    end += 1;
+                }
+                raw_runs.push((pos, end));
+            }
+        }
+        let mut runs = coalesce_shard_runs(raw_runs);
+
+        let by_ns_fn = |_: &[u8]| NsRetention::default();
+        let ns_rank_fn = |_: &[u8]| 0u64;
+        let size_of_fn = |v: &Variant| u64::try_from(v.metadata.len()).unwrap_or(u64::MAX);
+        let protected_fn = |_: &[Variant], _: &Variant| false;
+        let prio_var_fn = |_: &Variant| 0u64;
+        let policy = RetentionPolicy {
+            by_ns: &by_ns_fn,
+            ns_rank: &ns_rank_fn,
+            size_of: &size_of_fn,
+            protected_by_live: &protected_fn,
+            eviction_priority: &prio_var_fn,
+        };
+
+        type CutShardRun = ((usize, usize), Vec<(ZoneShardMeta, Vec<Record>)>);
+        let final_run_cuts: Vec<CutShardRun>;
+        loop {
+            let needed: Vec<usize> = runs
+                .iter()
+                .flat_map(|&(lo, hi)| lo..=hi)
+                .filter(|idx| !loaded_shards.contains_key(idx))
+                .collect();
+            self.fetch_shard_indices(shards, &needed, loaded_shards)
+                .await?;
+
+            let mut extended = false;
+            let mut next_runs: Vec<(usize, usize)> = Vec::with_capacity(runs.len());
+            let mut cuts: Vec<CutShardRun> = Vec::with_capacity(runs.len());
+            let mut assigned_total = 0usize;
+
+            for &(lo, hi) in &runs {
+                let mut base_records = Vec::new();
+                for idx in lo..=hi {
+                    if let Some(recs) = loaded_shards.get(&idx) {
+                        base_records.extend(recs.iter().cloned());
+                    }
+                }
+                let run_attributed: Vec<AttributedEntry> = new_with_ck
+                    .iter()
+                    .filter(|(ck, _)| {
+                        let ge_lo = lo == 0 || shards[lo - 1].max_key.as_slice() < ck.as_slice();
+                        let le_hi = hi + 1 == n || ck.as_slice() <= shards[hi].max_key.as_slice();
+                        ge_lo && le_hi
+                    })
+                    .map(|(_, ae)| (*ae).clone())
+                    .collect();
+                assigned_total += run_attributed.len();
+
+                let overlaid = overlay_attributed(auth_scheme, &base_records, &run_attributed)?;
+                let run_variants: Vec<Variant> = overlaid.iter().map(record_to_variant).collect();
+                let plan =
+                    plan_compaction_retention(&policy, recalls, &[], store_now, &run_variants);
+                if !plan.evicted_variants.is_empty() {
+                    // Evictions can clear Bloom bits or alter cross-shard
+                    // totals; fall back cleanly to a full L1 rebuild (reusing
+                    // every shard already in `loaded_shards`).
+                    return Ok(None);
+                }
+
+                let cut_shards = prolly_leaf_shards(&overlaid)?;
+                let closes_cleanly = if hi + 1 == n {
+                    true
+                } else if let Some((_, last_recs)) = cut_shards.last() {
+                    last_recs.len() == MULTIMAP_SHARD_LIMIT
+                        || last_recs
+                            .last()
+                            .is_some_and(|r| prolly_boundary_record_key(0, &r.rkey))
+                } else {
+                    false
+                };
+
+                if !closes_cleanly && hi + 1 < n {
+                    next_runs.push((lo, hi + 1));
+                    extended = true;
+                } else {
+                    next_runs.push((lo, hi));
+                    cuts.push(((lo, hi), cut_shards));
+                }
+            }
+
+            if assigned_total != new_with_ck.len() {
+                return Ok(None);
+            }
+
+            if !extended {
+                final_run_cuts = cuts;
+                break;
+            }
+            runs = coalesce_shard_runs(next_runs);
+        }
+
+        // Splice newly cut shards back into the untouched zone-shard list.
+        let mut new_metas: Vec<ZoneShardMeta> = Vec::with_capacity(n + final_run_cuts.len());
+        let mut touched_external: Vec<(Digest, Vec<Record>)> = Vec::new();
+        let mut touched_retained = 0usize;
+        let mut cursor = 0usize;
+        for ((lo, hi), cut_shards) in final_run_cuts {
+            if cursor < lo {
+                new_metas.extend_from_slice(&shards[cursor..lo]);
+            }
+            for (meta, recs) in cut_shards {
+                touched_retained += recs.len();
+                touched_external.push((meta.node_id, recs));
+                new_metas.push(meta);
+            }
+            cursor = hi + 1;
+        }
+        if cursor < n {
+            new_metas.extend_from_slice(&shards[cursor..n]);
+        }
+
+        // Update the packed Bloom filter incrementally: since no records were
+        // evicted, OR-ing the 2 hash positions for every new WAL entry yields
+        // the exact same bitset as rebuilding over all retained records.
+        let mut bloom = prev_hc.bloom.clone();
+        let num_bits = self.config.bloom_bits;
+        for ae in new_attributed {
+            let i0 = bloom_bit_index(num_bits, 0, &ae.entry.ns, &ae.entry.key);
+            let i1 = bloom_bit_index(num_bits, 1, &ae.entry.ns, &ae.entry.key);
+            bloom[i0 >> 3] |= 1u8 << (i0 & 7);
+            bloom[i1 >> 3] |= 1u8 << (i1 & 7);
+        }
+
+        let root = shard_tree_root(&new_metas)?;
+        let top_levels: Vec<(Vec<u8>, Digest)> = new_metas
+            .iter()
+            .map(|s| (s.max_key.clone(), s.node_id))
+            .collect();
+        let hotcache = Hotcache {
+            root,
+            top_levels,
+            shards: new_metas,
+            bloom_bits: num_bits,
+            bloom,
+        };
+
+        Ok(Some((hotcache, touched_external, touched_retained)))
     }
 
     async fn build_pack_dir_rows(
@@ -1516,6 +1796,22 @@ impl<B: ObjectStore> Compactor<B> {
         }
         Ok(())
     }
+}
+
+/// Sorts and merges overlapping or adjacent inclusive shard index ranges.
+fn coalesce_shard_runs(mut raw: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
+    raw.sort_unstable();
+    let mut out: Vec<(usize, usize)> = Vec::with_capacity(raw.len());
+    for (lo, hi) in raw {
+        if let Some(last) = out.last_mut()
+            && lo <= last.1.saturating_add(1)
+        {
+            last.1 = last.1.max(hi);
+            continue;
+        }
+        out.push((lo, hi));
+    }
+    out
 }
 
 fn empty_envelope() -> Envelope {
@@ -1753,6 +2049,192 @@ mod tests {
             .await?;
         let err = compactor.run_once_with_lease(&mut held).await;
         assert!(matches!(err, Err(CompactError::StoreUuidRotated)));
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn incremental_shard_compaction_matches_full_rebuild_bit_for_bit() -> TestResult {
+        let bucket = MemoryBucket::with_clock(2_000, 0);
+        let nonces = CounterNonceSource::default();
+        let store_rec = StoreRecord::new([0xCC; 16]);
+        let _ = bucket
+            .create("STORE", Bytes::from(store_rec.encode()?))
+            .await?;
+
+        let issuer_sk = SigningKey::from_bytes(&[0x51; 32]);
+        let writer_sk = SigningKey::from_bytes(&[0x62; 32]);
+        let root = RootBlock {
+            subject: b"ci-writer".to_vec(),
+            grants: vec![
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![
+                            Segment::Literal(b"wal".to_vec()),
+                            Segment::Literal(b"ci-writer".to_vec()),
+                        ],
+                        rest: false,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+                Grant {
+                    domain: Domain::Public,
+                    pattern: Pattern {
+                        segments: vec![Segment::Literal(b"catalog".to_vec())],
+                        rest: true,
+                    },
+                    verbs: vec![Verb::Commit],
+                },
+            ],
+            expiry: 50_000,
+            holder: writer_sk.verifying_key().to_bytes().to_vec(),
+            claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), b"ci-writer".to_vec())],
+        };
+        let token = issue_token_ed25519(&issuer_sk, root)?;
+
+        // Seed 600 initial L1 records across ~10+ Prolly shards via Tick 1.
+        let mut all_wal_entries = Vec::new();
+        let mut batch1 = MicroBatch::empty(1_024, 1_048_576, 16);
+        for i in 0..600u32 {
+            let key = format!("pkg-{i:04}").into_bytes();
+            let entry = WalEntry {
+                ns: b"nix".to_vec(),
+                key,
+                content_id: Digest::new(*blake3::hash(&i.to_le_bytes()).as_bytes()),
+                metadata: b"m".to_vec(),
+                attested_at: 2_000,
+                kind: EntryKind::Live,
+            };
+            all_wal_entries.push(entry.clone());
+            batch1.stage_entry(entry, &[]);
+        }
+        let seg1 = batch1.flush_segment(
+            &Ed25519StrictScheme,
+            store_rec.catalog_id().to_vec(),
+            Domain::Public,
+            b"ci-writer".to_vec(),
+            1,
+            GENESIS_HASH,
+            0,
+            token.clone(),
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?;
+        let seg1_hash = segment_hash(&seg1)?;
+        let seg1_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"ci-writer".to_vec(),
+            seq: 1,
+        })
+        .render()?;
+        let _ = bucket
+            .create(&seg1_key, Bytes::from(seg1.encode()?))
+            .await?;
+
+        let keys = CompactorKeys::new([0x73; 32], [0x84; 32])?;
+        let mut config = CompactorConfig::with_defaults("compactor-inc", Domain::Public, keys);
+        config
+            .issuer_keys
+            .push(issuer_sk.verifying_key().to_bytes().to_vec());
+        let clock = Arc::new(ManualClock::new(10, 2_000));
+        let compactor = Compactor::open(bucket, "", &nonces, clock.clone(), config).await?;
+
+        let mut held = None;
+        let r1 = compactor.run_once_with_lease(&mut held).await?;
+        assert!(r1.compacted);
+        assert_eq!(r1.manifest_seq, 1);
+
+        // Append Tick 2 WAL segment hitting: before first key, middle keys,
+        // update of existing key, and past last key (exercising all boundary cases).
+        let delta_keys = [
+            b"aaa-before-first".to_vec(),
+            b"pkg-0050-mid".to_vec(),
+            b"pkg-0200".to_vec(),
+            b"pkg-0412-mid".to_vec(),
+            b"zzz-after-last".to_vec(),
+        ];
+        let mut batch2 = MicroBatch::empty(64, 65_536, 16);
+        for (idx, key) in delta_keys.iter().enumerate() {
+            let entry = WalEntry {
+                ns: b"nix".to_vec(),
+                key: key.clone(),
+                content_id: Digest::new(*blake3::hash(key).as_bytes()),
+                metadata: vec![u8::try_from(idx).unwrap_or(0)],
+                attested_at: 2_010,
+                kind: EntryKind::Live,
+            };
+            all_wal_entries.push(entry.clone());
+            batch2.stage_entry(entry, &[]);
+        }
+        let seg2 = batch2.flush_segment(
+            &Ed25519StrictScheme,
+            store_rec.catalog_id().to_vec(),
+            Domain::Public,
+            b"ci-writer".to_vec(),
+            2,
+            seg1_hash,
+            1,
+            token,
+            &writer_sk.to_bytes(),
+            Vec::new(),
+        )?;
+        let seg2_key = (WalKey::Segment {
+            domain: Domain::Public,
+            writer: b"ci-writer".to_vec(),
+            seq: 2,
+        })
+        .render()?;
+        compactor.store().backend().advance(10);
+        clock.advance(10);
+        let _ = compactor
+            .store()
+            .backend()
+            .create(&seg2_key, Bytes::from(seg2.encode()?))
+            .await?;
+
+        let r2 = compactor.run_once_with_lease(&mut held).await?;
+        assert!(r2.compacted);
+        assert_eq!(r2.manifest_seq, 2);
+
+        // Load Manifest 2 produced by incremental shard compaction.
+        let m2_key = (CatalogKey::Manifest {
+            domain: Domain::Public,
+            epoch: r2.lease_epoch,
+            seq: 2,
+        })
+        .render()?;
+        let m2_bytes = compactor
+            .store()
+            .backend()
+            .get(&m2_key)
+            .await?
+            .ok_or("missing manifest 2")?
+            .value;
+        let m2 = Manifest::decode(&m2_bytes)?;
+
+        // Compute the ground-truth full rebuild from all WAL entries from scratch.
+        let dummy_env = empty_envelope();
+        let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+        let ps1 = PulledSegment {
+            key_seq: 1,
+            segment: seg1,
+            server_created_at: 2_000,
+        };
+        let ps2 = PulledSegment {
+            key_seq: 2,
+            segment: seg2,
+            server_created_at: 2_010,
+        };
+        let mut all_attr = attribute_segment(&ps1);
+        all_attr.extend(attribute_segment(&ps2));
+        let full_records = overlay_attributed(&auth_scheme, &[], &all_attr)?;
+        let (full_hc, _) = build_hotcache_with_shards(&full_records, DEFAULT_BLOOM_BITS)?;
+        let full_hc_hash = domain_hash(HOTCACHE_DOMAIN, &full_hc.encode()?);
+
+        // Bit-for-bit identical `tree_root` and `hotcache_hash`!
+        assert_eq!(m2.tree_root, full_hc.root);
+        assert_eq!(m2.hotcache_hash, full_hc_hash);
 
         Ok(())
     }

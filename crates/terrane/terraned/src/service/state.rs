@@ -6,10 +6,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use axum::body::Bytes;
 use terrane_authz::{Envelope, Proof, TokenBundle, WireScheme, verify_ed25519_strict};
 use terrane_catalog::{
-    Budget, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult, QuorumPolicy, RecallSet, Record,
-    RouterEnv, ScopedLabel, Selector, TrustScope, Variant, check_freshness, is_recalled,
-    merge_records, normalize_records, pull_writer_slots, record_of_attributed, scan_writer_slots,
-    select_from_tiers, sort_tiers_desc, tombstone_supersedes, variant_of_record,
+    Budget, EntryKind, FreshnessMode, GENESIS_HASH, OverlayResult, PulledSlot, QuorumPolicy,
+    RecallSet, Record, RouterEnv, ScopedLabel, Selector, TrustScope, Variant, check_freshness,
+    is_recalled, merge_records, normalize_records, record_of_attributed, scan_writer_slots,
+    segment_hash, select_from_tiers, sort_tiers_desc, tombstone_supersedes, validate_segment,
+    variant_of_record,
 };
 use terrane_config::{
     Exposure, Rev, SurfaceKind, parse_freshness, parse_selector_spec, parse_view,
@@ -59,24 +60,26 @@ pub(super) struct ObjectIndex {
 
 impl ObjectIndex {
     pub(super) fn index_pack_bytes(&mut self, pack_bytes: &[u8], codec: &HardenedZstdCodec) {
-        let Ok(frames) = PackScanner::scan(pack_bytes) else {
+        let Ok(frames) = PackScanner::scan_borrowed(pack_bytes) else {
             return;
         };
         for frame in frames {
-            let decoded_bytes = match frame.codec {
+            let owned_buf;
+            let decoded_bytes: &[u8] = match frame.codec {
                 PackCodec::Raw => frame.stored,
                 PackCodec::Zstd => {
                     let limit = max_decompressed(frame.kind);
-                    let Ok(bytes) = codec.decompress_bounded(&frame.stored, limit) else {
+                    let Ok(bytes) = codec.decompress_bounded(frame.stored, limit) else {
                         continue;
                     };
-                    bytes
+                    owned_buf = bytes;
+                    &owned_buf
                 }
             };
-            let id = object_id(frame.kind, &decoded_bytes);
+            let id = object_id(frame.kind, decoded_bytes);
             match frame.kind {
                 Kind::Commit => {
-                    if let Ok(commit) = decode_commit(&decoded_bytes) {
+                    if let Ok(commit) = decode_commit(decoded_bytes) {
                         let mut kids = Vec::with_capacity(1 + commit.parents.len());
                         kids.push(commit.tree);
                         kids.extend_from_slice(&commit.parents);
@@ -84,7 +87,7 @@ impl ObjectIndex {
                     }
                 }
                 Kind::Node => {
-                    if let Ok(node) = decode_node(&decoded_bytes) {
+                    if let Ok(node) = decode_node(decoded_bytes) {
                         let mut kids = Vec::new();
                         match node {
                             StoredNode::Inner { children, .. } => {
@@ -109,7 +112,7 @@ impl ObjectIndex {
                     }
                 }
                 Kind::Manifest => {
-                    if let Ok(manifest) = decode_manifest(&decoded_bytes) {
+                    if let Ok(manifest) = decode_manifest(decoded_bytes) {
                         let kids: Vec<Digest> = manifest.chunks.iter().map(|c| c.0).collect();
                         self.children.insert(id, kids);
                     }
@@ -209,6 +212,70 @@ impl PackLruCache {
     }
 }
 
+/// Cache key for pre-verified L0 WAL segment validation:
+/// `(domain, writer, key_seq, segment_hash, server_created_at)`.
+pub(super) type VerifiedWalKey = (Domain, Vec<u8>, u64, Digest, u64);
+
+/// Cached result of cryptographically validating one L0 WAL segment under the
+/// gateway's immutable issuer set and catalog ID.
+#[derive(Debug, Clone)]
+pub(super) enum VerifiedWalSlot {
+    /// Segment passed `validate_segment`; holds its pre-derived [`Record`]s.
+    Valid(Vec<Record>),
+    /// Segment failed `validate_segment` (cached so corrupt slots are not
+    /// re-verified on every refresh or hydration).
+    Invalid,
+}
+
+/// Tracks which domains and catalog namespaces changed during a write batch or
+/// store refresh so surface hydration only rebuilds affected surfaces.
+#[derive(Debug, Clone, Default)]
+pub(super) struct DirtySurfaces {
+    /// Global change (e.g., global recall or initial startup): hydrate all surfaces.
+    pub(super) all: bool,
+    /// Domain-wide change (e.g., new L1 manifest, endorsement, or domain recall).
+    pub(super) domains_all: BTreeSet<Domain>,
+    /// Specific `(domain, namespace)` pairs touched by new L0 WAL entries.
+    pub(super) namespaces: BTreeSet<(Domain, Vec<u8>)>,
+}
+
+impl DirtySurfaces {
+    pub(super) fn all() -> Self {
+        Self {
+            all: true,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        !self.all && self.domains_all.is_empty() && self.namespaces.is_empty()
+    }
+
+    pub(super) fn affects_surface(&self, surface: SurfaceId, domain: &Domain) -> bool {
+        if self.all || self.domains_all.contains(domain) {
+            return true;
+        }
+        match surface {
+            SurfaceId::Nix => self
+                .namespaces
+                .contains(&(domain.clone(), NIX_NAMESPACE.to_vec())),
+            SurfaceId::Reapi => {
+                self.namespaces
+                    .contains(&(domain.clone(), REAPI_CAS_NAMESPACE.to_vec()))
+                    || self
+                        .namespaces
+                        .contains(&(domain.clone(), REAPI_AC_NAMESPACE.to_vec()))
+            }
+            SurfaceId::Oci => self
+                .namespaces
+                .contains(&(domain.clone(), OCI_NAMESPACE.to_vec())),
+            SurfaceId::Actions => self
+                .namespaces
+                .contains(&(domain.clone(), ACTIONS_NAMESPACE.to_vec())),
+        }
+    }
+}
+
 /// Mutable gateway state guarded by an async lock inside
 /// [`super::TerranedService`].
 #[derive(Debug, Clone, Default)]
@@ -239,6 +306,9 @@ pub struct TerranedState {
     pub(super) local_added_wal_packs: BTreeMap<(Domain, Vec<u8>, Digest), u64>,
     /// Local WAL segments appended keyed by `(domain, writer, seq) -> epoch`.
     pub(super) local_added_wals: BTreeMap<(Domain, Vec<u8>, u64), u64>,
+    /// Pre-verified L0 WAL segment validation cache avoiding repeated Ed25519
+    /// signature checks across surface hydrations and store refreshes.
+    pub(super) verified_wal_cache: BTreeMap<VerifiedWalKey, VerifiedWalSlot>,
 }
 
 impl TerranedState {
@@ -628,13 +698,14 @@ fn record_to_basic_variant(rec: &Record) -> Variant {
 /// recalled tombstones, superseded entries, and active recalls, and returning
 /// `(winner, all_live_cosigners_for_winner)` per `(ns, key)`.
 fn effective_live_records_for_exposure(
-    state: &TerranedState,
+    state: &mut TerranedState,
     config: &TerranedConfig,
     domain: &Domain,
     exposure_selector: Option<&Selector>,
     exposure_freshness: Option<FreshnessMode>,
     now: u64,
 ) -> Vec<(Record, Vec<Digest>)> {
+    let active_recalls = state.active_recalls_for(domain, config);
     let Some(shelf) = state.gateway.store.get_shelf(domain) else {
         return Vec::new();
     };
@@ -661,7 +732,6 @@ fn effective_live_records_for_exposure(
         }
     }
 
-    let active_recalls = state.active_recalls_for(domain, config);
     let stub_proof = Proof {
         timestamp: 0,
         nonce: Vec::new(),
@@ -670,23 +740,83 @@ fn effective_live_records_for_exposure(
     let stub_env = Envelope::of(b"", b"", b"", &stub_proof);
     let auth_scheme = WireScheme::new(verify_ed25519_strict, &stub_env);
     let budget = Budget::standard();
+    let wal_cache = &mut state.verified_wal_cache;
 
     let mut l0_records = Vec::new();
     for (writer, objs) in &shelf.catalog.wals {
         let wm = shelf.catalog.writer_watermark_entry(writer);
-        let slots = pull_writer_slots(
-            &Ed25519StrictScheme,
-            &auth_scheme,
-            &config.issuers,
-            budget,
-            &catalog_id,
-            domain,
-            writer,
-            objs,
-        );
+        let mut slots = Vec::new();
+        for item in objs {
+            if item.key_seq < wm.seq {
+                continue;
+            }
+            match &item.parsed {
+                None => slots.push(PulledSlot::Corrupt(item.key_seq)),
+                Some(ps) => {
+                    if ps.key_seq != item.key_seq || ps.segment.header.writer_id != *writer {
+                        slots.push(PulledSlot::Corrupt(item.key_seq));
+                        continue;
+                    }
+                    let Ok(sh) = segment_hash(&ps.segment) else {
+                        slots.push(PulledSlot::Corrupt(item.key_seq));
+                        continue;
+                    };
+                    let cache_key = (
+                        domain.clone(),
+                        writer.clone(),
+                        ps.key_seq,
+                        sh,
+                        ps.server_created_at,
+                    );
+                    let is_valid = match wal_cache.get(&cache_key) {
+                        Some(VerifiedWalSlot::Valid(_)) => true,
+                        Some(VerifiedWalSlot::Invalid) => false,
+                        None => {
+                            let ok = validate_segment(
+                                &Ed25519StrictScheme,
+                                &auth_scheme,
+                                &config.issuers,
+                                budget,
+                                &catalog_id,
+                                domain,
+                                ps,
+                            );
+                            if ok {
+                                let derived: Vec<Record> = terrane_catalog::attribute_segment(ps)
+                                    .iter()
+                                    .filter_map(|ae| record_of_attributed(&auth_scheme, ae).ok())
+                                    .collect();
+                                wal_cache.insert(cache_key, VerifiedWalSlot::Valid(derived));
+                            } else {
+                                wal_cache.insert(cache_key, VerifiedWalSlot::Invalid);
+                            }
+                            ok
+                        }
+                    };
+                    if is_valid {
+                        slots.push(PulledSlot::Valid(Box::new(ps.clone())));
+                    } else {
+                        slots.push(PulledSlot::Corrupt(item.key_seq));
+                    }
+                }
+            }
+        }
         if let OverlayResult::Ok { entries, .. } = scan_writer_slots(writer, wm, &slots) {
-            for item in entries {
-                if let Ok(rec) = record_of_attributed(&auth_scheme, &item) {
+            let mut seen_segs: BTreeSet<(u64, Digest, u64)> = BTreeSet::new();
+            for item in &entries {
+                if !seen_segs.insert((item.seq, item.segment_hash, item.server_created_at)) {
+                    continue;
+                }
+                let cache_key = (
+                    domain.clone(),
+                    writer.clone(),
+                    item.seq,
+                    item.segment_hash,
+                    item.server_created_at,
+                );
+                if let Some(VerifiedWalSlot::Valid(recs)) = wal_cache.get(&cache_key) {
+                    l0_records.extend(recs.iter().cloned());
+                } else if let Ok(rec) = record_of_attributed(&auth_scheme, item) {
                     l0_records.push(rec);
                 }
             }
@@ -816,11 +946,26 @@ pub(super) fn hydrate_all_surfaces(
     config: &TerranedConfig,
     now: u64,
 ) {
+    hydrate_dirty_surfaces(state, packs, config, now, &DirtySurfaces::all());
+}
+
+/// Incrementally hydrates only the enabled protocol surfaces whose `(domain,
+/// namespace)` slice was touched in `dirty`.
+pub(super) fn hydrate_dirty_surfaces(
+    state: &mut TerranedState,
+    packs: &PackLruCache,
+    config: &TerranedConfig,
+    now: u64,
+    dirty: &DirtySurfaces,
+) {
+    if dirty.is_empty() {
+        return;
+    }
     let codec = HardenedZstdCodec::default();
 
     for surface in SurfaceId::ALL {
         let policy = state.surfaces.policy(surface).clone();
-        if !policy.enabled {
+        if !policy.enabled || !dirty.affects_surface(surface, &policy.domain) {
             continue;
         }
         let records = effective_live_records_for_exposure(

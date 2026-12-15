@@ -16,7 +16,7 @@
 //! node has `level >= 1`, and inner child `count` sums are checked against
 //! `u64` overflow.
 
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_cbor::{CborError, CborValue, Decoder, Encoder};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::ident::object_id;
 use terrane_core::prolly::PRODUCTION_LIMIT;
@@ -426,6 +426,115 @@ pub fn node_from_cbor(value: &CborValue) -> Result<StoredNode, FormatError> {
     Ok(node)
 }
 
+fn write_content_cbor(enc: &mut Encoder, content: &ContentRef) {
+    enc.write_array_header(2);
+    match content {
+        ContentRef::Inline(id) => {
+            enc.write_uint(0);
+            enc.write_bytes(id.as_bytes());
+        }
+        ContentRef::Chunked(id) => {
+            enc.write_uint(1);
+            enc.write_bytes(id.as_bytes());
+        }
+    }
+}
+
+fn write_entry_cbor(enc: &mut Encoder, entry: &StoredEntry) {
+    match entry {
+        StoredEntry::File {
+            executable,
+            size,
+            content,
+        } => {
+            enc.write_array_header(4);
+            enc.write_uint(0);
+            enc.write_uint(u64::from(*executable));
+            enc.write_uint(*size);
+            write_content_cbor(enc, content);
+        }
+        StoredEntry::Symlink(target) => {
+            enc.write_array_header(2);
+            enc.write_uint(1);
+            enc.write_bytes(target);
+        }
+        StoredEntry::Dir(root) => {
+            enc.write_array_header(2);
+            enc.write_uint(2);
+            enc.write_bytes(root.as_bytes());
+        }
+    }
+}
+
+fn map_node_cbor_err(err: CborError) -> FormatError {
+    match err {
+        CborError::UnexpectedMajorType { .. } => FormatError::InvalidLayout { kind: "node" },
+        other => FormatError::Cbor(other),
+    }
+}
+
+fn read_content_cbor(dec: &mut Decoder<'_>) -> Result<ContentRef, FormatError> {
+    let len = dec.read_array_len().map_err(map_node_cbor_err)?;
+    if len != 2 {
+        return Err(FormatError::InvalidLayout { kind: "node" });
+    }
+    let tag = dec.read_uint().map_err(map_node_cbor_err)?;
+    let id_bytes = dec.read_bytes_borrowed().map_err(map_node_cbor_err)?;
+    let id = Digest::try_from(id_bytes).map_err(|_| FormatError::InvalidLayout { kind: "node" })?;
+    match tag {
+        0 => Ok(ContentRef::Inline(id)),
+        1 => Ok(ContentRef::Chunked(id)),
+        _ => Err(FormatError::InvalidLayout { kind: "node" }),
+    }
+}
+
+fn read_entry_cbor(dec: &mut Decoder<'_>) -> Result<StoredEntry, FormatError> {
+    let len = dec.read_array_len().map_err(map_node_cbor_err)?;
+    if len == 0 {
+        return Err(FormatError::InvalidLayout { kind: "node" });
+    }
+    let tag = dec.read_uint().map_err(map_node_cbor_err)?;
+    match tag {
+        0 => {
+            if len != 4 {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            let executable = match dec.read_uint().map_err(map_node_cbor_err)? {
+                0 => false,
+                1 => true,
+                _ => return Err(FormatError::InvalidLayout { kind: "node" }),
+            };
+            let size = dec.read_uint().map_err(map_node_cbor_err)?;
+            let content = read_content_cbor(dec)?;
+            Ok(StoredEntry::File {
+                executable,
+                size,
+                content,
+            })
+        }
+        1 => {
+            if len != 2 {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            let target = dec.read_bytes_borrowed().map_err(map_node_cbor_err)?;
+            if target.len() > MAX_SYMLINK_TARGET {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            Ok(StoredEntry::Symlink(target.to_vec()))
+        }
+        2 => {
+            if len != 2 {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            let root_bytes = dec.read_bytes_borrowed().map_err(map_node_cbor_err)?;
+            let root = Digest::try_from(root_bytes)
+                .map_err(|_| FormatError::InvalidLayout { kind: "node" })?;
+            Ok(StoredEntry::Dir(root))
+        }
+        _ => Err(FormatError::InvalidLayout { kind: "node" }),
+    }
+}
+
 /// Encodes `node` into canonical CBOR bytes (`Terrane.Format.Node.encode`).
 ///
 /// # Errors
@@ -434,8 +543,32 @@ pub fn node_from_cbor(value: &CborValue) -> Result<StoredNode, FormatError> {
 /// target length, or count invariants, if the encoded node exceeds
 /// [`MAX_DECOMPRESSED_NODE_BYTES`], or if CBOR encoding fails.
 pub fn encode_node(node: &StoredNode) -> Result<Vec<u8>, FormatError> {
-    let value = node_to_cbor(node)?;
-    let encoded = cbor_encode(&value)?;
+    validate_node_invariants(node)?;
+    let estimated = 16 + node.item_count().saturating_mul(64);
+    let mut enc = Encoder::with_capacity(estimated);
+    enc.write_array_header(2);
+    match node {
+        StoredNode::Leaf(items) => {
+            enc.write_uint(0);
+            enc.write_array_header(items.len() as u64);
+            for (name, entry) in items {
+                enc.write_array_header(2);
+                enc.write_bytes(name);
+                write_entry_cbor(&mut enc, entry);
+            }
+        }
+        StoredNode::Inner { level, children } => {
+            enc.write_uint(*level);
+            enc.write_array_header(children.len() as u64);
+            for child in children {
+                enc.write_array_header(3);
+                enc.write_bytes(&child.last_name);
+                enc.write_bytes(child.id.as_bytes());
+                enc.write_uint(child.count);
+            }
+        }
+    }
+    let encoded = enc.into_bytes();
     if encoded.len() > MAX_DECOMPRESSED_NODE_BYTES {
         return Err(FormatError::InvalidLayout { kind: "node" });
     }
@@ -453,8 +586,56 @@ pub fn decode_node(bytes: &[u8]) -> Result<StoredNode, FormatError> {
     if bytes.len() > MAX_DECOMPRESSED_NODE_BYTES {
         return Err(FormatError::InvalidLayout { kind: "node" });
     }
-    let value = cbor_decode(bytes)?;
-    node_from_cbor(&value)
+    let mut dec = Decoder::new(bytes);
+    let top_len = dec.read_array_len().map_err(map_node_cbor_err)?;
+    if top_len != 2 {
+        return Err(FormatError::InvalidLayout { kind: "node" });
+    }
+    let level = dec.read_uint().map_err(map_node_cbor_err)?;
+    let count = dec.read_array_len().map_err(map_node_cbor_err)?;
+    if count > MAX_NODE_ITEMS {
+        return Err(FormatError::NodeTooLarge {
+            count,
+            max: MAX_NODE_ITEMS,
+        });
+    }
+
+    let node = if level == 0 {
+        let mut items = Vec::with_capacity(count);
+        for _ in 0..count {
+            let pair_len = dec.read_array_len().map_err(map_node_cbor_err)?;
+            if pair_len != 2 {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            let name = dec.read_bytes_borrowed().map_err(map_node_cbor_err)?;
+            let entry = read_entry_cbor(&mut dec)?;
+            items.push((name.to_vec(), entry));
+        }
+        StoredNode::Leaf(items)
+    } else {
+        let mut children = Vec::with_capacity(count);
+        for _ in 0..count {
+            let triple_len = dec.read_array_len().map_err(map_node_cbor_err)?;
+            if triple_len != 3 {
+                return Err(FormatError::InvalidLayout { kind: "node" });
+            }
+            let last_name = dec.read_bytes_borrowed().map_err(map_node_cbor_err)?;
+            let id_bytes = dec.read_bytes_borrowed().map_err(map_node_cbor_err)?;
+            let id = Digest::try_from(id_bytes)
+                .map_err(|_| FormatError::InvalidLayout { kind: "node" })?;
+            let child_count = dec.read_uint().map_err(map_node_cbor_err)?;
+            children.push(ChildSummary {
+                last_name: last_name.to_vec(),
+                id,
+                count: child_count,
+            });
+        }
+        StoredNode::Inner { level, children }
+    };
+
+    dec.finish().map_err(map_node_cbor_err)?;
+    validate_node_invariants(&node)?;
+    Ok(node)
 }
 
 /// Computes the domain-separated BLAKE3 identifier of `node` (`Terrane.Format.Node.idOf`).

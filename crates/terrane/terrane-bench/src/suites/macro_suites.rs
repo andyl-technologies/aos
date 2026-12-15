@@ -45,6 +45,7 @@ use terrane_catalog::wal::{
     EntryKind, GENESIS_HASH, SegmentHeader, WalEntry, WalSegment, Watermark, merkle_root,
     segment_hash, segment_preimage,
 };
+use terrane_cli::DirectObjectLoader;
 use terrane_compact::{Compactor, CompactorConfig, CompactorKeys};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::content::Manifest as FileManifest;
@@ -66,7 +67,7 @@ use terrane_gc::{CatalogTiming, Collector, GcConfig};
 use terrane_index::{IndexBuilder, IndexView};
 use terrane_mount::mount::ROOT_INO;
 use terrane_mount::surface::ReaderMode;
-use terrane_pack::{PackBody, PackBuilder, PackScanner, encode_index, index_for};
+use terrane_pack::{PackBody, PackBuilder, PackScanner, encode_index, index_for, index_of};
 use terrane_store::{
     CounterNonceSource, ManualClock, MemoryBucket, ObjectStore, OpenMode, TypedStore,
 };
@@ -94,6 +95,7 @@ pub async fn run_macro_suites(
     run_gateway_http(quick, filter, tracker, out).await?;
     run_edge_rtt(quick, filter, tracker, out).await?;
     run_host_stack(quick, filter, tracker, out)?;
+    run_cli_demand(quick, filter, tracker, out).await?;
     Ok(())
 }
 
@@ -2232,6 +2234,192 @@ fn run_host_stack(
             },
         )?);
     }
+
+    Ok(())
+}
+
+/// Benchmarks `DirectObjectLoader` demand-driven range checkout of 1 target
+/// commit+tree+file from a store holding 20 MiB of unrelated packs (2 MiB in
+/// `--quick` mode), reporting exact GET bytes, `get_range` calls, and peak heap.
+async fn run_cli_demand(
+    quick: bool,
+    filter: Option<&str>,
+    tracker: &dyn AllocTracker,
+    out: &mut Vec<BenchMeasurement>,
+) -> Result<(), BenchError> {
+    const SUITE: &str = "cli_demand";
+    const BENCH: &str = "cli_demand_checkout_vs_store";
+    if !BenchConfig::matches_str(filter, SUITE, BENCH) {
+        return Ok(());
+    }
+
+    let bucket = MemoryBucket::with_clock(1_700_000_000, 0);
+    let store_rec = StoreRecord::new([0xD5; 16]);
+    let _ = bucket
+        .create(
+            "STORE",
+            Bytes::from(store_rec.encode().map_err(|e| fixture_err(BENCH, e))?),
+        )
+        .await
+        .map_err(|e| fixture_err(BENCH, e))?;
+
+    // Populate unrelated bulk packs (20 MiB full, 2 MiB quick) so eager
+    // `load_all_objects` would download & buffer the entire store.
+    let unrelated_pack_count: usize = if quick { 2 } else { 20 };
+    for p in 0..unrelated_pack_count {
+        let mut builder = PackBuilder::new();
+        for c in 0..4usize {
+            let chunk = deterministic_bytes((p as u64) * 31 + c as u64 + 1, 256 * 1024);
+            builder
+                .add(PackBody::store_raw(Kind::Chunk, chunk))
+                .map_err(|e| fixture_err(BENCH, e))?;
+        }
+        let pack_bytes = builder.close().map_err(|e| fixture_err(BENCH, e))?;
+        let pack_id = object_id(Kind::Pack, &pack_bytes);
+        let idx = index_of(&pack_bytes).map_err(|e| fixture_err(BENCH, e))?;
+        let idx_bytes = encode_index(&idx).map_err(|e| fixture_err(BENCH, e))?;
+        let mut nonce = [0u8; NONCE_BYTES];
+        nonce[0..8].copy_from_slice(&(p as u64 + 1).to_le_bytes());
+        let pkey = StoreKey::Pack {
+            domain: Domain::Public,
+            id: pack_id,
+            nonce,
+        }
+        .render()
+        .map_err(|e| fixture_err(BENCH, e))?;
+        let ikey = StoreKey::Index {
+            domain: Domain::Public,
+            id: pack_id,
+            nonce,
+        }
+        .render()
+        .map_err(|e| fixture_err(BENCH, e))?;
+        let _ = bucket
+            .create(&pkey, Bytes::from(pack_bytes))
+            .await
+            .map_err(|e| fixture_err(BENCH, e))?;
+        let _ = bucket
+            .create(&ikey, Bytes::from(idx_bytes))
+            .await
+            .map_err(|e| fixture_err(BENCH, e))?;
+    }
+
+    // Create 1 small target commit + 1-file Prolly tree + 4 KiB inline chunk.
+    let target_payload = deterministic_bytes(999, 4 * 1024);
+    let target_chunk_id = object_id(Kind::Chunk, &target_payload);
+    let target_cref = ContentRef::Inline(target_chunk_id);
+    let leaf = StoredNode::Leaf(vec![(
+        b"README.md".to_vec(),
+        StoredEntry::File {
+            content: target_cref,
+            size: target_payload.len() as u64,
+            executable: false,
+        },
+    )]);
+    let leaf_bytes = encode_node(&leaf).map_err(|e| fixture_err(BENCH, e))?;
+    let leaf_id = object_id(Kind::Node, &leaf_bytes);
+
+    let signer_sk = SigningKey::from_bytes(&[0x77; 32]);
+    let unsigned = StoredCommit {
+        tree: leaf_id,
+        parents: Vec::new(),
+        author: "bench".to_owned(),
+        time: 1_700_000_000,
+        message: "target".to_owned(),
+        token: Digest::ZERO,
+        signer: signer_sk.verifying_key().to_bytes().to_vec(),
+        signature: Vec::new(),
+    };
+    let signed = sign_commit(&Ed25519StrictScheme, &signer_sk.to_bytes(), &unsigned)
+        .map_err(|e| fixture_err(BENCH, e))?;
+    let commit_bytes = encode_commit(&signed).map_err(|e| fixture_err(BENCH, e))?;
+    let commit_id = object_id(Kind::Commit, &commit_bytes);
+
+    // Seal data pack (target chunk) + metadata pack (leaf node + commit).
+    for (tag, bodies) in [
+        (
+            100u64,
+            vec![PackBody::store_raw(Kind::Chunk, target_payload.clone())],
+        ),
+        (
+            101u64,
+            vec![
+                PackBody::store_raw(Kind::Node, leaf_bytes),
+                PackBody::store_raw(Kind::Commit, commit_bytes),
+            ],
+        ),
+    ] {
+        let mut builder = PackBuilder::new();
+        for body in bodies {
+            builder.add(body).map_err(|e| fixture_err(BENCH, e))?;
+        }
+        let pack_bytes = builder.close().map_err(|e| fixture_err(BENCH, e))?;
+        let pack_id = object_id(Kind::Pack, &pack_bytes);
+        let idx = index_of(&pack_bytes).map_err(|e| fixture_err(BENCH, e))?;
+        let idx_bytes = encode_index(&idx).map_err(|e| fixture_err(BENCH, e))?;
+        let mut nonce = [0u8; NONCE_BYTES];
+        nonce[0..8].copy_from_slice(&tag.to_le_bytes());
+        let pkey = StoreKey::Pack {
+            domain: Domain::Public,
+            id: pack_id,
+            nonce,
+        }
+        .render()
+        .map_err(|e| fixture_err(BENCH, e))?;
+        let ikey = StoreKey::Index {
+            domain: Domain::Public,
+            id: pack_id,
+            nonce,
+        }
+        .render()
+        .map_err(|e| fixture_err(BENCH, e))?;
+        let _ = bucket
+            .create(&pkey, Bytes::from(pack_bytes))
+            .await
+            .map_err(|e| fixture_err(BENCH, e))?;
+        let _ = bucket
+            .create(&ikey, Bytes::from(idx_bytes))
+            .await
+            .map_err(|e| fixture_err(BENCH, e))?;
+    }
+
+    let iters = if quick { 2 } else { 20 };
+    let warmup = if quick { 1 } else { 3 };
+
+    out.push(
+        measure_async(
+            SUITE,
+            BENCH,
+            warmup,
+            iters,
+            target_payload.len() as u64,
+            tracker,
+            || {
+                let c = CountingStore::new(bucket.clone());
+                let s: Arc<dyn ObjectStore> = Arc::new(c.clone());
+                async move {
+                    let mut loader = DirectObjectLoader::open(s, &Domain::Public)
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e.message))?;
+                    let commit = loader
+                        .load_commit(&commit_id)
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e.message))?;
+                    let tree = loader
+                        .load_tree(&commit.tree)
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e.message))?;
+                    let bytes = loader
+                        .read_file_content(&target_cref)
+                        .await
+                        .map_err(|e| fixture_err(BENCH, e.message))?;
+                    black_box((tree, bytes.len()));
+                    Ok(c.snapshot())
+                }
+            },
+        )
+        .await?,
+    );
 
     Ok(())
 }

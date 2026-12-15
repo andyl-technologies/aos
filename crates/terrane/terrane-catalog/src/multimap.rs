@@ -20,7 +20,7 @@
 
 use terrane_authz::TokenSignatureScheme;
 use terrane_authz::token::{domain_from_cbor, domain_to_cbor};
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_cbor::{CborValue, Decoder, Encoder, decode as cbor_decode, encode as cbor_encode};
 use terrane_core::base::{Digest, valid_utf8};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey, valid_catalog_namespace, valid_writer_name};
@@ -29,7 +29,8 @@ use terrane_format::records::STORE_UUID_LEN;
 use crate::error::CatalogError;
 use crate::wal::{
     AttributedEntry, EntryKind, GENESIS_HASH, Watermark, compute_unsigned_payload_hash,
-    compute_variant_id, digest_from_cbor, domain_hash,
+    compute_variant_id, digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor,
+    read_domain_cbor, write_domain_cbor,
 };
 
 /// Domain-separation prefix for external multimap shard digests.
@@ -241,7 +242,11 @@ impl EntryValue {
     ///
     /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
-        Ok(cbor_encode(&self.to_cbor())?)
+        let mut enc = Encoder::with_capacity(
+            128 + self.metadata.len() + self.origin_claims.len().saturating_mul(32),
+        );
+        write_entry_value_cbor(&mut enc, self);
+        Ok(enc.into_bytes())
     }
 
     /// Decodes an [`EntryValue`] from canonical CBOR bytes.
@@ -250,9 +255,125 @@ impl EntryValue {
     ///
     /// Returns [`CatalogError`] on invalid CBOR or layout.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let val = read_entry_value_cbor(&mut dec)?;
+        dec.finish().map_err(|e| map_cbor_err(e, "entry_value"))?;
+        Ok(val)
     }
+}
+
+pub(crate) fn write_entry_value_cbor(enc: &mut Encoder, val: &EntryValue) {
+    enc.write_array_header(7);
+    enc.write_bytes(val.content_id.as_bytes());
+    enc.write_bytes(val.unsigned_payload_hash.as_bytes());
+    enc.write_bytes(val.writer_token_id.as_bytes());
+    enc.write_bytes(&val.metadata);
+    enc.write_array_header(val.origin_claims.len() as u64);
+    for (k, v) in &val.origin_claims {
+        enc.write_array_header(2);
+        enc.write_bytes(k);
+        enc.write_bytes(v);
+    }
+    enc.write_uint(val.attested_at);
+    enc.write_uint(val.kind.tag());
+}
+
+pub(crate) fn read_entry_value_cbor(dec: &mut Decoder<'_>) -> Result<EntryValue, CatalogError> {
+    let len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "entry_value"))?;
+    if len != 7 {
+        return Err(CatalogError::InvalidLayout {
+            kind: "entry_value",
+        });
+    }
+    let content_id = read_digest_cbor(dec, "entry_value")?;
+    let unsigned_payload_hash = read_digest_cbor(dec, "entry_value")?;
+    let writer_token_id = read_digest_cbor(dec, "entry_value")?;
+    let metadata = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "entry_value"))?
+        .to_vec();
+    let label_count = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "entry_value"))?;
+    let mut origin_claims = Vec::with_capacity(label_count.min(256));
+    for _ in 0..label_count {
+        let pair_len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "entry_value.label"))?;
+        if pair_len != 2 {
+            return Err(CatalogError::InvalidLayout {
+                kind: "entry_value.label",
+            });
+        }
+        let k = dec
+            .read_bytes_borrowed()
+            .map_err(|e| map_cbor_err(e, "entry_value.label"))?;
+        let v = dec
+            .read_bytes_borrowed()
+            .map_err(|e| map_cbor_err(e, "entry_value.label"))?;
+        if k.contains(&0x00) || v.contains(&0x00) {
+            return Err(CatalogError::MalformedValue {
+                kind: "entry_value.label",
+            });
+        }
+        origin_claims.push((k.to_vec(), v.to_vec()));
+    }
+    let attested_at = dec
+        .read_uint()
+        .map_err(|e| map_cbor_err(e, "entry_value"))?;
+    let kind_tag = dec
+        .read_uint()
+        .map_err(|e| map_cbor_err(e, "entry_value"))?;
+    let kind = EntryKind::from_tag(kind_tag).ok_or(CatalogError::InvalidLayout {
+        kind: "entry_value",
+    })?;
+    Ok(EntryValue {
+        content_id,
+        unsigned_payload_hash,
+        writer_token_id,
+        metadata,
+        origin_claims,
+        attested_at,
+        kind,
+    })
+}
+
+pub(crate) fn write_record_cbor(enc: &mut Encoder, rec: &Record) {
+    enc.write_array_header(4);
+    enc.write_bytes(&rec.rkey.ns);
+    enc.write_bytes(&rec.rkey.key);
+    enc.write_bytes(rec.rkey.variant_id.as_bytes());
+    write_entry_value_cbor(enc, &rec.val);
+}
+
+pub(crate) fn read_record_cbor(dec: &mut Decoder<'_>) -> Result<Record, CatalogError> {
+    let len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "record"))?;
+    if len != 4 {
+        return Err(CatalogError::InvalidLayout { kind: "record" });
+    }
+    let ns = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "record"))?;
+    let key = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "record"))?;
+    if !valid_catalog_namespace(ns) || key.contains(&0x00) {
+        return Err(CatalogError::MalformedValue { kind: "record" });
+    }
+    let variant_id = read_digest_cbor(dec, "record")?;
+    let val = read_entry_value_cbor(dec)?;
+    Ok(Record {
+        rkey: RecordKey {
+            ns: ns.to_vec(),
+            key: key.to_vec(),
+            variant_id,
+        },
+        val,
+    })
 }
 
 /// Deterministic, associative, commutative, idempotent join on [`EntryValue`]s
@@ -272,8 +393,8 @@ pub fn merge_value(a: &EntryValue, b: &EntryValue) -> EntryValue {
     if b.attested_at > a.attested_at {
         return b.clone();
     }
-    let ea = cbor_encode(&a.to_cbor()).unwrap_or_default();
-    let eb = cbor_encode(&b.to_cbor()).unwrap_or_default();
+    let ea = a.encode().unwrap_or_default();
+    let eb = b.encode().unwrap_or_default();
     if ea <= eb { a.clone() } else { b.clone() }
 }
 
@@ -339,7 +460,14 @@ impl Record {
     ///
     /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
-        Ok(cbor_encode(&self.to_cbor())?)
+        let mut enc = Encoder::with_capacity(
+            160 + self.rkey.ns.len()
+                + self.rkey.key.len()
+                + self.val.metadata.len()
+                + self.val.origin_claims.len().saturating_mul(32),
+        );
+        write_record_cbor(&mut enc, self);
+        Ok(enc.into_bytes())
     }
 
     /// Decodes a [`Record`] from canonical CBOR bytes.
@@ -348,8 +476,10 @@ impl Record {
     ///
     /// Returns [`CatalogError`] on invalid CBOR or layout.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let rec = read_record_cbor(&mut dec)?;
+        dec.finish().map_err(|e| map_cbor_err(e, "record"))?;
+        Ok(rec)
     }
 
     /// Returns whether this record satisfies all `recordLayout` invariants
@@ -371,8 +501,21 @@ impl Record {
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn encode_shard(records: &[Record]) -> Result<Vec<u8>, CatalogError> {
-    let val = CborValue::Array(records.iter().map(Record::to_cbor).collect());
-    Ok(cbor_encode(&val)?)
+    let estimated: usize = 8 + records
+        .iter()
+        .map(|r| {
+            160 + r.rkey.ns.len()
+                + r.rkey.key.len()
+                + r.val.metadata.len()
+                + r.val.origin_claims.len().saturating_mul(32)
+        })
+        .sum::<usize>();
+    let mut enc = Encoder::with_capacity(estimated);
+    enc.write_array_header(records.len() as u64);
+    for rec in records {
+        write_record_cbor(&mut enc, rec);
+    }
+    Ok(enc.into_bytes())
 }
 
 /// Decodes an external multimap shard (`Vec<Record>`) from canonical CBOR bytes (`decodeShard`).
@@ -381,14 +524,13 @@ pub fn encode_shard(records: &[Record]) -> Result<Vec<u8>, CatalogError> {
 ///
 /// Returns [`CatalogError`] on invalid CBOR or record layout.
 pub fn decode_shard(bytes: &[u8]) -> Result<Vec<Record>, CatalogError> {
-    let val = cbor_decode(bytes)?;
-    let items = val
-        .as_array()
-        .ok_or(CatalogError::InvalidLayout { kind: "shard" })?;
-    let mut records = Vec::with_capacity(items.len());
-    for item in items {
-        records.push(Record::from_cbor(item)?);
+    let mut dec = Decoder::new(bytes);
+    let count = dec.read_array_len().map_err(|e| map_cbor_err(e, "shard"))?;
+    let mut records = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        records.push(read_record_cbor(&mut dec)?);
     }
+    dec.finish().map_err(|e| map_cbor_err(e, "shard"))?;
     Ok(records)
 }
 
@@ -558,6 +700,27 @@ pub fn prolly_boundary(level: u8, name: &[u8]) -> bool {
     val < MULTIMAP_BOUNDARY_THRESHOLD
 }
 
+/// Computes [`prolly_boundary`] for a [`RecordKey`] without allocating an
+/// intermediate `encode_bytes()` vector
+/// (`"entries\0" || ns || 0x00 || key || 0x00 || variant_id`).
+#[must_use]
+pub fn prolly_boundary_record_key(level: u8, rkey: &RecordKey) -> bool {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(PROLLY_BOUNDARY_DOMAIN);
+    hasher.update(&[0x00, level]);
+    hasher.update(b"entries");
+    hasher.update(&[0x00]);
+    hasher.update(&rkey.ns);
+    hasher.update(&[0x00]);
+    hasher.update(&rkey.key);
+    hasher.update(&[0x00]);
+    hasher.update(rkey.variant_id.as_bytes());
+    let digest = hasher.finalize();
+    let bytes = digest.as_bytes();
+    let val = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    val < MULTIMAP_BOUNDARY_THRESHOLD
+}
+
 /// Deterministic Prolly chunking (`Terrane.Prolly.cut`): splits `items` into
 /// non-empty chunks of at most `limit` items, closing a chunk whenever `ends(item)`
 /// is true or the chunk reaches `limit`.
@@ -662,6 +825,40 @@ pub fn shards_ordered(shards: &[ZoneShardMeta]) -> bool {
     shards.windows(2).all(|w| w[0].max_key <= w[1].min_key)
 }
 
+pub(crate) fn write_zone_shard_meta_cbor(enc: &mut Encoder, meta: &ZoneShardMeta) {
+    enc.write_array_header(3);
+    enc.write_bytes(&meta.min_key);
+    enc.write_bytes(&meta.max_key);
+    enc.write_bytes(meta.node_id.as_bytes());
+}
+
+pub(crate) fn read_zone_shard_meta_cbor(
+    dec: &mut Decoder<'_>,
+) -> Result<ZoneShardMeta, CatalogError> {
+    let len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "zone_shard_meta"))?;
+    if len != 3 {
+        return Err(CatalogError::InvalidLayout {
+            kind: "zone_shard_meta",
+        });
+    }
+    let min_key = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "zone_shard_meta"))?
+        .to_vec();
+    let max_key = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "zone_shard_meta"))?
+        .to_vec();
+    let node_id = read_digest_cbor(dec, "zone_shard_meta")?;
+    Ok(ZoneShardMeta {
+        min_key,
+        max_key,
+        node_id,
+    })
+}
+
 /// Splits a canonical `records` slice into Prolly leaf shards, pairing each
 /// chunk with its [`ZoneShardMeta`] (`Terrane.Multimap.prollyLeafShards`).
 ///
@@ -671,46 +868,71 @@ pub fn shards_ordered(shards: &[ZoneShardMeta]) -> bool {
 pub fn prolly_leaf_shards(
     records: &[Record],
 ) -> Result<Vec<(ZoneShardMeta, Vec<Record>)>, CatalogError> {
-    let chunks = prolly_cut(
-        MULTIMAP_SHARD_LIMIT,
-        |r: &Record| prolly_boundary(0, &r.rkey.encode_bytes()),
-        records,
-    );
-    let mut out = Vec::with_capacity(chunks.len());
-    for chunk in chunks {
-        if let Some(first) = chunk.first() {
-            let mut min_key = composite_key(&first.rkey.ns, &first.rkey.key);
-            let mut max_key = min_key.clone();
-            for rec in &chunk[1..] {
-                let ck = composite_key(&rec.rkey.ns, &rec.rkey.key);
-                if ck < min_key {
-                    min_key = ck.clone();
-                }
-                if ck > max_key {
-                    max_key = ck;
-                }
+    let cap = MULTIMAP_SHARD_LIMIT.max(1);
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    while start < records.len() {
+        let mut end = start;
+        while end < records.len() {
+            let should_cut = prolly_boundary_record_key(0, &records[end].rkey);
+            end += 1;
+            if should_cut || (end - start) >= cap {
+                break;
             }
-            let node_id = shard_digest(&chunk)?;
-            out.push((
-                ZoneShardMeta {
-                    min_key,
-                    max_key,
-                    node_id,
-                },
-                chunk,
-            ));
         }
+        let slice = &records[start..end];
+        let mut min_idx = 0usize;
+        let mut max_idx = 0usize;
+        for (i, rec) in slice.iter().enumerate().skip(1) {
+            let k = (rec.rkey.ns.as_slice(), rec.rkey.key.as_slice());
+            let cur_min = (
+                slice[min_idx].rkey.ns.as_slice(),
+                slice[min_idx].rkey.key.as_slice(),
+            );
+            if k < cur_min {
+                min_idx = i;
+            }
+            let cur_max = (
+                slice[max_idx].rkey.ns.as_slice(),
+                slice[max_idx].rkey.key.as_slice(),
+            );
+            if k > cur_max {
+                max_idx = i;
+            }
+        }
+        let min_key = composite_key(&slice[min_idx].rkey.ns, &slice[min_idx].rkey.key);
+        let max_key = if max_idx == min_idx {
+            min_key.clone()
+        } else {
+            composite_key(&slice[max_idx].rkey.ns, &slice[max_idx].rkey.key)
+        };
+        let node_id = shard_digest(slice)?;
+        out.push((
+            ZoneShardMeta {
+                min_key,
+                max_key,
+                node_id,
+            },
+            slice.to_vec(),
+        ));
+        start = end;
     }
     Ok(out)
 }
 
 fn hash_shard_level1(domain: &[u8], shards: &[ZoneShardMeta]) -> Result<Digest, CatalogError> {
-    let vals: Vec<CborValue> = shards.iter().map(ZoneShardMeta::to_cbor).collect();
-    let encoded = cbor_encode(&CborValue::Array(vec![
-        CborValue::Uint(1),
-        CborValue::Array(vals),
-    ]))?;
-    Ok(domain_hash(domain, &encoded))
+    let estimated: usize = 8 + shards
+        .iter()
+        .map(|s| 40 + s.min_key.len() + s.max_key.len())
+        .sum::<usize>();
+    let mut enc = Encoder::with_capacity(estimated);
+    enc.write_array_header(2);
+    enc.write_uint(1);
+    enc.write_array_header(shards.len() as u64);
+    for shard in shards {
+        write_zone_shard_meta_cbor(&mut enc, shard);
+    }
+    Ok(domain_hash(domain, enc.as_bytes()))
 }
 
 fn hash_shard_inner(
@@ -718,20 +940,17 @@ fn hash_shard_inner(
     level: u64,
     children: &[(Vec<u8>, Digest)],
 ) -> Result<Digest, CatalogError> {
-    let child_vals: Vec<CborValue> = children
-        .iter()
-        .map(|(k, d)| {
-            CborValue::Array(vec![
-                CborValue::Bytes(k.clone()),
-                CborValue::Bytes(d.as_bytes().to_vec()),
-            ])
-        })
-        .collect();
-    let encoded = cbor_encode(&CborValue::Array(vec![
-        CborValue::Uint(level),
-        CborValue::Array(child_vals),
-    ]))?;
-    Ok(domain_hash(domain, &encoded))
+    let estimated: usize = 16 + children.iter().map(|(k, _)| 40 + k.len()).sum::<usize>();
+    let mut enc = Encoder::with_capacity(estimated);
+    enc.write_array_header(2);
+    enc.write_uint(level);
+    enc.write_array_header(children.len() as u64);
+    for (k, d) in children {
+        enc.write_array_header(2);
+        enc.write_bytes(k);
+        enc.write_bytes(d.as_bytes());
+    }
+    Ok(domain_hash(domain, enc.as_bytes()))
 }
 
 /// Computes the canonical Prolly Merkle root over a list of [`ZoneShardMeta`]
@@ -1019,7 +1238,27 @@ impl Manifest {
     ///
     /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
-        Ok(cbor_encode(&self.to_cbor())?)
+        let mut enc = Encoder::with_capacity(256 + self.watermarks.len().saturating_mul(64));
+        enc.write_array_header(12);
+        enc.write_bytes(&self.catalog_id);
+        write_domain_cbor(&mut enc, &self.domain)?;
+        enc.write_uint(self.seq);
+        enc.write_uint(self.prev_seq);
+        enc.write_bytes(self.prev_manifest_hash.as_bytes());
+        enc.write_bytes(self.tree_root.as_bytes());
+        enc.write_bytes(self.pack_dir_root.as_bytes());
+        enc.write_array_header(self.watermarks.len() as u64);
+        for (w, wm) in &self.watermarks {
+            enc.write_array_header(3);
+            enc.write_bytes(w);
+            enc.write_uint(wm.seq);
+            enc.write_bytes(wm.wal_hash.as_bytes());
+        }
+        enc.write_bytes(self.recall_root.as_bytes());
+        enc.write_bytes(self.hotcache_hash.as_bytes());
+        enc.write_uint(self.compactor_epoch);
+        enc.write_uint(self.created_at);
+        Ok(enc.into_bytes())
     }
 
     /// Decodes a [`Manifest`] from canonical CBOR bytes (`decodeManifest`).
@@ -1028,8 +1267,81 @@ impl Manifest {
     ///
     /// Returns [`CatalogError`] on invalid CBOR or layout.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "manifest"))?;
+        if len != 12 {
+            return Err(CatalogError::InvalidLayout { kind: "manifest" });
+        }
+        let catalog_id = dec
+            .read_bytes_borrowed()
+            .map_err(|e| map_cbor_err(e, "manifest"))?
+            .to_vec();
+        let domain = read_domain_cbor(&mut dec, "manifest")?;
+        let seq = dec.read_uint().map_err(|e| map_cbor_err(e, "manifest"))?;
+        let prev_seq = dec.read_uint().map_err(|e| map_cbor_err(e, "manifest"))?;
+        let prev_manifest_hash = read_digest_cbor(&mut dec, "manifest")?;
+        let tree_root = read_digest_cbor(&mut dec, "manifest")?;
+        let pack_dir_root = read_digest_cbor(&mut dec, "manifest")?;
+        let wm_count = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "manifest"))?;
+        let mut watermarks = Vec::with_capacity(wm_count.min(1024));
+        for _ in 0..wm_count {
+            let wm_len = dec
+                .read_array_len()
+                .map_err(|e| map_cbor_err(e, "manifest.watermark"))?;
+            if wm_len != 3 {
+                return Err(CatalogError::InvalidLayout {
+                    kind: "manifest.watermark",
+                });
+            }
+            let w = dec
+                .read_bytes_borrowed()
+                .map_err(|e| map_cbor_err(e, "manifest.watermark"))?
+                .to_vec();
+            let wm_seq = dec
+                .read_uint()
+                .map_err(|e| map_cbor_err(e, "manifest.watermark"))?;
+            let wm_hash = read_digest_cbor(&mut dec, "manifest.watermark")?;
+            if !valid_writer_name(&w) || (wm_seq == 0 && wm_hash != GENESIS_HASH) {
+                return Err(CatalogError::MalformedValue {
+                    kind: "manifest.watermark",
+                });
+            }
+            watermarks.push((
+                w,
+                Watermark {
+                    seq: wm_seq,
+                    wal_hash: wm_hash,
+                },
+            ));
+        }
+        let recall_root = read_digest_cbor(&mut dec, "manifest")?;
+        let hotcache_hash = read_digest_cbor(&mut dec, "manifest")?;
+        let compactor_epoch = dec.read_uint().map_err(|e| map_cbor_err(e, "manifest"))?;
+        let created_at = dec.read_uint().map_err(|e| map_cbor_err(e, "manifest"))?;
+        dec.finish().map_err(|e| map_cbor_err(e, "manifest"))?;
+
+        let manifest = Self {
+            catalog_id,
+            domain,
+            seq,
+            prev_seq,
+            prev_manifest_hash,
+            tree_root,
+            pack_dir_root,
+            watermarks,
+            recall_root,
+            hotcache_hash,
+            compactor_epoch,
+            created_at,
+        };
+        if !manifest.is_well_formed() {
+            return Err(CatalogError::MalformedValue { kind: "manifest" });
+        }
+        Ok(manifest)
     }
 }
 

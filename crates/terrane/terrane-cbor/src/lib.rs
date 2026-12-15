@@ -45,7 +45,7 @@ pub mod encode;
 pub mod error;
 pub mod value;
 
-pub use decode::{DEFAULT_MAX_DEPTH, MAX_CBOR_DEPTH, decode, decode_with_max_depth};
+pub use decode::{DEFAULT_MAX_DEPTH, Decoder, MAX_CBOR_DEPTH, decode, decode_with_max_depth};
 pub use encode::{Encoder, encode};
 pub use error::CborError;
 pub use value::CborValue;

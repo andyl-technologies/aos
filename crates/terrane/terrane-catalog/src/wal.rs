@@ -26,7 +26,7 @@ use terrane_authz::{
     TokenSignatureScheme, Verb, WriterBinding, split_components, valid_writer_id, well_formed,
     within_limits,
 };
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_cbor::{CborError, CborValue, Decoder, Encoder, encode as cbor_encode};
 use terrane_core::base::{Digest, valid_utf8_name};
 use terrane_format::commit::SignatureScheme;
 use terrane_format::domain::Domain;
@@ -207,7 +207,10 @@ impl WalEntry {
         if !self.is_well_formed() {
             return Err(CatalogError::MalformedValue { kind: "wal_entry" });
         }
-        Ok(cbor_encode(&self.to_cbor())?)
+        let mut enc =
+            Encoder::with_capacity(64 + self.ns.len() + self.key.len() + self.metadata.len());
+        write_wal_entry_cbor(&mut enc, self);
+        Ok(enc.into_bytes())
     }
 
     /// Decodes a [`WalEntry`] from canonical CBOR bytes.
@@ -216,9 +219,117 @@ impl WalEntry {
     ///
     /// Returns [`CatalogError`] on invalid CBOR or layout.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let entry = read_wal_entry_cbor(&mut dec)?;
+        dec.finish().map_err(|e| map_cbor_err(e, "wal_entry"))?;
+        Ok(entry)
     }
+}
+
+pub(crate) fn map_cbor_err(err: CborError, kind: &'static str) -> CatalogError {
+    match err {
+        CborError::UnexpectedMajorType { .. } => CatalogError::InvalidLayout { kind },
+        other => CatalogError::Cbor(other),
+    }
+}
+
+pub(crate) fn read_digest_cbor(
+    dec: &mut Decoder<'_>,
+    kind: &'static str,
+) -> Result<Digest, CatalogError> {
+    let raw = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, kind))?;
+    Digest::try_from(raw).map_err(|_| CatalogError::InvalidLayout { kind })
+}
+
+pub(crate) fn write_domain_cbor(enc: &mut Encoder, domain: &Domain) -> Result<(), CatalogError> {
+    match domain {
+        Domain::Public => {
+            enc.write_uint(0);
+            Ok(())
+        }
+        Domain::Private(name) => Ok(enc.write_text_bytes(name)?),
+    }
+}
+
+pub(crate) fn read_domain_cbor(
+    dec: &mut Decoder<'_>,
+    kind: &'static str,
+) -> Result<Domain, CatalogError> {
+    match dec.peek_major().map_err(|e| map_cbor_err(e, kind))? {
+        0 => {
+            let n = dec.read_uint().map_err(|e| map_cbor_err(e, kind))?;
+            if n == 0 {
+                Ok(Domain::Public)
+            } else {
+                Err(CatalogError::InvalidLayout { kind })
+            }
+        }
+        3 => {
+            let text = dec
+                .read_text_borrowed()
+                .map_err(|e| map_cbor_err(e, kind))?;
+            let domain = Domain::Private(text.as_bytes().to_vec());
+            if domain.is_valid() {
+                Ok(domain)
+            } else {
+                Err(CatalogError::MalformedValue { kind })
+            }
+        }
+        2 | 4 | 5 => Err(CatalogError::InvalidLayout { kind }),
+        m => Err(CatalogError::Cbor(CborError::UnsupportedMajorType {
+            major: m,
+        })),
+    }
+}
+
+pub(crate) fn write_wal_entry_cbor(enc: &mut Encoder, entry: &WalEntry) {
+    enc.write_array_header(6);
+    enc.write_bytes(&entry.ns);
+    enc.write_bytes(&entry.key);
+    enc.write_bytes(entry.content_id.as_bytes());
+    enc.write_bytes(&entry.metadata);
+    enc.write_uint(entry.attested_at);
+    enc.write_uint(entry.kind.tag());
+}
+
+pub(crate) fn read_wal_entry_cbor(dec: &mut Decoder<'_>) -> Result<WalEntry, CatalogError> {
+    let len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "wal_entry"))?;
+    if len != 6 {
+        return Err(CatalogError::InvalidLayout { kind: "wal_entry" });
+    }
+    let ns = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "wal_entry"))?
+        .to_vec();
+    let key = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "wal_entry"))?
+        .to_vec();
+    let content_id = read_digest_cbor(dec, "wal_entry")?;
+    let metadata = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "wal_entry"))?
+        .to_vec();
+    let attested_at = dec.read_uint().map_err(|e| map_cbor_err(e, "wal_entry"))?;
+    let kind_tag = dec.read_uint().map_err(|e| map_cbor_err(e, "wal_entry"))?;
+    let kind =
+        EntryKind::from_tag(kind_tag).ok_or(CatalogError::InvalidLayout { kind: "wal_entry" })?;
+    let entry = WalEntry {
+        ns,
+        key,
+        content_id,
+        metadata,
+        attested_at,
+        kind,
+    };
+    if !entry.is_well_formed() {
+        return Err(CatalogError::MalformedValue { kind: "wal_entry" });
+    }
+    Ok(entry)
 }
 
 /// Computes the canonical unsigned-payload recall hash for `(domain, entry)`
@@ -232,16 +343,16 @@ pub fn compute_unsigned_payload_hash(
     domain: &Domain,
     entry: &WalEntry,
 ) -> Result<Digest, CatalogError> {
-    let val = CborValue::Array(vec![
-        domain_to_cbor(domain),
-        CborValue::Bytes(entry.ns.clone()),
-        CborValue::Bytes(entry.key.clone()),
-        CborValue::Bytes(entry.content_id.as_bytes().to_vec()),
-        CborValue::Bytes(entry.metadata.clone()),
-        CborValue::Uint(entry.kind.tag()),
-    ]);
-    let encoded = cbor_encode(&val)?;
-    Ok(domain_hash(ENTRY_UNSIGNED_DOMAIN, &encoded))
+    let mut enc =
+        Encoder::with_capacity(64 + entry.ns.len() + entry.key.len() + entry.metadata.len());
+    enc.write_array_header(6);
+    write_domain_cbor(&mut enc, domain)?;
+    enc.write_bytes(&entry.ns);
+    enc.write_bytes(&entry.key);
+    enc.write_bytes(entry.content_id.as_bytes());
+    enc.write_bytes(&entry.metadata);
+    enc.write_uint(entry.kind.tag());
+    Ok(domain_hash(ENTRY_UNSIGNED_DOMAIN, enc.as_bytes()))
 }
 
 /// Computes the deterministic variant identifier for `(domain, writer_token_id, entry)`
@@ -255,13 +366,13 @@ pub fn compute_variant_id(
     writer_token_id: Digest,
     entry: &WalEntry,
 ) -> Result<Digest, CatalogError> {
-    let val = CborValue::Array(vec![
-        domain_to_cbor(domain),
-        CborValue::Bytes(writer_token_id.as_bytes().to_vec()),
-        entry.to_cbor(),
-    ]);
-    let encoded = cbor_encode(&val)?;
-    Ok(domain_hash(VARIANT_ID_DOMAIN, &encoded))
+    let mut enc =
+        Encoder::with_capacity(112 + entry.ns.len() + entry.key.len() + entry.metadata.len());
+    enc.write_array_header(3);
+    write_domain_cbor(&mut enc, domain)?;
+    enc.write_bytes(writer_token_id.as_bytes());
+    write_wal_entry_cbor(&mut enc, entry);
+    Ok(domain_hash(VARIANT_ID_DOMAIN, enc.as_bytes()))
 }
 
 /// Clamps `entry.attested_at` symmetrically to
@@ -291,11 +402,14 @@ pub fn merkle_root(entries: &[WalEntry]) -> Result<Digest, CatalogError> {
 
     let mut level = Vec::with_capacity(entries.len());
     for entry in entries {
-        let encoded = cbor_encode(&entry.to_cbor())?;
-        let mut payload = Vec::with_capacity(1 + encoded.len());
-        payload.push(0x00);
-        payload.extend_from_slice(&encoded);
-        level.push(domain_hash(MERKLE_LEAF_DOMAIN, &payload));
+        let mut enc =
+            Encoder::with_capacity(64 + entry.ns.len() + entry.key.len() + entry.metadata.len());
+        write_wal_entry_cbor(&mut enc, entry);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(MERKLE_LEAF_DOMAIN);
+        hasher.update(&[0x00, 0x00]);
+        hasher.update(enc.as_bytes());
+        level.push(Digest::new(*hasher.finalize().as_bytes()));
     }
 
     while level.len() > 1 {
@@ -596,6 +710,163 @@ impl SegmentHeader {
     }
 }
 
+fn write_unsigned_segment_header_cbor(
+    enc: &mut Encoder,
+    header: &SegmentHeader,
+) -> Result<(), CatalogError> {
+    enc.write_array_header(11);
+    enc.write_bytes(&header.catalog_id);
+    write_domain_cbor(enc, &header.domain)?;
+    enc.write_bytes(&header.writer_id);
+    enc.write_uint(header.seq);
+    enc.write_bytes(header.prev_wal_hash.as_bytes());
+    enc.write_uint(header.base_l1_epoch);
+    enc.write_array_header(header.delta_packs.len() as u64);
+    for (pack_id, nonce) in &header.delta_packs {
+        enc.write_array_header(2);
+        enc.write_bytes(pack_id.as_bytes());
+        enc.write_bytes(nonce);
+    }
+    enc.write_value(&token_to_cbor(&header.token))?;
+    enc.write_bytes(header.segment_merkle_root.as_bytes());
+    enc.write_bytes(&header.filter_summary);
+    enc.write_bytes(&header.signer);
+    Ok(())
+}
+
+fn write_segment_header_cbor(
+    enc: &mut Encoder,
+    header: &SegmentHeader,
+) -> Result<(), CatalogError> {
+    enc.write_array_header(2);
+    write_unsigned_segment_header_cbor(enc, header)?;
+    enc.write_bytes(&header.signature);
+    Ok(())
+}
+
+fn read_segment_header_cbor(dec: &mut Decoder<'_>) -> Result<SegmentHeader, CatalogError> {
+    let outer_len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?;
+    if outer_len != 2 {
+        return Err(CatalogError::InvalidLayout {
+            kind: "segment_header",
+        });
+    }
+    let items_len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?;
+    if items_len != 11 {
+        return Err(CatalogError::InvalidLayout {
+            kind: "segment_header",
+        });
+    }
+    let catalog_id = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?
+        .to_vec();
+    let domain = read_domain_cbor(dec, "segment_header")?;
+    let writer_id = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?
+        .to_vec();
+    let seq = dec
+        .read_uint()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?;
+    let prev_wal_hash = read_digest_cbor(dec, "segment_header")?;
+    let base_l1_epoch = dec
+        .read_uint()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?;
+
+    let pack_count = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "segment_header.delta_packs"))?;
+    let mut delta_packs = Vec::with_capacity(pack_count.min(256));
+    for _ in 0..pack_count {
+        let pair_len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "segment_header.delta_packs"))?;
+        if pair_len != 2 {
+            return Err(CatalogError::InvalidLayout {
+                kind: "segment_header.delta_packs",
+            });
+        }
+        let pack_id = read_digest_cbor(dec, "segment_header.delta_packs")?;
+        let nonce = dec
+            .read_bytes_borrowed()
+            .map_err(|e| map_cbor_err(e, "segment_header.delta_packs"))?
+            .to_vec();
+        if nonce.len() != NONCE_BYTES {
+            return Err(CatalogError::MalformedValue {
+                kind: "segment_header.delta_packs",
+            });
+        }
+        delta_packs.push((pack_id, nonce));
+    }
+
+    let tok_val = dec
+        .read_value()
+        .map_err(|e| map_cbor_err(e, "segment_header.token"))?;
+    let segment_merkle_root = read_digest_cbor(dec, "segment_header")?;
+    let filter_summary = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?
+        .to_vec();
+    let signer = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?
+        .to_vec();
+    let signature = dec
+        .read_bytes_borrowed()
+        .map_err(|e| map_cbor_err(e, "segment_header"))?
+        .to_vec();
+
+    if catalog_id.len() != STORE_UUID_LEN
+        || !valid_writer_name(&writer_id)
+        || seq == 0
+        || signer.len() != 32
+        || signature.len() != 64
+    {
+        return Err(CatalogError::MalformedValue {
+            kind: "segment_header",
+        });
+    }
+    if !delta_packs_distinct(&delta_packs) {
+        return Err(CatalogError::MalformedValue {
+            kind: "segment_header.delta_packs",
+        });
+    }
+
+    let tok = token_from_cbor(&tok_val)?;
+    if !well_formed(&tok) || !tok_val.is_well_formed() {
+        return Err(CatalogError::MalformedValue {
+            kind: "segment_header.token",
+        });
+    }
+    let re_encoded = cbor_encode(&token_to_cbor(&tok))?;
+    let raw_tok = cbor_encode(&tok_val)?;
+    if re_encoded != raw_tok {
+        return Err(CatalogError::MalformedValue {
+            kind: "segment_header.token",
+        });
+    }
+
+    Ok(SegmentHeader {
+        catalog_id,
+        domain,
+        writer_id,
+        seq,
+        prev_wal_hash,
+        base_l1_epoch,
+        delta_packs,
+        token: tok,
+        segment_merkle_root,
+        filter_summary,
+        signer,
+        signature,
+    })
+}
+
 /// Computes the signing preimage for `header` (`Terrane.Wal.segmentPreimage`):
 /// `"terrane-wal-segment-sig-v1\0" || CBOR(unsigned_header)`.
 ///
@@ -603,11 +874,13 @@ impl SegmentHeader {
 ///
 /// Returns [`CatalogError::Cbor`] if CBOR encoding fails.
 pub fn segment_preimage(header: &SegmentHeader) -> Result<Vec<u8>, CatalogError> {
-    let encoded = cbor_encode(&header.unsigned_to_cbor())?;
+    let mut enc = Encoder::with_capacity(512);
+    write_unsigned_segment_header_cbor(&mut enc, header)?;
+    let encoded = enc.as_bytes();
     let mut out = Vec::with_capacity(SEGMENT_SIG_DOMAIN.len() + 1 + encoded.len());
     out.extend_from_slice(SEGMENT_SIG_DOMAIN);
     out.push(0x00);
-    out.extend_from_slice(&encoded);
+    out.extend_from_slice(encoded);
     Ok(out)
 }
 
@@ -662,7 +935,14 @@ impl WalSegment {
     ///
     /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
-        Ok(cbor_encode(&self.to_cbor())?)
+        let mut enc = Encoder::with_capacity(512 + self.entries.len().saturating_mul(96));
+        enc.write_array_header(2);
+        write_segment_header_cbor(&mut enc, &self.header)?;
+        enc.write_array_header(self.entries.len() as u64);
+        for entry in &self.entries {
+            write_wal_entry_cbor(&mut enc, entry);
+        }
+        Ok(enc.into_bytes())
     }
 
     /// Decodes a [`WalSegment`] from canonical CBOR bytes, enforcing
@@ -678,8 +958,25 @@ impl WalSegment {
                 kind: "wal_segment.size",
             });
         }
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let top_len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "wal_segment"))?;
+        if top_len != 2 {
+            return Err(CatalogError::InvalidLayout {
+                kind: "wal_segment",
+            });
+        }
+        let header = read_segment_header_cbor(&mut dec)?;
+        let entry_count = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "wal_segment"))?;
+        let mut entries = Vec::with_capacity(entry_count.min(1024));
+        for _ in 0..entry_count {
+            entries.push(read_wal_entry_cbor(&mut dec)?);
+        }
+        dec.finish().map_err(|e| map_cbor_err(e, "wal_segment"))?;
+        Ok(Self { header, entries })
     }
 
     /// Decodes a [`WalSegment`] using [`Budget::standard`].
@@ -699,11 +996,12 @@ impl WalSegment {
 ///
 /// Returns [`CatalogError::Cbor`] if CBOR encoding fails.
 pub fn segment_hash(segment: &WalSegment) -> Result<Digest, CatalogError> {
-    let encoded_header = cbor_encode(&segment.header.unsigned_to_cbor())?;
+    let mut enc = Encoder::with_capacity(512);
+    write_unsigned_segment_header_cbor(&mut enc, &segment.header)?;
     let mut hasher = blake3::Hasher::new();
     hasher.update(SEGMENT_ID_DOMAIN);
     hasher.update(&[0x00]);
-    hasher.update(&encoded_header);
+    hasher.update(enc.as_bytes());
     hasher.update(&segment.header.signature);
     Ok(Digest::new(*hasher.finalize().as_bytes()))
 }

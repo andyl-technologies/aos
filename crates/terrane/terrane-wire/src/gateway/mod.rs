@@ -10,6 +10,7 @@ mod codec;
 mod serve;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use terrane_authz::{
     Envelope, Proof, ReplayCache, Token, WireScheme, authorize, encode_token, well_formed,
@@ -18,7 +19,7 @@ use terrane_authz::{
 use terrane_catalog::{
     Budget, Endorsement, EntryKind, GENESIS_HASH, Hotcache, ListedWalObject, Manifest,
     PulledSegment, QuorumPolicy, RecallSet, Record, RouterEnv, Selector, Snapshot, Timestamp,
-    WalSegment, Watermark, check_freshness, segment_hash,
+    VerifiedHotcache, WalSegment, Watermark, check_freshness, segment_hash,
 };
 use terrane_core::base::Digest;
 use terrane_format::commit::SignatureScheme;
@@ -88,6 +89,11 @@ pub struct DomainCatalog {
     /// Optional authenticated L1 Hotcache + external shard store committed in
     /// `manifest.hotcache_hash` for stateless Edge fast-path lookups.
     pub hotcache: Option<HotcacheBundle>,
+    /// Optional pre-verified L1 [`VerifiedHotcache`] populated once on manifest
+    /// load so repeated gateway `CatalogGet` / `CatalogScan` requests skip
+    /// per-request Hotcache/tree/shard re-hashing while staying bound to
+    /// `manifest.tree_root` and `manifest.hotcache_hash`.
+    pub verified_hotcache: Option<Arc<VerifiedHotcache>>,
     /// Uncompacted L0 WAL objects grouped by writer ID.
     pub wals: Vec<(Vec<u8>, Vec<ListedWalObject>)>,
     /// Positive provenance endorsements.
@@ -114,6 +120,7 @@ impl DomainCatalog {
             timestamp: None,
             l1: Vec::new(),
             hotcache: None,
+            verified_hotcache: None,
             wals: Vec::new(),
             endorsements: Vec::new(),
             recalls: RecallSet::empty(),
@@ -240,6 +247,7 @@ impl DomainCatalog {
             timestamp: None,
             l1: Vec::new(),
             hotcache: None,
+            verified_hotcache: None,
             wals: self
                 .wals
                 .iter()

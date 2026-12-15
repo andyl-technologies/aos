@@ -34,7 +34,7 @@ use terrane_format::keys::valid_catalog_namespace;
 use terrane_format::records::STORE_UUID_LEN;
 
 use crate::error::CatalogError;
-use crate::hotcache::{Hotcache, hotcache_lookup};
+use crate::hotcache::{Hotcache, VerifiedHotcache, hotcache_lookup};
 use crate::multimap::{
     Manifest, Record, is_canonical, is_valid_multimap, lookup_records_sorted, manifest_hash,
     merge_records, multimap_root, normalize_records, prefix_scan_sorted, record_of_attributed,
@@ -1157,6 +1157,18 @@ where
     let mut entries = Vec::new();
     let mut quarantined = Vec::new();
     for (writer, raw_objs) in pulled_by_writer {
+        let wm = manifest.watermark_of(writer);
+        // `scan_writer_slots` inspects only `key_seq == wm.seq` (for watermark
+        // equivocation when `wm.seq > 0`) and `key_seq > wm.seq`; skip older
+        // already-compacted slots before running Ed25519 validation.
+        let relevant: Vec<ListedWalObject> = raw_objs
+            .iter()
+            .filter(|o| o.key_seq >= wm.seq)
+            .cloned()
+            .collect();
+        if relevant.is_empty() {
+            continue;
+        }
         let slots = pull_writer_slots(
             sig_scheme,
             auth_scheme,
@@ -1165,9 +1177,9 @@ where
             expected_catalog_id,
             domain,
             writer,
-            raw_objs,
+            &relevant,
         );
-        match scan_writer_slots(writer, manifest.watermark_of(writer), &slots) {
+        match scan_writer_slots(writer, wm, &slots) {
             OverlayResult::GapDetected { .. } => {
                 if reloaded_after_gap {
                     quarantined.push(writer.clone());
@@ -1788,6 +1800,282 @@ where
         }
     }
     let l1_prefix_recs = prefix_scan_sorted(l1, ns, key_prefix);
+    let prefix_recs = if l0_matching.is_empty() {
+        l1_prefix_recs
+    } else {
+        let l0_prefix_recs = normalize_records(&l0_matching);
+        merge_records(&l1_prefix_recs, &l0_prefix_recs)
+    };
+    let variants: Vec<Variant> = prefix_recs
+        .iter()
+        .map(|r| variant_of_record(env, policies, &local_labels, endorsements, &closure_of, r))
+        .collect();
+    let rows = select_prefix(env, snap, ts, &variants, sel, ns, key_prefix, extra_recalls);
+    if ns == REFS_SPACE {
+        Some(
+            rows.into_iter()
+                .filter(|(k, _)| catalog_key_permitted(env, token, ns, k))
+                .collect(),
+        )
+    } else {
+        Some(rows)
+    }
+}
+
+/// Authorized point lookup backed by a pre-verified [`VerifiedHotcache`].
+///
+/// Enforces the exact same token, selector, freshness, manifest/snapshot
+/// binding, and L0 WAL overlay checks as [`hotcache_authorized_select`], while
+/// avoiding per-request `Hotcache` / Prolly tree / shard re-hashing.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn verified_hotcache_authorized_select<S, A, L, C>(
+    env: &RouterEnv<'_, S, A>,
+    token: &Token,
+    possession: &[u8],
+    manifest: &Manifest,
+    vhc: &VerifiedHotcache,
+    budget: Budget,
+    pulled_by_writer: &[(Vec<u8>, Vec<ListedWalObject>)],
+    snap: &Snapshot,
+    ts: Option<&Timestamp>,
+    policies: &[QuorumPolicy],
+    local_labels: L,
+    endorsements: &[Endorsement],
+    closure_of: C,
+    sel: &Selector,
+    ns: &[u8],
+    key: &[u8],
+    reloaded_after_gap: bool,
+    extra_recalls: &RecallSet,
+) -> Option<Variant>
+where
+    S: SignatureScheme,
+    A: TokenSignatureScheme,
+    L: Fn(&Record) -> Vec<(Vec<u8>, Vec<u8>)>,
+    C: Fn(&Record) -> Option<Digest>,
+{
+    if !valid_catalog_namespace(ns) || !token_wire_ok(token) {
+        return None;
+    }
+    if !catalog_key_authorized(env, token, possession, ns, key) {
+        return None;
+    }
+    if !selector_admitted_by_token(token, sel) {
+        return None;
+    }
+    if !freshness_policy_allowed(env.min_freshness, sel.freshness) {
+        return None;
+    }
+    if !manifest_snapshot_bound(env, manifest, snap) {
+        return None;
+    }
+    let l1_key_recs = vhc.lookup(manifest, ns, key)?;
+    let l0_entries = collect_validated_wal_entries(
+        env.sig_scheme,
+        env.auth_scheme,
+        env.issuers,
+        budget,
+        env.catalog_id,
+        &env.domain,
+        manifest,
+        pulled_by_writer,
+        reloaded_after_gap,
+    )?;
+    let mut l0_matching = Vec::new();
+    for ae in &l0_entries {
+        if ae.entry.ns == ns && ae.entry.key == key {
+            l0_matching.push(record_of_attributed(env.auth_scheme, ae).ok()?);
+        }
+    }
+    let key_recs = if l0_matching.is_empty() {
+        l1_key_recs
+    } else {
+        let l0_key_recs = normalize_records(&l0_matching);
+        merge_records(&l1_key_recs, &l0_key_recs)
+    };
+    let key_variants: Vec<Variant> = key_recs
+        .iter()
+        .map(|r| variant_of_record(env, policies, &local_labels, endorsements, &closure_of, r))
+        .collect();
+    select(env, snap, ts, &key_variants, sel, ns, key, extra_recalls)
+}
+
+/// Authorized multi-variant lookup backed by a pre-verified
+/// [`VerifiedHotcache`], matching [`authorized_select_all`] without
+/// re-computing `multimap_root(l1)` on every request.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn verified_hotcache_authorized_select_all<S, A, L, C>(
+    env: &RouterEnv<'_, S, A>,
+    token: &Token,
+    possession: &[u8],
+    manifest: &Manifest,
+    vhc: &VerifiedHotcache,
+    budget: Budget,
+    pulled_by_writer: &[(Vec<u8>, Vec<ListedWalObject>)],
+    snap: &Snapshot,
+    ts: Option<&Timestamp>,
+    policies: &[QuorumPolicy],
+    local_labels: L,
+    endorsements: &[Endorsement],
+    closure_of: C,
+    sel: &Selector,
+    ns: &[u8],
+    key: &[u8],
+    reloaded_after_gap: bool,
+    extra_recalls: &RecallSet,
+) -> Option<Vec<Variant>>
+where
+    S: SignatureScheme,
+    A: TokenSignatureScheme,
+    L: Fn(&Record) -> Vec<(Vec<u8>, Vec<u8>)>,
+    C: Fn(&Record) -> Option<Digest>,
+{
+    if !valid_catalog_namespace(ns) || !token_wire_ok(token) {
+        return None;
+    }
+    if !catalog_key_authorized(env, token, possession, ns, key) {
+        return None;
+    }
+    if !selector_admitted_by_token(token, sel) {
+        return None;
+    }
+    if !freshness_policy_allowed(env.min_freshness, sel.freshness) {
+        return None;
+    }
+    if !manifest_snapshot_bound(env, manifest, snap) {
+        return None;
+    }
+    let l1_key_recs = vhc.lookup(manifest, ns, key)?;
+    let l0_entries = collect_validated_wal_entries(
+        env.sig_scheme,
+        env.auth_scheme,
+        env.issuers,
+        budget,
+        env.catalog_id,
+        &env.domain,
+        manifest,
+        pulled_by_writer,
+        reloaded_after_gap,
+    )?;
+    let mut l0_matching = Vec::new();
+    for ae in &l0_entries {
+        if ae.entry.ns == ns && ae.entry.key == key {
+            l0_matching.push(record_of_attributed(env.auth_scheme, ae).ok()?);
+        }
+    }
+    let key_recs = if l0_matching.is_empty() {
+        l1_key_recs
+    } else {
+        let l0_key_recs = normalize_records(&l0_matching);
+        merge_records(&l1_key_recs, &l0_key_recs)
+    };
+    let key_variants: Vec<Variant> = key_recs
+        .iter()
+        .map(|r| variant_of_record(env, policies, &local_labels, endorsements, &closure_of, r))
+        .collect();
+    select_all_admitted_variants(env, snap, ts, &key_variants, sel, ns, key, extra_recalls)
+}
+
+/// Authorized prefix-scan routing backed by a pre-verified
+/// [`VerifiedHotcache`], matching [`authorized_prefix_scan`] without
+/// re-computing `multimap_root(l1)` on every request.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn verified_hotcache_authorized_prefix_scan<S, A, L, C>(
+    env: &RouterEnv<'_, S, A>,
+    token: &Token,
+    possession: &[u8],
+    manifest: &Manifest,
+    vhc: &VerifiedHotcache,
+    budget: Budget,
+    pulled_by_writer: &[(Vec<u8>, Vec<ListedWalObject>)],
+    snap: &Snapshot,
+    ts: Option<&Timestamp>,
+    policies: &[QuorumPolicy],
+    local_labels: L,
+    endorsements: &[Endorsement],
+    closure_of: C,
+    sel: &Selector,
+    ns: &[u8],
+    key_prefix: &[u8],
+    reloaded_after_gap: bool,
+    extra_recalls: &RecallSet,
+) -> Option<Vec<(Vec<u8>, Variant)>>
+where
+    S: SignatureScheme,
+    A: TokenSignatureScheme,
+    L: Fn(&Record) -> Vec<(Vec<u8>, Vec<u8>)>,
+    C: Fn(&Record) -> Option<Digest>,
+{
+    if !valid_catalog_namespace(ns) || !token_wire_ok(token) {
+        return None;
+    }
+    let scan_req = if ns == REFS_SPACE {
+        AuthzRequest {
+            domain: env.domain.clone(),
+            ref_name: None,
+            verb: Verb::Read,
+        }
+    } else {
+        AuthzRequest {
+            domain: env.domain.clone(),
+            ref_name: Some(vec![CATALOG_SPACE.to_vec(), ns.to_vec()]),
+            verb: Verb::Read,
+        }
+    };
+    if !authorize(
+        env.auth_scheme,
+        env.issuers,
+        env.now,
+        token,
+        &scan_req,
+        possession,
+    ) {
+        return None;
+    }
+    if !selector_admitted_by_token(token, sel) {
+        return None;
+    }
+    if !freshness_policy_allowed(env.min_freshness, sel.freshness) {
+        return None;
+    }
+    if !check_freshness(
+        env.sig_scheme,
+        env.snapshot_keys,
+        env.ts_keys,
+        env.catalog_id,
+        &env.domain,
+        sel.freshness,
+        sel.local_floor_seq,
+        env.now,
+        snap,
+        ts,
+    ) {
+        return None;
+    }
+    if !manifest_snapshot_bound(env, manifest, snap) {
+        return None;
+    }
+    let l1_prefix_recs = vhc.prefix_scan(manifest, ns, key_prefix)?;
+    let l0_entries = collect_validated_wal_entries(
+        env.sig_scheme,
+        env.auth_scheme,
+        env.issuers,
+        budget,
+        env.catalog_id,
+        &env.domain,
+        manifest,
+        pulled_by_writer,
+        reloaded_after_gap,
+    )?;
+    let mut l0_matching = Vec::new();
+    for ae in &l0_entries {
+        if ae.entry.ns == ns && ae.entry.key.starts_with(key_prefix) {
+            l0_matching.push(record_of_attributed(env.auth_scheme, ae).ok()?);
+        }
+    }
     let prefix_recs = if l0_matching.is_empty() {
         l1_prefix_recs
     } else {

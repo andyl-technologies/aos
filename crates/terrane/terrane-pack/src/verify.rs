@@ -5,10 +5,10 @@ use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
 use thiserror::Error;
 
-use crate::index::{PackIndex, encode_index, index_for_pack_id};
+use crate::index::{PackIndex, encode_index, index_for_pack_id_borrowed};
 #[cfg(feature = "zstd")]
 use crate::pack::MAX_ZSTD_WINDOW_LOG;
-use crate::pack::{PackBody, PackCodec, PackRefusal, PackScanner, max_decompressed};
+use crate::pack::{BorrowedFrame, PackBody, PackCodec, PackRefusal, PackScanner, max_decompressed};
 
 /// Standard RFC 8878 zstd frame magic number (`0xFD2FB528`, little-endian `[28, B5, 2F, FD]`).
 #[cfg(feature = "zstd")]
@@ -382,27 +382,27 @@ impl ZstdCodec for HardenedZstdCodec {
 /// [`max_decompressed`] cap.
 pub const DEFAULT_MAX_PACK_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 
-/// Verifies a single [`PackBody`] against its per-kind decoded size cap,
-/// remaining aggregate budget, and domain-separated BLAKE3 identifier,
-/// returning the verified decoded byte length without cloning `Raw` payloads.
-fn verify_body_within_budget<C: ZstdCodec>(
-    body: &PackBody,
+/// Verifies a single zero-copy [`BorrowedFrame`] against its per-kind decoded
+/// size cap, remaining aggregate budget, and domain-separated BLAKE3
+/// identifier without cloning stored frame payloads.
+fn verify_borrowed_frame_within_budget<C: ZstdCodec>(
+    frame: &BorrowedFrame<'_>,
     codec: &C,
     remaining_budget: usize,
 ) -> Result<usize, PackRefusal> {
-    let limit = max_decompressed(body.kind).min(remaining_budget);
-    match body.codec {
+    let limit = max_decompressed(frame.kind).min(remaining_budget);
+    match frame.codec {
         PackCodec::Raw => {
-            if body.stored.len() > limit || object_id(body.kind, &body.stored) != body.id {
+            if frame.stored.len() > limit || object_id(frame.kind, frame.stored) != frame.id {
                 return Err(PackRefusal::WrongBody);
             }
-            Ok(body.stored.len())
+            Ok(frame.stored.len())
         }
         PackCodec::Zstd => {
             let decoded = codec
-                .decompress_bounded(&body.stored, limit)
+                .decompress_bounded(frame.stored, limit)
                 .map_err(|_| PackRefusal::WrongBody)?;
-            if decoded.len() > limit || object_id(body.kind, &decoded) != body.id {
+            if decoded.len() > limit || object_id(frame.kind, &decoded) != frame.id {
                 return Err(PackRefusal::WrongBody);
             }
             Ok(decoded.len())
@@ -546,14 +546,14 @@ impl PackVerifier {
         pack_bytes: &[u8],
         codec: &C,
     ) -> Result<PackIndex, PackRefusal> {
-        let bodies = PackScanner::scan(pack_bytes)?;
-        self.verify_bodies(&bodies, codec)?;
+        let frames = PackScanner::scan_borrowed(pack_bytes)?;
+        self.verify_borrowed_frames(&frames, codec)?;
 
         if object_id(Kind::Pack, pack_bytes) != claimed_id {
             return Err(PackRefusal::WrongPackId);
         }
 
-        index_for_pack_id(claimed_id, &bodies)
+        index_for_pack_id_borrowed(claimed_id, &frames)
     }
 
     /// Verifies both `pack_bytes` and uploaded `index_bytes` against `claimed_id`
@@ -570,30 +570,62 @@ impl PackVerifier {
         index_bytes: &[u8],
         codec: &C,
     ) -> Result<(Vec<PackBody>, PackIndex), PackRefusal> {
-        let bodies = PackScanner::scan(pack_bytes)?;
-        self.verify_bodies(&bodies, codec)?;
+        let frames = PackScanner::scan_borrowed(pack_bytes)?;
+        self.verify_borrowed_frames(&frames, codec)?;
 
         if object_id(Kind::Pack, pack_bytes) != claimed_id {
             return Err(PackRefusal::WrongPackId);
         }
 
-        let expected_index = index_for_pack_id(claimed_id, &bodies)?;
+        let expected_index = index_for_pack_id_borrowed(claimed_id, &frames)?;
         let expected_bytes = encode_index(&expected_index)?;
         if index_bytes != expected_bytes {
             return Err(PackRefusal::WrongIndex);
         }
 
+        let bodies = frames.iter().map(BorrowedFrame::to_owned_body).collect();
         Ok((bodies, expected_index))
     }
 
-    fn verify_bodies<C: ZstdCodec>(
+    /// Verifies both `pack_bytes` and uploaded `index_bytes` against `claimed_id`
+    /// without cloning stored frame payloads, returning zero-copy
+    /// [`BorrowedFrame`]s and the canonical [`PackIndex`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the first failing [`PackRefusal`] in specification order:
+    /// scan refusal -> `WrongBody` -> `WrongPackId` -> `WrongIndex`.
+    pub fn verify_pack_with_index_borrowed<'a, C: ZstdCodec>(
         self,
-        bodies: &[PackBody],
+        claimed_id: Digest,
+        pack_bytes: &'a [u8],
+        index_bytes: &[u8],
+        codec: &C,
+    ) -> Result<(Vec<BorrowedFrame<'a>>, PackIndex), PackRefusal> {
+        let frames = PackScanner::scan_borrowed(pack_bytes)?;
+        self.verify_borrowed_frames(&frames, codec)?;
+
+        if object_id(Kind::Pack, pack_bytes) != claimed_id {
+            return Err(PackRefusal::WrongPackId);
+        }
+
+        let expected_index = index_for_pack_id_borrowed(claimed_id, &frames)?;
+        let expected_bytes = encode_index(&expected_index)?;
+        if index_bytes != expected_bytes {
+            return Err(PackRefusal::WrongIndex);
+        }
+
+        Ok((frames, expected_index))
+    }
+
+    fn verify_borrowed_frames<C: ZstdCodec>(
+        self,
+        frames: &[BorrowedFrame<'_>],
         codec: &C,
     ) -> Result<(), PackRefusal> {
         let mut remaining_budget = self.max_decompressed_total;
-        for body in bodies {
-            let decoded_len = verify_body_within_budget(body, codec, remaining_budget)?;
+        for frame in frames {
+            let decoded_len = verify_borrowed_frame_within_budget(frame, codec, remaining_budget)?;
             remaining_budget = remaining_budget
                 .checked_sub(decoded_len)
                 .ok_or(PackRefusal::WrongBody)?;

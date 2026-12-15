@@ -28,6 +28,7 @@ mod ops_cmds;
 mod repo_cmds;
 mod store;
 
+pub use store::{DEFAULT_LOADER_CACHE_BYTES, DirectObjectLoader};
 use terrane_catalog::{FreshnessMode, Selector, Tier};
 use terrane_core::refs::RefName;
 use terrane_format::domain::Domain;

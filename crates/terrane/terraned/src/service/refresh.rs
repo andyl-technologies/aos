@@ -9,12 +9,13 @@
 //! brief write lock without touching the monotonic replay cache (Phase 3).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use axum::body::Bytes;
 use terrane_catalog::{
     Endorsement, Hotcache, ListedWalObject, Manifest, PulledSegment, RecallEntry, Record, Snapshot,
-    Timestamp, WalSegment, decode_shard, hotcache_digest, normalize_records,
-    resolve_latest_manifest_keyed, shard_digest, shard_tree_root,
+    Timestamp, VerifiedHotcache, WalSegment, decode_shard, normalize_records,
+    resolve_latest_manifest_keyed,
 };
 use terrane_core::base::{Digest, Kind};
 use terrane_core::ident::object_id;
@@ -26,7 +27,7 @@ use terrane_pack::{HardenedZstdCodec, PackIndex, decode_index};
 use terrane_store::backend::{ObjectStore as _, TypedStore};
 use terrane_wire::gateway::GatewayShelf;
 
-use super::state::{PackLruCache, hydrate_all_surfaces};
+use super::state::{DirtySurfaces, PackLruCache, hydrate_dirty_surfaces};
 use super::{DynStore, TerranedConfig, TerranedError, TerranedService, TerranedState};
 
 /// Snapshot of immutable object keys already cached in memory before Phase 2.
@@ -380,6 +381,11 @@ pub(super) fn merge_store_delta(
 ) {
     let codec = HardenedZstdCodec::default();
     let catalog_id = config.catalog_id();
+    let mut dirty_surfaces = if state.store_refresh_epoch == 0 {
+        DirtySurfaces::all()
+    } else {
+        DirtySurfaces::default()
+    };
 
     let mut dirty_domains: BTreeSet<Domain> = state.known_domains.clone();
     for (domain, _, _, _) in &delta.new_packs {
@@ -447,6 +453,7 @@ pub(super) fn merge_store_delta(
     pack_cache.retain(|k| live_locations.contains_key(k));
 
     for (domain, shelf) in &mut shelves {
+        let prev_pack_len = shelf.packs.len();
         shelf.packs.retain(|((pack_id, nonce), _)| {
             delta
                 .live_main_packs
@@ -455,6 +462,7 @@ pub(super) fn merge_store_delta(
                     .get(&(domain.clone(), *pack_id))
                     .is_some_and(|&ep| ep > start_write_epoch)
         });
+        let prev_wal_pack_len = shelf.wal_packs.len();
         shelf.wal_packs.retain(|((writer, pack_id, nonce), _)| {
             delta
                 .live_wal_packs
@@ -463,7 +471,9 @@ pub(super) fn merge_store_delta(
                     .get(&(domain.clone(), writer.clone(), *pack_id))
                     .is_some_and(|&ep| ep > start_write_epoch)
         });
+        let mut wal_evicted = false;
         for (writer, objs) in &mut shelf.catalog.wals {
+            let before = objs.len();
             objs.retain(|o| {
                 let key = (domain.clone(), writer.clone(), o.key_seq);
                 delta.live_wals.contains(&key)
@@ -471,9 +481,25 @@ pub(super) fn merge_store_delta(
                         .get(&key)
                         .is_some_and(|&ep| ep > start_write_epoch)
             });
+            if objs.len() != before {
+                wal_evicted = true;
+            }
         }
         shelf.catalog.wals.retain(|(_, objs)| !objs.is_empty());
+        if shelf.packs.len() != prev_pack_len
+            || shelf.wal_packs.len() != prev_wal_pack_len
+            || wal_evicted
+        {
+            dirty_surfaces.domains_all.insert(domain.clone());
+        }
     }
+    state.verified_wal_cache.retain(|(d, w, seq, _, _), _| {
+        let key = (d.clone(), w.clone(), *seq);
+        delta.live_wals.contains(&key)
+            || local_wals
+                .get(&key)
+                .is_some_and(|&ep| ep > start_write_epoch)
+    });
 
     for (domain, id, nonce, raw) in delta.new_packs {
         state.index.index_pack_bytes(&raw, &codec);
@@ -542,7 +568,7 @@ pub(super) fn merge_store_delta(
     }
 
     for ((domain, writer), objs) in delta.new_wals {
-        let shelf = shelves.entry(domain).or_default();
+        let shelf = shelves.entry(domain.clone()).or_default();
         let writer_entry = match shelf.catalog.wals.iter_mut().find(|(w, _)| w == &writer) {
             Some((_, existing)) => existing,
             None => {
@@ -553,6 +579,15 @@ pub(super) fn merge_store_delta(
         };
         for obj in objs {
             if !writer_entry.iter().any(|e| e.key_seq == obj.key_seq) {
+                if let Some(ps) = &obj.parsed {
+                    for entry in &ps.segment.entries {
+                        dirty_surfaces
+                            .namespaces
+                            .insert((domain.clone(), entry.ns.clone()));
+                    }
+                } else {
+                    dirty_surfaces.domains_all.insert(domain.clone());
+                }
                 writer_entry.push(obj);
             }
         }
@@ -561,24 +596,35 @@ pub(super) fn merge_store_delta(
 
     // Merge endorsements and recalls (monotone union so concurrent local writes survive).
     for (domain, mut listed_ends) in delta.endorsements {
-        let shelf = shelves.entry(domain).or_default();
+        let shelf = shelves.entry(domain.clone()).or_default();
+        let mut added = false;
         for end in listed_ends.drain(..) {
             if !shelf.catalog.endorsements.contains(&end) {
                 shelf.catalog.endorsements.push(end);
+                added = true;
             }
+        }
+        if added {
+            dirty_surfaces.domains_all.insert(domain);
         }
     }
     for (domain, listed_recalls) in delta.domain_recalls {
-        let shelf = shelves.entry(domain).or_default();
+        let shelf = shelves.entry(domain.clone()).or_default();
+        let mut added = false;
         for r in listed_recalls {
             if !shelf.catalog.recalls.entries.contains(&r) {
                 shelf.catalog.recalls.entries.push(r);
+                added = true;
             }
+        }
+        if added {
+            dirty_surfaces.domains_all.insert(domain);
         }
     }
     for r in delta.global_recalls {
         if !state.global_recalls.entries.contains(&r) {
             state.global_recalls.entries.push(r);
+            dirty_surfaces.all = true;
         }
     }
 
@@ -603,43 +649,54 @@ pub(super) fn merge_store_delta(
             latest_hint,
             listed,
         ) {
-            type VerifiedL1Snapshot = (Hotcache, Vec<(Digest, Vec<Record>)>, Vec<Record>);
-            let mut verified_l1: Option<VerifiedL1Snapshot> = None;
-            if let Some(hc) = delta
+            let next_snap = delta
+                .snapshots
+                .get(&(domain.clone(), latest.compactor_epoch, latest.seq))
+                .cloned();
+            let next_ts = delta.timestamps.get(domain).cloned();
+
+            // Reuse existing pre-verified L1 snapshot when manifest `(tree_root,
+            // hotcache_hash)` has not changed, updating only fresh timestamp/snapshot.
+            let already_verified = shelf.catalog.manifest.as_ref() == Some(&latest)
+                && shelf.catalog.verified_hotcache.as_ref().is_some_and(|vhc| {
+                    vhc.manifest_tree_root() == latest.tree_root
+                        && vhc.manifest_hotcache_hash() == latest.hotcache_hash
+                });
+            if already_verified {
+                if shelf.catalog.snapshot != next_snap || shelf.catalog.timestamp != next_ts {
+                    shelf.catalog.snapshot = next_snap;
+                    shelf.catalog.timestamp = next_ts;
+                    dirty_surfaces.domains_all.insert(domain.clone());
+                }
+            } else if let Some(hc) = delta
                 .hotcaches
                 .get(&(domain.clone(), latest.hotcache_hash))
                 .cloned()
             {
-                let mut shard_pairs = Vec::new();
+                let mut shard_pairs = Vec::with_capacity(hc.shards.len());
                 let mut all_records = Vec::new();
-                let mut all_valid = true;
+                let mut all_present = true;
                 for meta in &hc.shards {
-                    if let Some(recs) = delta.shards.get(&(domain.clone(), meta.node_id))
-                        && shard_digest(recs).ok() == Some(meta.node_id)
-                    {
+                    if let Some(recs) = delta.shards.get(&(domain.clone(), meta.node_id)) {
                         shard_pairs.push((meta.node_id, recs.clone()));
                         all_records.extend(recs.iter().cloned());
                     } else {
-                        all_valid = false;
+                        all_present = false;
                         break;
                     }
                 }
-                let root_ok = hc.root == latest.tree_root
-                    && shard_tree_root(&hc.shards).ok() == Some(latest.tree_root);
-                let hc_ok = hotcache_digest(&hc).ok() == Some(latest.hotcache_hash);
-                if all_valid && root_ok && hc_ok {
-                    verified_l1 = Some((hc, shard_pairs, normalize_records(&all_records)));
+                if all_present
+                    && let Some(vhc) =
+                        VerifiedHotcache::verify(&latest, hc.clone(), shard_pairs.clone())
+                {
+                    shelf.catalog.snapshot = next_snap;
+                    shelf.catalog.timestamp = next_ts;
+                    shelf.catalog.l1 = normalize_records(&all_records);
+                    shelf.catalog.hotcache = Some((hc, shard_pairs));
+                    shelf.catalog.verified_hotcache = Some(Arc::new(vhc));
+                    shelf.catalog.manifest = Some(latest);
+                    dirty_surfaces.domains_all.insert(domain.clone());
                 }
-            }
-            if let Some((hc, shard_pairs, l1)) = verified_l1 {
-                shelf.catalog.snapshot = delta
-                    .snapshots
-                    .get(&(domain.clone(), latest.compactor_epoch, latest.seq))
-                    .cloned();
-                shelf.catalog.timestamp = delta.timestamps.get(domain).cloned();
-                shelf.catalog.l1 = l1;
-                shelf.catalog.hotcache = Some((hc, shard_pairs));
-                shelf.catalog.manifest = Some(latest);
             }
         }
         shelf.catalog.cache_fresh = true;
@@ -660,7 +717,7 @@ pub(super) fn merge_store_delta(
     }
 
     state.store_refresh_epoch = state.store_refresh_epoch.saturating_add(1);
-    hydrate_all_surfaces(state, pack_cache, config, now);
+    hydrate_dirty_surfaces(state, pack_cache, config, now, &dirty_surfaces);
 }
 
 impl TerranedService {

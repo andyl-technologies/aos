@@ -2764,6 +2764,7 @@ fn parse_gateway_shelves(rows: &[Value]) -> Result<GatewayStore, ConformanceErro
                 timestamp,
                 l1,
                 hotcache: Some((hc, hc_shards)),
+                verified_hotcache: None,
                 wals,
                 endorsements: Vec::new(),
                 recalls: cat_recalls,

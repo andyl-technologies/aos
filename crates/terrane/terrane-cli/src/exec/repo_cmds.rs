@@ -3,7 +3,7 @@
 //! `terrane`: `init`, `status`, `commit`, `checkout`, `fork`, `merge`, `fold`,
 //! `tag`, `delete`, `promote`, `endorse`, `recall *`, and `restore`.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
@@ -15,16 +15,15 @@ use terrane_catalog::provenance::{DigestTarget, Endorsement};
 use terrane_catalog::recall::{RecallEntry, RecallTarget};
 use terrane_checkout::{execute_checkout, ingest_root, scan_directory};
 use terrane_core::algebra::{MergePolicy, merge as merge_trees};
-use terrane_core::base::{ContentRef, Digest, Kind};
+use terrane_core::base::{ContentRef, Kind};
 use terrane_core::history::MergeBaseResult;
 use terrane_core::ident::{format_digest, hex_encode};
 use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace};
 use terrane_core::tree::Node;
-use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme, decode_commit};
+use terrane_format::commit::{Ed25519StrictScheme, SignatureScheme};
 use terrane_format::domain::Domain;
 use terrane_format::keys::{CatalogKey, StoreKey};
-use terrane_format::manifest::{decode_manifest, read_file, store_file};
-use terrane_format::node::{StoredEntry, StoredNode, decode_node};
+use terrane_format::manifest::{read_file, store_file};
 use terrane_format::records::{
     RawRestoreRequest, RestoreTargets, StoreRecord, restore_raw_plan_from,
 };
@@ -41,7 +40,7 @@ use super::mount::{
 };
 use super::store::{
     AuthCreds, DynObjectStore, StoreHandle, build_commit_history_digests, build_signed_commit,
-    load_commit_obj, load_tree_for_commit, resolve_rev_commit, resolve_view_tree,
+    load_commit_obj, load_tree_for_commit, resolve_rev_commit, resolve_rev_commit_with_loader,
 };
 use super::{
     CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
@@ -386,12 +385,14 @@ pub(super) async fn cmd_checkout(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
-    let (cid, tree) =
-        resolve_view_tree(&store, &domain, &objects, &view, selector.as_ref()).await?;
+    let mut loader = store.open_loader(&domain).await?;
+    let (cid, tree) = loader
+        .resolve_view_tree(&store, &domain, &view, selector.as_ref())
+        .await?;
+    let file_objects = loader.load_tree_file_objects(&tree).await?;
 
     let ops = execute_checkout(Path::new(dir_raw), &tree, |cref: &ContentRef| {
-        read_file(|id| objects.get(id).map(|(_, b)| b.clone()), cref)
+        read_file(|id| file_objects.get(id).cloned(), cref)
             .map_err(|err| terrane_checkout::CheckoutError::Content(err.to_string()))
     })
     .map_err(|err| CliError::new(Failure::Refused, err.to_string()))?;
@@ -783,12 +784,12 @@ pub(super) async fn cmd_promote(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&from_domain).await?;
-    let commit_id = resolve_rev_commit(
+    let mut src_loader = store.open_loader(&from_domain).await?;
+    let commit_id = resolve_rev_commit_with_loader(
         &store,
         &from_domain,
         &rev,
-        Some(&objects),
+        &mut src_loader,
         selector.as_ref(),
     )
     .await?;
@@ -811,14 +812,14 @@ pub(super) async fn cmd_promote(
     }
 
     // Walk ONLY the transitive object closure reachable from `commit_id` so
-    // unrelated objects from `from_domain` are NEVER disclosed to `into_domain`.
-    let closure_ids = collect_commit_closure(&objects, commit_id)?;
+    // unrelated objects from `from_domain` are NEVER downloaded or disclosed.
+    let closure = src_loader.collect_commit_closure(commit_id).await?;
 
     // Reject promotion if `commit_id` or any object in its closure is recalled
     // in either the source or destination domain.
     let from_recalls = store.load_recalls(&from_domain).await?;
     let into_recalls = store.load_recalls(&into_domain).await?;
-    for id in &closure_ids {
+    for id in closure.keys() {
         let recalled_src = from_recalls.entries.iter().any(|r| {
             matches!(
                 r.target,
@@ -844,27 +845,19 @@ pub(super) async fn cmd_promote(
     }
 
     // Repack ONLY closure objects missing from `into_domain` (data packs before
-    // metadata packs).
-    let dst_objects = store.load_all_objects(&into_domain).await?;
+    // metadata packs), indexing destination `.idx` files without downloading
+    // destination pack payloads.
+    let dst_loader = store.open_loader(&into_domain).await?;
     let mut missing_bodies = Vec::new();
-    for id in &closure_ids {
-        if dst_objects.contains_key(id) {
+    for (id, (kind, raw)) in closure {
+        if dst_loader.contains(&id) {
             continue;
         }
-        let Some((kind, raw)) = objects.get(id) else {
-            return Err(CliError::new(
-                Failure::Corrupt,
-                format!(
-                    "missing reachable object {} in source domain",
-                    format_digest(id)
-                ),
-            ));
-        };
         missing_bodies.push(PackBody {
-            kind: *kind,
-            id: *id,
+            kind,
+            id,
             codec: PackCodec::Raw,
-            stored: raw.clone(),
+            stored: raw,
         });
     }
     let has_data = missing_bodies
@@ -916,74 +909,6 @@ pub(super) async fn cmd_promote(
             target_ref.render()
         ))
     }
-}
-
-/// Walks ONLY the transitive TRNPACK object closure reachable from `root_commit`
-/// (commits, parents, Prolly nodes, file manifests, and inline/chunked chunks)
-/// so cross-domain promotion never discloses unrelated objects from the source
-/// domain.
-fn collect_commit_closure(
-    objects: &BTreeMap<Digest, (Kind, Vec<u8>)>,
-    root_commit: Digest,
-) -> Result<Vec<Digest>, CliError> {
-    let mut visited: BTreeSet<Digest> = BTreeSet::new();
-    let mut queue: VecDeque<Digest> = VecDeque::new();
-    visited.insert(root_commit);
-    queue.push_back(root_commit);
-
-    while let Some(id) = queue.pop_front() {
-        let Some((kind, raw)) = objects.get(&id) else {
-            return Err(CliError::new(
-                Failure::Corrupt,
-                format!(
-                    "missing reachable object {} while walking promotion closure",
-                    format_digest(&id)
-                ),
-            ));
-        };
-        let children: Vec<Digest> = match kind {
-            Kind::Commit => {
-                let commit = decode_commit(raw)
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                let mut kids = commit.parents;
-                kids.push(commit.tree);
-                kids
-            }
-            Kind::Node => {
-                let node = decode_node(raw)
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                match node {
-                    StoredNode::Leaf(items) => items
-                        .into_iter()
-                        .filter_map(|(_, entry)| match entry {
-                            StoredEntry::File {
-                                content: ContentRef::Inline(d) | ContentRef::Chunked(d),
-                                ..
-                            }
-                            | StoredEntry::Dir(d) => Some(d),
-                            StoredEntry::Symlink(_) => None,
-                        })
-                        .collect(),
-                    StoredNode::Inner { children, .. } => {
-                        children.into_iter().map(|c| c.id).collect()
-                    }
-                }
-            }
-            Kind::Manifest => {
-                let m = decode_manifest(raw)
-                    .map_err(|err| CliError::new(Failure::Corrupt, err.to_string()))?;
-                m.chunks.into_iter().map(|(d, _)| d).collect()
-            }
-            Kind::Chunk | Kind::Token | Kind::Pack => Vec::new(),
-        };
-        for child in children {
-            if visited.insert(child) {
-                queue.push_back(child);
-            }
-        }
-    }
-
-    Ok(visited.into_iter().collect())
 }
 
 pub(super) async fn cmd_endorse(

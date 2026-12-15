@@ -36,7 +36,7 @@ use super::persist::{
     MAX_SURFACE_WAL_RETRIES, apply_effects_to_state, build_access_touch_effect,
     build_surface_wal_effects, persist_effects,
 };
-use super::state::{WireAdapter, hydrate_all_surfaces};
+use super::state::{DirtySurfaces, WireAdapter, hydrate_all_surfaces, hydrate_dirty_surfaces};
 use super::{TerranedService, TerranedState};
 
 /// Builds the Axum [`Router`] for `terraned`.
@@ -791,16 +791,34 @@ async fn handle_raw_http(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 apply_effects_to_state(&mut state, &mut pack_cache, now, &effects);
-                if effects.iter().any(|e| {
-                    matches!(
-                        e,
-                        Effect::PutWal { .. }
-                            | Effect::PutEndorsement { .. }
-                            | Effect::PutRecall { .. }
-                            | Effect::PutGlobalRecall { .. }
-                    )
-                }) {
-                    hydrate_all_surfaces(&mut state, &pack_cache, &service.inner.config, now);
+                let mut dirty = DirtySurfaces::default();
+                for effect in &effects {
+                    match effect {
+                        Effect::PutWal {
+                            domain, segment, ..
+                        } => {
+                            for entry in &segment.entries {
+                                dirty.namespaces.insert((domain.clone(), entry.ns.clone()));
+                            }
+                        }
+                        Effect::PutEndorsement { domain, .. }
+                        | Effect::PutRecall { domain, .. } => {
+                            dirty.domains_all.insert(domain.clone());
+                        }
+                        Effect::PutGlobalRecall { .. } => {
+                            dirty.all = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if !dirty.is_empty() {
+                    hydrate_dirty_surfaces(
+                        &mut state,
+                        &pack_cache,
+                        &service.inner.config,
+                        now,
+                        &dirty,
+                    );
                 }
                 service.inner.metrics.sync_public_gauges(&state);
                 if let GatewayBody::Pack { domain, id, .. } = &response.body {

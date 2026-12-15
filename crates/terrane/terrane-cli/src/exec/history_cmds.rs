@@ -10,10 +10,7 @@ use terrane_core::ident::format_digest;
 use terrane_format::commit::StoredCommit;
 use terrane_jobs::pack_cache::GatewayPackCache;
 
-use super::store::{
-    AuthCreds, StoreHandle, build_commit_history_trees, load_commit_obj, resolve_rev_commit,
-    resolve_view_tree,
-};
+use super::store::{AuthCreds, StoreHandle, resolve_rev_commit_with_loader};
 use super::{
     CliError, render_path_bytes, require_store_raw, selected_domain, selected_ref,
     selected_selector,
@@ -42,11 +39,13 @@ pub(super) async fn cmd_diff(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
-    let (_, old_tree) =
-        resolve_view_tree(&store, &domain, &objects, &old_view, selector.as_ref()).await?;
-    let (_, new_tree) =
-        resolve_view_tree(&store, &domain, &objects, &new_view, selector.as_ref()).await?;
+    let mut loader = store.open_loader(&domain).await?;
+    let (_, old_tree) = loader
+        .resolve_view_tree(&store, &domain, &old_view, selector.as_ref())
+        .await?;
+    let (_, new_tree) = loader
+        .resolve_view_tree(&store, &domain, &new_view, selector.as_ref())
+        .await?;
 
     let changes = diff_trees(&old_tree, &new_tree);
     let mut added = 0usize;
@@ -123,8 +122,10 @@ pub(super) async fn cmd_log(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
-    let head = resolve_rev_commit(&store, &domain, &rev, Some(&objects), selector.as_ref()).await?;
+    let mut loader = store.open_loader(&domain).await?;
+    let head =
+        resolve_rev_commit_with_loader(&store, &domain, &rev, &mut loader, selector.as_ref())
+            .await?;
 
     let mut entries: Vec<(Digest, StoredCommit)> = Vec::new();
     let mut visited = BTreeSet::new();
@@ -132,7 +133,7 @@ pub(super) async fn cmd_log(
     visited.insert(head);
     queue.push_back(head);
     while let Some(cid) = queue.pop_front() {
-        if let Ok(commit) = load_commit_obj(&objects, &cid) {
+        if let Ok(commit) = loader.load_commit(&cid).await {
             for &p in &commit.parents {
                 if visited.insert(p) {
                     queue.push_back(p);
@@ -200,16 +201,11 @@ pub(super) async fn cmd_blame(
 
     let creds = AuthCreds::from_invocation(inv)?;
     let store = StoreHandle::open(raw_url, &creds, pack_cache).await?;
-    let objects = store.load_all_objects(&domain).await?;
-    let head_cid = resolve_rev_commit(
-        &store,
-        &domain,
-        &view.rev,
-        Some(&objects),
-        selector.as_ref(),
-    )
-    .await?;
-    let history = build_commit_history_trees(&objects, &head_cid)?;
+    let mut loader = store.open_loader(&domain).await?;
+    let head_cid =
+        resolve_rev_commit_with_loader(&store, &domain, &view.rev, &mut loader, selector.as_ref())
+            .await?;
+    let history = loader.build_commit_history_trees(&head_cid).await?;
 
     let blame_res = history
         .blame(|tree, p| tree.lookup(p).cloned(), &head_cid, &full_path)
@@ -223,7 +219,7 @@ pub(super) async fn cmd_blame(
                 ),
             )
         })?;
-    let intro_commit = load_commit_obj(&objects, &blame_res.introduced)?;
+    let intro_commit = loader.load_commit(&blame_res.introduced).await?;
 
     if inv.has_flag("json") {
         Ok(json!({

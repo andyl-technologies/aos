@@ -20,7 +20,8 @@ use terrane_authz::{
     Ed25519TokenScheme, Envelope, Grant, Pattern, RootBlock, Verb, issue_token_ed25519,
 };
 use terrane_catalog::hotcache::{
-    Hotcache, build_hotcache_with_shards, hotcache_digest, hotcache_lookup, hotcache_prefix_scan,
+    Hotcache, VerifiedHotcache, build_hotcache_with_shards, hotcache_digest, hotcache_lookup,
+    hotcache_prefix_scan,
 };
 use terrane_catalog::multimap::{
     EntryValue, Manifest as CatalogManifest, Record, RecordKey, decode_shard, encode_shard,
@@ -844,6 +845,51 @@ fn run_catalog_ops(
                     b"nix",
                     black_box(b"pkg/99/nonexistent-key"),
                 );
+                black_box(res.map(|v| v.len()));
+                Ok(())
+            },
+        )?);
+    }
+
+    let verified_shards: Vec<(Digest, Vec<Record>)> =
+        shard_map.iter().map(|(k, v)| (*k, v.clone())).collect();
+    let verified_hc =
+        VerifiedHotcache::verify(&manifest, hc.clone(), verified_shards).ok_or_else(|| {
+            BenchError::Fixture {
+                bench: "verified_hotcache_lookup",
+                detail: "VerifiedHotcache::verify failed".to_owned(),
+            }
+        })?;
+
+    if BenchConfig::matches_str(filter, SUITE, "verified_hotcache_lookup_hit") {
+        let iters = if quick { 20 } else { 5_000 };
+        out.push(measure_sync(
+            SUITE,
+            "verified_hotcache_lookup_hit",
+            if quick { 2 } else { 200 },
+            iters,
+            0,
+            tracker,
+            || {
+                let res = verified_hc.lookup(&manifest, b"nix", black_box(&hit_key));
+                black_box(res.map(|v| v.len()));
+                Ok(())
+            },
+        )?);
+    }
+
+    if BenchConfig::matches_str(filter, SUITE, "verified_hotcache_lookup_miss") {
+        let iters = if quick { 20 } else { 5_000 };
+        out.push(measure_sync(
+            SUITE,
+            "verified_hotcache_lookup_miss",
+            if quick { 2 } else { 200 },
+            iters,
+            0,
+            tracker,
+            || {
+                let res =
+                    verified_hc.lookup(&manifest, b"nix", black_box(b"pkg/99/nonexistent-key"));
                 black_box(res.map(|v| v.len()));
                 Ok(())
             },

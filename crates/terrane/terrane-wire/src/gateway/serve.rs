@@ -13,7 +13,8 @@ use terrane_catalog::{
     Timestamp, Variant, WalSegment, attribute_segment, authorized_prefix_scan, authorized_select,
     authorized_select_all, check_freshness, collect_validated_wal_entries,
     freshness_policy_allowed, hotcache_authorized_select, manifest_hash, record_of_attributed,
-    token_recall_covers_root, validate_segment, within_budget,
+    token_recall_covers_root, validate_segment, verified_hotcache_authorized_prefix_scan,
+    verified_hotcache_authorized_select, verified_hotcache_authorized_select_all, within_budget,
 };
 use terrane_core::base::Digest;
 use terrane_format::commit::SignatureScheme;
@@ -117,7 +118,28 @@ fn select_on_shelf<R: GatewayReader>(
     let sig_scheme = ReaderSigScheme(reader);
     let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
     let extra = cat.uncompacted_recalls(reader);
-    if let Some((hc, shards)) = &cat.hotcache {
+    if let Some(vhc) = &cat.verified_hotcache {
+        verified_hotcache_authorized_select(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            vhc,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else if let Some((hc, shards)) = &cat.hotcache {
         hotcache_authorized_select(
             &env,
             token,
@@ -190,26 +212,49 @@ fn select_all_on_shelf<R: GatewayReader>(
     let sig_scheme = ReaderSigScheme(reader);
     let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
     let extra = cat.uncompacted_recalls(reader);
-    authorized_select_all(
-        &env,
-        token,
-        &proof.signature,
-        manifest,
-        &cat.l1,
-        reader.budget(),
-        &cat.wals,
-        snap,
-        cat.timestamp.as_ref(),
-        reader.policies(),
-        |r| reader.local_labels(r),
-        &cat.endorsements,
-        |r| reader.closure_of(r),
-        sel,
-        ns,
-        key,
-        reloaded_after_gap,
-        &extra,
-    )
+    if let Some(vhc) = &cat.verified_hotcache {
+        verified_hotcache_authorized_select_all(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            vhc,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else {
+        authorized_select_all(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            &cat.l1,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            key,
+            reloaded_after_gap,
+            &extra,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -234,26 +279,49 @@ fn scan_on_shelf<R: GatewayReader>(
     let sig_scheme = ReaderSigScheme(reader);
     let env = router_env(reader, &sig_scheme, &auth_scheme, domain.clone(), now);
     let extra = cat.uncompacted_recalls(reader);
-    authorized_prefix_scan(
-        &env,
-        token,
-        &proof.signature,
-        manifest,
-        &cat.l1,
-        reader.budget(),
-        &cat.wals,
-        snap,
-        cat.timestamp.as_ref(),
-        reader.policies(),
-        |r| reader.local_labels(r),
-        &cat.endorsements,
-        |r| reader.closure_of(r),
-        sel,
-        ns,
-        prefix,
-        reloaded_after_gap,
-        &extra,
-    )
+    if let Some(vhc) = &cat.verified_hotcache {
+        verified_hotcache_authorized_prefix_scan(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            vhc,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            prefix,
+            reloaded_after_gap,
+            &extra,
+        )
+    } else {
+        authorized_prefix_scan(
+            &env,
+            token,
+            &proof.signature,
+            manifest,
+            &cat.l1,
+            reader.budget(),
+            &cat.wals,
+            snap,
+            cat.timestamp.as_ref(),
+            reader.policies(),
+            |r| reader.local_labels(r),
+            &cat.endorsements,
+            |r| reader.closure_of(r),
+            sel,
+            ns,
+            prefix,
+            reloaded_after_gap,
+            &extra,
+        )
+    }
 }
 
 fn shelf_has_wal_gap<R: GatewayReader>(

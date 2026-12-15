@@ -12,14 +12,17 @@
 //! ```
 
 use terrane_authz::token::{domain_from_cbor, domain_to_cbor};
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_cbor::{CborValue, Decoder, Encoder};
 use terrane_core::base::Digest;
 use terrane_format::domain::Domain;
 use terrane_format::keys::{NONCE_BYTES, valid_writer_name};
 
 use crate::error::CatalogError;
 use crate::multimap::{MULTIMAP_SHARD_LIMIT, prolly_boundary, prolly_cut};
-use crate::wal::{digest_from_cbor, domain_hash};
+use crate::wal::{
+    digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor, read_domain_cbor,
+    write_domain_cbor,
+};
 
 /// Domain-separation prefix for `pack-dir` Prolly leaf shards.
 pub const PACK_DIR_SHARD_DOMAIN: &[u8] = b"terrane-pack-dir-shard-v1";
@@ -252,7 +255,9 @@ impl PackHint {
     ///
     /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
-        Ok(cbor_encode(&self.to_cbor())?)
+        let mut enc = Encoder::with_capacity(96);
+        write_pack_hint_cbor(&mut enc, self)?;
+        Ok(enc.into_bytes())
     }
 
     /// Decodes a [`PackHint`] from canonical CBOR bytes (`decodePackHint`).
@@ -261,9 +266,123 @@ impl PackHint {
     ///
     /// Returns [`CatalogError`] on invalid CBOR or layout.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let hint = read_pack_hint_cbor(&mut dec)?;
+        dec.finish().map_err(|e| map_cbor_err(e, "pack_hint"))?;
+        Ok(hint)
     }
+}
+
+fn write_pack_location_cbor(enc: &mut Encoder, loc: &PackLocation) -> Result<(), CatalogError> {
+    match loc {
+        PackLocation::Main {
+            domain,
+            pack_id,
+            nonce,
+        } => {
+            enc.write_array_header(4);
+            enc.write_uint(0);
+            write_domain_cbor(enc, domain)?;
+            enc.write_bytes(pack_id.as_bytes());
+            enc.write_bytes(nonce);
+        }
+        PackLocation::WalDelta {
+            domain,
+            writer,
+            pack_id,
+            nonce,
+        } => {
+            enc.write_array_header(5);
+            enc.write_uint(1);
+            write_domain_cbor(enc, domain)?;
+            enc.write_bytes(writer);
+            enc.write_bytes(pack_id.as_bytes());
+            enc.write_bytes(nonce);
+        }
+    }
+    Ok(())
+}
+
+fn read_pack_location_cbor(dec: &mut Decoder<'_>) -> Result<PackLocation, CatalogError> {
+    let len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "pack_location"))?;
+    if len == 0 {
+        return Err(CatalogError::InvalidLayout {
+            kind: "pack_location",
+        });
+    }
+    let tag = dec
+        .read_uint()
+        .map_err(|e| map_cbor_err(e, "pack_location"))?;
+    match (tag, len) {
+        (0, 4) => {
+            let domain = read_domain_cbor(dec, "pack_location")?;
+            let pack_id = read_digest_cbor(dec, "pack_location")?;
+            let nonce = dec
+                .read_bytes_borrowed()
+                .map_err(|e| map_cbor_err(e, "pack_location"))?;
+            if nonce.len() != NONCE_BYTES {
+                return Err(CatalogError::MalformedValue {
+                    kind: "pack_location",
+                });
+            }
+            Ok(PackLocation::Main {
+                domain,
+                pack_id,
+                nonce: nonce.to_vec(),
+            })
+        }
+        (1, 5) => {
+            let domain = read_domain_cbor(dec, "pack_location")?;
+            let writer = dec
+                .read_bytes_borrowed()
+                .map_err(|e| map_cbor_err(e, "pack_location"))?;
+            let pack_id = read_digest_cbor(dec, "pack_location")?;
+            let nonce = dec
+                .read_bytes_borrowed()
+                .map_err(|e| map_cbor_err(e, "pack_location"))?;
+            if !valid_writer_name(writer) || nonce.len() != NONCE_BYTES {
+                return Err(CatalogError::MalformedValue {
+                    kind: "pack_location",
+                });
+            }
+            Ok(PackLocation::WalDelta {
+                domain,
+                writer: writer.to_vec(),
+                pack_id,
+                nonce: nonce.to_vec(),
+            })
+        }
+        _ => Err(CatalogError::InvalidLayout {
+            kind: "pack_location",
+        }),
+    }
+}
+
+fn write_pack_hint_cbor(enc: &mut Encoder, hint: &PackHint) -> Result<(), CatalogError> {
+    enc.write_array_header(3);
+    write_pack_location_cbor(enc, &hint.location)?;
+    enc.write_uint(hint.offset);
+    enc.write_uint(hint.len);
+    Ok(())
+}
+
+fn read_pack_hint_cbor(dec: &mut Decoder<'_>) -> Result<PackHint, CatalogError> {
+    let len = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "pack_hint"))?;
+    if len != 3 {
+        return Err(CatalogError::InvalidLayout { kind: "pack_hint" });
+    }
+    let location = read_pack_location_cbor(dec)?;
+    let offset = dec.read_uint().map_err(|e| map_cbor_err(e, "pack_hint"))?;
+    let entry_len = dec.read_uint().map_err(|e| map_cbor_err(e, "pack_hint"))?;
+    Ok(PackHint {
+        location,
+        offset,
+        len: entry_len,
+    })
 }
 
 /// Entry stored inside the L1 `pack-dir` Prolly index (`Terrane.Multimap.PackDirEntry`).
@@ -330,8 +449,16 @@ impl PackDirShardMeta {
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn encode_pack_dir_index(metas: &[PackDirShardMeta]) -> Result<Vec<u8>, CatalogError> {
-    let items: Vec<CborValue> = metas.iter().map(PackDirShardMeta::to_cbor).collect();
-    Ok(cbor_encode(&CborValue::Array(items))?)
+    let mut enc = Encoder::with_capacity(8 + metas.len().saturating_mul(112));
+    enc.write_array_header(metas.len() as u64);
+    for meta in metas {
+        enc.write_array_header(4);
+        enc.write_bytes(meta.min_id.as_bytes());
+        enc.write_bytes(meta.max_id.as_bytes());
+        enc.write_bytes(meta.node_id.as_bytes());
+        enc.write_uint(meta.row_count);
+    }
+    Ok(enc.into_bytes())
 }
 
 /// Decodes a `pack-dir` shard index (`Vec<PackDirShardMeta>`) from canonical CBOR
@@ -341,14 +468,35 @@ pub fn encode_pack_dir_index(metas: &[PackDirShardMeta]) -> Result<Vec<u8>, Cata
 ///
 /// Returns [`CatalogError`] on invalid CBOR or layout.
 pub fn decode_pack_dir_index(bytes: &[u8]) -> Result<Vec<PackDirShardMeta>, CatalogError> {
-    let val = cbor_decode(bytes)?;
-    let items = val.as_array().ok_or(CatalogError::InvalidLayout {
-        kind: "pack_dir_index",
-    })?;
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        out.push(PackDirShardMeta::from_cbor(item)?);
+    let mut dec = Decoder::new(bytes);
+    let count = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "pack_dir_index"))?;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "pack_dir_shard_meta"))?;
+        if len != 4 {
+            return Err(CatalogError::InvalidLayout {
+                kind: "pack_dir_shard_meta",
+            });
+        }
+        let min_id = read_digest_cbor(&mut dec, "pack_dir_shard_meta")?;
+        let max_id = read_digest_cbor(&mut dec, "pack_dir_shard_meta")?;
+        let node_id = read_digest_cbor(&mut dec, "pack_dir_shard_meta")?;
+        let row_count = dec
+            .read_uint()
+            .map_err(|e| map_cbor_err(e, "pack_dir_shard_meta"))?;
+        out.push(PackDirShardMeta {
+            min_id,
+            max_id,
+            node_id,
+            row_count,
+        });
     }
+    dec.finish()
+        .map_err(|e| map_cbor_err(e, "pack_dir_index"))?;
     Ok(out)
 }
 
@@ -380,16 +528,14 @@ pub fn normalize_pack_dir(rows: &[(Digest, PackDirEntry)]) -> Vec<(Digest, PackD
 ///
 /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
 pub fn encode_pack_dir_shard(rows: &[(Digest, PackDirEntry)]) -> Result<Vec<u8>, CatalogError> {
-    let items: Vec<CborValue> = rows
-        .iter()
-        .map(|(id, entry)| {
-            CborValue::Array(vec![
-                CborValue::Bytes(id.as_bytes().to_vec()),
-                entry.to_cbor(),
-            ])
-        })
-        .collect();
-    Ok(cbor_encode(&CborValue::Array(items))?)
+    let mut enc = Encoder::with_capacity(8 + rows.len().saturating_mul(112));
+    enc.write_array_header(rows.len() as u64);
+    for (id, entry) in rows {
+        enc.write_array_header(2);
+        enc.write_bytes(id.as_bytes());
+        write_pack_hint_cbor(&mut enc, entry)?;
+    }
+    Ok(enc.into_bytes())
 }
 
 /// Decodes a `pack-dir` Prolly leaf shard from canonical CBOR bytes.
@@ -398,24 +544,26 @@ pub fn encode_pack_dir_shard(rows: &[(Digest, PackDirEntry)]) -> Result<Vec<u8>,
 ///
 /// Returns [`CatalogError`] on invalid CBOR or row layout.
 pub fn decode_pack_dir_shard(bytes: &[u8]) -> Result<Vec<(Digest, PackDirEntry)>, CatalogError> {
-    let val = cbor_decode(bytes)?;
-    let items = val.as_array().ok_or(CatalogError::InvalidLayout {
-        kind: "pack_dir_shard",
-    })?;
-    let mut out = Vec::with_capacity(items.len());
-    for row in items {
-        let pair = row.as_array().ok_or(CatalogError::InvalidLayout {
-            kind: "pack_dir_row",
-        })?;
-        if pair.len() != 2 {
+    let mut dec = Decoder::new(bytes);
+    let count = dec
+        .read_array_len()
+        .map_err(|e| map_cbor_err(e, "pack_dir_shard"))?;
+    let mut out = Vec::with_capacity(count.min(1024));
+    for _ in 0..count {
+        let pair_len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "pack_dir_row"))?;
+        if pair_len != 2 {
             return Err(CatalogError::InvalidLayout {
                 kind: "pack_dir_row",
             });
         }
-        let id = digest_from_cbor(&pair[0], "pack_dir_row")?;
-        let entry = PackDirEntry::from_cbor(&pair[1])?;
+        let id = read_digest_cbor(&mut dec, "pack_dir_row")?;
+        let entry = read_pack_hint_cbor(&mut dec)?;
         out.push((id, entry));
     }
+    dec.finish()
+        .map_err(|e| map_cbor_err(e, "pack_dir_shard"))?;
     Ok(out)
 }
 

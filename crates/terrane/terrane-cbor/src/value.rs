@@ -6,7 +6,7 @@ use crate::error::CborError;
 /// A value in Terrane's canonical 5-type CBOR encoding.
 ///
 /// [`CborValue::Text`] holds raw bytes in the AST to mirror `Terrane.Cbor.Value`,
-/// while [`crate::decode`], [`crate::encode`], and [`CborValue::is_well_formed`]
+/// while [`crate::decode()`], [`crate::encode()`], and [`CborValue::is_well_formed`]
 /// all enforce strict RFC 8949 UTF-8 validity and the [`MAX_CBOR_DEPTH`] nesting
 /// bound.
 #[derive(Debug, Clone, PartialEq, Eq)]

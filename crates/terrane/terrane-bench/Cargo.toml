@@ -19,6 +19,7 @@ serde_json.workspace = true
 terrane-authz.workspace = true
 terrane-catalog.workspace = true
 terrane-cbor.workspace = true
+terrane-cli = { path = "../terrane-cli" }
 terrane-compact.workspace = true
 terrane-core.workspace = true
 terrane-edge.workspace = true

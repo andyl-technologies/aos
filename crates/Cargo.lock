@@ -8272,6 +8272,7 @@ dependencies = [
  "terrane-authz",
  "terrane-catalog",
  "terrane-cbor",
+ "terrane-cli",
  "terrane-compact",
  "terrane-core",
  "terrane-edge",

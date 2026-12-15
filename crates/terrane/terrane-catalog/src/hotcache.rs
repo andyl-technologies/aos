@@ -8,16 +8,19 @@
 //!             [zone_shard_meta, ...], uint(bloomBits), bytes(packedBloom)]
 //! ```
 
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use std::collections::BTreeMap;
+
+use terrane_cbor::{CborValue, Decoder, Encoder};
 use terrane_core::base::Digest;
 
 use crate::error::CatalogError;
 use crate::multimap::{
-    Manifest, Record, RecordKey, ZoneShardMeta, composite_key, is_canonical, is_valid_multimap,
-    lookup_records_sorted, prefix_scan_sorted, prolly_leaf_shards, shard_digest, shard_tree_root,
-    shards_ordered,
+    Manifest, Record, RecordKey, SHARD_DOMAIN, ZoneShardMeta, composite_key, decode_shard,
+    is_canonical, is_valid_multimap, lookup_records_sorted, prefix_scan_sorted, prolly_leaf_shards,
+    read_zone_shard_meta_cbor, shard_digest, shard_tree_root, shards_ordered,
+    write_zone_shard_meta_cbor,
 };
-use crate::wal::{digest_from_cbor, domain_hash};
+use crate::wal::{digest_from_cbor, domain_hash, map_cbor_err, read_digest_cbor};
 
 /// Domain-separation prefix for `Hotcache` digests committed in `Manifest.hotcache_hash`.
 pub const HOTCACHE_DOMAIN: &[u8] = b"terrane-hotcache-v1";
@@ -259,7 +262,34 @@ impl Hotcache {
     ///
     /// Returns [`CatalogError::Cbor`] on CBOR encoding failure.
     pub fn encode(&self) -> Result<Vec<u8>, CatalogError> {
-        Ok(cbor_encode(&self.to_cbor())?)
+        let estimated = 64
+            + self.bloom.len()
+            + self
+                .top_levels
+                .iter()
+                .map(|(k, _)| 40 + k.len())
+                .sum::<usize>()
+            + self
+                .shards
+                .iter()
+                .map(|s| 40 + s.min_key.len() + s.max_key.len())
+                .sum::<usize>();
+        let mut enc = Encoder::with_capacity(estimated);
+        enc.write_array_header(5);
+        enc.write_bytes(self.root.as_bytes());
+        enc.write_array_header(self.top_levels.len() as u64);
+        for (k, nid) in &self.top_levels {
+            enc.write_array_header(2);
+            enc.write_bytes(k);
+            enc.write_bytes(nid.as_bytes());
+        }
+        enc.write_array_header(self.shards.len() as u64);
+        for shard in &self.shards {
+            write_zone_shard_meta_cbor(&mut enc, shard);
+        }
+        enc.write_uint(self.bloom_bits as u64);
+        enc.write_bytes(&self.bloom);
+        Ok(enc.into_bytes())
     }
 
     /// Decodes a [`Hotcache`] from canonical CBOR bytes (`decodeHotcache`).
@@ -268,8 +298,71 @@ impl Hotcache {
     ///
     /// Returns [`CatalogError`] on invalid CBOR or layout.
     pub fn decode(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let value = cbor_decode(bytes)?;
-        Self::from_cbor(&value)
+        let mut dec = Decoder::new(bytes);
+        let len = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "hotcache"))?;
+        if len != 5 {
+            return Err(CatalogError::InvalidLayout { kind: "hotcache" });
+        }
+        let root = read_digest_cbor(&mut dec, "hotcache")?;
+        let top_count = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "hotcache"))?;
+        let mut top_levels = Vec::with_capacity(top_count.min(1024));
+        for _ in 0..top_count {
+            let pair_len = dec
+                .read_array_len()
+                .map_err(|e| map_cbor_err(e, "hotcache.top_level"))?;
+            if pair_len != 2 {
+                return Err(CatalogError::InvalidLayout {
+                    kind: "hotcache.top_level",
+                });
+            }
+            let k = dec
+                .read_bytes_borrowed()
+                .map_err(|e| map_cbor_err(e, "hotcache.top_level"))?
+                .to_vec();
+            let nid = read_digest_cbor(&mut dec, "hotcache.top_level")?;
+            top_levels.push((k, nid));
+        }
+
+        let shard_count = dec
+            .read_array_len()
+            .map_err(|e| map_cbor_err(e, "hotcache"))?;
+        let mut shards = Vec::with_capacity(shard_count.min(1024));
+        for _ in 0..shard_count {
+            shards.push(read_zone_shard_meta_cbor(&mut dec)?);
+        }
+
+        let bloom_bits_u64 = dec.read_uint().map_err(|e| map_cbor_err(e, "hotcache"))?;
+        let bloom_bits =
+            usize::try_from(bloom_bits_u64).map_err(|_| CatalogError::MalformedValue {
+                kind: "hotcache.bloom_bits",
+            })?;
+        if bloom_bits == 0 {
+            return Err(CatalogError::MalformedValue {
+                kind: "hotcache.bloom_bits",
+            });
+        }
+        let bloom_bytes = dec
+            .read_bytes_borrowed()
+            .map_err(|e| map_cbor_err(e, "hotcache"))?;
+        if !packed_bloom_well_formed(bloom_bits, bloom_bytes) {
+            return Err(CatalogError::MalformedValue {
+                kind: "hotcache.bloom",
+            });
+        }
+        let bloom = bloom_bytes.to_vec();
+        dec.finish().map_err(|e| map_cbor_err(e, "hotcache"))?;
+
+        Ok(Self {
+            root,
+            top_levels,
+            shards,
+            bloom_bits,
+            bloom,
+        })
     }
 
     /// Returns whether this hotcache has a well-formed packed Bloom bitset and
@@ -458,4 +551,208 @@ where
         out.extend(prefix_scan_sorted(&shard, ns, key_prefix));
     }
     Some(out)
+}
+
+/// Content-addressed L1 multimap shard whose canonical validity and
+/// [`SHARD_DOMAIN`] digest have been cryptographically verified once.
+///
+/// Constructible only through [`VerifiedShard::verify`] or
+/// [`VerifiedShard::from_verified_bytes`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedShard {
+    node_id: Digest,
+    records: Vec<Record>,
+}
+
+impl VerifiedShard {
+    /// Verifies that `records` is a valid canonical multimap shard whose
+    /// [`shard_digest`] equals `expected_id`.
+    #[must_use]
+    pub fn verify(expected_id: Digest, records: Vec<Record>) -> Option<Self> {
+        if !is_valid_multimap(&records) || shard_digest(&records).ok()? != expected_id {
+            return None;
+        }
+        Some(Self {
+            node_id: expected_id,
+            records,
+        })
+    }
+
+    /// Decodes canonical CBOR shard bytes and verifies their [`SHARD_DOMAIN`]
+    /// digest against `expected_id` without re-encoding.
+    #[must_use]
+    pub fn from_verified_bytes(expected_id: Digest, raw: &[u8]) -> Option<Self> {
+        let records = decode_shard(raw).ok()?;
+        if !is_valid_multimap(&records) || domain_hash(SHARD_DOMAIN, raw) != expected_id {
+            return None;
+        }
+        Some(Self {
+            node_id: expected_id,
+            records,
+        })
+    }
+
+    /// Returns the verified content-addressed shard digest.
+    #[must_use]
+    pub const fn node_id(&self) -> Digest {
+        self.node_id
+    }
+
+    /// Returns the verified, canonical sorted slice of records in this shard.
+    #[must_use]
+    pub fn records(&self) -> &[Record] {
+        &self.records
+    }
+}
+
+/// Pre-verified L1 [`Hotcache`] and complete set of [`VerifiedShard`]s bound
+/// to a specific [`Manifest`] `(tree_root, hotcache_hash)` pair.
+///
+/// Constructed once on manifest load via [`VerifiedHotcache::verify`], this
+/// allows gateways and readers to serve repeated [`VerifiedHotcache::lookup`]
+/// and [`VerifiedHotcache::prefix_scan`] queries in `O(log S + log R)` with
+/// zero per-request CBOR re-encoding or BLAKE3 tree/shard re-hashing, while
+/// still failing closed whenever a caller supplies a [`Manifest`] whose
+/// `(tree_root, hotcache_hash)` does not match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHotcache {
+    manifest_tree_root: Digest,
+    manifest_hotcache_hash: Digest,
+    hotcache: Hotcache,
+    shards: BTreeMap<Digest, VerifiedShard>,
+}
+
+impl VerifiedHotcache {
+    /// Cryptographically verifies `hc` against `manifest` (`hc.is_well_formed()`,
+    /// `hc.root == manifest.tree_root`, `shard_tree_root(&hc.shards) == manifest.tree_root`,
+    /// `hotcache_digest(&hc) == manifest.hotcache_hash`) and verifies every
+    /// shard referenced by `hc.shards`.
+    ///
+    /// Returns `None` on any missing shard or authentication failure (fail-closed).
+    #[must_use]
+    pub fn verify(
+        manifest: &Manifest,
+        hc: Hotcache,
+        shards: Vec<(Digest, Vec<Record>)>,
+    ) -> Option<Self> {
+        if !verify_hotcache_against_manifest(manifest, &hc) {
+            return None;
+        }
+        let mut by_id: BTreeMap<Digest, Vec<Record>> = shards.into_iter().collect();
+        let mut verified = BTreeMap::new();
+        for meta in &hc.shards {
+            if verified.contains_key(&meta.node_id) {
+                continue;
+            }
+            let recs = by_id.remove(&meta.node_id)?;
+            let vs = VerifiedShard::verify(meta.node_id, recs)?;
+            verified.insert(meta.node_id, vs);
+        }
+        Some(Self {
+            manifest_tree_root: manifest.tree_root,
+            manifest_hotcache_hash: manifest.hotcache_hash,
+            hotcache: hc,
+            shards: verified,
+        })
+    }
+
+    /// Returns the authenticated `Manifest.tree_root` bound to this cache.
+    #[must_use]
+    pub const fn manifest_tree_root(&self) -> Digest {
+        self.manifest_tree_root
+    }
+
+    /// Returns the authenticated `Manifest.hotcache_hash` bound to this cache.
+    #[must_use]
+    pub const fn manifest_hotcache_hash(&self) -> Digest {
+        self.manifest_hotcache_hash
+    }
+
+    /// Returns the underlying verified [`Hotcache`].
+    #[must_use]
+    pub const fn hotcache(&self) -> &Hotcache {
+        &self.hotcache
+    }
+
+    /// Returns the verified shard map keyed by shard `node_id`.
+    #[must_use]
+    pub const fn shards(&self) -> &BTreeMap<Digest, VerifiedShard> {
+        &self.shards
+    }
+
+    /// Performs an authenticated point lookup for `(ns, key)` against
+    /// `manifest` in `O(log S + log R)` with zero re-hashing.
+    ///
+    /// Returns `None` if `manifest` does not match this pre-verified snapshot's
+    /// `(tree_root, hotcache_hash)` or if any invariant fails.
+    #[must_use]
+    pub fn lookup(&self, manifest: &Manifest, ns: &[u8], key: &[u8]) -> Option<Vec<Record>> {
+        if manifest.tree_root != self.manifest_tree_root
+            || manifest.hotcache_hash != self.manifest_hotcache_hash
+        {
+            return None;
+        }
+        if !self.hotcache.bloom_test(ns, key) {
+            return Some(Vec::new());
+        }
+
+        let ck = composite_key(ns, key);
+        let start = self
+            .hotcache
+            .shards
+            .partition_point(|meta| meta.max_key.as_slice() < ck.as_slice());
+        let mut out = Vec::new();
+        for meta in &self.hotcache.shards[start..] {
+            if meta.min_key.as_slice() > ck.as_slice() {
+                break;
+            }
+            if !meta.contains(&ck) {
+                continue;
+            }
+            let shard = self.shards.get(&meta.node_id)?;
+            out.extend(lookup_records_sorted(shard.records(), ns, key));
+        }
+        if !is_canonical(&out) {
+            return None;
+        }
+        Some(out)
+    }
+
+    /// Performs an authenticated prefix scan for `(ns, key_prefix)` against
+    /// `manifest` in `O(log S + K)` with zero re-hashing.
+    ///
+    /// Never short-circuits on the point-lookup Bloom filter. Returns `None`
+    /// if `manifest` does not match this pre-verified snapshot's
+    /// `(tree_root, hotcache_hash)`.
+    #[must_use]
+    pub fn prefix_scan(
+        &self,
+        manifest: &Manifest,
+        ns: &[u8],
+        key_prefix: &[u8],
+    ) -> Option<Vec<Record>> {
+        if manifest.tree_root != self.manifest_tree_root
+            || manifest.hotcache_hash != self.manifest_hotcache_hash
+        {
+            return None;
+        }
+
+        let low = composite_key(ns, key_prefix);
+        let start = self
+            .hotcache
+            .shards
+            .partition_point(|meta| meta.max_key.as_slice() < low.as_slice());
+        let mut out = Vec::new();
+        for meta in &self.hotcache.shards[start..] {
+            if meta.min_key.as_slice() > low.as_slice() && !meta.min_key.starts_with(&low) {
+                break;
+            }
+            if !shard_overlaps_prefix(meta, ns, key_prefix) {
+                continue;
+            }
+            let shard = self.shards.get(&meta.node_id)?;
+            out.extend(prefix_scan_sorted(shard.records(), ns, key_prefix));
+        }
+        Some(out)
+    }
 }

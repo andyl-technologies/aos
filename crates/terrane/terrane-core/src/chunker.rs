@@ -226,18 +226,24 @@ impl ChunkerProfile {
         let mask_large = self.mask_large;
 
         let mut fp = 0u64;
-        for (offset, &byte) in bytes[self.min..small_end].iter().enumerate() {
-            fp = (fp << 1).wrapping_add(gear[byte as usize]);
-            if (fp & mask_small) == 0 {
-                return Some(self.min + offset + 1);
-            }
+        if let Some(cut) = scan_phase(
+            &bytes[self.min..small_end],
+            self.min,
+            gear,
+            mask_small,
+            &mut fp,
+        ) {
+            return Some(cut);
         }
 
-        for (offset, &byte) in bytes[small_end..limit].iter().enumerate() {
-            fp = (fp << 1).wrapping_add(gear[byte as usize]);
-            if (fp & mask_large) == 0 {
-                return Some(small_end + offset + 1);
-            }
+        if let Some(cut) = scan_phase(
+            &bytes[small_end..limit],
+            small_end,
+            gear,
+            mask_large,
+            &mut fp,
+        ) {
+            return Some(cut);
         }
 
         if bytes.len() >= self.max {
@@ -319,6 +325,58 @@ impl ChunkerProfile {
             None => false,
         }
     }
+}
+
+/// 4x-unrolled FastCDC rolling gear scan for one mask phase (`min..target` or
+/// `target..max`), checking every byte sequentially for bit-for-bit identical
+/// cut points without per-byte bounds checks.
+#[inline]
+fn scan_phase(
+    slice: &[u8],
+    base: usize,
+    gear: &[u64; 256],
+    mask: u64,
+    fp_slot: &mut u64,
+) -> Option<usize> {
+    let mut fp = *fp_slot;
+    let (chunks, remainder) = slice.as_chunks::<4>();
+    let mut pos = base;
+
+    for &[b0, b1, b2, b3] in chunks {
+        fp = (fp << 1).wrapping_add(gear[b0 as usize]);
+        if (fp & mask) == 0 {
+            *fp_slot = fp;
+            return Some(pos + 1);
+        }
+        fp = (fp << 1).wrapping_add(gear[b1 as usize]);
+        if (fp & mask) == 0 {
+            *fp_slot = fp;
+            return Some(pos + 2);
+        }
+        fp = (fp << 1).wrapping_add(gear[b2 as usize]);
+        if (fp & mask) == 0 {
+            *fp_slot = fp;
+            return Some(pos + 3);
+        }
+        fp = (fp << 1).wrapping_add(gear[b3 as usize]);
+        if (fp & mask) == 0 {
+            *fp_slot = fp;
+            return Some(pos + 4);
+        }
+        pos += 4;
+    }
+
+    for &byte in remainder {
+        fp = (fp << 1).wrapping_add(gear[byte as usize]);
+        pos += 1;
+        if (fp & mask) == 0 {
+            *fp_slot = fp;
+            return Some(pos);
+        }
+    }
+
+    *fp_slot = fp;
+    None
 }
 
 #[cfg(test)]
