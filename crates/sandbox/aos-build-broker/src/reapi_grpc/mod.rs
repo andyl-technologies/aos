@@ -401,7 +401,8 @@ mod tests {
         });
 
         // 1. H7 default: direct guest ActionCache/UpdateActionResult MUST fail with PERMISSION_DENIED.
-        let binding_key = "aos-nix-binding:v1:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc";
+        let binding_key =
+            "broker-verified-action:/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-glibc";
         let binding_dig = ProtoDigest {
             hash: hex::encode(Sha256::digest(binding_key.as_bytes())),
             size_bytes: binding_key.len() as i64,
@@ -580,7 +581,7 @@ mod tests {
         assert_eq!(code, GRPC_INVALID_ARGUMENT);
 
         // 6. H7 opt-in: when allow_guest_action_cache_write=true, guest writes are
-        //    domain-separated and CANNOT overwrite broker-verified `aos-nix-binding:v1:*`!
+        //    domain-separated and CANNOT overwrite broker-verified ActionCache entries!
         let opt_upstream = Arc::new(MemoryReapiUpstream::new());
         let real_binding_bytes = b"broker-verified-binding".to_vec();
         opt_upstream

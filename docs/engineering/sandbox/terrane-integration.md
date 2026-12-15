@@ -35,12 +35,16 @@ on the host side inside `aos-sandboxd`, `aos-sbx-rootfs`, and `aos-sbx-bind`:
   `uid`/`gid`/`mode`. On restore, every relative path is validated under Linux
   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` before replaying whiteouts,
   opaque xattrs, and ownership/modes.
-- **Real `terrane-store` + `.idx` index filtering.** `terrane_bridge.rs` reads
-  and writes directly through `terrane_store::FsStore`, uses sibling `.idx`
-  indexes to demand-load only the packs needed for the resolved commit closure,
-  verifies both raw and Zstd frames with `HardenedZstdCodec`, and appends
-  immutable signed L0 WAL segments (`WalKey::Segment`) for `ns = "refs"` on
-  publication.
+- **Real `terrane-store` + demand-driven `.idx` / `ObjectStore::get_range` frame loading.**
+  `terrane_bridge.rs` reads and writes directly through `terrane_store::FsStore`,
+  caches each pack's sibling `.idx` at most once per resolve operation (shared
+  across commit-DAG ancestor loading, Prolly tree loading, and narrowed subpath
+  file content loading), and fetches only the exact needed frame byte ranges via
+  `ObjectStore::get_range` (falling back cleanly to verified full-pack
+  `ObjectStore::get` reads when a sibling `.idx` is absent). Both raw and Zstd
+  frames are verified with `HardenedZstdCodec` and domain-separated BLAKE3
+  object digests, and publications append immutable signed L0 WAL segments
+  (`WalKey::Segment`) for `ns = "refs"`.
 - **Issuer trust enforcement.** When `aos.sandbox.terrane.issuers` is
   configured, resolved commits fail closed if their Ed25519 signing key is not
   in the trusted issuer set (or the host daemon's local signer key).
@@ -86,9 +90,15 @@ for the complete zero-`nix-daemon` execution architecture.
   `ActionCache/UpdateActionResult` writes, and host-side
   `openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)` output promotion.
   Upstream REAPI CAS access targets `terraned`'s dedicated `0660` socket at
-  `/run/terraned/reapi/reapi.sock` (`2750` `terraned:terrane-reapi` parent
-  directory with `SO_PEERCRED` UID/GID allowlist), backed by streaming L2
-  ByteStream transfers in `TerraneFetchBlobStore`.
+  `/run/terraned/reapi/reapi.sock` (`2750` `terraned:terrane-reapi`, GID `426`,
+  non-overlapping with `terrane-compact` `425`, with `SO_PEERCRED` UID/GID
+  allowlist), backed by durable multi-domain `terraned` REAPI WAL persistence
+  (`ns = "reapi-cas"` and `ns = "reapi-ac"`) and streaming L2 ByteStream
+  transfers in `TerraneFetchBlobStore`. Promoted Nix build outputs emit native
+  signed `ns = "nix"` `WalSegment` records and `TRNPACK` delta packs under
+  `<wal_dir>` (writer `aos-build-broker`, retiring the ad-hoc
+  `aos-nix-binding:v1:*` ActionCache shim) while uploading verified NAR blobs to
+  REAPI CAS for L2 hits.
 - **Scoped read-only `/nix/store` + atomic `terrane-fuse` reloads.**
   `aos-sbx-store` supports `StoreMode::Broker` (strictly read-only `/nix/store`
   without writable `nix-store-upper/` or SQLite DB seeding), and

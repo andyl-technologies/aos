@@ -109,7 +109,7 @@ Build workers and REAPI actions do not need guest `systemd`, `dbus`, or
   canonical NAR bytes, computes `NarHash`, `NarSize`, and allowed `References`,
   verifies FOD `outputHash`, and emits a `terrane-catalog` WAL entry under
   `D_drv`.
-- **Streaming Terrane CAS-backed fetch store & live provenance promotion.**
+- **Streaming Terrane CAS-backed fetch store & native signed `ns = "nix"` WAL promotion.**
   `aos-net-proxy` supports [`TerraneFetchBlobStore`](../../../crates/sandbox/aos-net-proxy/src/terrane_store.rs)
   (`aos.sandbox.netProxy.terraneReapiSocket`), composing a bounded local L1
   `DiskFetchBlobStore` (for streaming staging and `SCM_RIGHTS` read-only FD
@@ -119,8 +119,19 @@ Build workers and REAPI actions do not need guest `systemd`, `dbus`, or
   independently re-verify SHA-256, SHA-512, and BLAKE3 digests on every L2
   read. `aos-build-broker` feeds real `BuildScope` reference NAR digests,
   `selector_tier`, and wall-clock `attested_at` timestamps into
-  `promote_output` and emits canonical CBOR `WalEntry` records + verified NAR
-  blobs through `TerraneCatalogPublisher` (`TerraneWalCatalogPublisher`).
+  `promote_output` and publishes through `TerraneCatalogPublisher`
+  (`TerraneWalCatalogPublisher`):
+  - When `wal_dir` is configured, `TerraneWalCatalogPublisher` opens it as a
+    canonical Terrane `FsStore` (creating a `STORE` record and a persistent
+    `0600` Ed25519 signing key at `<wal_dir>/.broker-signer.key`), chunks both
+    the verified NAR and the canonical CBOR `NixBindingPayload` into verified
+    `TRNPACK` delta packs (`<domain>/wal/aos-build-broker/packs/...` + sibling
+    `.idx`), and commits a signed `ns = "nix"` `WalSegment`
+    (`<domain>/wal/aos-build-broker/<seq20>.wal`) with writer
+    `aos-build-broker` and `NixBindingWalMeta`.
+  - When an upstream REAPI client is configured, `TerraneWalCatalogPublisher`
+    uploads the verified NAR blob to upstream REAPI CAS for L2 cache hits; the
+    legacy ad-hoc `aos-nix-binding:v1:*` ActionCache JSON shim is retired.
 - **Live HTTP/2 gRPC REAPI v2, default-deny guest `ActionCache` writes, & Bazel RemoteAsset.**
   `aos-build-broker` serves REAPI v2 (`Capabilities`,
   `ContentAddressableStorage`, `ActionCache`, `ByteStream`, `Execution`,
@@ -130,21 +141,24 @@ Build workers and REAPI actions do not need guest `systemd`, `dbus`, or
   `**/closure.json` entry against `Scope(S)` before running an ephemeral
   direct-PID-1 child sandbox. Direct guest `ActionCache/UpdateActionResult`
   writes are denied by default (`PERMISSION_DENIED`) so guests cannot poison
-  broker-verified results or provenance bindings; authoritative `ActionCache`
-  entries are populated by broker-verified `Execution/Execute` (an explicit
+  broker-verified results; authoritative `ActionCache` entries are populated by
+  broker-verified `Execution/Execute` (an explicit
   `--allow-guest-action-cache-write` opt-in isolates guest writes under a
   sandbox-namespaced key).
-- **Hardened `terraned` REAPI Unix socket.** `terraned` exposes its
-  domain-partitioned Unix-socket HTTP/2 gRPC REAPI v2 listener in a dedicated
-  `2750` subdirectory (`/run/terraned/reapi/reapi.sock`, owned by
-  `terraned:terrane-reapi`, never directly under `/run` so `ProtectSystem=strict`
-  is never weakened by `ReadWritePaths=/run`). The socket defaults to mode
-  `0660` (`--reapi-unix-mode`, world permission bits forbidden) and verifies
-  every peer via `SO_PEERCRED` against `--reapi-unix-allowed-uid` /
-  `--reapi-unix-allowed-gid` (defaulting to root UID `0` and, when enabled,
-  `aos-net-proxy`'s static UID `962`). `terraned` performs `:authority`
-  normalization and async WAL micro-batching; `accache` connects directly over
-  `ACCACHE_REAPI_SOCKET`.
+- **Hardened `terraned` REAPI Unix socket & durable multi-domain REAPI WAL.**
+  `terraned` exposes its domain-partitioned Unix-socket HTTP/2 gRPC REAPI v2
+  listener in a dedicated `2750` subdirectory (`/run/terraned/reapi/reapi.sock`,
+  owned by `terraned:terrane-reapi`, GID `426`, non-overlapping with
+  `terrane-compact` UID/GID `425`, and never directly under `/run` so
+  `ProtectSystem=strict` is never weakened by `ReadWritePaths=/run`). The
+  socket defaults to mode `0660` (`--reapi-unix-mode`, world permission bits
+  forbidden) and verifies every peer via `SO_PEERCRED` against
+  `--reapi-unix-allowed-uid` / `--reapi-unix-allowed-gid` (defaulting to root
+  UID `0` and, when enabled, `aos-net-proxy`'s static UID `962`). `terraned`
+  performs `:authority` normalization and durable multi-domain WAL persistence
+  under `ns = "reapi-cas"` and `ns = "reapi-ac"` so CAS blobs and ActionCache
+  results in both `public` and `private/*` domains survive `terraned.service`
+  restarts; `accache` connects directly over `ACCACHE_REAPI_SOCKET`.
 
 ## Host configuration
 

@@ -561,6 +561,8 @@
   '';
 
   hostIsolationTestPy = ''
+    import grp
+    import hashlib
     import json
     import os
     import stat
@@ -593,7 +595,13 @@
                 return code, ef.get(2, b"")
         return 5, b""
 
-    # (a) Verify hardened directory & socket modes (C5 + C6).
+    def read_action_result(sock, instance, h, sz):
+        dig = pb_field_str(1, h) + pb_field_varint(2, sz)
+        req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(3, 1) + pb_field_varint(6, 1)
+        st, msg, frames = grpc_unix_call(sock, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", req)
+        return st, msg, frames[0] if frames else b""
+
+    # (a) Verify hardened directory, socket modes, and non-overlapping `terrane-reapi` GID 426.
     run_dir_mode = stat.S_IMODE(os.stat(RUN_DIR).st_mode)
     assert run_dir_mode == 0o700, f"expected {RUN_DIR} mode 0700, got {oct(run_dir_mode)}"
 
@@ -601,12 +609,13 @@
     assert (reapi_dir_mode & 0o777) == 0o750, f"expected /run/terraned/reapi perm 0750, got {oct(reapi_dir_mode)}"
     reapi_sock_mode = stat.S_IMODE(os.stat(TERRANED_SOCK).st_mode)
     assert reapi_sock_mode == 0o660, f"expected {TERRANED_SOCK} mode 0660, got {oct(reapi_sock_mode)}"
+    assert grp.getgrnam("terrane-reapi").gr_gid == 426, "expected terrane-reapi GID 426"
 
     # (b) Verify `aos-net-proxy`'s `TerraneFetchBlobStore` populated L2 `terraned` CAS under "public".
     code, got = read_blob(TERRANED_SOCK, "public", ASSET_SHA256, len(ASSET_PAYLOAD))
     assert code == 0 and got == ASSET_PAYLOAD, f"TerraneFetchBlobStore did not populate terraned L2 CAS: {code}"
 
-    # (c) Put a private blob strictly into "private/acme" on terraned.
+    # (c) Put a private CAS blob and private ActionCache entry strictly into "private/acme" on terraned.
     secret = b"acme-top-secret-private-cas-blob"
     s_dig, s_h, s_sz = pb_digest(secret)
     entry = pb_field_bytes(1, s_dig) + pb_field_bytes(2, secret)
@@ -620,6 +629,21 @@
 
     code_pub_direct, _ = read_blob(TERRANED_SOCK, "public", s_h, s_sz)
     assert code_pub_direct == 5, f"private blob leaked to public on terraned: code={code_pub_direct}"
+
+    ac_key = b"acme-private-action-restart-key"
+    ac_h = hashlib.sha256(ac_key).hexdigest()
+    ac_sz = len(ac_key)
+    ac_dig = pb_field_str(1, ac_h) + pb_field_varint(2, ac_sz)
+    ac_raw = pb_field_bytes(5, b"acme-private-action-stdout")
+    ac_put_req = pb_field_str(1, "private/acme") + pb_field_bytes(2, ac_dig) + pb_field_bytes(3, ac_raw) + pb_field_varint(5, 1)
+    st, msg, _ = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ActionCache/UpdateActionResult", ac_put_req)
+    assert st == 0, f"private UpdateActionResult failed: {st} {msg}"
+
+    st, msg, got_ar = read_action_result(TERRANED_SOCK, "private/acme", ac_h, ac_sz)
+    assert st == 0 and got_ar == ac_raw, f"private/acme GetActionResult failed: {st} {msg} {got_ar!r}"
+
+    st_pub_ac, _, _ = read_action_result(TERRANED_SOCK, "public", ac_h, ac_sz)
+    assert st_pub_ac == 5, f"private ActionResult leaked to public on terraned: st={st_pub_ac}"
 
     # (d) Host UID 0 MUST be rejected when connecting to the sandbox's BROKER_SOCK (C5).
     host_rejected = False
@@ -635,12 +659,82 @@
         host_rejected = True
     assert host_rejected, f"host UID 0 must be rejected on per-sandbox {BROKER_SOCK}"
 
-    # Export private digest so the cross-domain BROKER_SOCK probe runs from inside `reapi-pub`.
+    # Export private digests so cross-domain and post-restart probes can verify them.
     with open(PROBE_OUT, "w", encoding="utf-8") as f:
-        json.dump({"hash": s_h, "size": s_sz}, f)
+        json.dump(
+            {
+                "hash": s_h,
+                "size": s_sz,
+                "ac_hash": ac_h,
+                "ac_size": ac_sz,
+            },
+            f,
+        )
     os.chmod(PROBE_OUT, 0o644)
 
     print("HOST_DOMAIN_ISOLATION_OK")
+  '';
+
+  hostRestartPersistencePy = ''
+    import json
+    import sys
+
+    sys.path.insert(0, "/tmp")
+    from reapi_helper import (
+        grpc_unix_call, pb_field_bytes, pb_field_str, pb_field_varint, pb_parse
+    )
+
+    CFG = json.loads(open("/tmp/host_iso_cfg.json").read())
+    PROBE = json.loads(open(CFG["probe_out"]).read())
+    TERRANED_SOCK = "/run/terraned/reapi/reapi.sock"
+    ASSET_PAYLOAD = CFG["asset_payload"].encode("utf-8")
+    ASSET_SHA256 = CFG["asset_sha256"]
+    EXPECTED_SECRET = b"acme-top-secret-private-cas-blob"
+    EXPECTED_AC_RAW = pb_field_bytes(5, b"acme-private-action-stdout")
+
+    def read_blob(instance, h, sz):
+        dig = pb_field_str(1, h) + pb_field_varint(2, sz)
+        req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(4, 1)
+        st, msg, frames = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ContentAddressableStorage/BatchReadBlobs", req)
+        assert st == 0, f"post-restart BatchReadBlobs failed ({instance}): {st} {msg}"
+        for k, _, v in pb_parse(frames[0]):
+            if k == 1:
+                ef = dict((ek, ev) for ek, _, ev in pb_parse(v))
+                code = 0
+                if 3 in ef:
+                    code = dict((sk, sv) for sk, _, sv in pb_parse(ef[3])).get(1, 0)
+                return code, ef.get(2, b"")
+        return 5, b""
+
+    def read_action_result(instance, h, sz):
+        dig = pb_field_str(1, h) + pb_field_varint(2, sz)
+        req = pb_field_str(1, instance) + pb_field_bytes(2, dig) + pb_field_varint(3, 1) + pb_field_varint(6, 1)
+        st, msg, frames = grpc_unix_call(TERRANED_SOCK, "/build.bazel.remote.execution.v2.ActionCache/GetActionResult", req)
+        return st, msg, frames[0] if frames else b""
+
+    # Private CAS blob survives `systemctl restart terraned.service` and stays isolated from "public".
+    code, got = read_blob("private/acme", PROBE["hash"], PROBE["size"])
+    assert code == 0 and got == EXPECTED_SECRET, (
+        f"private/acme CAS blob did not survive terraned restart: code={code} got={got!r}"
+    )
+    code_pub, _ = read_blob("public", PROBE["hash"], PROBE["size"])
+    assert code_pub == 5, f"private/acme CAS blob leaked to public after restart: code={code_pub}"
+
+    # Private ActionCache entry survives `systemctl restart terraned.service` and stays isolated from "public".
+    st, msg, got_ar = read_action_result("private/acme", PROBE["ac_hash"], PROBE["ac_size"])
+    assert st == 0 and got_ar == EXPECTED_AC_RAW, (
+        f"private/acme ActionResult did not survive terraned restart: st={st} msg={msg!r} got={got_ar!r}"
+    )
+    st_pub, _, _ = read_action_result("public", PROBE["ac_hash"], PROBE["ac_size"])
+    assert st_pub == 5, f"private/acme ActionResult leaked to public after restart: st={st_pub}"
+
+    # Public CAS blob also survives `systemctl restart terraned.service`.
+    code_asset, got_asset = read_blob("public", ASSET_SHA256, len(ASSET_PAYLOAD))
+    assert code_asset == 0 and got_asset == ASSET_PAYLOAD, (
+        f"public CAS blob did not survive terraned restart: code={code_asset}"
+    )
+
+    print("HOST_TERRANED_RESTART_PERSISTENCE_OK")
   '';
 
   guestCrossDomainProbePy = ''
@@ -676,7 +770,8 @@
         aos.terrane = {
           enable = true;
           issuers = [
-            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            # Ed25519 public key for deterministic test seed bytes 01..20.
+            "79b5562e8fe654f94078b112e8a98ba7901f853ae695bed7e0e3910bad049664"
           ];
           gateway = {
             enable = true;
@@ -684,6 +779,9 @@
             reapiUnixMode = "0660";
             reapiUnixGroup = "terrane-reapi";
             reapiUnixAllowedUids = [0 962];
+            reapiDomainTokens = {
+              "private/acme" = "/etc/terrane/reapi-acme.token";
+            };
           };
           exposures = [
             {
@@ -736,6 +834,7 @@
           "aos-reapi-test/guest_reapi_test.py".text = guestReapiTestPy;
           "aos-reapi-test/guest_cross_domain_probe.py".text = guestCrossDomainProbePy;
           "aos-reapi-test/host_isolation_test.py".text = hostIsolationTestPy;
+          "aos-reapi-test/host_restart_persistence.py".text = hostRestartPersistencePy;
           "aos-reapi-test/lease_test.py".text = leaseTestPy;
         };
 
@@ -787,6 +886,7 @@ in
       GUEST_REAPI_TEST_PY = "/etc/aos-reapi-test/guest_reapi_test.py"
       GUEST_CROSS_DOMAIN_PROBE_PY = "/etc/aos-reapi-test/guest_cross_domain_probe.py"
       HOST_ISOLATION_TEST_PY = "/etc/aos-reapi-test/host_isolation_test.py"
+      HOST_RESTART_PERSISTENCE_PY = "/etc/aos-reapi-test/host_restart_persistence.py"
       LEASE_TEST_PY = "/etc/aos-reapi-test/lease_test.py"
 
       USERS = {
@@ -830,8 +930,32 @@ in
           mkdir -p /var/cache/terrane/cache
           systemd-sysusers /etc/sysusers.d/terrane.conf
           systemd-tmpfiles --create /etc/tmpfiles.d/terrane.conf
-          touch /etc/terrane/reapi.token
-          chmod 0600 /etc/terrane/reapi.token
+          python3 -c 'open("/etc/terrane/issuer.key", "wb").write(bytes(range(1, 33)))'
+          chmod 0600 /etc/terrane/issuer.key
+          NOW_TS="$(date +%s)"
+          EXP_TS="$((NOW_TS + 7200))"
+          terrane token issue \
+            --domain public \
+            --subject reapi-gw \
+            --grant "**=read,fork,commit,tag,admin" \
+            --grant "wal/reapi-gw=commit" \
+            --claim "writer_id=reapi-gw" \
+            --expires "$EXP_TS" \
+            --key /etc/terrane/issuer.key \
+            --output /etc/terrane/reapi.token \
+            --json >/dev/null
+          terrane token issue \
+            --domain acme \
+            --subject reapi-acme \
+            --grant "**=read,fork,commit,tag,admin" \
+            --grant "wal/reapi-acme=commit" \
+            --claim "writer_id=reapi-acme" \
+            --expires "$EXP_TS" \
+            --key /etc/terrane/issuer.key \
+            --output /etc/terrane/reapi-acme.token \
+            --json >/dev/null
+          chown terraned:terraned /etc/terrane/reapi.token /etc/terrane/reapi-acme.token
+          chmod 0600 /etc/terrane/reapi.token /etc/terrane/reapi-acme.token
 
           if [ ! -f /var/lib/terrane/store/objects/f_STORE.obj ]; then
             terrane init --store file:///var/lib/terrane/store --json
@@ -971,7 +1095,8 @@ in
       )
       assert "GUEST_REAPI_ALL_OK" in out, out
 
-      # 5. Verify live Nix build via `/run/host/build.sock` emits real WAL provenance under `/var/lib/aos-sandbox/.wal/public/`.
+      # 5. Verify live Nix build via `/run/host/build.sock` emits canonical signed `ns = "nix"`
+      #    WAL segments and `TRNPACK` delta packs under `/var/lib/aos-sandbox/.wal`.
       nix_build_out = run_as("alice", (
           f"aos-sandbox exec reapi-pub -- {shlex.quote(NIX_PKG + '/bin/nix-build')} --no-out-link -E "
           + shlex.quote(
@@ -981,8 +1106,11 @@ in
           )
       ), timeout=120).strip()
       assert nix_build_out.startswith("/nix/store/"), f"unexpected nix-build output: {nix_build_out!r}"
-      vm.succeed('test -n "$(ls /var/lib/aos-sandbox/.wal/public/*.wal.cbor 2>/dev/null)"')
-      vm.succeed('test -n "$(ls /var/lib/aos-sandbox/.wal/public/*.nar 2>/dev/null)"')
+      vm.succeed('test -f /var/lib/aos-sandbox/.wal/objects/f_STORE.obj')
+      vm.succeed('test "$(stat -c %a /var/lib/aos-sandbox/.wal/.broker-signer.key)" = "600"')
+      vm.succeed('test -f /var/lib/aos-sandbox/.wal/objects/d_public/d_wal/d_aos-build-broker/f_00000000000000000001.wal.obj')
+      vm.succeed('test -n "$(ls /var/lib/aos-sandbox/.wal/objects/d_public/d_wal/d_aos-build-broker/d_packs/d_*/f_*.pack.obj 2>/dev/null)"')
+      vm.succeed('test -n "$(ls /var/lib/aos-sandbox/.wal/objects/d_public/d_wal/d_aos-build-broker/d_packs/d_*/f_*.idx.obj 2>/dev/null)"')
 
       # 6. Verify `TerraneFetchBlobStore` L2 CAS population, hardened permissions/peer auth (C5 + C6),
       #    and cross-domain isolation on both `terraned` and `reapi-pub`'s broker socket.
@@ -1018,6 +1146,24 @@ in
               "setpriv --reuid=65534 --regid=65534 --clear-groups "
               f"python3 -c {shlex.quote(f'import socket; s = socket.socket(socket.AF_UNIX); s.connect({restricted_sock!r}); s.close()')}"
           )
+
+      # 6b. Verify `terraned` multi-domain REAPI CAS + ActionCache entries survive
+      #     a full `systemctl restart terraned.service` via durable WAL replay.
+      vm.succeed(textwrap.dedent("""
+          set -eu
+          systemctl stop terraned.service
+          rm -f /run/terraned/reapi/reapi.sock
+          systemctl start terraned.service
+          for _ in $(seq 1 100); do
+            if python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/run/terraned/reapi/reapi.sock"); s.close()' 2>/dev/null; then
+              break
+            fi
+            sleep 0.1
+          done
+      """).strip())
+      vm.wait_until_succeeds("systemctl is-active --quiet terraned.service")
+      restart_out = vm.succeed(f"python3 {shlex.quote(HOST_RESTART_PERSISTENCE_PY)}")
+      assert "HOST_TERRANED_RESTART_PERSISTENCE_OK" in restart_out, restart_out
 
       # 7. Verify `terrane-cached` `AcquireLease` + `ExtendLease` + `terrane-gc --once`.
       assert "LEASE_EXTEND_OK" in vm.succeed(f"python3 {shlex.quote(LEASE_TEST_PY)}")

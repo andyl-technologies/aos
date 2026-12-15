@@ -91,8 +91,8 @@ pub struct ReapiGrpcState {
     pub allowed_uid_range: Option<UidRange>,
     /// Whether direct guest `ActionCache/UpdateActionResult` writes are allowed
     /// (default `false`; when `true`, keys are isolated under a domain-separated
-    /// guest namespace so broker-verified results and `aos-nix-binding:v1:*`
-    /// records can never be overwritten).
+    /// guest namespace so broker-verified `Execution/Execute` results can never
+    /// be overwritten).
     pub allow_guest_action_cache_write: bool,
     /// Bounded cache of gRPC `Operation` responses keyed by operation name.
     operations: RwLock<BoundedMap<String, Operation>>,
@@ -158,7 +158,7 @@ impl ReapiGrpcState {
 
     /// Enables or disables direct guest `ActionCache/UpdateActionResult` writes
     /// (disabled by default; even when enabled, keys are domain-separated from
-    /// broker-verified results and `aos-nix-binding:v1:*` records).
+    /// broker-verified `Execution/Execute` results).
     #[must_use]
     pub const fn with_allow_guest_action_cache_write(mut self, allow: bool) -> Self {
         self.allow_guest_action_cache_write = allow;
@@ -639,8 +639,7 @@ async fn handle_update_action_result(
         (scope.domain.clone(), scope.parent_sandbox_id)
     };
     // Namespace guest-written digests so they can never collide with
-    // broker-verified `Execution/Execute` results or `aos-nix-binding:v1:*`
-    // provenance records (H7).
+    // broker-verified `Execution/Execute` results.
     let namespaced = guest_action_cache_digest(sandbox_id, &digest);
     match state
         .upstream
