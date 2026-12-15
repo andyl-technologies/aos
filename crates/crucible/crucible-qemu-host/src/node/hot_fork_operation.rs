@@ -39,6 +39,19 @@ pub struct QemuHotForkChildProcessBasis {
 }
 
 impl QemuHotForkChildProcessBasis {
+    #[cfg(test)]
+    pub(crate) const fn for_test(
+        source_process_id: u32,
+        child_process_id: u32,
+        request: crate::QmpHotForkRequest,
+    ) -> Self {
+        Self {
+            source_process_id,
+            child_process_id,
+            request,
+        }
+    }
+
     /// Returns the source template process identifier.
     #[must_use]
     pub const fn source_process_id(self) -> u32 {

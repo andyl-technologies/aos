@@ -13,8 +13,8 @@ use crucible_campaign::{
     DaemonEpoch,
 };
 use crucible_qemu_host::{
-    LinuxQemuAttemptHostConfig, QemuAsyncDriverError, QemuAsyncDriverPolicy,
-    QemuLaunchArtifactIdentity, QemuLaunchArtifactIdentityError, QemuShutdownPolicy,
+    QemuAsyncDriverError, QemuAsyncDriverPolicy, QemuAttemptHostConfig, QemuLaunchArtifactIdentity,
+    QemuLaunchArtifactIdentityError, QemuShutdownPolicy,
 };
 use crucible_store::content_store::ImmutableBlobBackend;
 
@@ -180,7 +180,7 @@ pub struct PackagedQemuExecutorConfig {
     pub(super) qemu_profile: String,
     pub(super) store_namespace: CampaignHash,
     pub(super) lifecycle: ProductionVmLifecycleConfig,
-    pub(super) host: LinuxQemuAttemptHostConfig,
+    pub(super) host: QemuAttemptHostConfig,
     pub(super) hot_fork: Option<PackagedQemuHotForkConfig>,
     pub(super) guest_selectable_boundary_diagnostics:
         Option<GuestSelectableBoundaryDiagnosticConfig>,
@@ -211,7 +211,7 @@ impl PackagedQemuExecutorConfig {
         qemu_profile: impl Into<String>,
         store_namespace: CampaignHash,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
     ) -> Result<Self, PackagedQemuExecutorConfigError> {
         if campaigns.is_empty() {
             return Err(PackagedQemuExecutorConfigError::NoCampaigns);
@@ -243,7 +243,7 @@ impl PackagedQemuExecutorConfig {
             qemu_profile: qemu_profile.into(),
             store_namespace,
             lifecycle,
-            host,
+            host: host.into(),
             hot_fork: None,
             guest_selectable_boundary_diagnostics: None,
             verify_determinism_findings: false,
@@ -307,6 +307,12 @@ impl PackagedQemuExecutorConfig {
     #[must_use]
     pub const fn capacity(&self) -> ExecutorCapacity {
         self.capacity
+    }
+
+    /// Returns the validated attempt host configuration for this pool.
+    #[must_use]
+    pub const fn host(&self) -> &QemuAttemptHostConfig {
+        &self.host
     }
 
     /// Returns the retained-source policy when hot-fork execution is enabled.

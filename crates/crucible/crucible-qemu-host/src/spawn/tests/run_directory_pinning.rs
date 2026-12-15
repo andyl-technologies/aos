@@ -378,7 +378,7 @@ fn inherited_block_roots_survive_names_replaced_after_exec() -> Result<(), Box<d
 fn guarded_launch_rewrites_only_authenticated_block_roots() -> Result<(), Box<dyn Error>> {
     let command = guarded_resource_test_command()?;
     let canonical = command.args();
-    let guarded = guarded_launch_args(canonical, true, Path::new("/pinned/generation"))?;
+    let guarded = guarded_launch_args(canonical, true, Path::new("/pinned/generation"), false)?;
 
     assert_eq!(guarded[0], "-add-fd");
     assert_eq!(guarded[2], "-add-fd");
@@ -396,6 +396,19 @@ fn guarded_launch_rewrites_only_authenticated_block_roots() -> Result<(), Box<dy
         arg.contains("file.filename=crucible-vmstate.qcow2")
             || arg.contains("file=crucible-root-overlay.qcow2")
     }));
+    assert!(!guarded.iter().any(|arg| arg == "-sandbox"));
+
+    let sandboxed = guarded_launch_args(canonical, true, Path::new("/pinned/generation"), true)?;
+    assert_eq!(
+        &sandboxed[sandboxed.len() - 2..],
+        &[
+            String::from("-sandbox"),
+            String::from(
+                "on,obsolete=deny,elevateprivileges=deny,spawn=allow,resourcecontrol=deny"
+            ),
+        ]
+    );
+    assert!(!canonical.iter().any(|arg| arg == "-sandbox"));
 
     let vmstate_arg = canonical
         .iter()
@@ -403,13 +416,23 @@ fn guarded_launch_rewrites_only_authenticated_block_roots() -> Result<(), Box<dy
         .ok_or("canonical VMState argument is missing")?;
     let mut duplicated = canonical.to_vec();
     duplicated.extend(["-blockdev".to_owned(), vmstate_arg.clone()]);
-    assert!(guarded_launch_args(&duplicated, true, Path::new("/pinned/generation")).is_err());
+    assert!(
+        guarded_launch_args(&duplicated, true, Path::new("/pinned/generation"), false).is_err()
+    );
     let missing_vmstate = canonical
         .iter()
         .filter(|arg| *arg != vmstate_arg)
         .cloned()
         .collect::<Vec<_>>();
-    assert!(guarded_launch_args(&missing_vmstate, true, Path::new("/pinned/generation")).is_err());
+    assert!(
+        guarded_launch_args(
+            &missing_vmstate,
+            true,
+            Path::new("/pinned/generation"),
+            false
+        )
+        .is_err()
+    );
     Ok(())
 }
 

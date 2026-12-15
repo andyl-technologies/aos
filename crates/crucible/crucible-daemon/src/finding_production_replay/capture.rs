@@ -493,12 +493,68 @@ pub(super) fn validate_deployment(
             return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);
         }
         if retained_identities.insert(initrd.identity) {
-            charge_bytes(
+            retained_bytes = charge_bytes(
                 retained_bytes,
                 initrd.bytes.len(),
                 limits.max_guest_asset_bytes,
                 "finding-production-replay-guest-asset-bytes",
             )?;
+        }
+    }
+
+    let declared_nodes = scenario
+        .world()
+        .vm_nodes()
+        .iter()
+        .map(|node| &node.id)
+        .collect::<BTreeSet<_>>();
+    if deployment
+        .node_guest_assets
+        .windows(2)
+        .any(|pair| pair[0].node >= pair[1].node)
+    {
+        return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);
+    }
+    for override_entry in &deployment.node_guest_assets {
+        if !declared_nodes.contains(&override_entry.node) {
+            return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);
+        }
+        if override_entry.kernel.is_none()
+            && override_entry.root_image.is_none()
+            && override_entry.initrd.is_none()
+            && override_entry.kernel_cmdline_prefix.is_none()
+            && override_entry.root_image_format.is_none()
+        {
+            return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);
+        }
+        if override_entry
+            .kernel_cmdline_prefix
+            .as_ref()
+            .is_some_and(|prefix| {
+                prefix.len() > MAX_RUNTIME_IDENTITY_FIELD_BYTES || prefix.contains('\0')
+            })
+        {
+            return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);
+        }
+        for asset in [
+            override_entry.kernel.as_ref(),
+            override_entry.root_image.as_ref(),
+            override_entry.initrd.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if asset.bytes.is_empty() || asset.identity != ContentHash::from_bytes(&asset.bytes) {
+                return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);
+            }
+            if retained_identities.insert(asset.identity) {
+                retained_bytes = charge_bytes(
+                    retained_bytes,
+                    asset.bytes.len(),
+                    limits.max_guest_asset_bytes,
+                    "finding-production-replay-guest-asset-bytes",
+                )?;
+            }
         }
     }
 
@@ -508,17 +564,27 @@ pub(super) fn validate_deployment(
             .iter()
             .find(|assets| assets.architecture == node.arch)
             .ok_or(FindingProductionReplayCaptureError::InvalidGuestDeployment)?;
+        let node_override = deployment
+            .node_guest_assets
+            .iter()
+            .find(|entry| entry.node == node.id);
+        let effective_kernel = node_override
+            .and_then(|entry| entry.kernel.as_ref())
+            .unwrap_or(&assets.kernel);
+        let effective_root_image = node_override
+            .and_then(|entry| entry.root_image.as_ref())
+            .unwrap_or(&assets.root_image);
+        let effective_initrd = node_override
+            .and_then(|entry| entry.initrd.as_ref())
+            .or(deployment.initrd.as_ref());
         if node
             .kernel
-            .is_some_and(|expected| expected.hash() != assets.kernel.identity)
+            .is_some_and(|expected| expected.hash() != effective_kernel.identity)
             || node
                 .root_image
-                .is_some_and(|expected| expected.hash() != assets.root_image.identity)
+                .is_some_and(|expected| expected.hash() != effective_root_image.identity)
             || node.initrd.is_some_and(|expected| {
-                deployment
-                    .initrd
-                    .as_ref()
-                    .is_none_or(|initrd| expected.hash() != initrd.identity)
+                effective_initrd.is_none_or(|initrd| expected.hash() != initrd.identity)
             })
         {
             return Err(FindingProductionReplayCaptureError::InvalidGuestDeployment);

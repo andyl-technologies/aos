@@ -1,21 +1,25 @@
 # Campaign owner and host setup
 
-This page covers starting the single-host campaign owner, attaching
-planner runtimes and executors, and the packaged-executor deployment
-file and host resources that local QEMU execution requires. It is part
-of [Operating lazy campaigns](campaigns.md).
+This page covers starting the single-host campaign owner non-root over a
+Unix-socket-only endpoint, attaching planner runtimes and unprivileged or
+guarded packaged executors, configuring the AOS `aos.crucible.campaign` system
+service, and opting into guarded host containment (`isolation = "guarded"`). It
+is part of [Operating lazy campaigns](campaigns.md).
 
 ## Start the single-host owner
 
-The campaign endpoint is a managed Unix socket. Its state directory, peer
-policy, optional component authority keys, and any initial imports must be fixed
-before the socket becomes visible. Without `--campaign-store`, the owner keeps
-immutable objects in `STATE/objects/objects.sqlite3` (with SQLite journal files
-when present) and refs in `STATE/refs`, where `STATE` is `--campaign-state`.
-Startup reopens an existing SQLite state directory. It rejects a directory-leaf
-layout under `STATE/objects`, even if that layout contains only inventory
-state; it does not convert the layout in place. Starting the built-in profile
-after directory-leaf use requires a separate state directory.
+The campaign endpoint is a managed Unix socket. When `--campaign-socket` is
+given, `--listen` is optional: `crucible serve` runs in Unix-socket-only mode
+with no TCP port and no `--trusted-unauthenticated-bind`. Its state directory,
+peer policy, optional component authority keys, and any initial imports must be
+fixed before the socket becomes visible. Without `--campaign-store`, the owner
+keeps immutable objects in `STATE/objects/objects.sqlite3` (with SQLite journal
+files when present) and refs in `STATE/refs`, where `STATE` is
+`--campaign-state`. Startup reopens an existing SQLite state directory. It
+rejects a directory-leaf layout under `STATE/objects`, even if that layout
+contains only inventory state; it does not convert the layout in place. Starting
+the built-in profile after directory-leaf use requires a separate state
+directory.
 
 This control-only setup creates a policy for the current Unix peer and exercises
 creation, inspection, derivation, and lifecycle mutations without planner or
@@ -84,8 +88,6 @@ chmod 600 "$FLIGHT/campaign-peers.toml"
 
 start_campaign_server() {
   ./result/bin/crucible serve \
-    --listen 127.0.0.1:0 \
-    --trusted-unauthenticated-bind \
     --campaign-socket "$FLIGHT/socket/campaign.sock" \
     --campaign-state "$FLIGHT/state" \
     --campaign-policy "$FLIGHT/campaign-peers.toml" \
@@ -209,18 +211,20 @@ restart returns its original accepted head. The readiness loop makes at most
 100 service probes and prints the server log instead of waiting forever; each
 probe remains subject to the client's own transport deadline.
 
-For a fixed installation, use private state and socket directories and the
-default owner-only socket mode:
+For a fixed non-root installation, use private state and socket directories and
+the default owner-only socket mode (`600`), with no TCP listener required:
 
 ```sh
 ./result/bin/crucible serve \
-  --listen 127.0.0.1:9443 \
-  --trusted-unauthenticated-bind \
   --campaign-socket /run/user/1000/crucible/campaign.sock \
   --campaign-state ./campaign-state \
   --campaign-policy ./campaign-peers.toml \
   --campaign-import-manifest ./worked-network-fixture/import.toml
 ```
+
+Add `--listen <addr>` together with `--tls-cert`, `--tls-key`, and
+`--client-ca` only when you also need the remote mutual-TLS HTTP/2 lifecycle
+API alongside the Unix socket.
 
 The listener authenticates the kernel peer credentials and then applies the
 configured principal policy. A principal string in a request is not
@@ -271,13 +275,36 @@ one, the request digest, and the current attached-runtime count. Exact replay
 does not reconnect to the executor. A changed endpoint for an already attached
 campaign fails as command reuse rather than replacing the live runtime.
 
-To let the same daemon own that executor, add `--production-qemu` and an
-owner-only packaged-executor deployment file:
+To let the same daemon own an unprivileged local QEMU executor pool with zero
+deployment TOML, pass `--production-qemu` and bare
+`--campaign-packaged-executor`:
 
 ```sh
 ./result/bin/crucible serve \
-  --listen 127.0.0.1:9443 \
-  --trusted-unauthenticated-bind \
+  --production-qemu \
+  --campaign-socket /run/user/1000/crucible/campaign.sock \
+  --campaign-state ./campaign-state \
+  --campaign-policy ./campaign-peers.toml \
+  --campaign-component-authority ./campaign-authority.bin \
+  --campaign-runtime-all \
+  --campaign-packaged-executor
+```
+
+With bare `--campaign-packaged-executor`, the executor socket defaults to
+`<campaign-state>/executor.sock` (override with `--campaign-executor-socket`),
+`run_state_root` defaults to `<campaign-state>/run-state`, and attempt storage
+auto-resolves to a disk-backed directory (never `tmpfs`/`ramfs`). Every QEMU
+child receives the default non-root defense-in-depth (Landlock LSM, QEMU
+`--enable-seccomp`, pinned `0o700` `O_NOFOLLOW` directories, `PR_SET_PDEATHSIG`,
+`PR_SET_NO_NEW_PRIVS`, `RLIMIT_CORE=0`, `RLIMIT_FSIZE`, strict `pidfd`
+reap-before-delete, and optional delegated `systemd --user` /
+`DelegateSubgroup` cgroup-v2 attachment).
+
+To supply custom worker/resource bounds or opt into guarded containment, pass
+an owner-only deployment file path to `--campaign-packaged-executor <PATH>`:
+
+```sh
+./result/bin/crucible serve \
   --production-qemu \
   --campaign-socket /run/user/1000/crucible/campaign.sock \
   --campaign-state ./campaign-state \
@@ -309,12 +336,67 @@ settings stable when replaying a campaign. A larger interval trades fewer host
 handshakes for slower boundary-level control. Existing quantum budgets still
 apply; this is a virtual-time bound, not a wall-clock response guarantee.
 
-The version-2 deployment file is strict TOML, must be an exact-owner regular
-file with mode `0600`, and is bounded to 64 KiB:
+## AOS system service (`aos.crucible.campaign`)
+
+On AOS systems, `modules/services/crucible-campaign.nix` provisions a hardened
+non-root `crucible-campaign.service` under dedicated system account
+`crucible-campaign` (UID/GID `430`) with `Delegate = true`,
+`DelegateSubgroup = "supervisor"`, `NoNewPrivileges = true`, `UMask = "0077"`,
+`PrivateTmp = true`, `ProtectSystem = "strict"`, and `ProtectHome = true`:
+
+- **Default (`isolation = "unprivileged"`)**: runs with
+  `CapabilityBoundingSet = ""`, `deploymentFile = null`, and no root
+  privileges.
+- **Opt-in guarded (`isolation = "guarded"`)**: requires an explicit clean
+  absolute `deploymentFile` path and grants only the four minimal capabilities
+  needed for cross-UID child separation, workspace ownership, and ext4 project
+  quotas (`CAP_SETUID`, `CAP_SETGID`, `CAP_CHOWN`, and `CAP_SYS_ADMIN`).
+- **Unix-socket-only by default (`listenAddress = null`)**: exposes only
+  `/run/crucible-campaign/service.sock` (`0600`) with zero TCP port.
+- **Mandatory mutual TLS when TCP is enabled**: setting a loopback
+  `listenAddress` (`127.0.0.1:<port>` or `[::1]:<port>`) requires non-null
+  `tlsCert`, `tlsKey`, and `clientCa` paths; the module never passes
+  `--trusted-unauthenticated-bind`.
+- **Non-root operator authorization**: `operatorUids` defaults to `[430]` (the
+  dedicated `crucible-campaign` UID) and renders `/etc/crucible/campaign-policy.toml`
+  owned by `430:430` (`0640`), always retaining UID `430` alongside any
+  additional non-root UIDs you add.
+
+## Deployment TOML (`isolation = "unprivileged"` vs. `"guarded"`)
+
+When you pass a deployment file explicitly (via `--campaign-deployment <PATH>`,
+`CRUCIBLE_CAMPAIGN_DEPLOYMENT=<PATH>`, or `serve --campaign-packaged-executor
+<PATH>`), the version-2 deployment file is strict TOML, must be an exact-owner
+regular file with mode `0600`, and is bounded to 64 KiB. Crucible never
+auto-reads `/etc/crucible/packaged-executor.toml`.
+
+### Unprivileged deployment file (optional tuning)
+
+Set `isolation = "unprivileged"` to customize worker counts, `run_root`, or
+resource bounds without root privileges. Guarded-only fields (`cgroup_root`,
+`first_project_id`, `project_id_count`, `child_user_id`, `child_group_id`,
+`maximum_tasks`, and `maximum_inodes`) are rejected in unprivileged mode, and
+omitted resource/operations fields receive safe unprivileged defaults:
 
 ```toml
 schema = "crucible.campaign-packaged-executor"
 version = 2
+isolation = "unprivileged"
+worker_count = 2
+maximum_slots = 4
+```
+
+### Guarded deployment file (opt-in containment)
+
+Set `isolation = "guarded"` (or omit `isolation` when providing guarded
+`cgroup_root` and the full guarded contract) on shared or multi-tenant hosts
+that provision dedicated cgroups, ext4 project quotas, and distinct non-root
+child credentials:
+
+```toml
+schema = "crucible.campaign-packaged-executor"
+version = 2
+isolation = "guarded"
 cgroup_root = "/sys/fs/cgroup/crucible"
 run_root = "/var/lib/crucible/attempts"
 attempt_namespace = "campaign-local"
@@ -351,31 +433,33 @@ executor_scan_limit = 1024
 worker_slots_per_campaign = 2
 ```
 
-The project-ID count must cover every slot, the worker count cannot exceed the
-slot ceiling, and the checkpoint ceiling cannot exceed writable-disk capacity.
-The required `operations` table defines the complete operational profile for
-this pool. It bounds listener workers and backlog, requests per connection,
-accept polling, read/write deadlines retained across reconnect, runtime
-fallback polling, planner page/byte/fuel work, executor accounting scans, and
-each campaign coordinator's worker slots. Missing or partial tables, zero
-dimensions, and values outside the protocol ceilings fail before host-resource
-acquisition. Set `worker_slots_per_campaign` no higher than `maximum_slots`.
-`verify_determinism_findings = true` explicitly enables two private executions
-of ordinary candidates. Both executions share and consume the attempt's finite
-physical quantum budget; an incomplete pair does not create a finding.
-The configured lifecycle run root is partitioned into stable fixed-worker
-subdirectories so recovery state is not shared between concurrent workers.
+For `isolation = "guarded"`, the project-ID count must cover every slot, the
+worker count cannot exceed the slot ceiling, and the checkpoint ceiling cannot
+exceed writable-disk capacity. The required `operations` table defines the
+complete operational profile for this pool. It bounds listener workers and
+backlog, requests per connection, accept polling, read/write deadlines retained
+across reconnect, runtime fallback polling, planner page/byte/fuel work,
+executor accounting scans, and each campaign coordinator's worker slots. Missing
+or partial tables, zero dimensions, and values outside the protocol ceilings
+fail before host-resource acquisition. Set `worker_slots_per_campaign` no higher
+than `maximum_slots`. `verify_determinism_findings = true` explicitly enables
+two private executions of ordinary candidates. Both executions share and consume
+the attempt's finite physical quantum budget; an incomplete pair does not create
+a finding. The configured lifecycle run root is partitioned into stable
+fixed-worker subdirectories so recovery state is not shared between concurrent
+workers.
 
-The host must provide a dedicated cgroup-v2 root with the `cpu`, `memory`, and
-`pids` controllers enabled for children. CPU accounting alone is insufficient:
-the kernel must expose `cpu.max` (`CONFIG_CFS_BANDWIDTH`). The storage root must
-be an empty, supervisor-owned mode-`0700` directory on ext4 with active project
-quotas, with the configured project-ID range reserved exclusively for this
-allocator. ZFS and an ordinary temporary directory do not satisfy this
-contract. The AOS kernel builds in CPU bandwidth control and project-quota
-support; the operator still provisions the dedicated roots and enables the
-mount's project quotas. The supervisor must also be authorized to place
-processes in the cgroup and switch to the distinct non-root child credentials.
+For `isolation = "guarded"`, the host must provide a dedicated cgroup-v2 root
+with the `cpu`, `memory`, and `pids` controllers enabled for children. CPU
+accounting alone is insufficient: the kernel must expose `cpu.max`
+(`CONFIG_CFS_BANDWIDTH`). The storage root must be an empty, supervisor-owned
+mode-`0700` directory on ext4 with active project quotas, with the configured
+project-ID range reserved exclusively for this allocator. ZFS and an ordinary
+temporary directory do not satisfy this guarded contract. The AOS kernel builds
+in CPU bandwidth control and project-quota support; the operator still
+provisions the dedicated roots and enables the mount's project quotas. The
+supervisor must also be authorized to place processes in the cgroup and switch
+to the distinct non-root child credentials.
 
 `checks.crucible.phase4.qemuHostOwnerVm` exercises this boundary in a disposable
 VM, including real guarded QEMU/image-helper launch and resource cleanup,

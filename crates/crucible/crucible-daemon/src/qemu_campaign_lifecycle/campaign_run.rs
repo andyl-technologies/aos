@@ -45,18 +45,20 @@ use super::{
     QemuObservedFreshAttemptLifecycleFactory, QemuObservedFreshAttemptLifecycleFactoryError,
     validate_fresh_qemu_scenario_resources,
 };
+#[cfg(test)]
+use crate::LinuxQemuAttemptHostConfig;
 use crate::automatic_finding_runner::CampaignRunFindingExactRetentionSource;
 use crate::qemu_campaign_driver::QemuFreshSupplementalModeledDriver;
 use crate::qemu_resource_guard::QemuAttemptSelectedHostResourceFactory;
 use crate::{
-    AutomaticFindingExecutionRunner, AutomaticFindingExecutionRunnerError,
-    ComposedQemuAttemptResourceGuardFactory, CrucibleArtifactError, CrucibleCampaignArtifactStore,
-    CrucibleExecutionModel, CrucibleExecutionModelError, CrucibleExecutionRunner,
-    CrucibleMeasurementError, CrucibleMeasurementReplayEvidence, ExactCheckpointStore,
-    ExactCheckpointStoreError, ExecutionCancellation, ExecutorCapacityError,
-    LinuxQemuAttemptHostConfig, LinuxQemuAttemptHostResourceFactory,
-    MAX_CRUCIBLE_MEASUREMENT_REPLAY_EVIDENCE_BYTES, QemuAttemptHostResourceFactory,
-    QemuFreshModeledDriverError, RepositoryAttemptAdmission, SharedQemuAttemptHostResourceFactory,
+    AttemptHostResourceFactory, AutomaticFindingExecutionRunner,
+    AutomaticFindingExecutionRunnerError, ComposedQemuAttemptResourceGuardFactory,
+    CrucibleArtifactError, CrucibleCampaignArtifactStore, CrucibleExecutionModel,
+    CrucibleExecutionModelError, CrucibleExecutionRunner, CrucibleMeasurementError,
+    CrucibleMeasurementReplayEvidence, ExactCheckpointStore, ExactCheckpointStoreError,
+    ExecutionCancellation, ExecutorCapacityError, MAX_CRUCIBLE_MEASUREMENT_REPLAY_EVIDENCE_BYTES,
+    QemuAttemptHostConfig, QemuAttemptHostResourceFactory, QemuFreshModeledDriverError,
+    RepositoryAttemptAdmission, SharedQemuAttemptHostResourceFactory,
     decode_crucible_configuration_artifact_with_selections,
 };
 

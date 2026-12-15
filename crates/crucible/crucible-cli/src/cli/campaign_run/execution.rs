@@ -34,9 +34,10 @@ pub(super) fn execute_local_qemu_campaign_with_cancellation(
         None
     };
 
-    let deployment_path =
-        resolve_guarded_campaign_deployment_path(run_plan.campaign_deployment.as_deref())?;
-    let deployment = load_campaign_run_deployment(&deployment_path)?;
+    let deployment = resolve_cli_attempt_deployment(
+        run_plan.campaign_deployment.as_deref(),
+        &run_plan.artifact_dir,
+    )?;
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
     let qemu_build_id = match backend {

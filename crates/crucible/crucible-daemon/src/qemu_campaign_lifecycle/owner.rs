@@ -597,6 +597,7 @@ struct PreFailureRetentionState<'a> {
     input: &'a CrucibleAttemptExecution,
     context: &'a AttemptExecutionContext,
     attempted_selection_count: usize,
+    native_retirement: &'a mut Option<crate::ProductionExactCheckpointRetirement>,
 }
 
 /// Narrow modeled-execution view of one guarded fresh QEMU lifecycle.
@@ -625,12 +626,14 @@ impl<'a> QemuFreshAttemptLifecycle<'a> {
         input: &'a CrucibleAttemptExecution,
         context: &'a AttemptExecutionContext,
         attempted_selection_count: usize,
+        native_retirement: &'a mut Option<crate::ProductionExactCheckpointRetirement>,
     ) -> Self {
         self.pre_failure_retention = Some(PreFailureRetentionState {
             source,
             input,
             context,
             attempted_selection_count,
+            native_retirement,
         });
         self
     }
@@ -666,6 +669,7 @@ impl<'a> QemuFreshAttemptLifecycle<'a> {
             event_count,
             state.input,
             state.context,
+            state.native_retirement,
         );
         state.attempted_selection_count = selection_count;
     }

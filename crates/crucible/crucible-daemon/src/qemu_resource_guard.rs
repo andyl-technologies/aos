@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crate::{ProductionVmNodeGeneration, ProductionVmNodeLease};
@@ -18,9 +18,11 @@ use crucible_control_api::LifecycleApiError;
 use crucible_engine::{NodeId, SchedulerOperationalFailureClass};
 use crucible_qemu_host::{
     LinuxQemuAttemptCancellationSignal, LinuxQemuAttemptHostConfig, LinuxQemuAttemptHostFactory,
-    LinuxQemuAttemptHostOwner, QemuChildProcessContract, QemuHotForkChildProcessBasis,
-    QemuHotForkChildProcessOwner, QemuLaunchResourceRequirements, QemuNodeChannelError,
-    QemuNodeChild, QemuPreparedRunDirectory, QemuVmRealizationError,
+    LinuxQemuAttemptHostOwner, QemuAttemptHostConfig, QemuChildProcessContract,
+    QemuHotForkChildProcessBasis, QemuHotForkChildProcessOwner, QemuLaunchResourceRequirements,
+    QemuNodeChannelError, QemuNodeChild, QemuPreparedRunDirectory, QemuVmRealizationError,
+    UnprivilegedAttemptCancellationSignal, UnprivilegedAttemptHostConfig,
+    UnprivilegedAttemptHostFactory, UnprivilegedAttemptHostOwner,
 };
 
 use crate::crucible_qemu_session::QemuAttemptResourceGuardBeginFailure;
@@ -288,6 +290,16 @@ impl LinuxQemuAttemptHostResourceOwner {
     pub fn run_directory(&self) -> Result<&Path, QemuVmRealizationError> {
         self.host.run_directory()
     }
+
+    /// Seals the quota-bound root and creates a private supervisor metadata directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an executor error when storage authority is unavailable or
+    /// ownership/mode verification fails.
+    pub fn seal_supervisor_workspace(&mut self) -> Result<PathBuf, QemuVmRealizationError> {
+        self.host.seal_supervisor_workspace()
+    }
 }
 
 impl QemuAttemptCancellationSignal for LinuxQemuAttemptCancellationSignal {
@@ -437,11 +449,415 @@ impl QemuHotForkChildProcessOwner for LinuxQemuAttemptHostResourceOwner {
     }
 }
 
+/// Strictly non-root Linux allocator for one unprivileged QEMU attempt owner.
+#[derive(Debug)]
+pub struct UnprivilegedAttemptHostResourceFactory {
+    host: UnprivilegedAttemptHostFactory,
+}
+
+impl UnprivilegedAttemptHostResourceFactory {
+    /// Opens, validates, and pins the configured private disk-backed attempt root.
+    ///
+    /// # Errors
+    ///
+    /// Returns a stable executor error for invalid root policy and an
+    /// availability error for host I/O failures.
+    pub fn open(config: UnprivilegedAttemptHostConfig) -> Result<Self, QemuVmRealizationError> {
+        UnprivilegedAttemptHostFactory::open(config).map(|host| Self { host })
+    }
+
+    /// Wraps an already-open unprivileged host allocator.
+    #[must_use]
+    pub const fn new(host: UnprivilegedAttemptHostFactory) -> Self {
+        Self { host }
+    }
+}
+
+/// Strictly non-root process and storage owner paired with its admitted limits.
+#[derive(Debug)]
+#[must_use = "finish the unprivileged QEMU host owner to reap children and remove its attempt directory"]
+pub struct UnprivilegedAttemptHostResourceOwner {
+    resources: AttemptResourceLimits,
+    host: UnprivilegedAttemptHostOwner,
+}
+
+impl UnprivilegedAttemptHostResourceOwner {
+    /// Returns the diagnostic path of this attempt's private run directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an executor error after terminal cleanup.
+    pub fn run_directory(&self) -> Result<&Path, QemuVmRealizationError> {
+        self.host.run_directory()
+    }
+
+    /// Seals the private attempt root and creates a supervisor metadata directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an executor error when the owner is terminal or workspace
+    /// creation/verification fails.
+    pub fn seal_supervisor_workspace(&mut self) -> Result<PathBuf, QemuVmRealizationError> {
+        self.host.seal_supervisor_workspace()
+    }
+}
+
+impl QemuAttemptCancellationSignal for UnprivilegedAttemptCancellationSignal {
+    fn signal(&self) -> Result<(), QemuVmRealizationError> {
+        UnprivilegedAttemptCancellationSignal::signal(self)
+    }
+}
+
+impl QemuAttemptHostResourceFactory for UnprivilegedAttemptHostResourceFactory {
+    type Owner = UnprivilegedAttemptHostResourceOwner;
+
+    fn begin(
+        &mut self,
+        resources: AttemptResourceLimits,
+    ) -> Result<Self::Owner, QemuVmRealizationError> {
+        let host = self.host.begin(
+            resources.maximum_vcpus(),
+            resources.maximum_resident_bytes(),
+            resources.maximum_disk_bytes(),
+        )?;
+        if host.resource_ceiling()
+            != (
+                resources.maximum_vcpus(),
+                resources.maximum_resident_bytes(),
+                resources.maximum_disk_bytes(),
+            )
+        {
+            let mut host = host;
+            host.quarantine();
+            return Err(QemuVmRealizationError::Executor {
+                operation: "install unprivileged QEMU host resources",
+                message: String::from(
+                    "unprivileged host owner returned a different resource basis",
+                ),
+            });
+        }
+        Ok(UnprivilegedAttemptHostResourceOwner { resources, host })
+    }
+}
+
+impl QemuAttemptSelectedHostResourceFactory for UnprivilegedAttemptHostResourceFactory {
+    fn begin_selected(
+        &mut self,
+        resources: AttemptResourceLimits,
+        selected_checkpoint: Option<SelectedExactCheckpointRoot>,
+    ) -> Result<
+        (Self::Owner, Option<SelectedExactCheckpointRoot>),
+        QemuAttemptResourceGuardBeginFailure,
+    > {
+        let host = match selected_checkpoint.as_ref() {
+            Some(selected_checkpoint) => self.host.begin_exact_checkpoint(
+                resources.maximum_vcpus(),
+                resources.maximum_resident_bytes(),
+                resources.maximum_disk_bytes(),
+                selected_checkpoint.process_contract_root(),
+            ),
+            None => self.host.begin(
+                resources.maximum_vcpus(),
+                resources.maximum_resident_bytes(),
+                resources.maximum_disk_bytes(),
+            ),
+        };
+        let host = match host {
+            Ok(host) => host,
+            Err(error) => {
+                return Err(
+                    QemuAttemptResourceGuardBeginFailure::before_checkpoint_claim(
+                        error,
+                        selected_checkpoint,
+                    ),
+                );
+            }
+        };
+        if host.resource_ceiling()
+            != (
+                resources.maximum_vcpus(),
+                resources.maximum_resident_bytes(),
+                resources.maximum_disk_bytes(),
+            )
+        {
+            let mut host = host;
+            host.quarantine();
+            return Err(
+                QemuAttemptResourceGuardBeginFailure::before_checkpoint_claim(
+                    QemuVmRealizationError::Executor {
+                        operation: "install unprivileged QEMU host resources",
+                        message: String::from(
+                            "unprivileged host owner returned a different resource basis",
+                        ),
+                    },
+                    selected_checkpoint,
+                ),
+            );
+        }
+        Ok((
+            UnprivilegedAttemptHostResourceOwner { resources, host },
+            selected_checkpoint,
+        ))
+    }
+}
+
+impl QemuAttemptHostResourceOwner for UnprivilegedAttemptHostResourceOwner {
+    type CancellationSignal = UnprivilegedAttemptCancellationSignal;
+
+    fn resource_limits(&self) -> AttemptResourceLimits {
+        self.resources
+    }
+
+    fn child_process_contract(&self) -> Result<&QemuChildProcessContract, QemuVmRealizationError> {
+        self.host.process_contract()
+    }
+
+    fn prepare_generation_run_directory(
+        &mut self,
+        requirements: QemuLaunchResourceRequirements,
+    ) -> Result<QemuPreparedRunDirectory, QemuVmRealizationError> {
+        self.host.prepare_generation_run_directory(requirements)
+    }
+
+    fn cancellation_signal(&self) -> Result<Self::CancellationSignal, QemuVmRealizationError> {
+        self.host.cancellation_signal()
+    }
+
+    fn check_operational_boundary(&mut self) -> Result<(), QemuVmRealizationError> {
+        self.host.check_operational_boundary()
+    }
+
+    fn retain_failed_launch_child(&mut self, child: QemuNodeChild) {
+        self.host.retain_failed_child(child);
+    }
+
+    fn finish(&mut self) -> Result<(), QemuVmRealizationError> {
+        self.host.finish()
+    }
+
+    fn quarantine(&mut self) {
+        self.host.quarantine();
+    }
+}
+
+impl QemuHotForkChildProcessOwner for UnprivilegedAttemptHostResourceOwner {
+    type Authority = crucible_qemu_host::LinuxQemuHotForkChildProcessAuthority;
+
+    fn retain_hot_fork_child(
+        &mut self,
+        basis: QemuHotForkChildProcessBasis,
+    ) -> Result<Self::Authority, QemuNodeChannelError> {
+        self.host.retain_hot_fork_child(basis)
+    }
+}
+
+/// Unified sticky cancellation signal across unprivileged and guarded hosts.
+#[derive(Debug)]
+pub enum AttemptCancellationSignal {
+    /// Strictly non-root attempt cancellation handle.
+    Unprivileged(UnprivilegedAttemptCancellationSignal),
+    /// Operator-provisioned guarded attempt cancellation handle.
+    Guarded(LinuxQemuAttemptCancellationSignal),
+}
+
+impl QemuAttemptCancellationSignal for AttemptCancellationSignal {
+    fn signal(&self) -> Result<(), QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(signal) => signal.signal(),
+            Self::Guarded(signal) => signal.signal(),
+        }
+    }
+}
+
+/// Unified attempt host-resource allocator dispatching by [`QemuAttemptHostConfig`].
+#[derive(Debug)]
+pub enum AttemptHostResourceFactory {
+    /// Strictly non-root attempt host allocator.
+    Unprivileged(UnprivilegedAttemptHostResourceFactory),
+    /// Operator-provisioned guarded attempt host allocator.
+    Guarded(LinuxQemuAttemptHostResourceFactory),
+}
+
+impl AttemptHostResourceFactory {
+    /// Opens the attempt host allocator matching `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuVmRealizationError`] when the selected host roots fail
+    /// validation or cannot be opened/locked.
+    pub fn open(config: impl Into<QemuAttemptHostConfig>) -> Result<Self, QemuVmRealizationError> {
+        match config.into() {
+            QemuAttemptHostConfig::Unprivileged(config) => {
+                UnprivilegedAttemptHostResourceFactory::open(config).map(Self::Unprivileged)
+            }
+            QemuAttemptHostConfig::Guarded(config) => {
+                LinuxQemuAttemptHostResourceFactory::open(config).map(Self::Guarded)
+            }
+        }
+    }
+}
+
+/// Unified attempt host-resource owner across unprivileged and guarded modes.
+#[derive(Debug)]
+#[must_use = "finish the QEMU attempt host owner or transfer it to quarantine"]
+pub enum AttemptHostResourceOwner {
+    /// Strictly non-root attempt host owner.
+    Unprivileged(UnprivilegedAttemptHostResourceOwner),
+    /// Operator-provisioned guarded attempt host owner.
+    Guarded(LinuxQemuAttemptHostResourceOwner),
+}
+
+impl AttemptHostResourceOwner {
+    /// Returns the diagnostic path of this attempt's pinned run directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an executor error after terminal cleanup or quarantine.
+    pub fn run_directory(&self) -> Result<&Path, QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner.run_directory(),
+            Self::Guarded(owner) => owner.run_directory(),
+        }
+    }
+
+    /// Seals the attempt root and creates a private supervisor metadata directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns an executor error when the owner is terminal or workspace
+    /// creation/verification fails.
+    pub fn seal_supervisor_workspace(&mut self) -> Result<PathBuf, QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner.seal_supervisor_workspace(),
+            Self::Guarded(owner) => owner.seal_supervisor_workspace(),
+        }
+    }
+}
+
+impl QemuAttemptHostResourceFactory for AttemptHostResourceFactory {
+    type Owner = AttemptHostResourceOwner;
+
+    fn begin(
+        &mut self,
+        resources: AttemptResourceLimits,
+    ) -> Result<Self::Owner, QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(factory) => factory
+                .begin(resources)
+                .map(AttemptHostResourceOwner::Unprivileged),
+            Self::Guarded(factory) => factory
+                .begin(resources)
+                .map(AttemptHostResourceOwner::Guarded),
+        }
+    }
+}
+
+impl QemuAttemptSelectedHostResourceFactory for AttemptHostResourceFactory {
+    fn begin_selected(
+        &mut self,
+        resources: AttemptResourceLimits,
+        selected_checkpoint: Option<SelectedExactCheckpointRoot>,
+    ) -> Result<
+        (Self::Owner, Option<SelectedExactCheckpointRoot>),
+        QemuAttemptResourceGuardBeginFailure,
+    > {
+        match self {
+            Self::Unprivileged(factory) => factory
+                .begin_selected(resources, selected_checkpoint)
+                .map(|(owner, claim)| (AttemptHostResourceOwner::Unprivileged(owner), claim)),
+            Self::Guarded(factory) => factory
+                .begin_selected(resources, selected_checkpoint)
+                .map(|(owner, claim)| (AttemptHostResourceOwner::Guarded(owner), claim)),
+        }
+    }
+}
+
+impl QemuAttemptHostResourceOwner for AttemptHostResourceOwner {
+    type CancellationSignal = AttemptCancellationSignal;
+
+    fn resource_limits(&self) -> AttemptResourceLimits {
+        match self {
+            Self::Unprivileged(owner) => owner.resource_limits(),
+            Self::Guarded(owner) => owner.resource_limits(),
+        }
+    }
+
+    fn child_process_contract(&self) -> Result<&QemuChildProcessContract, QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner.child_process_contract(),
+            Self::Guarded(owner) => owner.child_process_contract(),
+        }
+    }
+
+    fn prepare_generation_run_directory(
+        &mut self,
+        requirements: QemuLaunchResourceRequirements,
+    ) -> Result<QemuPreparedRunDirectory, QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner.prepare_generation_run_directory(requirements),
+            Self::Guarded(owner) => owner.prepare_generation_run_directory(requirements),
+        }
+    }
+
+    fn cancellation_signal(&self) -> Result<Self::CancellationSignal, QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner
+                .cancellation_signal()
+                .map(AttemptCancellationSignal::Unprivileged),
+            Self::Guarded(owner) => owner
+                .cancellation_signal()
+                .map(AttemptCancellationSignal::Guarded),
+        }
+    }
+
+    fn check_operational_boundary(&mut self) -> Result<(), QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner.check_operational_boundary(),
+            Self::Guarded(owner) => owner.check_operational_boundary(),
+        }
+    }
+
+    fn retain_failed_launch_child(&mut self, child: QemuNodeChild) {
+        match self {
+            Self::Unprivileged(owner) => owner.retain_failed_launch_child(child),
+            Self::Guarded(owner) => owner.retain_failed_launch_child(child),
+        }
+    }
+
+    fn finish(&mut self) -> Result<(), QemuVmRealizationError> {
+        match self {
+            Self::Unprivileged(owner) => owner.finish(),
+            Self::Guarded(owner) => owner.finish(),
+        }
+    }
+
+    fn quarantine(&mut self) {
+        match self {
+            Self::Unprivileged(owner) => owner.quarantine(),
+            Self::Guarded(owner) => owner.quarantine(),
+        }
+    }
+}
+
+impl QemuHotForkChildProcessOwner for AttemptHostResourceOwner {
+    type Authority = crucible_qemu_host::LinuxQemuHotForkChildProcessAuthority;
+
+    fn retain_hot_fork_child(
+        &mut self,
+        basis: QemuHotForkChildProcessBasis,
+    ) -> Result<Self::Authority, QemuNodeChannelError> {
+        match self {
+            Self::Unprivileged(owner) => owner.retain_hot_fork_child(basis),
+            Self::Guarded(owner) => owner.retain_hot_fork_child(basis),
+        }
+    }
+}
+
 mod generation_resource;
 mod retained_workspace;
 
 pub use generation_resource::*;
-pub(crate) use retained_workspace::RetainedLinuxQemuAttemptWorkspace;
+pub(crate) use retained_workspace::RetainedAttemptWorkspace;
 
 /// Factory adding signal-driven cancellation and quantum accounting to a host owner.
 pub struct ComposedQemuAttemptResourceGuardFactory<H> {

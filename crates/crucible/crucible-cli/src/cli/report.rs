@@ -120,6 +120,7 @@ impl TriageInvocationPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct DebugInvocationPlan {
+    pub(super) artifact_dir: PathBuf,
     pub(super) campaign_deployment: Option<PathBuf>,
     pub(super) target: DebugPlanTarget,
     pub(super) coordinate: DebugPlanCoordinate,
@@ -138,6 +139,7 @@ pub(super) struct DebugInvocationPlan {
     pub(super) raw_gdb_single_step_allowed: bool,
     pub(super) non_canonical_branch_label: Option<String>,
     pub(crate) formal_oracle: FormalOracleArgs,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

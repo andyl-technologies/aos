@@ -12,7 +12,7 @@ use super::*;
 pub fn run_guarded_default_campaign(
     request: GuardedDefaultCampaignRunRequest,
 ) -> Result<GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError> {
-    let host = LinuxQemuAttemptHostResourceFactory::open(request.host.clone())
+    let host = AttemptHostResourceFactory::open(request.host.clone())
         .map_err(GuardedDefaultCampaignRunError::Host)?;
     run_guarded_default_campaign_with_host(request, host)
 }

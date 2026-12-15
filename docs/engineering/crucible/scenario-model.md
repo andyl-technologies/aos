@@ -124,7 +124,7 @@ malformed definitions never reach the scheduler:
 | Unique VM + I/O `NodeId`s | `DuplicateWorldNodeId` |
 | `AgentSignal` requires `WhiteBoxPolicy::Enabled` | `WhiteBoxReadyPointWithoutOptIn` |
 | Valid `NetworkIdle` (nonzero window + incident links) & non-empty `ConsoleMarker` | `ReadyPointNetworkIdle*`, `ReadyPointConsoleMarkerEmpty` |
-| `smp_vcpus >= 1`, `memory_mib >= 1`, valid workload cmdline | `WorldNodeSmpVcpuCountZero`, `WorldNodeMemoryMibZero`, `WorldNodeUnsupportedWorkload` |
+| `smp_vcpus >= 1`, `memory_mib >= 1`; arbitrary guest `cmdline` tokens allowed, valid `wcfg=` config-tree refs | `WorldNodeSmpVcpuCountZero`, `WorldNodeMemoryMibZero`, `WorldNodeUnsupportedWorkloadConfigTree`, `WorldNodeDuplicateWorkloadConfigTree`, `WorldNodeWorkloadConfigTreeRootfs*` |
 | I/O owner declared; link endpoints declared, distinct, unique | `WorldIoNodeUnknownOwner`, `WorldLinkUnknownNode`, `WorldLinkSelfLoop`, `DuplicateWorldLink` |
 | `latency` and `latency - jitter >= MIN_LINK_LATENCY`; `loss <= 1_000_000` | `WorldLinkLatencyBelowFloor`, `WorldLinkJitterBelowLatencyFloor`, `LinkLossProbabilityOutOfRange` |
 | Valid Plan/fault-signal/Properties refs; `blake3:` image refs; matching serialized ids | Plan/Properties errors, `ScenarioImageReferenceNotContentAddressed`, `ScenarioSerializedIdMismatch` |

@@ -25,15 +25,16 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
     let family = load_fuzz_family(plan)?;
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
+    let deployment =
+        resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
     let config = crucible_daemon::with_production_qemu_coverage(
-        production_qemu_lifecycle_config(backend)?,
+        production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?,
         true,
     )
     .with_run_ceiling_ticks(LIVE_FUZZ_RUN_CEILING_TICKS)
     .with_quantum_budget(LIVE_FUZZ_QUANTUM_LIMIT)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
-    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
     if deployment.resources.maximum_execution_quanta() < LIVE_FUZZ_QUANTUM_LIMIT {
         return Err(backend_error(format!(
@@ -286,7 +287,7 @@ fn qemu_fuzz_campaign_stop_label(stop: &StopOutcome) -> String {
 
 struct QemuFuzzExecutionContext<'a> {
     config: &'a production_api::ProductionVmLifecycleConfig,
-    host: &'a crucible_daemon::LinuxQemuAttemptHostConfig,
+    host: &'a crucible_daemon::QemuAttemptHostConfig,
     resources: crucible_campaign::AttemptResourceLimits,
     verify_determinism_findings: bool,
     plan: &'a FuzzDriverPlan,
@@ -755,6 +756,7 @@ fn qemu_fuzz_iteration_plan(
     RunInvocationPlan {
         request_seed: Some(scenario.seed()),
         save_store_root: None,
+        artifact_dir: PathBuf::from("./.crucible"),
         campaign_deployment: None,
         scenario: RunScenarioRef::BuiltInExample {
             name: format!("fuzz-iteration-{sequence}"),
@@ -782,6 +784,7 @@ fn qemu_fuzz_iteration_plan(
         ],
         invalid_scenario_exit_code: 4,
         formal_oracle: FormalOracleArgs::default(),
+        guest_assets: GuestAssetOverrides::default(),
     }
 }
 

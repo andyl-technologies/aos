@@ -185,19 +185,20 @@ with explicit bounds and retain a canonical trace:
 ## 8. Supply external artifacts
 
 World artifacts and normalized signal traces live in a content-addressed
-`DagStore`. A direct Rust lifecycle integration supplies them with
-`ProductionVmLifecycleConfig::with_world_artifacts` and
+`DagStore`. Both packaged `crucible run` and `crucible verify` (as well as
+`save`, `resume`, `search`, and `fuzz`) attach `--store` as both the
+world-artifact and signal-artifact store, evaluating `SignalArtifactRef` inputs
+directly from that store. Direct Rust lifecycle integrations configure the same
+stores with `ProductionVmLifecycleConfig::with_world_artifacts` and
 `with_signal_artifacts`. Exact checkpoints copy their transitive signal
 dependencies into the authenticated execution closure, so restore does not
 silently depend on the original import location.
 
 See [Recorded signal inputs](recorded-signals.md) for importing and storing a
-trace. There is currently no CLI command that imports raw CSV, JSONL, PCAP, or
-PCAPNG, and ordinary packaged `run`/`verify` do not attach `--store` as the
-lifecycle signal store. Trace-driven direct runs therefore use the Rust
-lifecycle API; bounded search and replay have their separately documented
-artifact-store paths. [Stores and artifacts](artifacts.md) defines each object
-and its retention/portability contract.
+trace. There is currently no CLI subcommand that imports raw CSV, JSONL, PCAP,
+or PCAPNG; import raw captures into the DAG store through the Rust API and then
+pass that store to the CLI with `--store`. [Stores and artifacts](artifacts.md)
+defines each object and its retention/portability contract.
 
 ## Common admission failures
 

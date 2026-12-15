@@ -13,14 +13,14 @@ use crucible_campaign::{AttemptResourceLimits, ExecutionRetentionIntent, Observa
 use crucible_control_api::{LifecycleApiError, ResumeSessionRequest};
 use crucible_control_server::ResumeObservationPreparationContext;
 use crucible_engine::Configuration;
-use crucible_qemu_host::LinuxQemuAttemptHostConfig;
+use crucible_qemu_host::QemuAttemptHostConfig;
 use crucible_store::content_store::DirectoryBlobBackend;
 
 use super::campaign_run::{
     GuardedCampaignReplayClosure, GuardedDefaultCampaignObservationSource,
     GuardedDefaultCampaignRunRequest, run_guarded_default_campaign_with_host,
 };
-use crate::qemu_resource_guard::RetainedLinuxQemuAttemptWorkspace;
+use crate::qemu_resource_guard::RetainedAttemptWorkspace;
 use crate::supervision::ProcessDeadline;
 use crate::{
     AttemptExecutionContext, ComposedQemuAttemptResourceGuardFactory,
@@ -34,7 +34,7 @@ pub struct RemoteObservationResumeFactory {
     engine_build_id: String,
     qemu_build_id: String,
     lifecycle: ProductionVmLifecycleConfig,
-    host: LinuxQemuAttemptHostConfig,
+    host: QemuAttemptHostConfig,
     resources: AttemptResourceLimits,
     verify_determinism_findings: bool,
 }
@@ -49,7 +49,7 @@ impl RemoteObservationResumeFactory {
         engine_build_id: impl Into<String>,
         qemu_build_id: impl Into<String>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
         verify_determinism_findings: bool,
     ) -> Self {
@@ -57,7 +57,7 @@ impl RemoteObservationResumeFactory {
             engine_build_id: engine_build_id.into(),
             qemu_build_id: qemu_build_id.into(),
             lifecycle,
-            host,
+            host: host.into(),
             resources,
             verify_determinism_findings,
         }
@@ -93,11 +93,8 @@ impl RemoteObservationResumeFactory {
         configuration: &Configuration,
         context: &ResumeObservationPreparationContext,
     ) -> Result<ProductionVmLifecycleLoop, LifecycleApiError> {
-        let workspace =
-            RetainedLinuxQemuAttemptWorkspace::allocate(self.host.clone(), self.resources)
-                .map_err(|error| {
-                    observation_error(format!("allocate request workspace: {error}"))
-                })?;
+        let workspace = RetainedAttemptWorkspace::allocate(self.host.clone(), self.resources)
+            .map_err(|error| observation_error(format!("allocate request workspace: {error}")))?;
         let outcome = self.resume_loop_in_workspace(
             request,
             configuration,
@@ -122,7 +119,7 @@ impl RemoteObservationResumeFactory {
         configuration: &Configuration,
         context: &ResumeObservationPreparationContext,
         workspace_path: &Path,
-        workspace: &RetainedLinuxQemuAttemptWorkspace,
+        workspace: &RetainedAttemptWorkspace,
     ) -> Result<ProductionVmLifecycleLoop, LifecycleApiError> {
         let execution_cancellation = ExecutionCancellation::default();
         let cancel_execution = execution_cancellation.clone();
@@ -303,6 +300,7 @@ mod tests {
         Icount, NodeId, NodeTemplate, Plan, Properties, ReadyPoint, ScenarioDefForm, Seed,
         WhiteBoxPolicy, World, WorldNode,
     };
+    use crucible_qemu_host::LinuxQemuAttemptHostConfig;
 
     #[test]
     fn factory_applies_deployment_determinism_policy_to_authentication_campaign()

@@ -188,11 +188,13 @@ impl LinuxQemuAttemptStorageFactory {
             Mode::empty(),
         )
         .map_err(|source| io_error("open QEMU attempt-storage root", &path, source))?;
+        // Acquire the cooperative namespace lock before inspecting or
+        // reconciling `run_root` so concurrent openers cannot race on startup.
+        lock_namespace(&root, &path)?;
         validate_root_policy(&root, &path)?;
         validate_project_quota_root(&root, &path)
             .map_err(LinuxQemuAttemptStorageError::ProjectQuota)?;
         validate_empty_root(&root, &path)?;
-        lock_namespace(&root, &path)?;
 
         Ok(Self {
             project_ids: Arc::new(ProjectIdPool::new(

@@ -310,15 +310,16 @@ fn run_local_qemu_search_scenario(
     let coverage = plan.engine_strategy == crucible_engine::SearchStrategy::CoverageGuided;
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
+    let deployment =
+        resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
     let lifecycle = crucible_daemon::with_production_qemu_coverage(
-        production_qemu_lifecycle_config(backend)?,
+        production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?,
         coverage,
     )
     .with_run_ceiling_ticks(LIVE_EXPLORATION_RUN_CEILING_TICKS)
     .with_quantum_budget(LIVE_EXPLORATION_QUANTUM_LIMIT)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
-    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
     if deployment.resources.maximum_execution_quanta() < LIVE_EXPLORATION_QUANTUM_LIMIT {
         return Err(backend_error(format!(

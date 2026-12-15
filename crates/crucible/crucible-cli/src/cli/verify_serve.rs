@@ -8,12 +8,11 @@ pub(super) use artifact_capture::*;
 
 #[path = "verify_serve/packaged_executor.rs"]
 mod packaged_executor;
-pub(crate) fn load_guarded_campaign_deployment(
-    explicit: Option<&Path>,
-) -> Result<packaged_executor::GuardedCampaignRunDeployment, CliError> {
-    let path = packaged_executor::resolve_guarded_campaign_deployment_path(explicit)?;
-    packaged_executor::load_campaign_run_deployment(&path)
-}
+
+pub(crate) use packaged_executor::{
+    default_run_state_root, resolve_cli_attempt_deployment,
+    resolve_optional_campaign_deployment_path,
+};
 
 /// Applies the deployment's paired-replay policy to one guarded campaign request.
 #[must_use]
@@ -199,6 +198,7 @@ pub(super) fn verify_run_invocation_plan(
     RunInvocationPlan {
         scenario,
         save_store_root: None,
+        artifact_dir: PathBuf::from("./.crucible"),
         campaign_deployment: None,
         request_seed: Some(request_seed),
         terminal_condition: RunTerminalCondition::Quiescence,
@@ -238,6 +238,7 @@ pub(super) fn verify_run_invocation_plan(
         ],
         invalid_scenario_exit_code: CliError::InvalidScenario(String::new()).exit_code(),
         formal_oracle: FormalOracleArgs::default(),
+        guest_assets: GuestAssetOverrides::default(),
     }
 }
 

@@ -70,12 +70,15 @@ pub(super) fn replay_exact_finding(
     closure
         .validate_for_schedule(model.scenario_form(), model.schedule())
         .map_err(|error| backend_error(format!("finding replay choices are invalid: {error}")))?;
-    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
     )?;
-    guests
-        .grant_read_only_access_to_child_group(deployment.host.child_group_id())
-        .map_err(CliError::Io)?;
+    if let Some(gid) = deployment.host.guarded_child_group_id() {
+        guests
+            .grant_read_only_access_to_child_group(gid)
+            .map_err(CliError::Io)?;
+    }
     let recipe = capture.recipe();
     if deployment.resources.maximum_execution_quanta() < recipe.lifecycle_quantum_budget {
         return Err(backend_error(
@@ -277,6 +280,18 @@ pub(super) fn lifecycle_config(
     }
     if let Some(initrd) = guests.initrd() {
         config = config.with_initrd(initrd);
+    }
+    for node_guest in guests.node_guest_assets() {
+        config = config.with_node_guest_assets(
+            node_guest.node().clone(),
+            crucible_daemon::ProductionVmNodeAssetOverrides {
+                kernel: node_guest.kernel().map(Path::to_path_buf),
+                root_image: node_guest.root_image().map(Path::to_path_buf),
+                initrd: node_guest.initrd().map(Path::to_path_buf),
+                kernel_cmdline_prefix: node_guest.kernel_cmdline_prefix().map(ToOwned::to_owned),
+                root_image_format: node_guest.root_image_format().map(Into::into),
+            },
+        );
     }
     if let Some(interval) = recipe.rendezvous_interval_ticks {
         config = config.with_rendezvous_interval_ticks(interval);

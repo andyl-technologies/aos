@@ -28,11 +28,13 @@ for commands that attach one. `--trace` writes the canonical event stream to a
 chosen file. These paths may be placed under the same parent but are not
 interchangeable.
 
-Ordinary packaged `run` and `verify` do not currently attach `--store` as a
-production lifecycle signal-artifact store. Direct Rust lifecycle integrations
-provide world/signal artifacts explicitly. `search`, continuation, and replay
-have their documented store/embedded-object paths. See
-[Support boundaries](support.md) before designing trace-driven CLI automation.
+Packaged `run` and `verify` (along with `save`, `resume`, `search`, and `fuzz`)
+attach `--store` for both world and signal artifacts, so `SignalArtifactRef`
+inputs and world I/O base objects stored there are resolved automatically.
+Direct Rust lifecycle integrations can also attach world and signal `DagStore`
+instances explicitly, and reproduction artifacts carry authenticated closures
+for self-contained replay. See [Support boundaries](support.md) and
+[Recorded signal inputs](recorded-signals.md) for import and store contracts.
 
 ## Scenario and external input closure
 
@@ -112,8 +114,11 @@ mutation recipe.
 
 Restore verifies each embedded object into an isolated store. Production replay
 then requires the matching packaged QEMU/plugin identity and re-executes the
-recipe. Interactive command timing is not yet a reproducible live recipe and is
-rejected where exact timing cannot be represented.
+recipe. Interactive session artifacts are also supported when captured from a
+fresh, session-owned interactive run with an authoritative operator-stopped
+final snapshot, recorded reproduction control log, and terminal all-node
+fingerprints; interactive artifacts that carry a campaign closure, a branch
+recipe, a non-genesis initial schedule, or a non-`stopped` outcome are rejected.
 
 Useful operations:
 

@@ -63,8 +63,9 @@ instruction count; the device-I/O **hold** is implemented by
 - **Sim mode & launch profile**: Patched `-accel sim,thread=single` with
   validated `DeterministicLaunchProfile` (`crucible.launch.v3`); simulation
   controls are inert outside sim mode.
-- **Decision RNG**: Seeded `splitmix64-v1` root (`DecisionRng`) forking
-  per-entity streams by domain-separated name hash.
+- **Decision RNG**: Seeded `keyed-blake3-v2` root (`DecisionRng`) forking
+  per-entity streams by domain-separated keyed BLAKE3 derivation (legacy
+  `splitmix64-v1` is recognized only to refuse it).
 - **Ambient vs app-requested entropy**: Ambient `fw_cfg`/`virtio-rng` seeds the
   guest CSPRNG transparently; optional white-box app-requested draws record as
   `Decision`s capped by `app_random_draw_cap`.
@@ -101,7 +102,7 @@ instruction count; the device-I/O **hold** is implemented by
   (`pkgs/emulation/qemu-patches/crucible-qemu-11.1.1.patch`) and GPL `cdylib`
   `crucible-qemu-plugin` owning time control, device hooks, and white-box traps.
 - **Shared-memory region, `NodeSlot`, SPSC ring, `FrameEntry`**: Versioned
-  public process ABI (`CRUCSHM1`, `ABI_VERSION = 30`, pointer-free;
+  public process ABI (`CRUCSHM1`, `ABI_VERSION = 31`, pointer-free;
   [shmem-abi.md](shmem-abi.md)) carrying slots and 4,608-byte-max `FrameEntry`
   rings.
 - **Control protocol**: Versioned Unix socket (`crucible-qemu-protocol`, v3) for

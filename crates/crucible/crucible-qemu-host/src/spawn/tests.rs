@@ -63,10 +63,10 @@ fn spawn_unpinned_test_process_with_resources(
         libc::getpid()
     };
     let process_contract = process_contract.map(|contract| ChildProcessContractRaw {
-        cgroup_procs: contract.cgroup_procs.as_raw_fd(),
+        cgroup_procs: contract.cgroup_procs.as_ref().map(AsRawFd::as_raw_fd),
         cancellation_event: contract.cancellation_event.as_raw_fd(),
         maximum_file_bytes: contract.maximum_writable_bytes,
-        credentials: contract.credentials,
+        credentials: contract.switch_credentials,
     });
 
     let mut command = Command::new(executable);

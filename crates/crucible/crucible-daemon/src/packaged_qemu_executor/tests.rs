@@ -1823,6 +1823,137 @@ fn packaged_scenario_catalog_charges_an_exact_aggregate_byte_bound() {
     ));
 }
 
+#[test]
+fn unprivileged_packaged_executor_serves_and_joins_without_guarded_host_config() {
+    use std::os::unix::fs::MetadataExt as _;
+
+    let disk_root = disk_backed_tempdir_for_packaged_test();
+    let metadata = std::fs::metadata(disk_root.path()).expect("disk tempdir metadata");
+    let endpoint = ExecutorLoopbackEndpointConfig::new(
+        disk_root.path().join("executor.sock"),
+        metadata.uid(),
+        metadata.gid(),
+        0o600,
+    )
+    .expect("executor endpoint");
+    let attempt_root = disk_root.path().join("unprivileged-attempts");
+    let unprivileged_host = crucible_qemu_host::UnprivilegedAttemptHostConfig::new(
+        &attempt_root,
+        "packaged-unpriv-test",
+        crucible_qemu_host::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+    )
+    .expect("unprivileged host configuration");
+
+    let config = PackagedQemuExecutorConfig::new(
+        BTreeSet::from([CampaignName::new("packaged").expect("campaign name")]),
+        endpoint,
+        ExecutorLoopbackServerConfig::default(),
+        disk_root.path().join("ledger"),
+        1024 * 1024,
+        DaemonEpoch::from_bytes([0x62; 16]).expect("daemon epoch"),
+        ExecutorCapacity::new(2, 2, 512 * 1024 * 1024, 1024 * 1024 * 1024, 50_000)
+            .expect("executor capacity"),
+        2,
+        "x86_64",
+        "deterministic-tcg-v1",
+        CampaignHash::derive("crucible.test.packaged-executor-store.v1", b"unpriv"),
+        ProductionVmLifecycleConfig::new(
+            "qemu",
+            "plugin",
+            "kernel",
+            "root",
+            disk_root.path().join("run-state"),
+        ),
+        unprivileged_host.clone(),
+    )
+    .expect("packaged executor config with unprivileged host");
+    assert_eq!(
+        config.host().isolation_mode(),
+        crucible_qemu_host::AttemptIsolationMode::Unprivileged
+    );
+    assert_eq!(config.host().guarded_child_group_id(), None);
+
+    let socket = config.endpoint().path().to_owned();
+    let repository = repository_with_campaigns(&[("packaged", b"shared", "qemu-test")]);
+    let status_repository = Arc::clone(&repository);
+    let host_factory = crate::UnprivilegedAttemptHostResourceFactory::open(unprivileged_host)
+        .expect("open real unprivileged attempt host factory");
+    let service = compose_packaged_qemu_executor(
+        PackagedQemuExecutorStorage::new(
+            repository,
+            Arc::new(crucible_store::content_store::DirectoryBlobBackend::new(
+                "packaged-unpriv-checkpoints",
+                disk_root.path().join("shared-store"),
+            )),
+        ),
+        profile(),
+        scenario_artifact(),
+        config,
+        host_factory,
+    )
+    .expect("compose unprivileged packaged executor");
+    let executor =
+        AttachedPackagedQemuExecutor::start(service).expect("start unprivileged packaged executor");
+
+    let campaign = CampaignName::new("packaged").expect("campaign name");
+    let snapshot = status_repository
+        .head(campaign.as_str())
+        .expect("campaign head")
+        .snapshot_id();
+    let status = executor
+        .operational_status_provider()
+        .operational_status(&campaign, snapshot);
+    let CampaignOperationalStatus::Observed(evidence) = status else {
+        panic!("unprivileged packaged executor status must be observed");
+    };
+    assert_eq!(evidence.daemon_epoch().as_bytes(), [0x62; 16]);
+
+    let stream = UnixStream::connect(socket).expect("connect unprivileged packaged executor");
+    let protocol = LoopbackExecutorService::new(stream).expect("executor protocol");
+    let mut client = ExecutorClient::new(protocol);
+    let description = client.describe_executor().expect("describe executor");
+    assert_eq!(description.daemon_epoch().as_bytes(), [0x62; 16]);
+
+    drop(client);
+    let report = executor
+        .shutdown_and_join()
+        .expect("join unprivileged packaged executor");
+    assert_eq!(report.pool().executions(), 0);
+    assert_eq!(report.pool().active(), 0);
+    assert!(attempt_root.is_dir());
+}
+
+fn disk_backed_tempdir_for_packaged_test() -> tempfile::TempDir {
+    let mut candidates = Vec::new();
+    if let Some(tmpdir) = std::env::var_os("TMPDIR") {
+        candidates.push(std::path::PathBuf::from(tmpdir));
+    }
+    candidates.push(std::path::PathBuf::from("/var/tmp"));
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd);
+    }
+    for parent in candidates {
+        let probe = parent.join(format!(
+            ".crucible-packaged-disk-probe-{}",
+            std::process::id()
+        ));
+        if let Ok(config) = crucible_qemu_host::UnprivilegedAttemptHostConfig::new(
+            &probe,
+            "probe",
+            crucible_qemu_host::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+        ) && crucible_qemu_host::UnprivilegedAttemptHostFactory::open(config).is_ok()
+        {
+            let _ = std::fs::remove_dir(&probe);
+            return tempfile::Builder::new()
+                .prefix("crucible-packaged-unpriv-")
+                .tempdir_in(parent)
+                .expect("create disk-backed tempdir");
+        }
+        let _ = std::fs::remove_dir(&probe);
+    }
+    panic!("no disk-backed temporary directory available for unprivileged packaged executor test");
+}
+
 mod compose_helpers;
 mod lifecycle_recovery;
 

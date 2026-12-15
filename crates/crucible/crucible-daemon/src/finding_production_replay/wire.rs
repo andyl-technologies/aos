@@ -251,6 +251,8 @@ struct DeploymentWire {
     root_image_format: FindingProductionReplayRootImageFormat,
     guest_assets: Vec<GuestAssetsWire>,
     initrd: Option<AssetWire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    node_guest_assets: Vec<NodeGuestAssetsWire>,
 }
 
 impl From<DeploymentWire> for FindingProductionReplayDeployment {
@@ -264,6 +266,11 @@ impl From<DeploymentWire> for FindingProductionReplayDeployment {
                 .map(FindingProductionReplayGuestAssets::from)
                 .collect(),
             initrd: value.initrd.map(FindingProductionReplayAsset::from),
+            node_guest_assets: value
+                .node_guest_assets
+                .into_iter()
+                .map(FindingProductionReplayNodeGuestAssets::from)
+                .collect(),
         }
     }
 }
@@ -274,6 +281,8 @@ struct DeploymentWireRef<'a> {
     root_image_format: FindingProductionReplayRootImageFormat,
     guest_assets: Vec<GuestAssetsWireRef<'a>>,
     initrd: Option<AssetWireRef<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    node_guest_assets: Vec<NodeGuestAssetsWireRef<'a>>,
 }
 
 impl<'a> From<&'a FindingProductionReplayDeployment> for DeploymentWireRef<'a> {
@@ -287,6 +296,57 @@ impl<'a> From<&'a FindingProductionReplayDeployment> for DeploymentWireRef<'a> {
                 .map(GuestAssetsWireRef::from)
                 .collect(),
             initrd: value.initrd.as_ref().map(AssetWireRef::from),
+            node_guest_assets: value
+                .node_guest_assets
+                .iter()
+                .map(NodeGuestAssetsWireRef::from)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct NodeGuestAssetsWire {
+    node: String,
+    kernel: Option<AssetWire>,
+    root_image: Option<AssetWire>,
+    initrd: Option<AssetWire>,
+    kernel_cmdline_prefix: Option<String>,
+    root_image_format: Option<FindingProductionReplayRootImageFormat>,
+}
+
+impl From<NodeGuestAssetsWire> for FindingProductionReplayNodeGuestAssets {
+    fn from(value: NodeGuestAssetsWire) -> Self {
+        Self {
+            node: NodeId { name: value.node },
+            kernel: value.kernel.map(FindingProductionReplayAsset::from),
+            root_image: value.root_image.map(FindingProductionReplayAsset::from),
+            initrd: value.initrd.map(FindingProductionReplayAsset::from),
+            kernel_cmdline_prefix: value.kernel_cmdline_prefix,
+            root_image_format: value.root_image_format,
+        }
+    }
+}
+
+#[derive(Serialize)]
+struct NodeGuestAssetsWireRef<'a> {
+    node: &'a str,
+    kernel: Option<AssetWireRef<'a>>,
+    root_image: Option<AssetWireRef<'a>>,
+    initrd: Option<AssetWireRef<'a>>,
+    kernel_cmdline_prefix: Option<&'a str>,
+    root_image_format: Option<FindingProductionReplayRootImageFormat>,
+}
+
+impl<'a> From<&'a FindingProductionReplayNodeGuestAssets> for NodeGuestAssetsWireRef<'a> {
+    fn from(value: &'a FindingProductionReplayNodeGuestAssets) -> Self {
+        Self {
+            node: &value.node.name,
+            kernel: value.kernel.as_ref().map(AssetWireRef::from),
+            root_image: value.root_image.as_ref().map(AssetWireRef::from),
+            initrd: value.initrd.as_ref().map(AssetWireRef::from),
+            kernel_cmdline_prefix: value.kernel_cmdline_prefix.as_deref(),
+            root_image_format: value.root_image_format,
         }
     }
 }

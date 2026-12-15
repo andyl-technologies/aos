@@ -19,7 +19,7 @@ use crate::{
 use crucible_campaign::{AttemptResourceLimits, ExactCheckpointId, ExecutionRetentionIntent};
 use crucible_control_api::LifecycleApiError;
 use crucible_engine::{Configuration, ScenarioDef, ScenarioDefForm};
-use crucible_qemu_host::{LinuxQemuAttemptHostConfig, QemuVmRealizationError};
+use crucible_qemu_host::{QemuAttemptHostConfig, QemuVmRealizationError};
 use thiserror::Error;
 
 use super::{
@@ -27,8 +27,8 @@ use super::{
     QemuExactResumeBasis, QemuFreshScenarioResourceError, validate_fresh_qemu_scenario_resources,
 };
 use crate::{
-    AttemptExecutionContext, ComposedQemuAttemptResourceGuardFactory, ExactCheckpointStore,
-    ExecutionCancellation, ExecutionCheckpointRequest, LinuxQemuAttemptHostResourceFactory,
+    AttemptExecutionContext, AttemptHostResourceFactory, ComposedQemuAttemptResourceGuardFactory,
+    ExactCheckpointStore, ExecutionCancellation, ExecutionCheckpointRequest,
     MAX_QEMU_ATTEMPT_GENERATION_NODES,
 };
 
@@ -70,15 +70,15 @@ pub fn build_guarded_interactive_qemu_session(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
     lifecycle_config: ProductionVmLifecycleConfig,
-    host_config: LinuxQemuAttemptHostConfig,
+    host_config: impl Into<QemuAttemptHostConfig>,
     resources: AttemptResourceLimits,
 ) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError> {
     validate_source(scenario, source)?;
     validate_fresh_qemu_scenario_resources(source, resources)
         .map_err(InteractiveQemuSessionError::ScenarioResources)?;
 
-    let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
-        .map_err(InteractiveQemuSessionError::Host)?;
+    let host =
+        AttemptHostResourceFactory::open(host_config).map_err(InteractiveQemuSessionError::Host)?;
     let resource_guards = SharedInteractiveResourceGuardFactory::new(
         ComposedQemuAttemptResourceGuardFactory::new(host),
     );
@@ -119,7 +119,7 @@ pub fn build_guarded_resumed_qemu_session(
     source: &ScenarioDefForm,
     configuration: &Configuration,
     lifecycle_config: ProductionVmLifecycleConfig,
-    host_config: LinuxQemuAttemptHostConfig,
+    host_config: impl Into<QemuAttemptHostConfig>,
     resources: AttemptResourceLimits,
 ) -> Result<ProductionVmLifecycleLoop, InteractiveQemuSessionError> {
     validate_source(scenario, source)?;
@@ -129,8 +129,8 @@ pub fn build_guarded_resumed_qemu_session(
     validate_fresh_qemu_scenario_resources(source, resources)
         .map_err(InteractiveQemuSessionError::ScenarioResources)?;
 
-    let host = LinuxQemuAttemptHostResourceFactory::open(host_config)
-        .map_err(InteractiveQemuSessionError::Host)?;
+    let host =
+        AttemptHostResourceFactory::open(host_config).map_err(InteractiveQemuSessionError::Host)?;
     let resource_guards = SharedInteractiveResourceGuardFactory::new(
         ComposedQemuAttemptResourceGuardFactory::new(host),
     );
@@ -165,13 +165,11 @@ pub fn build_guarded_resumed_qemu_session(
 
 #[derive(Clone)]
 struct SharedInteractiveResourceGuardFactory {
-    inner: Arc<Mutex<ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory>>>,
+    inner: Arc<Mutex<ComposedQemuAttemptResourceGuardFactory<AttemptHostResourceFactory>>>,
 }
 
 impl SharedInteractiveResourceGuardFactory {
-    fn new(
-        inner: ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory>,
-    ) -> Self {
+    fn new(inner: ComposedQemuAttemptResourceGuardFactory<AttemptHostResourceFactory>) -> Self {
         Self {
             inner: Arc::new(Mutex::new(inner)),
         }
@@ -206,7 +204,7 @@ impl SharedInteractiveResourceGuardFactory {
 }
 
 impl QemuAttemptResourceGuardFactory for SharedInteractiveResourceGuardFactory {
-    type Guard = <ComposedQemuAttemptResourceGuardFactory<LinuxQemuAttemptHostResourceFactory> as QemuAttemptResourceGuardFactory>::Guard;
+    type Guard = <ComposedQemuAttemptResourceGuardFactory<AttemptHostResourceFactory> as QemuAttemptResourceGuardFactory>::Guard;
 
     fn begin(
         &mut self,
@@ -259,6 +257,7 @@ mod tests {
         Icount, NodeId, NodeTemplate, Plan, Properties, ReadyPoint, Seed, WhiteBoxPolicy, World,
         WorldNode,
     };
+    use crucible_qemu_host::LinuxQemuAttemptHostConfig;
 
     use super::*;
 

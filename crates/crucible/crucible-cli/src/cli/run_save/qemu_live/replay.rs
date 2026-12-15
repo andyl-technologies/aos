@@ -11,6 +11,7 @@ pub(crate) struct LiveQemuReplayResources {
     pub(crate) bounded_scheduler_preemption:
         Option<crucible_daemon::BoundedSchedulerPreemptionEvidence>,
     pub(crate) formal_oracle: FormalOracleArgs,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 /// Re-executes an artifact through a fresh packaged-QEMU lifecycle session.
@@ -22,6 +23,7 @@ pub(crate) struct LiveQemuReplayResources {
 pub(crate) fn run_live_qemu_artifact_replay(
     backend: &ResolvedLocalBackend,
     campaign_deployment: Option<&Path>,
+    artifact_dir: &Path,
     scenario: crucible_engine::ScenarioDefForm,
     schedule: &crucible_engine::Schedule,
     contract: &LiveQemuReplayContract,
@@ -60,6 +62,7 @@ pub(crate) fn run_live_qemu_artifact_replay(
     let run_plan = RunInvocationPlan {
         request_seed: Some(scenario_def.seed()),
         save_store_root: None,
+        artifact_dir: artifact_dir.to_path_buf(),
         campaign_deployment: campaign_deployment.map(Path::to_path_buf),
         scenario: RunScenarioRef::BuiltInExample {
             name: String::from("artifact-replay"),
@@ -93,6 +96,7 @@ pub(crate) fn run_live_qemu_artifact_replay(
         ],
         invalid_scenario_exit_code: 4,
         formal_oracle: resources.formal_oracle.clone(),
+        guest_assets: resources.guest_assets.clone(),
     };
     let formal_oracles = if resources.formal_oracle.is_active() {
         let resolved = resources.formal_oracle.spawn_and_resolve()?;
@@ -101,7 +105,9 @@ pub(crate) fn run_live_qemu_artifact_replay(
     } else {
         None
     };
-    let mut config = production_qemu_lifecycle_config(backend)?;
+    let default_run_state = default_run_state_root(artifact_dir)?;
+    let mut config =
+        production_qemu_lifecycle_config(backend, &resources.guest_assets, &default_run_state)?;
     if let Some((_, shared_sink)) = &formal_oracles {
         config = config
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);
@@ -137,6 +143,7 @@ pub(crate) fn run_live_qemu_artifact_replay(
         let report = run_interactive_control_artifact_replay(
             backend,
             campaign_deployment,
+            artifact_dir,
             &scenario,
             schedule,
             contract,
@@ -201,6 +208,7 @@ pub(crate) fn run_live_qemu_artifact_replay(
 fn run_interactive_control_artifact_replay(
     _backend: &ResolvedLocalBackend,
     campaign_deployment: Option<&Path>,
+    artifact_dir: &Path,
     scenario: &crucible_engine::ScenarioDefForm,
     terminal_schedule: &crucible_engine::Schedule,
     contract: &LiveQemuReplayContract,
@@ -295,7 +303,7 @@ fn run_interactive_control_artifact_replay(
         control_log,
     };
 
-    let deployment = load_guarded_campaign_deployment(campaign_deployment)?;
+    let deployment = resolve_cli_attempt_deployment(campaign_deployment, artifact_dir)?;
     let resources = crate::cli_verify_serve::campaign_run::guarded_run_resources(
         deployment.resources,
         Some(contract.final_quanta),

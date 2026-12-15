@@ -145,6 +145,7 @@ pub(super) fn default_resume_plan(
     store: &Path,
 ) -> ResumeInvocationPlan {
     ResumeInvocationPlan {
+        artifact_dir: store.to_path_buf(),
         campaign_deployment: None,
         savepoint: ResumeSavepointRef::CheckpointHash(evidence.checkpoint.id),
         store_root: store.to_path_buf(),
@@ -157,6 +158,7 @@ pub(super) fn default_resume_plan(
         startup_commands: vec![SessionCommandKind::Start, SessionCommandKind::Continue],
         initial_control_commands: vec![SessionCommandKind::Query],
         accepted_interactive_commands: Vec::new(),
+        guest_assets: GuestAssetOverrides::default(),
     }
 }
 

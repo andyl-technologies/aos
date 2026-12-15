@@ -19,7 +19,11 @@ fn hot_fork_child_provisioning_retains_original_empty_pair_authority() -> Result
         &contract,
     )?;
     let foreign = QemuChildProcessContract::from_unvalidated_test_descriptors(
-        contract.cgroup_procs.try_clone()?,
+        contract
+            .cgroup_procs
+            .as_ref()
+            .ok_or("test contract missing cgroup_procs")?
+            .try_clone()?,
         contract.cancellation_event.try_clone()?,
         u32::MAX,
         u64::MAX,
@@ -155,7 +159,11 @@ fn retained_source_helper_preserves_original_attempt_and_ready_file_authority()
     assert_eq!(&placement, CGROUP_ATTACH_SELF);
 
     let foreign = QemuChildProcessContract::for_test(
-        contract.cgroup_procs.try_clone()?,
+        contract
+            .cgroup_procs
+            .as_ref()
+            .ok_or("test contract missing cgroup_procs")?
+            .try_clone()?,
         contract.cancellation_event.try_clone()?,
         current_file_size_limit()?,
     );
@@ -231,12 +239,13 @@ fn guarded_absolute_overlay_is_bound_to_its_exact_generation() -> Result<(), Box
         })
         .collect();
 
-    let launch = guarded_launch_args(&args, true, directory)?;
-    let probe = spawn_image_launch::guarded_probe_args(&args, true, directory)?;
+    let launch = guarded_launch_args(&args, true, directory, false)?;
+    let probe = spawn_image_launch::guarded_probe_args(&args, true, directory, false)?;
     assert!(launch.iter().any(|arg| arg.contains("file=/dev/fdset/2")));
     assert!(probe.iter().any(|arg| arg.contains("file=/dev/fdset/2")));
     assert_eq!(probe[1], "fd=7,set=2,opaque=crucible-root-overlay-read");
     assert!(!probe.iter().any(|arg| arg.contains("overlay-write")));
+    assert!(!launch.iter().chain(&probe).any(|arg| arg == "-sandbox"));
     assert!(
         !launch
             .iter()
@@ -244,13 +253,29 @@ fn guarded_absolute_overlay_is_bound_to_its_exact_generation() -> Result<(), Box
             .any(|arg| arg.contains("file=/pinned/"))
     );
 
+    let sandboxed_probe = spawn_image_launch::guarded_probe_args(&args, true, directory, true)?;
+    assert_eq!(
+        &sandboxed_probe[sandboxed_probe.len() - 2..],
+        &[
+            String::from("-sandbox"),
+            String::from("on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny"),
+        ]
+    );
+    assert!(!spawn_image_launch::qemu_supports_sandbox(
+        env::current_exe()?
+            .to_str()
+            .ok_or("non-UTF8 test executable path")?
+    ));
+
     for foreign in ["/other/generation", "/pinned/generation/../generation"] {
-        assert!(guarded_launch_args(&args, true, Path::new(foreign)).is_err());
-        assert!(spawn_image_launch::guarded_probe_args(&args, true, Path::new(foreign)).is_err());
+        assert!(guarded_launch_args(&args, true, Path::new(foreign), false).is_err());
+        assert!(
+            spawn_image_launch::guarded_probe_args(&args, true, Path::new(foreign), false).is_err()
+        );
     }
     let duplicated: Vec<_> = args.iter().chain(args.iter()).cloned().collect();
-    assert!(guarded_launch_args(&duplicated, true, directory).is_err());
-    assert!(spawn_image_launch::guarded_probe_args(&duplicated, true, directory).is_err());
+    assert!(guarded_launch_args(&duplicated, true, directory, false).is_err());
+    assert!(spawn_image_launch::guarded_probe_args(&duplicated, true, directory, false).is_err());
     Ok(())
 }
 
@@ -377,7 +402,7 @@ fn overlay_relative_name_original_cwd_child() -> Result<(), Box<dyn Error>> {
             .authenticate_hot_fork_overlay_name(std::process::id(), &file, &path)
             .is_err()
     );
-    let other = tempfile::tempdir()?;
+    let other = tempfile::tempdir_in(&directory)?;
     std::fs::File::create(other.path().join(crate::DEFAULT_VMSTATE_FILE_NAME))?;
     let foreign = open_prepared_run_directory_for_test(other.path())?;
     let foreign_path = other.path().join("crucible-hot-fork-overlay-11.qcow2");

@@ -71,7 +71,10 @@ pub(crate) fn is_packaged_backend(backend_plan: &BackendSelectionPlan) -> bool {
 #[cfg(not(any(test, feature = "test-double")))]
 pub(crate) fn run_selftest(cli: &Cli, args: &SelftestArgs) -> Result<SelftestReport, CliError> {
     #[cfg(target_os = "linux")]
-    let mut probe = ProductionLiveQemuProbeRunner::new(cli.campaign_deployment.clone());
+    let mut probe = ProductionLiveQemuProbeRunner::new(
+        cli.campaign_deployment.clone(),
+        cli.artifact_dir.clone(),
+    );
     #[cfg(not(target_os = "linux"))]
     let mut probe = ProductionLiveQemuProbeRunner;
 
@@ -293,7 +296,9 @@ pub(crate) fn run_local_qemu_verify_workflow(
     for reduction in &verify_plan.reductions {
         let mut run_plan =
             verify_run_invocation_plan(seeded_scenario.clone(), request_seed, reduction.clone());
+        run_plan.artifact_dir = verify_plan.artifact_dir.clone();
         run_plan.campaign_deployment = verify_plan.campaign_deployment.clone();
+        run_plan.guest_assets = verify_plan.guest_assets.clone();
         run_plan.startup_commands = vec![SessionCommandKind::Start, SessionCommandKind::Continue];
         run_plan.initial_control_commands = vec![SessionCommandKind::Query];
         run_plan.collect_execution_fingerprints = false;
@@ -302,6 +307,8 @@ pub(crate) fn run_local_qemu_verify_workflow(
             seeded_scenario.scenario_form(),
             reduction.host_profile,
             &verify_plan.store_root,
+            &verify_plan.artifact_dir,
+            &verify_plan.guest_assets,
         )?;
         let host_pressure = VerifyQemuHostPressure::start(reduction.host_profile)?;
         let report = run_local_qemu_campaign_with_hostile_deadlines(
@@ -445,6 +452,8 @@ fn verify_qemu_lifecycle_config(
     scenario: &crucible_engine::ScenarioDefForm,
     profile: VerifyHostProfile,
     store_root: &Path,
+    artifact_dir: &Path,
+    guest_assets: &GuestAssetOverrides,
 ) -> Result<
     (
         production_api::ProductionVmLifecycleConfig,
@@ -462,7 +471,8 @@ fn verify_qemu_lifecycle_config(
     let artifacts: Arc<dyn crucible_engine::DagStore> = Arc::new(
         crucible_engine::LocalDagStore::new(store_root.to_path_buf()),
     );
-    let mut config = production_qemu_lifecycle_config(backend)?
+    let default_run_state = default_run_state_root(artifact_dir)?;
+    let mut config = production_qemu_lifecycle_config(backend, guest_assets, &default_run_state)?
         .with_run_ceiling_ticks(scenario_run_ceiling_ticks(scenario))
         .with_maximum_host_workers(profile.executor_workers)
         .with_world_artifacts(artifacts.clone())
@@ -719,6 +729,8 @@ pub(crate) fn required_scheduler_preemption_snapshot(
 
 pub(crate) fn production_qemu_lifecycle_config(
     backend: &ResolvedLocalBackend,
+    overrides: &GuestAssetOverrides,
+    default_run_state_root: &Path,
 ) -> Result<production_api::ProductionVmLifecycleConfig, CliError> {
     let (qemu, plugin) = match backend {
         ResolvedLocalBackend::Qemu { qemu, plugin, .. } => (qemu, plugin),
@@ -730,37 +742,36 @@ pub(crate) fn production_qemu_lifecycle_config(
         }
     };
     let kernel = required_live_qemu_asset(
+        overrides.kernel.as_deref(),
         "CRUCIBLE_KERNEL",
         option_env!("CRUCIBLE_AOS_KERNEL"),
         "kernel",
     )?;
     let root_image = required_live_qemu_asset(
+        overrides.root_image.as_deref(),
         "CRUCIBLE_ROOT_IMAGE",
         option_env!("CRUCIBLE_AOS_ROOT_IMAGE"),
         "root image",
     )?;
-    let run_state_root = std::env::var_os("CRUCIBLE_RUN_STATE_ROOT")
-        .map(PathBuf::from)
-        .ok_or_else(|| {
-            backend_error(
-                "production QEMU lifecycle requires CRUCIBLE_RUN_STATE_ROOT for durable process recovery",
-            )
-        })?;
+    let run_state_root = resolve_and_create_run_state_root(
+        overrides.run_state_root.as_deref(),
+        default_run_state_root,
+    )?;
     let native_guest_architecture = live_qemu_native_guest_architecture()?;
-    let mut config = crucible_daemon::with_production_qemu_raw_root_image(
-        production_api::ProductionVmLifecycleConfig::new_for_guest_architecture(
-            qemu,
-            plugin,
-            native_guest_architecture,
-            kernel,
-            root_image,
-            run_state_root,
-        ),
+    let root_image_format = live_qemu_root_image_format(overrides.root_image_format)?;
+    let mut config = production_api::ProductionVmLifecycleConfig::new_for_guest_architecture(
+        qemu,
+        plugin,
+        native_guest_architecture,
+        kernel,
+        root_image,
+        run_state_root,
     )
+    .with_root_image_format(root_image_format)
     .with_run_ceiling_ticks(PRODUCTION_CLI_RUN_CEILING_TICKS)
     .with_quantum_budget(PRODUCTION_CLI_QUANTUM_BUDGET)
     .with_completion_timeout(PRODUCTION_CLI_COMPLETION_TIMEOUT);
-    if let Some(kernel_cmdline) = live_qemu_kernel_cmdline() {
+    if let Some(kernel_cmdline) = live_qemu_kernel_cmdline(overrides.kernel_cmdline.as_deref()) {
         config = config.with_kernel_cmdline_prefix(kernel_cmdline);
     }
     if let Some((kernel, root_image, kernel_cmdline)) = live_qemu_aarch64_assets()? {
@@ -772,18 +783,69 @@ pub(crate) fn production_qemu_lifecycle_config(
         );
     }
     if let Some(initrd) = optional_live_qemu_asset(
+        overrides.initrd.as_deref(),
         "CRUCIBLE_INITRD",
         option_env!("CRUCIBLE_AOS_INITRD"),
         "initrd",
     )? {
         config = config.with_initrd(initrd);
     }
+    for (node, path) in &overrides.node_root_images {
+        validate_readable_file_artifact("per-node root image", path)?;
+        config = config
+            .with_node_root_image(crucible_engine::NodeId { name: node.clone() }, path.clone());
+    }
+    for (node, path) in &overrides.node_kernels {
+        validate_readable_file_artifact("per-node kernel", path)?;
+        config =
+            config.with_node_kernel(crucible_engine::NodeId { name: node.clone() }, path.clone());
+    }
+    for (node, path) in &overrides.node_initrds {
+        validate_readable_file_artifact("per-node initrd", path)?;
+        config =
+            config.with_node_initrd(crucible_engine::NodeId { name: node.clone() }, path.clone());
+    }
     if let Some(gateway) =
-        optional_live_qemu_asset("CRUCIBLE_DEBUG_GATEWAY", None, "debugger gateway")?
+        optional_live_qemu_asset(None, "CRUCIBLE_DEBUG_GATEWAY", None, "debugger gateway")?
     {
         config = config.with_debug_gateway(gateway);
     }
     Ok(config)
+}
+
+fn resolve_and_create_run_state_root(
+    explicit_override: Option<&Path>,
+    default_run_state_root: &Path,
+) -> Result<PathBuf, CliError> {
+    let path = explicit_override
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            std::env::var_os("CRUCIBLE_RUN_STATE_ROOT")
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| default_run_state_root.to_path_buf());
+    if !path.exists() {
+        std::fs::create_dir_all(&path).map_err(|error| {
+            backend_error(format!(
+                "create run-state recovery directory `{}`: {error}",
+                path.display()
+            ))
+        })?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).map_err(
+                |error| {
+                    backend_error(format!(
+                        "set 0o700 permissions on run-state recovery directory `{}`: {error}",
+                        path.display()
+                    ))
+                },
+            )?;
+        }
+    }
+    Ok(path)
 }
 
 pub(crate) fn append_qemu_control_plane_execution_proof(

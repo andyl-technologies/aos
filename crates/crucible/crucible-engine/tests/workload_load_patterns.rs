@@ -6,12 +6,13 @@
 
 use crucible_engine::{
     EngineError, GuestWorkloadBinary, GuestWorkloadLoadPatternFixture, GuestWorkloadPattern,
-    GuestWorkloadSpikeMode, GuestWorkloadTimeSource, Icount, NodeTemplate, Plan, Properties,
-    ResolvedFaultTarget, ScenarioBuilder, ScenarioDefForm, Seed, TargetSelector,
-    WORKLOAD_HOST_WALL_CLOCK_LOAD_SHAPES_ALLOWED, WORKLOAD_LOAD_PATTERN_BLACK_BOX_CONFIG_SUFFICES,
-    WORKLOAD_LOAD_PATTERN_REQUIRES_WHITE_BOX, WORKLOAD_LOAD_PATTERN_SCENARIO_PARAMETER,
-    WORKLOAD_SPIKE_MODE_SCENARIO_PARAMETER, WORKLOAD_TIME_SOURCE_SCENARIO_PARAMETER,
-    WORKLOAD_TIME_VARIATION_REQUIRES_VIRTUAL_TIME, WhiteBoxPolicy,
+    GuestWorkloadSpikeMode, GuestWorkloadTimeSource, Icount, NodeId, NodeTemplate, Plan,
+    Properties, ReadyPoint, ResolvedFaultTarget, ScenarioBuilder, ScenarioDefForm, Seed,
+    TargetSelector, VmArchitecture, WORKLOAD_HOST_WALL_CLOCK_LOAD_SHAPES_ALLOWED,
+    WORKLOAD_LOAD_PATTERN_BLACK_BOX_CONFIG_SUFFICES, WORKLOAD_LOAD_PATTERN_REQUIRES_WHITE_BOX,
+    WORKLOAD_LOAD_PATTERN_SCENARIO_PARAMETER, WORKLOAD_SPIKE_MODE_SCENARIO_PARAMETER,
+    WORKLOAD_TIME_SOURCE_SCENARIO_PARAMETER, WORKLOAD_TIME_VARIATION_REQUIRES_VIRTUAL_TIME,
+    WhiteBoxPolicy, World, WorldNode,
 };
 
 #[test]
@@ -208,133 +209,74 @@ fn time_varying_load_fixtures_reproduce_bit_identically() -> Result<(), EngineEr
 }
 
 #[test]
-fn load_pattern_reserved_parameters_reject_unknown_and_duplicate_values() {
-    assert_unsupported_pattern(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=badpattern"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-        "badpattern",
+fn load_pattern_helper_parsers_ignore_unrecognized_values() {
+    assert_eq!(
+        GuestWorkloadPattern::from_scenario_parameter_value("custom_ramp"),
+        None
     );
+    assert_eq!(
+        GuestWorkloadSpikeMode::from_scenario_parameter_value("custom_mode"),
+        None
+    );
+    assert_eq!(
+        GuestWorkloadTimeSource::from_scenario_parameter_value("custom_clock"),
+        None
+    );
+}
 
-    assert_duplicate_pattern(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=steady load_pattern=spike"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
+#[test]
+fn arbitrary_load_pattern_tokens_validate_round_trip_and_change_identity() -> Result<(), EngineError>
+{
+    let custom_pattern =
+        world_form_for_cmdline("console=ttyS0 load_pattern=custom_ramp spike_mode=custom_mode")?;
+    let unpaired_spike = world_form_for_cmdline("console=ttyS0 load_pattern=spike")?;
+    let duplicate_pattern =
+        world_form_for_cmdline("console=ttyS0 load_pattern=steady load_pattern=spike")?;
+    let custom_time_source = world_form_for_cmdline(
+        "console=ttyS0 load_pattern=cardinality_growth load_time_source=custom_clock",
+    )?;
+    let duplicate_time_source = world_form_for_cmdline(
+        "console=ttyS0 load_time_source=virtual_time load_time_source=custom_clock",
+    )?;
 
-    assert_unsupported_spike_mode(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 spike_mode=badmode"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-        "badmode",
+    assert_ne!(custom_pattern.world().id(), unpaired_spike.world().id());
+    assert_ne!(custom_pattern.id(), unpaired_spike.id());
+    assert_ne!(unpaired_spike.world().id(), duplicate_pattern.world().id());
+    assert_ne!(unpaired_spike.id(), duplicate_pattern.id());
+    assert_ne!(
+        custom_time_source.world().id(),
+        duplicate_time_source.world().id()
     );
+    assert_ne!(custom_time_source.id(), duplicate_time_source.id());
 
-    assert_duplicate_spike_mode(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 }).cmdline(
-                    "console=ttyS0 spike_mode=virtual_time_rate spike_mode=start_node_burst",
-                ),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
+    for form in [
+        &custom_pattern,
+        &unpaired_spike,
+        &duplicate_pattern,
+        &custom_time_source,
+        &duplicate_time_source,
+    ] {
+        assert_form_round_trips(form)?;
+    }
 
-    assert_missing_spike_mode(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=spike"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
-
-    assert_stray_spike_mode(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=steady spike_mode=start_node_burst"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
-
-    assert_unsupported_time_source(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 }).cmdline(
-                    "console=ttyS0 load_pattern=cardinality_growth load_time_source=host_wall_clock",
-                ),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-        "host_wall_clock",
-    );
-
-    assert_duplicate_time_source(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 }).cmdline(
-                    "console=ttyS0 load_time_source=virtual_time load_time_source=virtual_time",
-                ),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
-
-    assert_missing_virtual_time_source(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=cardinality_growth"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
-
-    assert_missing_virtual_time_source(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=spike spike_mode=virtual_time_rate"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
-
-    assert_stray_time_source(
-        ScenarioBuilder::new()
-            .node(
-                "client",
-                NodeTemplate::fixed_icount(Icount { retired: 1 })
-                    .cmdline("console=ttyS0 load_pattern=steady load_time_source=virtual_time"),
-            )
-            .seed(Seed::from_u64(7))
-            .build(),
-    );
+    let built_a = ScenarioBuilder::new()
+        .node(
+            "client",
+            NodeTemplate::fixed_icount(Icount { retired: 1 })
+                .cmdline("console=ttyS0 load_pattern=custom_ramp"),
+        )
+        .seed(Seed::from_u64(7))
+        .build()?;
+    let built_b = ScenarioBuilder::new()
+        .node(
+            "client",
+            NodeTemplate::fixed_icount(Icount { retired: 1 })
+                .cmdline("console=ttyS0 load_pattern=custom_sawtooth"),
+        )
+        .seed(Seed::from_u64(7))
+        .build()?;
+    assert_ne!(built_a.id(), built_b.id());
+    Ok(())
 }
 
 fn assert_fixture_reproduces(
@@ -392,86 +334,43 @@ fn only_node<'a>(nodes: crucible_engine::WorldVmNodes<'a>) -> &'a crucible_engin
         .unwrap_or_else(|| panic!("one VM node expected"))
 }
 
-fn assert_unsupported_pattern<T: std::fmt::Debug>(result: Result<T, EngineError>, expected: &str) {
-    match result {
-        Err(EngineError::WorldNodeUnsupportedWorkloadPattern { value, .. }) => {
-            assert_eq!(value, expected);
-        }
-        other => panic!("expected unsupported workload pattern {expected}, got {other:?}"),
-    }
+fn world_form_for_cmdline(cmdline: &str) -> Result<ScenarioDefForm, EngineError> {
+    let world = World::from_nodes(vec![WorldNode {
+        id: NodeId {
+            name: String::from("client"),
+        },
+        arch: VmArchitecture::X86_64,
+        memory_mib: NodeTemplate::DEFAULT_MEMORY_MIB,
+        cmdline: cmdline.to_owned(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 1 },
+        },
+        white_box: WhiteBoxPolicy::Disabled,
+        smp_vcpus: NodeTemplate::DEFAULT_SMP_VCPUS,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    }])?;
+    ScenarioDefForm::from_components_with_app_random_draw_cap(
+        &world,
+        &Plan::empty(),
+        &Properties::empty(),
+        Seed::from_u64(7),
+        10,
+    )
 }
 
-fn assert_duplicate_pattern<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeDuplicateWorkloadPattern { .. }) => {}
-        other => panic!("expected duplicate workload pattern rejection, got {other:?}"),
-    }
-}
+fn assert_form_round_trips(form: &ScenarioDefForm) -> Result<(), EngineError> {
+    let decoded_world_toml = World::from_canonical_toml(&form.world().to_canonical_toml()?)?;
+    let decoded_world_bin = World::from_compact_binary(&form.world().to_compact_binary())?;
+    assert_eq!(decoded_world_toml.id(), form.world().id());
+    assert_eq!(decoded_world_bin.id(), form.world().id());
 
-fn assert_unsupported_spike_mode<T: std::fmt::Debug>(
-    result: Result<T, EngineError>,
-    expected: &str,
-) {
-    match result {
-        Err(EngineError::WorldNodeUnsupportedWorkloadSpikeMode { value, .. }) => {
-            assert_eq!(value, expected);
-        }
-        other => panic!("expected unsupported workload spike mode {expected}, got {other:?}"),
-    }
-}
-
-fn assert_duplicate_spike_mode<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeDuplicateWorkloadSpikeMode { .. }) => {}
-        other => panic!("expected duplicate workload spike mode rejection, got {other:?}"),
-    }
-}
-
-fn assert_missing_spike_mode<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeWorkloadSpikePatternMissingMode { .. }) => {}
-        other => panic!("expected missing workload spike mode rejection, got {other:?}"),
-    }
-}
-
-fn assert_stray_spike_mode<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeWorkloadSpikeModeWithoutSpikePattern { .. }) => {}
-        other => panic!("expected stray workload spike mode rejection, got {other:?}"),
-    }
-}
-
-fn assert_unsupported_time_source<T: std::fmt::Debug>(
-    result: Result<T, EngineError>,
-    expected: &str,
-) {
-    match result {
-        Err(EngineError::WorldNodeUnsupportedWorkloadTimeSource { value, .. }) => {
-            assert_eq!(value, expected);
-        }
-        other => panic!("expected unsupported workload time source {expected}, got {other:?}"),
-    }
-}
-
-fn assert_duplicate_time_source<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeDuplicateWorkloadTimeSource { .. }) => {}
-        other => panic!("expected duplicate workload time source rejection, got {other:?}"),
-    }
-}
-
-fn assert_missing_virtual_time_source<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeWorkloadTimeVaryingPatternMissingVirtualTimeSource {
-            ..
-        }) => {}
-        other => panic!("expected missing virtual-time source rejection, got {other:?}"),
-    }
-}
-
-fn assert_stray_time_source<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeWorkloadTimeSourceWithoutTimeVaryingPattern { .. }) => {}
-        other => panic!("expected stray workload time source rejection, got {other:?}"),
-    }
+    let decoded_toml = ScenarioDefForm::from_canonical_toml(&form.to_canonical_toml()?)?;
+    let decoded_bin = ScenarioDefForm::from_compact_binary(&form.to_compact_binary())?;
+    assert_eq!(decoded_toml.id(), form.id());
+    assert_eq!(decoded_bin.id(), form.id());
+    assert_eq!(decoded_toml.canonical_bytes(), form.canonical_bytes());
+    assert_eq!(decoded_bin.canonical_bytes(), form.canonical_bytes());
+    Ok(())
 }

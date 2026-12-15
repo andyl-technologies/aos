@@ -59,9 +59,9 @@ use capture::{
 mod deployment;
 pub use deployment::{
     FindingProductionReplayAsset, FindingProductionReplayDeployment,
-    FindingProductionReplayGuestAssets, FindingProductionReplayRootImageFormat,
-    FindingProductionReplayRuntimeIdentity, capture_finding_replay_deployment,
-    capture_finding_replay_shared_context,
+    FindingProductionReplayGuestAssets, FindingProductionReplayNodeGuestAssets,
+    FindingProductionReplayRootImageFormat, FindingProductionReplayRuntimeIdentity,
+    capture_finding_replay_deployment, capture_finding_replay_shared_context,
 };
 mod wire;
 use wire::{

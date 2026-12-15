@@ -31,10 +31,14 @@ Faults are authored in a scenario and executed by the matching adapter.
 | HTTP/2 daemon | Packaged, limited fidelity | The daemon exposes the documented lifecycle routes; it is not a distributed scheduler or a remote equivalent of every local CLI path. |
 | Distributed campaigns and fleet storage | Public/certification surfaces | Repository APIs and gates exist, but there is no general packaged fleet operator workflow. |
 
-Local `run` requires a provisioned campaign-executor deployment and durable
-run-state root; see [first-run prerequisites](README.md#first-run). Its
-unattended route currently accepts only `--save-on never`. Dedicated save and
-resume workflows have their own admitted boundaries and closure requirements.
+Local `run` executes strictly non-root by default (using `<artifact-dir>/run-state`
+and an auto-resolved disk-backed attempt root) and supports opt-in guarded
+containment via `--campaign-deployment`; see
+[first-run prerequisites](README.md#first-run) and
+[Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded).
+Its unattended route currently accepts only `--save-on never`. Dedicated save
+and resume workflows have their own admitted boundaries and closure
+requirements.
 
 ### Current execution refusals
 
@@ -60,15 +64,16 @@ host-side traffic generation as substitutes for modeled execution.
 
 - The host must be Linux. The repository flake evaluates on `x86_64-linux` and
   `aarch64-linux`.
-- The packaged production command is currently wired to
-  `qemu-system-x86_64`. Treat x86-64 as the documented operator path.
-- The scenario and lifecycle APIs contain AArch64 capability and guest-asset
-  types, and repository gates exercise architecture-specific contracts. Their
-  presence does not make AArch64 a packaged operator guarantee.
-- The local lifecycle accepts per-architecture assets through its Rust API,
-  but the packaged CLI currently launches its nodes from one process-wide
-  kernel/root-image configuration. Heterogeneous per-node images are not an
-  operator-supported workflow.
+- `pkgs.crucible` natively wires each host architecture to its matching patched
+  emulator and guest fixture set: `qemu-system-x86_64` on `x86_64-linux` and
+  `qemu-system-aarch64` (`console=ttyAMA0`) on `aarch64-linux`.
+- Cross-architecture AArch64 guests are also supported on `x86_64-linux` when
+  the complete `CRUCIBLE_KERNEL_AARCH64`, `CRUCIBLE_ROOT_IMAGE_AARCH64`, and
+  `CRUCIBLE_KERNEL_CMDLINE_AARCH64` triplet is supplied together; partial
+  triplets fail closed before QEMU starts.
+- The local lifecycle configures one kernel/root-image/command-line set per
+  guest architecture. Heterogeneous per-node images within the same architecture
+  are not a packaged CLI workflow.
 
 ## Fault domains
 
@@ -89,11 +94,12 @@ and operation vocabulary is in the
 [signal-driven fault guide](signal-driven-faults.md) explains how those pieces
 compose.
 
-Normalized trace import and evaluation are public APIs. Local search attaches
-the selected DAG store and replay can carry authenticated signal objects, but
-ordinary packaged `run` and `verify` do not currently attach `--store` as the
-lifecycle signal-artifact store. See [Recorded signal inputs](recorded-signals.md)
-before designing a trace-driven operator workflow.
+Normalized trace import is a public Rust API rather than a CLI subcommand.
+Once imported into a DAG store, packaged `run`, `verify`, `save`, `resume`,
+`search`, and `fuzz` all attach `--store` as both the world-artifact and
+signal-artifact store and evaluate `SignalArtifactRef` inputs, while replay
+authenticates embedded or store-backed signal objects. See
+[Recorded signal inputs](recorded-signals.md) for the import contract.
 
 ## Determinism and recovery guarantees
 

@@ -1,9 +1,16 @@
-//! Strict deployment-file adapter for the packaged campaign QEMU executor.
+//! Host-deployment resolution and packaged-executor adapter for local QEMU execution.
+//!
+//! Normal CLI workflows default to strictly non-root unprivileged execution
+//! backed by a disk-resident private attempt root. Operators opt into guarded
+//! custody explicitly through `--campaign-deployment <PATH>` or
+//! `CRUCIBLE_CAMPAIGN_DEPLOYMENT=<PATH>`, which fail closed when missing,
+//! empty, mutable, or malformed.
 
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Read, Take};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 use rustix::fs::{Mode, OFlags};
@@ -17,7 +24,20 @@ const MAX_PACKAGED_EXECUTOR_CONFIG_BYTES: usize = 64 * 1024;
 const DEFAULT_PACKAGED_RUN_INTERVAL_ICOUNT: u64 = 1_000_000;
 const GUARDED_RUN_QEMU_PROFILE: &str = "deterministic-tcg-v1";
 const CAMPAIGN_DEPLOYMENT_ENV: &str = "CRUCIBLE_CAMPAIGN_DEPLOYMENT";
-const DEFAULT_CAMPAIGN_DEPLOYMENT_PATH: &str = "/etc/crucible/packaged-executor.toml";
+const LOCAL_ATTEMPT_ROOT_ENV: &str = "CRUCIBLE_LOCAL_ATTEMPT_ROOT";
+const XDG_CACHE_HOME_ENV: &str = "XDG_CACHE_HOME";
+const HOME_ENV: &str = "HOME";
+const TMPFS_MAGIC: i64 = 0x0102_1994;
+const RAMFS_MAGIC: i64 = 0x8584_58f6;
+const DEFAULT_UNPRIVILEGED_MIN_VCPUS: u32 = 16;
+const DEFAULT_UNPRIVILEGED_MAX_VCPUS: u32 = 64;
+const DEFAULT_UNPRIVILEGED_RESIDENT_BYTES: u64 = 8 * 1024 * 1024 * 1024;
+const DEFAULT_UNPRIVILEGED_DISK_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+const DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA: u64 = 1_000_000;
+const DEFAULT_UNPRIVILEGED_CHECKPOINT_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS: u32 = 4;
+const DEFAULT_UNPRIVILEGED_MAX_WORKERS: usize = 4;
+const DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT_MS: u64 = 5_000;
 
 /// Keeps packaged campaign RUNs bounded without reducing the terminal ceiling.
 pub(super) fn production_rendezvous_interval(
@@ -30,32 +50,62 @@ pub(super) fn production_rendezvous_interval(
     requested.or_else(|| packaged.then_some(DEFAULT_PACKAGED_RUN_INTERVAL_ICOUNT))
 }
 
+/// Authored host-isolation mode for a packaged-executor deployment file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum DeploymentIsolation {
+    Unprivileged,
+    Guarded,
+}
+
 /// Authored deployment contract; unknown fields fail closed.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackagedExecutorDeployment {
     schema: String,
     version: u32,
-    cgroup_root: PathBuf,
-    run_root: PathBuf,
-    attempt_namespace: String,
-    first_project_id: u32,
-    project_id_count: u32,
-    child_user_id: u32,
-    child_group_id: u32,
-    maximum_tasks: u32,
-    maximum_inodes: u64,
-    finish_timeout_ms: u64,
-    maximum_slots: u32,
-    maximum_vcpus: u32,
-    maximum_resident_bytes: u64,
-    maximum_disk_bytes: u64,
-    maximum_execution_quanta: u64,
-    maximum_checkpoint_bytes: u64,
-    worker_count: usize,
-    host_architecture: String,
-    qemu_profile: String,
-    operations: PackagedExecutorOperationsDeployment,
+    #[serde(default)]
+    isolation: Option<DeploymentIsolation>,
+    #[serde(default)]
+    cgroup_root: Option<PathBuf>,
+    #[serde(default)]
+    run_root: Option<PathBuf>,
+    #[serde(default)]
+    attempt_namespace: Option<String>,
+    #[serde(default)]
+    first_project_id: Option<u32>,
+    #[serde(default)]
+    project_id_count: Option<u32>,
+    #[serde(default)]
+    child_user_id: Option<u32>,
+    #[serde(default)]
+    child_group_id: Option<u32>,
+    #[serde(default)]
+    maximum_tasks: Option<u32>,
+    #[serde(default)]
+    maximum_inodes: Option<u64>,
+    #[serde(default)]
+    finish_timeout_ms: Option<u64>,
+    #[serde(default)]
+    maximum_slots: Option<u32>,
+    #[serde(default)]
+    maximum_vcpus: Option<u32>,
+    #[serde(default)]
+    maximum_resident_bytes: Option<u64>,
+    #[serde(default)]
+    maximum_disk_bytes: Option<u64>,
+    #[serde(default)]
+    maximum_execution_quanta: Option<u64>,
+    #[serde(default)]
+    maximum_checkpoint_bytes: Option<u64>,
+    #[serde(default)]
+    worker_count: Option<usize>,
+    #[serde(default)]
+    host_architecture: Option<String>,
+    #[serde(default)]
+    qemu_profile: Option<String>,
+    #[serde(default)]
+    operations: Option<PackagedExecutorOperationsDeployment>,
     hot_fork: Option<PackagedHotForkDeployment>,
     guest_selectable_boundary_diagnostics: Option<GuestSelectableBoundaryDiagnosticsDeployment>,
     #[serde(default)]
@@ -63,7 +113,7 @@ struct PackagedExecutorDeployment {
 }
 
 /// Required fixed bounds for coordinator and executor service work.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PackagedExecutorOperationsDeployment {
     listener_workers: usize,
@@ -104,10 +154,34 @@ struct GuestSelectableBoundaryDiagnosticsDeployment {
     maximum_events: usize,
 }
 
-/// Guarded host capability loaded for one campaign run.
-pub(crate) struct GuardedCampaignRunDeployment {
-    pub(crate) host: crucible_daemon::LinuxQemuAttemptHostConfig,
+enum ValidatedHostSpec {
+    Guarded(crucible_daemon::LinuxQemuAttemptHostConfig),
+    Unprivileged {
+        run_root: Option<PathBuf>,
+        attempt_namespace: String,
+        finish_timeout: Duration,
+    },
+}
+
+struct ValidatedPackagedExecutorDeployment {
+    host_spec: ValidatedHostSpec,
+    capacity: crucible_daemon::ExecutorCapacity,
+    maximum_checkpoint_bytes: u64,
+    worker_count: usize,
+    host_architecture: String,
+    qemu_profile: String,
+    operations: PackagedExecutorOperations,
+    hot_fork: Option<PackagedHotForkDeployment>,
+    guest_selectable_boundary_diagnostics:
+        Option<crucible_daemon::GuestSelectableBoundaryDiagnosticConfig>,
+    verify_determinism_findings: bool,
+}
+
+/// Host containment, resource ceilings, and run-state policy for one CLI QEMU workflow.
+pub(crate) struct CliAttemptDeployment {
+    pub(crate) host: crucible_daemon::QemuAttemptHostConfig,
     pub(crate) resources: crucible_campaign::AttemptResourceLimits,
+    pub(crate) run_state_root: PathBuf,
     pub(crate) verify_determinism_findings: bool,
 }
 
@@ -160,64 +234,214 @@ impl PreparedCliPackagedExecutor {
     }
 }
 
-/// Resolves the operator-provisioned capability for local campaign execution.
+/// Resolves an explicitly requested campaign-deployment file path, if any.
 ///
-/// Explicit CLI configuration takes precedence over the environment. When
-/// neither is present, an installed system deployment is discovered at the
-/// documented default path. The strict loader authenticates the selected file
-/// before any host resource is acquired.
+/// Precedence is `--campaign-deployment <PATH>` over
+/// `CRUCIBLE_CAMPAIGN_DEPLOYMENT=<PATH>`. When neither is set, returns
+/// `Ok(None)` so normal execution stays strictly unprivileged without reading
+/// ambient files under `/etc`.
 ///
 /// # Errors
 ///
-/// Returns [`CliError`] when no deployment capability is configured or the
-/// environment value is empty.
+/// Returns [`CliError`] when an explicit flag path or environment value is
+/// empty.
 // crucible-lint: allow host-nondeterminism-state -- deployment discovery selects operational host authority and never enters modeled campaign identity.
-pub(crate) fn resolve_guarded_campaign_deployment_path(
+pub(crate) fn resolve_optional_campaign_deployment_path(
     explicit: Option<&Path>,
-) -> Result<PathBuf, CliError> {
+) -> Result<Option<PathBuf>, CliError> {
     let environment = std::env::var_os(CAMPAIGN_DEPLOYMENT_ENV);
-    resolve_campaign_deployment_path(explicit, environment.as_deref(), |path| path.is_file())
+    resolve_campaign_deployment_path(explicit, environment.as_deref())
 }
 
 fn resolve_campaign_deployment_path(
     explicit: Option<&Path>,
-    environment: Option<&std::ffi::OsStr>,
-    default_exists: impl FnOnce(&Path) -> bool,
-) -> Result<PathBuf, CliError> {
+    environment: Option<&OsStr>,
+) -> Result<Option<PathBuf>, CliError> {
     if let Some(path) = explicit {
-        return Ok(path.to_path_buf());
+        if path.as_os_str().is_empty() {
+            return Err(serve_error(
+                "--campaign-deployment is empty; pass an authorized packaged-executor deployment file",
+            ));
+        }
+        return Ok(Some(path.to_path_buf()));
     }
     if let Some(value) = environment {
         if value.is_empty() {
             return Err(serve_error(format!(
-                "{CAMPAIGN_DEPLOYMENT_ENV} is empty; set it to an owner-only packaged-executor deployment file",
+                "{CAMPAIGN_DEPLOYMENT_ENV} is empty; set it to an authorized packaged-executor deployment file",
             )));
         }
-        return Ok(PathBuf::from(value));
+        return Ok(Some(PathBuf::from(value)));
     }
 
-    let default = Path::new(DEFAULT_CAMPAIGN_DEPLOYMENT_PATH);
-    if default_exists(default) {
-        return Ok(default.to_path_buf());
+    Ok(None)
+}
+
+/// Resolves a disk-backed attempt root for strictly non-root QEMU execution.
+///
+/// Precedence:
+/// 1. `CRUCIBLE_LOCAL_ATTEMPT_ROOT` when set (fails closed if empty or RAM-backed).
+/// 2. `<artifact_dir>/attempts` when `artifact_dir` resides on disk.
+/// 3. `$XDG_CACHE_HOME/crucible/attempts` or `$HOME/.cache/crucible/attempts`
+///    when disk-backed.
+/// 4. `/var/tmp/crucible-attempts-<euid>` when disk-backed.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when `CRUCIBLE_LOCAL_ATTEMPT_ROOT` is empty or
+/// RAM-backed, when the current working directory cannot be determined for a
+/// relative path, or when no disk-backed fallback location exists.
+// crucible-lint: allow host-nondeterminism-state -- attempt-root placement selects host scratch storage and never enters modeled campaign identity.
+pub(crate) fn resolve_unprivileged_attempt_root(artifact_dir: &Path) -> Result<PathBuf, CliError> {
+    resolve_unprivileged_attempt_root_in(artifact_dir, "attempts")
+}
+
+// crucible-lint: allow host-nondeterminism-state -- attempt-root placement selects host scratch storage and never enters modeled campaign identity.
+fn resolve_unprivileged_attempt_root_in(
+    base_dir: &Path,
+    subdir: &str,
+) -> Result<PathBuf, CliError> {
+    let explicit_env = std::env::var_os(LOCAL_ATTEMPT_ROOT_ENV);
+    let xdg_cache = std::env::var_os(XDG_CACHE_HOME_ENV);
+    let home = std::env::var_os(HOME_ENV);
+    let euid = rustix::process::geteuid().as_raw();
+    resolve_unprivileged_attempt_root_with_probe(
+        base_dir,
+        subdir,
+        explicit_env.as_deref(),
+        xdg_cache.as_deref(),
+        home.as_deref(),
+        euid,
+        is_ram_backed_path,
+    )
+}
+
+fn resolve_unprivileged_attempt_root_with_probe(
+    base_dir: &Path,
+    subdir: &str,
+    explicit_env: Option<&OsStr>,
+    xdg_cache: Option<&OsStr>,
+    home: Option<&OsStr>,
+    euid: u32,
+    mut is_ram_backed: impl FnMut(&Path) -> Result<bool, CliError>,
+) -> Result<PathBuf, CliError> {
+    if let Some(value) = explicit_env {
+        if value.is_empty() {
+            return Err(serve_error(format!(
+                "{LOCAL_ATTEMPT_ROOT_ENV} is empty; set it to a disk-backed directory",
+            )));
+        }
+        let explicit_path = absolutize_lexical(Path::new(value))?;
+        if is_ram_backed(&explicit_path)? {
+            return Err(serve_error(format!(
+                "{LOCAL_ATTEMPT_ROOT_ENV} `{}` resides on tmpfs or ramfs; VM overlays require a disk-backed filesystem",
+                explicit_path.display(),
+            )));
+        }
+        return Ok(explicit_path);
     }
+
+    let base_candidate = absolutize_lexical(base_dir)?.join(subdir);
+    if matches!(is_ram_backed(&base_candidate), Ok(false)) {
+        return Ok(base_candidate);
+    }
+
+    let cache_candidate = match xdg_cache.filter(|value| !value.is_empty()) {
+        Some(xdg) => Some(absolutize_lexical(Path::new(xdg))?.join("crucible/attempts")),
+        None => home
+            .filter(|value| !value.is_empty())
+            .map(|dir| {
+                absolutize_lexical(Path::new(dir)).map(|abs| abs.join(".cache/crucible/attempts"))
+            })
+            .transpose()?,
+    };
+    if let Some(candidate) = cache_candidate
+        && matches!(is_ram_backed(&candidate), Ok(false))
+    {
+        return Ok(candidate);
+    }
+
+    let var_tmp_candidate = PathBuf::from(format!("/var/tmp/crucible-attempts-{euid}"));
+    if matches!(is_ram_backed(&var_tmp_candidate), Ok(false)) {
+        return Ok(var_tmp_candidate);
+    }
+
     Err(serve_error(format!(
-        "local QEMU execution requires guarded campaign host authority; pass --campaign-deployment PATH, set {CAMPAIGN_DEPLOYMENT_ENV}, or provision {DEFAULT_CAMPAIGN_DEPLOYMENT_PATH}",
+        "no disk-backed attempt root is available (checked `{}`, user cache, and `{}`); set {LOCAL_ATTEMPT_ROOT_ENV} to a disk-backed directory",
+        base_candidate.display(),
+        var_tmp_candidate.display(),
     )))
 }
 
-/// Loads the exact process and storage ceilings for a guarded campaign run.
+/// Returns the default `<base_dir>/run-state` path as an absolute path.
 ///
-/// The deployment uses the same strict schema, ownership, cgroup, and project
-/// quota policy as the packaged executor. The returned host config still opens
-/// and authenticates both kernel resource namespaces before guest launch.
+/// # Errors
+///
+/// Returns [`CliError`] when `base_dir` is relative and the current working
+/// directory cannot be read.
+pub(crate) fn default_run_state_root(base_dir: &Path) -> Result<PathBuf, CliError> {
+    Ok(absolutize_lexical(base_dir)?.join("run-state"))
+}
+
+/// Resolves the host containment, resource ceilings, and default run-state
+/// directory for a CLI QEMU command.
+///
+/// When `--campaign-deployment` or `CRUCIBLE_CAMPAIGN_DEPLOYMENT` is set, the
+/// referenced deployment file is loaded and strictly validated. Otherwise,
+/// returns a strictly non-root unprivileged host configuration with a
+/// disk-backed attempt root.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when an explicit deployment is empty, missing,
+/// unreadable, mutable, malformed, or incompatible with this host, or when no
+/// disk-backed unprivileged attempt root can be resolved.
+// crucible-lint: allow host-nondeterminism-state -- host capability resolution governs local process containment and never enters modeled campaign identity.
+pub(crate) fn resolve_cli_attempt_deployment(
+    explicit: Option<&Path>,
+    artifact_dir: &Path,
+) -> Result<CliAttemptDeployment, CliError> {
+    if let Some(path) = resolve_optional_campaign_deployment_path(explicit)? {
+        return load_cli_attempt_deployment(&path, artifact_dir);
+    }
+
+    let attempt_root = resolve_unprivileged_attempt_root(artifact_dir)?;
+    let run_state_root = default_run_state_root(artifact_dir)?;
+    let namespace = default_unprivileged_attempt_namespace();
+    let host = crucible_daemon::UnprivilegedAttemptHostConfig::new(
+        attempt_root,
+        namespace,
+        crucible_daemon::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+    )
+    .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
+    .map_err(|error| serve_error(format!("unprivileged attempt host policy error: {error}")))?;
+    let resources = crucible_campaign::AttemptResourceLimits::new(
+        default_unprivileged_vcpus(),
+        DEFAULT_UNPRIVILEGED_RESIDENT_BYTES,
+        DEFAULT_UNPRIVILEGED_DISK_BYTES,
+        DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA,
+    )
+    .map_err(|error| serve_error(format!("unprivileged resource limits error: {error}")))?;
+
+    Ok(CliAttemptDeployment {
+        host,
+        resources,
+        run_state_root,
+        verify_determinism_findings: false,
+    })
+}
+
+/// Loads and validates one explicit deployment file for a CLI QEMU workflow.
 ///
 /// # Errors
 ///
 /// Returns [`CliError`] when the deployment file or its resource policy is
-/// malformed, mutable by another user, or outside the supported bounds.
-pub(crate) fn load_campaign_run_deployment(
+/// malformed, mutable by another user, incompatible with the host architecture
+/// or QEMU profile, or outside the supported bounds.
+pub(crate) fn load_cli_attempt_deployment(
     path: &Path,
-) -> Result<GuardedCampaignRunDeployment, CliError> {
+    artifact_dir: &Path,
+) -> Result<CliAttemptDeployment, CliError> {
     let deployment = load_validated_deployment(path)?;
     if deployment.host_architecture != std::env::consts::ARCH {
         return Err(serve_error(format!(
@@ -232,22 +456,21 @@ pub(crate) fn load_campaign_run_deployment(
             deployment.qemu_profile,
         )));
     }
-    // Worker and checkpoint fields remain part of the shared, strictly
-    // validated schema, although this ephemeral path owns one synchronous slot
-    // and does not publish checkpoints.
-    let host = deployment_host(&deployment)?;
-    let capacity = deployment_capacity(&deployment)?;
+
+    let host = materialize_host_config(&deployment.host_spec, artifact_dir, "attempts")?;
     let resources = crucible_campaign::AttemptResourceLimits::new(
-        capacity.maximum_vcpus(),
-        capacity.maximum_resident_bytes(),
-        capacity.maximum_disk_bytes(),
-        capacity.maximum_execution_quanta(),
+        deployment.capacity.maximum_vcpus(),
+        deployment.capacity.maximum_resident_bytes(),
+        deployment.capacity.maximum_disk_bytes(),
+        deployment.capacity.maximum_execution_quanta(),
     )
     .map_err(|error| serve_error(format!("campaign executor resource limits error: {error}")))?;
+    let run_state_root = default_run_state_root(artifact_dir)?;
 
-    Ok(GuardedCampaignRunDeployment {
+    Ok(CliAttemptDeployment {
         host,
         resources,
+        run_state_root,
         verify_determinism_findings: deployment.verify_determinism_findings,
     })
 }
@@ -260,10 +483,123 @@ pub(super) fn prepare_cli_packaged_executor(
     deployment_path: &Path,
     lifecycle: &crucible_daemon::ProductionVmLifecycleConfig,
 ) -> Result<PreparedCliPackagedExecutor, CliError> {
+    let state = args
+        .campaign_state
+        .as_ref()
+        .ok_or_else(|| serve_error("campaign packaged executor has no state directory"))?;
     let deployment = load_validated_deployment(deployment_path)?;
-    let operations = deployment_operations(&deployment)?;
-    let host = deployment_host(&deployment)?;
-    let capacity = deployment_capacity(&deployment)?;
+    let host = materialize_host_config(&deployment.host_spec, state, "executor-attempts")?;
+    let hot_fork = deployment_hot_fork_policy(deployment.hot_fork.as_ref(), lifecycle)?;
+    prepare_cli_packaged_executor_from_spec(
+        prepared,
+        state,
+        campaigns,
+        executor_socket,
+        lifecycle,
+        PackagedExecutorSpec {
+            host,
+            capacity: deployment.capacity,
+            maximum_checkpoint_bytes: deployment.maximum_checkpoint_bytes,
+            worker_count: deployment.worker_count,
+            host_architecture: deployment.host_architecture,
+            qemu_profile: deployment.qemu_profile,
+            operations: deployment.operations,
+            hot_fork,
+            guest_selectable_diagnostics: deployment.guest_selectable_boundary_diagnostics,
+            verify_determinism_findings: deployment.verify_determinism_findings,
+        },
+    )
+}
+
+/// Prepares an unprivileged packaged QEMU executor with zero deployment TOML.
+///
+/// Uses a disk-backed attempt root under `<campaign_state>/executor-attempts`
+/// (with the standard disk-backed fallback when `<campaign_state>` resides on
+/// tmpfs), `<campaign_state>/run-state` as the default run-state root, and
+/// bounded default worker, slot, checkpoint, and coordinator limits.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when the campaign state directory is missing, no
+/// disk-backed attempt root can be resolved, or executor startup fails.
+// crucible-lint: allow host-nondeterminism-state -- unprivileged executor startup selects local host scratch paths and worker bounds, never modeled campaign identity.
+pub(super) fn prepare_cli_packaged_executor_unprivileged(
+    prepared: &crucible_daemon::PreparedCampaignLocalService,
+    args: &ServeArgs,
+    campaigns: std::collections::BTreeSet<crucible_campaign::CampaignName>,
+    executor_socket: &Path,
+    lifecycle: &crucible_daemon::ProductionVmLifecycleConfig,
+) -> Result<PreparedCliPackagedExecutor, CliError> {
+    let state = args
+        .campaign_state
+        .as_ref()
+        .ok_or_else(|| serve_error("campaign packaged executor has no state directory"))?;
+    let attempt_root = resolve_unprivileged_attempt_root_in(state, "executor-attempts")?;
+    let host = crucible_daemon::UnprivilegedAttemptHostConfig::new(
+        attempt_root,
+        default_unprivileged_attempt_namespace(),
+        crucible_daemon::DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+    )
+    .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
+    .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
+    let worker_count = default_unprivileged_worker_count();
+    let maximum_slots = DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS
+        .max(u32::try_from(worker_count).unwrap_or(DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS));
+    let capacity = crucible_daemon::ExecutorCapacity::new(
+        maximum_slots,
+        default_unprivileged_vcpus(),
+        DEFAULT_UNPRIVILEGED_RESIDENT_BYTES,
+        DEFAULT_UNPRIVILEGED_DISK_BYTES,
+        DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA,
+    )
+    .map_err(|error| serve_error(format!("campaign executor capacity error: {error}")))?;
+    let operations = deployment_operations_from(
+        &default_unprivileged_operations(maximum_slots),
+        maximum_slots,
+    )?;
+
+    prepare_cli_packaged_executor_from_spec(
+        prepared,
+        state,
+        campaigns,
+        executor_socket,
+        lifecycle,
+        PackagedExecutorSpec {
+            host,
+            capacity,
+            maximum_checkpoint_bytes: DEFAULT_UNPRIVILEGED_CHECKPOINT_BYTES,
+            worker_count,
+            host_architecture: std::env::consts::ARCH.to_owned(),
+            qemu_profile: GUARDED_RUN_QEMU_PROFILE.to_owned(),
+            operations,
+            hot_fork: None,
+            guest_selectable_diagnostics: None,
+            verify_determinism_findings: false,
+        },
+    )
+}
+
+struct PackagedExecutorSpec {
+    host: crucible_daemon::QemuAttemptHostConfig,
+    capacity: crucible_daemon::ExecutorCapacity,
+    maximum_checkpoint_bytes: u64,
+    worker_count: usize,
+    host_architecture: String,
+    qemu_profile: String,
+    operations: PackagedExecutorOperations,
+    hot_fork: Option<crucible_daemon::PackagedQemuHotForkConfig>,
+    guest_selectable_diagnostics: Option<crucible_daemon::GuestSelectableBoundaryDiagnosticConfig>,
+    verify_determinism_findings: bool,
+}
+
+fn prepare_cli_packaged_executor_from_spec(
+    prepared: &crucible_daemon::PreparedCampaignLocalService,
+    state: &Path,
+    campaigns: std::collections::BTreeSet<crucible_campaign::CampaignName>,
+    executor_socket: &Path,
+    lifecycle: &crucible_daemon::ProductionVmLifecycleConfig,
+    spec: PackagedExecutorSpec,
+) -> Result<PreparedCliPackagedExecutor, CliError> {
     let user_id = rustix::process::geteuid().as_raw();
     let group_id = rustix::process::getegid().as_raw();
     let endpoint = crucible_daemon::ExecutorLoopbackEndpointConfig::new(
@@ -273,15 +609,8 @@ pub(super) fn prepare_cli_packaged_executor(
         0o600,
     )
     .map_err(|error| serve_error(format!("campaign executor endpoint error: {error}")))?;
-    let state = args
-        .campaign_state
-        .as_ref()
-        .ok_or_else(|| serve_error("campaign packaged executor has no state directory"))?;
     let store_namespace = packaged_store_namespace(state);
     let daemon_epoch = fresh_daemon_epoch()?;
-    let hot_fork = deployment_hot_fork_policy(&deployment, lifecycle)?;
-    let guest_selectable_diagnostics =
-        deployment_guest_selectable_boundary_diagnostics(&deployment)?;
     // Packaged campaigns bound attempts by explicit stop conditions, policy
     // virtual timeouts, and quantum budgets; keep the lifecycle safety ceiling
     // above multi-second workloads (e.g., 240-request Envoy failover flights)
@@ -301,26 +630,26 @@ pub(super) fn prepare_cli_packaged_executor(
     let mut config = crucible_daemon::PackagedQemuExecutorConfig::new(
         campaigns,
         endpoint,
-        operations.server,
+        spec.operations.server,
         state.join("executor-ledger"),
-        deployment.maximum_checkpoint_bytes,
+        spec.maximum_checkpoint_bytes,
         daemon_epoch,
-        capacity,
-        deployment.worker_count,
-        deployment.host_architecture,
-        deployment.qemu_profile,
+        spec.capacity,
+        spec.worker_count,
+        spec.host_architecture,
+        spec.qemu_profile,
         store_namespace,
         lifecycle,
-        host,
+        spec.host,
     )
     .map_err(|error| serve_error(format!("campaign executor configuration error: {error}")))?;
-    if let Some(hot_fork) = hot_fork {
+    if let Some(hot_fork) = spec.hot_fork {
         config = config.with_hot_fork_sources(hot_fork);
     }
-    if let Some(diagnostics) = guest_selectable_diagnostics {
+    if let Some(diagnostics) = spec.guest_selectable_diagnostics {
         config = config.with_guest_selectable_boundary_diagnostics(diagnostics);
     }
-    if deployment.verify_determinism_findings {
+    if spec.verify_determinism_findings {
         config = config.with_determinism_finding_verification();
     }
     let executor = prepared
@@ -335,14 +664,84 @@ pub(super) fn prepare_cli_packaged_executor(
         .map_err(|error| serve_error(format!("campaign executor startup error: {error}")))?;
     Ok(PreparedCliPackagedExecutor {
         executor,
-        operations,
+        operations: spec.operations,
     })
 }
 
-fn deployment_operations(
-    deployment: &PackagedExecutorDeployment,
+fn default_unprivileged_vcpus() -> u32 {
+    let available = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(DEFAULT_UNPRIVILEGED_MIN_VCPUS as usize);
+    u32::try_from(available)
+        .unwrap_or(DEFAULT_UNPRIVILEGED_MAX_VCPUS)
+        .clamp(
+            DEFAULT_UNPRIVILEGED_MIN_VCPUS,
+            DEFAULT_UNPRIVILEGED_MAX_VCPUS,
+        )
+}
+
+fn default_unprivileged_worker_count() -> usize {
+    std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(2)
+        .clamp(1, DEFAULT_UNPRIVILEGED_MAX_WORKERS)
+}
+
+fn default_unprivileged_attempt_namespace() -> String {
+    format!("crucible-{}", std::process::id())
+}
+
+fn default_unprivileged_operations(maximum_slots: u32) -> PackagedExecutorOperationsDeployment {
+    PackagedExecutorOperationsDeployment {
+        listener_workers: 4,
+        pending_connections: 16,
+        requests_per_connection: 4096,
+        accept_poll_interval_ms: 10,
+        exchange_read_timeout_ms: 30_000,
+        exchange_write_timeout_ms: 30_000,
+        runtime_poll_interval_ms: 100,
+        planner_scan_limit: crucible_daemon::DEFAULT_CANONICAL_PLANNER_SCAN_LIMIT,
+        planner_input_bytes: crucible_daemon::DEFAULT_CANONICAL_PLANNER_INPUT_BYTES,
+        planner_fuel: 1025,
+        executor_scan_limit: crucible_daemon::DEFAULT_CANONICAL_EXECUTOR_SCAN_LIMIT,
+        worker_slots_per_campaign: maximum_slots
+            .clamp(1, crucible_campaign::MAX_CAMPAIGN_SUPERVISOR_WORKER_SLOTS),
+    }
+}
+
+fn materialize_host_config(
+    spec: &ValidatedHostSpec,
+    fallback_base_dir: &Path,
+    fallback_subdir: &str,
+) -> Result<crucible_daemon::QemuAttemptHostConfig, CliError> {
+    match spec {
+        ValidatedHostSpec::Guarded(config) => Ok(crucible_daemon::QemuAttemptHostConfig::Guarded(
+            config.clone(),
+        )),
+        ValidatedHostSpec::Unprivileged {
+            run_root,
+            attempt_namespace,
+            finish_timeout,
+        } => {
+            let resolved_root = match run_root {
+                Some(path) => path.clone(),
+                None => resolve_unprivileged_attempt_root_in(fallback_base_dir, fallback_subdir)?,
+            };
+            crucible_daemon::UnprivilegedAttemptHostConfig::new(
+                resolved_root,
+                attempt_namespace.clone(),
+                *finish_timeout,
+            )
+            .map(crucible_daemon::QemuAttemptHostConfig::Unprivileged)
+            .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))
+        }
+    }
+}
+
+fn deployment_operations_from(
+    operations: &PackagedExecutorOperationsDeployment,
+    maximum_slots: u32,
 ) -> Result<PackagedExecutorOperations, CliError> {
-    let operations = &deployment.operations;
     let exchange_timeouts = crucible_daemon::LoopbackExecutorTimeouts::new(
         deployment_timeout(
             "executor exchange read",
@@ -383,7 +782,7 @@ fn deployment_operations(
         || operations.worker_slots_per_campaign == 0
         || operations.worker_slots_per_campaign
             > crucible_campaign::MAX_CAMPAIGN_SUPERVISOR_WORKER_SLOTS
-        || operations.worker_slots_per_campaign > deployment.maximum_slots
+        || operations.worker_slots_per_campaign > maximum_slots
     {
         return Err(serve_error(
             "campaign packaged-executor coordinator policy exceeds fixed protocol bounds",
@@ -403,11 +802,9 @@ fn deployment_operations(
 }
 
 fn deployment_guest_selectable_boundary_diagnostics(
-    deployment: &PackagedExecutorDeployment,
+    diagnostics: Option<&GuestSelectableBoundaryDiagnosticsDeployment>,
 ) -> Result<Option<crucible_daemon::GuestSelectableBoundaryDiagnosticConfig>, CliError> {
-    deployment
-        .guest_selectable_boundary_diagnostics
-        .as_ref()
+    diagnostics
         .map(|diagnostics| {
             crucible_daemon::GuestSelectableBoundaryDiagnosticConfig::new(
                 diagnostics.maximum_events,
@@ -422,10 +819,10 @@ fn deployment_guest_selectable_boundary_diagnostics(
 }
 
 fn deployment_hot_fork_policy(
-    deployment: &PackagedExecutorDeployment,
+    policy: Option<&PackagedHotForkDeployment>,
     lifecycle: &crucible_daemon::ProductionVmLifecycleConfig,
 ) -> Result<Option<crucible_daemon::PackagedQemuHotForkConfig>, CliError> {
-    let Some(policy) = deployment.hot_fork.as_ref() else {
+    let Some(policy) = policy else {
         return Ok(None);
     };
     let maximum_resources = crucible_daemon::HotCheckpointResourceProfile::new(
@@ -473,8 +870,17 @@ fn deployment_timeout(role: &str, milliseconds: u64) -> Result<Duration, CliErro
     Ok(timeout)
 }
 
-fn load_validated_deployment(path: &Path) -> Result<PackagedExecutorDeployment, CliError> {
-    let deployment = load_deployment(path)?;
+fn require_guarded_field<T>(value: Option<T>, field: &str) -> Result<T, CliError> {
+    value.ok_or_else(|| {
+        serve_error(format!(
+            "guarded campaign packaged-executor deployment is missing required field `{field}`"
+        ))
+    })
+}
+
+fn validate_deployment(
+    deployment: PackagedExecutorDeployment,
+) -> Result<ValidatedPackagedExecutorDeployment, CliError> {
     if deployment.schema != PACKAGED_EXECUTOR_SCHEMA
         || deployment.version != PACKAGED_EXECUTOR_VERSION
     {
@@ -482,70 +888,292 @@ fn load_validated_deployment(path: &Path) -> Result<PackagedExecutorDeployment, 
             "campaign packaged-executor deployment has an unsupported schema or version",
         ));
     }
-    if deployment.project_id_count < deployment.maximum_slots {
+
+    let isolation = match (deployment.isolation, deployment.cgroup_root.is_some()) {
+        (Some(DeploymentIsolation::Guarded), _) | (None, true) => DeploymentIsolation::Guarded,
+        (Some(DeploymentIsolation::Unprivileged), _) => DeploymentIsolation::Unprivileged,
+        (None, false) => {
+            return Err(serve_error(
+                "campaign packaged-executor deployment must set `isolation` or provide guarded `cgroup_root`",
+            ));
+        }
+    };
+
+    match isolation {
+        DeploymentIsolation::Guarded => validate_guarded_deployment(deployment),
+        DeploymentIsolation::Unprivileged => validate_unprivileged_deployment(deployment),
+    }
+}
+
+fn validate_guarded_deployment(
+    deployment: PackagedExecutorDeployment,
+) -> Result<ValidatedPackagedExecutorDeployment, CliError> {
+    let cgroup_root = require_guarded_field(deployment.cgroup_root, "cgroup_root")?;
+    let run_root = require_guarded_field(deployment.run_root, "run_root")?;
+    let attempt_namespace =
+        require_guarded_field(deployment.attempt_namespace, "attempt_namespace")?;
+    let first_project_id = require_guarded_field(deployment.first_project_id, "first_project_id")?;
+    let project_id_count = require_guarded_field(deployment.project_id_count, "project_id_count")?;
+    let child_user_id = require_guarded_field(deployment.child_user_id, "child_user_id")?;
+    let child_group_id = require_guarded_field(deployment.child_group_id, "child_group_id")?;
+    let maximum_tasks = require_guarded_field(deployment.maximum_tasks, "maximum_tasks")?;
+    let maximum_inodes = require_guarded_field(deployment.maximum_inodes, "maximum_inodes")?;
+    let finish_timeout_ms =
+        require_guarded_field(deployment.finish_timeout_ms, "finish_timeout_ms")?;
+    let maximum_slots = require_guarded_field(deployment.maximum_slots, "maximum_slots")?;
+    let maximum_vcpus = require_guarded_field(deployment.maximum_vcpus, "maximum_vcpus")?;
+    let maximum_resident_bytes =
+        require_guarded_field(deployment.maximum_resident_bytes, "maximum_resident_bytes")?;
+    let maximum_disk_bytes =
+        require_guarded_field(deployment.maximum_disk_bytes, "maximum_disk_bytes")?;
+    let maximum_execution_quanta = require_guarded_field(
+        deployment.maximum_execution_quanta,
+        "maximum_execution_quanta",
+    )?;
+    let maximum_checkpoint_bytes = require_guarded_field(
+        deployment.maximum_checkpoint_bytes,
+        "maximum_checkpoint_bytes",
+    )?;
+    let worker_count = require_guarded_field(deployment.worker_count, "worker_count")?;
+    let host_architecture =
+        require_guarded_field(deployment.host_architecture, "host_architecture")?;
+    let qemu_profile = require_guarded_field(deployment.qemu_profile, "qemu_profile")?;
+    let operations_raw = require_guarded_field(deployment.operations, "operations")?;
+
+    if project_id_count < maximum_slots {
         return Err(serve_error(
             "campaign packaged-executor project-ID count is below its slot ceiling",
         ));
     }
-    if deployment.maximum_checkpoint_bytes > deployment.maximum_disk_bytes {
+    let finish_timeout = validate_finish_timeout(finish_timeout_ms)?;
+    let host = crucible_daemon::LinuxQemuAttemptHostConfig::new(
+        cgroup_root,
+        run_root,
+        attempt_namespace,
+        first_project_id,
+        project_id_count,
+        child_user_id,
+        child_group_id,
+        maximum_tasks,
+        maximum_inodes,
+        finish_timeout,
+    )
+    .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
+
+    validate_common_deployment_bounds(CommonDeploymentBounds {
+        host_spec: ValidatedHostSpec::Guarded(host),
+        maximum_slots,
+        maximum_vcpus,
+        maximum_resident_bytes,
+        maximum_disk_bytes,
+        maximum_execution_quanta,
+        maximum_checkpoint_bytes,
+        worker_count,
+        host_architecture,
+        qemu_profile,
+        operations_raw: &operations_raw,
+        hot_fork: deployment.hot_fork,
+        guest_selectable_boundary_diagnostics: deployment
+            .guest_selectable_boundary_diagnostics
+            .as_ref(),
+        verify_determinism_findings: deployment.verify_determinism_findings,
+    })
+}
+
+fn validate_unprivileged_deployment(
+    deployment: PackagedExecutorDeployment,
+) -> Result<ValidatedPackagedExecutorDeployment, CliError> {
+    for (present, field) in [
+        (deployment.cgroup_root.is_some(), "cgroup_root"),
+        (deployment.first_project_id.is_some(), "first_project_id"),
+        (deployment.project_id_count.is_some(), "project_id_count"),
+        (deployment.child_user_id.is_some(), "child_user_id"),
+        (deployment.child_group_id.is_some(), "child_group_id"),
+        (deployment.maximum_tasks.is_some(), "maximum_tasks"),
+        (deployment.maximum_inodes.is_some(), "maximum_inodes"),
+    ] {
+        if present {
+            return Err(serve_error(format!(
+                "unprivileged campaign packaged-executor deployment cannot set guarded-only field `{field}`"
+            )));
+        }
+    }
+
+    let attempt_namespace = deployment
+        .attempt_namespace
+        .unwrap_or_else(default_unprivileged_attempt_namespace);
+    let finish_timeout_ms = deployment
+        .finish_timeout_ms
+        .unwrap_or(DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT_MS);
+    let finish_timeout = validate_finish_timeout(finish_timeout_ms)?;
+
+    if let Some(run_root) = deployment.run_root.as_ref() {
+        crucible_daemon::UnprivilegedAttemptHostConfig::new(
+            run_root.clone(),
+            attempt_namespace.clone(),
+            finish_timeout,
+        )
+        .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
+    } else {
+        // Validate namespace and finish_timeout eagerly against the same contract.
+        crucible_daemon::UnprivilegedAttemptHostConfig::new(
+            PathBuf::from("/var/tmp/crucible-validation"),
+            attempt_namespace.clone(),
+            finish_timeout,
+        )
+        .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))?;
+    }
+
+    let default_workers = default_unprivileged_worker_count();
+    let maximum_slots = deployment.maximum_slots.unwrap_or_else(|| {
+        let workers_u32 = deployment
+            .worker_count
+            .and_then(|count| u32::try_from(count).ok())
+            .unwrap_or(DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS);
+        DEFAULT_UNPRIVILEGED_EXECUTOR_SLOTS.max(workers_u32)
+    });
+    let worker_count = deployment.worker_count.unwrap_or_else(|| {
+        default_workers.min(usize::try_from(maximum_slots).unwrap_or(usize::MAX).max(1))
+    });
+    let maximum_vcpus = deployment
+        .maximum_vcpus
+        .unwrap_or_else(default_unprivileged_vcpus);
+    let maximum_resident_bytes = deployment
+        .maximum_resident_bytes
+        .unwrap_or(DEFAULT_UNPRIVILEGED_RESIDENT_BYTES);
+    let maximum_disk_bytes = deployment
+        .maximum_disk_bytes
+        .unwrap_or(DEFAULT_UNPRIVILEGED_DISK_BYTES);
+    let maximum_execution_quanta = deployment
+        .maximum_execution_quanta
+        .unwrap_or(DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA);
+    let maximum_checkpoint_bytes = deployment
+        .maximum_checkpoint_bytes
+        .unwrap_or_else(|| maximum_disk_bytes.min(DEFAULT_UNPRIVILEGED_CHECKPOINT_BYTES));
+    let host_architecture = deployment
+        .host_architecture
+        .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
+    let qemu_profile = deployment
+        .qemu_profile
+        .unwrap_or_else(|| GUARDED_RUN_QEMU_PROFILE.to_owned());
+    let operations_raw = deployment
+        .operations
+        .unwrap_or_else(|| default_unprivileged_operations(maximum_slots));
+
+    validate_common_deployment_bounds(CommonDeploymentBounds {
+        host_spec: ValidatedHostSpec::Unprivileged {
+            run_root: deployment.run_root,
+            attempt_namespace,
+            finish_timeout,
+        },
+        maximum_slots,
+        maximum_vcpus,
+        maximum_resident_bytes,
+        maximum_disk_bytes,
+        maximum_execution_quanta,
+        maximum_checkpoint_bytes,
+        worker_count,
+        host_architecture,
+        qemu_profile,
+        operations_raw: &operations_raw,
+        hot_fork: deployment.hot_fork,
+        guest_selectable_boundary_diagnostics: deployment
+            .guest_selectable_boundary_diagnostics
+            .as_ref(),
+        verify_determinism_findings: deployment.verify_determinism_findings,
+    })
+}
+
+struct CommonDeploymentBounds<'a> {
+    host_spec: ValidatedHostSpec,
+    maximum_slots: u32,
+    maximum_vcpus: u32,
+    maximum_resident_bytes: u64,
+    maximum_disk_bytes: u64,
+    maximum_execution_quanta: u64,
+    maximum_checkpoint_bytes: u64,
+    worker_count: usize,
+    host_architecture: String,
+    qemu_profile: String,
+    operations_raw: &'a PackagedExecutorOperationsDeployment,
+    hot_fork: Option<PackagedHotForkDeployment>,
+    guest_selectable_boundary_diagnostics: Option<&'a GuestSelectableBoundaryDiagnosticsDeployment>,
+    verify_determinism_findings: bool,
+}
+
+fn validate_common_deployment_bounds(
+    bounds: CommonDeploymentBounds<'_>,
+) -> Result<ValidatedPackagedExecutorDeployment, CliError> {
+    let CommonDeploymentBounds {
+        host_spec,
+        maximum_slots,
+        maximum_vcpus,
+        maximum_resident_bytes,
+        maximum_disk_bytes,
+        maximum_execution_quanta,
+        maximum_checkpoint_bytes,
+        worker_count,
+        host_architecture,
+        qemu_profile,
+        operations_raw,
+        hot_fork,
+        guest_selectable_boundary_diagnostics,
+        verify_determinism_findings,
+    } = bounds;
+    if maximum_checkpoint_bytes > maximum_disk_bytes {
         return Err(serve_error(
             "campaign packaged-executor checkpoint ceiling exceeds writable-disk capacity",
         ));
     }
-    if deployment.maximum_checkpoint_bytes == 0 {
+    if maximum_checkpoint_bytes == 0 {
         return Err(serve_error(
             "campaign packaged-executor checkpoint byte ceiling is zero",
         ));
     }
-    if deployment.worker_count == 0
-        || deployment.worker_count > usize::try_from(deployment.maximum_slots).unwrap_or(usize::MAX)
-    {
+    if worker_count == 0 || worker_count > usize::try_from(maximum_slots).unwrap_or(usize::MAX) {
         return Err(serve_error(
             "campaign packaged-executor worker count is outside its slot ceiling",
         ));
     }
-    deployment_guest_selectable_boundary_diagnostics(&deployment)?;
-    deployment_operations(&deployment)?;
-    let finish_timeout = Duration::from_millis(deployment.finish_timeout_ms);
+    let capacity = crucible_daemon::ExecutorCapacity::new(
+        maximum_slots,
+        maximum_vcpus,
+        maximum_resident_bytes,
+        maximum_disk_bytes,
+        maximum_execution_quanta,
+    )
+    .map_err(|error| serve_error(format!("campaign executor capacity error: {error}")))?;
+    let guest_selectable_boundary_diagnostics =
+        deployment_guest_selectable_boundary_diagnostics(guest_selectable_boundary_diagnostics)?;
+    let operations = deployment_operations_from(operations_raw, maximum_slots)?;
+
+    Ok(ValidatedPackagedExecutorDeployment {
+        host_spec,
+        capacity,
+        maximum_checkpoint_bytes,
+        worker_count,
+        host_architecture,
+        qemu_profile,
+        operations,
+        hot_fork,
+        guest_selectable_boundary_diagnostics,
+        verify_determinism_findings,
+    })
+}
+
+fn validate_finish_timeout(milliseconds: u64) -> Result<Duration, CliError> {
+    let finish_timeout = Duration::from_millis(milliseconds);
     if finish_timeout.is_zero() || finish_timeout > Duration::from_secs(60 * 60) {
         return Err(serve_error(
             "campaign packaged-executor finish timeout is outside 1ms..=1h",
         ));
     }
-
-    Ok(deployment)
+    Ok(finish_timeout)
 }
 
-fn deployment_host(
-    deployment: &PackagedExecutorDeployment,
-) -> Result<crucible_daemon::LinuxQemuAttemptHostConfig, CliError> {
-    let finish_timeout = Duration::from_millis(deployment.finish_timeout_ms);
-    crucible_daemon::LinuxQemuAttemptHostConfig::new(
-        deployment.cgroup_root.clone(),
-        deployment.run_root.clone(),
-        deployment.attempt_namespace.clone(),
-        deployment.first_project_id,
-        deployment.project_id_count,
-        deployment.child_user_id,
-        deployment.child_group_id,
-        deployment.maximum_tasks,
-        deployment.maximum_inodes,
-        finish_timeout,
-    )
-    .map_err(|error| serve_error(format!("campaign executor host policy error: {error}")))
-}
-
-fn deployment_capacity(
-    deployment: &PackagedExecutorDeployment,
-) -> Result<crucible_daemon::ExecutorCapacity, CliError> {
-    crucible_daemon::ExecutorCapacity::new(
-        deployment.maximum_slots,
-        deployment.maximum_vcpus,
-        deployment.maximum_resident_bytes,
-        deployment.maximum_disk_bytes,
-        deployment.maximum_execution_quanta,
-    )
-    .map_err(|error| serve_error(format!("campaign executor capacity error: {error}")))
+fn load_validated_deployment(path: &Path) -> Result<ValidatedPackagedExecutorDeployment, CliError> {
+    let deployment = load_deployment(path)?;
+    validate_deployment(deployment)
 }
 
 /// Keeps nested startup causes visible without unbounded diagnostic traversal.
@@ -573,6 +1201,31 @@ fn packaged_store_namespace(state: &Path) -> crucible_campaign::CampaignHash {
     )
 }
 
+fn is_authorized_deployment_ownership_and_mode(
+    file_uid: u32,
+    file_gid: u32,
+    raw_mode: u32,
+    euid: u32,
+    egid: u32,
+) -> bool {
+    let mode = raw_mode & 0o7777;
+    let owner_only = file_uid == euid && file_gid == egid && mode == 0o600;
+    let root_immutable_to_others = file_uid == 0 && file_gid == 0 && (mode & 0o7022) == 0;
+    owner_only || root_immutable_to_others
+}
+
+fn is_authorized_deployment_metadata(metadata: &fs::Metadata, euid: u32, egid: u32) -> bool {
+    metadata.is_file()
+        && metadata.len() <= MAX_PACKAGED_EXECUTOR_CONFIG_BYTES as u64
+        && is_authorized_deployment_ownership_and_mode(
+            metadata.uid(),
+            metadata.gid(),
+            metadata.mode(),
+            euid,
+            egid,
+        )
+}
+
 fn load_deployment(path: &Path) -> Result<PackagedExecutorDeployment, CliError> {
     let before = fs::symlink_metadata(path).map_err(|error| {
         serve_error(format!(
@@ -582,14 +1235,9 @@ fn load_deployment(path: &Path) -> Result<PackagedExecutorDeployment, CliError> 
     })?;
     let user_id = rustix::process::geteuid().as_raw();
     let group_id = rustix::process::getegid().as_raw();
-    if !before.is_file()
-        || before.uid() != user_id
-        || before.gid() != group_id
-        || before.mode() & 0o777 != 0o600
-        || before.len() > MAX_PACKAGED_EXECUTOR_CONFIG_BYTES as u64
-    {
+    if !is_authorized_deployment_metadata(&before, user_id, group_id) {
         return Err(serve_error(
-            "campaign packaged-executor deployment is not an exact-owner mode-0600 bounded file",
+            "campaign packaged-executor deployment is not an exact-owner mode-0600 bounded file or read-only root-owned (0:0) file",
         ));
     }
     let mut file: File = rustix::fs::open(
@@ -612,11 +1260,7 @@ fn load_deployment(path: &Path) -> Result<PackagedExecutorDeployment, CliError> 
     })?;
     if after.dev() != before.dev()
         || after.ino() != before.ino()
-        || !after.is_file()
-        || after.uid() != user_id
-        || after.gid() != group_id
-        || after.mode() & 0o777 != 0o600
-        || after.len() > MAX_PACKAGED_EXECUTOR_CONFIG_BYTES as u64
+        || !is_authorized_deployment_metadata(&after, user_id, group_id)
     {
         return Err(serve_error(
             "campaign packaged-executor deployment changed while opening",
@@ -644,6 +1288,54 @@ fn load_deployment(path: &Path) -> Result<PackagedExecutorDeployment, CliError> 
             "campaign packaged-executor TOML is invalid: {error}"
         ))
     })
+}
+
+fn absolutize_lexical(path: &Path) -> Result<PathBuf, CliError> {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|error| serve_error(format!("read current working directory: {error}")))?
+            .join(path)
+    };
+    let mut normalized = PathBuf::new();
+    for component in joined.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    if normalized.as_os_str().is_empty() {
+        normalized.push("/");
+    }
+    Ok(normalized)
+}
+
+fn is_ram_backed_path(path: &Path) -> Result<bool, CliError> {
+    for ancestor in path.ancestors() {
+        match rustix::fs::statfs(ancestor) {
+            Ok(filesystem) => {
+                let magic = i64::from(filesystem.f_type);
+                return Ok(magic == TMPFS_MAGIC || magic == RAMFS_MAGIC);
+            }
+            Err(rustix::io::Errno::NOENT | rustix::io::Errno::NOTDIR) => continue,
+            Err(error) => {
+                return Err(serve_error(format!(
+                    "inspect filesystem for `{}`: {error}",
+                    ancestor.display()
+                )));
+            }
+        }
+    }
+    Err(serve_error(format!(
+        "no existing ancestor directory found for `{}`",
+        path.display()
+    )))
 }
 
 fn fresh_daemon_epoch() -> Result<crucible_campaign::DaemonEpoch, CliError> {
@@ -737,6 +1429,15 @@ qemu_profile = "deterministic-tcg-v1"
         )
     }
 
+    fn authored_unprivileged() -> String {
+        String::from(
+            r#"schema = "crucible.campaign-packaged-executor"
+version = 2
+isolation = "unprivileged"
+"#,
+        )
+    }
+
     fn authored_hot_fork() -> String {
         format!(
             "{}\n[hot_fork]\n\
@@ -817,32 +1518,287 @@ qemu_profile = "deterministic-tcg-v1"
         fs::write(&path, authored()).expect("write deployment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure deployment");
 
-        let deployment = load_deployment(&path).expect("load deployment");
-        assert_eq!(deployment.schema, PACKAGED_EXECUTOR_SCHEMA);
+        let deployment = load_validated_deployment(&path).expect("load validated deployment");
         assert_eq!(deployment.worker_count, 2);
         assert!(!deployment.verify_determinism_findings);
-        let operations = deployment_operations(&deployment).expect("deployment operations");
-        assert_eq!(operations.server.connection_workers(), 6);
+        assert_eq!(deployment.operations.server.connection_workers(), 6);
         assert_eq!(
-            operations.runtime.poll_interval(),
+            deployment.operations.runtime.poll_interval(),
             Duration::from_millis(250)
         );
-        assert_eq!(operations.worker_slots_per_campaign, Some(2));
-        let guarded = load_campaign_run_deployment(&path).expect("load guarded run deployment");
+        assert_eq!(deployment.operations.worker_slots_per_campaign, Some(2));
+        let guarded =
+            load_cli_attempt_deployment(&path, directory.path()).expect("load guarded deployment");
+        assert_eq!(
+            guarded.host.isolation_mode(),
+            crucible_daemon::AttemptIsolationMode::Guarded
+        );
         assert_eq!(guarded.resources.maximum_vcpus(), 4);
         assert_eq!(guarded.resources.maximum_disk_bytes(), 2_147_483_648);
         assert!(!guarded.verify_determinism_findings);
 
-        assert!(
-            toml::from_str::<PackagedExecutorDeployment>(&authored_without_operations()).is_err()
-        );
+        let missing_ops: PackagedExecutorDeployment =
+            toml::from_str(&authored_without_operations()).expect("parse without operations");
+        assert!(validate_deployment(missing_ops).is_err());
+
         fs::write(&path, authored().replace("version = 2", "version = 1"))
             .expect("write superseded deployment");
         assert!(load_validated_deployment(&path).is_err());
 
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
-            .expect("weaken deployment mode");
-        assert!(load_deployment(&path).is_err());
+        if rustix::process::geteuid().as_raw() != 0 {
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o644))
+                .expect("weaken deployment mode");
+            assert!(load_deployment(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn deployment_file_authorization_accepts_owner_0600_and_root_read_only() {
+        assert!(is_authorized_deployment_ownership_and_mode(
+            1000, 1000, 0o100600, 1000, 1000
+        ));
+        assert!(!is_authorized_deployment_ownership_and_mode(
+            1000, 1000, 0o100644, 1000, 1000
+        ));
+        assert!(!is_authorized_deployment_ownership_and_mode(
+            1000, 1000, 0o100600, 2000, 2000
+        ));
+        assert!(is_authorized_deployment_ownership_and_mode(
+            0, 0, 0o100644, 1000, 1000
+        ));
+        assert!(is_authorized_deployment_ownership_and_mode(
+            0, 0, 0o100640, 1000, 1000
+        ));
+        assert!(is_authorized_deployment_ownership_and_mode(
+            0, 0, 0o100444, 1000, 1000
+        ));
+        assert!(!is_authorized_deployment_ownership_and_mode(
+            0, 0, 0o100664, 1000, 1000
+        ));
+        assert!(!is_authorized_deployment_ownership_and_mode(
+            0, 0, 0o100646, 1000, 1000
+        ));
+        assert!(!is_authorized_deployment_ownership_and_mode(
+            0, 1000, 0o100644, 1000, 1000
+        ));
+    }
+
+    #[test]
+    fn unprivileged_deployment_toml_defaults_cleanly_and_rejects_guarded_fields() {
+        let directory = tempfile::tempdir().expect("deployment directory");
+        let path = directory.path().join("unprivileged.toml");
+        fs::write(&path, authored_unprivileged()).expect("write unprivileged deployment");
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure deployment");
+
+        let validated =
+            load_validated_deployment(&path).expect("load minimal unprivileged deployment");
+        assert_eq!(validated.qemu_profile, GUARDED_RUN_QEMU_PROFILE);
+        assert_eq!(validated.host_architecture, std::env::consts::ARCH);
+        assert!(validated.worker_count >= 1);
+        assert!(
+            validated.operations.worker_slots_per_campaign
+                <= Some(validated.capacity.maximum_concurrent_executions())
+        );
+
+        let loaded = load_cli_attempt_deployment(&path, directory.path())
+            .expect("materialize unprivileged deployment");
+        assert_eq!(
+            loaded.host.isolation_mode(),
+            crucible_daemon::AttemptIsolationMode::Unprivileged
+        );
+        assert_eq!(loaded.host.guarded_child_group_id(), None);
+        assert_eq!(loaded.run_state_root, directory.path().join("run-state"));
+
+        for guarded_field in [
+            "cgroup_root = \"/sys/fs/cgroup/crucible\"",
+            "first_project_id = 10000",
+            "project_id_count = 4",
+            "child_user_id = 2000",
+            "child_group_id = 2000",
+            "maximum_tasks = 64",
+            "maximum_inodes = 4096",
+        ] {
+            let invalid = format!("{}{guarded_field}\n", authored_unprivileged());
+            let parsed: PackagedExecutorDeployment =
+                toml::from_str(&invalid).expect("syntactically valid TOML");
+            assert!(
+                validate_deployment(parsed).is_err(),
+                "unprivileged deployment accepted guarded-only field `{guarded_field}`"
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_cli_attempt_deployment_defaults_to_unprivileged_and_honors_explicit_guarded() {
+        let directory = tempfile::tempdir().expect("artifact directory");
+        let guarded_path = directory.path().join("guarded.toml");
+        fs::write(&guarded_path, authored()).expect("write guarded deployment");
+        fs::set_permissions(&guarded_path, fs::Permissions::from_mode(0o600))
+            .expect("secure guarded deployment");
+
+        let guarded = resolve_cli_attempt_deployment(Some(&guarded_path), directory.path())
+            .expect("explicit guarded deployment");
+        assert_eq!(
+            guarded.host.isolation_mode(),
+            crucible_daemon::AttemptIsolationMode::Guarded
+        );
+        assert_eq!(guarded.host.guarded_child_group_id(), Some(2000));
+        assert_eq!(guarded.run_state_root, directory.path().join("run-state"));
+
+        let missing = resolve_cli_attempt_deployment(
+            Some(&directory.path().join("missing.toml")),
+            directory.path(),
+        );
+        assert!(missing.is_err());
+
+        if std::env::var_os(CAMPAIGN_DEPLOYMENT_ENV).is_none() {
+            let default_deployment = resolve_cli_attempt_deployment(None, directory.path())
+                .expect("default unprivileged deployment");
+            assert_eq!(
+                default_deployment.host.isolation_mode(),
+                crucible_daemon::AttemptIsolationMode::Unprivileged
+            );
+            assert_eq!(default_deployment.host.guarded_child_group_id(), None);
+            assert_eq!(
+                default_deployment.resources.maximum_resident_bytes(),
+                DEFAULT_UNPRIVILEGED_RESIDENT_BYTES
+            );
+            assert_eq!(
+                default_deployment.resources.maximum_disk_bytes(),
+                DEFAULT_UNPRIVILEGED_DISK_BYTES
+            );
+            assert_eq!(
+                default_deployment.resources.maximum_execution_quanta(),
+                DEFAULT_UNPRIVILEGED_EXECUTION_QUANTA
+            );
+            assert_eq!(
+                default_deployment.run_state_root,
+                directory.path().join("run-state")
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_unprivileged_attempt_root_falls_back_off_tmpfs() {
+        let tmpfs_artifact = Path::new("/tmp/crucible-artifacts");
+        let xdg = OsStr::new("/home/user/.xdg-cache");
+        let home = OsStr::new("/home/user");
+
+        // 1. Explicit env wins when disk-backed; fails closed when empty or tmpfs.
+        let explicit = resolve_unprivileged_attempt_root_with_probe(
+            tmpfs_artifact,
+            "attempts",
+            Some(OsStr::new("/var/lib/custom-attempts")),
+            Some(xdg),
+            Some(home),
+            1000,
+            |path| Ok(path.starts_with("/tmp")),
+        )
+        .expect("explicit disk-backed attempt root");
+        assert_eq!(explicit, PathBuf::from("/var/lib/custom-attempts"));
+
+        assert!(
+            resolve_unprivileged_attempt_root_with_probe(
+                tmpfs_artifact,
+                "attempts",
+                Some(OsStr::new("")),
+                Some(xdg),
+                Some(home),
+                1000,
+                |_| Ok(false),
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_unprivileged_attempt_root_with_probe(
+                tmpfs_artifact,
+                "attempts",
+                Some(OsStr::new("/tmp/ram-attempts")),
+                Some(xdg),
+                Some(home),
+                1000,
+                |path| Ok(path.starts_with("/tmp")),
+            )
+            .is_err()
+        );
+
+        // 2. Disk-backed artifact_dir uses <artifact_dir>/attempts.
+        let disk_artifact = resolve_unprivileged_attempt_root_with_probe(
+            Path::new("/data/work/.crucible"),
+            "attempts",
+            None,
+            Some(xdg),
+            Some(home),
+            1000,
+            |path| Ok(path.starts_with("/tmp")),
+        )
+        .expect("disk-backed artifact dir");
+        assert_eq!(
+            disk_artifact,
+            PathBuf::from("/data/work/.crucible/attempts")
+        );
+
+        // 3. tmpfs artifact_dir falls back to $XDG_CACHE_HOME/crucible/attempts.
+        let xdg_fallback = resolve_unprivileged_attempt_root_with_probe(
+            tmpfs_artifact,
+            "attempts",
+            None,
+            Some(xdg),
+            Some(home),
+            1000,
+            |path| Ok(path.starts_with("/tmp")),
+        )
+        .expect("XDG cache fallback");
+        assert_eq!(
+            xdg_fallback,
+            PathBuf::from("/home/user/.xdg-cache/crucible/attempts")
+        );
+
+        // 4. Without XDG_CACHE_HOME, falls back to $HOME/.cache/crucible/attempts.
+        let home_fallback = resolve_unprivileged_attempt_root_with_probe(
+            tmpfs_artifact,
+            "attempts",
+            None,
+            None,
+            Some(home),
+            1000,
+            |path| Ok(path.starts_with("/tmp")),
+        )
+        .expect("HOME cache fallback");
+        assert_eq!(
+            home_fallback,
+            PathBuf::from("/home/user/.cache/crucible/attempts")
+        );
+
+        // 5. When both artifact_dir and cache are tmpfs, falls back to /var/tmp/crucible-attempts-<euid>.
+        let var_tmp_fallback = resolve_unprivileged_attempt_root_with_probe(
+            tmpfs_artifact,
+            "attempts",
+            None,
+            Some(OsStr::new("/tmp/xdg")),
+            Some(OsStr::new("/tmp/home")),
+            65534,
+            |path| Ok(path.starts_with("/tmp")),
+        )
+        .expect("/var/tmp fallback");
+        assert_eq!(
+            var_tmp_fallback,
+            PathBuf::from("/var/tmp/crucible-attempts-65534")
+        );
+
+        // 6. Fails closed if every candidate is RAM-backed.
+        assert!(
+            resolve_unprivileged_attempt_root_with_probe(
+                tmpfs_artifact,
+                "attempts",
+                None,
+                Some(xdg),
+                Some(home),
+                65534,
+                |_| Ok(true),
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -860,7 +1816,8 @@ qemu_profile = "deterministic-tcg-v1"
     fn packaged_operational_policy_configures_every_bounded_runtime_layer() {
         let deployment: PackagedExecutorDeployment =
             toml::from_str(&authored()).expect("operational deployment");
-        let operations = deployment_operations(&deployment).expect("valid operational policy");
+        let validated = validate_deployment(deployment).expect("valid operational policy");
+        let operations = validated.operations;
 
         assert_eq!(operations.server.connection_workers(), 6);
         assert_eq!(operations.server.pending_connections(), 48);
@@ -909,7 +1866,7 @@ qemu_profile = "deterministic-tcg-v1"
             let deployment: PackagedExecutorDeployment =
                 toml::from_str(&authored).expect("syntactically valid operational deployment");
             assert!(
-                deployment_operations(&deployment).is_err(),
+                validate_deployment(deployment).is_err(),
                 "accepted {replacement}"
             );
         }
@@ -926,7 +1883,8 @@ qemu_profile = "deterministic-tcg-v1"
         fs::write(&path, deployment).expect("write deployment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure deployment");
 
-        let guarded = load_campaign_run_deployment(&path).expect("load guarded run deployment");
+        let guarded =
+            load_cli_attempt_deployment(&path, directory.path()).expect("load guarded deployment");
 
         assert!(guarded.verify_determinism_findings);
     }
@@ -941,7 +1899,7 @@ qemu_profile = "deterministic-tcg-v1"
         let deployment = load_validated_deployment(&path).expect("load hot-fork deployment");
         let lifecycle = hot_fork_artifacts(directory.path());
 
-        let policy = deployment_hot_fork_policy(&deployment, &lifecycle)
+        let policy = deployment_hot_fork_policy(deployment.hot_fork.as_ref(), &lifecycle)
             .expect("authenticate hot-fork policy")
             .expect("hot-fork policy present");
 
@@ -959,8 +1917,8 @@ qemu_profile = "deterministic-tcg-v1"
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure deployment");
 
         let deployment = load_validated_deployment(&path).expect("validated deployment");
-        let diagnostics = deployment_guest_selectable_boundary_diagnostics(&deployment)
-            .expect("valid diagnostic policy")
+        let diagnostics = deployment
+            .guest_selectable_boundary_diagnostics
             .expect("enabled diagnostic policy");
 
         assert_eq!(diagnostics.maximum_events(), 256);
@@ -990,7 +1948,7 @@ qemu_profile = "deterministic-tcg-v1"
         fs::write(&path, deployment).expect("write deployment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure deployment");
 
-        let error = load_campaign_run_deployment(&path)
+        let error = load_cli_attempt_deployment(&path, directory.path())
             .err()
             .expect("unsupported guarded QEMU profile");
         assert!(
@@ -1011,7 +1969,7 @@ qemu_profile = "deterministic-tcg-v1"
         fs::write(&path, deployment).expect("write deployment");
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).expect("secure deployment");
 
-        let error = load_campaign_run_deployment(&path)
+        let error = load_cli_attempt_deployment(&path, directory.path())
             .err()
             .expect("mismatched guarded host architecture");
         assert!(
@@ -1024,35 +1982,27 @@ qemu_profile = "deterministic-tcg-v1"
     #[test]
     fn campaign_deployment_resolution_has_explicit_environment_and_system_precedence() {
         let explicit = Path::new("/explicit/campaign.toml");
-        let environment = std::ffi::OsStr::new("/environment/campaign.toml");
+        let environment = OsStr::new("/environment/campaign.toml");
         assert_eq!(
-            resolve_campaign_deployment_path(Some(explicit), Some(environment), |_| true)
+            resolve_campaign_deployment_path(Some(explicit), Some(environment))
                 .expect("explicit deployment"),
-            explicit
+            Some(explicit.to_path_buf())
         );
         assert_eq!(
-            resolve_campaign_deployment_path(None, Some(environment), |_| true)
+            resolve_campaign_deployment_path(None, Some(environment))
                 .expect("environment deployment"),
-            Path::new("/environment/campaign.toml")
+            Some(PathBuf::from("/environment/campaign.toml"))
         );
         assert_eq!(
-            resolve_campaign_deployment_path(None, None, |_| true).expect("system deployment"),
-            Path::new(DEFAULT_CAMPAIGN_DEPLOYMENT_PATH)
+            resolve_campaign_deployment_path(None, None)
+                .expect("unprivileged default without ambient /etc auto-read"),
+            None
         );
 
-        let missing = resolve_campaign_deployment_path(None, None, |_| false)
-            .expect_err("missing host authority");
-        assert!(missing.to_string().contains("--campaign-deployment PATH"));
-        assert!(missing.to_string().contains(CAMPAIGN_DEPLOYMENT_ENV));
-        assert!(
-            missing
-                .to_string()
-                .contains(DEFAULT_CAMPAIGN_DEPLOYMENT_PATH)
-        );
-        assert!(
-            resolve_campaign_deployment_path(None, Some(std::ffi::OsStr::new("")), |_| true,)
-                .is_err()
-        );
+        assert!(resolve_campaign_deployment_path(Some(Path::new("")), None).is_err());
+        let empty_env = resolve_campaign_deployment_path(None, Some(OsStr::new("")))
+            .expect_err("empty environment variable must fail closed");
+        assert!(empty_env.to_string().contains(CAMPAIGN_DEPLOYMENT_ENV));
     }
 
     #[test]

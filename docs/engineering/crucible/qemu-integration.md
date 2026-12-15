@@ -37,13 +37,16 @@ eventfd; the control socket is silent between `SetupAck` and `Quit`.
 ## Launch profile and command builder
 
 `LaunchProfileCandidate::try_into_deterministic` produces a
-`DeterministicLaunchProfile` (defaults: `qemu64,-rdrand,-rdseed` [AArch64
-requires `pmu=off`], `sim,thread=single`, `pc-q35-9.2`, 512 MiB, 1 vCPU,
-`rr_switch_quantum = 4096`, `rtc_clock = vm`, `base = 2026-01-01T00:00:00`,
-`Deterministic` reset, `CopyOnWriteOverlay` / `ByteIdenticalGenesis` or
-`NoBlockDevice`, `HostSideOnly`, `NoInteractiveInput`, paired `scenario_seed ==
-run_seed`, default cmdline `console=ttyS0 reboot=k panic=1 quiet` with KASLR/ASLR
-enabled from seeded boot entropy).
+`DeterministicLaunchProfile` with architecture-specific baselines for both
+x86_64 (`qemu-system-x86_64`, `pc-q35-9.2`, `qemu64,-rdrand,-rdseed`, default
+cmdline `console=ttyS0 reboot=k panic=1 quiet`) and AArch64
+(`qemu-system-aarch64`, `virt-9.2`, `cortex-a57,pmu=off`, default cmdline
+`console=ttyAMA0 reboot=k panic=1 quiet`). Common defaults are
+`sim,thread=single`, 512 MiB, 1 vCPU, `rr_switch_quantum = 4096`,
+`rtc_clock = vm`, `base = 2026-01-01T00:00:00`, `Deterministic` reset,
+`CopyOnWriteOverlay` / `ByteIdenticalGenesis` or `NoBlockDevice`,
+`HostSideOnly`, `NoInteractiveInput`, and paired `scenario_seed == run_seed`
+with KASLR/ASLR enabled from seeded boot entropy.
 
 Canonical prefix (`canonical_qemu_args`): `-nodefaults -no-user-config -display
 none -monitor none -serial none -parallel none -machine <type> -m <mib>M -accel
@@ -84,8 +87,8 @@ and manifests) into scenario identity.
   or missing `thread=single`;
 - missing `-icount`, nonzero/`auto` shift, `sleep`/`align != off`, unpinned/zero
   `rr_switch_quantum`, or zero `-smp`;
-- `-cpu host`, enabled `rdrand`/`rdseed`, `/dev/*random`, `rng-random`,
-  `rng-egd`, `-realtime`, `-usbdevice`;
+- `-cpu host`, enabled `rdrand`/`rdseed` (x86_64) or `rndr` / missing `pmu=off`
+  (AArch64), `/dev/*random`, `rng-random`, `rng-egd`, `-realtime`, `-usbdevice`;
 - host-facing network/chardev backends (only `none`, hostless `hubport`, and
   internal output-only chardevs allowed);
 - RTC without `clock=vm` and an explicit fixed `base`.

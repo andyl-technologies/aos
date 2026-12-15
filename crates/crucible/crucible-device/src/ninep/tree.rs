@@ -46,6 +46,12 @@ use std::sync::Arc;
 
 use super::codec::{GetattrReply, Qid, QidType, StatfsReply};
 
+mod pack;
+pub use pack::{
+    DEFAULT_PACK_MAX_DEPTH, DEFAULT_PACK_MAX_ENTRIES, DEFAULT_PACK_MAX_TOTAL_BYTES, FsTreeError,
+    FsTreePackLimits,
+};
+
 /// The fixed preferred block size reported by `getattr`/`statfs`.
 pub const BLOCK_SIZE: u64 = 4096;
 

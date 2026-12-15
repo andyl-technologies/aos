@@ -125,23 +125,24 @@ impl QemuNode {
         Ok(())
     }
 
-    /// Stages the target attempt's cgroup, `cgroup.procs`, and cancellation
-    /// descriptors.
+    /// Stages the target attempt's cancellation descriptor and optional cgroup
+    /// placement descriptors.
     ///
-    /// QEMU authenticates all three imported descriptors, retains independent
+    /// QEMU authenticates every imported descriptor, retains independent
     /// duplicates, and binds the resulting one-shot generation to the current
-    /// retained template. The fork child writes itself into the retained
-    /// `cgroup.procs` as its first instruction; the kernel authorizes that
-    /// write with the credentials of the supervisor that opened the
-    /// descriptor, so the child is charged to the target cgroup before any
-    /// other instruction runs.
+    /// retained template. When cgroup placement is bound, the fork child
+    /// writes itself into the retained `cgroup.procs` as its first instruction;
+    /// the kernel authorizes that write with the credentials of the supervisor
+    /// that opened the descriptor, so the child is charged to the target cgroup
+    /// before any other instruction runs. When cgroup placement is omitted, the
+    /// child still enforces sticky cancellation and `RLIMIT_FSIZE`.
     ///
     /// # Errors
     ///
-    /// Returns [`QemuNodeChannelError`] when no production cgroup directory is
-    /// present, descriptor identity cannot be read, another contract remains
-    /// staged, or QMP cannot complete and authenticate the transfer. Ambiguous
-    /// transfer failures quarantine this source node.
+    /// Returns [`QemuNodeChannelError`] when the contract cannot duplicate its
+    /// descriptors, descriptor identity cannot be read, another contract
+    /// remains staged, or QMP cannot complete and authenticate the transfer.
+    /// Ambiguous transfer failures quarantine this source node.
     pub fn stage_hot_fork_child_process_contract(
         &mut self,
         contract: &crate::QemuChildProcessContract,
@@ -166,69 +167,95 @@ impl QemuNode {
             ));
         }
 
-        let (cgroup, cgroup_procs, cancellation) = contract
-            .duplicate_hot_fork_descriptors()
-            .map_err(|source| {
-                QemuNodeChannelError::new(
-                    "stage hot-fork child process contract",
-                    source.to_string(),
-                )
-            })?;
-        let status = rustix::fs::fstat(&cgroup).map_err(|source| {
-            QemuNodeChannelError::new("stage hot-fork child process contract", source.to_string())
-        })?;
-        if rustix::fs::FileType::from_raw_mode(status.st_mode) != rustix::fs::FileType::Directory {
-            return Err(QemuNodeChannelError::new(
-                "stage hot-fork child process contract",
-                "target cgroup descriptor is not a directory",
-            ));
-        }
-        let cgroup_device = status.st_dev;
-        let cgroup_inode = status.st_ino;
-        let procs_status = rustix::fs::fstat(&cgroup_procs).map_err(|source| {
-            QemuNodeChannelError::new("stage hot-fork child process contract", source.to_string())
-        })?;
-        if rustix::fs::FileType::from_raw_mode(procs_status.st_mode)
-            != rustix::fs::FileType::RegularFile
-            || procs_status.st_dev != cgroup_device
-        {
-            return Err(QemuNodeChannelError::new(
-                "stage hot-fork child process contract",
-                "target cgroup.procs descriptor is not a control file of the target cgroup",
-            ));
-        }
-        let cgroup_procs_inode = procs_status.st_ino;
+        let (cgroup_fds, cancellation) =
+            contract
+                .duplicate_hot_fork_descriptors()
+                .map_err(|source| {
+                    QemuNodeChannelError::new(
+                        "stage hot-fork child process contract",
+                        source.to_string(),
+                    )
+                })?;
         let cancellation_eventfd_id = super::hot_fork_plugin_endpoints::eventfd_id(
             cancellation.as_raw_fd(),
         )
         .map_err(|source| {
             QemuNodeChannelError::new("stage hot-fork child process contract", source.to_string())
         })?;
-        let identity = crate::QmpHotForkChildProcessContractIdentity::new(
-            cgroup_device,
-            cgroup_inode,
-            cgroup_procs_inode,
-            cancellation_eventfd_id,
-            contract.maximum_writable_bytes(),
-        )
-        .map_err(QemuNodeChannelError::from)?;
-        let cgroup_name =
-            crate::QmpDescriptorName::new(format!("crucible-hfork-cgroup-v1-{cgroup_inode:016x}"))
-                .map_err(QemuNodeChannelError::from)?;
-        let cgroup_procs_name = crate::QmpDescriptorName::new(format!(
-            "crucible-hfork-cgroup-procs-v1-{cgroup_procs_inode:016x}"
-        ))
-        .map_err(QemuNodeChannelError::from)?;
         let cancellation_name = crate::QmpDescriptorName::new(format!(
             "crucible-hfork-cancel-v1-{cancellation_eventfd_id:016x}"
         ))
         .map_err(QemuNodeChannelError::from)?;
-        let names = crate::QmpHotForkChildProcessContractNames::new(
-            cgroup_name,
-            cgroup_procs_name,
-            cancellation_name,
-        )
-        .map_err(QemuNodeChannelError::from)?;
+        let (identity, names) = match &cgroup_fds {
+            Some((cgroup, cgroup_procs)) => {
+                let status = rustix::fs::fstat(cgroup).map_err(|source| {
+                    QemuNodeChannelError::new(
+                        "stage hot-fork child process contract",
+                        source.to_string(),
+                    )
+                })?;
+                if rustix::fs::FileType::from_raw_mode(status.st_mode)
+                    != rustix::fs::FileType::Directory
+                {
+                    return Err(QemuNodeChannelError::new(
+                        "stage hot-fork child process contract",
+                        "target cgroup descriptor is not a directory",
+                    ));
+                }
+                let cgroup_device = status.st_dev;
+                let cgroup_inode = status.st_ino;
+                let procs_status = rustix::fs::fstat(cgroup_procs).map_err(|source| {
+                    QemuNodeChannelError::new(
+                        "stage hot-fork child process contract",
+                        source.to_string(),
+                    )
+                })?;
+                if rustix::fs::FileType::from_raw_mode(procs_status.st_mode)
+                    != rustix::fs::FileType::RegularFile
+                    || procs_status.st_dev != cgroup_device
+                {
+                    return Err(QemuNodeChannelError::new(
+                        "stage hot-fork child process contract",
+                        "target cgroup.procs descriptor is not a control file of the target cgroup",
+                    ));
+                }
+                let cgroup_procs_inode = procs_status.st_ino;
+                let identity = crate::QmpHotForkChildProcessContractIdentity::new(
+                    cgroup_device,
+                    cgroup_inode,
+                    cgroup_procs_inode,
+                    cancellation_eventfd_id,
+                    contract.maximum_writable_bytes(),
+                )
+                .map_err(QemuNodeChannelError::from)?;
+                let cgroup_name = crate::QmpDescriptorName::new(format!(
+                    "crucible-hfork-cgroup-v1-{cgroup_inode:016x}"
+                ))
+                .map_err(QemuNodeChannelError::from)?;
+                let cgroup_procs_name = crate::QmpDescriptorName::new(format!(
+                    "crucible-hfork-cgroup-procs-v1-{cgroup_procs_inode:016x}"
+                ))
+                .map_err(QemuNodeChannelError::from)?;
+                let names = crate::QmpHotForkChildProcessContractNames::new(
+                    cgroup_name,
+                    cgroup_procs_name,
+                    cancellation_name,
+                )
+                .map_err(QemuNodeChannelError::from)?;
+                (identity, names)
+            }
+            None => {
+                let identity = crate::QmpHotForkChildProcessContractIdentity::new_without_cgroup(
+                    cancellation_eventfd_id,
+                    contract.maximum_writable_bytes(),
+                )
+                .map_err(QemuNodeChannelError::from)?;
+                let names = crate::QmpHotForkChildProcessContractNames::new_without_cgroup(
+                    cancellation_name,
+                );
+                (identity, names)
+            }
+        };
 
         let checkpoint_cancellation = cancellation.try_clone().map_err(|source| {
             QemuNodeChannelError::new(
@@ -236,13 +263,15 @@ impl QemuNode {
                 source.to_string(),
             )
         })?;
+        let cgroup_borrowed = cgroup_fds
+            .as_ref()
+            .map(|(cgroup, cgroup_procs)| (cgroup.as_fd(), cgroup_procs.as_fd()));
         let state = self
             .channels
             .qmp_machine_control
             .install_hot_fork_child_process_contract(
                 &names,
-                cgroup.as_fd(),
-                cgroup_procs.as_fd(),
+                cgroup_borrowed,
                 cancellation.as_fd(),
                 identity,
                 template_generation,

@@ -128,6 +128,64 @@
     testScript = ''
       set -eu
 
+      validate_selftest_gate_rows() {
+        rows="$1"
+        row_pattern='^gate=(gate:single-vm-fingerprint|gate:any-guest|gate:qemu-inert) status=PASS runner=qemu corpus=0 runs-per-entry=5 qemu=crucible-hash:[0-9a-f]{64} live-icount=[1-9][0-9]* live-fingerprint=blake3:[0-9a-f]{64}$'
+        test "$(${pkgs.coreutils}/bin/wc -l < "$rows")" -eq 3 || return 1
+        test "$(${pkgs.grep}/bin/grep -Ec "$row_pattern" "$rows" || true)" -eq 3 \
+          || return 1
+        for gate in \
+          gate:single-vm-fingerprint \
+          gate:any-guest \
+          gate:qemu-inert
+        do
+          test "$(${pkgs.grep}/bin/grep -Ec "^gate=$gate " "$rows" || true)" -eq 1 \
+            || return 1
+        done
+      }
+
+      # 1. Default unprivileged non-root selftest passes with zero root, zero
+      # cgroup2 setup, and zero ext4 prjquota mount.
+      mkdir -p /var/tmp
+      chmod 755 /var
+      chmod 1777 /var/tmp
+      mkdir -p /var/tmp/unprivileged-selftest
+      chown 65534:65534 /var/tmp/unprivileged-selftest
+      chmod 700 /var/tmp/unprivileged-selftest
+
+      unset CRUCIBLE_CAMPAIGN_DEPLOYMENT
+      ${pkgs.util-linux}/bin/setpriv \
+        --reuid=65534 \
+        --regid=65534 \
+        --clear-groups \
+        ${pkgs.crucible}/bin/crucible \
+          --artifact-dir /var/tmp/unprivileged-selftest \
+          selftest > /tmp/unprivileged-selftest.out
+
+      ${pkgs.jq}/bin/jq -r \
+        'select(.kind == "selftest_gate") | .summary' \
+        /tmp/unprivileged-selftest.out > /tmp/unprivileged-selftest-gate-rows
+
+      if ! validate_selftest_gate_rows /tmp/unprivileged-selftest-gate-rows; then
+        echo 'unexpected unprivileged selftest gate rows:' >&2
+        cat /tmp/unprivileged-selftest-gate-rows >&2
+        exit 1
+      fi
+      rm -rf /var/tmp/unprivileged-selftest
+
+      # 2. Explicit missing --campaign-deployment fails closed with exit code 4.
+      if ${pkgs.crucible}/bin/crucible \
+        --campaign-deployment /tmp/missing-executor.toml \
+        selftest \
+        > /tmp/missing-deployment.out 2> /tmp/missing-deployment.err; then
+        echo 'production selftest accepted missing explicit --campaign-deployment'
+        exit 1
+      else
+        missing_deployment_status="$?"
+      fi
+      test "$missing_deployment_status" -eq 4
+
+      # 3. Opt-in guarded selftest with cgroup2 and ext4 prjquota passes.
       cleanup_attempt_mount() {
         ${pkgs.util-linux}/bin/umount /tmp/attempts > /dev/null 2>&1 || true
       }
@@ -148,19 +206,6 @@
       mkdir -m 700 /tmp/attempts/run
       install -m 600 ${deployment} /tmp/executor.toml
 
-      unset CRUCIBLE_CAMPAIGN_DEPLOYMENT
-      if ${pkgs.crucible}/bin/crucible selftest \
-        > /tmp/missing-deployment.out 2> /tmp/missing-deployment.err; then
-        echo 'production selftest accepted missing guarded host authority'
-        exit 1
-      else
-        missing_deployment_status="$?"
-      fi
-      test "$missing_deployment_status" -eq 4
-      ${pkgs.grep}/bin/grep -Fq \
-        'load guarded selftest host deployment: local QEMU execution requires guarded campaign host authority' \
-        /tmp/missing-deployment.err
-
       ${pkgs.crucible}/bin/crucible \
         --artifact-dir /tmp/crucible-cli-selftest-artifacts \
         --campaign-deployment /tmp/executor.toml \
@@ -169,22 +214,6 @@
       ${pkgs.jq}/bin/jq -r \
         'select(.kind == "selftest_gate") | .summary' \
         /tmp/production-selftest.out > /tmp/selftest-gate-rows
-
-      validate_selftest_gate_rows() {
-        rows="$1"
-        row_pattern='^gate=(gate:single-vm-fingerprint|gate:any-guest|gate:qemu-inert) status=PASS runner=qemu corpus=0 runs-per-entry=5 qemu=crucible-hash:[0-9a-f]{64} live-icount=[1-9][0-9]* live-fingerprint=blake3:[0-9a-f]{64}$'
-        test "$(${pkgs.coreutils}/bin/wc -l < "$rows")" -eq 3 || return 1
-        test "$(${pkgs.grep}/bin/grep -Ec "$row_pattern" "$rows" || true)" -eq 3 \
-          || return 1
-        for gate in \
-          gate:single-vm-fingerprint \
-          gate:any-guest \
-          gate:qemu-inert
-        do
-          test "$(${pkgs.grep}/bin/grep -Ec "^gate=$gate " "$rows" || true)" -eq 1 \
-            || return 1
-        done
-      }
 
       if ! validate_selftest_gate_rows /tmp/selftest-gate-rows; then
         echo 'unexpected selftest gate rows:' >&2

@@ -10,15 +10,14 @@ use std::path::PathBuf;
 use crucible_campaign::AttemptResourceLimits;
 use crucible_engine::{ContentHash, VmArchitecture};
 use crucible_qemu_host::{
-    LinuxQemuAttemptHostConfig, LivePluginGuestArchitecture, LivePluginInstallAdmission,
-    LivePluginInstallGateConfig, LivePluginInstallGateError, QemuLaunchPluginSwitch,
+    LivePluginGuestArchitecture, LivePluginInstallAdmission, LivePluginInstallGateConfig,
+    LivePluginInstallGateError, QemuAttemptHostConfig, QemuLaunchPluginSwitch,
     QemuLaunchResourceRequirements, QemuRootImageFormat, QemuVmRealizationError,
     run_live_plugin_install_gate,
 };
 
 use crate::{
-    LinuxQemuAttemptHostResourceFactory, QemuAttemptHostResourceFactory,
-    QemuAttemptHostResourceOwner,
+    AttemptHostResourceFactory, QemuAttemptHostResourceFactory, QemuAttemptHostResourceOwner,
 };
 
 const PROBE_MEMORY_BYTES: u64 = 512 * 1024 * 1024;
@@ -34,7 +33,7 @@ pub struct ProductionPluginProbeRequest {
     kernel: PathBuf,
     root_image: PathBuf,
     architecture: VmArchitecture,
-    host: LinuxQemuAttemptHostConfig,
+    host: QemuAttemptHostConfig,
     kernel_cmdline: Option<String>,
 }
 
@@ -47,7 +46,7 @@ impl ProductionPluginProbeRequest {
         kernel: impl Into<PathBuf>,
         root_image: impl Into<PathBuf>,
         architecture: VmArchitecture,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
     ) -> Self {
         Self {
             qemu: qemu.into(),
@@ -55,7 +54,7 @@ impl ProductionPluginProbeRequest {
             kernel: kernel.into(),
             root_image: root_image.into(),
             architecture,
-            host,
+            host: host.into(),
             kernel_cmdline: None,
         }
     }
@@ -128,13 +127,12 @@ pub enum ProductionPluginProbeError {
 pub fn run_guarded_production_plugin_probe(
     request: ProductionPluginProbeRequest,
 ) -> Result<ProductionPluginProbeReport, ProductionPluginProbeError> {
-    let mut factory =
-        LinuxQemuAttemptHostResourceFactory::open(request.host).map_err(|source| {
-            ProductionPluginProbeError::Host {
-                stage: "open production plugin probe host owner",
-                source,
-            }
-        })?;
+    let mut factory = AttemptHostResourceFactory::open(request.host).map_err(|source| {
+        ProductionPluginProbeError::Host {
+            stage: "open production plugin probe host owner",
+            source,
+        }
+    })?;
     let resources = AttemptResourceLimits::new(1, PROBE_MEMORY_BYTES, PROBE_DISK_BYTES, 1)
         .map_err(|error| ProductionPluginProbeError::ResourcePolicy {
             message: error.to_string(),

@@ -534,25 +534,29 @@ where
 
     /// Stages one exact target-attempt process contract for a future hot fork.
     ///
-    /// All three descriptors must already be imported with
-    /// [`Self::install_descriptor`]. QEMU independently authenticates the
-    /// cgroup-v2 directory, its writable `cgroup.procs`, the nonblocking
-    /// cancellation eventfd, and the resource ceiling before retaining
-    /// duplicates.
+    /// Every referenced descriptor must already be imported with
+    /// [`Self::install_descriptor`]. QEMU always authenticates the nonblocking
+    /// cancellation eventfd and resource ceiling, and when cgroup placement is
+    /// bound also authenticates the cgroup-v2 directory and its writable
+    /// `cgroup.procs` before retaining duplicates.
     ///
     /// # Errors
     ///
-    /// Returns [`QmpError`] when the descriptor basis is rejected, the exchange
-    /// fails, or the returned state does not match the exact staged contract.
+    /// Returns [`QmpError`] when `names` and `identity` disagree on cgroup
+    /// placement, the descriptor basis is rejected, the exchange fails, or the
+    /// returned state does not match the exact staged contract.
     pub fn stage_hot_fork_child_process_contract(
         &mut self,
         names: &QmpHotForkChildProcessContractNames,
         identity: QmpHotForkChildProcessContractIdentity,
     ) -> Result<QmpHotForkChildProcessContractState, QmpError> {
+        if names.cgroup_placement_bound() != identity.cgroup_placement_bound() {
+            return Err(QmpError::InvalidHotForkChildProcessContract);
+        }
         let response = self.send_command_return(QmpCommand::HotForkChildProcessContract {
             action: HotForkChildProcessContractAction::Stage,
-            cgroup_name: Some(names.cgroup()),
-            cgroup_procs_name: Some(names.cgroup_procs()),
+            cgroup_name: names.cgroup(),
+            cgroup_procs_name: names.cgroup_procs(),
             cancellation_name: Some(names.cancellation()),
             identity: Some(identity),
         })?;
@@ -593,17 +597,21 @@ where
     ///
     /// # Errors
     ///
-    /// Returns [`QmpError`] when the basis differs, a fork is active, the
-    /// exchange fails, or the released-state postcondition is malformed.
+    /// Returns [`QmpError`] when `names` and `identity` disagree on cgroup
+    /// placement, the basis differs, a fork is active, the exchange fails, or
+    /// the released-state postcondition is malformed.
     pub fn release_hot_fork_child_process_contract(
         &mut self,
         names: &QmpHotForkChildProcessContractNames,
         identity: QmpHotForkChildProcessContractIdentity,
     ) -> Result<QmpHotForkChildProcessContractState, QmpError> {
+        if names.cgroup_placement_bound() != identity.cgroup_placement_bound() {
+            return Err(QmpError::InvalidHotForkChildProcessContract);
+        }
         let response = self.send_command_return(QmpCommand::HotForkChildProcessContract {
             action: HotForkChildProcessContractAction::Release,
-            cgroup_name: Some(names.cgroup()),
-            cgroup_procs_name: Some(names.cgroup_procs()),
+            cgroup_name: names.cgroup(),
+            cgroup_procs_name: names.cgroup_procs(),
             cancellation_name: Some(names.cancellation()),
             identity: Some(identity),
         })?;

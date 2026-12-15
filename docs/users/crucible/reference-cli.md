@@ -23,7 +23,7 @@ Global options may appear before or after the subcommand.
 | `--qemu <path>` | Otherwise `CRUCIBLE_QEMU`, then the packaged path | Override the patched-QEMU executable. The plugin is still resolved through its own discovery order, and the resolved pair must pass identity validation. | [Backend discovery](running.md#backend-discovery) |
 | `--plugin <path>` | Otherwise `CRUCIBLE_PLUGIN`, then the packaged path | Override the matching QEMU plugin. QEMU is still resolved through its own discovery order, and the resolved pair must pass identity validation. | [Backend discovery](running.md#backend-discovery) |
 | `--store <path>` | Command-specific default below `--artifact-dir` | Set the content-addressed store root. | [Artifacts and store](running.md#artifacts-and-store-layout) |
-| `--campaign-deployment <PATH>` | Otherwise `CRUCIBLE_CAMPAIGN_DEPLOYMENT`, then `/etc/crucible/packaged-executor.toml` | Select the guarded local campaign-executor deployment; incompatible with a daemon route. | [Campaign setup](campaigns-host.md#start-the-single-host-owner) |
+| `--campaign-deployment <PATH>` | Otherwise `CRUCIBLE_CAMPAIGN_DEPLOYMENT`; when neither is set, runs strictly non-root unprivileged (never auto-reads `/etc/crucible/packaged-executor.toml`) | Explicitly opt into a local campaign-executor deployment TOML (`isolation = "unprivileged"` or `"guarded"`); fails closed if missing or invalid; incompatible with a daemon route. | [Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded), [Campaign setup](campaigns-host.md#start-the-single-host-owner) |
 | `--format <jsonl\|json\|table\|markdown>` | Terminal: `table`; non-terminal: `jsonl` | Select report rendering. `jsonl` and `json` are stable machine formats. | [Output formats](running.md#output-formats) |
 | `--trace <path>` | Standard output | Write the canonical event-log stream to a file. | [Output formats](running.md#output-formats) |
 | `--artifact-dir <path>` | `./.crucible` | Set the failure-artifact and default savepoint/report directory. | [Artifacts and store](running.md#artifacts-and-store-layout) |
@@ -39,14 +39,15 @@ Backend values:
 | `auto` | Discover and validate the packaged QEMU/plugin pair. |
 | `qemu` | Require the local patched-QEMU production backend. |
 
-Production QEMU execution also requires `CRUCIBLE_RUN_STATE_ROOT` to name a
-writable, durable directory. Crucible creates content-addressed scenario and
-monotonic run subdirectories beneath it. Each run records exact Linux process
-identities (PID, start-time ticks, and executable), staged replacements, and
-the lifecycle transaction phase. A second live owner is rejected; after an
-interrupted owner disappears, Crucible verifies or contains every recorded
-process before admitting a new run. Missing, malformed, or version-mismatched
-recovery records fail closed.
+Production QEMU execution uses a writable, durable run-state root directory
+that defaults to `<artifact-dir>/run-state` (or `<campaign-state>/run-state` in
+`serve`), overridable via `--run-state-root <DIR>` or `CRUCIBLE_RUN_STATE_ROOT`.
+Crucible creates content-addressed scenario and monotonic run subdirectories
+beneath it. Each run records exact Linux process identities (PID, start-time
+ticks, and executable), staged replacements, and the lifecycle transaction
+phase. A second live owner is rejected; after an interrupted owner disappears,
+Crucible verifies or contains every recorded process before admitting a new run.
+Missing, malformed, or version-mismatched recovery records fail closed.
 
 Every QEMU child also receives a nonzero, monotonically increasing process
 generation before the plugin accepts fault commands. Terminal lifecycle
@@ -63,6 +64,79 @@ Output-format values:
 | `table` | Human-readable terminal table. |
 | `markdown` | Markdown report, especially useful for retained triage output. |
 
+### Guest asset and run-state options
+
+Every core command runs strictly non-root by default without requiring a
+deployment file (see
+[Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded)).
+The guest asset and run-state flags below are accepted on `run`, `verify`,
+`save`, `resume`, `replay`, `search`, `fuzz`, `debug`, and `serve`. Resolution
+precedence is always **CLI flag > `CRUCIBLE_*` environment variable > packaged
+default**. `--stage` and `--stage-cmd` are accepted on `run` and `verify`.
+
+| Option | Scope / default | Meaning |
+| --- | --- | --- |
+| `--run-state-root <DIR>` | Otherwise `CRUCIBLE_RUN_STATE_ROOT`, then `<artifact-dir>/run-state` (or `<campaign-state>/run-state` in `serve`) | Durable run-state directory for live QEMU process supervision and recovery. |
+| `--kernel <PATH>` | Otherwise `CRUCIBLE_KERNEL`, then packaged default | Override the default guest Linux kernel image. |
+| `--root-image <PATH>` | Otherwise `CRUCIBLE_ROOT_IMAGE`, then packaged default | Override the default guest root filesystem image. |
+| `--initrd <PATH>` | Otherwise `CRUCIBLE_INITRD`; optional | Supply a guest initial ramdisk image. |
+| `--kernel-cmdline <STR>` | Otherwise `CRUCIBLE_KERNEL_CMDLINE`, then packaged default | Override the default guest kernel command line. |
+| `--root-image-format <raw\|qcow2>` | Default `raw` | Select the container format of the root image. |
+| `--node-root-image <NODE=PATH>` | Repeatable | Override the root image for a specific scenario node ID. |
+| `--node-kernel <NODE=PATH>` | Repeatable | Override the kernel image for a specific scenario node ID. |
+| `--node-initrd <NODE=PATH>` | Repeatable | Override the initrd image for a specific scenario node ID. |
+| `--stage <[NODE=]PATH>` | `run`, `verify`; repeatable | Deterministically stage a host file, directory, or `pack-9p` archive into the guest 9p mount (all nodes when `NODE=` is omitted). |
+| `--stage-cmd <CMD>` | `run`, `verify`; repeatable | Run a deterministic command inside the guest against the staged 9p payload. |
+
+See [Execution isolation](running.md#execution-isolation-non-root-default-vs-opt-in-guarded),
+[Guest assets and 9p staging](running.md#guest-assets-and-9p-staging), and
+[Custom workloads](custom-workloads.md).
+
+### Formal oracle options
+
+These options are flattened onto `run`, `replay`, `debug`, `campaign replay`,
+and `campaign debug`. Attaching local sidecars (`--formal-model` or
+`--workload-oracle`) is rejected when combined with a remote `--daemon` target.
+See [Formal verification](formal-verification.md) for the 15 built-in model
+names, channel catalog, and `crucible.formal-oracle.v1` protocol.
+
+| Option | Accepted value and default | Meaning |
+| --- | --- | --- |
+| `--formal-model <MODEL>` | Repeatable; built-in `crucible-model` oracle name | Spawn `crucible-model serve <MODEL>` (using `CRUCIBLE_MODEL` if set) as a live Lean 4 formal oracle sidecar. |
+| `--workload-oracle <PATH>` | Repeatable; executable path | Spawn `<PATH> serve` as an external `crucible.formal-oracle.v1` workload oracle sidecar. |
+| `--trace-profile <PROFILE>` | `auto` (default), `off`, `lifecycle`, `workload-net`, `workload-storage`, `workload-full`, `engine-verify`, `full-debug` | Select the formal trace channel mask and payload prefix preset. `auto` computes the minimal requirements advertised by all attached oracles. |
+| `--trace-enable <CHAN[:CAP]>` | Repeatable; `snake_case` or `kebab-case` channel name | Enable one formal trace channel, with an optional payload byte cap (`:CAP` allowed only on payload-bearing channels `net_frames` and `disk_io`). |
+| `--trace-disable <CHAN>` | Repeatable; `snake_case` or `kebab-case` channel name | Disable one formal trace channel. Fails closed if required by an attached oracle. |
+| `--oracle-mode <observe\|break\|fail-closed>` | Default `observe` | Violation policy: `observe` records without halting, `break` pauses at the violating quantum boundary, and `fail-closed` aborts immediately with a failing outcome and finding signature. |
+| `--oracle-encoding <ndjson\|binary-v1>` | Default `ndjson` | Wire encoding negotiated with oracle processes: newline-delimited JSON or 4-byte big-endian length-prefixed UTF-8 JSON frames. |
+| `--abstract-dedup <soft\|hard>` | Default `soft` | Semantic abstract-state deduplication mode for guided exploration: `soft` deprioritizes revisited abstract keys without pruning concrete branches; `hard` prunes branches whose abstract key was already visited. |
+
+### Environment variables
+
+The packaged `$out/bin/crucible` suite wrapper exports default runtime paths
+for any variable below that is not already set in the caller's environment
+(except `CRUCIBLE_RUN_STATE_ROOT`, `CRUCIBLE_CAMPAIGN_DEPLOYMENT`,
+`CRUCIBLE_LOCAL_ATTEMPT_ROOT`, `CRUCIBLE_SEED`, and `CRUCIBLE_INITRD`).
+Explicit CLI flags always override environment variables.
+
+| Variable | Overridden by | Purpose |
+| --- | --- | --- |
+| `CRUCIBLE_SEED` | `--seed` | Root deterministic entropy (`u64` or `0x`-prefixed hex). |
+| `CRUCIBLE_QEMU` | `--qemu` | Patched `qemu-system-*` executable path. |
+| `CRUCIBLE_PLUGIN` | `--plugin` | Matching `libcrucible_qemu_plugin.so` path. |
+| `CRUCIBLE_DEBUG_GATEWAY` | — | Path to the standalone `crucible-debug-gateway` binary used by `debug` and `serve`. |
+| `CRUCIBLE_MODEL` | — | Path to the `crucible-model` executable spawned by `--formal-model <MODEL>`. |
+| `CRUCIBLE_CAMPAIGN_DEPLOYMENT` | `--campaign-deployment` | Explicit opt-in campaign-executor deployment TOML (`isolation = "unprivileged"` or `"guarded"`). Fails closed if empty, missing, or invalid; when unset, Crucible runs strictly non-root without reading `/etc/crucible/packaged-executor.toml`. |
+| `CRUCIBLE_RUN_STATE_ROOT` | `--run-state-root` | Durable writable run-state root for live QEMU supervision (defaults to `<artifact-dir>/run-state`, or `<campaign-state>/run-state` in `serve`). |
+| `CRUCIBLE_LOCAL_ATTEMPT_ROOT` | — | Explicit disk-backed attempt root for default non-root execution (fails closed if empty or on `tmpfs`/`ramfs`). When unset, auto-resolves to `<artifact-dir>/attempts` (when disk-backed), then `$XDG_CACHE_HOME/crucible/attempts` (or `$HOME/.cache/crucible/attempts`), then `/var/tmp/crucible-attempts-<euid>`. |
+| `CRUCIBLE_NATIVE_GUEST_ARCHITECTURE` | — | Architecture of the native guest asset triplet (`x86_64` or `aarch64`; exported by the suite wrapper to match host architecture). |
+| `CRUCIBLE_KERNEL` | `--kernel` | Default guest Linux kernel path. |
+| `CRUCIBLE_ROOT_IMAGE` | `--root-image` | Default guest root filesystem image path. |
+| `CRUCIBLE_INITRD` | `--initrd` | Optional default guest initial ramdisk path. |
+| `CRUCIBLE_KERNEL_CMDLINE` | `--kernel-cmdline` | Default guest kernel command line. |
+| `CRUCIBLE_KERNEL_X86_64`, `CRUCIBLE_ROOT_IMAGE_X86_64`, `CRUCIBLE_KERNEL_CMDLINE_X86_64` | `--kernel`, `--root-image`, `--kernel-cmdline` | Complete x86_64 guest asset triplet. Exported by the suite wrapper on `x86_64-linux`. |
+| `CRUCIBLE_KERNEL_AARCH64`, `CRUCIBLE_ROOT_IMAGE_AARCH64`, `CRUCIBLE_KERNEL_CMDLINE_AARCH64` | `--kernel`, `--root-image`, `--kernel-cmdline` | Complete AArch64 guest asset triplet. Exported by the suite wrapper on `aarch64-linux`; required together for cross-architecture AArch64 runs on `x86_64-linux` (partial triplets fail closed). |
+
 ### Commands
 
 | Command | Purpose | Detailed guide |
@@ -76,7 +150,7 @@ Output-format values:
 | `search` | Explore a bounded schedule space. | [State-space search](exploration.md#state-space-search) |
 | `fuzz` | Sample a scenario family using basic-block coverage. | [Coverage-guided fuzzing](exploration.md#coverage-guided-fuzzing) |
 | `triage` | Cluster, deduplicate, and minimize the findings retained by a campaign snapshot. | [Findings and triage](exploration.md#findings-and-triage) |
-| `debug` | Inspect a live daemon session at a coordinate; local artifact/savepoint execution currently fails closed. | [Debugging](debugging.md#debug-command) |
+| `debug` | Inspect a retained artifact or savepoint locally (ephemeral in-process QEMU + gateway) or attach to a running daemon session (`--session`). | [Debugging](debugging.md#debug-command) |
 | `serve` | Run the remote lifecycle API. | [Daemon operation](daemon.md) |
 | `campaign` | Author campaign inputs offline, and inspect or control a lazy campaign through the local daemon. | [Campaigns](campaigns.md) |
 | `store` | Inspect or maintain a configured content store. | [Composed store](campaigns-store.md#inspect-and-collect-a-composed-store) |
@@ -93,6 +167,10 @@ Output-format values:
 | `--interactive` | Off | Pause at genesis and read interactive commands from standard input. |
 | `--save-on <fail\|always\|never>` | Default `never` | Materialize an outcome savepoint only on failure, for every outcome, or never. |
 | `--watch` | Off | Collect authenticated campaign-head updates alongside local-QEMU run evidence; other backends collect session status. |
+| `--stage <[NODE=]PATH>` | Repeatable | Deterministically stage a host path or `pack-9p` archive into the guest 9p mount (all nodes if `NODE=` is omitted). |
+| `--stage-cmd <CMD>` | Repeatable | Run a deterministic command inside the guest against the staged 9p payload. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
+| Formal oracles | Optional | Accepts all [formal oracle options](#formal-oracle-options) (local runs; rejected with `--daemon`). |
 
 `--save-on` values:
 
@@ -123,6 +201,9 @@ Exactly one of `SCENARIO` and `--compare` is required.
 | `--adversarial` | Off | Run under the hostile host-condition matrix. |
 | `--bisect` | Off | On divergence, run deterministic divergence bisection and print its report. |
 | `--compare <a> <b>` | Alternative to `SCENARIO` | Compare two existing reproduction artifacts using their embedded identities, without executing a scenario or generating a seed. |
+| `--stage <[NODE=]PATH>` | Repeatable | Deterministically stage a host path or `pack-9p` archive into the guest 9p mount (all nodes if `NODE=` is omitted). |
+| `--stage-cmd <CMD>` | Repeatable | Run a deterministic command inside the guest against the staged 9p payload. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
 
 ### `selftest`
 
@@ -148,6 +229,8 @@ uses `selftest_gate`, `selftest_scenario`, and terminal `final_outcome` records.
 | `--property <assertion>` | Required with `--at property` | Assertion ID whose violated phase supplies the boundary. |
 | `--marker <name>` | Required with `--at marker` | Guest-marker ID whose observation supplies the boundary. |
 | `--out <path>` | Default below `--artifact-dir` | Select the exported savepoint-handle path. |
+| `--checkpoint-store <dir>` | Optional | Durable exact checkpoint store directory. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
 
 The current savepoint handle schema v6 records the authenticated Campaign
 replay closure, exact boundary proof, and content-addressed predicate or
@@ -168,6 +251,8 @@ partial control trail for diagnosis.
 | `--max-virtual-time <dur>` | Required with `--until virtual-time` | Stop with timeout after this virtual-time budget. |
 | `--interactive` | Off | Drive the resumed session from standard input. |
 | `--watch` | Off | Collect live session-status updates. |
+| `--checkpoint-store <dir>` | Optional | Durable exact checkpoint store directory. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
 
 ### `replay`
 
@@ -178,11 +263,17 @@ partial control trail for diagnosis.
 | `--to <savepoint>` | Optional | Live-replay the artifact, then validate a target savepoint handle or checkpoint hash as its typed prefix. A v4 artifact can resolve its own terminal checkpoint hash without a separate store object. |
 | `--bisect <other-artifact>` | Optional | Live-replay both artifacts, then locate their first evidence divergence. |
 | `--bounded-scheduler-preemption` | Off | Inject and require authenticated bounded host scheduler preemption during live QEMU replay. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
+| Formal oracles | Optional | Accepts all [formal oracle options](#formal-oracle-options) (local runs; rejected with `--daemon`). |
 
 The v4 artifact's live recipe declares its fingerprint evidence scope. Run,
-verify, and fuzz use the full execution stream; search uses one terminal
-sample per VM node. Interactive control recipes are rejected until exact command
-timing can be reproduced.
+verify, and fuzz use the full execution stream; search, branch, and interactive
+session artifacts retain a declared terminal snapshot with one sample per VM
+node. Fresh, session-owned interactive runs that end with an authoritative
+operator-stopped final snapshot (`stop`) are captured as replayable failure
+artifacts and replayed through a fresh guarded interactive QEMU session; replay
+rejects interactive artifacts that carry a campaign replay closure, a branch
+recipe, a non-genesis initial schedule, or a non-`stopped` terminal outcome.
 
 ### `search`
 
@@ -196,6 +287,7 @@ timing can be reproduced.
 | `--findings-out <path>` | Content-addressed path below `<artifact-dir>/findings`, written only when a finding is retained | Write the signed findings ledger to this path. An explicit path is written even when no finding is retained. |
 | `--schedule-named-truths <path>` | Optional | Load schedule-named assertion truth data. |
 | `--retained-evidence <path>` | Optional | Load authenticated backend-retained assertion evidence. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
 
 Search policy values:
 
@@ -220,6 +312,7 @@ Supply the family either positionally or with `--family`, never both.
 | `--corpus <path>` | Optional | Seed and regression corpus directory. |
 | `--on-violation <stop\|collect>` | Default `stop` | Stop at the first property/timeout finding or retain findings through the run budget. |
 | `--findings-out <path>` | Content-addressed path below `<artifact-dir>/findings`, written only when a finding is retained | Write the signed findings ledger to this path. An explicit path is written even when no finding is retained. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
 
 ### `triage`
 
@@ -266,6 +359,14 @@ The four coordinate selectors are mutually exclusive.
 | `--checkpoint-stride <n>` | Optional | Bound reverse-step replay distance with opportunistic checkpoints. |
 | `--record-transcript <path>` | Off | Exclusively create a bounded branch-local guest-channel transcript. |
 | `--guest-idle-timeout <dur>` | `30s` | Fail and clean up when a guest agent produces no response for this duration. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options). |
+| Formal oracles | Optional | Accepts all [formal oracle options](#formal-oracle-options) (local runs; rejected with `--daemon`). |
+
+Passing a positional `ARTIFACT|SAVEPOINT` runs locally without `--daemon` by
+launching an ephemeral in-process `LifecycleControlPlane` and
+`crucible-qemu-debug-gateway` listener, replaying to the requested boundary,
+running the verb, and cleaning up on exit. Only `debug --session` requires a
+running daemon and `--daemon`.
 
 Debugger verbs:
 
@@ -274,7 +375,7 @@ Debugger verbs:
 | `attach-gdb` | None | Open the mediated gdbstub channel. |
 | `fork-debug` | None | Create the explicit non-canonical whole-world branch required for guest introspection. |
 | `goto` | `<coord>` | Move to another accepted debug coordinate. |
-| `reverse-step` | `instruction`, `quantum`, `event`, `assertion`, or `timer` | Step backward by one deterministic grain. |
+| `reverse-step` | `instruction`, `decision`, `quantum`, `event`, `assertion`, or `timer` | Step backward by one deterministic grain. |
 | `reverse-continue` | `<condition>` | Continue backward to a matching condition. |
 | `exec` | `-- <argv...>` | Execute argv directly through the forked guest agent. |
 | `pty` | `[--columns <n>] [--rows <n>] -- <argv...>` | Bridge a local terminal to a guest PTY. |
@@ -282,9 +383,13 @@ Debugger verbs:
 
 ### `serve`
 
+At least one of `--listen` or `--campaign-socket` is required. Omitting
+`--listen` runs `serve` in Unix-socket-only mode with no TCP port and no
+`--trusted-unauthenticated-bind`.
+
 | Option | Required/default | Meaning |
 | --- | --- | --- |
-| `--listen <addr>` | Required | Bind the HTTP/2 lifecycle API. TLS is selected by the server TLS options. |
+| `--listen <addr>` | Optional when `--campaign-socket` is set; required otherwise | Bind the HTTP/2 lifecycle API. TLS is selected by the server TLS options. |
 | `--max-sessions <n>` | Optional; must be greater than zero | Cap concurrent live sessions. |
 | `--production-qemu` | Off | Host inline scenarios with the packaged production QEMU lifecycle instead of the quiescent API-test loop. |
 | `--qemu-rendezvous-ticks <n>` | Optional positive count; production QEMU only | Cap production-QEMU runs at this deterministic exact-tick rendezvous interval. |
@@ -293,8 +398,9 @@ Debugger verbs:
 | `--tls-cert <path>` | Required with the other server TLS paths | Server certificate chain. |
 | `--tls-key <path>` | Required with the other server TLS paths | Server private key. |
 | `--client-ca <path>` | Required with the other server TLS paths | CA used to authenticate client certificates. |
-| `--trusted-unauthenticated-bind` | Required for cleartext | Explicitly trust an unauthenticated bind; conflicts with TLS. |
+| `--trusted-unauthenticated-bind` | Required only for cleartext TCP `--listen` | Explicitly trust an unauthenticated TCP bind; conflicts with TLS; unnecessary in Unix-socket-only mode. |
 | `--debug-role <sha256=capability,...>` | Repeatable; authenticated server | Map a client leaf-certificate fingerprint to `observe`, `control`, `mutate`, `shell`, and/or `admin`. |
+| Guest assets & run-state | Optional | Accepts all [guest asset and run-state options](#guest-asset-and-run-state-options) (`--kernel`, `--root-image`, `--initrd`, `--kernel-cmdline`, `--root-image-format`, `--node-root-image`, `--node-kernel`, `--node-initrd`, `--run-state-root`, defaulting to `<campaign-state>/run-state` when `--campaign-state` is set). |
 
 The following `serve` options host the local campaign service. Every one
 except `--campaign-socket` requires `--campaign-socket`. See
@@ -302,17 +408,17 @@ except `--campaign-socket` requires `--campaign-socket`. See
 
 | Option | Required/default | Meaning |
 | --- | --- | --- |
-| `--campaign-socket <path>` | Optional | Host the local campaign service on this managed Unix socket. |
+| `--campaign-socket <path>` | Optional (required if `--listen` is omitted) | Host the local campaign service on this managed Unix socket. |
 | `--campaign-socket-mode <octal>` | Default `600` | Set the managed campaign socket's Unix permission bits in octal. |
 | `--campaign-state <path>` | Optional | Retain local campaign objects and refs below this existing directory. |
 | `--campaign-policy <path>` | Optional | Load the strict local campaign peer policy from this file. |
 | `--campaign-store <path>` | Optional | Load a strict composed campaign repository-store deployment. |
 | `--campaign-component-authority <path>` | Optional | Load distinct planner/debugger component authority keys from this file. |
 | `--campaign-import-manifest <path>` | Repeatable; conflicts with `--read-only` | Import verified campaign creation artifacts before binding the socket. |
-| `--campaign-runtime <name>` | Repeatable; requires `--campaign-component-authority` and `--campaign-executor-socket`; conflicts with `--read-only` | Attach the packaged planner and an authenticated local executor to a campaign. |
-| `--campaign-runtime-all` | Requires `--campaign-component-authority`, `--campaign-executor-socket`, and `--campaign-packaged-executor`; conflicts with `--campaign-runtime` and `--read-only` | Attach every authenticated campaign in the bounded local catalog. |
-| `--campaign-executor-socket <path>` | Repeatable; conflicts with `--read-only` | Connect one attached campaign runtime to this owner-only Unix socket; repeat in runtime order unless a packaged pool shares one endpoint. |
-| `--campaign-packaged-executor <path>` | Requires `--campaign-component-authority`, `--campaign-executor-socket`, and `--production-qemu`; conflicts with `--read-only` | Start one scenario-catalogued packaged QEMU pool from this deployment file. |
+| `--campaign-runtime <name>` | Repeatable; requires `--campaign-component-authority` and either `--campaign-executor-socket` or `--campaign-packaged-executor`; conflicts with `--read-only` | Attach the packaged planner and an authenticated local executor to a campaign. |
+| `--campaign-runtime-all` | Requires `--campaign-component-authority` and `--campaign-packaged-executor`; conflicts with `--campaign-runtime` and `--read-only` | Attach every authenticated campaign in the bounded local catalog. |
+| `--campaign-executor-socket <path>` | Repeatable; defaults to `<campaign-state>/executor.sock` when `--campaign-packaged-executor` is set; conflicts with `--read-only` | Connect one attached campaign runtime to this owner-only Unix socket; repeat in runtime order unless a packaged pool shares one endpoint. |
+| `--campaign-packaged-executor [<path>]` | Optional `<path>`; requires `--campaign-component-authority`, `--production-qemu`, and `--campaign-runtime` or `--campaign-runtime-all`; conflicts with `--read-only` | Start one scenario-catalogued packaged QEMU pool. With no `<path>`, starts an unprivileged non-root local executor pool with zero deployment TOML; with `<path>`, loads a version-2 deployment file (`isolation = "unprivileged"` or `"guarded"`). |
 | `--campaign-maintenance-interval-ms <milliseconds>` | Requires `--campaign-store`; conflicts with `--read-only` | Run bounded campaign-store maintenance at this fixed cadence. |
 | `--campaign-maintenance-write-back-transfers <n>` | Requires `--campaign-maintenance-interval-ms` | Complete at most this many write-back transfers per maintenance pass. |
 | `--campaign-maintenance-s3-nodes <n>` | Requires `--campaign-maintenance-interval-ms` | Visit at most this many S3 leaves per maintenance pass. |
@@ -419,9 +525,9 @@ Findings:
 
 | Subcommand | Arguments and options | Purpose |
 | --- | --- | --- |
-| `replay` | `NAME --snapshot <SNAPSHOT> --finding <FINDING> [--minimized]` | Replay one authenticated finding reproduction through its pure oracle; `--minimized` replays the authenticated minimized reproduction when present. |
+| `replay` | `NAME --snapshot <SNAPSHOT> --finding <FINDING> [--minimized] [--bounded-scheduler-preemption \| --hash-only]` plus [formal oracle options](#formal-oracle-options) | Replay one authenticated finding reproduction; `--minimized` replays the authenticated minimized reproduction when present, `--bounded-scheduler-preemption` injects and requires authenticated bounded host scheduler preemption during live QEMU replay, and `--hash-only` verifies only the authenticated model reproduction hash without launching QEMU (conflicts with `--bounded-scheduler-preemption`). |
 | `triage` | `NAME --snapshot <SNAPSHOT>` plus the [`triage`](#triage) policy, minimization, and report options | Project and minimize the authenticated findings retained by one snapshot. |
-| `debug` | `NAME --snapshot <SNAPSHOT> --finding <FINDING> --node <ID> [--gdb-listen <ADDR>] [--writable]` (default listener `127.0.0.1:0`) | Open an authenticated retained finding checkpoint in the debug relay. `--writable` forks a private non-canonical branch before exposing the GDB relay. |
+| `debug` | `NAME --snapshot <SNAPSHOT> --finding <FINDING> --node <ID> [--gdb-listen <ADDR>] [--writable]` (default listener `127.0.0.1:0`) plus [formal oracle options](#formal-oracle-options) | Open an authenticated retained finding checkpoint in the debug relay. `--writable` forks a private non-canonical branch before exposing the GDB relay. |
 | `finding-bundle export` | `NAME --snapshot <SNAPSHOT> --finding <FINDING> --source-state <PATH> --source-policy <PATH> --source-store <PATH> --output <DIR> [--maximum-checkpoint-bytes <BYTES>]` (default `1073741824`) | Export one finding and its complete executable archive from a stopped owner into a new directory. |
 | `finding-bundle verify` | `<DIR> [--role <ROLE>] [--exact]` | Verify archived evidence offline; `--exact` repeats the retained production boundary in a fresh local QEMU lifecycle. |
 | `finding-bundle midpoint` | `<DIR> --node <ID> [--role <ROLE>] [--maximum-checkpoint-bytes <BYTES>]` | Open an archived exact checkpoint in a private read-only QEMU session with this node's gdbstub attached. |
@@ -434,11 +540,12 @@ Findings:
 
 ### `store`
 
-Every `store` subcommand names a strict composed repository-store deployment
-file, written `STORE` below.
+Except for `pack-9p`, every `store` subcommand names a strict composed
+repository-store deployment file, written `STORE` below.
 
 | Subcommand | Arguments and options | Purpose |
 | --- | --- | --- |
+| `pack-9p` | `<PATH>` | Deterministically pack a host file or directory tree into a content-addressed 9p staging artifact suitable for `--stage` or 9p I/O sub-nodes. |
 | `status` | `<STORE>` | Describe one exact admitted store graph without accessing object bytes. |
 | `ensure` | `<CONTENT_ID> --in <STORE>` | Read and authenticate one complete object without repair or promotion. |
 | `verify` | `<STORE>` | Authenticate every bounded physical placement in one stable generation. |

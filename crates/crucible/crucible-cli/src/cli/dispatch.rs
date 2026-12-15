@@ -100,6 +100,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
     let run_plan = match &cli.command {
         Commands::Run(args) => {
             let mut plan = plan_run_invocation(args, &run_store_root)?;
+            plan.artifact_dir = cli.artifact_dir.clone();
             plan.campaign_deployment = cli.campaign_deployment.clone();
             if let Some(seed) = run_identity_seed {
                 pin_run_invocation_seed(&mut plan, seed)?;
@@ -111,6 +112,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
     let verify_plan = match &cli.command {
         Commands::Verify(args) => {
             let mut plan = plan_verify_invocation(args, &run_store_root)?;
+            plan.artifact_dir = cli.artifact_dir.clone();
             plan.campaign_deployment = cli.campaign_deployment.clone();
             Some(plan)
         }
@@ -119,6 +121,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
     let save_plan = match &cli.command {
         Commands::Save(args) => {
             let mut plan = plan_save_invocation(args, &run_store_root, &cli.artifact_dir)?;
+            plan.run_plan.artifact_dir = cli.artifact_dir.clone();
             plan.run_plan.campaign_deployment = cli.campaign_deployment.clone();
             if let Some(seed) = run_identity_seed {
                 pin_run_invocation_seed(&mut plan.run_plan, seed)?;
@@ -130,6 +133,7 @@ pub(super) fn dispatch(cli: &Cli) -> Result<(), CliError> {
     let resume_plan = match &cli.command {
         Commands::Resume(args) => {
             let mut plan = plan_resume_invocation(args, &run_store_root)?;
+            plan.artifact_dir = cli.artifact_dir.clone();
             plan.campaign_deployment = cli.campaign_deployment.clone();
             Some(plan)
         }

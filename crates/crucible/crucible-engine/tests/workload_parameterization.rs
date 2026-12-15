@@ -200,10 +200,35 @@ fn config_tree_change_changes_scenario_id_and_reproduces() -> Result<(), EngineE
 }
 
 #[test]
-fn workload_parameterization_rejects_invalid_or_duplicate_values() {
+fn generic_cmdline_scalar_keys_are_unrestricted_and_change_identity() -> Result<(), EngineError> {
+    let repeated_targets = form_with_cmdline("console=ttyS0 target=a target=b")?;
+    let repeated_rates = form_with_cmdline("console=ttyS0 rate=50 rate=100")?;
+    let empty_count = form_with_cmdline("console=ttyS0 count=")?;
+    let custom_app_keys = form_with_cmdline("console=ttyS0 rate=50 app.mode=replay")?;
+
+    assert_ne!(repeated_targets.world().id(), repeated_rates.world().id());
+    assert_ne!(repeated_targets.id(), repeated_rates.id());
+    assert_ne!(repeated_rates.world().id(), empty_count.world().id());
+    assert_ne!(repeated_rates.id(), empty_count.id());
+    assert_ne!(repeated_rates.world().id(), custom_app_keys.world().id());
+    assert_ne!(repeated_rates.id(), custom_app_keys.id());
+
+    assert_individually_reproducible(&repeated_targets)?;
+    assert_individually_reproducible(&repeated_rates)?;
+    assert_individually_reproducible(&empty_count)?;
+    assert_individually_reproducible(&custom_app_keys)?;
+    Ok(())
+}
+
+#[test]
+fn workload_parameterization_rejects_invalid_helpers_and_config_trees() {
     assert_invalid_scalar_value(GuestWorkloadScalarParameter::new(
         GuestWorkloadParameterKey::Rate,
         "",
+    ));
+    assert_invalid_scalar_value(GuestWorkloadScalarParameter::new(
+        GuestWorkloadParameterKey::Target,
+        "server 8080",
     ));
     assert_invalid_config_mount(GuestWorkloadConfigTreeRef::read_only_ninep(
         blob("ninep-workload-config-v1"),
@@ -214,16 +239,6 @@ fn workload_parameterization_rejects_invalid_or_duplicate_values() {
         "/etc/work,load",
     ));
 
-    assert_duplicate_scalar_parameter(World::from_nodes(vec![world_node(
-        "client",
-        "console=ttyS0 rate=50 rate=100",
-        None,
-    )]));
-    assert_invalid_world_scalar_value(World::from_nodes(vec![world_node(
-        "client",
-        "console=ttyS0 count=",
-        None,
-    )]));
     assert_unsupported_config_tree(
         World::from_nodes(vec![world_node(
             "client",
@@ -272,14 +287,7 @@ fn workload_parameterization_rejects_invalid_or_duplicate_values() {
 }
 
 #[test]
-fn workload_parameterization_rejects_malformed_toml_and_binary_forms() -> Result<(), EngineError> {
-    let form = form_with_cmdline("console=ttyS0 crucible.workload=httpget rate=50 padxxxxx")?;
-    let duplicate_toml = replace_once(form.to_canonical_toml()?, "padxxxxx", "rate=100");
-    assert_duplicate_scalar_parameter(ScenarioDefForm::from_canonical_toml(&duplicate_toml));
-
-    let duplicate_bytes = replace_ascii_once(form.to_compact_binary(), "padxxxxx", "rate=100");
-    assert_duplicate_scalar_parameter(ScenarioDefForm::from_compact_binary(&duplicate_bytes));
-
+fn workload_config_tree_rejects_malformed_toml_and_binary_forms() -> Result<(), EngineError> {
     let config = GuestWorkloadConfigTreeRef::read_only_ninep(
         blob("ninep-workload-config-v1"),
         "/etc/workload",
@@ -468,20 +476,6 @@ fn assert_invalid_config_mount<T: std::fmt::Debug>(result: Result<T, EngineError
     match result {
         Err(EngineError::WorkloadConfigTreeInvalidMount { .. }) => {}
         other => panic!("expected invalid workload config-tree mount, got {other:?}"),
-    }
-}
-
-fn assert_duplicate_scalar_parameter<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeDuplicateWorkloadParameter { .. }) => {}
-        other => panic!("expected duplicate workload scalar parameter, got {other:?}"),
-    }
-}
-
-fn assert_invalid_world_scalar_value<T: std::fmt::Debug>(result: Result<T, EngineError>) {
-    match result {
-        Err(EngineError::WorldNodeInvalidWorkloadParameterValue { .. }) => {}
-        other => panic!("expected invalid world scalar parameter value, got {other:?}"),
     }
 }
 

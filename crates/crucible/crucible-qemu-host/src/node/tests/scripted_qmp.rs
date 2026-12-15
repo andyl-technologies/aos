@@ -694,12 +694,19 @@ impl QemuQmpMachineControlChannel for ScriptedQmpMachineControl {
     fn install_hot_fork_child_process_contract(
         &mut self,
         names: &crate::QmpHotForkChildProcessContractNames,
-        _cgroup: std::os::fd::BorrowedFd<'_>,
-        _cgroup_procs: std::os::fd::BorrowedFd<'_>,
+        cgroup: Option<(std::os::fd::BorrowedFd<'_>, std::os::fd::BorrowedFd<'_>)>,
         _cancellation: std::os::fd::BorrowedFd<'_>,
         identity: crate::QmpHotForkChildProcessContractIdentity,
         template_generation: u64,
     ) -> Result<crate::QmpHotForkChildProcessContractState, QemuNodeChannelError> {
+        if names.cgroup_placement_bound() != cgroup.is_some()
+            || cgroup.is_some() != identity.cgroup_placement_bound()
+        {
+            return Err(QemuNodeChannelError::new(
+                "install scripted hot-fork child process contract",
+                "cgroup names, descriptors, and identity must be all-or-nothing",
+            ));
+        }
         self.log
             .lock()
             .unwrap()

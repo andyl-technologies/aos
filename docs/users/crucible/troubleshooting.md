@@ -22,10 +22,13 @@ retain both the artifact and complete packaged QEMU
 closure. Those errors mean the fresh guest execution did not reproduce the
 recording; they are not ordinary assertion failures.
 
-An interactive run can finish normally, but Crucible will reject live-QEMU
-failure-artifact capture until interactive commands can be recorded and replayed
-at exact scheduler coordinates. Re-run non-interactively to produce a portable
-artifact.
+An interactive run can capture a replayable v4 artifact when it executes as a
+fresh, session-owned run and ends via an operator `stop` command with an
+authoritative retained final snapshot and terminal all-node fingerprints.
+Interactive artifact capture or replay is rejected if the session lacks a
+retained operator-stopped snapshot, carries a campaign replay closure or branch
+recipe, or starts from a non-genesis schedule; re-run non-interactively or end
+the fresh interactive session cleanly with `stop`.
 
 ### Verify divergence
 
@@ -118,27 +121,46 @@ atomic-patch hash, shared-memory ABI, and plugin ABI before launch.
 
 ### Kernel or root image is missing
 
-The packaged binary has compile-time asset paths. A binary built directly with
-Cargo may not. Either run the packaged binary or set:
+`crucible-controller` is Apache-2.0 licensed and is forbidden from embedding
+store paths to QEMU, the plugin, the debugger gateway, the guest kernel, or
+fixtures. Instead, the packaged suite's `$out/bin/crucible` is a runtime
+wrapper script that exports default `CRUCIBLE_*` environment variables (such as
+`CRUCIBLE_QEMU`, `CRUCIBLE_PLUGIN`, `CRUCIBLE_DEBUG_GATEWAY`,
+`CRUCIBLE_KERNEL`, `CRUCIBLE_ROOT_IMAGE`, and `CRUCIBLE_KERNEL_CMDLINE`) before
+invoking `crucible-controller`. A bare `crucible-controller` binary or a binary
+built directly with Cargo does not run through that wrapper. Either run the
+packaged `$out/bin/crucible` wrapper or set:
 
 ```text
 CRUCIBLE_KERNEL
 CRUCIBLE_ROOT_IMAGE
-CRUCIBLE_RUN_STATE_ROOT
 ```
 
-`CRUCIBLE_RUN_STATE_ROOT` must name a writable directory that persists across
-CLI restarts. Use `CRUCIBLE_INITRD` only when the guest requires one.
+`CRUCIBLE_RUN_STATE_ROOT` (or `--run-state-root`) is optional: when unset,
+Crucible defaults it to `<artifact-dir>/run-state` (or
+`<campaign-state>/run-state` in `serve`). Use `CRUCIBLE_INITRD` only when the
+guest requires one, and supply `CRUCIBLE_KERNEL_AARCH64`,
+`CRUCIBLE_ROOT_IMAGE_AARCH64`, and `CRUCIBLE_KERNEL_CMDLINE_AARCH64` together
+for cross-architecture AArch64 guests on `x86_64-linux`.
 
-### Campaign deployment or host-resource admission failed
+### Campaign deployment or attempt-root admission failed
 
-Local QEMU runs require a provisioned deployment selected by the global
-`--campaign-deployment PATH`, `CRUCIBLE_CAMPAIGN_DEPLOYMENT`, or
-`/etc/crucible/packaged-executor.toml`. The file must meet the exact ownership,
-mode, and version requirements in [campaign setup](campaigns-host.md#start-the-single-host-owner).
-The same setup describes the dedicated cgroup-v2 root, ext4 project quotas,
-reserved project IDs, and child credentials. Package installation does not
-create them, and an arbitrary temporary directory is not an alternative.
+Ordinary local QEMU runs default to strictly non-root execution without a
+deployment file (Crucible never auto-reads `/etc/crucible/packaged-executor.toml`).
+Host-resource admission fails with exit `4` in two cases:
+
+- **Attempt root on `tmpfs`/`ramfs`**: VM CoW overlays require a disk-backed
+  filesystem (`O_DIRECT` and RAM safety). If `CRUCIBLE_LOCAL_ATTEMPT_ROOT` is
+  empty or points to a `tmpfs`/`ramfs` mount, or if all default fallbacks
+  (`<artifact-dir>/attempts`, `$XDG_CACHE_HOME/crucible/attempts`,
+  `/var/tmp/crucible-attempts-<euid>`) are RAM-backed, set
+  `CRUCIBLE_LOCAL_ATTEMPT_ROOT` to a writable disk-backed directory.
+- **Explicit `--campaign-deployment` or `CRUCIBLE_CAMPAIGN_DEPLOYMENT` invalid**:
+  explicit deployment opt-in fails closed if the file is missing, mutable, or
+  malformed. Check the exact ownership, `0600` mode, version-2 schema, and
+  (for `isolation = "guarded"`) the dedicated cgroup-v2 root, ext4 project
+  quotas, reserved project IDs, and child credentials in
+  [campaign setup](campaigns-host.md#start-the-single-host-owner).
 
 ### Execution shape or capability is refused
 

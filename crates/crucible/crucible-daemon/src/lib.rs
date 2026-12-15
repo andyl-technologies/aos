@@ -225,8 +225,9 @@ pub use campaign_endpoint::{
 pub use campaign_finding_handoff::{
     ArchivedFindingDebugControlPlane, ArchivedFindingDebugMidpoint, ArchivedFindingDebugSession,
     ArchivedFindingDebugSessionPair, CampaignFindingHandoffError, MaterializedFindingReplayGuest,
-    MaterializedFindingReplayGuestAssets, load_archived_finding_production_capture,
-    materialize_finding_replay_guest_assets, prepare_archived_finding_debug_midpoint,
+    MaterializedFindingReplayGuestAssets, MaterializedFindingReplayNodeGuest,
+    load_archived_finding_production_capture, materialize_finding_replay_guest_assets,
+    prepare_archived_finding_debug_midpoint,
 };
 pub use campaign_gc::{
     CampaignGcApplyError, CampaignGcApplyReport, CampaignGcApplyStatus,
@@ -327,7 +328,10 @@ pub use crucible_measurement::{
     evaluate_crucible_observation_measurement_publication, project_crucible_objective_values,
     verify_crucible_measurement_publication,
 };
-pub use crucible_qemu_host::LinuxQemuAttemptHostConfig;
+pub use crucible_qemu_host::{
+    AttemptIsolationMode, DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT, LinuxQemuAttemptHostConfig,
+    QemuAttemptHostConfig, UnprivilegedAttemptHostConfig,
+};
 pub use crucible_qemu_runner::{
     QemuAttemptExecutionRouter, QemuAttemptExecutionRouterError, QemuAttemptStartVerifier,
     QemuOrdinaryResumeRunner, QemuSelectedOriginResumeRunner, QemuSelectedOriginVerifier,
@@ -428,11 +432,12 @@ pub use finding_production_replay::{
     FindingProductionReplayCaptureMaterial, FindingProductionReplayCaptureOutcome,
     FindingProductionReplayDeployment, FindingProductionReplayExecutionSide,
     FindingProductionReplayGuestAssets, FindingProductionReplayIncomplete,
-    FindingProductionReplayRecipe, FindingProductionReplayRootImageFormat,
-    FindingProductionReplayRuntimeIdentity, FindingProductionReplaySelectedSide,
-    FindingProductionReplaySharedContext, FindingProductionReplayTerminalOutcome,
-    capture_finding_replay_deployment, capture_finding_replay_lifecycle_objects,
-    capture_finding_replay_lifecycle_objects_with_limits, capture_finding_replay_shared_context,
+    FindingProductionReplayNodeGuestAssets, FindingProductionReplayRecipe,
+    FindingProductionReplayRootImageFormat, FindingProductionReplayRuntimeIdentity,
+    FindingProductionReplaySelectedSide, FindingProductionReplaySharedContext,
+    FindingProductionReplayTerminalOutcome, capture_finding_replay_deployment,
+    capture_finding_replay_lifecycle_objects, capture_finding_replay_lifecycle_objects_with_limits,
+    capture_finding_replay_shared_context,
 };
 pub use finding_replay_capture_store::{
     FindingReplayCaptureInput, FindingReplayCaptureStore, FindingReplayCaptureStoreError,
@@ -623,11 +628,13 @@ pub(crate) use qemu_hot_fork_world_resource::{
 };
 pub(crate) use qemu_lifecycle_launcher::QemuAttemptProductionVmNodeLauncher;
 pub use qemu_resource_guard::{
+    AttemptCancellationSignal, AttemptHostResourceFactory, AttemptHostResourceOwner,
     ComposedQemuAttemptResourceGuard, ComposedQemuAttemptResourceGuardFactory,
     LinuxQemuAttemptHostResourceFactory, LinuxQemuAttemptHostResourceOwner,
     MAX_QEMU_ATTEMPT_GENERATION_NODES, QemuAttemptCancellationSignal, QemuAttemptGenerationLease,
     QemuAttemptGenerationResourceOwner, QemuAttemptHostResourceFactory,
     QemuAttemptHostResourceOwner, SharedQemuAttemptHostResourceFactory,
+    UnprivilegedAttemptHostResourceFactory, UnprivilegedAttemptHostResourceOwner,
 };
 pub use repository_admission::RepositoryAttemptAdmission;
 
@@ -652,15 +659,17 @@ pub use vm_lifecycle::{
     ProductionNetworkQueueEvidence, ProductionNodeFaultEvidence,
     ProductionVmExactNodeRestoreAdmission, ProductionVmExactNodeRestoreAdmissions,
     ProductionVmLifecycleConfig, ProductionVmLifecycleLoop, ProductionVmLifecycleResumeState,
-    ProductionVmNodeGeneration, ProductionVmNodeLaunch, ProductionVmNodeLaunchRequest,
-    ProductionVmNodeLauncher, ProductionVmNodeLease, ProductionVmNodeReplayLaunchProfile,
-    ProductionVmPortableReplayAssetPaths, ProductionVmPortableReplayGuestAssetPaths,
+    ProductionVmNodeAssetOverrides, ProductionVmNodeGeneration, ProductionVmNodeLaunch,
+    ProductionVmNodeLaunchRequest, ProductionVmNodeLauncher, ProductionVmNodeLease,
+    ProductionVmNodeReplayLaunchProfile, ProductionVmPortableReplayAssetPaths,
+    ProductionVmPortableReplayGuestAssetPaths, ProductionVmPortableReplayNodeAssetPaths,
     ProductionVmRamPagingError, ProductionVmRamPagingStats,
-    ProductionVmReplayExactNodeRestoreAdmission, build_production_vm_exact_resume_lifecycle,
-    build_production_vm_lifecycle_loop_with_launcher, collect_signal_artifact_objects,
-    collect_signal_artifact_objects_bounded, collect_signal_artifact_objects_with_budget,
-    decode_authenticated_production_exact_checkpoint, open_exact_checkpoint_closure,
-    production_vm_search_frontier, retire_production_exact_checkpoint_catalog,
+    ProductionVmReplayExactNodeRestoreAdmission, QemuRootImageFormat,
+    build_production_vm_exact_resume_lifecycle, build_production_vm_lifecycle_loop_with_launcher,
+    collect_signal_artifact_objects, collect_signal_artifact_objects_bounded,
+    collect_signal_artifact_objects_with_budget, decode_authenticated_production_exact_checkpoint,
+    open_exact_checkpoint_closure, production_vm_search_frontier,
+    retire_production_exact_checkpoint_catalog,
 };
 #[cfg(target_os = "linux")]
 pub use vm_lifecycle::{

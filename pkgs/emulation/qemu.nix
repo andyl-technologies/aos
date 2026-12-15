@@ -22,6 +22,7 @@
   dtc,
   blake3-c,
   libcap-ng,
+  libseccomp,
   libusb1,
   libgcrypt,
   gnutls,
@@ -338,6 +339,7 @@
     ]
     ++ lib.optionals (!isDarwinCross) [
       "--enable-cap-ng"
+      "--enable-seccomp"
       "--enable-libusb"
       "--disable-nettle"
       "--enable-gcrypt"
@@ -353,6 +355,7 @@
     ++ lib.optional stdenv.hostPlatform.isLinux "--extra-ldflags=-Wl,--push-state,--no-as-needed,-l:libgcc_s.so.1,--pop-state"
     ++ lib.optionals isDarwinCross [
       "--disable-cap-ng"
+      "--disable-seccomp"
       "--disable-libusb"
       "--disable-nettle"
       "--disable-gcrypt"
@@ -400,6 +403,7 @@
     ]
     ++ lib.optionals (!isDarwinCross) [
       libcap-ng
+      libseccomp
       libusb1
       libgcrypt
       gnutls

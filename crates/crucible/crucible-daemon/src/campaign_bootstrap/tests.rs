@@ -2057,4 +2057,121 @@ fn managed_store_maintenance_round_robins_and_resumes_exact_s3_cursors() {
     assert_eq!(client.aborted(), 2);
 }
 
+#[test]
+fn load_policy_allows_root_owned_read_only_files_for_non_root_service() {
+    let service_uid = 10_001;
+    let service_gid = 10_001;
+
+    // Service-owned read-only / private files remain allowed.
+    assert!(deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        service_uid,
+        service_gid,
+        0o100_600,
+        service_uid,
+        service_gid,
+    ));
+    assert!(deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        service_uid,
+        service_gid,
+        0o100_644,
+        service_uid,
+        service_gid,
+    ));
+
+    // Root-owned (0, 0) non-group/world-writable policy files (e.g.
+    // `/etc/crucible/campaign-policy.toml` deployed by Nix/systemd) are allowed.
+    assert!(deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        0,
+        0,
+        0o100_644,
+        service_uid,
+        service_gid,
+    ));
+    assert!(deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        0,
+        0,
+        0o100_444,
+        service_uid,
+        service_gid,
+    ));
+
+    // Group- or world-writable root-owned files, mixed owners, foreign owners,
+    // and non-regular files are rejected fail-closed.
+    assert!(!deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        0,
+        0,
+        0o100_664,
+        service_uid,
+        service_gid,
+    ));
+    assert!(!deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        0,
+        0,
+        0o100_646,
+        service_uid,
+        service_gid,
+    ));
+    assert!(!deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        0,
+        service_gid,
+        0o100_644,
+        service_uid,
+        service_gid,
+    ));
+    assert!(!deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        service_uid,
+        0,
+        0o100_644,
+        service_uid,
+        service_gid,
+    ));
+    assert!(!deployment_files::is_allowed_policy_file_owner_and_mode(
+        true,
+        20_002,
+        20_002,
+        0o100_644,
+        service_uid,
+        service_gid,
+    ));
+    assert!(!deployment_files::is_allowed_policy_file_owner_and_mode(
+        false,
+        0,
+        0,
+        0o040_755,
+        service_uid,
+        service_gid,
+    ));
+
+    // Exercise `load_policy` end-to-end against a real root-owned read-only
+    // regular file when present on the host: it must pass ownership/mode
+    // validation rather than failing with `InvalidPolicyFile`.
+    for candidate in ["/etc/hosts", "/etc/passwd"] {
+        let path = std::path::Path::new(candidate);
+        if let Ok(meta) = fs::symlink_metadata(path)
+            && meta.is_file()
+            && meta.uid() == 0
+            && meta.gid() == 0
+            && meta.mode() & 0o022 == 0
+        {
+            let err = match deployment_files::load_policy(path, service_uid, service_gid) {
+                Ok(_) => panic!("system file is not valid campaign policy TOML"),
+                Err(err) => err,
+            };
+            assert!(
+                !matches!(err, CampaignLocalServiceError::InvalidPolicyFile),
+                "root-owned read-only file {candidate} must pass ownership/mode validation, got: {err}"
+            );
+            break;
+        }
+    }
+}
+
 mod deployment_contracts;

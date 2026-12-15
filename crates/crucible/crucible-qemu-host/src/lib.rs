@@ -35,6 +35,8 @@
 
 mod artifact_identity;
 mod async_driver;
+#[cfg(target_os = "linux")]
+mod attempt_host;
 // Per-node cancellation eventfds shared by the cgroup authority and contracts.
 #[cfg(target_os = "linux")]
 mod cancellation_fanout;
@@ -93,6 +95,8 @@ mod storage_fault_resolver;
 #[cfg(target_os = "linux")]
 mod supervision;
 mod unix_socket_path;
+#[cfg(target_os = "linux")]
+mod unprivileged_attempt_host;
 
 pub use artifact_identity::{
     QemuLaunchArtifactIdentity, QemuLaunchArtifactIdentityError, normalize_qemu_build_id,
@@ -106,6 +110,8 @@ pub use async_driver::{
     assert_async_driver_quantum_hot_path_is_shmem_only, await_bounded_lifecycle_event,
     run_bounded_qemu_node_step,
 };
+#[cfg(target_os = "linux")]
+pub use attempt_host::{AttemptIsolationMode, QemuAttemptHostConfig};
 pub use checkpoint::{
     QemuHostIoCheckpoint, QemuHostIoCheckpointCodecError, QemuLive9pIoServicerCheckpoint,
     QemuLiveBlockIoServicerCheckpoint, QemuNetworkTransportCheckpoint,
@@ -287,9 +293,9 @@ pub use qmp::{
     QmpError, QmpGreeting, QmpHotForkBlockBarrierState, QmpHotForkBlockSealCandidate,
     QmpHotForkBlockSealRequest, QmpHotForkBlockSealState, QmpHotForkBlockSealedRoot,
     QmpHotForkBlockSnapshotBinding, QmpHotForkBlockSnapshotBindingError,
-    QmpHotForkBlockSnapshotRoot, QmpHotForkBlockSourceProof, QmpHotForkChildConsoleState,
-    QmpHotForkChildDiagnosticState, QmpHotForkChildFile, QmpHotForkChildFileRoot,
-    QmpHotForkChildFilesState, QmpHotForkChildProcessContractIdentity,
+    QmpHotForkBlockSnapshotRoot, QmpHotForkBlockSourceProof, QmpHotForkChildCgroupIdentity,
+    QmpHotForkChildConsoleState, QmpHotForkChildDiagnosticState, QmpHotForkChildFile,
+    QmpHotForkChildFileRoot, QmpHotForkChildFilesState, QmpHotForkChildProcessContractIdentity,
     QmpHotForkChildProcessContractNames, QmpHotForkChildProcessContractState,
     QmpHotForkChildProcessPhase, QmpHotForkChildProcessState, QmpHotForkChildQmpState,
     QmpHotForkChildRuntimePhase, QmpHotForkChildRuntimeState, QmpHotForkOutcome,
@@ -391,6 +397,11 @@ pub use supervision::{
     parse_qemu_runtime_determinism_trace, qemu_rr_control_boundary_to_formal_events,
     qemu_rr_control_boundary_to_formal_ndjson, qemu_rr_exec_state_name,
     run_qemu_live_hot_fork_child_gate, run_qemu_live_hot_fork_child_stress_gate,
+};
+#[cfg(target_os = "linux")]
+pub use unprivileged_attempt_host::{
+    DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT, UnprivilegedAttemptCancellationSignal,
+    UnprivilegedAttemptHostConfig, UnprivilegedAttemptHostFactory, UnprivilegedAttemptHostOwner,
 };
 
 /// World-derived device producer identity retained by live I/O queues.

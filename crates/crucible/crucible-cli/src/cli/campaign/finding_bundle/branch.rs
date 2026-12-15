@@ -78,11 +78,13 @@ pub(crate) fn run_finding_bundle_branch(
     }
     let source_snapshot = inspection.manifest().source_snapshot();
     let (qemu, plugin, _) = exact::resolve_immutable_qemu(cli)?;
-    let deployment = cli
-        .campaign_deployment
-        .as_ref()
-        .ok_or_else(|| usage_error("branch requires --campaign-deployment PATH"))?;
-    let guarded = crate::cli_verify_serve::load_guarded_campaign_deployment(Some(deployment))?;
+    let deployment_path = crate::cli_verify_serve::resolve_optional_campaign_deployment_path(
+        cli.campaign_deployment.as_deref(),
+    )?;
+    let resolved_deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
+        cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
+    )?;
 
     let output_parent = args
         .output
@@ -334,7 +336,9 @@ pub(crate) fn run_finding_bundle_branch(
         crucible_campaign::CampaignFindingTriageReplayRole::VerificationOriginal,
     )
     .map_err(|error| backend_error(format!("archived QEMU capture is invalid: {error}")))?;
-    if guarded.resources.maximum_execution_quanta() < capture.recipe().lifecycle_quantum_budget {
+    if resolved_deployment.resources.maximum_execution_quanta()
+        < capture.recipe().lifecycle_quantum_budget
+    {
         return Err(backend_error(
             "local host cannot admit captured branch budget",
         ));
@@ -346,9 +350,11 @@ pub(crate) fn run_finding_bundle_branch(
         &std::env::temp_dir(),
     )
     .map_err(|error| backend_error(format!("finding guest assets are invalid: {error}")))?;
-    guests
-        .grant_read_only_access_to_child_group(guarded.host.child_group_id())
-        .map_err(CliError::Io)?;
+    if let Some(gid) = resolved_deployment.host.guarded_child_group_id() {
+        guests
+            .grant_read_only_access_to_child_group(gid)
+            .map_err(CliError::Io)?;
+    }
     let lifecycle = exact::lifecycle_config(
         &qemu,
         &plugin,
@@ -375,7 +381,7 @@ pub(crate) fn run_finding_bundle_branch(
             authority: &authority,
             campaign_socket: &private.path().join("campaign.sock"),
             executor_socket: &private.path().join("executor.sock"),
-            deployment,
+            deployment: deployment_path.as_deref(),
             campaign: BRANCH_NAME,
             target_attempt: attempt_id,
             lifecycle: &lifecycle,

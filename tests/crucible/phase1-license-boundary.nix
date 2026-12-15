@@ -161,6 +161,7 @@ in
                 dtc = null;
                 blake3-c = null;
                 libcap-ng = null;
+                libseccomp = null;
                 libusb1 = null;
                 libgcrypt = null;
                 gnutls = null;

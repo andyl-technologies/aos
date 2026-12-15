@@ -1333,6 +1333,17 @@ pub(super) fn cli_resume_help_and_version_surface_matches_expected_copy() {
 
 #[test]
 pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
+    macro_rules! guest_asset_help {
+        () => {
+            "kernel=Guest Linux kernel image path. Overrides CRUCIBLE_KERNEL\nroot_image=Immutable guest root filesystem image path. Overrides CRUCIBLE_ROOT_IMAGE\ninitrd=Guest initrd image path. Overrides CRUCIBLE_INITRD\nkernel_cmdline=Kernel command-line prefix. Overrides CRUCIBLE_KERNEL_CMDLINE\nroot_image_format=Immutable guest root image format\nnode_root_image=Override the immutable root image for one VM node (`NODE=PATH`, repeatable)\nnode_kernel=Override the guest kernel for one VM node (`NODE=PATH`, repeatable)\nnode_initrd=Override the initrd for one VM node (`NODE=PATH`, repeatable)\nrun_state_root=Durable run-state recovery directory. Overrides CRUCIBLE_RUN_STATE_ROOT\n"
+        };
+    }
+    macro_rules! stage_help {
+        () => {
+            "stage=Stage a host binary or directory over deterministic 9p (`[NODE=]PATH`, repeatable)\nstage_cmd=Guest executable path invoked inside `/mnt/crucible` after setup-complete\n"
+        };
+    }
+
     let snapshots = [
         (
             "run",
@@ -1352,13 +1363,49 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "oracle_mode",
                 "oracle_encoding",
                 "abstract_dedup",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
+                "stage",
+                "stage_cmd",
             ][..],
-            "about=Run a scenario to completion (local or via a daemon)\nusage=Usage: crucible run [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nuntil=Terminal condition. Default: quiescence\nmax_virtual_time=Stop with Timeout past this virtual time\nmax_quanta=Stop with Timeout at this scheduler-quantum boundary\ninteractive=Pause at genesis and drive the session interactively\nsave_on=Materialize a savepoint at the outcome. Default: never\nwatch=Stream the live status line alongside the trace\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\n",
+            concat!(
+                "about=Run a scenario to completion (local or via a daemon)\nusage=Usage: crucible run [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nuntil=Terminal condition. Default: quiescence\nmax_virtual_time=Stop with Timeout past this virtual time\nmax_quanta=Stop with Timeout at this scheduler-quantum boundary\ninteractive=Pause at genesis and drive the session interactively\nsave_on=Materialize a savepoint at the outcome. Default: never\nwatch=Stream the live status line alongside the trace\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\n",
+                guest_asset_help!(),
+                stage_help!(),
+            ),
         ),
         (
             "verify",
-            &["scenario", "runs", "adversarial", "bisect", "compare"][..],
-            "about=Prove determinism: run N times, diff fingerprints + causal logs\nusage=Usage: crucible verify [OPTIONS] <SCENARIO|--compare <a> <b>>\nscenario=Scenario file (the canonical TOML form) or its content hash\nruns=Number of runs to compare. Default: 2\nadversarial=Run the full hostile host scheduling, clock, core, and I/O matrix\nbisect=On divergence, run divergence-bisection and print the report\ncompare=Diff two existing reproduction artifacts instead of running\n",
+            &[
+                "scenario",
+                "runs",
+                "adversarial",
+                "bisect",
+                "compare",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
+                "stage",
+                "stage_cmd",
+            ][..],
+            concat!(
+                "about=Prove determinism: run N times, diff fingerprints + causal logs\nusage=Usage: crucible verify [OPTIONS] <SCENARIO|--compare <a> <b>>\nscenario=Scenario file (the canonical TOML form) or its content hash\nruns=Number of runs to compare. Default: 2\nadversarial=Run the full hostile host scheduling, clock, core, and I/O matrix\nbisect=On divergence, run divergence-bisection and print the report\ncompare=Diff two existing reproduction artifacts instead of running\n",
+                guest_asset_help!(),
+                stage_help!(),
+            ),
         ),
         (
             "selftest",
@@ -1376,8 +1423,20 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "marker",
                 "out",
                 "checkpoint_store",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Run to a savepoint and export it as a resumable checkpoint\nusage=Usage: crucible save [OPTIONS] --at <virtual-time|quiescence|property|marker> <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nat=Where to stop and save. Required\nlabel=Human label for the savepoint\nmax_virtual_time=Coordinate for --at virtual-time\nproperty=Assertion selector for --at property\nmarker=Guest marker selector for --at marker\nout=Write the exported savepoint handle here. Default: --artifact-dir\ncheckpoint_store=Durable exact checkpoint store directory\n",
+            concat!(
+                "about=Run to a savepoint and export it as a resumable checkpoint\nusage=Usage: crucible save [OPTIONS] --at <virtual-time|quiescence|property|marker> <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nat=Where to stop and save. Required\nlabel=Human label for the savepoint\nmax_virtual_time=Coordinate for --at virtual-time\nproperty=Assertion selector for --at property\nmarker=Guest marker selector for --at marker\nout=Write the exported savepoint handle here. Default: --artifact-dir\ncheckpoint_store=Durable exact checkpoint store directory\n",
+                guest_asset_help!(),
+            ),
         ),
         (
             "resume",
@@ -1388,8 +1447,20 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "interactive",
                 "watch",
                 "checkpoint_store",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Resume a run from a checkpoint or savepoint\nusage=Usage: crucible resume [OPTIONS] <SAVEPOINT>\nsavepoint=A current portable savepoint handle\nuntil=Terminal condition, as in `run`\nmax_virtual_time=Stop with Timeout past this virtual time\ninteractive=Drive the resumed session interactively (as in `run`)\nwatch=Stream the live status line\ncheckpoint_store=Durable exact checkpoint store directory\n",
+            concat!(
+                "about=Resume a run from a checkpoint or savepoint\nusage=Usage: crucible resume [OPTIONS] <SAVEPOINT>\nsavepoint=A current portable savepoint handle\nuntil=Terminal condition, as in `run`\nmax_virtual_time=Stop with Timeout past this virtual time\ninteractive=Drive the resumed session interactively (as in `run`)\nwatch=Stream the live status line\ncheckpoint_store=Durable exact checkpoint store directory\n",
+                guest_asset_help!(),
+            ),
         ),
         (
             "replay",
@@ -1407,8 +1478,20 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "oracle_mode",
                 "oracle_encoding",
                 "abstract_dedup",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Replay a reproduction artifact, bit-identically\nusage=Usage: crucible replay [OPTIONS] <ARTIFACT>\nartifact=A reproduction artifact or its content hash\ncheck=Assert the replayed canonical log is byte-identical to this one\nto=Validate a target savepoint handle\nbisect=Bisect this artifact against another\nbounded_scheduler_preemption=Inject and require authenticated bounded host scheduler preemption during live QEMU replay\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\n",
+            concat!(
+                "about=Replay a reproduction artifact, bit-identically\nusage=Usage: crucible replay [OPTIONS] <ARTIFACT>\nartifact=A reproduction artifact or its content hash\ncheck=Assert the replayed canonical log is byte-identical to this one\nto=Validate a target savepoint handle\nbisect=Bisect this artifact against another\nbounded_scheduler_preemption=Inject and require authenticated bounded host scheduler preemption during live QEMU replay\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\n",
+                guest_asset_help!(),
+            ),
         ),
         (
             "search",
@@ -1421,8 +1504,20 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "findings_out",
                 "schedule_named_truths",
                 "retained_evidence",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Drive state-space search over the schedule space\nusage=Usage: crucible search [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nstrategy=Frontier expansion strategy\nmax_depth=Decision-depth bound\nmax_states=Budget on materialized states\non_violation=Stop at the first finding, or collect findings within the search bound\nfindings_out=Write the signed findings ledger to this path\nschedule_named_truths=Load schedule-named assertion truth data\nretained_evidence=Load backend-retained assertion evidence\n",
+            concat!(
+                "about=Drive state-space search over the schedule space\nusage=Usage: crucible search [OPTIONS] <SCENARIO>\nscenario=Scenario file (the canonical TOML form) or its content hash\nstrategy=Frontier expansion strategy\nmax_depth=Decision-depth bound\nmax_states=Budget on materialized states\non_violation=Stop at the first finding, or collect findings within the search bound\nfindings_out=Write the signed findings ledger to this path\nschedule_named_truths=Load schedule-named assertion truth data\nretained_evidence=Load backend-retained assertion evidence\n",
+                guest_asset_help!(),
+            ),
         ),
         (
             "fuzz",
@@ -1434,8 +1529,20 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "corpus",
                 "on_violation",
                 "findings_out",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Coverage-guided fuzzing over a scenario family\nusage=Usage: crucible fuzz [OPTIONS] <FAMILY|--family <path|hash>>\nfamily=A ScenarioFamily to sample\nfamily_flag=A ScenarioFamily to sample\nruns=Number of family instances to run\ncoverage=Coverage signal guiding sampling\ncorpus=Seed/regression corpus directory\non_violation=Stop at the first finding, or collect findings within the run bound\nfindings_out=Write the signed findings ledger to this path\n",
+            concat!(
+                "about=Coverage-guided fuzzing over a scenario family\nusage=Usage: crucible fuzz [OPTIONS] <FAMILY|--family <path|hash>>\nfamily=A ScenarioFamily to sample\nfamily_flag=A ScenarioFamily to sample\nruns=Number of family instances to run\ncoverage=Coverage signal guiding sampling\ncorpus=Seed/regression corpus directory\non_violation=Stop at the first finding, or collect findings within the run bound\nfindings_out=Write the signed findings ledger to this path\n",
+                guest_asset_help!(),
+            ),
         ),
         (
             "serve",
@@ -1466,13 +1573,25 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "campaign_executor_socket",
                 "campaign_packaged_executor",
                 "campaign_socket_mode",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Run the daemon hosting the API\nusage=Usage: crucible serve [OPTIONS] --listen <addr>\nlisten=Address to bind the API on. Required\nmax_sessions=Concurrency cap on live sessions\nproduction_qemu=Host sessions with the packaged production QEMU lifecycle\nqemu_rendezvous_ticks=Cap production-QEMU RUNs at this exact simulation-tick interval\nqemu_quantum_budget=Limit the number of scheduler quanta in a production-QEMU session\nread_only=Accept only read-only API calls (query/watch); no mutate\ntls_cert=Server certificate chain for authenticated remote access\ntls_key=Server private key for authenticated remote access\nclient_ca=CA certificate used to authenticate remote clients\ntrusted_unauthenticated_bind=Permit cleartext access on this explicitly trusted bind address\ndebug_role=Map a client certificate fingerprint to debugger capabilities\ncampaign_socket=Host the local CampaignService on this managed Unix socket\ncampaign_state=Retain local campaign objects and refs below this existing directory\ncampaign_policy=Load the strict local campaign peer policy from this file\ncampaign_store=Load a strict composed campaign repository-store deployment\ncampaign_maintenance_interval_ms=Run bounded campaign-store maintenance at this fixed cadence\ncampaign_maintenance_write_back_transfers=Complete at most this many write-back transfers per maintenance pass\ncampaign_maintenance_s3_nodes=Visit at most this many S3 leaves per maintenance pass\ncampaign_maintenance_s3_uploads=Abort at most this many unfinished uploads per visited S3 leaf\ncampaign_component_authority=Load distinct planner/debugger component authority keys from this file\ncampaign_import_manifest=Import verified campaign creation artifacts before binding the socket\ncampaign_runtime=Attach the packaged planner and an authenticated local executor to a campaign\ncampaign_runtime_all=Attach every authenticated campaign in the bounded local catalog\ncampaign_executor_socket=Connect one attached campaign runtime to this owner-only Unix socket; repeat in runtime order unless a packaged pool shares one endpoint\ncampaign_packaged_executor=Start one scenario-catalogued packaged QEMU pool from this deployment file\ncampaign_socket_mode=Set the managed campaign socket's Unix permission bits in octal\n",
+            concat!(
+                "about=Run the daemon hosting the API\nusage=Usage: crucible serve [OPTIONS] <--listen <addr>|--campaign-socket <path>>\nlisten=Address to bind the API on\nmax_sessions=Concurrency cap on live sessions\nproduction_qemu=Host sessions with the packaged production QEMU lifecycle\nqemu_rendezvous_ticks=Cap production-QEMU RUNs at this exact simulation-tick interval\nqemu_quantum_budget=Limit the number of scheduler quanta in a production-QEMU session\nread_only=Accept only read-only API calls (query/watch); no mutate\ntls_cert=Server certificate chain for authenticated remote access\ntls_key=Server private key for authenticated remote access\nclient_ca=CA certificate used to authenticate remote clients\ntrusted_unauthenticated_bind=Permit cleartext access on this explicitly trusted bind address\ndebug_role=Map a client certificate fingerprint to debugger capabilities\ncampaign_socket=Host the local CampaignService on this managed Unix socket\ncampaign_state=Retain local campaign objects and refs below this existing directory\ncampaign_policy=Load the strict local campaign peer policy from this file\ncampaign_store=Load a strict composed campaign repository-store deployment\ncampaign_maintenance_interval_ms=Run bounded campaign-store maintenance at this fixed cadence\ncampaign_maintenance_write_back_transfers=Complete at most this many write-back transfers per maintenance pass\ncampaign_maintenance_s3_nodes=Visit at most this many S3 leaves per maintenance pass\ncampaign_maintenance_s3_uploads=Abort at most this many unfinished uploads per visited S3 leaf\ncampaign_component_authority=Load distinct planner/debugger component authority keys from this file\ncampaign_import_manifest=Import verified campaign creation artifacts before binding the socket\ncampaign_runtime=Attach the packaged planner and an authenticated local executor to a campaign\ncampaign_runtime_all=Attach every authenticated campaign in the bounded local catalog\ncampaign_executor_socket=Connect one attached campaign runtime to this owner-only Unix socket; repeat in runtime order unless a packaged pool shares one endpoint\ncampaign_packaged_executor=Start one scenario-catalogued packaged QEMU pool, optionally from a deployment file\ncampaign_socket_mode=Set the managed campaign socket's Unix permission bits in octal\n",
+                guest_asset_help!(),
+            ),
         ),
         (
             "store",
             &[][..],
-            "about=Inspect or maintain a configured content store\nusage=Usage: crucible store [OPTIONS] <COMMAND>\ncommand.status=Describe one exact admitted store graph without accessing object bytes\ncommand.ensure=Read and authenticate one complete object without repair or promotion\ncommand.verify=Authenticate every bounded physical placement in one stable generation\ncommand.gc=Plan, cancel, or apply stopped-owner campaign-store garbage collection\ncommand.transform=Plan or apply one exact physical storage transformation\ncommand.credentials=Reload and validate deployment credential capabilities\ncommand.cleanup=Reclaim unreachable incomplete physical material under a stopped owner\ncommand.repair=Repair one physical copy from an independently authenticated peer\n",
+            "about=Inspect or maintain a configured content store\nusage=Usage: crucible store [OPTIONS] <COMMAND>\ncommand.status=Describe one exact admitted store graph without accessing object bytes\ncommand.ensure=Read and authenticate one complete object without repair or promotion\ncommand.verify=Authenticate every bounded physical placement in one stable generation\ncommand.gc=Plan, cancel, or apply stopped-owner campaign-store garbage collection\ncommand.transform=Plan or apply one exact physical storage transformation\ncommand.credentials=Reload and validate deployment credential capabilities\ncommand.cleanup=Reclaim unreachable incomplete physical material under a stopped owner\ncommand.repair=Repair one physical copy from an independently authenticated peer\ncommand.pack-9p=Pack a host file or directory into a canonical 9p tree in --store\n",
         ),
         (
             "debug",
@@ -1498,8 +1617,21 @@ pub(super) fn cli_help_surface_matches_normalized_exact_snapshots() {
                 "oracle_mode",
                 "oracle_encoding",
                 "abstract_dedup",
+                "kernel",
+                "root_image",
+                "initrd",
+                "kernel_cmdline",
+                "root_image_format",
+                "node_root_image",
+                "node_kernel",
+                "node_initrd",
+                "run_state_root",
             ][..],
-            "about=Open the time-travel debugger\nusage=Usage: crucible debug [OPTIONS] <ARTIFACT|SAVEPOINT|--session <SESSION>> [COMMAND]\ntarget=Attach to this artifact or savepoint\nsession=Attach to a running daemon session by id:epoch:64-lowercase-hex-seed\nat=Open at a virtual-time or node-icount coordinate\nat_event=Open at this event-log sequence\nat_failure=Open at the recorded failure point\nat_checkpoint=Open at this checkpoint content address\nnode=Attach this node's gdbstub\ngdb_listen=Listen for gdb-protocol clients here\nread_only=Keep the canonical run read-only\nallow_mutate=Authorize an explicit non-canonical debug fork\ncheckpoint_stride=Bound reverse-step replay distance\nrecord_transcript=Record the non-canonical guest channel to a new transcript file\nguest_idle_timeout=Fail when the guest agent produces no response for this duration\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\ncommand.attach-gdb=Open the mediated gdbstub channel\ncommand.fork-debug=Explicitly fork a non-canonical whole-world debug branch\ncommand.goto=Move to another debug coordinate\ncommand.reverse-step=Step backward by one deterministic grain\ncommand.reverse-continue=Continue backward to a matching condition\ncommand.exec=Execute an argv-based command through the guest debug agent\ncommand.pty=Open an interactive command on a guest PTY\ncommand.ssh=Bridge stdin/stdout to the guest agent's configured SSH server\n",
+            concat!(
+                "about=Open the time-travel debugger\nusage=Usage: crucible debug [OPTIONS] <ARTIFACT|SAVEPOINT|--session <SESSION>> [COMMAND]\ntarget=Attach to this artifact or savepoint\nsession=Attach to a running daemon session by id:epoch:64-lowercase-hex-seed\nat=Open at a virtual-time or node-icount coordinate\nat_event=Open at this event-log sequence\nat_failure=Open at the recorded failure point\nat_checkpoint=Open at this checkpoint content address\nnode=Attach this node's gdbstub\ngdb_listen=Listen for gdb-protocol clients here\nread_only=Keep the canonical run read-only\nallow_mutate=Authorize an explicit non-canonical debug fork\ncheckpoint_stride=Bound reverse-step replay distance\nrecord_transcript=Record the non-canonical guest channel to a new transcript file\nguest_idle_timeout=Fail when the guest agent produces no response for this duration\nformal_model=Built-in Lean formal model name to attach (repeatable)\nworkload_oracle=External workload formal oracle executable path (repeatable)\ntrace_profile=Formal trace channel profile. Default: auto\ntrace_enable=Enable one formal trace channel with optional byte cap (`CHAN[:CAP]`)\ntrace_disable=Disable one formal trace channel (`CHAN`)\noracle_mode=Reaction mode when a formal oracle reports a violation. Default: observe\noracle_encoding=Wire encoding negotiated with formal oracle processes. Default: ndjson\nabstract_dedup=Semantic abstract-state deduplication mode for guided exploration. Default: soft\n",
+                guest_asset_help!(),
+                "command.attach-gdb=Open the mediated gdbstub channel\ncommand.fork-debug=Explicitly fork a non-canonical whole-world debug branch\ncommand.goto=Move to another debug coordinate\ncommand.reverse-step=Step backward by one deterministic grain\ncommand.reverse-continue=Continue backward to a matching condition\ncommand.exec=Execute an argv-based command through the guest debug agent\ncommand.pty=Open an interactive command on a guest PTY\ncommand.ssh=Bridge stdin/stdout to the guest agent's configured SSH server\n",
+            ),
         ),
     ];
 
@@ -1755,7 +1887,7 @@ pub(super) fn cli_help_surface_rejects_unimplemented_future_flags() {
     let Commands::Serve(args) = serve.command else {
         panic!("expected serve command");
     };
-    assert_eq!(args.listen, "127.0.0.1:9001");
+    assert_eq!(args.listen.as_deref(), Some("127.0.0.1:9001"));
 
     let max_sessions_serve = Cli::parse_from([
         "crucible",
@@ -2538,7 +2670,43 @@ pub(super) fn cli_serve_campaign_profile_rejects_partial_or_invalid_input() {
         ],
     ));
     assert!(discovered.campaign_runtime_all);
+    assert_eq!(
+        discovered.campaign_packaged_executor,
+        Some(Some(PathBuf::from("/tmp/executor-deployment.toml")))
+    );
     validate_serve_invocation(&discovered).expect("automatic packaged runtime discovery");
+
+    // Omitting both --listen and --campaign-socket is rejected at parse time and validation.
+    assert!(Cli::try_parse_from(["crucible", "serve"]).is_err());
+    let mut no_listener = discovered;
+    no_listener.listen = None;
+    no_listener.campaign_socket = None;
+    assert!(matches!(
+        validate_serve_invocation(&no_listener),
+        Err(CliError::Usage(_))
+    ));
+
+    // Unix-socket-only serve without --listen or --trusted-unauthenticated-bind is valid,
+    // including bare --campaign-packaged-executor with default executor socket.
+    let unix_only = parse_serve(vec![
+        "crucible",
+        "serve",
+        "--campaign-socket",
+        "/tmp/campaign.sock",
+        "--campaign-state",
+        "/tmp/campaign-state",
+        "--campaign-policy",
+        "/tmp/campaign-policy",
+        "--campaign-component-authority",
+        "/tmp/component-authority",
+        "--campaign-runtime-all",
+        "--campaign-packaged-executor",
+    ]);
+    assert_eq!(unix_only.listen, None);
+    assert_eq!(unix_only.campaign_packaged_executor, Some(None));
+    assert!(unix_only.campaign_executor_socket.is_empty());
+    validate_serve_invocation(&unix_only)
+        .expect("unix-socket-only serve with bare unprivileged packaged executor is valid");
 }
 
 #[test]

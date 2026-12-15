@@ -12,6 +12,7 @@ pub(crate) fn plan_verify_invocation(
     args: &VerifyArgs,
     store_root: &Path,
 ) -> Result<VerifyInvocationPlan, CliError> {
+    let guest_assets = args.guest_assets.to_overrides()?;
     if !args.compare.is_empty() && args.compare.len() != 2 {
         return Err(usage_error("--compare requires exactly two artifacts"));
     }
@@ -21,9 +22,9 @@ pub(crate) fn plan_verify_invocation(
                 "--runs must be at least 2 for fresh verify reductions",
             ));
         }
-        VerifyMode::RunScenario {
-            scenario: resolve_command_scenario("verify", args.scenario.as_deref(), store_root)?,
-        }
+        let scenario = resolve_command_scenario("verify", args.scenario.as_deref(), store_root)?;
+        let scenario = apply_stage_to_scenario(&scenario, &args.stage, store_root)?;
+        VerifyMode::RunScenario { scenario }
     } else {
         if args.scenario.is_some() {
             return Err(usage_error(
@@ -33,6 +34,11 @@ pub(crate) fn plan_verify_invocation(
         if args.adversarial {
             return Err(usage_error(
                 "--adversarial applies only to fresh verify reductions, not --compare",
+            ));
+        }
+        if args.stage.is_active() {
+            return Err(usage_error(
+                "--stage and --stage-cmd apply only to fresh verify reductions, not --compare",
             ));
         }
         if args.runs != 2 {
@@ -49,6 +55,7 @@ pub(crate) fn plan_verify_invocation(
     let plan = VerifyInvocationPlan {
         mode,
         store_root: store_root.to_path_buf(),
+        artifact_dir: PathBuf::from("./.crucible"),
         campaign_deployment: None,
         requested_runs: args.runs,
         reductions,
@@ -77,6 +84,7 @@ pub(crate) fn plan_verify_invocation(
                 CliError::Outcome(BackendCommandStatus::Crashed).exit_code(),
             ),
         ],
+        guest_assets,
     };
     if !plan.surface_shape_is_consistent() {
         return Err(CliError::Backend(

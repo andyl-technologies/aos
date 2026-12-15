@@ -11,7 +11,7 @@ use crate::cli_triage_debug::{
     run_remote_guest_channel, run_remote_guest_fork,
 };
 use crate::cli_verify_serve::{
-    load_guarded_campaign_deployment, production_session_lifecycle_config, serve_shutdown_signal,
+    production_session_lifecycle_config, resolve_cli_attempt_deployment, serve_shutdown_signal,
 };
 
 pub(super) struct LocalDebugTarget {
@@ -183,8 +183,10 @@ pub(super) fn run_ephemeral_local_qemu_debug(
     }
 
     let debug_authorization = local_debug_authorization_policy(plan.read_only);
-    let deployment = load_guarded_campaign_deployment(plan.campaign_deployment.as_deref())?;
-    let mut lifecycle = production_qemu_lifecycle_config(backend)?;
+    let deployment =
+        resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
+    let mut lifecycle =
+        production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?;
     lifecycle = production_session_lifecycle_config(lifecycle, &debug_authorization);
     if let Some(stride) = plan.checkpoint_stride {
         lifecycle = lifecycle.with_checkpoint_stride(stride);
@@ -239,7 +241,7 @@ struct EphemeralLocalDebugRequest<'a> {
         Arc<ResolvedFormalOracles>,
         Arc<crucible_session::SessionFormalTraceSink>,
     )>,
-    host: crucible_daemon::LinuxQemuAttemptHostConfig,
+    host: crucible_daemon::QemuAttemptHostConfig,
     resources: crucible_campaign::AttemptResourceLimits,
 }
 

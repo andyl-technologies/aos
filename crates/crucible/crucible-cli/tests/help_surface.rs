@@ -225,6 +225,22 @@ fn cli_help_process_outputs_every_normative_subcommand_surface() -> Result<(), B
 }
 
 #[test]
+fn cli_serve_help_exposes_optional_packaged_executor_and_unix_only_listener()
+-> Result<(), Box<dyn Error>> {
+    let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
+        .args(["serve", "--help"])
+        .output()?;
+
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let stdout = String::from_utf8(output.stdout)?;
+    assert!(stdout.contains("<--listen <addr>|--campaign-socket <path>>"));
+    assert!(stdout.contains("--campaign-packaged-executor [<path>]"));
+
+    Ok(())
+}
+
+#[test]
 fn cli_replay_help_exposes_bounded_scheduler_preemption() -> Result<(), Box<dyn Error>> {
     let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
         .args(["replay", "--help"])

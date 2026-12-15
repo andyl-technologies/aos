@@ -11,7 +11,9 @@ lifecycle used by local execution. Production service requires the packaged
 kernel, root image, patched QEMU, plugin, and standalone debugger gateway.
 
 The same command hosts the local campaign service through its `--campaign-*`
-options; see
+options. When `--campaign-socket` is given, `--listen` is optional: `serve` can
+run in Unix-socket-only mode with zero TCP port and zero
+`--trusted-unauthenticated-bind`; see
 [Start the single-host owner](campaigns-host.md#start-the-single-host-owner).
 
 ## Start a daemon
@@ -139,9 +141,15 @@ idempotent holder; only the final holder releases the exclusive principal's
 lease. Relay opens can connect only to the loopback endpoint reported by the
 session actor, and chunks are bounded to 64 KiB.
 
-## Intended evolution
+## Local campaign authentication and live conformance
 
-Unix-socket peer authentication and captured live x86_64/AArch64 conformance
-remain planned. Fork-time activation, bounded missing-agent failure, and the
-operator exec/PTY/SSH workflow are implemented; use the packaged manual matrix
-from [Debugger workflows](debugging.md) to retain evidence outside Nix checks.
+- **Campaign Unix-socket peer authentication**: the local campaign service
+  socket (`--campaign-socket`) authenticates kernel peer credentials
+  (`SO_PEERCRED` UID/GID) against the configured principal policy
+  (`--campaign-policy`). See
+  [Start the single-host owner](campaigns-host.md#start-the-single-host-owner).
+- **Live x86_64 and AArch64 conformance**: fork-time activation, bounded
+  missing-agent failure, and the operator `exec`/PTY/SSH and time-travel GDB
+  workflow are implemented and qualified on both x86_64 and AArch64. Use the
+  packaged manual matrix from [Debugger workflows](debugging.md) to retain
+  per-architecture evidence outside Nix checks.

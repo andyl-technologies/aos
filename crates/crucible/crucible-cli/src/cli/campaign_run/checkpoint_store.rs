@@ -203,6 +203,7 @@ mod tests {
             marker: None,
             out: Some(PathBuf::from("/tmp/example/boot.crucible-savepoint")),
             checkpoint_store: Some(PathBuf::from("/tmp/custom-checkpoints")),
+            guest_assets: GuestAssetArgs::default(),
         };
         let plan = plan_save_invocation(
             &save_args,
@@ -301,6 +302,7 @@ mod tests {
             source_observation_evidence: None,
         };
         let mut resume_plan = ResumeInvocationPlan {
+            artifact_dir: temp.path().to_path_buf(),
             campaign_deployment: None,
             savepoint: ResumeSavepointRef::CheckpointHash(saved_checkpoint.id),
             store_root: temp.path().join("dag-store"),
@@ -313,6 +315,7 @@ mod tests {
             startup_commands: vec![SessionCommandKind::Start, SessionCommandKind::Continue],
             initial_control_commands: vec![SessionCommandKind::Query],
             accepted_interactive_commands: Vec::new(),
+            guest_assets: GuestAssetOverrides::default(),
         };
 
         // Present in durable checkpoint store -> direct restore available.

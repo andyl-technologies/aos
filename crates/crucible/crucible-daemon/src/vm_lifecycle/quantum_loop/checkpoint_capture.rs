@@ -379,10 +379,11 @@ impl ProductionVmLifecycleLoop {
                 ),
             })?;
         self.caches.checkpoint_targets.remove(&configuration_id);
-        let result = self.capture_exact_checkpoint_set_with_terminal_nodes(
+        let result = self.capture_exact_checkpoint_set_with_terminal_nodes_replacing(
             configuration,
             terminal_nodes,
             lifecycle_work,
+            Some(previous),
             boundary,
         );
         if result.is_err()
@@ -420,6 +421,23 @@ impl ProductionVmLifecycleLoop {
         configuration: &Configuration,
         terminal_nodes: &BTreeSet<NodeId>,
         lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
+        boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+    ) -> Result<ContentHash, SchedulerError> {
+        self.capture_exact_checkpoint_set_with_terminal_nodes_replacing(
+            configuration,
+            terminal_nodes,
+            lifecycle_work,
+            None,
+            boundary,
+        )
+    }
+
+    fn capture_exact_checkpoint_set_with_terminal_nodes_replacing(
+        &mut self,
+        configuration: &Configuration,
+        terminal_nodes: &BTreeSet<NodeId>,
+        lifecycle_work: Option<&crucible_qemu_host::QemuNodeLifecycleWork>,
+        replacing: Option<ContentHash>,
         boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
     ) -> Result<ContentHash, SchedulerError> {
         self.require_published_host_continuation()?;
@@ -648,6 +666,7 @@ impl ProductionVmLifecycleLoop {
             configuration,
             terminal_nodes,
             lifecycle_work,
+            replacing,
             boundary,
         );
         finish_exact_checkpoint_transaction(

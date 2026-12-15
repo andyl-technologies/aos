@@ -32,6 +32,7 @@ pub(in crate::vm_lifecycle) enum PreparedExactCheckpointPublication {
     /// The manifest is durable in a private staging directory.
     Staged {
         identity: ContentHash,
+        replacing: Option<ContentHash>,
         staging: tempfile::TempDir,
         destination: PathBuf,
         closure_parent: PathBuf,
@@ -63,6 +64,7 @@ impl PreparedExactCheckpointPublication {
                 .map_err(|source| PersistExactCheckpointError::Indeterminate { identity, source }),
             Self::Staged {
                 identity,
+                replacing,
                 staging,
                 destination,
                 closure_parent,
@@ -72,6 +74,7 @@ impl PreparedExactCheckpointPublication {
                 &destination,
                 &closure_parent,
                 identity,
+                replacing,
                 *resource_limits,
             ),
         }
@@ -213,23 +216,53 @@ pub(super) fn finalize_published_checkpoint(
 
 /// Atomically publishes one prepared closure and makes its parent durable.
 ///
-/// The staging directory rename is the publication boundary. A count rejection
-/// removes the new destination and flushes that removal before returning a
-/// clean unpublished outcome.
+/// The staging directory rename is the publication boundary. When `replacing`
+/// names a prior closure for the same configuration, that prior closure is
+/// first moved under a `.closure-replaced-` staging prefix so recovery never
+/// observes two visible closures owning the same configuration, nor does
+/// replacement double-count against `checkpoint_count`. A rename or count
+/// rejection restores the prior closure and flushes the parent before
+/// returning a clean unpublished outcome.
 ///
 /// # Errors
 ///
 /// Returns [`PersistExactCheckpointError::Unpublished`] when the rename fails
-/// or an over-limit publication is durably removed, and
+/// or an over-limit publication is durably rolled back, and
 /// [`PersistExactCheckpointError::Indeterminate`] when a visible destination
-/// cannot be durably admitted or removed.
+/// or rollback cannot be durably confirmed.
 pub(super) fn publish_checkpoint_closure(
     staging: tempfile::TempDir,
     destination: &Path,
     closure_parent: &Path,
     identity: ContentHash,
+    replacing: Option<ContentHash>,
     limits: FaultResourceLimits,
 ) -> Result<(), PersistExactCheckpointError> {
+    if let Some(previous) = replacing.filter(|previous| *previous != identity) {
+        let previous_destination = closure_parent.join(previous.to_hex());
+        match fs::symlink_metadata(&previous_destination) {
+            Ok(_) => {
+                return replace_checkpoint_closure(
+                    staging,
+                    destination,
+                    &previous_destination,
+                    closure_parent,
+                    identity,
+                    limits,
+                );
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(PersistExactCheckpointError::Unpublished(store_error(
+                    format!(
+                        "inspect superseded exact checkpoint closure {}: {error}",
+                        previous_destination.display()
+                    ),
+                )));
+            }
+        }
+    }
+
     fs::rename(staging.path(), destination).map_err(|error| {
         PersistExactCheckpointError::Unpublished(store_error(format!(
             "publish exact checkpoint closure {}: {error}",
@@ -250,6 +283,88 @@ pub(super) fn publish_checkpoint_closure(
         },
         || sync_directory(closure_parent),
     )
+}
+
+fn replace_checkpoint_closure(
+    staging: tempfile::TempDir,
+    destination: &Path,
+    previous_destination: &Path,
+    closure_parent: &Path,
+    identity: ContentHash,
+    limits: FaultResourceLimits,
+) -> Result<(), PersistExactCheckpointError> {
+    let backup_parent = tempfile::Builder::new()
+        .prefix(".closure-replaced-")
+        .tempdir_in(closure_parent)
+        .map_err(|error| {
+            PersistExactCheckpointError::Unpublished(store_error(format!(
+                "create replacement staging directory for {}: {error}",
+                previous_destination.display()
+            )))
+        })?;
+    let backup = backup_parent.path().join("previous");
+    fs::rename(previous_destination, &backup).map_err(|error| {
+        PersistExactCheckpointError::Unpublished(store_error(format!(
+            "stage superseded exact checkpoint closure {}: {error}",
+            previous_destination.display()
+        )))
+    })?;
+
+    if let Err(error) = fs::rename(staging.path(), destination) {
+        let publish_error = store_error(format!(
+            "publish replacement exact checkpoint closure {}: {error}",
+            destination.display()
+        ));
+        let restore_result = fs::rename(&backup, previous_destination).map_err(|restore| {
+            store_error(format!(
+                "restore superseded exact checkpoint closure {}: {restore}",
+                previous_destination.display()
+            ))
+        });
+        let sync_result = sync_directory(closure_parent);
+        return match (restore_result, sync_result) {
+            (Ok(()), Ok(())) => Err(PersistExactCheckpointError::Unpublished(publish_error)),
+            (restore, sync) => Err(PersistExactCheckpointError::Indeterminate {
+                identity,
+                source: store_error(format!(
+                    "replacement checkpoint rename failed ({publish_error}); prior closure rollback was indeterminate (restore={restore:?}, sync={sync:?})"
+                )),
+            }),
+        };
+    }
+
+    let count_result = enforce_published_checkpoint_count(closure_parent, limits);
+    finalize_published_checkpoint(
+        identity,
+        count_result,
+        || {
+            fs::remove_dir_all(destination).map_err(|cleanup| {
+                store_error(format!(
+                    "roll back over-limit replacement checkpoint {}: {cleanup}",
+                    destination.display()
+                ))
+            })?;
+            fs::rename(&backup, previous_destination).map_err(|restore| {
+                store_error(format!(
+                    "restore superseded exact checkpoint closure {}: {restore}",
+                    previous_destination.display()
+                ))
+            })
+        },
+        || sync_directory(closure_parent),
+    )?;
+
+    backup_parent
+        .close()
+        .map_err(|error| PersistExactCheckpointError::Indeterminate {
+            identity,
+            source: store_error(format!(
+                "remove superseded exact checkpoint closure {}: {error}",
+                previous_destination.display()
+            )),
+        })?;
+    sync_directory(closure_parent)
+        .map_err(|source| PersistExactCheckpointError::Indeterminate { identity, source })
 }
 
 #[cfg(test)]
@@ -390,6 +505,7 @@ mod tests {
         let destination = closure_parent.join(identity.to_hex());
         let prepared = PreparedExactCheckpointPublication::Staged {
             identity,
+            replacing: None,
             staging,
             destination: destination.clone(),
             closure_parent,
@@ -425,6 +541,7 @@ mod tests {
         let destination = closure_parent.join(identity.to_hex());
         let prepared = PreparedExactCheckpointPublication::Staged {
             identity,
+            replacing: None,
             staging,
             destination: destination.clone(),
             closure_parent,
@@ -452,6 +569,7 @@ mod tests {
             &destination,
             parent.path(),
             identity,
+            None,
             FaultResourceLimits {
                 checkpoint_count: 1,
                 ..FaultResourceLimits::default()
@@ -474,6 +592,7 @@ mod tests {
             &rejected_destination,
             parent.path(),
             rejected,
+            None,
             FaultResourceLimits {
                 checkpoint_count: 1,
                 ..FaultResourceLimits::default()
@@ -494,6 +613,106 @@ mod tests {
         ));
         assert!(!rejected_destination.exists());
         assert!(destination.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_publication_retires_superseded_closure_without_exceeding_count()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let previous = ContentHash::from_bytes(b"prior closure for same config");
+        let previous_destination = parent.path().join(previous.to_hex());
+        let staging = tempfile::Builder::new()
+            .prefix(".closure-")
+            .tempdir_in(parent.path())?;
+        fs::write(staging.path().join(MANIFEST_FILE), b"prior")?;
+        publish_checkpoint_closure(
+            staging,
+            &previous_destination,
+            parent.path(),
+            previous,
+            None,
+            FaultResourceLimits {
+                checkpoint_count: 1,
+                ..FaultResourceLimits::default()
+            },
+        )
+        .map_err(|error| format!("publish prior closure: {error:?}"))?;
+
+        let replacement = ContentHash::from_bytes(b"replacement closure for same config");
+        let replacement_destination = parent.path().join(replacement.to_hex());
+        let staging = tempfile::Builder::new()
+            .prefix(".closure-")
+            .tempdir_in(parent.path())?;
+        fs::write(staging.path().join(MANIFEST_FILE), b"replacement")?;
+        publish_checkpoint_closure(
+            staging,
+            &replacement_destination,
+            parent.path(),
+            replacement,
+            Some(previous),
+            FaultResourceLimits {
+                checkpoint_count: 1,
+                ..FaultResourceLimits::default()
+            },
+        )
+        .map_err(|error| format!("publish replacement closure: {error:?}"))?;
+
+        assert!(!previous_destination.exists());
+        assert_eq!(
+            fs::read(replacement_destination.join(MANIFEST_FILE))?,
+            b"replacement"
+        );
+        assert_eq!(published_checkpoint_count(parent.path())?, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn rejected_replacement_restores_superseded_closure_durably()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let parent = tempfile::tempdir()?;
+        let previous = ContentHash::from_bytes(b"prior closure kept on rollback");
+        let previous_destination = parent.path().join(previous.to_hex());
+        fs::create_dir(&previous_destination)?;
+        fs::write(previous_destination.join(MANIFEST_FILE), b"prior")?;
+        let other = ContentHash::from_bytes(b"other config closure");
+        let other_destination = parent.path().join(other.to_hex());
+        fs::create_dir(&other_destination)?;
+        fs::write(other_destination.join(MANIFEST_FILE), b"other")?;
+
+        let replacement = ContentHash::from_bytes(b"over-limit replacement");
+        let replacement_destination = parent.path().join(replacement.to_hex());
+        let staging = tempfile::Builder::new()
+            .prefix(".closure-")
+            .tempdir_in(parent.path())?;
+        fs::write(staging.path().join(MANIFEST_FILE), b"replacement")?;
+        let error = match publish_checkpoint_closure(
+            staging,
+            &replacement_destination,
+            parent.path(),
+            replacement,
+            Some(previous),
+            FaultResourceLimits {
+                checkpoint_count: 1,
+                ..FaultResourceLimits::default()
+            },
+        ) {
+            Ok(()) => return Err("over-limit replacement unexpectedly published".into()),
+            Err(error) => error,
+        };
+        assert!(matches!(
+            error,
+            PersistExactCheckpointError::Unpublished(SchedulerError::ResourceLimit {
+                field: "checkpoint_count",
+                ..
+            })
+        ));
+        assert!(!replacement_destination.exists());
+        assert_eq!(
+            fs::read(previous_destination.join(MANIFEST_FILE))?,
+            b"prior"
+        );
+        assert!(other_destination.exists());
         Ok(())
     }
 }

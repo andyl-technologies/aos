@@ -220,11 +220,11 @@ impl QemuPreparedRunDirectory {
 
         // The helper drops to the generation's admitted credentials before it
         // opens this reserved inode. Keep the file private to that same owner.
-        if let Some(credentials) = self.child_credentials {
+        if let Some((user_id, group_id)) = self.child_credentials {
             fchown(
                 &file,
-                Some(Uid::from_raw(credentials.user_id)),
-                Some(Gid::from_raw(credentials.group_id)),
+                Some(Uid::from_raw(user_id)),
+                Some(Gid::from_raw(group_id)),
             )
             .map_err(|source| {
                 fail(QemuSpawnError::Io {

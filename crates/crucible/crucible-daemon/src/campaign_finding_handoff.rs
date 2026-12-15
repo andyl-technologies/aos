@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use thiserror::Error;
 
-use crucible_engine::{ContentHash, VmArchitecture};
+use crucible_engine::{ContentHash, NodeId, VmArchitecture};
 use crucible_qemu_host::{QemuLaunchArtifactIdentity, QemuLaunchArtifactIdentityError};
 
 use crate::campaign_debug_session::{
@@ -43,11 +43,10 @@ use crate::finding_replay_capture_store::{
     FindingReplayCaptureStore, FindingReplayCaptureStoreError, LoadedFindingReplayCapture,
 };
 use crate::{
-    CampaignDebugCheckpointRole, CampaignDebugQemuCapability, CrucibleArtifactError,
-    ExactCheckpointStore, ExactCheckpointStoreError, LinuxQemuAttemptHostConfig,
-    LinuxQemuAttemptHostResourceFactory, LoadedProductionExactCheckpoint,
-    PreparedCampaignDebugLifecycle, SharedQemuAttemptHostResourceFactory,
-    decode_crucible_scenario_artifact,
+    AttemptHostResourceFactory, CampaignDebugCheckpointRole, CampaignDebugQemuCapability,
+    CrucibleArtifactError, ExactCheckpointStore, ExactCheckpointStoreError,
+    LoadedProductionExactCheckpoint, PreparedCampaignDebugLifecycle, QemuAttemptHostConfig,
+    SharedQemuAttemptHostResourceFactory, decode_crucible_scenario_artifact,
 };
 
 /// Authenticated, read-only exact midpoint from one executable finding archive.
@@ -298,7 +297,7 @@ impl ArchivedFindingDebugMidpoint {
         self,
         checkpoints: Arc<ExactCheckpointStore>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<PreparedCampaignDebugLifecycle, CampaignFindingHandoffError> {
         let reloaded = checkpoints.load_attempt_checkpoint(self.checkpoint)?;
@@ -308,7 +307,7 @@ impl ArchivedFindingDebugMidpoint {
             return Err(CampaignFindingHandoffError::CheckpointStoreMismatch);
         }
 
-        let host = LinuxQemuAttemptHostResourceFactory::open(host)?;
+        let host = AttemptHostResourceFactory::open(host)?;
         let qemu = CampaignDebugQemuCapability::new(
             checkpoints,
             lifecycle,
@@ -334,7 +333,7 @@ impl ArchivedFindingDebugMidpoint {
         self,
         checkpoints: Arc<ExactCheckpointStore>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<ArchivedFindingDebugSession, CampaignFindingHandoffError> {
         let prepared =
@@ -375,7 +374,7 @@ impl ArchivedFindingDebugMidpoint {
         self,
         checkpoints: Arc<ExactCheckpointStore>,
         lifecycle: ProductionVmLifecycleConfig,
-        host: LinuxQemuAttemptHostConfig,
+        host: impl Into<QemuAttemptHostConfig>,
         resources: AttemptResourceLimits,
     ) -> Result<ArchivedFindingDebugSessionPair, CampaignFindingHandoffError> {
         let reloaded = checkpoints.load_attempt_checkpoint(self.checkpoint)?;
@@ -385,7 +384,7 @@ impl ArchivedFindingDebugMidpoint {
             return Err(CampaignFindingHandoffError::CheckpointStoreMismatch);
         }
 
-        let host = LinuxQemuAttemptHostResourceFactory::open(host)?;
+        let host = AttemptHostResourceFactory::open(host)?;
         let shared_host = SharedQemuAttemptHostResourceFactory::new(host);
         let run_root = lifecycle.run_state_root().to_path_buf();
         let canonical_qemu = CampaignDebugQemuCapability::new(
@@ -593,6 +592,55 @@ impl MaterializedFindingReplayGuest {
     }
 }
 
+/// Private per-node guest override paths owned by [`MaterializedFindingReplayGuestAssets`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaterializedFindingReplayNodeGuest {
+    node: NodeId,
+    kernel: Option<PathBuf>,
+    root_image: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+    kernel_cmdline_prefix: Option<String>,
+    root_image_format: Option<FindingProductionReplayRootImageFormat>,
+}
+
+impl MaterializedFindingReplayNodeGuest {
+    /// Returns the VM node identity these overrides target.
+    #[must_use]
+    pub const fn node(&self) -> &NodeId {
+        &self.node
+    }
+
+    /// Returns the private per-node kernel path, when overridden.
+    #[must_use]
+    pub fn kernel(&self) -> Option<&Path> {
+        self.kernel.as_deref()
+    }
+
+    /// Returns the private per-node root-image path, when overridden.
+    #[must_use]
+    pub fn root_image(&self) -> Option<&Path> {
+        self.root_image.as_deref()
+    }
+
+    /// Returns the private per-node initrd path, when overridden.
+    #[must_use]
+    pub fn initrd(&self) -> Option<&Path> {
+        self.initrd.as_deref()
+    }
+
+    /// Returns the captured per-node kernel command-line prefix, when overridden.
+    #[must_use]
+    pub fn kernel_cmdline_prefix(&self) -> Option<&str> {
+        self.kernel_cmdline_prefix.as_deref()
+    }
+
+    /// Returns the captured per-node root-image format, when overridden.
+    #[must_use]
+    pub const fn root_image_format(&self) -> Option<FindingProductionReplayRootImageFormat> {
+        self.root_image_format
+    }
+}
+
 /// Owned private files needed by a standalone production replay.
 ///
 /// The temporary directory and every file disappear when this owner drops.
@@ -602,6 +650,7 @@ pub struct MaterializedFindingReplayGuestAssets {
     guest_assets: Vec<MaterializedFindingReplayGuest>,
     initrd: Option<PathBuf>,
     root_image_format: FindingProductionReplayRootImageFormat,
+    node_guest_assets: Vec<MaterializedFindingReplayNodeGuest>,
 }
 
 impl MaterializedFindingReplayGuestAssets {
@@ -629,6 +678,12 @@ impl MaterializedFindingReplayGuestAssets {
         self.root_image_format
     }
 
+    /// Returns per-node materialized guest asset overrides.
+    #[must_use]
+    pub fn node_guest_assets(&self) -> &[MaterializedFindingReplayNodeGuest] {
+        &self.node_guest_assets
+    }
+
     /// Grants read-only group access to the guarded QEMU child group.
     ///
     /// Materialized guest assets begin with owner-only `0o600` permissions in
@@ -650,6 +705,17 @@ impl MaterializedFindingReplayGuestAssets {
         }
         if let Some(initrd) = &self.initrd {
             unique_files.insert(initrd.as_path());
+        }
+        for node_guest in &self.node_guest_assets {
+            if let Some(kernel) = &node_guest.kernel {
+                unique_files.insert(kernel.as_path());
+            }
+            if let Some(root_image) = &node_guest.root_image {
+                unique_files.insert(root_image.as_path());
+            }
+            if let Some(initrd) = &node_guest.initrd {
+                unique_files.insert(initrd.as_path());
+            }
         }
 
         // Restrict each materialized guest file before opening traversal on the
@@ -716,12 +782,36 @@ pub fn materialize_finding_replay_guest_assets(
         .initrd()
         .map(|asset| materialize_asset(directory.path(), asset, &mut paths))
         .transpose()?;
+    let node_guest_assets = deployment
+        .node_guest_assets()
+        .iter()
+        .map(|entry| {
+            Ok(MaterializedFindingReplayNodeGuest {
+                node: entry.node().clone(),
+                kernel: entry
+                    .kernel()
+                    .map(|asset| materialize_asset(directory.path(), asset, &mut paths))
+                    .transpose()?,
+                root_image: entry
+                    .root_image()
+                    .map(|asset| materialize_asset(directory.path(), asset, &mut paths))
+                    .transpose()?,
+                initrd: entry
+                    .initrd()
+                    .map(|asset| materialize_asset(directory.path(), asset, &mut paths))
+                    .transpose()?,
+                kernel_cmdline_prefix: entry.kernel_cmdline_prefix().map(ToOwned::to_owned),
+                root_image_format: entry.root_image_format(),
+            })
+        })
+        .collect::<Result<Vec<_>, CampaignFindingHandoffError>>()?;
 
     Ok(MaterializedFindingReplayGuestAssets {
         directory,
         guest_assets,
         initrd,
         root_image_format: deployment.root_image_format(),
+        node_guest_assets,
     })
 }
 
@@ -879,6 +969,7 @@ mod tests {
             ],
             initrd: Some(initrd.clone()),
             root_image_format: FindingProductionReplayRootImageFormat::Qcow2,
+            node_guest_assets: Vec::new(),
         };
 
         let target_group = rustix::process::getegid().as_raw();

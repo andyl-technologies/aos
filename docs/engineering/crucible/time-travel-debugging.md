@@ -14,6 +14,7 @@ Authoritative sources: `crucible-engine/src/model/{debug.rs,temporal_graph/core/
 `crucible-control-server/src/{debug_gateway,server/debug_reposition}.rs`,
 `crucible-qemu-protocol/src/debug_gateway.rs`, `crucible-qemu-debug-gateway/`,
 `crucible-qemu-host/src/launch/control_channels.rs`, `crucible-cli/src/cli/triage_debug/`,
+`crucible-cli/src/cli/run_save/qemu_live/local_debug.rs`,
 and `pkgs/tools/gdb.nix`.
 
 ## Process layout and license boundary
@@ -186,9 +187,19 @@ replace the whole world atomically behind the stable GDB socket:
 - **Source mapping & CLI**: No symbol server or DWARF parser in Crucible; the
   suite ships hermetic GNU GDB 17.2 (`pkgs/tools/gdb.nix`, multi-target +
   Python + TUI). `crucible debug` validates plans against
-  `DebugCliSurfaceContract::canonical`, forbids raw single-stepping, requires
-  `--allow-mutate` for mutating verbs, requires `--session id:epoch:seed` for
-  live execution (exiting `4` on local plan-only targets).
+  `DebugCliSurfaceContract::canonical`, forbids raw single-stepping, and
+  requires `--allow-mutate` for mutating verbs. Against a remote `--daemon`,
+  live execution targets `--session id:epoch:seed`. For local
+  `crucible debug <ARTIFACT|SAVEPOINT>` (`local_debug.rs`), the CLI decodes the
+  reproduction artifact or savepoint handle, launches an ephemeral in-process
+  `LifecycleControlPlane` (`crucible-cli-local-debug`) on `127.0.0.1:0` backed
+  by production QEMU (`build_guarded_interactive_qemu_session`) and
+  `crucible-qemu-debug-gateway` (`crucible-debug-gateway`), creates a paused
+  inline session in an isolated run-state directory, executes the requested
+  debug verb (enforcing `--read-only` via `DebugAuthorizationPolicy`, loopback
+  `--gdb-listen`, optional `--checkpoint-stride`, and optional formal-oracle
+  attachment), and destroys the session and shuts down the loopback server on
+  exit or SIGINT/SIGTERM.
 
 Covered by `checks.crucible.phase6.{debugAttach,readOnlyDebugInspection,canonicalDebugBreakpoint,debugTimeTravel,debugScopedTimeTravel,debugNonCanonicalBranch}`,
 `phase5.sessionDebugTimeTravel`, `phase7.{debuggerPackage,debuggerLiveArchitectures}`,

@@ -93,6 +93,15 @@ impl From<crucible_qemu_host::QemuRootImageFormat> for FindingProductionReplayRo
     }
 }
 
+impl From<FindingProductionReplayRootImageFormat> for crucible_qemu_host::QemuRootImageFormat {
+    fn from(value: FindingProductionReplayRootImageFormat) -> Self {
+        match value {
+            FindingProductionReplayRootImageFormat::Qcow2 => Self::Qcow2,
+            FindingProductionReplayRootImageFormat::Raw => Self::Raw,
+        }
+    }
+}
+
 /// One authenticated immutable guest file embedded in the capture.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindingProductionReplayAsset {
@@ -174,6 +183,75 @@ impl FindingProductionReplayGuestAssets {
     }
 }
 
+/// Per-node portable guest asset overrides embedded for one VM node.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FindingProductionReplayNodeGuestAssets {
+    pub(super) node: NodeId,
+    pub(super) kernel: Option<FindingProductionReplayAsset>,
+    pub(super) root_image: Option<FindingProductionReplayAsset>,
+    pub(super) initrd: Option<FindingProductionReplayAsset>,
+    pub(super) kernel_cmdline_prefix: Option<String>,
+    pub(super) root_image_format: Option<FindingProductionReplayRootImageFormat>,
+}
+
+impl FindingProductionReplayNodeGuestAssets {
+    /// Builds per-node portable guest overrides for `node`.
+    #[must_use]
+    pub fn new(
+        node: NodeId,
+        kernel: Option<FindingProductionReplayAsset>,
+        root_image: Option<FindingProductionReplayAsset>,
+        initrd: Option<FindingProductionReplayAsset>,
+        kernel_cmdline_prefix: Option<String>,
+        root_image_format: Option<FindingProductionReplayRootImageFormat>,
+    ) -> Self {
+        Self {
+            node,
+            kernel,
+            root_image,
+            initrd,
+            kernel_cmdline_prefix,
+            root_image_format,
+        }
+    }
+
+    /// Returns the VM node identity these overrides target.
+    #[must_use]
+    pub const fn node(&self) -> &NodeId {
+        &self.node
+    }
+
+    /// Returns the per-node kernel asset, when overridden.
+    #[must_use]
+    pub const fn kernel(&self) -> Option<&FindingProductionReplayAsset> {
+        self.kernel.as_ref()
+    }
+
+    /// Returns the per-node immutable root-image asset, when overridden.
+    #[must_use]
+    pub const fn root_image(&self) -> Option<&FindingProductionReplayAsset> {
+        self.root_image.as_ref()
+    }
+
+    /// Returns the per-node initrd asset, when overridden.
+    #[must_use]
+    pub const fn initrd(&self) -> Option<&FindingProductionReplayAsset> {
+        self.initrd.as_ref()
+    }
+
+    /// Returns the per-node kernel command-line prefix, when overridden.
+    #[must_use]
+    pub fn kernel_cmdline_prefix(&self) -> Option<&str> {
+        self.kernel_cmdline_prefix.as_deref()
+    }
+
+    /// Returns the per-node root-image format, when overridden.
+    #[must_use]
+    pub const fn root_image_format(&self) -> Option<FindingProductionReplayRootImageFormat> {
+        self.root_image_format
+    }
+}
+
 /// Path-free deployment inputs needed to launch a fresh replay.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FindingProductionReplayDeployment {
@@ -181,6 +259,7 @@ pub struct FindingProductionReplayDeployment {
     pub(super) root_image_format: FindingProductionReplayRootImageFormat,
     pub(super) guest_assets: Vec<FindingProductionReplayGuestAssets>,
     pub(super) initrd: Option<FindingProductionReplayAsset>,
+    pub(super) node_guest_assets: Vec<FindingProductionReplayNodeGuestAssets>,
 }
 
 impl FindingProductionReplayDeployment {
@@ -197,7 +276,18 @@ impl FindingProductionReplayDeployment {
             root_image_format,
             guest_assets,
             initrd,
+            node_guest_assets: Vec::new(),
         }
+    }
+
+    /// Attaches sorted per-node guest asset overrides to this deployment.
+    #[must_use]
+    pub fn with_node_guest_assets(
+        mut self,
+        node_guest_assets: Vec<FindingProductionReplayNodeGuestAssets>,
+    ) -> Self {
+        self.node_guest_assets = node_guest_assets;
+        self
     }
 
     /// Returns the required installed Crucible-suite runtime identity.
@@ -222,6 +312,12 @@ impl FindingProductionReplayDeployment {
     #[must_use]
     pub const fn initrd(&self) -> Option<&FindingProductionReplayAsset> {
         self.initrd.as_ref()
+    }
+
+    /// Returns sorted per-node guest asset overrides, empty when all nodes use defaults.
+    #[must_use]
+    pub fn node_guest_assets(&self) -> &[FindingProductionReplayNodeGuestAssets] {
+        &self.node_guest_assets
     }
 }
 
@@ -328,6 +424,15 @@ fn unique_static_bytes(
         .iter()
         .flat_map(|assets| [&assets.kernel, &assets.root_image])
         .chain(deployment.initrd.iter())
+        .chain(deployment.node_guest_assets.iter().flat_map(|assets| {
+            [
+                assets.kernel.as_ref(),
+                assets.root_image.as_ref(),
+                assets.initrd.as_ref(),
+            ]
+            .into_iter()
+            .flatten()
+        }))
     {
         if identities.insert(asset.identity) {
             total = charge_bytes(
@@ -438,12 +543,81 @@ pub(super) fn capture_finding_replay_deployment_with_static_limit(
             unique_bytes = total;
             asset
         });
+    let mut node_guest_assets = Vec::new();
+    node_guest_assets
+        .try_reserve_exact(paths.node_guest_assets().len())
+        .map_err(|_| FindingProductionReplayCaptureError::LimitExceeded {
+            limit: "finding-production-replay-guest-asset-count",
+        })?;
+    for selected in paths.node_guest_assets() {
+        let kernel = selected
+            .kernel()
+            .map(|path| {
+                read_or_clone_guest_asset(
+                    path,
+                    &mut captured_paths,
+                    &mut captured_content,
+                    unique_bytes,
+                    limits.max_guest_asset_bytes,
+                    static_byte_limit,
+                )
+            })
+            .transpose()?
+            .map(|(asset, total)| {
+                unique_bytes = total;
+                asset
+            });
+        let root_image = selected
+            .root_image()
+            .map(|path| {
+                read_or_clone_guest_asset(
+                    path,
+                    &mut captured_paths,
+                    &mut captured_content,
+                    unique_bytes,
+                    limits.max_guest_asset_bytes,
+                    static_byte_limit,
+                )
+            })
+            .transpose()?
+            .map(|(asset, total)| {
+                unique_bytes = total;
+                asset
+            });
+        let node_initrd = selected
+            .initrd()
+            .map(|path| {
+                read_or_clone_guest_asset(
+                    path,
+                    &mut captured_paths,
+                    &mut captured_content,
+                    unique_bytes,
+                    limits.max_guest_asset_bytes,
+                    static_byte_limit,
+                )
+            })
+            .transpose()?
+            .map(|(asset, total)| {
+                unique_bytes = total;
+                asset
+            });
+        node_guest_assets.push(FindingProductionReplayNodeGuestAssets::new(
+            selected.node().clone(),
+            kernel,
+            root_image,
+            node_initrd,
+            selected.kernel_cmdline_prefix().map(ToOwned::to_owned),
+            selected.root_image_format().map(Into::into),
+        ));
+    }
+
     let deployment = FindingProductionReplayDeployment::new(
         runtime,
         paths.root_image_format().into(),
         guest_assets,
         initrd,
-    );
+    )
+    .with_node_guest_assets(node_guest_assets);
     validate_deployment(scenario, &deployment, limits)?;
 
     Ok(CapturedDeployment {

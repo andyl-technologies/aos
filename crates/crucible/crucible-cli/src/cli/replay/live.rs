@@ -11,6 +11,7 @@ pub(crate) fn replay_reproduction_artifact(
     args: &ReplayArgs,
 ) -> Result<ReplayArtifactReport, CliError> {
     args.formal_oracle.validate_static()?;
+    let guest_assets = args.guest_assets.to_overrides()?;
     let bytes = read_cli_regular_bytes(&args.artifact, CLI_ARTIFACT_MAX_BYTES)?;
     let artifact = validate_replayable_reproduction_artifact(cli, &bytes)?;
     let seed = artifact.seed;
@@ -27,6 +28,7 @@ pub(crate) fn replay_reproduction_artifact(
             &artifact,
             args.bounded_scheduler_preemption,
             &args.formal_oracle,
+            &guest_assets,
         )?)
     } else {
         if args.bounded_scheduler_preemption {
@@ -111,11 +113,16 @@ pub(crate) fn replay_live_qemu_evidence(
     artifact: &CliReproductionArtifact,
     bounded_scheduler_preemption: bool,
 ) -> Result<ReplayLiveQemuProof, CliError> {
+    let guest_assets = match &cli.command {
+        Commands::Replay(args) => args.guest_assets.to_overrides()?,
+        _ => GuestAssetOverrides::default(),
+    };
     replay_live_qemu_evidence_with_oracles(
         cli,
         artifact,
         bounded_scheduler_preemption,
         &FormalOracleArgs::default(),
+        &guest_assets,
     )
 }
 
@@ -124,6 +131,7 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
     artifact: &CliReproductionArtifact,
     bounded_scheduler_preemption: bool,
     formal_oracle: &FormalOracleArgs,
+    guest_assets: &GuestAssetOverrides,
 ) -> Result<ReplayLiveQemuProof, CliError> {
     let contract_bytes = required_single_component_payload(
         artifact,
@@ -287,6 +295,7 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
     let (_run_plan, report) = run_live_qemu_artifact_replay(
         backend,
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
         scenario,
         model.schedule(),
         &contract,
@@ -296,6 +305,7 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
             lifecycle_artifacts,
             bounded_scheduler_preemption: preemption_evidence.clone(),
             formal_oracle: formal_oracle.clone(),
+            guest_assets: guest_assets.clone(),
         },
     )?;
     let host_scheduler_preemption = preemption_evidence
@@ -562,6 +572,7 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
             artifact,
             bounded_scheduler_preemption,
             formal_oracle,
+            &GuestAssetOverrides::default(),
         )?;
         let execution_owner = match proof.execution_owner {
             RunExecutionOwner::Session => String::from("session"),
@@ -609,17 +620,22 @@ pub(crate) fn replay_campaign_finding_in_live_qemu(
         None
     };
 
-    let deployment = crate::cli_verify_serve::load_guarded_campaign_deployment(
+    let deployment = crate::cli_verify_serve::resolve_cli_attempt_deployment(
         cli.campaign_deployment.as_deref(),
+        &cli.artifact_dir,
     )?;
     let resources =
         crate::cli_verify_serve::campaign_run::guarded_run_resources(deployment.resources, None)?;
     let artifacts: std::sync::Arc<dyn crucible_engine::DagStore> = std::sync::Arc::new(
         crucible_engine::LocalDagStore::new(default_run_store_root(cli)),
     );
-    let mut lifecycle = production_qemu_lifecycle_config(backend)?
-        .with_world_artifacts(artifacts.clone())
-        .with_signal_artifacts(artifacts);
+    let mut lifecycle = production_qemu_lifecycle_config(
+        backend,
+        &GuestAssetOverrides::default(),
+        &deployment.run_state_root,
+    )?
+    .with_world_artifacts(artifacts.clone())
+    .with_signal_artifacts(artifacts);
     if let Some((_, shared_sink)) = &formal_oracles {
         lifecycle = lifecycle
             .with_formal_sink(Arc::clone(shared_sink) as Arc<dyn crucible_engine::FormalEventSink>);

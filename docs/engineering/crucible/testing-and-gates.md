@@ -34,6 +34,19 @@ guest execution determinism:
   **`checks.crucible.phase6.qemuPatchLicenseLedger`**: Enforce the Apache/GPL
   process boundary, versioned shmem/protocol ABIs, and QEMU patch license
   inventory.
+- **`checks.formal.crucible`** and **`checks.formal.crucible-conformance`**:
+  Defined in `tests/formal/default.nix` (with conformance wired from
+  `tests/build/_bazel-crucible.nix` via `tests/checks.nix`).
+  `checks.formal.crucible` builds the Lean 4 model in `formal/crucible/`,
+  runs `#audit_crucible_axioms` with warnings as errors and zero `sorry`,
+  replays all conformance vectors via `crucible-model replay vectors`, and
+  checks `Crucible.Programs` module and command parity against the tree.
+  `checks.formal.crucible-conformance` runs every Rust
+  `formal_conformance_vectors` and formal-oracle conformance target with
+  `CRUCIBLE_MODEL`, `SPATIAL_PACING_ORACLE`, and
+  `CRUCIBLE_FORMAL_REQUIRE_MODEL=1` so the Rust implementation stays pinned to
+  the executable Lean specification (see [formal-model.md](formal-model.md) and
+  [formal-model-conformance.md](formal-model-conformance.md)).
 
 ## Running the gates
 

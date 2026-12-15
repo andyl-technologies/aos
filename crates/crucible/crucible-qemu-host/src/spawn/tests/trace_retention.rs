@@ -12,10 +12,10 @@ impl TraceRetentionFixture {
         let directory = tempfile::tempdir()?;
         std::fs::File::create(directory.path().join(crate::DEFAULT_VMSTATE_FILE_NAME))?;
         let mut prepared = open_prepared_run_directory_for_test(directory.path())?;
-        prepared.child_credentials = Some(QemuChildCredentials {
-            user_id: rustix::process::geteuid().as_raw(),
-            group_id: rustix::process::getegid().as_raw(),
-        });
+        prepared.child_credentials = Some((
+            rustix::process::geteuid().as_raw(),
+            rustix::process::getegid().as_raw(),
+        ));
 
         Ok(Self {
             directory,

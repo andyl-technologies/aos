@@ -29,6 +29,7 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
     store_root: &Path,
     artifact_dir: &Path,
 ) -> Result<FuzzDriverPlan, CliError> {
+    let guest_assets = args.guest_assets.to_overrides()?;
     let family = resolve_fuzz_family_ref(args.family.as_deref(), args.family_flag.as_deref())?;
     validate_positive_budget("--runs", args.runs)?;
     if let Some(corpus) = &args.corpus {
@@ -62,6 +63,7 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
         delegates_policy_to_advanced_engine: true,
         pins_one_scenario_def_per_iteration: true,
         counterexamples_are_self_contained: true,
+        guest_assets,
     })
 }
 

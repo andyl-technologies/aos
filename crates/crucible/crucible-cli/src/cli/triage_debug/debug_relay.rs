@@ -18,6 +18,7 @@ pub(crate) fn plan_debug_invocation(
     }
 
     args.formal_oracle.validate_static()?;
+    let guest_assets = args.guest_assets.to_overrides()?;
     let target = debug_target(args)?;
     if let DebugPlanTarget::Session(session) = &target {
         parse_debug_session_ref(session)?;
@@ -129,6 +130,7 @@ pub(crate) fn plan_debug_invocation(
     }
 
     let plan = DebugInvocationPlan {
+        artifact_dir: _cli.artifact_dir.clone(),
         campaign_deployment: _cli.campaign_deployment.clone(),
         target,
         coordinate,
@@ -148,6 +150,7 @@ pub(crate) fn plan_debug_invocation(
         non_canonical_branch_label: (explicit_fork || guest_shell)
             .then(|| "NON-CANONICAL debug branch".to_string()),
         formal_oracle: args.formal_oracle.clone(),
+        guest_assets,
     };
     Ok(plan)
 }

@@ -12,14 +12,14 @@ use super::*;
 pub(super) struct NodeLaunchBuildInput<'a> {
     pub(super) index: usize,
     pub(super) vm: &'a crucible_engine::model::WorldNode,
-    pub(super) guest_assets: &'a ProductionVmGuestAssets,
+    pub(super) guest_assets: &'a ResolvedVmGuestAssets,
     pub(super) qemu_executable: &'a Path,
     pub(super) node_directory: &'a Path,
     pub(super) generation: u64,
     pub(super) restored_service_state: Option<ProductionNodeServiceState>,
 }
 
-impl<'a, 'b> NodeLaunchContext<'a, 'b> {
+impl<'a> NodeLaunchContext<'a> {
     pub(super) fn authenticate_exact_restore_target(
         &self,
         vm: &crucible_engine::model::WorldNode,
@@ -148,8 +148,7 @@ impl<'a, 'b> NodeLaunchContext<'a, 'b> {
             restored_service_state,
         } = input;
 
-        let kernel_cmdline_prefix =
-            production_kernel_cmdline_prefix(self.config, vm.arch, guest_assets);
+        let kernel_cmdline_prefix = guest_assets.kernel_cmdline_prefix.as_deref();
         let kernel_cmdline = match kernel_cmdline_prefix {
             Some(prefix) if !prefix.trim().is_empty() => {
                 format!("{} {}", prefix.trim(), vm.cmdline.trim())
@@ -165,7 +164,7 @@ impl<'a, 'b> NodeLaunchContext<'a, 'b> {
             node_directory,
         )
         .with_guest_architecture(production_guest_architecture(vm.arch))
-        .with_root_image_format(self.config.root_image_format)
+        .with_root_image_format(guest_assets.root_image_format)
         .with_kernel_cmdline(kernel_cmdline)
         .with_vm_shape(vm.memory_mib, vm.smp_vcpus)
         .with_scenario_seed(self.basis.launch_seed)
@@ -247,7 +246,7 @@ impl<'a, 'b> NodeLaunchContext<'a, 'b> {
         }
 
         launch = self.attach_world_storage_bindings(launch, vm, restored_service_state)?;
-        if let Some(initrd) = self.basis.selected_initrds[index] {
+        if let Some(initrd) = guest_assets.initrd.as_deref() {
             launch = launch.with_initrd(initrd);
         }
         if self.config.debug.as_ref().is_some_and(|debug| {
@@ -331,7 +330,7 @@ fn apply_fault_capabilities_and_whitebox(
     scenario: &ScenarioDef,
     source: &ScenarioDefForm,
     config: &ProductionVmLifecycleConfig,
-    basis: &PreparedConstructionBasis<'_>,
+    basis: &PreparedConstructionBasis,
     mut launch: QemuLiveNodeStepGateConfig,
     vm: &crucible_engine::model::WorldNode,
     restored_service_state: Option<ProductionNodeServiceState>,

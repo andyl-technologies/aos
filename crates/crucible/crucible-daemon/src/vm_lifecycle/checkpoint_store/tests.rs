@@ -1886,3 +1886,133 @@ fn single_pass_stage_open_checkpoint_artifact_matches_separate_sha256_and_blake3
     assert_eq!(single_artifact.chunks, separate_artifact.chunks);
     assert_eq!(single_artifact.chunks.len(), 2);
 }
+
+#[test]
+fn recover_published_checkpoint_catalog_rejects_duplicate_configuration_owners() {
+    let root = tempfile::tempdir().expect("create duplicate-owner recovery store");
+    let (source, mut first, _, _) = build_one_node_raw_checkpoint(root.path(), None);
+    let scenario = source.scenario_def();
+    let limits = source.plan().fault_signals().resource_limits();
+    let configuration = first.configuration.id();
+
+    let first_prepared =
+        prepare_exact_checkpoint_set(root.path(), scenario.id(), limits, &mut first)
+            .expect("prepare first closure");
+    let first_identity = first_prepared.identity();
+    first_prepared.publish().expect("publish first closure");
+
+    let (_, mut second, _, _) = build_one_node_raw_checkpoint(root.path(), None);
+    second.terminal_verdict = Some(QuantumTerminalVerdict::Passed);
+    second.terminal_cause = Some(CheckpointTerminalCause::Passed);
+    let second_prepared =
+        prepare_exact_checkpoint_set(root.path(), scenario.id(), limits, &mut second)
+            .expect("prepare distinct second closure for same configuration");
+    let second_identity = second_prepared.identity();
+    assert_ne!(first_identity, second_identity);
+    second_prepared.publish().expect("publish second closure");
+
+    let error = recover_published_checkpoint_catalog(root.path(), &scenario, &source)
+        .expect_err("duplicate closures owning one configuration must fail closed");
+    assert!(
+        error.to_string().contains(&format!(
+            "multiple exact checkpoint closures own configuration {}",
+            configuration.to_hex()
+        )),
+        "unexpected duplicate-owner recovery error: {error}"
+    );
+}
+
+#[test]
+fn replacing_same_configuration_closure_preserves_unique_catalog_ownership() {
+    let root = tempfile::tempdir().expect("create replacement recovery store");
+    let (source, mut first, _, _) = build_one_node_raw_checkpoint(root.path(), None);
+    let scenario = source.scenario_def();
+    let limits = FaultResourceLimits {
+        checkpoint_count: 1,
+        ..source.plan().fault_signals().resource_limits()
+    };
+    let configuration = first.configuration.id();
+
+    let first_prepared =
+        prepare_exact_checkpoint_set(root.path(), scenario.id(), limits, &mut first)
+            .expect("prepare first closure");
+    let first_identity = first_prepared.identity();
+    first_prepared.publish().expect("publish first closure");
+
+    let (_, mut refreshed, _, _) = build_one_node_raw_checkpoint(root.path(), None);
+    refreshed.terminal_verdict = Some(QuantumTerminalVerdict::Passed);
+    refreshed.terminal_cause = Some(CheckpointTerminalCause::Passed);
+    let refreshed_prepared = prepare_exact_checkpoint_set_replacing_with_boundary(
+        root.path(),
+        scenario.id(),
+        limits,
+        &mut refreshed,
+        Some(first_identity),
+        &mut || Ok(()),
+    )
+    .expect("prepare replacement closure under checkpoint_count=1");
+    let refreshed_identity = refreshed_prepared.identity();
+    assert_ne!(first_identity, refreshed_identity);
+    refreshed_prepared
+        .publish()
+        .expect("publish replacement closure");
+
+    let parent = closure_parent(root.path(), scenario.id());
+    assert!(
+        !parent.join(first_identity.to_hex()).exists(),
+        "superseded closure directory remained published after replacement"
+    );
+    assert!(parent.join(refreshed_identity.to_hex()).is_dir());
+
+    let catalog = recover_published_checkpoint_catalog(root.path(), &scenario, &source)
+        .expect("recover catalog after same-configuration replacement");
+    assert_eq!(
+        catalog,
+        BTreeMap::from([(configuration, refreshed_identity)])
+    );
+
+    let loaded = load_exact_checkpoint_set(root.path(), &scenario, &source, refreshed_identity)
+        .expect("load replacement closure");
+    assert_eq!(
+        loaded.terminal_verdict,
+        Some(QuantumTerminalVerdict::Passed)
+    );
+    assert_eq!(loaded.terminal_cause, Some(CheckpointTerminalCause::Passed));
+}
+
+#[test]
+fn replacing_same_configuration_closure_with_identical_identity_is_idempotent() {
+    let root = tempfile::tempdir().expect("create idempotent replacement store");
+    let (source, mut checkpoint, _, _) = build_one_node_raw_checkpoint(root.path(), None);
+    let scenario = source.scenario_def();
+    let limits = FaultResourceLimits {
+        checkpoint_count: 1,
+        ..source.plan().fault_signals().resource_limits()
+    };
+    let configuration = checkpoint.configuration.id();
+
+    let first_prepared =
+        prepare_exact_checkpoint_set(root.path(), scenario.id(), limits, &mut checkpoint)
+            .expect("prepare initial closure");
+    let identity = first_prepared.identity();
+    first_prepared.publish().expect("publish initial closure");
+
+    let (_, mut duplicate, _, _) = build_one_node_raw_checkpoint(root.path(), None);
+    let repeated = prepare_exact_checkpoint_set_replacing_with_boundary(
+        root.path(),
+        scenario.id(),
+        limits,
+        &mut duplicate,
+        Some(identity),
+        &mut || Ok(()),
+    )
+    .expect("prepare identical replacement closure");
+    assert_eq!(repeated.identity(), identity);
+    repeated
+        .publish()
+        .expect("publish identical replacement closure");
+
+    let catalog = recover_published_checkpoint_catalog(root.path(), &scenario, &source)
+        .expect("recover catalog after identical replacement");
+    assert_eq!(catalog, BTreeMap::from([(configuration, identity)]));
+}

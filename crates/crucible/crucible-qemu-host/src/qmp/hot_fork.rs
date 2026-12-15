@@ -60,8 +60,9 @@ pub(crate) use child_process_contract::{
 };
 pub use child_process_contract::{
     QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_COMMAND,
-    QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_SCHEMA_VERSION, QmpHotForkChildProcessContractIdentity,
-    QmpHotForkChildProcessContractNames, QmpHotForkChildProcessContractState,
+    QMP_HOT_FORK_CHILD_PROCESS_CONTRACT_SCHEMA_VERSION, QmpHotForkChildCgroupIdentity,
+    QmpHotForkChildProcessContractIdentity, QmpHotForkChildProcessContractNames,
+    QmpHotForkChildProcessContractState,
 };
 pub(crate) use child_qmp::parse_hot_fork_child_qmp_state;
 pub use child_qmp::{

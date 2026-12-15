@@ -16,6 +16,7 @@ use crucible_campaign::{
     ExecutorMaterializationCapability, ScenarioArtifactId,
 };
 use crucible_engine::ScenarioDefForm;
+use crucible_qemu_host::QemuAttemptHostConfig;
 use crucible_store::content_store::ImmutableBlobBackend;
 
 use crate::executor_pool::{
@@ -34,14 +35,15 @@ use crate::{
     ExecutionCheckpointRequest, ExecutorLocalService, LinuxQemuAttemptHostResourceFactory,
     LocalCheckpointPromotionWorker, LocalExecutorCapabilityService, LocalExecutorSupervisor,
     LocalExecutorWorkerPool, MAX_PREPARED_SEMANTIC_RESULT_BYTES, PreparedResultJournalNamespace,
-    ProductionBakedGenesisReplayCatalogError, ProductionVmLifecycleConfig,
-    QemuAttemptExecutionRouter, QemuAttemptHostResourceFactory, QemuAttemptHostResourceOwner,
-    QemuAttemptProcessResourceGuard, QemuAttemptProductionVmLifecycleFactory,
-    QemuFreshExecutionRunner, QemuFreshModeledDriver, QemuHotForkWorldAuxiliaryResourceBroker,
-    QemuHotForkWorldAuxiliaryResourceFactory, QemuProductionExactResumeExecutionRunner,
-    RepositoryAttemptWorker, SharedQemuAttemptHostResourceFactory, UnixPeerExecutorIdentity,
-    capture_production_baked_genesis, decode_crucible_scenario_artifact,
-    reconcile_pending_finding_candidates,
+    ProductionBakedGenesisCheckpoint, ProductionBakedGenesisReplayCatalogError,
+    ProductionVmLifecycleConfig, QemuAttemptExecutionRouter, QemuAttemptHostResourceFactory,
+    QemuAttemptHostResourceOwner, QemuAttemptProcessResourceGuard,
+    QemuAttemptProductionVmLifecycleFactory, QemuFreshExecutionRunner, QemuFreshModeledDriver,
+    QemuHotForkWorldAuxiliaryResourceBroker, QemuHotForkWorldAuxiliaryResourceFactory,
+    QemuProductionExactResumeExecutionRunner, RepositoryAttemptWorker,
+    SharedQemuAttemptHostResourceFactory, UnixPeerExecutorIdentity,
+    UnprivilegedAttemptHostResourceFactory, capture_production_baked_genesis,
+    decode_crucible_scenario_artifact, reconcile_pending_finding_candidates,
 };
 
 use super::admission::PackagedAttemptAdmission;
@@ -111,10 +113,52 @@ pub(crate) fn prepare_packaged_qemu_executor(
         });
     }
     let scenarios = preflight_packaged_scenario_catalog(&repository, &basis.scenarios)?;
-    let host = SharedQemuAttemptHostResourceFactory::new(
-        LinuxQemuAttemptHostResourceFactory::open(config.host.clone())?,
-    );
-    let resource_ceiling = packaged_resource_ceiling(&config)?;
+    let storage = PackagedQemuExecutorStorage::new(repository, checkpoint_backend);
+
+    match config.host.clone() {
+        QemuAttemptHostConfig::Unprivileged(unprivileged_config) => {
+            let host = SharedQemuAttemptHostResourceFactory::new(
+                UnprivilegedAttemptHostResourceFactory::open(unprivileged_config)?,
+            );
+            let baked = capture_packaged_baked_genesis_catalog(&config, &host, scenarios)?;
+            compose_packaged_qemu_executor_with_baked_genesis(
+                storage,
+                hot_fork_retention,
+                basis,
+                config,
+                host,
+                baked,
+            )
+        }
+        QemuAttemptHostConfig::Guarded(guarded_config) => {
+            let host = SharedQemuAttemptHostResourceFactory::new(
+                LinuxQemuAttemptHostResourceFactory::open(guarded_config)?,
+            );
+            let baked = capture_packaged_baked_genesis_catalog(&config, &host, scenarios)?;
+            compose_packaged_qemu_executor_with_baked_genesis(
+                storage,
+                hot_fork_retention,
+                basis,
+                config,
+                host,
+                baked,
+            )
+        }
+    }
+}
+
+fn capture_packaged_baked_genesis_catalog<H>(
+    config: &PackagedQemuExecutorConfig,
+    host: &SharedQemuAttemptHostResourceFactory<H>,
+    scenarios: Vec<(ScenarioArtifactId, ScenarioDefForm)>,
+) -> Result<BTreeMap<ScenarioArtifactId, ProductionBakedGenesisCheckpoint>, PackagedQemuExecutorError>
+where
+    H: QemuAttemptHostResourceFactory + QemuAttemptSelectedHostResourceFactory + Send + 'static,
+    H::Owner: QemuAttemptHostResourceOwner + Send + 'static,
+    crate::ComposedQemuAttemptResourceGuard<H::Owner>:
+        QemuAttemptProcessResourceGuard + Send + 'static,
+{
+    let resource_ceiling = packaged_resource_ceiling(config)?;
     let capture_context = AttemptExecutionContext::new(
         resource_ceiling,
         ExecutionRetentionIntent::Discard,
@@ -143,15 +187,7 @@ pub(crate) fn prepare_packaged_qemu_executor(
                 })?;
         baked.insert(scenario_id, checkpoint);
     }
-    let storage = PackagedQemuExecutorStorage::new(repository, checkpoint_backend);
-    compose_packaged_qemu_executor_with_baked_genesis(
-        storage,
-        hot_fork_retention,
-        basis,
-        config,
-        host,
-        baked,
-    )
+    Ok(baked)
 }
 
 pub(super) fn preflight_packaged_scenario_catalog(

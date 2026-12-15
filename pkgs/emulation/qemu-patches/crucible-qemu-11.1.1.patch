@@ -1,4 +1,4 @@
-From 097d44dde6355813e26d7ac9ed727813d9136806 Mon Sep 17 00:00:00 2001
+From 96dc688bdcbf2c88dc05a4f8c4727ca2b2d1335c Mon Sep 17 00:00:00 2001
 From: Dylan Plecki <dylan@andyl.com>
 Date: Thu, 3 Dec 2026 18:25:00 -0800
 Subject: [PATCH] Integrate deterministic execution, slimmed targets, and
@@ -24,9 +24,10 @@ denied-window deferral across dispatch ceilings, legacy non-slash VMState
 subsection compatibility (apic_sipi), no-bare-ceiling settled clock invariants,
 Crucible-quiesced pause preservation across system reset for paused-node Boot
 reactivation, zero-copy synchronous incremental 4 KiB BLAKE3 RAM
-fingerprinting, and deterministic sim-mode SoftMMU TLB sizing, split x86
-iTLB/dTLB, observer-invariant dirty tracking, and logical TLB VMState
-migration.
+fingerprinting, deterministic sim-mode SoftMMU TLB sizing, split x86
+iTLB/dTLB, observer-invariant dirty tracking, logical TLB VMState
+migration, and schema v4 optional cgroup placement in hot-fork child process
+contracts.
 
 Signed-off-by: Dylan Plecki <dylan@andyl.com>
 
@@ -58616,10 +58617,10 @@ index 0000000000000000000000000000000000000000..cfdf9f282a6da1a99d781d04edf87476
 +#endif
 diff --git a/include/system/crucible-hot-fork-coordinator.h b/include/system/crucible-hot-fork-coordinator.h
 new file mode 100644
-index 0000000000000000000000000000000000000000..20594096e929f144bb50a58dcf2c03185c3d5536
+index 0000000000000000000000000000000000000000..6f2259a480afb202953038bd17d9e197de8d09a8
 --- /dev/null
 +++ b/include/system/crucible-hot-fork-coordinator.h
-@@ -0,0 +1,103 @@
+@@ -0,0 +1,104 @@
 +/*
 + * Crucible main-loop hot-fork coordinator.
 + *
@@ -58656,13 +58657,14 @@ index 0000000000000000000000000000000000000000..20594096e929f144bb50a58dcf2c0318
 +    QemuCrucibleHotForkChild child;
 +    void *opaque;
 +    /*
-+     * Optional Linux cgroup-v2 placement.  The directory authenticates the
-+     * target; the child's first instruction writes itself into the
-+     * supervisor-opened cgroup.procs descriptor, which the kernel authorizes
-+     * with the opener's credentials, and the parent completes the fork only
-+     * after the child has reported that placement.  Production hot-fork
-+     * requests always provide both; -1 remains available only to focused
-+     * coordinator tests that own no attempt cgroup.
++     * Optional Linux cgroup-v2 placement.  When bound, the directory
++     * authenticates the target; the child's first instruction writes itself
++     * into the supervisor-opened cgroup.procs descriptor, which the kernel
++     * authorizes with the opener's credentials, and the parent completes the
++     * fork only after the child has reported that placement.  -1 for both
++     * descriptors is valid for cgroup-less unprivileged child process
++     * contracts as well as focused coordinator tests that own no attempt
++     * cgroup.
 +     */
 +    int child_cgroup_fd;
 +    int child_cgroup_procs_fd;
@@ -62961,10 +62963,10 @@ index 8fe0876a3dab43aa3dc7376ada20b149b7c9d032..5434d4501636c9aad39475c8f6920e48
      if (mon->commands == &qmp_commands) {
          error_set(errp, ERROR_CLASS_COMMAND_NOT_FOUND,
 diff --git a/monitor/qmp-cmds.c b/monitor/qmp-cmds.c
-index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445837640f3 100644
+index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..6ba6c4b71e9dd101f9a7ff30fb7baf67d43ef917 100644
 --- a/monitor/qmp-cmds.c
 +++ b/monitor/qmp-cmds.c
-@@ -14,53 +14,6641 @@
+@@ -14,53 +14,6712 @@
   */
  
  #include "qemu/osdep.h"
@@ -63608,6 +63610,7 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +typedef struct CrucibleHotForkChildProcessContractStage {
 +    bool staged;
 +    bool consumed;
++    bool cgroup_placement_bound;
 +    int cgroup_fd;
 +    int cgroup_procs_fd;
 +    int cancellation_fd;
@@ -63624,7 +63627,11 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +} CrucibleHotForkChildProcessContractStage;
 +
 +static CrucibleHotForkChildProcessContractStage
-+    crucible_hot_fork_child_process_contract_stage;
++    crucible_hot_fork_child_process_contract_stage = {
++        .cgroup_fd = -1,
++        .cgroup_procs_fd = -1,
++        .cancellation_fd = -1,
++    };
 +
 +/* One staged destination for the writable native leaf beneath one root. */
 +typedef struct CrucibleHotForkChildFileStage {
@@ -64218,18 +64225,31 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    uint64_t procs_inode = 0;
 +    uint64_t eventfd_id = 0;
 +
-+    return stage->staged && !stage->consumed &&
-+        stage->template_generation == crucible_hot_fork_template_generation &&
-+        crucible_hot_fork_cgroup_directory_identity(
-+            stage->cgroup_fd, &device, &inode, NULL) &&
-+        crucible_hot_fork_cgroup_procs_identity(
-+            stage->cgroup_procs_fd, stage->cgroup_fd, &procs_inode, NULL) &&
-+        crucible_hot_fork_nonblocking_eventfd_identity(
-+            stage->cancellation_fd, &eventfd_id, NULL) &&
-+        device == stage->cgroup_device && inode == stage->cgroup_inode &&
-+        procs_inode == stage->cgroup_procs_inode &&
-+        eventfd_id == stage->cancellation_eventfd_id &&
-+        stage->maximum_file_bytes != 0;
++    if (!stage->staged || stage->consumed ||
++        stage->template_generation != crucible_hot_fork_template_generation ||
++        stage->cancellation_fd < 0 ||
++        !crucible_hot_fork_nonblocking_eventfd_identity(
++            stage->cancellation_fd, &eventfd_id, NULL) ||
++        eventfd_id == 0 ||
++        eventfd_id != stage->cancellation_eventfd_id ||
++        stage->maximum_file_bytes == 0 ||
++        stage->maximum_file_bytes == UINT64_MAX) {
++        return false;
++    }
++    if (stage->cgroup_placement_bound) {
++        return stage->cgroup_fd >= 0 && stage->cgroup_procs_fd >= 0 &&
++            crucible_hot_fork_cgroup_directory_identity(
++                stage->cgroup_fd, &device, &inode, NULL) &&
++            crucible_hot_fork_cgroup_procs_identity(
++                stage->cgroup_procs_fd, stage->cgroup_fd,
++                &procs_inode, NULL) &&
++            device != 0 && inode != 0 && procs_inode != 0 &&
++            device == stage->cgroup_device && inode == stage->cgroup_inode &&
++            procs_inode == stage->cgroup_procs_inode;
++    }
++    return stage->cgroup_fd < 0 && stage->cgroup_procs_fd < 0 &&
++        stage->cgroup_device == 0 && stage->cgroup_inode == 0 &&
++        stage->cgroup_procs_inode == 0;
 +}
 +
 +static CrucibleHotForkPrivateRingState *
@@ -68512,8 +68532,7 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +            return -ENOTSUP;
 +        }
 +    }
- 
--NameInfo *qmp_query_name(Error **errp)
++
 +    result = qemu_crucible_hot_fork_capture_parent_identity(
 +        &operation->parent_identity);
 +    if (result != 0) {
@@ -68541,13 +68560,10 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +
 +static int crucible_hot_fork_finish_parent_operation(
 +    pid_t child_pid, void *opaque)
- {
--    NameInfo *info = g_malloc0(sizeof(*info));
++{
 +    CrucibleHotForkOperation *operation = opaque;
 +    int result;
- 
--    info->name = g_strdup(qemu_name);
--    return info;
++
 +    Error *local_err = NULL;
 +    int files_result = 0;
 +
@@ -68575,14 +68591,13 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    crucible_hot_fork_child_files_plan = NULL;
 +    operation->prepared = false;
 +    return result != 0 ? result : files_result;
- }
++}
  
--void qmp_quit(Error **errp)
+-NameInfo *qmp_query_name(Error **errp)
 +static int crucible_hot_fork_apply_child_process_contract(
 +    CrucibleHotForkOperation *operation)
  {
--    shutdown_action = SHUTDOWN_ACTION_POWEROFF;
--    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
+-    NameInfo *info = g_malloc0(sizeof(*info));
 +    struct pollfd cancellation = {
 +        .fd = operation->child_process_cancellation_fd,
 +        .events = POLLIN | POLLERR | POLLHUP,
@@ -68593,9 +68608,11 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    };
 +    int ready;
 +    int result = 0;
-+
-+    if (operation->child_process_cgroup_fd < 0 ||
-+        operation->child_process_cgroup_procs_fd < 0 ||
+ 
+-    info->name = g_strdup(qemu_name);
+-    return info;
++    if ((operation->child_process_cgroup_fd >= 0) !=
++            (operation->child_process_cgroup_procs_fd >= 0) ||
 +        operation->child_process_cancellation_fd < 0 ||
 +        operation->maximum_file_bytes == 0 ||
 +        operation->maximum_file_bytes == UINT64_MAX) {
@@ -68611,8 +68628,12 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    } else if (setrlimit(RLIMIT_FSIZE, &file_limit) < 0) {
 +        result = -errno;
 +    }
-+    close(operation->child_process_cgroup_fd);
-+    close(operation->child_process_cgroup_procs_fd);
++    if (operation->child_process_cgroup_fd >= 0) {
++        close(operation->child_process_cgroup_fd);
++    }
++    if (operation->child_process_cgroup_procs_fd >= 0) {
++        close(operation->child_process_cgroup_procs_fd);
++    }
 +    close(operation->child_process_cancellation_fd);
 +    operation->child_process_cgroup_fd = -1;
 +    operation->child_process_cgroup_procs_fd = -1;
@@ -68620,7 +68641,7 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    return result;
  }
  
--void qmp_stop(Error **errp)
+-void qmp_quit(Error **errp)
 +/*
 + * Exit status base of a child that failed reconstruction.  The status is
 + * this base plus the failed step, numbered in the order the steps run in
@@ -68640,10 +68661,8 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +static void G_NORETURN crucible_hot_fork_child_exit_at(unsigned int step,
 +                                                       int result)
  {
--    /* if there is a dump in background, we should wait until the dump
--     * finished */
--    if (qemu_system_dump_in_progress()) {
--        error_setg(errp, "There is a dump in process, please wait.");
+-    shutdown_action = SHUTDOWN_ACTION_POWEROFF;
+-    qemu_system_shutdown_request(SHUTDOWN_CAUSE_HOST_QMP_QUIT);
 +    unsigned int detail = qemu_crucible_hot_fork_child_detail();
 +    char report[96];
 +    int length;
@@ -68667,8 +68686,9 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +        _exit(CRUCIBLE_HOT_FORK_CHILD_DETAIL_EXIT_BASE + detail);
 +    }
 +    _exit(CRUCIBLE_HOT_FORK_CHILD_STEP_EXIT_BASE + step);
-+}
-+
+ }
+ 
+-void qmp_stop(Error **errp)
 +/*
 + * Names a block-layer failure on the child's stderr, which descriptor
 + * application has routed to its branch-private diagnostics stream; the exit
@@ -68676,7 +68696,11 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 + */
 +static void crucible_hot_fork_child_report_error(const char *stage,
 +                                                 Error *error)
-+{
+ {
+-    /* if there is a dump in background, we should wait until the dump
+-     * finished */
+-    if (qemu_system_dump_in_progress()) {
+-        error_setg(errp, "There is a dump in process, please wait.");
 +    fprintf(stderr, "crucible hot-fork child %s failed: %s\n", stage,
 +            error ? error_get_pretty(error) : "no error detail");
 +    error_free(error);
@@ -68988,14 +69012,17 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    CrucibleHotForkChildProcessContractState *report =
 +        g_new0(CrucibleHotForkChildProcessContractState, 1);
 +
-+    report->schema_version = 3;
++    report->schema_version = 4;
 +    report->generation = stage->generation;
 +    report->template_generation = stage->template_generation;
 +    report->staged = stage->staged;
 +    report->consumed = stage->consumed;
 +    if (stage->staged) {
-+        report->cgroup_fdname = g_strdup(stage->cgroup_fdname);
-+        report->cgroup_procs_fdname = g_strdup(stage->cgroup_procs_fdname);
++        if (stage->cgroup_placement_bound) {
++            report->cgroup_fdname = g_strdup(stage->cgroup_fdname);
++            report->cgroup_procs_fdname =
++                g_strdup(stage->cgroup_procs_fdname);
++        }
 +        report->cancellation_fdname = g_strdup(stage->cancellation_fdname);
 +    }
 +    report->cgroup_device = stage->cgroup_device;
@@ -69003,11 +69030,13 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    report->cgroup_procs_inode = stage->cgroup_procs_inode;
 +    report->cancellation_eventfd_id = stage->cancellation_eventfd_id;
 +    report->maximum_file_bytes = stage->maximum_file_bytes;
-+    report->cgroup_placement_bound = stage->staged;
++    report->cgroup_placement_bound =
++        stage->staged && stage->cgroup_placement_bound;
 +    return report;
 +}
 +
 +static bool crucible_hot_fork_child_process_contract_matches(
++    bool cgroup_placement_bound,
 +    const char *cgroup_fdname, const char *cgroup_procs_fdname,
 +    const char *cancellation_fdname,
 +    uint64_t cgroup_device, uint64_t cgroup_inode,
@@ -69017,16 +69046,28 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    CrucibleHotForkChildProcessContractStage *stage =
 +        &crucible_hot_fork_child_process_contract_stage;
 +
-+    return stage->staged && cgroup_fdname && cgroup_procs_fdname &&
-+        cancellation_fdname &&
-+        strcmp(stage->cgroup_fdname, cgroup_fdname) == 0 &&
-+        strcmp(stage->cgroup_procs_fdname, cgroup_procs_fdname) == 0 &&
-+        strcmp(stage->cancellation_fdname, cancellation_fdname) == 0 &&
-+        stage->cgroup_device == cgroup_device &&
-+        stage->cgroup_inode == cgroup_inode &&
-+        stage->cgroup_procs_inode == cgroup_procs_inode &&
-+        stage->cancellation_eventfd_id == cancellation_eventfd_id &&
-+        stage->maximum_file_bytes == maximum_file_bytes;
++    if (!stage->staged ||
++        stage->cgroup_placement_bound != cgroup_placement_bound ||
++        !cancellation_fdname || !stage->cancellation_fdname ||
++        strcmp(stage->cancellation_fdname, cancellation_fdname) != 0 ||
++        stage->cancellation_eventfd_id != cancellation_eventfd_id ||
++        stage->maximum_file_bytes != maximum_file_bytes) {
++        return false;
++    }
++    if (cgroup_placement_bound) {
++        return cgroup_fdname && cgroup_procs_fdname &&
++            stage->cgroup_fdname && stage->cgroup_procs_fdname &&
++            strcmp(stage->cgroup_fdname, cgroup_fdname) == 0 &&
++            strcmp(stage->cgroup_procs_fdname, cgroup_procs_fdname) == 0 &&
++            stage->cgroup_device == cgroup_device &&
++            stage->cgroup_inode == cgroup_inode &&
++            stage->cgroup_procs_inode == cgroup_procs_inode;
++    }
++    return !cgroup_fdname && !cgroup_procs_fdname &&
++        !stage->cgroup_fdname && !stage->cgroup_procs_fdname &&
++        cgroup_device == 0 && cgroup_inode == 0 && cgroup_procs_inode == 0 &&
++        stage->cgroup_device == 0 && stage->cgroup_inode == 0 &&
++        stage->cgroup_procs_inode == 0;
 +}
 +
 +CrucibleHotForkChildProcessContractState *
@@ -69048,6 +69089,16 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    CrucibleHotForkChildProcessContractState *report = NULL;
 +    CrucibleHotForkPluginBarrierState *plugin_barrier = NULL;
 +    struct rlimit file_limit;
++    bool has_any_cgroup = cgroup_fdname || cgroup_procs_fdname ||
++        has_expected_cgroup_device || has_expected_cgroup_inode ||
++        has_expected_cgroup_procs_inode;
++    bool has_all_cgroup = cgroup_fdname && cgroup_procs_fdname &&
++        has_expected_cgroup_device && has_expected_cgroup_inode &&
++        has_expected_cgroup_procs_inode;
++    uint64_t cgroup_device = has_all_cgroup ? expected_cgroup_device : 0;
++    uint64_t cgroup_inode = has_all_cgroup ? expected_cgroup_inode : 0;
++    uint64_t cgroup_procs_inode =
++        has_all_cgroup ? expected_cgroup_procs_inode : 0;
 +    uint64_t observed_device = 0;
 +    uint64_t observed_inode = 0;
 +    uint64_t observed_procs_inode = 0;
@@ -69063,23 +69114,22 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +    g_mutex_lock(&crucible_hot_fork_template_lock);
 +    switch (action) {
 +    case CRUCIBLE_HOT_FORK_CHILD_PROCESS_CONTRACT_ACTION_STAGE:
-+        if (!cgroup_fdname || !cgroup_procs_fdname || !cancellation_fdname ||
-+            strcmp(cgroup_fdname, cancellation_fdname) == 0 ||
-+            strcmp(cgroup_fdname, cgroup_procs_fdname) == 0 ||
-+            strcmp(cgroup_procs_fdname, cancellation_fdname) == 0 ||
-+            !crucible_hot_fork_private_ring_fd_name_valid(cgroup_fdname) ||
-+            !crucible_hot_fork_private_ring_fd_name_valid(
-+                cgroup_procs_fdname) ||
++        if (has_any_cgroup != has_all_cgroup || !cancellation_fdname ||
 +            !crucible_hot_fork_private_ring_fd_name_valid(
 +                cancellation_fdname) ||
-+            !has_expected_cgroup_device || expected_cgroup_device == 0 ||
-+            !has_expected_cgroup_inode || expected_cgroup_inode == 0 ||
-+            !has_expected_cgroup_procs_inode ||
-+            expected_cgroup_procs_inode == 0 ||
 +            !has_expected_cancellation_eventfd_id ||
 +            expected_cancellation_eventfd_id == 0 ||
 +            !has_maximum_file_bytes || maximum_file_bytes == 0 ||
-+            maximum_file_bytes == UINT64_MAX) {
++            maximum_file_bytes == UINT64_MAX ||
++            (has_all_cgroup &&
++             (strcmp(cgroup_fdname, cancellation_fdname) == 0 ||
++              strcmp(cgroup_fdname, cgroup_procs_fdname) == 0 ||
++              strcmp(cgroup_procs_fdname, cancellation_fdname) == 0 ||
++              !crucible_hot_fork_private_ring_fd_name_valid(cgroup_fdname) ||
++              !crucible_hot_fork_private_ring_fd_name_valid(
++                  cgroup_procs_fdname) ||
++              expected_cgroup_device == 0 || expected_cgroup_inode == 0 ||
++              expected_cgroup_procs_inode == 0))) {
 +            error_setg(errp, "Crucible hot-fork child process contract "
 +                       "requires one exact bounded descriptor basis");
 +            goto out;
@@ -69104,15 +69154,17 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +                       "exceeds the source QEMU hard limit");
 +            goto out;
 +        }
-+        cgroup_candidate = monitor_dup_fd(
-+            monitor_cur(), cgroup_fdname, errp);
-+        if (cgroup_candidate < 0) {
-+            goto out;
-+        }
-+        cgroup_procs_candidate = monitor_dup_fd(
-+            monitor_cur(), cgroup_procs_fdname, errp);
-+        if (cgroup_procs_candidate < 0) {
-+            goto out;
++        if (has_all_cgroup) {
++            cgroup_candidate = monitor_dup_fd(
++                monitor_cur(), cgroup_fdname, errp);
++            if (cgroup_candidate < 0) {
++                goto out;
++            }
++            cgroup_procs_candidate = monitor_dup_fd(
++                monitor_cur(), cgroup_procs_fdname, errp);
++            if (cgroup_procs_candidate < 0) {
++                goto out;
++            }
 +        }
 +        cancellation_candidate = monitor_dup_fd(
 +            monitor_cur(), cancellation_fdname, errp);
@@ -69127,29 +69179,37 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +            goto out;
 +        }
 +        if (cancellation_candidate < 0 ||
-+            !crucible_hot_fork_cgroup_directory_identity(
-+                cgroup_candidate, &observed_device, &observed_inode, errp) ||
-+            !crucible_hot_fork_cgroup_procs_identity(
-+                cgroup_procs_candidate, cgroup_candidate,
-+                &observed_procs_inode, errp) ||
 +            !crucible_hot_fork_nonblocking_eventfd_identity(
 +                cancellation_candidate, &observed_eventfd_id, errp)) {
 +            goto out;
 +        }
-+        if (observed_device != expected_cgroup_device ||
-+            observed_inode != expected_cgroup_inode ||
-+            observed_procs_inode != expected_cgroup_procs_inode ||
-+            observed_eventfd_id != expected_cancellation_eventfd_id) {
++        if (has_all_cgroup) {
++            if (!crucible_hot_fork_cgroup_directory_identity(
++                    cgroup_candidate, &observed_device, &observed_inode,
++                    errp) ||
++                !crucible_hot_fork_cgroup_procs_identity(
++                    cgroup_procs_candidate, cgroup_candidate,
++                    &observed_procs_inode, errp)) {
++                goto out;
++            }
++            if (observed_device != cgroup_device ||
++                observed_inode != cgroup_inode ||
++                observed_procs_inode != cgroup_procs_inode) {
++                error_setg(errp, "Crucible hot-fork child process contract "
++                           "descriptor identity mismatch");
++                goto out;
++            }
++        }
++        if (observed_eventfd_id != expected_cancellation_eventfd_id) {
 +            error_setg(errp, "Crucible hot-fork child process contract "
 +                       "descriptor identity mismatch");
 +            goto out;
 +        }
 +        if (stage->staged) {
 +            if (!crucible_hot_fork_child_process_contract_matches(
-+                    cgroup_fdname, cgroup_procs_fdname, cancellation_fdname,
-+                    expected_cgroup_device, expected_cgroup_inode,
-+                    expected_cgroup_procs_inode,
-+                    expected_cancellation_eventfd_id,
++                    has_all_cgroup, cgroup_fdname, cgroup_procs_fdname,
++                    cancellation_fdname, cgroup_device, cgroup_inode,
++                    cgroup_procs_inode, expected_cancellation_eventfd_id,
 +                    maximum_file_bytes) || stage->consumed ||
 +                stage->template_generation !=
 +                    crucible_hot_fork_template_generation) {
@@ -69167,18 +69227,20 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +        }
 +        stage->staged = true;
 +        stage->consumed = false;
++        stage->cgroup_placement_bound = has_all_cgroup;
 +        stage->cgroup_fd = cgroup_candidate;
 +        cgroup_candidate = -1;
 +        stage->cgroup_procs_fd = cgroup_procs_candidate;
 +        cgroup_procs_candidate = -1;
 +        stage->cancellation_fd = cancellation_candidate;
 +        cancellation_candidate = -1;
-+        stage->cgroup_fdname = g_strdup(cgroup_fdname);
-+        stage->cgroup_procs_fdname = g_strdup(cgroup_procs_fdname);
++        stage->cgroup_fdname = has_all_cgroup ? g_strdup(cgroup_fdname) : NULL;
++        stage->cgroup_procs_fdname =
++            has_all_cgroup ? g_strdup(cgroup_procs_fdname) : NULL;
 +        stage->cancellation_fdname = g_strdup(cancellation_fdname);
-+        stage->cgroup_device = expected_cgroup_device;
-+        stage->cgroup_inode = expected_cgroup_inode;
-+        stage->cgroup_procs_inode = expected_cgroup_procs_inode;
++        stage->cgroup_device = cgroup_device;
++        stage->cgroup_inode = cgroup_inode;
++        stage->cgroup_procs_inode = cgroup_procs_inode;
 +        stage->cancellation_eventfd_id =
 +            expected_cancellation_eventfd_id;
 +        stage->maximum_file_bytes = maximum_file_bytes;
@@ -69198,16 +69260,14 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +        report = crucible_hot_fork_child_process_contract_report();
 +        break;
 +    case CRUCIBLE_HOT_FORK_CHILD_PROCESS_CONTRACT_ACTION_RELEASE:
-+        if (!cgroup_fdname || !cgroup_procs_fdname || !cancellation_fdname ||
-+            !has_expected_cgroup_device || !has_expected_cgroup_inode ||
-+            !has_expected_cgroup_procs_inode ||
++        if (has_any_cgroup != has_all_cgroup || !cancellation_fdname ||
 +            !has_expected_cancellation_eventfd_id ||
 +            !has_maximum_file_bytes ||
 +            !crucible_hot_fork_child_process_contract_matches(
-+                cgroup_fdname, cgroup_procs_fdname, cancellation_fdname,
-+                expected_cgroup_device, expected_cgroup_inode,
-+                expected_cgroup_procs_inode,
-+                expected_cancellation_eventfd_id, maximum_file_bytes)) {
++                has_all_cgroup, cgroup_fdname, cgroup_procs_fdname,
++                cancellation_fdname, cgroup_device, cgroup_inode,
++                cgroup_procs_inode, expected_cancellation_eventfd_id,
++                maximum_file_bytes)) {
 +            error_setg(errp, "Crucible hot-fork child process contract "
 +                       "release requires the exact retained basis");
 +            goto out;
@@ -69217,14 +69277,21 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +                       "a hot-fork operation");
 +            goto out;
 +        }
-+        close(stage->cgroup_fd);
-+        close(stage->cgroup_procs_fd);
-+        close(stage->cancellation_fd);
++        if (stage->cgroup_fd >= 0) {
++            close(stage->cgroup_fd);
++        }
++        if (stage->cgroup_procs_fd >= 0) {
++            close(stage->cgroup_procs_fd);
++        }
++        if (stage->cancellation_fd >= 0) {
++            close(stage->cancellation_fd);
++        }
 +        g_clear_pointer(&stage->cgroup_fdname, g_free);
 +        g_clear_pointer(&stage->cgroup_procs_fdname, g_free);
 +        g_clear_pointer(&stage->cancellation_fdname, g_free);
 +        stage->staged = false;
 +        stage->consumed = false;
++        stage->cgroup_placement_bound = false;
 +        stage->cgroup_fd = -1;
 +        stage->cgroup_procs_fd = -1;
 +        stage->cancellation_fd = -1;
@@ -69240,9 +69307,15 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
 +        g_assert_not_reached();
 +    }
 +out:
-+    close(cgroup_candidate);
-+    close(cgroup_procs_candidate);
-+    close(cancellation_candidate);
++    if (cgroup_candidate >= 0) {
++        close(cgroup_candidate);
++    }
++    if (cgroup_procs_candidate >= 0) {
++        close(cgroup_procs_candidate);
++    }
++    if (cancellation_candidate >= 0) {
++        close(cancellation_candidate);
++    }
 +    g_free(plugin_barrier);
 +    g_mutex_unlock(&crucible_hot_fork_template_lock);
 +    return report;
@@ -69622,7 +69695,7 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
  }
  
  void qmp_cont(Error **errp)
-@@ -68,7 +6656,23 @@ void qmp_cont(Error **errp)
+@@ -68,7 +6727,23 @@ void qmp_cont(Error **errp)
      BlockBackend *blk;
      BlockJob *job;
      Error *local_err = NULL;
@@ -69646,7 +69719,7 @@ index 6cb0b587fbd4ae8b3b811a6e3911f8f2e4d5e07f..af578478113f80b0b2c9ba089d00a445
      /* if there is a dump in background, we should wait until the dump
       * finished */
      if (qemu_system_dump_in_progress()) {
-@@ -116,6 +6720,155 @@ void qmp_cont(Error **errp)
+@@ -116,6 +6791,155 @@ void qmp_cont(Error **errp)
      }
  }
  
@@ -113297,10 +113370,10 @@ index 22b7afed9f650c866f81aa154e6ba03dcc606c44..1d42273ed53a18559b7b421cf756f415
  # @CommandLineParameterType:
  #
 diff --git a/qapi/run-state.json b/qapi/run-state.json
-index a5771ad46815528fef2c2ebfa538d4e023a19969..1934a5d7278f37c9481a334ec09e8066ca47f48d 100644
+index a5771ad46815528fef2c2ebfa538d4e023a19969..7e317084ac0176d0b42c4c7d65f4592c336187a9 100644
 --- a/qapi/run-state.json
 +++ b/qapi/run-state.json
-@@ -132,6 +132,3087 @@
+@@ -132,6 +132,3101 @@
  { 'command': 'query-status', 'returns': 'StatusInfo',
    'allow-preconfig': true }
  
@@ -115202,39 +115275,45 @@ index a5771ad46815528fef2c2ebfa538d4e023a19969..1934a5d7278f37c9481a334ec09e8066
 +# @CrucibleHotForkChildProcessContractState:
 +#
 +# Exact one-shot process-containment contract for a future hot-fork
-+# child.  The child's first instruction writes itself into the
-+# retained cgroup.procs descriptor; the kernel authorizes that write
-+# with the credentials of the supervisor that opened the descriptor,
-+# which clone3(CLONE_INTO_CGROUP) cannot do for an unprivileged source
-+# QEMU across a delegated root.  The child then checks the sticky
-+# cancellation event before any runtime reconstruction.
++# child.  When cgroup placement is bound, the child's first
++# instruction writes itself into the retained cgroup.procs descriptor;
++# the kernel authorizes that write with the credentials of the
++# supervisor that opened the descriptor, which
++# clone3(CLONE_INTO_CGROUP) cannot do for an unprivileged source QEMU
++# across a delegated root.  When cgroup placement is omitted for an
++# unprivileged contract, the child skips cgroup migration and still
++# checks the sticky cancellation event and installs the file-size
++# limit before any runtime reconstruction.
 +#
-+# @schema-version: process-contract status version, currently 3
++# @schema-version: process-contract status version, currently 4
 +#
 +# @generation: monotonically increasing source-QEMU contract
 +#     generation
 +#
 +# @template-generation: exact retained template generation
 +#
-+# @staged: whether both descriptors are retained
++# @staged: whether the contract is retained
 +#
 +# @consumed: whether a child was created from this one-shot contract
 +#
 +# @cgroup-fdname: standard-QMP name for the cgroup directory while
-+#     staged
++#     staged with cgroup placement bound
 +#
 +# @cgroup-procs-fdname: standard-QMP name for the cgroup.procs write
-+#     descriptor while staged
++#     descriptor while staged with cgroup placement bound
 +#
 +# @cancellation-fdname: standard-QMP name for the cancellation eventfd
 +#     while staged
 +#
-+# @cgroup-device: authenticated cgroup directory st_dev
++# @cgroup-device: authenticated cgroup directory st_dev; zero when
++#     unstaged or when cgroup placement is omitted
 +#
-+# @cgroup-inode: authenticated cgroup directory st_ino
++# @cgroup-inode: authenticated cgroup directory st_ino; zero when
++#     unstaged or when cgroup placement is omitted
 +#
 +# @cgroup-procs-inode: authenticated st_ino of the directory's
-+#     cgroup.procs
++#     cgroup.procs; zero when unstaged or when cgroup placement is
++#     omitted
 +#
 +# @cancellation-eventfd-id: authenticated Linux eventfd-id plus one;
 +#     zero means no staged eventfd
@@ -115266,28 +115345,36 @@ index a5771ad46815528fef2c2ebfa538d4e023a19969..1934a5d7278f37c9481a334ec09e8066
 +# @crucible-hot-fork-child-process-contract:
 +#
 +# Stages, observes, or releases the one-shot target-attempt process
-+# contract.  Stage authenticates the exact cgroup-v2 directory
-+# identity, the writable cgroup.procs descriptor of that same
-+# directory, a nonblocking eventfd identity, and a nonzero file-size
-+# ceiling.  Release requires the same complete basis.  A consumed
-+# contract cannot be reused for another child.
++# contract.  Stage always authenticates a nonblocking cancellation
++# eventfd identity and a bounded nonzero file-size ceiling.  The five
++# cgroup placement fields (@cgroup-fdname, @cgroup-procs-fdname,
++# @expected-cgroup-device, @expected-cgroup-inode, and
++# @expected-cgroup-procs-inode) are optional and all-or-nothing:
++# supply all five together to bind exact cgroup-v2 placement or omit
++# all five for a cgroup-less unprivileged contract.  Partial cgroup
++# arguments fail closed.  Release requires the same complete basis.  A
++# consumed contract cannot be reused for another child.
 +#
 +# @action: stage, query, or release the process contract
 +#
-+# @cgroup-fdname: standard-QMP name of the target cgroup-v2 directory
++# @cgroup-fdname: optional standard-QMP name of the target cgroup-v2
++#     directory (all-or-nothing with the other cgroup fields)
 +#
-+# @cgroup-procs-fdname: standard-QMP name of the directory's
++# @cgroup-procs-fdname: optional standard-QMP name of the directory's
 +#     cgroup.procs descriptor, opened for writing by the supervisor
++#     (all-or-nothing with the other cgroup fields)
 +#
 +# @cancellation-fdname: standard-QMP name of the sticky cancellation
 +#     eventfd
 +#
-+# @expected-cgroup-device: expected cgroup-directory st_dev identity
++# @expected-cgroup-device: optional expected cgroup-directory st_dev
++#     identity (all-or-nothing with the other cgroup fields)
 +#
-+# @expected-cgroup-inode: expected cgroup-directory st_ino identity
++# @expected-cgroup-inode: optional expected cgroup-directory st_ino
++#     identity (all-or-nothing with the other cgroup fields)
 +#
-+# @expected-cgroup-procs-inode: expected st_ino identity of
-+#     cgroup.procs
++# @expected-cgroup-procs-inode: optional expected st_ino identity of
++#     cgroup.procs (all-or-nothing with the other cgroup fields)
 +#
 +# @expected-cancellation-eventfd-id: expected Linux eventfd-id plus
 +#     one; zero is reserved for an absent identity

@@ -15,6 +15,19 @@ const MAX_DEPLOYMENT_PATH_BYTES: usize = 4_095;
 pub(super) const COMPONENT_AUTHORITY_MAGIC: &[u8; 8] = b"CRUCCA01";
 pub(super) const COMPONENT_AUTHORITY_FILE_BYTES: usize = 8 + 32 + 32;
 
+pub(super) fn is_allowed_policy_file_owner_and_mode(
+    is_file: bool,
+    owner_uid: u32,
+    owner_gid: u32,
+    mode: u32,
+    service_user_id: u32,
+    service_group_id: u32,
+) -> bool {
+    let allowed_owner = (owner_uid, owner_gid) == (service_user_id, service_group_id)
+        || (owner_uid, owner_gid) == (0, 0);
+    is_file && allowed_owner && mode & 0o022 == 0
+}
+
 pub(super) fn load_policy(
     path: &Path,
     user_id: u32,
@@ -22,11 +35,14 @@ pub(super) fn load_policy(
 ) -> Result<UnixPeerCampaignPolicy, CampaignLocalServiceError> {
     let path_metadata =
         fs::symlink_metadata(path).map_err(|source| io_error("stat-policy-file", path, source))?;
-    if !path_metadata.is_file()
-        || path_metadata.uid() != user_id
-        || path_metadata.gid() != group_id
-        || path_metadata.mode() & 0o022 != 0
-    {
+    if !is_allowed_policy_file_owner_and_mode(
+        path_metadata.is_file(),
+        path_metadata.uid(),
+        path_metadata.gid(),
+        path_metadata.mode(),
+        user_id,
+        group_id,
+    ) {
         return Err(CampaignLocalServiceError::InvalidPolicyFile);
     }
     let file: File = rustix::fs::open(
@@ -47,10 +63,14 @@ pub(super) fn load_policy(
         .map_err(|source| io_error("stat-open-policy-file", path, source))?;
     if file_metadata.dev() != path_metadata.dev()
         || file_metadata.ino() != path_metadata.ino()
-        || !file_metadata.is_file()
-        || file_metadata.uid() != user_id
-        || file_metadata.gid() != group_id
-        || file_metadata.mode() & 0o022 != 0
+        || !is_allowed_policy_file_owner_and_mode(
+            file_metadata.is_file(),
+            file_metadata.uid(),
+            file_metadata.gid(),
+            file_metadata.mode(),
+            user_id,
+            group_id,
+        )
     {
         return Err(CampaignLocalServiceError::InvalidPolicyFile);
     }

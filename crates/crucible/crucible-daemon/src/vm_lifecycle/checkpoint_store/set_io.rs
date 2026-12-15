@@ -18,11 +18,30 @@ pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set(
     )
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set_with_boundary(
     run_state_root: &Path,
     scenario: ContentHash,
     resource_limits: FaultResourceLimits,
     checkpoint: &mut ProductionVmExactCheckpointSet,
+    boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
+) -> Result<PreparedExactCheckpointPublication, PersistExactCheckpointError> {
+    prepare_exact_checkpoint_set_replacing_with_boundary(
+        run_state_root,
+        scenario,
+        resource_limits,
+        checkpoint,
+        None,
+        boundary,
+    )
+}
+
+pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set_replacing_with_boundary(
+    run_state_root: &Path,
+    scenario: ContentHash,
+    resource_limits: FaultResourceLimits,
+    checkpoint: &mut ProductionVmExactCheckpointSet,
+    replacing: Option<ContentHash>,
     boundary: &mut dyn FnMut() -> Result<(), SchedulerError>,
 ) -> Result<PreparedExactCheckpointPublication, PersistExactCheckpointError> {
     boundary()?;
@@ -33,6 +52,7 @@ pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set_with_boundary(
     boundary()?;
     manifest.identity = closure_identity(&manifest)?;
     checkpoint.identity = manifest.identity;
+    let replacing = replacing.filter(|previous| *previous != manifest.identity);
     let manifest_bytes = encode_manifest(&manifest)?;
     enforce_persist_limits(
         run_state_root,
@@ -42,6 +62,7 @@ pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set_with_boundary(
         &objects,
         checkpoint,
         manifest_bytes.len(),
+        replacing,
     )?;
     boundary()?;
 
@@ -70,6 +91,16 @@ pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set_with_boundary(
     sync_directory(&scenario_directory)?;
     let destination = closure_parent.join(manifest.identity.to_hex());
     if destination.exists() {
+        if let Some(previous) = replacing
+            && closure_parent.join(previous.to_hex()).exists()
+        {
+            return Err(PersistExactCheckpointError::Unpublished(store_error(
+                format!(
+                    "multiple exact checkpoint closures already own configuration {}",
+                    manifest.configuration.to_hex()
+                ),
+            )));
+        }
         boundary()?;
         authenticate_existing_publication_with_boundary(
             &destination,
@@ -219,6 +250,7 @@ pub(in crate::vm_lifecycle) fn prepare_exact_checkpoint_set_with_boundary(
     install_persisted_artifact_paths(&object_directory, &manifest, checkpoint, boundary)?;
     Ok(PreparedExactCheckpointPublication::Staged {
         identity: manifest.identity,
+        replacing,
         staging,
         destination,
         closure_parent,
