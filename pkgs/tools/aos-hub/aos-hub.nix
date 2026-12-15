@@ -19,6 +19,7 @@
   mkCargoDummySource,
   aosWorkspaceSliceFor,
   aosWorkspaceVendor,
+  gcc-libs,
   pkg-config,
   protobuf,
   sqlite,
@@ -110,6 +111,34 @@
     "--@rules_rust//rust/settings:extra_rustc_flag=-Cforce-unwind-tables=no"
     "--@rules_rust//rust/settings:extra_rustc_flag=-Cstrip=symbols"
   ];
+  # Fail closed at install time if any binary acquires an undeclared DT_NEEDED
+  # library (for example libzstd.so.1) before scrubPhase rewrites its RUNPATH
+  # entry into an unloadable placeholder.
+  verifyLinuxDynamicLinks = ''
+    for bin in "$out"/bin/*; do
+      [ -f "$bin" ] || continue
+      interp=$(${buildPackages.binutils}/bin/readelf -lW "$bin" \
+        | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p' \
+        | head -n 1)
+      interp_dir=""
+      if [ -n "$interp" ]; then
+        interp_dir=$(dirname "$interp")
+      fi
+      for needed in $(${buildPackages.binutils}/bin/readelf -dW "$bin" \
+        | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+        case "$needed" in
+          linux-vdso.so.*) continue ;;
+        esac
+        if [ -e "${sqlite}/lib/$needed" ] \
+          || [ -e "${gcc-libs}/lib/$needed" ] \
+          || { [ -n "$interp_dir" ] && [ -e "$interp_dir/$needed" ]; }; then
+          continue
+        fi
+        echo "aos-hub: $bin has undeclared DT_NEEDED library '$needed' (not in sqlite, gcc-libs, or glibc)" >&2
+        exit 1
+      done
+    done
+  '';
   serverPackage = mkAosBazelPackage {
     pname = "aos-hub-server";
     inherit version platformSupport smokeTest meta;
@@ -118,7 +147,9 @@
     packageName = "aos-hub-native";
     bazelFlags = releaseBazelFlags;
     hubConsoleDist = aos-hub-console-dist;
+    buildDeps = [buildPackages.binutils];
     runtimeDeps = [sqlite];
+    postInstall = verifyLinuxDynamicLinks;
     passthru = {
       evidenceSources = [nativeSource cargoDeps];
     };
@@ -134,7 +165,9 @@ in
       packageName = "aos-hub-native";
       bazelFlags = releaseBazelFlags;
       hubConsoleDist = aos-hub-console-dist;
+      buildDeps = [buildPackages.binutils];
       runtimeDeps = [sqlite];
+      postInstall = verifyLinuxDynamicLinks;
       module = ./_aos-hub;
       moduleDeps = [service-management aos-filesystem-provider];
       passthru = {
