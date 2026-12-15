@@ -51,8 +51,11 @@ pub(super) fn cli_failure_artifact_writer_emits_replay_and_debug_commands()
             check: None,
             bisect: None,
             bounded_scheduler_preemption: false,
+            max_virtual_time: None,
+            max_quanta: None,
             formal_oracle: FormalOracleArgs::default(),
             guest_assets: GuestAssetArgs::default(),
+            execution_limits: ExecutionLimitsArgs::default(),
         },
     )?;
     assert_eq!(report.digest, artifact.digest()?);

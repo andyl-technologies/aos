@@ -30,6 +30,9 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
     artifact_dir: &Path,
 ) -> Result<FuzzDriverPlan, CliError> {
     let guest_assets = args.guest_assets.to_overrides()?;
+    let execution_limits = args.execution_limits.to_overrides()?;
+    let campaign_limits = args.campaign_limits.to_run_limits()?;
+    let resource_limits = args.resource_limits.to_overrides()?;
     let family = resolve_fuzz_family_ref(args.family.as_deref(), args.family_flag.as_deref())?;
     validate_positive_budget("--runs", args.runs)?;
     validate_positive_optional_budget("--max-quanta", args.max_quanta)?;
@@ -76,6 +79,9 @@ pub(crate) fn plan_fuzz_invocation_with_artifact_dir(
         pins_one_scenario_def_per_iteration: true,
         counterexamples_are_self_contained: true,
         guest_assets,
+        execution_limits,
+        campaign_limits,
+        resource_limits,
     })
 }
 

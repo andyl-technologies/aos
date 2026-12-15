@@ -34,10 +34,16 @@ pub(super) fn execute_local_qemu_campaign_with_cancellation(
         None
     };
 
-    let deployment = resolve_cli_attempt_deployment(
+    let deployment = resolve_cli_attempt_deployment_with_overrides(
         run_plan.campaign_deployment.as_deref(),
         &run_plan.artifact_dir,
+        &run_plan.resource_limits,
     )?;
+    lifecycle = deployment.apply_lifecycle_overrides(
+        lifecycle,
+        &run_plan.execution_limits,
+        &run_plan.resource_limits,
+    );
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
     let verify_determinism_findings = deployment.verify_determinism_findings;
     let qemu_build_id = match backend {
@@ -62,6 +68,7 @@ pub(super) fn execute_local_qemu_campaign_with_cancellation(
         deployment.host,
         resources,
     )
+    .with_limits(run_plan.campaign_limits)
     .with_discovery_stop(guarded_discovery_stop(run_plan)?);
     let request = match cancellation {
         Some(cancellation) => request.with_execution_cancellation(cancellation),

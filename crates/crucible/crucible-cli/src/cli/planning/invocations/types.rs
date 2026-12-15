@@ -114,6 +114,9 @@ pub(crate) struct RunInvocationPlan {
     pub(crate) invalid_scenario_exit_code: i32,
     pub(crate) formal_oracle: FormalOracleArgs,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(crate) execution_limits: ExecutionLimitOverrides,
+    pub(crate) campaign_limits: crucible_daemon::GuardedCampaignRunLimits,
+    pub(crate) resource_limits: UnprivilegedResourceOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -178,12 +181,14 @@ pub(crate) struct ResumeInvocationPlan {
     pub(crate) terminal_condition: RunTerminalCondition,
     pub(crate) max_virtual_time: Option<String>,
     pub(crate) max_virtual_time_ticks: Option<u64>,
+    pub(crate) max_quanta: Option<u64>,
     pub(crate) execution_mode: RunExecutionMode,
     pub(crate) watch_streams_live_status: bool,
     pub(crate) startup_commands: Vec<SessionCommandKind>,
     pub(crate) initial_control_commands: Vec<SessionCommandKind>,
     pub(crate) accepted_interactive_commands: Vec<SessionCommandKind>,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(crate) execution_limits: ExecutionLimitOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -210,6 +215,9 @@ pub(crate) struct SearchDriverPlan {
     pub(crate) counterexamples_are_self_contained: bool,
     pub(crate) formal_oracle: FormalOracleArgs,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(crate) execution_limits: ExecutionLimitOverrides,
+    pub(crate) campaign_limits: crucible_daemon::GuardedCampaignRunLimits,
+    pub(crate) resource_limits: UnprivilegedResourceOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -276,6 +284,9 @@ pub(crate) struct FuzzDriverPlan {
     pub(crate) pins_one_scenario_def_per_iteration: bool,
     pub(crate) counterexamples_are_self_contained: bool,
     pub(crate) guest_assets: GuestAssetOverrides,
+    pub(crate) execution_limits: ExecutionLimitOverrides,
+    pub(crate) campaign_limits: crucible_daemon::GuardedCampaignRunLimits,
+    pub(crate) resource_limits: UnprivilegedResourceOverrides,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

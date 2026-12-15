@@ -2,10 +2,11 @@
 
 use super::*;
 
-pub(super) fn validate_campaign_page<F>(
+pub(super) fn validate_campaign_page_with_limits<F>(
     page: &CampaignPageArgs,
     kind: &str,
     maximum: u32,
+    limits: CampaignClientLimits,
     parse_cursor: F,
 ) -> Result<(), CliError>
 where
@@ -23,16 +24,19 @@ where
             "campaign {kind} page limit must be between 1 and {maximum}"
         )));
     }
-    validate_campaign_page_aggregation(page, kind)
+    validate_campaign_page_aggregation_with_limits(page, kind, limits)
 }
 
-pub(super) fn validate_campaign_page_aggregation(
+pub(super) fn validate_campaign_page_aggregation_with_limits(
     page: &CampaignPageArgs,
     kind: &str,
+    limits: CampaignClientLimits,
 ) -> Result<(), CliError> {
-    if page.pages == 0 || page.pages > MAX_CAMPAIGN_PAGE_FOLLOW_PAGES {
+    let max_pages = limits.max_pages;
+    let max_entries = limits.max_aggregate_entries;
+    if page.pages == 0 || page.pages > max_pages {
         return Err(usage_error(format!(
-            "campaign {kind} page budget must be between 1 and {MAX_CAMPAIGN_PAGE_FOLLOW_PAGES}"
+            "campaign {kind} page budget must be between 1 and {max_pages}"
         )));
     }
     let aggregate_entries = usize::try_from(page.limit)
@@ -43,15 +47,25 @@ pub(super) fn validate_campaign_page_aggregation(
                 .and_then(|pages| limit.checked_mul(pages))
         })
         .ok_or_else(|| usage_error("campaign page aggregate entry count overflows"))?;
-    if aggregate_entries > MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES {
+    if aggregate_entries > max_entries {
         return Err(usage_error(format!(
-            "campaign {kind} page request exceeds the {MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES}-entry aggregate bound"
+            "campaign {kind} page request exceeds the {max_entries}-entry aggregate bound"
         )));
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn validate_campaign_list(list: &CampaignListArgs) -> Result<(), CliError> {
+    validate_campaign_list_with_limits(list, CampaignClientLimits::default())
+}
+
+pub(super) fn validate_campaign_list_with_limits(
+    list: &CampaignListArgs,
+    limits: CampaignClientLimits,
+) -> Result<(), CliError> {
+    let max_pages = limits.max_pages;
+    let max_entries = limits.max_aggregate_entries;
     if let Some(after) = list.after.as_deref() {
         campaign_name(after)?;
     }
@@ -60,9 +74,9 @@ pub(super) fn validate_campaign_list(list: &CampaignListArgs) -> Result<(), CliE
             "campaign list page limit must be between 1 and {MAX_CAMPAIGN_LIST_PAGE_ITEMS}"
         )));
     }
-    if list.pages == 0 || list.pages > MAX_CAMPAIGN_PAGE_FOLLOW_PAGES {
+    if list.pages == 0 || list.pages > max_pages {
         return Err(usage_error(format!(
-            "campaign list page budget must be between 1 and {MAX_CAMPAIGN_PAGE_FOLLOW_PAGES}"
+            "campaign list page budget must be between 1 and {max_pages}"
         )));
     }
     let entries = usize::try_from(list.limit)
@@ -73,14 +87,15 @@ pub(super) fn validate_campaign_list(list: &CampaignListArgs) -> Result<(), CliE
                 .and_then(|pages| limit.checked_mul(pages))
         })
         .ok_or_else(|| usage_error("campaign list aggregate entry count overflows"))?;
-    if entries > MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES {
+    if entries > max_entries {
         return Err(usage_error(format!(
-            "campaign list request exceeds the {MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES}-entry aggregate bound"
+            "campaign list request exceeds the {max_entries}-entry aggregate bound"
         )));
     }
     Ok(())
 }
 
+#[cfg(test)]
 pub(super) fn query_campaign_list<S>(
     client: &CampaignClient<S>,
     principal: CampaignPrincipal,
@@ -90,7 +105,21 @@ where
     S: CampaignService,
     S::Error: CampaignServiceFailureSource,
 {
-    validate_campaign_list(list)?;
+    query_campaign_list_with_limits(client, principal, list, CampaignClientLimits::default())
+}
+
+pub(super) fn query_campaign_list_with_limits<S>(
+    client: &CampaignClient<S>,
+    principal: CampaignPrincipal,
+    list: &CampaignListArgs,
+    limits: CampaignClientLimits,
+) -> Result<CampaignListReport, CliError>
+where
+    S: CampaignService,
+    S::Error: CampaignServiceFailureSource,
+{
+    validate_campaign_list_with_limits(list, limits)?;
+    let max_entries = limits.max_aggregate_entries;
     let start_after = list.after.clone();
     let mut after = list.after.as_deref().map(campaign_name).transpose()?;
     let mut seen = BTreeSet::new();
@@ -120,9 +149,9 @@ where
             )));
         }
         for entry in response.entries() {
-            if entries.len() >= MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES {
+            if entries.len() >= max_entries {
                 return Err(backend_error(format!(
-                    "campaign list exceeds the {MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES}-entry aggregate bound"
+                    "campaign list exceeds the {max_entries}-entry aggregate bound"
                 )));
             }
             entries.push(CampaignListReportEntry {
@@ -292,10 +321,24 @@ pub(super) fn retry_campaign_status_pair<T>(
     read_pair()
 }
 
+#[cfg(test)]
 pub(super) fn query_campaign_page<S>(
     client: &CampaignClient<S>,
     principal: CampaignPrincipal,
     command: &CampaignCommand,
+) -> Result<CampaignPageReport, CliError>
+where
+    S: CampaignService,
+    S::Error: CampaignServiceFailureSource,
+{
+    query_campaign_page_with_limits(client, principal, command, CampaignClientLimits::default())
+}
+
+pub(super) fn query_campaign_page_with_limits<S>(
+    client: &CampaignClient<S>,
+    principal: CampaignPrincipal,
+    command: &CampaignCommand,
+    limits: CampaignClientLimits,
 ) -> Result<CampaignPageReport, CliError>
 where
     S: CampaignService,
@@ -310,10 +353,11 @@ where
                 .map(CampaignHash::parse)
                 .transpose()
                 .map_err(|error| usage_error(format!("invalid campaign graph cursor: {error}")))?;
-            let aggregation = collect_campaign_pages(
+            let aggregation = collect_campaign_pages_with_limits(
                 page,
                 "graph",
                 after,
+                limits,
                 |cursor| cursor.to_hex(),
                 |cursor| {
                     let request = QueryCampaignGraphRequest::new(
@@ -359,8 +403,13 @@ where
                 .map(ChoiceOpportunityId::parse)
                 .transpose()
                 .map_err(|error| usage_error(format!("invalid campaign choice cursor: {error}")))?;
-            let aggregation =
-                collect_campaign_pages(page, "choice", after, ToString::to_string, |cursor| {
+            let aggregation = collect_campaign_pages_with_limits(
+                page,
+                "choice",
+                after,
+                limits,
+                ToString::to_string,
+                |cursor| {
                     let request = QueryCampaignChoicesRequest::new(
                         principal.clone(),
                         campaign.clone(),
@@ -385,7 +434,8 @@ where
                             })
                             .collect(),
                     })
-                })?;
+                },
+            )?;
             Ok(campaign_page_report(
                 "choices",
                 &campaign,
@@ -404,8 +454,13 @@ where
                 .map_err(|error| {
                     usage_error(format!("invalid campaign frontier cursor: {error}"))
                 })?;
-            let aggregation =
-                collect_campaign_pages(page, "frontier", after, ToString::to_string, |cursor| {
+            let aggregation = collect_campaign_pages_with_limits(
+                page,
+                "frontier",
+                after,
+                limits,
+                ToString::to_string,
+                |cursor| {
                     let request = QueryCampaignFrontierRequest::new(
                         principal.clone(),
                         campaign.clone(),
@@ -438,7 +493,8 @@ where
                             })
                             .collect(),
                     })
-                })?;
+                },
+            )?;
             Ok(campaign_page_report(
                 "frontier",
                 &campaign,
@@ -457,10 +513,11 @@ where
                 .map_err(|error| {
                     usage_error(format!("invalid campaign finding cursor: {error}"))
                 })?;
-            let aggregation = collect_campaign_pages(
+            let aggregation = collect_campaign_pages_with_limits(
                 page,
                 "finding",
                 after,
+                limits,
                 |cursor| cursor.to_hex(),
                 |cursor| {
                     let request = QueryCampaignFindingsRequest::new(
@@ -518,10 +575,34 @@ where
     }
 }
 
+#[cfg(test)]
 pub(super) fn collect_campaign_pages<C, E, F>(
     page: &CampaignPageArgs,
     kind: &str,
     initial_after: Option<C>,
+    encode_cursor: E,
+    fetch: F,
+) -> Result<CampaignPageAggregation, CliError>
+where
+    C: Clone,
+    E: Fn(&C) -> String,
+    F: FnMut(Option<C>) -> Result<CampaignPageBatch<C>, CliError>,
+{
+    collect_campaign_pages_with_limits(
+        page,
+        kind,
+        initial_after,
+        CampaignClientLimits::default(),
+        encode_cursor,
+        fetch,
+    )
+}
+
+pub(super) fn collect_campaign_pages_with_limits<C, E, F>(
+    page: &CampaignPageArgs,
+    kind: &str,
+    initial_after: Option<C>,
+    limits: CampaignClientLimits,
     encode_cursor: E,
     mut fetch: F,
 ) -> Result<CampaignPageAggregation, CliError>
@@ -530,7 +611,8 @@ where
     E: Fn(&C) -> String,
     F: FnMut(Option<C>) -> Result<CampaignPageBatch<C>, CliError>,
 {
-    validate_campaign_page_aggregation(page, kind)?;
+    validate_campaign_page_aggregation_with_limits(page, kind, limits)?;
+    let max_entries = limits.max_aggregate_entries;
 
     let start_after = initial_after.as_ref().map(&encode_cursor);
     let mut seen = BTreeSet::new();
@@ -561,9 +643,9 @@ where
             .len()
             .checked_add(batch.entries.len())
             .ok_or_else(|| backend_error("campaign page aggregate entry count overflows"))?;
-        if next_entry_count > MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES {
+        if next_entry_count > max_entries {
             return Err(backend_error(format!(
-                "campaign {kind} scan exceeds the {MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES}-entry aggregate bound"
+                "campaign {kind} scan exceeds the {max_entries}-entry aggregate bound"
             )));
         }
         entries.append(&mut batch.entries);

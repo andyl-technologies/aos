@@ -77,7 +77,9 @@ pub(super) fn run_store_invocation(cli: &Cli, args: &StoreArgs) -> Result<(), Cl
         }
         StoreCommand::PutBlob(put_args) => {
             let store_root = default_run_store_root(cli);
-            let (hash, _length) = put_blob_into_store(&put_args.path, &store_root)?;
+            let max_bytes = put_args.max_blob_bytes.unwrap_or(STORE_PUT_BLOB_MAX_BYTES);
+            let (hash, _length) =
+                put_blob_into_store_with_max_bytes(&put_args.path, &store_root, max_bytes)?;
             format!("blake3:{}", hash.to_hex())
         }
     };

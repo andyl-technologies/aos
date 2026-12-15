@@ -198,8 +198,8 @@ impl StageArgs {
     }
 }
 
-/// Maximum raw blob size admitted into [`crucible_engine::LocalDagStore`] (256 MiB).
-const STORE_PUT_BLOB_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum raw blob size admitted into [`crucible_engine::LocalDagStore`] by default (256 MiB).
+pub(crate) const STORE_PUT_BLOB_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 struct CountingReader<R> {
     inner: R,
@@ -261,16 +261,33 @@ pub(crate) fn put_blob_into_store(
     path: &Path,
     store_root: &Path,
 ) -> Result<(crucible_engine::ContentHash, u64), CliError> {
-    let bytes = aos_fs::read_regular(
-        path,
-        aos_fs::RegularReadOptions::follow(STORE_PUT_BLOB_MAX_BYTES),
-    )
-    .map_err(|error| {
-        backend_error(format!(
-            "read blob from `{}` failed: {error}",
-            path.display()
-        ))
-    })?;
+    put_blob_into_store_with_max_bytes(path, store_root, STORE_PUT_BLOB_MAX_BYTES)
+}
+
+/// Reads a regular host file at `path` up to `max_bytes` and writes its raw
+/// bytes into the content-addressed store at `store_root`.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when `max_bytes` is zero, `path` does not refer to a
+/// readable regular file within `max_bytes`, or the blob cannot be persisted in
+/// `store_root`.
+pub(crate) fn put_blob_into_store_with_max_bytes(
+    path: &Path,
+    store_root: &Path,
+    max_bytes: usize,
+) -> Result<(crucible_engine::ContentHash, u64), CliError> {
+    if max_bytes == 0 {
+        return Err(usage_error("--max-blob-bytes must be greater than zero"));
+    }
+    let bytes = aos_fs::read_regular(path, aos_fs::RegularReadOptions::follow(max_bytes)).map_err(
+        |error| {
+            backend_error(format!(
+                "read blob from `{}` failed: {error}",
+                path.display()
+            ))
+        },
+    )?;
     let byte_len = u64::try_from(bytes.len()).map_err(|_| {
         backend_error(format!(
             "blob `{}` length exceeds u64 range",

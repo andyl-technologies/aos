@@ -564,6 +564,9 @@ where
     let mut property_suspension = None;
     let mut expected_virtual_boundary = None;
 
+    let observer_timeout = resume_plan
+        .execution_limits
+        .observer_timeout(RESUME_WORKFLOW_OBSERVER_TIMEOUT);
     let boundary = if matches!(resume_plan.execution_mode, RunExecutionMode::Interactive) {
         let mut interactive_state = RemoteResumeInteractiveState {
             command_id: &mut command_id,
@@ -571,6 +574,7 @@ where
             state_updates: &mut state_updates,
             watch_statuses: &mut watch_statuses,
             watch_streams_live_status: resume_plan.watch_streams_live_status,
+            observer_timeout,
         };
         drive_remote_resume_interactive_commands(
             client,
@@ -600,8 +604,13 @@ where
                     &mut state_updates,
                 )
                 .await?;
-                wait_for_resume_workflow_state(client, resumed.session, LiveStateKind::Paused)
-                    .await?;
+                wait_for_resume_workflow_state(
+                    client,
+                    resumed.session,
+                    LiveStateKind::Paused,
+                    observer_timeout,
+                )
+                .await?;
                 send_resume_workflow_command(
                     client,
                     resumed.session,
@@ -621,7 +630,7 @@ where
                         )
                     },
                     "quiescent remote resume boundary",
-                    RESUME_WORKFLOW_OBSERVER_TIMEOUT,
+                    observer_timeout,
                 )
                 .await?
             }
@@ -630,9 +639,13 @@ where
                     usage_error("resume --until virtual-time requires --max-virtual-time")
                 })?;
                 expected_virtual_boundary = Some(budget);
-                let summary =
-                    wait_for_resume_workflow_state(client, resumed.session, LiveStateKind::Paused)
-                        .await?;
+                let summary = wait_for_resume_workflow_state(
+                    client,
+                    resumed.session,
+                    LiveStateKind::Paused,
+                    observer_timeout,
+                )
+                .await?;
                 if summary.frontier.ticks < budget {
                     send_resume_workflow_command(
                         client,
@@ -657,7 +670,7 @@ where
                                 && candidate.quanta_stepped > summary.quanta_stepped
                         },
                         "requested remote virtual-time resume boundary",
-                        RESUME_WORKFLOW_OBSERVER_TIMEOUT,
+                        observer_timeout,
                     )
                     .await?
                 } else {
@@ -665,8 +678,13 @@ where
                 }
             }
             RunTerminalCondition::Stopped => {
-                wait_for_resume_workflow_state(client, resumed.session, LiveStateKind::Paused)
-                    .await?
+                wait_for_resume_workflow_state(
+                    client,
+                    resumed.session,
+                    LiveStateKind::Paused,
+                    observer_timeout,
+                )
+                .await?
             }
             RunTerminalCondition::Property => {
                 let predicate = resume_property_violation_predicate(&evidence.scenario_form)?;
@@ -687,8 +705,13 @@ where
                         "remote resume property breakpoint command returned no breakpoint id",
                     )
                 })?;
-                wait_for_resume_workflow_state(client, resumed.session, LiveStateKind::Paused)
-                    .await?;
+                wait_for_resume_workflow_state(
+                    client,
+                    resumed.session,
+                    LiveStateKind::Paused,
+                    observer_timeout,
+                )
+                .await?;
                 send_resume_workflow_command(
                     client,
                     resumed.session,
@@ -708,7 +731,7 @@ where
                         )
                     },
                     "property remote resume boundary",
-                    RESUME_WORKFLOW_OBSERVER_TIMEOUT,
+                    observer_timeout,
                 )
                 .await?;
                 property_suspension = Some((breakpoint_id, predicate));
@@ -1000,6 +1023,7 @@ pub(super) struct RemoteResumeInteractiveState<'a> {
     pub(super) state_updates: &'a mut Vec<String>,
     pub(super) watch_statuses: &'a mut Vec<String>,
     pub(super) watch_streams_live_status: bool,
+    pub(super) observer_timeout: Duration,
 }
 
 pub(super) async fn drive_remote_resume_interactive_commands<C>(
@@ -1028,6 +1052,7 @@ where
                     *command,
                     state.acknowledged_commands,
                     state.state_updates,
+                    state.observer_timeout,
                 )
                 .await?;
                 if state.watch_streams_live_status {
@@ -1100,6 +1125,7 @@ where
             command,
             state.acknowledged_commands,
             state.state_updates,
+            state.observer_timeout,
         )
         .await?;
         if state.watch_streams_live_status {
@@ -1125,6 +1151,7 @@ pub(super) async fn acknowledge_remote_resume_command_kind<C>(
     command: SessionCommandKind,
     acknowledged_commands: &mut Vec<SessionCommandKind>,
     state_updates: &mut Vec<String>,
+    observer_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError>
 where
     C: ControlClient + Sync,
@@ -1140,7 +1167,8 @@ where
         state_updates,
     )
     .await?;
-    observe_remote_resume_interactive_boundary(client, session, command, &before).await
+    observe_remote_resume_interactive_boundary(client, session, command, &before, observer_timeout)
+        .await
 }
 
 pub(super) async fn observe_remote_resume_interactive_boundary<C>(
@@ -1148,6 +1176,7 @@ pub(super) async fn observe_remote_resume_interactive_boundary<C>(
     session: SessionRef,
     command: SessionCommandKind,
     before: &crucible_control_api::SessionSummary,
+    observer_timeout: Duration,
 ) -> Result<crucible_control_api::SessionSummary, CliError>
 where
     C: ControlClient + Sync,
@@ -1168,12 +1197,18 @@ where
                         || summary.state == LiveStateKind::Stopped
                 },
                 "remote interactive resume command boundary",
-                RESUME_WORKFLOW_OBSERVER_TIMEOUT,
+                observer_timeout,
             )
             .await
         }
         SessionCommandKind::Stop => {
-            wait_for_resume_workflow_state(client, session, LiveStateKind::Stopped).await
+            wait_for_resume_workflow_state(
+                client,
+                session,
+                LiveStateKind::Stopped,
+                observer_timeout,
+            )
+            .await
         }
         _ => {
             tokio::task::yield_now().await;

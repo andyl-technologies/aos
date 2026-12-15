@@ -3,7 +3,7 @@
 use super::ledger_format::write_triage_report;
 use super::*;
 
-const MAX_CAMPAIGN_TRIAGE_FINDINGS: usize = 65_536;
+pub(crate) const MAX_CAMPAIGN_TRIAGE_FINDINGS: usize = 65_536;
 
 pub(crate) fn run_campaign_triage_invocation<S>(
     cli: &Cli,
@@ -15,6 +15,11 @@ where
     S: crucible_campaign::CampaignFindingOccurrenceService,
     S::Error: crucible_campaign::CampaignServiceFailureSource,
 {
+    let max_findings = match args.max_findings {
+        Some(0) => return Err(usage_error("--max-findings must be greater than zero")),
+        Some(limit) => limit,
+        None => MAX_CAMPAIGN_TRIAGE_FINDINGS,
+    };
     let campaign = crucible_campaign::CampaignName::new(&args.name)
         .map_err(|error| usage_error(format!("invalid campaign name: {error}")))?;
     let snapshot = crucible_campaign::CampaignSnapshotId::parse(&args.snapshot)
@@ -37,7 +42,7 @@ where
             finding_ids.push(finding.id().map_err(|error| {
                 artifact_error(format!("campaign finding ID is invalid: {error}"))
             })?);
-            if finding_ids.len() > MAX_CAMPAIGN_TRIAGE_FINDINGS {
+            if finding_ids.len() > max_findings {
                 return Err(artifact_error("campaign triage finding bound exceeded"));
             }
         }

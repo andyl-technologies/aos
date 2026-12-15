@@ -263,7 +263,7 @@ fn search_finding_reproduction_artifact_bytes(
                 max_quanta: None,
                 run_ceiling_ticks: Some(resolved_search_run_ceiling_ticks(plan, scenario)),
                 lifecycle_quantum_budget: Some(resolved_search_quantum_limit(plan)),
-                max_quantum_ticks: Some(PRODUCTION_CLI_MAX_QUANTUM_TICKS),
+                max_quantum_ticks: Some(plan.execution_limits.effective_max_quantum_ticks()),
                 coverage: plan.engine_strategy == crucible_engine::SearchStrategy::CoverageGuided,
                 fingerprint_scope: LiveQemuFingerprintScope::TerminalAllNodes,
                 branch: LiveQemuReplayBranch::None,
@@ -415,8 +415,11 @@ fn run_local_qemu_search_scenario(
     let coverage = plan.engine_strategy == crucible_engine::SearchStrategy::CoverageGuided;
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
-    let deployment =
-        resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
+    let deployment = resolve_cli_attempt_deployment_with_overrides(
+        plan.campaign_deployment.as_deref(),
+        &plan.artifact_dir,
+        &plan.resource_limits,
+    )?;
     let run_ceiling_ticks = resolved_search_run_ceiling_ticks(plan, scenario);
     let quantum_limit = resolved_search_quantum_limit(plan);
     let mut lifecycle = crucible_daemon::with_production_qemu_coverage(
@@ -432,6 +435,11 @@ fn run_local_qemu_search_scenario(
             Arc::clone(&attachment.sink) as Arc<dyn crucible_engine::FormalEventSink>
         );
     }
+    let lifecycle = deployment.apply_lifecycle_overrides(
+        lifecycle,
+        &plan.execution_limits,
+        &plan.resource_limits,
+    );
     let verify_determinism_findings = deployment.verify_determinism_findings;
     if deployment.resources.maximum_execution_quanta() < quantum_limit {
         return Err(backend_error(format!(
@@ -470,6 +478,7 @@ fn run_local_qemu_search_scenario(
         deployment.host,
         deployment.resources,
     )
+    .with_limits(plan.campaign_limits)
     .with_exploration(exploration)
     .with_watch_frames();
     request = apply_guarded_campaign_determinism_policy(request, verify_determinism_findings);
@@ -1289,6 +1298,9 @@ mod tests {
             counterexamples_are_self_contained: true,
             formal_oracle: FormalOracleArgs::default(),
             guest_assets: GuestAssetOverrides::default(),
+            execution_limits: ExecutionLimitOverrides::default(),
+            campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+            resource_limits: UnprivilegedResourceOverrides::default(),
         };
 
         assert_eq!(
@@ -1361,6 +1373,9 @@ mod tests {
             counterexamples_are_self_contained: true,
             formal_oracle: FormalOracleArgs::default(),
             guest_assets: GuestAssetOverrides::default(),
+            execution_limits: ExecutionLimitOverrides::default(),
+            campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+            resource_limits: UnprivilegedResourceOverrides::default(),
         };
         let fingerprint = crucible_engine::ContentHash::from_canonical_material(
             "crucible.live-qemu-search-failure.v1",

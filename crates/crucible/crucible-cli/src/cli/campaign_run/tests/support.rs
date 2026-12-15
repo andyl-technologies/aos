@@ -153,12 +153,14 @@ pub(super) fn default_resume_plan(
         terminal_condition: RunTerminalCondition::Stopped,
         max_virtual_time: None,
         max_virtual_time_ticks: None,
+        max_quanta: None,
         execution_mode: RunExecutionMode::ToCompletion,
         watch_streams_live_status: false,
         startup_commands: vec![SessionCommandKind::Start, SessionCommandKind::Continue],
         initial_control_commands: vec![SessionCommandKind::Query],
         accepted_interactive_commands: Vec::new(),
         guest_assets: GuestAssetOverrides::default(),
+        execution_limits: ExecutionLimitOverrides::default(),
     }
 }
 

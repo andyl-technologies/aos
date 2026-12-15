@@ -71,10 +71,13 @@ use ranking::{
     query_campaign_rankings, render_campaign_rankings, validate_campaign_rankings_command,
 };
 use replay::{query_campaign_replay, render_campaign_replay, validate_campaign_replay_command};
-use report::{query_campaign_report, render_campaign_report, validate_campaign_report_command};
+use report::{
+    query_campaign_report_with_limits, render_campaign_report,
+    validate_campaign_report_command_with_limits,
+};
 use request_attempts::{
-    query_campaign_request_attempts, render_campaign_request_attempts,
-    validate_campaign_request_attempts,
+    query_campaign_request_attempts_with_limits, render_campaign_request_attempts,
+    validate_campaign_request_attempts_with_limits,
 };
 use savepoint::{
     prepare_campaign_savepoint_command, query_campaign_savepoint, render_campaign_savepoint,
@@ -127,8 +130,8 @@ const CAMPAIGN_RUNTIME_ATTACHMENT_REPORT_SCHEMA: &str =
 const MAX_CAMPAIGN_SELECTOR_SCAN_ITEMS: u32 = 4_096;
 const MAX_CAMPAIGN_SELECTOR_PREDICATES: usize = 16;
 const MAX_CAMPAIGN_GROUP_VALUE_BYTES: usize = 128 * 1024;
-const MAX_CAMPAIGN_PAGE_FOLLOW_PAGES: u32 = 256;
-const MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES: usize = 65_536;
+pub(crate) const MAX_CAMPAIGN_PAGE_FOLLOW_PAGES: u32 = 256;
+pub(crate) const MAX_CAMPAIGN_PAGE_AGGREGATE_ENTRIES: usize = 65_536;
 const MAX_CAMPAIGN_PAGE_AGGREGATE_RESPONSE_BYTES: u64 = 128 * 1024 * 1024;
 
 #[derive(Serialize)]
@@ -542,6 +545,8 @@ fn run_campaign_debug_command(
             checkpoint_stride: None,
             record_transcript: None,
             guest_idle_timeout: None,
+            max_transcript_bytes: None,
+            startup_timeout: None,
             formal_oracle: debug.formal_oracle.clone(),
             guest_assets: GuestAssetArgs::default(),
             verb: Some(DebugVerbArgs::ForkDebug),
@@ -577,6 +582,8 @@ fn run_campaign_debug_command(
         checkpoint_stride: None,
         record_transcript: None,
         guest_idle_timeout: None,
+        max_transcript_bytes: None,
+        startup_timeout: None,
         formal_oracle: debug.formal_oracle.clone(),
         guest_assets: GuestAssetArgs::default(),
         verb: Some(DebugVerbArgs::AttachGdb),
@@ -585,7 +592,30 @@ fn run_campaign_debug_command(
     run_remote_debug_relay(cli, &plan)
 }
 
+pub(crate) fn resolve_campaign_loopback_timeouts(
+    command: &CampaignCommand,
+    limits: CampaignClientLimits,
+) -> Result<crucible_daemon::LoopbackCampaignTimeouts, CliError> {
+    let default_timeouts = if matches!(command, CampaignCommand::Debug(_)) {
+        // Opening a multi-VM exact debug session spawns QEMU and restores full
+        // guest RAM and disk checkpoints before responding, which can exceed
+        // the 30-second control-plane loopback default.
+        crucible_daemon::LoopbackCampaignTimeouts::new(
+            std::time::Duration::from_secs(600),
+            std::time::Duration::from_secs(30),
+        )
+        .map_err(|error| backend_error(format!("campaign transport setup failed: {error}")))?
+    } else {
+        crucible_daemon::LoopbackCampaignTimeouts::default()
+    };
+    let read = limits.rpc_read_timeout.unwrap_or(default_timeouts.read());
+    let write = limits.rpc_write_timeout.unwrap_or(default_timeouts.write());
+    crucible_daemon::LoopbackCampaignTimeouts::new(read, write)
+        .map_err(|error| usage_error(format!("invalid campaign RPC timeout: {error}")))
+}
+
 pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<(), CliError> {
+    let client_limits = args.client_limits()?;
     if try_run_offline_campaign_command(cli, &args.command)? {
         return Ok(());
     }
@@ -599,7 +629,9 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
     })?;
     let principal = CampaignPrincipal::new(principal.clone())
         .map_err(|error| usage_error(format!("invalid campaign principal: {error}")))?;
-    let mut prepared = prepare_campaign_command(&args.command, &principal)?;
+    let timeouts = resolve_campaign_loopback_timeouts(&args.command, client_limits)?;
+    let mut prepared =
+        prepare_campaign_command_with_limits(&args.command, &principal, client_limits)?;
     let stream = UnixStream::connect(socket).map_err(|error| {
         CliError::Io(io::Error::new(
             error.kind(),
@@ -609,20 +641,8 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             ),
         ))
     })?;
-    let service = if matches!(args.command, CampaignCommand::Debug(_)) {
-        // Opening a multi-VM exact debug session spawns QEMU and restores full
-        // guest RAM and disk checkpoints before responding, which can exceed
-        // the 30-second control-plane loopback default.
-        let timeouts = crucible_daemon::LoopbackCampaignTimeouts::new(
-            std::time::Duration::from_secs(600),
-            std::time::Duration::from_secs(30),
-        )
+    let service = LoopbackCampaignService::with_timeouts(stream, timeouts)
         .map_err(|error| backend_error(format!("campaign transport setup failed: {error}")))?;
-        LoopbackCampaignService::with_timeouts(stream, timeouts)
-    } else {
-        LoopbackCampaignService::new(stream)
-    }
-    .map_err(|error| backend_error(format!("campaign transport setup failed: {error}")))?;
 
     let format = cli.output_format();
     match &args.command {
@@ -682,9 +702,10 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             })?;
             render_campaign_acceptance(&apply_campaign_acceptance(&client, prepared)?, format)
         }
-        CampaignCommand::List(list) => {
-            render_campaign_list(&query_campaign_list(&client, principal, list)?, format)
-        }
+        CampaignCommand::List(list) => render_campaign_list(
+            &query_campaign_list_with_limits(&client, principal, list, client_limits)?,
+            format,
+        ),
         CampaignCommand::Branch(branch) => {
             let report = if !branch.selector.is_empty() {
                 apply_campaign_selector_branch(&client, principal.clone(), branch)?
@@ -700,7 +721,7 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             format,
         ),
         CampaignCommand::Report(_) => render_campaign_report(
-            &query_campaign_report(&client, principal, &args.command)?,
+            &query_campaign_report_with_limits(&client, principal, &args.command, client_limits)?,
             format,
         ),
         CampaignCommand::Snapshot(_) | CampaignCommand::Compare(_) => render_campaign_snapshot(
@@ -724,14 +745,19 @@ pub(super) fn run_campaign_invocation(cli: &Cli, args: &CampaignArgs) -> Result<
             format,
         ),
         CampaignCommand::RequestAttempts(request) => render_campaign_request_attempts(
-            &query_campaign_request_attempts(&client, principal, request)?,
+            &query_campaign_request_attempts_with_limits(
+                &client,
+                principal,
+                request,
+                client_limits,
+            )?,
             format,
         ),
         CampaignCommand::Graph(_)
         | CampaignCommand::Choices(_)
         | CampaignCommand::Frontier(_)
         | CampaignCommand::Findings(_) => render_campaign_page(
-            &query_campaign_page(&client, principal, &args.command)?,
+            &query_campaign_page_with_limits(&client, principal, &args.command, client_limits)?,
             format,
         ),
         CampaignCommand::GraphObject(_)

@@ -12,6 +12,18 @@ pub(crate) fn replay_reproduction_artifact(
 ) -> Result<ReplayArtifactReport, CliError> {
     args.formal_oracle.validate_static()?;
     let guest_assets = args.guest_assets.to_overrides()?;
+    let execution_limits = args.execution_limits.to_overrides()?;
+    if args.max_quanta == Some(0) {
+        return Err(usage_error("--max-quanta must be greater than zero"));
+    }
+    let max_virtual_time_ticks = match &args.max_virtual_time {
+        Some(duration) => Some(parse_run_duration_budget_ticks(duration).ok_or_else(|| {
+            usage_error(
+                "--max-virtual-time must be a non-empty duration like 10ms, 5s, or 100ticks",
+            )
+        })?),
+        None => None,
+    };
     let bytes = read_cli_regular_bytes(&args.artifact, CLI_ARTIFACT_MAX_BYTES)?;
     let artifact = validate_replayable_reproduction_artifact(cli, &bytes)?;
     let seed = artifact.seed;
@@ -23,12 +35,17 @@ pub(crate) fn replay_reproduction_artifact(
                 "live-QEMU replay requires an embedded pure model reproduction proof",
             ));
         }
-        Some(replay_live_qemu_evidence_with_oracles(
+        Some(replay_live_qemu_evidence_with_options(
             cli,
             &artifact,
-            args.bounded_scheduler_preemption,
-            &args.formal_oracle,
-            &guest_assets,
+            LiveQemuReplayOptions {
+                bounded_scheduler_preemption: args.bounded_scheduler_preemption,
+                formal_oracle: &args.formal_oracle,
+                guest_assets: &guest_assets,
+                max_virtual_time_ticks,
+                max_quanta: args.max_quanta,
+                execution_limits,
+            },
         )?)
     } else {
         if args.bounded_scheduler_preemption {
@@ -126,6 +143,16 @@ pub(crate) fn replay_live_qemu_evidence(
     )
 }
 
+/// Optional execution and oracle overrides for live-QEMU artifact replay.
+pub(crate) struct LiveQemuReplayOptions<'a> {
+    pub(crate) bounded_scheduler_preemption: bool,
+    pub(crate) formal_oracle: &'a FormalOracleArgs,
+    pub(crate) guest_assets: &'a GuestAssetOverrides,
+    pub(crate) max_virtual_time_ticks: Option<u64>,
+    pub(crate) max_quanta: Option<u64>,
+    pub(crate) execution_limits: ExecutionLimitOverrides,
+}
+
 pub(crate) fn replay_live_qemu_evidence_with_oracles(
     cli: &Cli,
     artifact: &CliReproductionArtifact,
@@ -133,6 +160,33 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
     formal_oracle: &FormalOracleArgs,
     guest_assets: &GuestAssetOverrides,
 ) -> Result<ReplayLiveQemuProof, CliError> {
+    replay_live_qemu_evidence_with_options(
+        cli,
+        artifact,
+        LiveQemuReplayOptions {
+            bounded_scheduler_preemption,
+            formal_oracle,
+            guest_assets,
+            max_virtual_time_ticks: None,
+            max_quanta: None,
+            execution_limits: ExecutionLimitOverrides::default(),
+        },
+    )
+}
+
+pub(crate) fn replay_live_qemu_evidence_with_options(
+    cli: &Cli,
+    artifact: &CliReproductionArtifact,
+    options: LiveQemuReplayOptions<'_>,
+) -> Result<ReplayLiveQemuProof, CliError> {
+    let LiveQemuReplayOptions {
+        bounded_scheduler_preemption,
+        formal_oracle,
+        guest_assets,
+        max_virtual_time_ticks,
+        max_quanta,
+        execution_limits,
+    } = options;
     let contract_bytes = required_single_component_payload(
         artifact,
         LIVE_QEMU_REPLAY_CONTRACT_MEDIA_TYPE,
@@ -306,6 +360,9 @@ pub(crate) fn replay_live_qemu_evidence_with_oracles(
             bounded_scheduler_preemption: preemption_evidence.clone(),
             formal_oracle: formal_oracle.clone(),
             guest_assets: guest_assets.clone(),
+            max_virtual_time_ticks,
+            max_quanta,
+            execution_limits,
         },
     )?;
     let host_scheduler_preemption = preemption_evidence

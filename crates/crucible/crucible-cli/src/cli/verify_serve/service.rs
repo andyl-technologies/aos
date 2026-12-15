@@ -62,6 +62,10 @@ pub(crate) async fn run_serve_invocation_until_shutdown<S>(
 where
     S: Future<Output = Result<(), CliError>> + Send + 'static,
 {
+    let shutdown_drain_timeout = args
+        .shutdown_drain_timeout_ms
+        .map(Duration::from_millis)
+        .unwrap_or(SERVE_SHUTDOWN_DRAIN_TIMEOUT);
     let debug_authorization = debug_authorization_policy(args)?;
     let tls_acceptor = if args.listen.is_some() {
         match (&args.tls_cert, &args.tls_key, &args.client_ca) {
@@ -201,6 +205,7 @@ where
             tls_acceptor,
             debug_authorization,
             shutdown,
+            shutdown_drain_timeout,
             campaign_service,
         )
         .await;
@@ -227,6 +232,7 @@ where
             tls_acceptor,
             debug_authorization,
             shutdown,
+            shutdown_drain_timeout,
             campaign_service,
         )
         .await
@@ -565,7 +571,10 @@ where
         campaign_executor_socket: vec![run.executor_socket.to_path_buf()],
         campaign_packaged_executor: Some(run.deployment.map(Path::to_path_buf)),
         campaign_socket_mode: 0o600,
+        shutdown_drain_timeout_ms: None,
         guest_assets: GuestAssetArgs::default(),
+        execution_limits: ExecutionLimitsArgs::default(),
+        resource_limits: UnprivilegedResourceLimitsArgs::default(),
     };
     let directory_store =
         directory_campaign_repository_store(run.state.join("objects"), run.state.join("refs"))?;
@@ -667,6 +676,7 @@ async fn run_bound_daemon_services<L, F, S>(
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     debug_authorization: DebugAuthorizationPolicy,
     shutdown: S,
+    shutdown_drain_timeout: Duration,
     campaign: Option<PreparedLocalCampaignService>,
 ) -> Result<(), CliError>
 where
@@ -694,6 +704,7 @@ where
             tls_acceptor,
             debug_authorization,
             shutdown,
+            shutdown_drain_timeout,
         )
         .await;
     };
@@ -723,6 +734,7 @@ where
             tls_acceptor,
             debug_authorization,
             combined_shutdown,
+            shutdown_drain_timeout,
         )
         .await
     } else {
@@ -877,6 +889,7 @@ async fn run_bound_lifecycle_server<L, F, S>(
     tls_acceptor: Option<tokio_rustls::TlsAcceptor>,
     debug_authorization: DebugAuthorizationPolicy,
     shutdown: S,
+    shutdown_drain_timeout: Duration,
 ) -> Result<(), CliError>
 where
     L: crucible_engine::QuantumLoop + Send + 'static,
@@ -927,8 +940,7 @@ where
             crate::host_boundary::HostRaceOutcome::Second(signal) => {
                 signal?;
                 let _ = shutdown_sender.send(());
-                if let Ok(result) = tokio::time::timeout(SERVE_SHUTDOWN_DRAIN_TIMEOUT, server).await
-                {
+                if let Ok(result) = tokio::time::timeout(shutdown_drain_timeout, server).await {
                     result.map_err(|error| serve_error(format!("serve backend error: {error}")))?;
                 }
                 Ok(())
@@ -1017,6 +1029,13 @@ pub(crate) fn validate_serve_invocation_for_backend(
     if args.max_sessions == Some(0) {
         return Err(usage_error("--max-sessions must be greater than zero"));
     }
+    if args.shutdown_drain_timeout_ms == Some(0) {
+        return Err(usage_error(
+            "--shutdown-drain-timeout-ms must be greater than zero",
+        ));
+    }
+    let _ = args.execution_limits.to_overrides()?;
+    let _ = args.resource_limits.to_overrides()?;
     if args.qemu_rendezvous_ticks == Some(0) {
         return Err(usage_error(
             "--qemu-rendezvous-ticks must be greater than zero",

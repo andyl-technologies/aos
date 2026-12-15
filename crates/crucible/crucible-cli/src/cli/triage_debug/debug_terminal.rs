@@ -269,7 +269,7 @@ where
 }
 
 pub(crate) const GUEST_TRANSCRIPT_HEADER: &[u8; 8] = b"CRGT\x01\0\0\0";
-const GUEST_TRANSCRIPT_MAX_BYTES: u64 = 64 * 1024 * 1024;
+pub(crate) const GUEST_TRANSCRIPT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(crate) enum GuestTranscriptDirection {
@@ -280,12 +280,26 @@ pub(crate) enum GuestTranscriptDirection {
 pub(crate) struct GuestTranscriptWriter {
     file: tokio::fs::File,
     bytes_written: u64,
+    max_bytes: u64,
 }
 
 impl GuestTranscriptWriter {
+    #[cfg(test)]
     pub(crate) async fn create(path: &Path) -> Result<Self, CliError> {
+        Self::create_with_max_bytes(path, GUEST_TRANSCRIPT_MAX_BYTES).await
+    }
+
+    pub(crate) async fn create_with_max_bytes(
+        path: &Path,
+        max_bytes: u64,
+    ) -> Result<Self, CliError> {
         use tokio::io::AsyncWriteExt as _;
 
+        if max_bytes == 0 {
+            return Err(usage_error(
+                "--max-transcript-bytes must be greater than zero",
+            ));
+        }
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -303,6 +317,7 @@ impl GuestTranscriptWriter {
         Ok(Self {
             file,
             bytes_written: GUEST_TRANSCRIPT_HEADER.len() as u64,
+            max_bytes,
         })
     }
 
@@ -319,10 +334,10 @@ impl GuestTranscriptWriter {
         let length = u32::try_from(encoded.len())
             .map_err(|_| backend_error("guest transcript record exceeds u32 length"))?;
         let frame_len = 8_u64.saturating_add(u64::from(length));
-        if self.bytes_written.saturating_add(frame_len) > GUEST_TRANSCRIPT_MAX_BYTES {
+        if self.bytes_written.saturating_add(frame_len) > self.max_bytes {
             return Err(backend_error(format!(
                 "guest transcript exceeds the {}-byte recording limit",
-                GUEST_TRANSCRIPT_MAX_BYTES
+                self.max_bytes
             )));
         }
         let mut header = [0_u8; 8];
@@ -384,6 +399,7 @@ pub(crate) struct RemoteGuestChannelRequest<'a> {
     pub(crate) open: crucible_control_api::GuestIntrospectionMessage,
     pub(crate) interactive: bool,
     pub(crate) transcript_path: Option<&'a Path>,
+    pub(crate) max_transcript_bytes: u64,
     pub(crate) guest_idle_timeout: Duration,
 }
 
@@ -398,6 +414,7 @@ pub(crate) async fn run_remote_guest_channel(
         open,
         interactive,
         transcript_path,
+        max_transcript_bytes,
         guest_idle_timeout,
     } = request;
     use crucible_control_api::{
@@ -409,7 +426,9 @@ pub(crate) async fn run_remote_guest_channel(
     let _terminal_mode = LocalTerminalMode::enter_raw(interactive)?;
     let mut resize_signal = local_resize_signal(interactive)?;
     let mut transcript = match transcript_path {
-        Some(path) => Some(GuestTranscriptWriter::create(path).await?),
+        Some(path) => {
+            Some(GuestTranscriptWriter::create_with_max_bytes(path, max_transcript_bytes).await?)
+        }
         None => None,
     };
     let client = remote_rpc_client(daemon, backend_plan)?;

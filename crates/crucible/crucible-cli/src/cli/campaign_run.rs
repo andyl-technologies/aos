@@ -8,7 +8,10 @@ use super::*;
 
 use std::sync::Arc;
 
-use super::packaged_executor::{default_run_state_root, resolve_cli_attempt_deployment};
+use super::packaged_executor::{
+    default_run_state_root, resolve_cli_attempt_deployment,
+    resolve_cli_attempt_deployment_with_overrides,
+};
 use crucible_campaign::{
     AttemptResourceLimits, CampaignState, ObservationCondition, ObservationStopSatisfaction,
     StopCondition, StopOutcome,
@@ -86,6 +89,8 @@ pub(super) fn run_qemu_lifecycle_config(
             .with_world_artifacts(Arc::clone(&artifacts))
             .with_signal_artifacts(artifacts);
     }
+    let lifecycle = run_plan.execution_limits.apply_to_lifecycle(lifecycle);
+    let lifecycle = run_plan.resource_limits.apply_to_lifecycle(lifecycle);
     Ok(lifecycle)
 }
 
@@ -127,12 +132,17 @@ pub(super) fn run_local_qemu_interactive_workflow(
         ));
     }
 
-    let deployment = resolve_cli_attempt_deployment(
+    let deployment = resolve_cli_attempt_deployment_with_overrides(
         run_plan.campaign_deployment.as_deref(),
         &run_plan.artifact_dir,
+        &run_plan.resource_limits,
     )?;
     let resources = guarded_run_resources(deployment.resources, run_plan.max_quanta)?;
-    let mut lifecycle = run_qemu_lifecycle_config(backend, run_plan, &deployment.run_state_root)?;
+    let mut lifecycle = deployment.apply_lifecycle_overrides(
+        run_qemu_lifecycle_config(backend, run_plan, &deployment.run_state_root)?,
+        &run_plan.execution_limits,
+        &run_plan.resource_limits,
+    );
     let resolved_oracles = if run_plan.formal_oracle.is_active() {
         let resolved = Arc::new(run_plan.formal_oracle.spawn_and_resolve()?);
         let shared_sink = resolved.new_shared_sink();

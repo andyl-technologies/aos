@@ -37,8 +37,11 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
     let family = load_fuzz_family(plan)?;
     let lifecycle_artifacts =
         std::sync::Arc::new(crucible_engine::LocalDagStore::new(plan.store_root.clone()));
-    let deployment =
-        resolve_cli_attempt_deployment(plan.campaign_deployment.as_deref(), &plan.artifact_dir)?;
+    let deployment = resolve_cli_attempt_deployment_with_overrides(
+        plan.campaign_deployment.as_deref(),
+        &plan.artifact_dir,
+        &plan.resource_limits,
+    )?;
     let quantum_limit = resolved_fuzz_quantum_limit(plan);
     let config = crucible_daemon::with_production_qemu_coverage(
         production_qemu_lifecycle_config(backend, &plan.guest_assets, &deployment.run_state_root)?,
@@ -47,6 +50,8 @@ pub(crate) fn run_local_qemu_fuzz_workflow(
     .with_quantum_budget(quantum_limit)
     .with_world_artifacts(lifecycle_artifacts.clone())
     .with_signal_artifacts(lifecycle_artifacts);
+    let config =
+        deployment.apply_lifecycle_overrides(config, &plan.execution_limits, &plan.resource_limits);
     let verify_determinism_findings = deployment.verify_determinism_findings;
     if deployment.resources.maximum_execution_quanta() < quantum_limit {
         return Err(backend_error(format!(
@@ -530,7 +535,8 @@ fn execute_qemu_fuzz_iterations(
             iteration_config,
             context.host.clone(),
             context.resources,
-        );
+        )
+        .with_limits(context.plan.campaign_limits);
         let request = match parent {
             Some(candidate) => request.with_initial_replay(
                 candidate.artifact.schedule().clone(),
@@ -850,6 +856,9 @@ fn qemu_fuzz_iteration_plan(
         invalid_scenario_exit_code: 4,
         formal_oracle: FormalOracleArgs::default(),
         guest_assets: GuestAssetOverrides::default(),
+        execution_limits: ExecutionLimitOverrides::default(),
+        campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+        resource_limits: UnprivilegedResourceOverrides::default(),
     }
 }
 
@@ -1115,6 +1124,9 @@ mod finding_tests {
             pins_one_scenario_def_per_iteration: true,
             counterexamples_are_self_contained: true,
             guest_assets: GuestAssetOverrides::default(),
+            execution_limits: ExecutionLimitOverrides::default(),
+            campaign_limits: crucible_daemon::GuardedCampaignRunLimits::default(),
+            resource_limits: UnprivilegedResourceOverrides::default(),
         };
         assert_eq!(
             resolved_fuzz_quantum_limit(&default_fuzz_plan),

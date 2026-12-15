@@ -10,6 +10,18 @@ pub(crate) struct CampaignArgs {
     /// Authenticated principal; omitted for offline authoring, validation, and archival.
     #[arg(long, value_name = "principal")]
     pub(crate) principal: Option<String>,
+    /// Wall-clock read timeout for campaign service RPCs.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) rpc_read_timeout: Option<String>,
+    /// Wall-clock write timeout for campaign service RPCs.
+    #[arg(long, value_name = "DURATION")]
+    pub(crate) rpc_write_timeout: Option<String>,
+    /// Maximum pages followed across paginated campaign queries.
+    #[arg(long, value_name = "N")]
+    pub(crate) max_pages: Option<u32>,
+    /// Maximum aggregate entries collected across paginated campaign queries.
+    #[arg(long, value_name = "N")]
+    pub(crate) max_aggregate_entries: Option<usize>,
     #[command(subcommand)]
     pub(crate) command: CampaignCommand,
 }
@@ -285,6 +297,9 @@ pub(crate) struct CampaignTriageArgs {
     /// Recompute signatures and fail if retained evidence drifts.
     #[arg(long, action = ArgAction::SetTrue)]
     pub(crate) recompute_signatures: bool,
+    /// Maximum number of campaign findings collected for triage.
+    #[arg(long, value_name = "N")]
+    pub(crate) max_findings: Option<usize>,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
@@ -443,6 +458,9 @@ pub(crate) struct StorePutBlobArgs {
     /// Regular host file to store as a raw content-addressed blob.
     #[arg(value_name = "PATH")]
     pub(crate) path: PathBuf,
+    /// Maximum regular file size in bytes admitted into the store.
+    #[arg(long, value_name = "BYTES")]
+    pub(crate) max_blob_bytes: Option<usize>,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]

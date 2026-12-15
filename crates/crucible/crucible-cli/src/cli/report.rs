@@ -131,6 +131,8 @@ pub(super) struct DebugInvocationPlan {
     pub(super) checkpoint_stride: Option<u64>,
     pub(super) record_transcript: Option<PathBuf>,
     pub(super) guest_idle_timeout: Duration,
+    pub(super) max_transcript_bytes: u64,
+    pub(super) startup_timeout: Duration,
     pub(super) verb: DebugInteractiveVerbPlan,
     pub(super) session_commands: Vec<SessionCommand>,
     pub(super) engine_operations: Vec<DebugEngineOperation>,

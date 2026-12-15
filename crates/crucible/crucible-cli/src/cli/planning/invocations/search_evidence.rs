@@ -29,6 +29,9 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
 ) -> Result<SearchDriverPlan, CliError> {
     args.formal_oracle.validate_static()?;
     let guest_assets = args.guest_assets.to_overrides()?;
+    let execution_limits = args.execution_limits.to_overrides()?;
+    let campaign_limits = args.campaign_limits.to_run_limits()?;
+    let resource_limits = args.resource_limits.to_overrides()?;
     let scenario = resolve_search_scenario(args.scenario.as_deref(), store_root)?;
     let scenario = apply_stage_to_scenario(&scenario, &args.stage, store_root)?;
     validate_positive_optional_budget("--max-depth", args.max_depth)?;
@@ -88,6 +91,9 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
         counterexamples_are_self_contained: true,
         formal_oracle: args.formal_oracle.clone(),
         guest_assets,
+        execution_limits,
+        campaign_limits,
+        resource_limits,
     })
 }
 
