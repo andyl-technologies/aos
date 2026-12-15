@@ -302,9 +302,13 @@ in
       child_start_ms = (time.monotonic() - t_child0) * 1000.0
       print(f"BENCH_VM_NESTED_CHILD_START: nested_ephemeral_start_ms={child_start_ms:.1f}", flush=True)
 
-      # Verify child runs inside `aos-sandbox-sbx-<parent_id>.slice` and parent sees child in `ls`.
+      # Verify parent runs inside `aos-sandbox-p<parent_id>.slice`, nesting child
+      # runs inside `aos-sandbox-p<parent_id>-p<child_id>.slice` beneath it, and
+      # parent sees child in `ls`.
+      parent_slice = vm.succeed(f"systemctl show -p Slice --value aos-sandbox-{parent_id}.service").strip()
+      assert parent_slice == f"aos-sandbox-p{parent_id}.slice", parent_slice
       child_slice = vm.succeed(f"systemctl show -p Slice --value aos-sandbox-{child_id}.service").strip()
-      assert child_slice == f"aos-sandbox-sbx-{parent_id}.slice", child_slice
+      assert child_slice == f"aos-sandbox-p{parent_id}-p{child_id}.slice", child_slice
       parent_list_after = json.loads(
           run_as("alice", f"aos-sandbox exec parent -- {AOS_SANDBOX_PKG}/bin/aos-sandbox ls --json")
       )

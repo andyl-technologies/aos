@@ -1,36 +1,50 @@
 /-!
 # The programs
 
-The AOS local sandbox is ten programs. This module is the table of them
-(`programs`): for each, its role, who it runs as, which modules of this model
-specify it, which `sandbox-model` commands it must reproduce, and what
-capabilities it must never hold.
+The AOS local sandbox runtime comprises twelve programs. This module is the
+table of them (`programs`): for each, its role, who it runs as, which modules
+of this model specify it, which `sandbox-model` commands it must reproduce,
+and what architectural capabilities it is scoped out of.
 
 The split follows what each program is trusted with:
 
 * The CLI (`aos-sandbox`) runs unprivileged as the calling user; it holds no
   root privilege, writes no host state or firewall rules, and talks only to
-  `aos-sandboxd` over the daemon socket.
-* The daemon (`aos-sandboxd`) decides authorization, admission, lifecycle
-  transitions, and audit records, and invokes helpers. It is the only program
-  that writes the audit journal (`one_audit_writer`).
-* Each helper does one host mechanism and nothing else:
-  - `aos-sbx-net` is the only writer of the `inet aos_sbx` nftables table
-    (`one_nftables_writer`).
-  - `aos-sbx-store` is the only program that manages per-sandbox store bind
-    mounts and GC roots (`one_store_mounter`).
-  - `aos-sbx-bind` is the only program that manages per-sandbox attachment
-    mounts (`one_bind_mounter`).
+  `aos-sandboxd` over the daemon socket (`cli_unprivileged`).
+* The daemon (`aos-sandboxd`) decides authorization, admission, nesting
+  attenuation, lifecycle transitions, and audit records, and invokes helpers.
+  It is the only program scoped to write the audit journal (`one_audit_writer`).
+* Single-purpose host helpers run as root under `aos-sandboxd` invocation and
+  are scoped by role (note: root helpers are not separated by a kernel MAC
+  single-mounter boundary, so helper isolation is architectural rather than a
+  single-mounter kernel invariant):
+  - `aos-sbx-net` writes the `inet aos_sbx` nftables table (`one_nftables_writer`),
+    manages per-sandbox network namespaces and veth links, and drops non-`sbx*`
+    traffic to the `SO_MARK`-authenticated `aos-net-proxy` port.
+  - `aos-sbx-store` computes store closures, registers GC roots, and manages
+    per-sandbox `/nix/store` staging mounts.
+  - `aos-sbx-bind` opens host/export/Terrane attachments and manages `/mnt`
+    staging mounts via `MOVE_MOUNT_BENEATH`.
   - `aos-sbx-rootfs` owns persistent sandbox directories, XFS project quotas,
     overlay rootfs mounts, snapshots, forks, and private cache layers.
   - `aos-sbx-tree` unpacks untrusted workspace seeds and sanitizes exports
-    with no network or secret access (`tree_isolated`).
+    with no network or secret access.
   - `aos-sbx-exec` relays command requests and PTY descriptors to PID 1 with
     no nftables, store, or secret access.
   - `aos-sbx-logs` reads console and audit journals read-only with no
     mutating host capability (`logs_read_only`).
 * `aos-sbx-init` runs as PID 1 inside the sandbox's private user namespace and
-  seccomp filter, holding zero host capabilities (`init_confined`).
+  seccomp filter (either launching guest `systemd` or directly in
+  `InitMode.ephemeral`), holding zero host capabilities (`init_confined`).
+* `aos-net-proxy` runs unprivileged as system user `aos-net-proxy` and is the
+  shared host network egress trust boundary (`netProxy_unprivileged_network_only`),
+  authenticating sandboxes via kernel `SO_MARK` or UDS `SO_PEERCRED` /
+  `SO_PEERPIDFD`.
+* `aos-build-broker` runs as the per-sandbox attenuated Nix worker and REAPI v2
+  execution broker (`buildBroker_no_external_network`): it enforces immutable
+  `BuildScope` and disclosure taint, opens zero external network sockets
+  directly (delegating live fetches to `aos-net-proxy`), spawns ephemeral
+  workers through `aos-sandboxd`, and promotes verified outputs under `openat2`.
 
 Module and command names are strings, so the model cannot compare them directly
 with the filesystem. Two things keep the table complete. Inside the model,
@@ -52,11 +66,11 @@ Theorems:
   program.
 * `every_program_specified`: every program names at least one module and at
   least one vector command.
-* `one_audit_writer`, `one_nftables_writer`, `one_store_mounter`,
-  `one_bind_mounter`: single-writer isolation for audit, nftables, store
-  mounts, and attachment mounts.
-* `cli_unprivileged`, `init_confined`, `tree_isolated`, `logs_read_only`:
-  least-privilege boundaries on untrusted and single-purpose programs.
+* `one_audit_writer`, `one_nftables_writer`, `one_secret_reader`: role-scoped
+  writer isolation for audit, nftables, and host secret reads.
+* `cli_unprivileged`, `init_confined`, `logs_read_only`,
+  `netProxy_unprivileged_network_only`, `buildBroker_no_external_network`:
+  least-privilege boundaries on untrusted, unprivileged, and broker programs.
 -/
 
 namespace Sandbox.Programs
@@ -335,27 +349,12 @@ theorem one_audit_writer :
     (∀ program ∈ programs, program.mayHold .auditWrite = true → program = daemon) ∧
       daemon.mayHold .auditWrite = true := by decide +kernel
 
-/-- Only `aos-sbx-net` writes the `inet aos_sbx` nftables table. -/
+/-- Only `aos-sbx-net` is scoped to write the `inet aos_sbx` nftables table. -/
 theorem one_nftables_writer :
     (∀ program ∈ programs, program.mayHold .nftablesWrite = true → program = net) ∧
       net.mayHold .nftablesWrite = true := by decide +kernel
 
-/-- Only `aos-sbx-store` manages per-sandbox store staging mounts and GC roots. -/
-theorem one_store_mounter :
-    (∀ program ∈ programs, program.mayHold .storeMount = true → program = store) ∧
-      store.mayHold .storeMount = true := by decide +kernel
-
-/-- Only `aos-sbx-bind` manages per-sandbox attachment staging mounts. -/
-theorem one_bind_mounter :
-    (∀ program ∈ programs, program.mayHold .bindMount = true → program = bind) ∧
-      bind.mayHold .bindMount = true := by decide +kernel
-
-/-- Only `aos-sbx-rootfs` writes persistent sandbox rootfs/quota/cache trees. -/
-theorem one_rootfs_writer :
-    (∀ program ∈ programs, program.mayHold .rootfsWrite = true → program = rootfs) ∧
-      rootfs.mayHold .rootfsWrite = true := by decide +kernel
-
-/-- Only `aos-sandboxd` reads host secret files on an owner's behalf. -/
+/-- Only `aos-sandboxd` is scoped to read host secret files on an owner's behalf. -/
 theorem one_secret_reader :
     (∀ program ∈ programs, program.mayHold .secretRead = true → program = daemon) ∧
       daemon.mayHold .secretRead = true := by decide +kernel

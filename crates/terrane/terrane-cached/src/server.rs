@@ -247,6 +247,33 @@ pub async fn serve_connection_for_uids(
                     ),
                 }
             }
+            CacheRequest::RenewLease {
+                lease_id,
+                keys,
+                ttl_secs,
+                replace_keys,
+            } => {
+                match daemon
+                    .renew_lease_for_uid(lease_id, keys, ttl_secs, replace_keys, peer_uid)
+                    .await
+                {
+                    Ok((key_count, expiry)) => (
+                        CacheResponse::LeaseRenewed {
+                            lease_id,
+                            key_count,
+                            expiry,
+                        },
+                        None,
+                    ),
+                    Err(err) => (
+                        CacheResponse::Error {
+                            code: err.wire_code(),
+                            message: err.to_string(),
+                        },
+                        None,
+                    ),
+                }
+            }
             CacheRequest::ReleaseLease { lease_id } => {
                 match daemon.release_lease_for_uid(lease_id, peer_uid).await {
                     Ok(()) => (CacheResponse::LeaseReleased, None),
@@ -544,5 +571,155 @@ mod tests {
             .snapshot_stats()
             .unwrap_or_else(|e| panic!("stats: {e}"));
         assert_eq!(stats.open_handles, 0);
+    }
+
+    #[tokio::test]
+    async fn server_handles_renew_lease_over_ipc() {
+        use terrane_host_ipc::{LeaseRenewal, renew_cache_lease};
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        prepare_cache_directory_layout(dir.path()).unwrap_or_else(|e| panic!("layout: {e}"));
+
+        let (sealer_cli, sealer_srv) =
+            StdUnixStream::pair().unwrap_or_else(|e| panic!("sealer pair: {e}"));
+        let sealer = Sealer::open_for_tests_without_kernel_verity(dir.path())
+            .unwrap_or_else(|e| panic!("sealer: {e}"));
+        let _sealer_bg = thread::spawn(move || {
+            let _ = serve_sealer_connection(&sealer_srv, None, &sealer);
+        });
+
+        let payload_a = b"ipc-renew-file-a";
+        let chunk_a = object_id(Kind::Chunk, payload_a);
+        let fid_a = file_id(payload_a);
+        let payload_b = b"ipc-renew-file-b";
+        let chunk_b = object_id(Kind::Chunk, payload_b);
+        let fid_b = file_id(payload_b);
+
+        struct TwoBlobUpstream {
+            a: (Digest, Bytes),
+            b: (Digest, Bytes),
+        }
+        #[async_trait]
+        impl UpstreamFetcher for TwoBlobUpstream {
+            async fn fetch_blob(
+                &self,
+                _kind: Kind,
+                id: &Digest,
+            ) -> Result<Option<Bytes>, CacheDaemonError> {
+                if *id == self.a.0 {
+                    Ok(Some(self.a.1.clone()))
+                } else if *id == self.b.0 {
+                    Ok(Some(self.b.1.clone()))
+                } else {
+                    Ok(None)
+                }
+            }
+        }
+
+        let upstream = Arc::new(TwoBlobUpstream {
+            a: (chunk_a, Bytes::from_static(payload_a)),
+            b: (chunk_b, Bytes::from_static(payload_b)),
+        });
+        let clock = Arc::new(ManualHostClock::new(100));
+
+        let daemon = Arc::new(
+            HostCacheDaemon::open(
+                HostCacheConfig::new(dir.path().to_path_buf(), 1024 * 1024, 15),
+                SealerClient::from_stream(sealer_cli),
+                upstream as Arc<dyn UpstreamFetcher>,
+                Arc::clone(&clock) as Arc<dyn HostClock>,
+            )
+            .unwrap_or_else(|e| panic!("open daemon: {e}")),
+        );
+        daemon
+            .startup_recover(false)
+            .await
+            .unwrap_or_else(|e| panic!("recover: {e}"));
+        daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_a), fid_a)
+            .await
+            .unwrap_or_else(|e| panic!("seal a: {e}"));
+        daemon
+            .seal_from_content_ref(ContentRef::Inline(chunk_b), fid_b)
+            .await
+            .unwrap_or_else(|e| panic!("seal b: {e}"));
+
+        let (client_std, server_std) =
+            StdUnixStream::pair().unwrap_or_else(|e| panic!("reader pair: {e}"));
+        server_std
+            .set_nonblocking(true)
+            .unwrap_or_else(|e| panic!("nonblocking: {e}"));
+        let server_tokio =
+            UnixStream::from_std(server_std).unwrap_or_else(|e| panic!("tokio stream: {e}"));
+
+        let srv_daemon = Arc::clone(&daemon);
+        let srv_task =
+            tokio::spawn(async move { serve_connection(server_tokio, None, srv_daemon).await });
+
+        let clock_for_client = Arc::clone(&clock);
+        tokio::task::spawn_blocking(move || {
+            send_cache_request(
+                client_std.as_fd(),
+                &CacheRequest::AcquireLease {
+                    keys: vec![fid_a],
+                    ttl_secs: 30,
+                    delegate_uid: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("send acquire: {e}"));
+            let (resp, _) = recv_cache_response(client_std.as_fd())
+                .unwrap_or_else(|e| panic!("recv acquire: {e}"));
+            let CacheResponse::LeaseAcquired { lease_id, expiry } = resp else {
+                panic!("expected LeaseAcquired, got {resp:?}");
+            };
+            assert_eq!(expiry, 130);
+
+            clock_for_client.advance(20);
+            let renewed = renew_cache_lease(client_std.as_fd(), lease_id, &[fid_b], Some(90), true)
+                .unwrap_or_else(|e| panic!("renew_cache_lease: {e}"));
+            assert_eq!(
+                renewed,
+                LeaseRenewal {
+                    key_count: 1,
+                    expiry: 210,
+                }
+            );
+
+            // fid_a was pruned and must be rejected; fid_b must open cleanly.
+            send_cache_request(
+                client_std.as_fd(),
+                &CacheRequest::OpenSealed {
+                    lease_id,
+                    file_id: fid_a,
+                    content_ref: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("send open a: {e}"));
+            let (resp_a, _) = recv_cache_response(client_std.as_fd())
+                .unwrap_or_else(|e| panic!("recv open a: {e}"));
+            assert!(matches!(resp_a, CacheResponse::Error { .. }));
+
+            send_cache_request(
+                client_std.as_fd(),
+                &CacheRequest::OpenSealed {
+                    lease_id,
+                    file_id: fid_b,
+                    content_ref: None,
+                },
+            )
+            .unwrap_or_else(|e| panic!("send open b: {e}"));
+            let (resp_b, fd_b) = recv_cache_response(client_std.as_fd())
+                .unwrap_or_else(|e| panic!("recv open b: {e}"));
+            assert!(matches!(resp_b, CacheResponse::SealedOpened { .. }));
+            assert!(fd_b.is_some());
+            drop(client_std);
+        })
+        .await
+        .unwrap_or_else(|e| panic!("join client: {e}"));
+
+        let srv_res = srv_task
+            .await
+            .unwrap_or_else(|e| panic!("join server: {e}"));
+        assert!(srv_res.is_ok());
     }
 }

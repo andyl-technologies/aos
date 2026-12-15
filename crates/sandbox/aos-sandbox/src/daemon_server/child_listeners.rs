@@ -14,11 +14,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use aos_sandbox_core::layout::Runtime;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 
 use crate::systemd::SystemdClient;
 
+use super::nesting::ensure_private_run_dir;
 use super::{DaemonConfig, handle_connection_from_sandbox};
+
+/// Maximum number of concurrent RPC connections served per sandbox `child.sock`,
+/// preventing a compromised nested sandbox from exhausting host daemon threads.
+pub(crate) const MAX_CONCURRENT_CHILD_CONNECTIONS: usize = 64;
 
 struct ChildListenerEntry {
     shutdown: watch::Sender<bool>,
@@ -43,11 +48,8 @@ pub(crate) fn start_child_listener(
 ) -> Result<(), String> {
     stop_child_listener(parent_id);
 
+    ensure_private_run_dir(parent_id)?;
     let socket_path = PathBuf::from(Runtime::ChildSocket.path(parent_id));
-    if let Some(parent_dir) = socket_path.parent() {
-        fs::create_dir_all(parent_dir)
-            .map_err(|e| format!("create parent dir for child.sock: {e}"))?;
-    }
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
@@ -66,6 +68,7 @@ pub(crate) fn start_child_listener(
     let cfg = Arc::new(config.clone());
     let sys = Arc::new(systemd.clone());
     let rt_handle = tokio::runtime::Handle::current();
+    let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CHILD_CONNECTIONS));
 
     tokio::spawn(async move {
         loop {
@@ -78,6 +81,12 @@ pub(crate) fn start_child_listener(
                     Err(_) => break,
                 },
             };
+            let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
+                // Drop excess connections immediately when the per-sandbox concurrency
+                // ceiling is saturated rather than spawning unbounded threads.
+                drop(stream);
+                continue;
+            };
             let Ok(std_stream) = stream.into_std() else {
                 continue;
             };
@@ -88,6 +97,7 @@ pub(crate) fn start_child_listener(
             let s = Arc::clone(&sys);
             let h = rt_handle.clone();
             std::thread::spawn(move || {
+                let _permit = permit;
                 let _ = h.block_on(handle_connection_from_sandbox(
                     &c, &s, parent_id, std_stream,
                 ));

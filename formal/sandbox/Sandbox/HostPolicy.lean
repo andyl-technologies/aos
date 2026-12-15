@@ -122,8 +122,16 @@ def HostPolicy.address (pol : HostPolicy) (slot : Nat) : Nat :=
 user. -/
 def minUidBase : Nat := 1048576
 
+/-- Destination CIDRs that a valid host policy may never overlap: the sandbox
+subnet itself, unspecified (`0.0.0.0/8`), loopback (`127.0.0.0/8`), and
+link-local/IMDS (`169.254.0.0/16`). -/
+def forbiddenDestinations (subnet : Cidr) : List Cidr :=
+  [subnet, unspecified, loopback, linkLocal]
+
 /-- Whether a policy is usable. User ID ranges stay below `2 ^ 32 - 1`,
-addresses stay inside the subnet, and the subnet is a reserved range. -/
+addresses stay inside the subnet, the subnet is a reserved range, and no
+configured destination range overlaps the sandbox subnet or host-local/metadata
+ranges. -/
 def HostPolicy.valid (pol : HostPolicy) : Bool :=
   decide (minUidBase ≤ pol.uidBase) &&
     decide (pol.uidBase + pol.capacity * Alloc.uidSpan < space - 1) &&
@@ -131,7 +139,8 @@ def HostPolicy.valid (pol : HostPolicy) : Bool :=
     decide (pol.capacity + 2 ≤ block pol.subnet.bits) &&
     reserved.any (fun range => pol.subnet.within range) &&
     validStorePath pol.init &&
-    pol.destinations.all Cidr.valid
+    pol.destinations.all fun range =>
+      range.valid && !(forbiddenDestinations pol.subnet).any (fun f => range.overlaps f)
 
 /-- A reason a spec is outside the policy. -/
 inductive Refusal where

@@ -281,6 +281,18 @@ fn init_engine_attached_pty_and_detached_job_lifecycle() {
     // SAFETY: Querying current effective GID.
     let gid = unsafe { libc::getegid() };
 
+    struct ChildGuard(libc::pid_t);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            // SAFETY: Cleanly stopping and reaping test `init_engine` child on exit or panic.
+            unsafe {
+                libc::kill(self.0, libc::SIGTERM);
+                let mut st = 0;
+                libc::waitpid(self.0, &raw mut st, 0);
+            }
+        }
+    }
+
     // SAFETY: Forking child to run `run_init_with_config` event loop.
     let init_pid = unsafe { libc::fork() };
     assert!(init_pid >= 0, "fork failed");
@@ -293,6 +305,7 @@ fn init_engine_attached_pty_and_detached_job_lifecycle() {
         // SAFETY: Child exit without running parent destructors.
         unsafe { libc::_exit(rc) };
     }
+    let _child_guard = ChildGuard(init_pid);
     drop(listener);
 
     // 1. Attached pipe execution (stdin -> stdout, stderr, env, exit code).
@@ -329,6 +342,15 @@ fn init_engine_attached_pty_and_detached_job_lifecycle() {
 
         let mut rbuf = [0u8; 16];
         let (rn1, _) = recv_msg_with_fds(conn.as_fd(), &mut rbuf, 0).expect("recv started");
+        if uid != 0 {
+            // Without CAP_SETGID (unprivileged host test runner), `aos-sbx-init`
+            // fails closed on `setgroups(2)` with EPERM.
+            assert_eq!(
+                Reply::decode(&rbuf[..rn1]),
+                Some(Reply::Failed(libc::EPERM as u16))
+            );
+            return;
+        }
         assert_eq!(Reply::decode(&rbuf[..rn1]), Some(Reply::Started(0)));
         let (rn2, _) = recv_msg_with_fds(conn.as_fd(), &mut rbuf, 0).expect("recv exited");
         assert_eq!(Reply::decode(&rbuf[..rn2]), Some(Reply::Exited(7)));
@@ -441,7 +463,8 @@ fn init_engine_attached_pty_and_detached_job_lifecycle() {
         assert_eq!(String::from_utf8_lossy(&read_all_fd(out_r)), "0123456789");
     }
 
-    // Stop init_engine cleanly with SIGTERM.
+    // Stop init_engine cleanly with SIGTERM and verify clean exit code 0.
+    std::mem::forget(_child_guard);
     // SAFETY: Terminating our test child process.
     unsafe {
         libc::kill(init_pid, libc::SIGTERM);
@@ -934,6 +957,18 @@ fn init_engine_enforces_command_timeout_exit_124() {
     let jobs_dir = tmp.path().join("jobs");
     let listener = bind_seqpacket_listener(&sock_path);
 
+    struct ChildGuard(libc::pid_t);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            // SAFETY: Cleanly stopping and reaping test `init_engine` child on exit or panic.
+            unsafe {
+                libc::kill(self.0, libc::SIGTERM);
+                let mut st = 0;
+                libc::waitpid(self.0, &raw mut st, 0);
+            }
+        }
+    }
+
     // SAFETY: Forking isolated `init_engine` child for timeout unit test.
     let init_pid = unsafe { libc::fork() };
     assert!(init_pid >= 0);
@@ -942,8 +977,10 @@ fn init_engine_enforces_command_timeout_exit_124() {
         // SAFETY: Direct child exit.
         unsafe { libc::_exit(if rc { 0 } else { 1 }) };
     }
+    let _child_guard = ChildGuard(init_pid);
     drop(listener);
 
+    let uid = unsafe { libc::geteuid() };
     let conn = connect_seqpacket(&sock_path);
     let (in_r, in_w) = create_pipe().expect("in");
     let (out_r, out_w) = create_pipe().expect("out");
@@ -953,8 +990,8 @@ fn init_engine_enforces_command_timeout_exit_124() {
         "argv": ["/bin/sh", "-c", "read _block"],
         "env": [],
         "cwd": "/tmp",
-        "uid": unsafe { libc::getuid() },
-        "gid": unsafe { libc::getgid() },
+        "uid": uid,
+        "gid": unsafe { libc::getegid() },
         "tty": false,
         "detach": false,
         "timeout": 1,
@@ -970,18 +1007,20 @@ fn init_engine_enforces_command_timeout_exit_124() {
 
     let mut rbuf = [0u8; 16];
     let (rn, _) = recv_msg_with_fds(conn.as_fd(), &mut rbuf, 0).expect("started");
+    if uid != 0 {
+        // Without CAP_SETGID (unprivileged host test runner), `aos-sbx-init`
+        // fails closed on `setgroups(2)` with EPERM.
+        assert_eq!(
+            Reply::decode(&rbuf[..rn]),
+            Some(Reply::Failed(libc::EPERM as u16))
+        );
+        return;
+    }
     assert_eq!(Reply::decode(&rbuf[..rn]), Some(Reply::Started(0)));
 
     let (rn2, _) = recv_msg_with_fds(conn.as_fd(), &mut rbuf, 0).expect("timeout exit");
     drop(in_w);
     assert_eq!(Reply::decode(&rbuf[..rn2]), Some(Reply::Exited(124)));
-
-    // SAFETY: Cleanly stopping test child.
-    unsafe {
-        libc::kill(init_pid, libc::SIGTERM);
-        let mut st = 0;
-        libc::waitpid(init_pid, &raw mut st, 0);
-    }
 }
 
 #[test]
@@ -1337,6 +1376,7 @@ fn multi_user_sessions_and_host_side_guest_mapping() {
             owner: 1000,
             slot: 0,
             created: 0,
+            disclosure_taint: None,
         },
         spec: Spec {
             version: 1,

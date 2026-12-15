@@ -161,6 +161,15 @@ fn set_env(env: &mut Vec<(String, EnvValue)>, key: String, value: EnvValue) {
 }
 
 /// Computes the exact environment for a command spawned in a sandbox.
+///
+/// Precedence order (later entries override earlier ones):
+/// 1. Account/default variables (`PATH`, `HOME`, `USER`, `LOGNAME`, `SHELL`)
+/// 2. `TERM` (only when `command.tty` is `true` and `term` is `Some`)
+/// 3. `spec.env`
+/// 4. `command.env`
+/// 5. Host-managed bindings (`spec.secrets` `secret.env`, `spec.sockets`
+///    `socket.env`, and `CREDENTIALS_DIRECTORY`), applied last so callers
+///    cannot shadow or overwrite them.
 #[must_use]
 pub fn environment(
     spec: &Spec,
@@ -179,7 +188,6 @@ pub fn environment(
         ("USER", account.name.as_str()),
         ("LOGNAME", account.name.as_str()),
         ("SHELL", account.shell.as_str()),
-        ("CREDENTIALS_DIRECTORY", "/run/host/credentials"),
     ];
     for (k, v) in fixed {
         set_env(
@@ -197,6 +205,14 @@ pub fn environment(
             "TERM".to_string(),
             EnvValue::Literal(term_val.to_string()),
         );
+    }
+
+    for (k, v) in &spec.env {
+        set_env(&mut entries, k.clone(), EnvValue::Literal(v.clone()));
+    }
+
+    for (k, v) in &command.env {
+        set_env(&mut entries, k.clone(), EnvValue::Literal(v.clone()));
     }
 
     for secret in &spec.secrets {
@@ -219,13 +235,11 @@ pub fn environment(
         }
     }
 
-    for (k, v) in &spec.env {
-        set_env(&mut entries, k.clone(), EnvValue::Literal(v.clone()));
-    }
-
-    for (k, v) in &command.env {
-        set_env(&mut entries, k.clone(), EnvValue::Literal(v.clone()));
-    }
+    set_env(
+        &mut entries,
+        "CREDENTIALS_DIRECTORY".to_string(),
+        EnvValue::Literal("/run/host/credentials".to_string()),
+    );
 
     entries
 }
@@ -415,5 +429,100 @@ impl ExecState {
 impl Default for ExecState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::nesting::NestingSpec;
+    use crate::spec::{InitMode, Limits, Network, Secret, SecretSource, Socket};
+
+    #[test]
+    fn host_managed_env_vars_cannot_be_overwritten_by_spec_or_command() {
+        let spec = Spec {
+            version: 1,
+            name: "s".to_string(),
+            base: "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-base".to_string(),
+            roots: Vec::new(),
+            limits: Limits {
+                memory: 268_435_456,
+                cpu: 200,
+                tasks: 256,
+                disk: 1_073_741_824,
+            },
+            fuse: false,
+            network: Network::default(),
+            attachments: Vec::new(),
+            secrets: vec![Secret {
+                name: "token".to_string(),
+                source: SecretSource::Supplied,
+                env: Some("API_TOKEN".to_string()),
+            }],
+            sockets: vec![Socket {
+                name: "agent".to_string(),
+                path: "/run/user/1000/agent.sock".to_string(),
+                env: Some("SSH_AUTH_SOCK".to_string()),
+            }],
+            caches: Vec::new(),
+            user: 0,
+            group: 0,
+            workdir: "/work".to_string(),
+            env: vec![
+                (
+                    "CREDENTIALS_DIRECTORY".to_string(),
+                    "/tmp/fake-creds".to_string(),
+                ),
+                ("API_TOKEN".to_string(), "spec-spoof".to_string()),
+                ("SSH_AUTH_SOCK".to_string(), "/tmp/spec-sock".to_string()),
+                ("FOO".to_string(), "from-spec".to_string()),
+            ],
+            init_mode: InitMode::Systemd,
+            nesting: NestingSpec::default(),
+        };
+        let account = Account {
+            name: "dev".to_string(),
+            home: "/home/dev".to_string(),
+            shell: "/bin/sh".to_string(),
+        };
+        let command = ExecCommand {
+            argv: vec!["env".to_string()],
+            env: vec![
+                (
+                    "CREDENTIALS_DIRECTORY".to_string(),
+                    "/tmp/cmd-creds".to_string(),
+                ),
+                ("API_TOKEN".to_string(), "cmd-spoof".to_string()),
+                ("SSH_AUTH_SOCK".to_string(), "/tmp/cmd-sock".to_string()),
+                ("FOO".to_string(), "from-cmd".to_string()),
+            ],
+            user: None,
+            group: None,
+            workdir: None,
+            tty: false,
+            detach: false,
+            limit: DEFAULT_LIMIT,
+        };
+
+        let env = environment(&spec, &account, &command, None);
+        let lookup =
+            |key: &str| -> Option<&EnvValue> { env.iter().find(|(k, _)| k == key).map(|(_, v)| v) };
+
+        assert_eq!(
+            lookup("CREDENTIALS_DIRECTORY"),
+            Some(&EnvValue::Literal("/run/host/credentials".to_string()))
+        );
+        assert_eq!(
+            lookup("API_TOKEN"),
+            Some(&EnvValue::Credential("token".to_string()))
+        );
+        assert_eq!(
+            lookup("SSH_AUTH_SOCK"),
+            Some(&EnvValue::Literal("/run/host/sockets/agent".to_string()))
+        );
+        assert_eq!(
+            lookup("FOO"),
+            Some(&EnvValue::Literal("from-cmd".to_string()))
+        );
     }
 }

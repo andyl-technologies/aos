@@ -155,36 +155,27 @@ pub(crate) async fn handle_exec(
             }
         }
     }
-    let mut insert_default_env = |key: &str, val: String| {
-        if !env_pairs.iter().any(|(k, _)| k == key) {
-            env_pairs.push((key.to_string(), EnvValue::Literal(val)));
-        }
-    };
-    insert_default_env("AOS_RUNTIME", "container".to_string());
-    insert_default_env("AOS_SANDBOX_NAME", sbx.spec.name.clone());
-    insert_default_env("AOS_SANDBOX_ID", id.to_string());
-    if ctx.config.net_proxy_connect_enabled
-        && !sbx.spec.network.is_offline()
-        && let Some(port) = ctx.config.net_proxy_port
-    {
-        let proxy_url = format!(
-            "http://{}:{port}",
-            aos_sandbox_core::addr::format_dotted(ctx.policy.gateway())
-        );
-        insert_default_env("HTTP_PROXY", proxy_url.clone());
-        insert_default_env("HTTPS_PROXY", proxy_url.clone());
-        insert_default_env("http_proxy", proxy_url.clone());
-        insert_default_env("https_proxy", proxy_url);
-        insert_default_env("NO_PROXY", "localhost,127.0.0.1,::1".to_string());
-        insert_default_env("no_proxy", "localhost,127.0.0.1,::1".to_string());
-    }
+    let proxy_url = (ctx.config.net_proxy_connect_enabled && !sbx.spec.network.is_offline())
+        .then_some(ctx.config.net_proxy_port)
+        .flatten()
+        .map(|port| {
+            format!(
+                "http://{}:{port}",
+                aos_sandbox_core::addr::format_dotted(ctx.policy.gateway())
+            )
+        });
+    apply_daemon_exec_env(&mut env_pairs, &sbx.spec.name, id, proxy_url.as_deref());
     let user_runtime_dir = format!("/run/user/{}", resolved.uid);
-    if effective_command.tty
+    if (effective_command.tty
         || root_path
             .join(user_runtime_dir.trim_start_matches('/'))
-            .is_dir()
+            .is_dir())
+        && !env_pairs.iter().any(|(k, _)| k == "XDG_RUNTIME_DIR")
     {
-        insert_default_env("XDG_RUNTIME_DIR", user_runtime_dir);
+        env_pairs.push((
+            "XDG_RUNTIME_DIR".to_string(),
+            EnvValue::Literal(user_runtime_dir),
+        ));
     }
 
     let env_entries: Vec<Value> = env_pairs
@@ -466,8 +457,98 @@ impl SessionRegistry {
     }
 }
 
+/// Unconditionally enforces daemon-controlled runtime identity variables
+/// (`AOS_RUNTIME`, `AOS_SANDBOX_NAME`, `AOS_SANDBOX_ID`) and, when the host
+/// `aos-net-proxy` CONNECT proxy is enabled, unconditionally overwrites
+/// `HTTP_PROXY`/`HTTPS_PROXY`/`http_proxy`/`https_proxy`/`NO_PROXY`/`no_proxy`
+/// so spec or caller environment entries cannot spoof or bypass proxy routing.
+fn apply_daemon_exec_env(
+    env_pairs: &mut Vec<(String, EnvValue)>,
+    sandbox_name: &str,
+    id: u64,
+    proxy_url: Option<&str>,
+) {
+    let mut set_env = |key: &str, val: String| {
+        if let Some((_, existing)) = env_pairs.iter_mut().find(|(k, _)| k == key) {
+            *existing = EnvValue::Literal(val);
+        } else {
+            env_pairs.push((key.to_string(), EnvValue::Literal(val)));
+        }
+    };
+    set_env("AOS_RUNTIME", "container".to_string());
+    set_env("AOS_SANDBOX_NAME", sandbox_name.to_string());
+    set_env("AOS_SANDBOX_ID", id.to_string());
+    if let Some(url) = proxy_url {
+        set_env("HTTP_PROXY", url.to_string());
+        set_env("HTTPS_PROXY", url.to_string());
+        set_env("http_proxy", url.to_string());
+        set_env("https_proxy", url.to_string());
+        set_env("NO_PROXY", "localhost,127.0.0.1,::1".to_string());
+        set_env("no_proxy", "localhost,127.0.0.1,::1".to_string());
+    }
+}
+
 /// Returns the process-wide [`SessionRegistry`] singleton.
 pub(crate) fn session_registry() -> &'static SessionRegistry {
     static REGISTRY: OnceLock<SessionRegistry> = OnceLock::new();
     REGISTRY.get_or_init(SessionRegistry::new)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn find_env<'a>(env: &'a [(String, EnvValue)], key: &str) -> Option<&'a str> {
+        env.iter().find_map(|(k, v)| match v {
+            EnvValue::Literal(val) if k == key => Some(val.as_str()),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn apply_daemon_exec_env_unconditionally_overwrites_runtime_and_proxy_vars() {
+        let mut env = vec![
+            (
+                "AOS_RUNTIME".to_string(),
+                EnvValue::Literal("spoofed".to_string()),
+            ),
+            (
+                "AOS_SANDBOX_NAME".to_string(),
+                EnvValue::Literal("fake".to_string()),
+            ),
+            (
+                "AOS_SANDBOX_ID".to_string(),
+                EnvValue::Literal("9999".to_string()),
+            ),
+            (
+                "HTTP_PROXY".to_string(),
+                EnvValue::Literal("http://evil:1234".to_string()),
+            ),
+            (
+                "https_proxy".to_string(),
+                EnvValue::Literal("http://evil:1234".to_string()),
+            ),
+            ("NO_PROXY".to_string(), EnvValue::Literal("*".to_string())),
+            ("KEEP_ME".to_string(), EnvValue::Literal("yes".to_string())),
+        ];
+
+        apply_daemon_exec_env(&mut env, "worker", 42, Some("http://10.207.0.1:3128"));
+
+        assert_eq!(find_env(&env, "AOS_RUNTIME"), Some("container"));
+        assert_eq!(find_env(&env, "AOS_SANDBOX_NAME"), Some("worker"));
+        assert_eq!(find_env(&env, "AOS_SANDBOX_ID"), Some("42"));
+        assert_eq!(find_env(&env, "HTTP_PROXY"), Some("http://10.207.0.1:3128"));
+        assert_eq!(
+            find_env(&env, "HTTPS_PROXY"),
+            Some("http://10.207.0.1:3128")
+        );
+        assert_eq!(find_env(&env, "http_proxy"), Some("http://10.207.0.1:3128"));
+        assert_eq!(
+            find_env(&env, "https_proxy"),
+            Some("http://10.207.0.1:3128")
+        );
+        assert_eq!(find_env(&env, "NO_PROXY"), Some("localhost,127.0.0.1,::1"));
+        assert_eq!(find_env(&env, "no_proxy"), Some("localhost,127.0.0.1,::1"));
+        assert_eq!(find_env(&env, "KEEP_ME"), Some("yes"));
+    }
 }

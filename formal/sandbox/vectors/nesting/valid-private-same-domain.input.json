@@ -23,7 +23,7 @@
   "parentNesting": {
     "maxDepth": 3,
     "maxChildren": 2,
-    "diskPool": 8589934592
+    "diskPool": 12884901888
   },
   "parentDomain": "private/team-a",
   "activeChildren": 1,

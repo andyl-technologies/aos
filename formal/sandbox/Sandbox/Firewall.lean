@@ -2,6 +2,7 @@ import Sandbox.Spec
 import Sandbox.Layout
 import Sandbox.Net
 import Sandbox.HostPolicy
+import Sandbox.NetProxy
 
 /-!
 # The firewall
@@ -444,23 +445,75 @@ def chainLines (name : Text) (rules : List Rule) : List Text :=
 def element (map : Text) (id : Nat) (chain : Text) : Text :=
   table ++ t!" " ++ map ++ t!" { \"" ++ interface id ++ t!"\" : jump " ++ chain ++ t!" }"
 
-/-- The transaction that installs or replaces a sandbox's chains. It succeeds
-from every prior state. -/
-def install (subnet : Cidr) (id : Nat) (forward host : List Rule) : List Text :=
-  static subnet ++ chainLines (egressChain id) forward ++ chainLines (hostChain id) host ++
+/-- Renders a 32-bit unsigned integer as 8 lowercase hexadecimal digits. -/
+def hex8 (n : Nat) : Text :=
+  let digit (d : Nat) : Char :=
+    if d < 10 then Char.ofNat ('0'.toNat + d) else Char.ofNat ('a'.toNat + (d - 10))
+  [digit (n / 268435456 % 16), digit (n / 16777216 % 16),
+   digit (n / 1048576 % 16), digit (n / 65536 % 16),
+   digit (n / 4096 % 16), digit (n / 256 % 16),
+   digit (n / 16 % 16), digit (n % 16)]
+
+/-- The `input` hook rule that drops non-`sbx*` TCP traffic to
+`<gateway>:<port>` so non-sandbox interfaces cannot reach the
+`SO_MARK`-authenticated `aos-net-proxy` port. -/
+def proxyInputDropRule (gateway port : Nat) : Text :=
+  t!"add rule " ++ table ++ t!" input iifname != \"sbx*\" ip daddr " ++
+    dotted gateway ++ t!" tcp dport " ++ decimal port ++ t!" drop"
+
+/-- The transaction that installs or replaces a sandbox's chains, optionally
+blocking non-`sbx*` access to `<gateway>:<netProxyPort>` in `input` and
+stamping `SO_MARK` (`0x80000000 | id`) on sandbox TCP traffic to that endpoint
+in `h_ID`. -/
+def installWithProxy (subnet : Cidr) (id : Nat) (forward host : List Rule)
+    (gateway : Nat) (netProxyPort : Option Nat) : List Text :=
+  let proxyDrop := match netProxyPort with
+    | some port => [proxyInputDropRule gateway port]
+    | none => []
+  let proxyMark := match netProxyPort, NetProxy.encodeSoMark? id with
+    | some port, some mark =>
+      [t!"add rule " ++ table ++ t!" " ++ hostChain id ++ t!" ip daddr " ++ dotted gateway ++
+        t!" meta l4proto tcp th dport " ++ decimal port ++ t!" meta mark set 0x" ++ hex8 mark ++
+        t!" accept"]
+    | _, _ => []
+  static subnet ++ proxyDrop ++ chainLines (egressChain id) forward ++
+    chainLines (hostChain id) host ++ proxyMark ++
     [t!"add element " ++ element t!"egress" id (egressChain id),
      t!"add element " ++ element t!"hostin" id (hostChain id)]
 
-/-- The transaction that removes a sandbox's chains. It also succeeds from
-every prior state: each object is created before it is deleted. -/
-def remove (subnet : Cidr) (id : Nat) : List Text :=
-  static subnet ++ chainLines (egressChain id) [] ++ chainLines (hostChain id) [] ++
+/-- The transaction that installs or replaces a sandbox's chains. It succeeds
+from every prior state. -/
+def install (subnet : Cidr) (id : Nat) (forward host : List Rule) : List Text :=
+  installWithProxy subnet id forward host 0 none
+
+/-- The transaction that removes a sandbox's chains while preserving the
+non-`sbx*` proxy-port drop rule when `netProxyPort` is configured. -/
+def removeWithProxy (subnet : Cidr) (id : Nat) (gateway : Nat)
+    (netProxyPort : Option Nat) : List Text :=
+  let proxyDrop := match netProxyPort with
+    | some port => [proxyInputDropRule gateway port]
+    | none => []
+  static subnet ++ proxyDrop ++ chainLines (egressChain id) [] ++ chainLines (hostChain id) [] ++
     [t!"add element " ++ element t!"egress" id (egressChain id),
      t!"add element " ++ element t!"hostin" id (hostChain id),
      t!"delete element " ++ element t!"egress" id (egressChain id),
      t!"delete element " ++ element t!"hostin" id (hostChain id),
      t!"delete chain " ++ table ++ t!" " ++ egressChain id,
      t!"delete chain " ++ table ++ t!" " ++ hostChain id]
+
+/-- The transaction that removes a sandbox's chains. It also succeeds from
+every prior state: each object is created before it is deleted. -/
+def remove (subnet : Cidr) (id : Nat) : List Text :=
+  removeWithProxy subnet id 0 none
+
+/-- Whenever `netProxyPort = some port`, both `installWithProxy` and
+`removeWithProxy` emit the explicit `input` drop rule blocking non-`sbx*`
+interfaces from reaching `<gateway>:<port>`. -/
+theorem installWithProxy_blocks_non_sandbox_input (subnet : Cidr) (id : Nat)
+    (forward host : List Rule) (gateway port : Nat) :
+    proxyInputDropRule gateway port ∈ installWithProxy subnet id forward host gateway (some port) ∧
+      proxyInputDropRule gateway port ∈ removeWithProxy subnet id gateway (some port) := by
+  simp [installWithProxy, removeWithProxy]
 
 example : (Rule.print ⟨[.toSandbox 7, .destIs 167772164, .proto .tcp, .port 5432], .accept⟩) =
     t!"oifname \"sbx7\" ip daddr 10.0.0.4 meta l4proto tcp th dport 5432 accept" := rfl

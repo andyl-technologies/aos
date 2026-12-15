@@ -137,6 +137,14 @@ structure Limits where
   disk : Nat
   deriving Repr, DecidableEq
 
+/-- PID 1 initialization mode inside a sandbox. -/
+inductive InitMode where
+  /-- Full guest `systemd` PID 1 (default). -/
+  | systemd
+  /-- Direct-PID-1 ephemeral build/action mode (`aos-sbx-init --ephemeral`). -/
+  | ephemeral
+  deriving Repr, DecidableEq
+
 /-- A sandbox's spec. -/
 structure Spec where
   /-- The schema version; always 1. -/
@@ -163,6 +171,14 @@ structure Spec where
   workdir : Text
   /-- Environment variables every command receives. -/
   env : List (Text × Text)
+  /-- PID 1 initialization mode (`systemd` or `ephemeral`). -/
+  initMode : InitMode := .systemd
+  /-- Maximum remaining nesting depth (`> 0` exposes `/run/host/sandbox.sock`). -/
+  nestingMaxDepth : Nat := 0
+  /-- Whether `aos-build-broker` sockets are mounted and `/nix/store` is read-only. -/
+  nestingBuildBroker : Bool := false
+  /-- Host-assigned parent sandbox identifier, if nested. -/
+  nestingParent : Option Nat := none
 
 /-! ## Bounds
 

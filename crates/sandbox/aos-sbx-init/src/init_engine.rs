@@ -136,6 +136,7 @@ pub fn run_init_with_mode(
     ephemeral: bool,
 ) -> io::Result<()> {
     verify_seqpacket_listener(listen_fd)?;
+    set_cloexec(listen_fd)?;
 
     // Hardening MUST happen before reading any byte controlled by the payload,
     // and before forking the exec agent or exec'ing guest systemd.
@@ -570,6 +571,23 @@ fn setup_signalfd() -> io::Result<OwnedFd> {
         }
         Ok(OwnedFd::from_raw_fd(fd))
     }
+}
+
+fn set_cloexec(fd: RawFd) -> io::Result<()> {
+    // SAFETY: Valid `fcntl` FD-flag query and update on an open descriptor.
+    // `FD_CLOEXEC` is preserved across `fork()` (so the forked exec-agent child
+    // keeps `listen_fd`) and automatically closes `fd` across every `execve()`
+    // (guest `systemd`, setup helper, and all spawned sandbox commands).
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) == -1 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 fn set_nonblocking(fd: RawFd) -> io::Result<()> {
@@ -1022,6 +1040,22 @@ fn spawn_child_process(
     Ok(pid)
 }
 
+fn apply_supplementary_groups(gid: u32, groups: &[u32]) -> io::Result<()> {
+    // SAFETY: Pointer and length refer to a valid slice of `libc::gid_t`.
+    let rc = unsafe {
+        if groups.is_empty() {
+            let gids = [gid];
+            libc::setgroups(1, gids.as_ptr())
+        } else {
+            libc::setgroups(groups.len(), groups.as_ptr())
+        }
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 fn child_exec_inner(
     c_argv: &[CString],
     c_envp: &[CString],
@@ -1084,14 +1118,11 @@ fn child_exec_inner(
     }
 
     // Drop groups, group, and user in exact required order.
+    if let Err(err) = apply_supplementary_groups(gid, groups) {
+        fail(err.raw_os_error().unwrap_or(libc::EPERM));
+    }
     // SAFETY: Standard POSIX credential drop in child process.
     unsafe {
-        if groups.is_empty() {
-            let gids = [gid];
-            let _ = libc::setgroups(1, gids.as_ptr());
-        } else {
-            let _ = libc::setgroups(groups.len(), groups.as_ptr());
-        }
         if libc::setgid(gid) != 0 {
             fail(
                 io::Error::last_os_error()
@@ -1533,4 +1564,57 @@ fn send_reply(conn: BorrowedFd<'_>, reply: Reply, fds: &[RawFd]) -> io::Result<(
     let encoded = reply.encode();
     let _ = send_msg_with_fds(conn, &encoded, fds)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn set_cloexec_marks_seqpacket_listener_and_rejects_bad_fd() {
+        // Create an AF_UNIX SOCK_SEQPACKET socket without SOCK_CLOEXEC,
+        // mirroring an inherited socket-activation descriptor on FD 3.
+        // SAFETY: Standard socket(2) call with valid domain/type/protocol.
+        let raw_fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET, 0) };
+        assert!(raw_fd >= 0, "socket(AF_UNIX, SOCK_SEQPACKET) failed");
+        // SAFETY: `raw_fd` is a newly created valid socket descriptor.
+        let sock = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+
+        verify_seqpacket_listener(sock.as_raw_fd())
+            .unwrap_or_else(|e| panic!("valid SOCK_SEQPACKET: {e}"));
+
+        // SAFETY: Querying FD flags on a valid descriptor.
+        let before = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
+        assert!(before >= 0);
+        assert_eq!(before & libc::FD_CLOEXEC, 0);
+
+        set_cloexec(sock.as_raw_fd()).unwrap_or_else(|e| panic!("set_cloexec failed: {e}"));
+
+        // SAFETY: Querying FD flags on a valid descriptor.
+        let after = unsafe { libc::fcntl(sock.as_raw_fd(), libc::F_GETFD) };
+        assert!(after >= 0);
+        assert_ne!(after & libc::FD_CLOEXEC, 0, "FD_CLOEXEC must be set");
+
+        let bad_err = match set_cloexec(-1) {
+            Err(err) => err,
+            Ok(()) => panic!("invalid FD must fail closed"),
+        };
+        assert_eq!(bad_err.raw_os_error(), Some(libc::EBADF));
+    }
+
+    #[test]
+    fn apply_supplementary_groups_fails_closed_on_setgroups_error() {
+        // Linux NGROUPS_MAX is 65536; passing 65537 groups fails with EINVAL
+        // even under CAP_SETGID (and with EPERM/EINVAL when unprivileged),
+        // without modifying the test process's actual supplementary groups.
+        let oversized = vec![0u32; 65_537];
+        let err = match apply_supplementary_groups(0, &oversized) {
+            Err(err) => err,
+            Ok(()) => panic!("oversized setgroups call must fail closed"),
+        };
+        assert!(
+            matches!(err.raw_os_error(), Some(libc::EINVAL | libc::EPERM)),
+            "unexpected setgroups errno: {err:?}"
+        );
+    }
 }

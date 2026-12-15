@@ -19,13 +19,14 @@ use std::time::{Duration, Instant};
 
 use aos_sandbox_core::host_policy::HostPolicy;
 use aos_sandbox_core::layout::{Runtime, STATE_ROOT, daemon_socket, run_dir};
-use aos_sandbox_core::spec::parse_terrane_base;
+use aos_sandbox_core::nesting::effective_disclosure_domain;
 use serde_json::json;
 use sha2::{Digest as _, Sha256};
 
 use crate::state::LoadedSandbox;
 
 use super::DaemonConfig;
+use super::nesting::ensure_private_run_dir;
 
 struct BrokerEntry {
     child: Child,
@@ -239,15 +240,13 @@ pub(crate) fn start_build_broker(
     let id = sbx.meta.id;
     stop_build_broker(id);
 
+    ensure_private_run_dir(id)?;
     let bin = resolve_broker_bin(config)
         .ok_or_else(|| "aos-build-broker binary not found in helper search path".to_string())?;
     let manifest_path = write_closure_manifest(id, &policy.init)?;
     let network_policy_path = update_broker_network_policy(sbx)?;
     let socket_path = PathBuf::from(Runtime::BuildSocket.path(id));
     let reapi_socket_path = PathBuf::from(Runtime::ReapiSocket.path(id));
-    if let Some(parent) = socket_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create dir for build.sock: {e}"))?;
-    }
     if socket_path.exists() {
         let _ = fs::remove_file(&socket_path);
     }
@@ -255,8 +254,8 @@ pub(crate) fn start_build_broker(
         let _ = fs::remove_file(&reapi_socket_path);
     }
 
-    let domain =
-        parse_terrane_base(&sbx.spec.base).map_or_else(|| "public".to_string(), |(dom, _)| dom);
+    let domain = effective_disclosure_domain(&sbx.spec, sbx.meta.disclosure_taint.as_deref())
+        .map_err(|e| format!("compute sandbox {id} disclosure domain for build broker: {e}"))?;
     let broker_store = PathBuf::from(STATE_ROOT).join(".broker-store");
     let store_stage = Runtime::Store.path(id);
 

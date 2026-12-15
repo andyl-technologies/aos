@@ -7,7 +7,7 @@ use std::ffi::CString;
 use std::fs;
 use std::io::{self, Read};
 use std::os::fd::{AsFd, BorrowedFd, RawFd};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -20,7 +20,8 @@ use serde_json::{Value, json};
 
 use crate::sys::{
     atomic_write_file, create_idmap_userns, lchown_path, mount_idmapped_bind,
-    mount_idmapped_bind_fd, mount_idmapped_bind_with_beneath, reflink_copy_tree,
+    mount_idmapped_bind_fd, mount_idmapped_bind_with_beneath, read_proc_starttime,
+    reflink_copy_tree, send_verified_signal,
 };
 use crate::terrane_bridge::{
     ResolvedTree, SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
@@ -181,8 +182,19 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     let lower_mapped = rdir.join("lower");
     let rw_mapped = rdir.join("rw");
 
+    // Create `/run/aos-sandbox/<id>` strictly `0700` (`root:root`) before any
+    // child directory or socket is created inside it so non-root host users can
+    // never traverse into per-sandbox runtime sockets (`child.sock`, `build.sock`,
+    // `sockets/*`, `exec.sock`).
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&rdir)
+        .map_err(|e| (1, format!("mkdir {}: {e}", rdir.display())))?;
+    fs::set_permissions(&rdir, fs::Permissions::from_mode(0o700))
+        .map_err(|e| (1, format!("chmod {}: {e}", rdir.display())))?;
+
     for dir in [
-        &rdir,
         &lower_raw,
         &lower_mapped,
         &rw_mapped,
@@ -194,7 +206,6 @@ fn cmd_up(id: u64, job: &Value) -> Result<(), (i32, String)> {
     ] {
         fs::create_dir_all(dir).map_err(|e| (1, format!("mkdir {}: {e}", dir.display())))?;
     }
-    let _ = fs::set_permissions(&rdir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&mnt_dir, fs::Permissions::from_mode(0o755));
     let _ = fs::set_permissions(&config_dir, fs::Permissions::from_mode(0o755));
@@ -1096,13 +1107,25 @@ fn try_start_terrane_base_fuse(
             return false;
         }
         if is_mountpoint(lower_mapped) && fs::read_dir(lower_mapped).is_ok() {
-            let _ = fs::write(rdir.join("base-fuse.pid"), pid.to_string());
+            let rec = json!({
+                "pid": pid,
+                "procStarttime": read_proc_starttime(pid).ok(),
+            });
+            let _ = atomic_write_file(
+                &rdir.join("base-fuse.json"),
+                rec.to_string().as_bytes(),
+                0o600,
+            );
             if let Some(lid) = lease_id {
                 let payload = json!({
                     "ipcDir": ipc_dir.to_string_lossy(),
                     "leaseId": lid,
                 });
-                let _ = fs::write(rdir.join("base-fuse-lease.json"), payload.to_string());
+                let _ = atomic_write_file(
+                    &rdir.join("base-fuse-lease.json"),
+                    payload.to_string().as_bytes(),
+                    0o600,
+                );
             }
             return true;
         }
@@ -1119,17 +1142,19 @@ fn try_start_terrane_base_fuse(
 }
 
 fn teardown_terrane_base_fuse(rdir: &Path) {
-    let pid_path = rdir.join("base-fuse.pid");
-    if let Ok(raw) = fs::read_to_string(&pid_path)
-        && let Ok(pid) = raw.trim().parse::<i32>()
-        && pid > 1
+    let rec_path = rdir.join("base-fuse.json");
+    if let Ok(raw) = fs::read_to_string(&rec_path)
+        && let Ok(val) = serde_json::from_str::<Value>(&raw)
+        && let Some(pid) = val
+            .get("pid")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
     {
-        // SAFETY: Sending SIGTERM to the detached `terrane-fuse` server we spawned.
-        unsafe {
-            let _ = libc::kill(pid, libc::SIGTERM);
-        }
+        let starttime = val.get("procStarttime").and_then(Value::as_u64);
+        let _ = send_verified_signal(pid, starttime, libc::SIGTERM);
     }
-    let _ = fs::remove_file(&pid_path);
+    let _ = fs::remove_file(&rec_path);
+    let _ = fs::remove_file(rdir.join("base-fuse.pid"));
 
     let lease_path = rdir.join("base-fuse-lease.json");
     if let Ok(raw) = fs::read_to_string(&lease_path)
