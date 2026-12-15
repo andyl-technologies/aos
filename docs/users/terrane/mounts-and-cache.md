@@ -1,11 +1,24 @@
 # Mounts and host cache
 
-Terrane mounts content-addressed trees lazily on Linux hosts through a
-privilege-separated, fs-verity-sealed host cache bounded by ext4 project
-quotas. Read-only trees can be realized either through FUSE 7.40 passthrough
-(`terrane-fuse`) or as composefs EROFS images (`--image`), and both can be
-wrapped in writable overlayfs upperdirs (`--writable`) whose edits commit back
-into Terrane atomically.
+Instead of downloading and unpacking a whole directory tree onto disk with
+`terrane checkout`, you can mount any Terrane branch, tag, commit, or
+subdirectory lazily on Linux. Files are fetched on demand into a local,
+quota-bounded host cache and verified by the Linux kernel with fs-verity.
+
+## Choosing checkout vs. mount
+
+| Mode | Command | Writable? | Best for |
+| --- | --- | --- | --- |
+| Full copy | `terrane checkout <view> <dir>` | Yes (plain local files) | Small trees, non-Linux hosts, or hosts without fs-verity/FUSE |
+| Lazy FUSE mount | `terrane mount <view> <dir>` | Read-only | Large trees where jobs read only a fraction of files, or live-refreshing mounts (`--mode following`) |
+| Composefs image | `terrane mount --image <view> <dir>` | Read-only | Kernel-native EROFS + overlayfs verification once files are already resident in the local cache |
+| Writable overlay mount | `terrane mount --writable <view> <dir>` | Yes (commits edits back) | Editing or building inside a large tree without copying unchanged files, then running `terrane commit <dir>` |
+
+> **On AOS hosts:** enabling `aos.terrane.cache.enable = true` provisions the
+> accounts, quota root, and `terrane-seal`/`terrane-cached` systemd units
+> automatically (see [Services and protocol surfaces](services-and-surfaces.md)).
+> Skip straight to [Read-only mounts](#read-only-mounts-fuse-740-passthrough-and-composefs)
+> once enabled. The manual setup below is for non-AOS Linux hosts.
 
 ## Filesystem and kernel prerequisites
 
@@ -177,7 +190,7 @@ terrane mount --image \
   heads/main /mnt/cfs-view --json
 ```
 
-`terrane-mount` emits a deterministic 11-field `mkcomposefs --from-file` dump
+`terrane mount` emits a deterministic 11-field `mkcomposefs --from-file` dump
 (set `TERRANE_MKCOMPOSEFS` if `mkcomposefs` is not in `PATH`), mounts the
 resulting EROFS image read-only, and stacks overlayfs with
 `metacopy=on,redirect_dir=follow,verity=require` over `sealed/`. Any tampered
