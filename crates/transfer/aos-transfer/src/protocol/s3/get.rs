@@ -1,18 +1,32 @@
 //! S3 GetObject downloads (buffered and streaming) with ranged resume support.
 
+use std::path::Path;
+
 use anyhow::{Context, Result};
 use bytes::Bytes;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 
 use super::multipart::{s3_operation_error, s3_target};
 use super::{S3Protocol, etag_header};
 use crate::auth::Credential;
 use crate::protocol::ByteStream;
-use crate::types::{TransferOutput, TransferRequest, TransferResult};
+use crate::types::{TransferOutput, TransferRequest, TransferResult, TransferSink};
 
 /// Default upper bound for in-memory S3 `GetObject` downloads (256 MiB) when
 /// [`TransferRequest::maximum_bytes`] is not explicitly specified.
 pub(crate) const DEFAULT_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+
+/// Chunk size used when streaming S3 `GetObject` bodies.
+const S3_GET_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Response metadata and body stream opened by an S3 `GetObject` call.
+struct OpenedS3Get {
+    body: aws_sdk_s3::primitives::ByteStream,
+    content_length: Option<u64>,
+    headers: Vec<(String, String)>,
+    resume_offset: u64,
+    resumed: bool,
+}
 
 /// Reads an async body into memory while enforcing a hard byte ceiling.
 ///
@@ -25,7 +39,7 @@ pub(crate) const DEFAULT_MAX_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
 /// more than `max_bytes` bytes.
 async fn read_memory_body_bounded<R>(reader: R, max_bytes: u64) -> Result<Vec<u8>>
 where
-    R: tokio::io::AsyncRead + Unpin,
+    R: AsyncRead + Unpin,
 {
     let mut buf = Vec::new();
     reader
@@ -39,21 +53,128 @@ where
     Ok(buf)
 }
 
+/// Reads an S3 body into memory while validating both `Content-Length` and the
+/// actual streamed byte count against `limit`.
+async fn read_body_to_memory<R>(
+    body_reader: R,
+    content_length: Option<u64>,
+    maximum_bytes: Option<u64>,
+) -> Result<Vec<u8>>
+where
+    R: AsyncRead + Unpin,
+{
+    let limit = maximum_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
+    if let Some(len) = content_length
+        && len > limit
+    {
+        anyhow::bail!("S3 response content-length {len} exceeds the {limit} byte limit");
+    }
+    read_memory_body_bounded(body_reader, limit).await
+}
+
+/// Streams an S3 body in 64 KiB chunks to a local file, appending when resuming.
+async fn write_body_to_file<R>(mut body_reader: R, path: &Path, resumed: bool) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+{
+    if let Some(parent) = path.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+
+    let mut file = if resumed {
+        tokio::fs::OpenOptions::new()
+            .append(true)
+            .open(path)
+            .await?
+    } else {
+        tokio::fs::File::create(path).await?
+    };
+
+    let mut bytes_written: u64 = 0;
+    let mut chunk_buf = vec![0u8; S3_GET_CHUNK_BYTES];
+
+    loop {
+        let n = body_reader
+            .read(&mut chunk_buf)
+            .await
+            .context("reading S3 object chunk")?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&chunk_buf[..n]).await?;
+        bytes_written += n as u64;
+    }
+
+    file.flush().await?;
+    Ok(bytes_written)
+}
+
+/// Streams an S3 body in 64 KiB chunks into a caller-provided callback.
+async fn write_body_to_callback<R, F>(mut body_reader: R, cb: &F) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+    F: Fn(&[u8]) -> Result<()> + ?Sized,
+{
+    let mut bytes_transferred: u64 = 0;
+    let mut chunk_buf = vec![0u8; S3_GET_CHUNK_BYTES];
+
+    loop {
+        let n = body_reader
+            .read(&mut chunk_buf)
+            .await
+            .context("reading S3 object chunk")?;
+        if n == 0 {
+            break;
+        }
+        cb(&chunk_buf[..n])?;
+        bytes_transferred += n as u64;
+    }
+
+    Ok(bytes_transferred)
+}
+
+/// Streams an S3 body in 64 KiB chunks into a [`TransferSink`].
+async fn write_body_to_sink<R>(
+    mut body_reader: R,
+    sink: &dyn TransferSink,
+    resume_offset: u64,
+) -> Result<u64>
+where
+    R: AsyncRead + Unpin,
+{
+    let mut bytes_transferred = resume_offset;
+    let mut chunk_buf = vec![0u8; S3_GET_CHUNK_BYTES];
+
+    loop {
+        let n = body_reader
+            .read(&mut chunk_buf)
+            .await
+            .context("reading S3 object chunk")?;
+        if n == 0 {
+            break;
+        }
+        sink.write(&chunk_buf[..n])?;
+        bytes_transferred = bytes_transferred
+            .checked_add(n as u64)
+            .context("S3 sink byte count overflow")?;
+    }
+    sink.flush()?;
+
+    Ok(bytes_transferred)
+}
+
 impl S3Protocol {
-    /// Buffering GetObject: reads the body in 64KB chunks into the
-    /// request's output (memory, file with optional ranged resume, or
-    /// callback).
-    pub(super) async fn do_get(
+    /// Opens an S3 `GetObject` request with optional ranged resume headers.
+    async fn open_get_object(
         &self,
         request: &TransferRequest,
         auth: Option<&Credential>,
-    ) -> Result<TransferResult> {
+    ) -> Result<OpenedS3Get> {
         let (client, _, _) = self.build_client(auth).await?;
         let (bucket, key) = Self::parse_url(&request.url)?;
         let target = s3_target(auth);
 
         let mut get_builder = client.get_object().bucket(&bucket).key(&key);
-
         let mut resumed = false;
         let mut resume_offset: u64 = 0;
 
@@ -74,131 +195,57 @@ impl S3Protocol {
         let content_length = resp.content_length().map(|l| l as u64);
         let headers = etag_header(resp.e_tag());
 
-        // Stream the body in chunks via the SDK's async reader.
-        let mut body_reader = resp.body.into_async_read();
+        Ok(OpenedS3Get {
+            body: resp.body,
+            content_length,
+            headers,
+            resume_offset,
+            resumed,
+        })
+    }
 
-        match &request.output {
+    /// Buffering GetObject: reads the body in 64 KiB chunks into the
+    /// request's output (memory, file with optional ranged resume, callback, or
+    /// sink).
+    pub(super) async fn do_get(
+        &self,
+        request: &TransferRequest,
+        auth: Option<&Credential>,
+    ) -> Result<TransferResult> {
+        let opened = self.open_get_object(request, auth).await?;
+        let body_reader = opened.body.into_async_read();
+
+        let (bytes_transferred, body) = match &request.output {
             TransferOutput::Memory => {
-                let limit = request.maximum_bytes.unwrap_or(DEFAULT_MAX_MEMORY_BYTES);
-                if let Some(len) = content_length
-                    && len > limit
-                {
-                    anyhow::bail!(
-                        "S3 response content-length {len} exceeds the {limit} byte limit"
-                    );
-                }
-                let buf = read_memory_body_bounded(body_reader, limit).await?;
-                let bytes_transferred = buf.len() as u64 + resume_offset;
-
-                Ok(TransferResult {
-                    status: 200,
-                    headers,
-                    bytes_transferred,
-                    content_length,
-                    body: Some(buf),
-                    hash: None,
-                    resumed,
-                })
+                let buf =
+                    read_body_to_memory(body_reader, opened.content_length, request.maximum_bytes)
+                        .await?;
+                (buf.len() as u64 + opened.resume_offset, Some(buf))
             }
             TransferOutput::File(path) => {
-                use tokio::io::AsyncWriteExt;
-
-                if let Some(parent) = path.parent() {
-                    tokio::fs::create_dir_all(parent).await?;
-                }
-
-                let mut file = if resumed {
-                    tokio::fs::OpenOptions::new()
-                        .append(true)
-                        .open(path)
-                        .await?
-                } else {
-                    tokio::fs::File::create(path).await?
-                };
-
-                let mut bytes_written: u64 = 0;
-                let mut chunk_buf = vec![0u8; 64 * 1024]; // 64KB chunks
-
-                loop {
-                    let n = body_reader
-                        .read(&mut chunk_buf)
-                        .await
-                        .context("reading S3 object chunk")?;
-                    if n == 0 {
-                        break;
-                    }
-                    file.write_all(&chunk_buf[..n]).await?;
-                    bytes_written += n as u64;
-                }
-
-                file.flush().await?;
-
-                Ok(TransferResult {
-                    status: 200,
-                    headers,
-                    bytes_transferred: bytes_written + resume_offset,
-                    content_length,
-                    body: None,
-                    hash: None,
-                    resumed,
-                })
+                let written = write_body_to_file(body_reader, path, opened.resumed).await?;
+                (written + opened.resume_offset, None)
             }
             TransferOutput::Callback(cb) => {
-                let mut bytes_transferred: u64 = 0;
-                let mut chunk_buf = vec![0u8; 64 * 1024];
-
-                loop {
-                    let n = body_reader
-                        .read(&mut chunk_buf)
-                        .await
-                        .context("reading S3 object chunk")?;
-                    if n == 0 {
-                        break;
-                    }
-                    cb(&chunk_buf[..n])?;
-                    bytes_transferred += n as u64;
-                }
-
-                Ok(TransferResult {
-                    status: 200,
-                    headers,
-                    bytes_transferred: bytes_transferred + resume_offset,
-                    content_length,
-                    body: None,
-                    hash: None,
-                    resumed,
-                })
+                let written = write_body_to_callback(body_reader, cb.as_ref()).await?;
+                (written + opened.resume_offset, None)
             }
             TransferOutput::Sink(sink) => {
-                let mut bytes_transferred = resume_offset;
-                let mut chunk_buf = vec![0u8; 64 * 1024];
-
-                loop {
-                    let n = body_reader
-                        .read(&mut chunk_buf)
-                        .await
-                        .context("reading S3 object chunk")?;
-                    if n == 0 {
-                        break;
-                    }
-                    sink.write(&chunk_buf[..n])?;
-                    bytes_transferred = bytes_transferred
-                        .checked_add(n as u64)
-                        .context("S3 sink byte count overflow")?;
-                }
-                sink.flush()?;
-
-                Ok(TransferResult {
-                    status: 200,
-                    headers,
-                    bytes_transferred,
-                    content_length,
-                    body: None,
-                    hash: None,
-                    resumed,
-                })
+                let total =
+                    write_body_to_sink(body_reader, sink.as_ref(), opened.resume_offset).await?;
+                (total, None)
             }
-        }
+        };
+
+        Ok(TransferResult {
+            status: 200,
+            headers: opened.headers,
+            bytes_transferred,
+            content_length: opened.content_length,
+            body,
+            hash: None,
+            resumed: opened.resumed,
+        })
     }
 
     /// Streaming GET -- returns metadata + byte stream.
@@ -207,47 +254,23 @@ impl S3Protocol {
         request: &TransferRequest,
         auth: Option<&Credential>,
     ) -> Result<(TransferResult, ByteStream)> {
-        let (client, _, _) = self.build_client(auth).await?;
-        let (bucket, key) = Self::parse_url(&request.url)?;
-        let target = s3_target(auth);
-
-        let mut get_builder = client.get_object().bucket(&bucket).key(&key);
-
-        let mut resumed = false;
-        let mut resume_offset: u64 = 0;
-
-        if request.resume {
-            let existing_size = Self::resume_offset(&request.output).await?;
-            if existing_size > 0 {
-                get_builder = get_builder.range(format!("bytes={existing_size}-"));
-                resume_offset = existing_size;
-                resumed = true;
-            }
-        }
-
-        let resp = get_builder
-            .send()
-            .await
-            .map_err(|e| s3_operation_error("GetObject", &format!("{bucket}/{key}"), &target, e))?;
-
-        let content_length = resp.content_length().map(|l| l as u64);
+        let opened = self.open_get_object(request, auth).await?;
 
         let result = TransferResult {
             status: 200,
-            headers: etag_header(resp.e_tag()),
-            bytes_transferred: resume_offset,
-            content_length,
+            headers: opened.headers,
+            bytes_transferred: opened.resume_offset,
+            content_length: opened.content_length,
             body: None,
             hash: None,
-            resumed,
+            resumed: opened.resumed,
         };
 
         // Convert SDK byte stream into our ByteStream.
-        let body_stream = resp.body;
         let stream: ByteStream = Box::pin(futures_util::stream::unfold(
-            body_stream.into_async_read(),
+            opened.body.into_async_read(),
             |mut reader| async move {
-                let mut buf = vec![0u8; 64 * 1024];
+                let mut buf = vec![0u8; S3_GET_CHUNK_BYTES];
                 match reader.read(&mut buf).await {
                     Ok(0) => None,
                     Ok(n) => {

@@ -4,9 +4,10 @@
   mkDerivation,
   fetchurl,
 }: let
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
   version = "1.7.0";
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinAnyCpuPublic;
     pname = "libglvnd-headers";
     inherit version;
@@ -16,31 +17,19 @@ in
       hash = "sha256-K24VsGqvtMC24jSBJICMvZspHGRymeqrouMgL1H/Lz0=";
     };
 
-    buildDeps = [];
     runtimeDeps = [];
+    sourceRoot = "libglvnd-v${version}";
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tar xf "$src"
-          cd libglvnd-v${version}
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/include" "$out/share/licenses/libglvnd-headers"
-          # Public directories installed by upstream include/meson.build.
-          for api in GL EGL GLES GLES2 GLES3 KHR glvnd; do
-            cp -R "include/$api" "$out/include/"
-          done
-          # The release has per-file notices rather than a root COPYING.
-          cp include/GL/gl.h include/EGL/eglplatform.h include/KHR/khrplatform.h \
-            include/glvnd/GLdispatchABI.h "$out/share/licenses/libglvnd-headers/"
-        '';
-      }
-    ];
+    installPhase = ''
+      mkdir -p "$out/include" "$out/share/licenses/libglvnd-headers"
+      # Public directories installed by upstream include/meson.build.
+      for api in GL EGL GLES GLES2 GLES3 KHR glvnd; do
+        cp -R "include/$api" "$out/include/"
+      done
+      # The release has per-file notices rather than a root COPYING.
+      cp include/GL/gl.h include/EGL/eglplatform.h include/KHR/khrplatform.h \
+        include/glvnd/GLdispatchABI.h "$out/share/licenses/libglvnd-headers/"
+    '';
 
     meta = {
       description = "Khronos GL, EGL and GLES API headers from libglvnd";

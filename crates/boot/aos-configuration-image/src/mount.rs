@@ -72,6 +72,8 @@ fn erofs_mounted_at(path: &Path, image: &Path) -> Result<bool> {
     ))
 }
 
+const MAX_SYSFS_BACKING_BYTES: u64 = 4096;
+
 /// Checks whether `mounts` reports `mountpoint` (with `mnt_id`) as an EROFS
 /// mount backed by `image`, resolving `/dev/loopN` via `<sys_block_root>/loopN/loop/backing_file`.
 fn erofs_mount_matches_in(
@@ -97,7 +99,10 @@ fn erofs_mount_matches_in(
                 .join(loop_name)
                 .join("loop")
                 .join("backing_file");
-            if let Ok(backing) = fs::read_to_string(backing_attr) {
+            if let Ok(backing_bytes) =
+                aos_boot_media::read_bounded_file(&backing_attr, MAX_SYSFS_BACKING_BYTES)
+                && let Ok(backing) = String::from_utf8(backing_bytes)
+            {
                 let backing = backing.trim_end_matches(['\n', '\r']);
                 if !backing.is_empty() && same_backing_file(Path::new(backing), image) {
                     return true;

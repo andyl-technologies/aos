@@ -130,6 +130,7 @@ in
         MATRIX_SPEC_PATH = ${builtins.toJSON "${matrixSpec}/matrix-spec.json"}
         COHORT_CELLS_PATH = ${builtins.toJSON "${cohortCells}/cells.json"}
         NATIVE_FILESYSTEM_ORACLE_SOURCE = ${builtins.toJSON guestOracleSource}
+        NATIVE_ACTIVATION_EVIDENCE_MODEL_SOURCE = ${builtins.toJSON (builtins.readFile ./_native_activation_evidence_model.py)}
         NATIVE_ACTIVATION_EVIDENCE_SOURCE = ${builtins.toJSON (builtins.readFile ./native-activation-evidence.py)}
         NATIVE_ACTIVATION_FLIGHT_SOURCE = ${builtins.toJSON (builtins.readFile ./native-activation-flight.py)}
         NATIVE_REFERENCE_FLIGHTS_COMMON_SOURCE = ${builtins.toJSON (builtins.readFile ./_native_reference_flights_common.py)}

@@ -33,6 +33,7 @@
 //! }
 //! ```
 
+use aos_registry_format::url_scheme::is_http_or_https_url;
 use serde::Deserialize;
 
 /// The `web/config.json` branding document.
@@ -167,7 +168,7 @@ pub struct PackageSnapshot {
 #[must_use]
 pub fn homepage_href(homepage: Option<&str>) -> Option<String> {
     homepage
-        .filter(|url| url.starts_with("http://") || url.starts_with("https://"))
+        .filter(|url| is_http_or_https_url(url))
         .map(str::to_string)
 }
 
@@ -184,6 +185,14 @@ mod tests {
         assert_eq!(
             homepage_href(Some("http://example.org")),
             Some("http://example.org".to_string())
+        );
+        assert_eq!(
+            homepage_href(Some("HTTPS://curl.se")),
+            Some("HTTPS://curl.se".to_string())
+        );
+        assert_eq!(
+            homepage_href(Some("HTTP://example.org")),
+            Some("HTTP://example.org".to_string())
         );
         // Dangerous and unknown schemes are rejected — rendered as text only.
         assert_eq!(homepage_href(Some("javascript:alert(1)")), None);

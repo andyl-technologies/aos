@@ -18,11 +18,14 @@ from native_handler import common  # noqa: E402
 if __name__ == "__main__":
     common.configure_from_argv(sys.argv)
 
+from native_handler.test_bus_and_sockets import BusAndSocketsTests  # noqa: E402, F401
 from native_handler.test_configuration import ConfigurationProviderTests  # noqa: E402, F401
-from native_handler.test_hardening import HardeningAndResourcesTests  # noqa: E402, F401
-from native_handler.test_lifecycle import ServiceLifecycleTests  # noqa: E402, F401
+from native_handler.test_hardening_resources import HardeningResourcesTests  # noqa: E402, F401
+from native_handler.test_hardening_sandbox import HardeningSandboxTests  # noqa: E402, F401
+from native_handler.test_lifecycle_dependencies import ServiceLifecycleDependenciesTests  # noqa: E402, F401
+from native_handler.test_lifecycle_states import ServiceLifecycleStatesTests  # noqa: E402, F401
 from native_handler.test_private_storage import PrivateStorageRetirementTests  # noqa: E402, F401
-from native_handler.test_projection_and_bus import ProjectionAndBusTests  # noqa: E402, F401
+from native_handler.test_projection import ImageProjectionTests  # noqa: E402, F401
 from native_handler.test_service_units import ServiceUnitRenderingTests  # noqa: E402, F401
 
 if __name__ == "__main__":

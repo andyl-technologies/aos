@@ -1,5 +1,8 @@
 //! First-party no-JS HTML page rendering for the registry web surface.
 
+use aos_registry_client::registry::parse::store_path_hash;
+use aos_registry_format::url_scheme::is_http_or_https_url;
+
 use super::snapshot::{MergedPackage, sorted_versions};
 use super::spa::SpaAssets;
 
@@ -85,7 +88,7 @@ pub(super) fn render_browse_html(
         // homepages become links; anything else (`javascript:`, `data:`, …)
         // renders as escaped text, since HTML-attribute escaping does not
         // neutralize a dangerous URL scheme.
-        let cell = if homepage.starts_with("http://") || homepage.starts_with("https://") {
+        let cell = if is_http_or_https_url(homepage) {
             format!("<a href=\"{href}\">{href}</a>", href = escape(homepage))
         } else {
             escape(homepage)
@@ -149,11 +152,6 @@ fn page(title: &str, body: &str, spa: Option<&SpaAssets>) -> String {
          <title>{title}</title>\n<style>{PAGE_STYLE}</style>\n{head_extra}</head>\n<body>\n{body}</body>\n</html>\n",
         title = escape(title),
     )
-}
-
-/// Extract the hash component from a store path for narinfo permalinks.
-fn store_path_hash(store_path: &str) -> &str {
-    aos_registry_client::registry::parse::store_path_hash(store_path)
 }
 
 /// HTML-escape dynamic text so package-controlled strings cannot inject

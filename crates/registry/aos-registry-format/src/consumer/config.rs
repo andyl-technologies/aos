@@ -6,6 +6,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 use crate::manifest::CacheEntry;
+use crate::url_scheme::has_url_scheme_prefix;
 
 use super::state::{RegistryState, TrackingMode, Transport};
 use super::validate::{
@@ -255,9 +256,9 @@ impl RegistryConfig {
     /// `http://`). Bare scheme-only URLs (e.g. `https://` with no host)
     /// are not rejected here.
     pub fn transport(&self) -> Transport {
-        if self.url.starts_with("git://")
-            || self.url.starts_with("git+https://")
-            || self.url.starts_with("git+ssh://")
+        if has_url_scheme_prefix(&self.url, "git://")
+            || has_url_scheme_prefix(&self.url, "git+https://")
+            || has_url_scheme_prefix(&self.url, "git+ssh://")
         {
             Transport::Git
         } else {
@@ -483,9 +484,12 @@ mod tests {
             "git://example.test/reg.git",
             "git+https://example.test/reg.git",
             "git+ssh://git@example.test/reg.git",
+            "GIT://example.test/reg.git",
+            "GIT+HTTPS://example.test/reg.git",
+            "Git+Ssh://git@example.test/reg.git",
         ] {
             cfg.url = git_url.to_string();
-            assert_eq!(cfg.transport(), Transport::Git);
+            assert_eq!(cfg.transport(), Transport::Git, "{git_url}");
         }
     }
 }

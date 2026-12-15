@@ -62,6 +62,17 @@
       member = "bin/apm";
     }
   ];
+  imageCommandChecks = lib.concatMapStringsSep "\n" (command: let
+    target = "${command.package}/${command.member}";
+    retained = "root-tree/usr/lib/aos/nix/store/${baseNameOf (builtins.toString command.package)}/${command.member}";
+  in "check_image_command ${lib.escapeShellArg command.name} ${lib.escapeShellArg target} ${lib.escapeShellArg retained}")
+  imageCommands;
+  earlyFileChecks = lib.concatStringsSep "\n" (lib.mapAttrsToList (path: entry: let
+    retained = "root-tree/usr/lib/aos/nix/store/${baseNameOf (builtins.toString imageContent)}/${path}";
+    sourcePath = system.config.environment.etc.${path}.source;
+    mode = "10" + (lib.optionalString (builtins.stringLength entry.mode == 3) "0") + entry.mode;
+  in "check_early_file ${lib.escapeShellArg retained} ${lib.escapeShellArg sourcePath} ${lib.escapeShellArg "/${path}"} ${lib.escapeShellArg mode}")
+  earlyFiles);
 in
   assert assembly != null;
   assert builtins.all (command:
@@ -88,83 +99,37 @@ in
       phases = [
         {
           name = "check";
-          script = ''
-            set -eu
-            # Verify positive retention as well as refusal of incidental
-            # catalog references: an allowlist alone cannot detect omissions.
-            ${pkgs.jq}/bin/jq -r --arg root ${lib.escapeShellArg (builtins.toString initrd)} '
-              .initrd[] | select(.path == $root) | .references[]
-            ' "$NIX_ATTRS_JSON_FILE" | sort -u > actual-references
-            sort -u ${initrd}/reference-roots > expected-references
-            ${pkgs.diffutils}/bin/cmp expected-references actual-references
-
-            archive_path=$(dirname "$(readlink -f ${initrd}/initrd.img)")
-            ${pkgs.jq}/bin/jq -e --arg archive "$archive_path" '
-              [.initrd[] | select(.path == $archive)] as $archives
-              | ($archives | length) == 1 and $archives[0].references == []
-            ' "$NIX_ATTRS_JSON_FILE" >/dev/null
-            ${pkgs.gawk}/bin/awk -v forbidden=${lib.escapeShellArg (builtins.toString pkgs.glibc.dev)} '
-              $0 == forbidden { exit 1 }
-            ' ${initrdClosure}/store-paths
-
-            ${pkgs.aos.testSupport}/bin/aos-release-fleet-fixture \
-              image-assembly-contract ${assembly} initrd-native-contract-check
-            mkdir initrd-tree root-tree
-            ${pkgs.zstd}/bin/zstd -dc < ${initrd}/initrd.img > initrd.cpio
-            # Resolve cpio's deferred hardlinks before extraction so directory
-            # permissions are restored after every child, even across directories.
-            ${pkgs.libarchive}/bin/bsdtar --format=pax -cf initrd.tar @initrd.cpio
-            ${pkgs.libarchive}/bin/bsdtar -xpf initrd.tar -C initrd-tree
-            ${pkgs.python3}/bin/python3 ${./_initrd-module-hardlinks.py} initrd-tree ${lib.escapeShellArg system.config.aos.kernel.selected.configuration.moduleTree}
-            ${pkgs.erofs-utils}/bin/fsck.erofs --extract=root-tree ${assembly}/inputs/root.img
-            # Commands from both bin and sbin belong to the selected immutable
-            # system profile. Verify the exported link and its retained bytes.
-            test "$(readlink root-tree/usr/sbin)" = bin
-            ${lib.concatMapStringsSep "\n" (command: let
-                target = "${command.package}/${command.member}";
-                retained = "root-tree/usr/lib/aos/nix/store/${baseNameOf (builtins.toString command.package)}/${command.member}";
-              in ''
-                test "$(readlink root-tree/usr/bin/${command.name})" = ${lib.escapeShellArg target}
-                test -f ${lib.escapeShellArg retained}
-                test ! -L ${lib.escapeShellArg retained}
-                test -x ${lib.escapeShellArg retained}
-                ${pkgs.diffutils}/bin/cmp ${lib.escapeShellArg target} ${lib.escapeShellArg retained}
-              '')
-              imageCommands}
-            # Boot restoration must bind to the selected lower effect, rather
-            # than infer ownership from whichever file is visible at reboot.
-            lower_effect=root-tree/usr/lib/aos/configuration-lower-effect
-            test -f "$lower_effect"
-            test ! -L "$lower_effect"
-            printf '%s\n' ${lib.escapeShellArg configurationLowerEffect} > expected-lower-effect
-            ${pkgs.diffutils}/bin/cmp expected-lower-effect "$lower_effect"
-
-            # Early services must find their canonical file prerequisites in
-            # the shipped content and metadata before native activation starts.
-            ${lib.concatStringsSep "\n" (lib.mapAttrsToList (path: entry: ''
-                ${pkgs.diffutils}/bin/cmp \
-                  ${lib.escapeShellArg "root-tree/usr/lib/aos/nix/store/${baseNameOf (builtins.toString imageContent)}/${path}"} \
-                  ${lib.escapeShellArg system.config.environment.etc.${path}.source}
-                ${pkgs.gawk}/bin/awk \
-                  -v path=${lib.escapeShellArg "/${path}"} \
-                  -v mode=${lib.escapeShellArg ("10" + (lib.optionalString (builtins.stringLength entry.mode == 3) "0") + entry.mode)} \
-                  '$1 == path { found = 1; if ($3 != mode || $5 != 0 || $6 != 0) exit 1 }
-                   END { if (!found) exit 1 }' ${imageMetadata}
-              '')
-              earlyFiles)}
-            ${pkgs.aos.testSupport}/bin/aos-release-fleet-fixture \
-              image-assembly-attachments ${assembly} initrd-native-contract-check \
-              initrd-tree root-tree
-            ${pkgs.python3}/bin/python3 ${./_initrd-native-contract.py} \
-              ${assembly} ${initrd}/initrd-stage-contract.json initrd-tree root-tree \
-              ${lib.escapeShellArg (builtins.toString pkgs.aos.packageRuntime)} \
-              ${system.config.system.build.bootMetadataBinding}/binding.json \
-              ${lib.escapeShellArg (builtins.toString pkgs.linux)} \
-              ${lib.escapeShellArg (builtins.toString pkgs.aos)} \
-              ${lib.escapeShellArg (builtins.toString pkgs.qemu)}
-            mkdir -p "$out"
-            printf 'PASS\n' > "$out/result"
-          '';
+          script =
+            builtins.replaceStrings
+            ["@IMAGE_COMMAND_CHECKS@" "@EARLY_FILE_CHECKS@"]
+            [imageCommandChecks earlyFileChecks]
+            (
+              ''
+                initrd=${lib.escapeShellArg (builtins.toString initrd)}
+                initrd_closure=${lib.escapeShellArg (builtins.toString initrdClosure)}
+                assembly=${lib.escapeShellArg (builtins.toString assembly)}
+                image_metadata=${lib.escapeShellArg (builtins.toString imageMetadata)}
+                jq_bin=${lib.escapeShellArg "${pkgs.jq}/bin/jq"}
+                cmp_bin=${lib.escapeShellArg "${pkgs.diffutils}/bin/cmp"}
+                awk_bin=${lib.escapeShellArg "${pkgs.gawk}/bin/awk"}
+                zstd_bin=${lib.escapeShellArg "${pkgs.zstd}/bin/zstd"}
+                bsdtar_bin=${lib.escapeShellArg "${pkgs.libarchive}/bin/bsdtar"}
+                fsck_erofs_bin=${lib.escapeShellArg "${pkgs.erofs-utils}/bin/fsck.erofs"}
+                python3_bin=${lib.escapeShellArg "${pkgs.python3}/bin/python3"}
+                fixture_bin=${lib.escapeShellArg "${pkgs.aos.testSupport}/bin/aos-release-fleet-fixture"}
+                glibc_dev=${lib.escapeShellArg (builtins.toString pkgs.glibc.dev)}
+                module_hardlinks_script=${lib.escapeShellArg "${./_initrd-module-hardlinks.py}"}
+                module_tree=${lib.escapeShellArg system.config.aos.kernel.selected.configuration.moduleTree}
+                native_contract_script=${lib.escapeShellArg "${./_initrd-native-contract.py}"}
+                configuration_lower_effect=${lib.escapeShellArg configurationLowerEffect}
+                package_runtime=${lib.escapeShellArg (builtins.toString pkgs.aos.packageRuntime)}
+                boot_metadata_binding=${lib.escapeShellArg "${system.config.system.build.bootMetadataBinding}/binding.json"}
+                linux_pkg=${lib.escapeShellArg (builtins.toString pkgs.linux)}
+                aos_pkg=${lib.escapeShellArg (builtins.toString pkgs.aos)}
+                qemu_pkg=${lib.escapeShellArg (builtins.toString pkgs.qemu)}
+              ''
+              + builtins.readFile ./_initrd-stage-contract-check.sh
+            );
         }
       ];
     }

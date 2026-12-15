@@ -362,6 +362,8 @@ in {
       BOOT_FAULT_HOOK = "${bootFaultHook}/bin/aos-image-acceptance-boot-fault"
       CANDIDATE_BOOT_CONTRACT = "${candidate.config.system.build.bootArtifactContract}"
       OBSERVER_HOST_MODULE = ${builtins.toJSON rolloutPolicy.qualificationSetupBody}
+      NATIVE_IMAGE_COMMON_SRC = ${builtins.toJSON (builtins.readFile ./_native_image_common.py)}
+      NATIVE_IMAGE_ACCEPTANCE_CHECKS_SRC = ${builtins.toJSON (builtins.readFile ./_native_image_acceptance_checks.py)}
       NATIVE_IMAGE_ACCEPTANCE_SRC = ${builtins.toJSON (builtins.readFile ./native-image-acceptance.py)}
       ENROLLMENT_CLOSURE_NAME = ${builtins.toJSON (baseNameOf enrollmentClosureInfo)}
       ENROLLMENT_FIXTURE_ROOTS = ${builtins.toJSON (map builtins.toString enrollmentFixtureRoots)}

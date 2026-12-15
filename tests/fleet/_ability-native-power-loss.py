@@ -5,6 +5,16 @@ import sys
 import types
 from pathlib import Path
 
+NATIVE_EVIDENCE_MODEL = types.ModuleType("_native_activation_evidence_model")
+sys.modules[NATIVE_EVIDENCE_MODEL.__name__] = NATIVE_EVIDENCE_MODEL
+exec(
+    compile(
+        NATIVE_ACTIVATION_EVIDENCE_MODEL_SRC,
+        "_native_activation_evidence_model.py",
+        "exec",
+    ),
+    NATIVE_EVIDENCE_MODEL.__dict__,
+)
 NATIVE_EVIDENCE = types.ModuleType("native_activation_evidence")
 sys.modules[NATIVE_EVIDENCE.__name__] = NATIVE_EVIDENCE
 exec(

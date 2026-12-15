@@ -5,12 +5,13 @@
 //! physical identity and retained-payload checks before any default is changed.
 
 use std::fs;
+use std::io;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
+use aos_boot_media::process::{DEFAULT_MAX_STDERR, DEFAULT_TIMEOUT, run_bounded_output};
 use aos_core::Sha256Digest;
-use aos_core::io::{BoundedReadError, read_bounded};
 
 const STATUS_BYTES: usize = 64;
 
@@ -29,41 +30,27 @@ fn parse_status(bytes: &[u8]) -> Result<BootStatus> {
 }
 
 pub(super) fn query_status(executable: &Path, boot_root: &str) -> Result<BootStatus> {
-    let mut child = Command::new(executable)
-        .env_clear()
-        .args(["--path", boot_root, "status"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .context("observing the running boot status")?;
-    let stdout = child
-        .stdout
-        .take()
-        .context("boot status has no output channel")?;
-    let bytes = match read_bounded(stdout, STATUS_BYTES) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            match error {
-                BoundedReadError::ExceedsLimit { .. } => {
-                    bail!("systemd boot status exceeds its output bound");
-                }
-                BoundedReadError::Io(io_err) => {
-                    return Err(io_err).context("reading the running boot status");
-                }
-            }
+    let mut command = Command::new(executable);
+    command.env_clear().args(["--path", boot_root, "status"]);
+    let output = match run_bounded_output(
+        &mut command,
+        DEFAULT_TIMEOUT,
+        STATUS_BYTES,
+        DEFAULT_MAX_STDERR,
+    ) {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            bail!("systemd boot status exceeds its output bound");
         }
+        Err(error) => return Err(error).context("observing the running boot status"),
     };
-    let status = child
-        .wait()
-        .context("waiting for the running boot status")?;
     ensure!(
-        status.success(),
-        "observing the running boot status failed with {status}"
+        output.status.success(),
+        "observing the running boot status failed with {}: {}",
+        output.status,
+        aos_boot_media::stderr_reason(&output)
     );
-    parse_status(&bytes)
+    parse_status(&output.stdout)
 }
 
 pub(super) fn mark(

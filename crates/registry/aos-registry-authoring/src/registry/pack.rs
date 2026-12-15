@@ -4,6 +4,8 @@ use crate::registry::thinpack;
 use anyhow::{Context, Result, bail};
 use aos_registry_client::registry::pack::{ZSTD_LEVEL, ZSTD_LONG};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncReadExt as _;
 use tokio::process::Command;
 /// Kind of a semver release for the guaranteed delta scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,23 +155,63 @@ fn push_if_published(
 /// Upper bound for a single `zstd` pack compression subprocess.
 const PACK_COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
 
-/// Run a command and fail with its stderr if it exits non-zero.
+/// Maximum stderr bytes retained from a pack compression subprocess for error diagnostics.
+const MAX_PACK_STDERR_BYTES: u64 = 64 * 1024;
+
+/// Run a command with bounded stderr capture and fail with its stderr if it exits non-zero.
 async fn run_status(mut cmd: Command, label: &str) -> Result<()> {
-    cmd.kill_on_drop(true);
-    let output = tokio::time::timeout(PACK_COMMAND_TIMEOUT, cmd.output())
-        .await
-        .with_context(|| {
-            format!(
-                "{label} timed out after {}s",
-                PACK_COMMAND_TIMEOUT.as_secs()
-            )
-        })?
-        .with_context(|| format!("running {label}"))?;
-    if !output.status.success() {
-        bail!(
-            "{label} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim(),
-        );
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let mut child = cmd.spawn().with_context(|| format!("running {label}"))?;
+    let mut stderr = child
+        .stderr
+        .take()
+        .with_context(|| format!("capturing stderr for {label}"))?;
+
+    let read_stderr = async {
+        let mut buf = Vec::new();
+        (&mut stderr)
+            .take(MAX_PACK_STDERR_BYTES + 1)
+            .read_to_end(&mut buf)
+            .await
+            .with_context(|| format!("reading stderr for {label}"))?;
+        let truncated = buf.len() > MAX_PACK_STDERR_BYTES as usize;
+        if truncated {
+            buf.truncate(MAX_PACK_STDERR_BYTES as usize);
+            // Drain any remaining stderr so the child cannot block on a full pipe before exiting.
+            let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
+        }
+        Ok::<_, anyhow::Error>((buf, truncated))
+    };
+
+    let wait_child = async {
+        child
+            .wait()
+            .await
+            .with_context(|| format!("waiting for {label}"))
+    };
+
+    let ((stderr_bytes, truncated), status) = tokio::time::timeout(PACK_COMMAND_TIMEOUT, async {
+        tokio::try_join!(read_stderr, wait_child)
+    })
+    .await
+    .with_context(|| {
+        format!(
+            "{label} timed out after {}s",
+            PACK_COMMAND_TIMEOUT.as_secs()
+        )
+    })??;
+
+    if !status.success() {
+        let message = String::from_utf8_lossy(&stderr_bytes);
+        let trimmed = message.trim();
+        if truncated {
+            bail!("{label} failed: {trimmed} (stderr truncated)");
+        }
+        bail!("{label} failed: {trimmed}");
     }
     Ok(())
 }

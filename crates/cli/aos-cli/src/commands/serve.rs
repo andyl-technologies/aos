@@ -15,7 +15,7 @@
 //! connections are shut down gracefully.
 
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +25,6 @@ use aos_build_server::{
     self, bootstrap, build, config, drain, routes, sign, store, tls, tokens, views,
 };
 use aos_cli_ui::output::Printer;
-use aos_core::io::read_bounded;
 use aos_nix::aos_nix_env;
 
 use crate::commands::input::read_bounded_file;
@@ -33,11 +32,14 @@ use crate::commands::input::read_bounded_file;
 /// Maximum accepted size for a configured JWT HMAC secret file (64 KiB).
 const MAX_JWT_SECRET_BYTES: u64 = 64 * 1024;
 
-/// Maximum captured stdout from `nix-store -q --outputs` (1 MiB).
+/// Maximum captured stdout from `nix-store` startup recovery queries (1 MiB).
 const MAX_NIX_STORE_STDOUT_BYTES: usize = 1024 * 1024;
 
-/// Maximum captured stderr from `nix-store -q --outputs` (64 KiB).
+/// Maximum captured stderr from `nix-store` startup recovery queries (64 KiB).
 const MAX_NIX_STORE_STDERR_BYTES: usize = 64 * 1024;
+
+/// Wall-clock timeout for each `nix-store` startup recovery query.
+const NIX_STORE_CHECK_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `aos serve` — start the HTTP binary cache server.
 ///
@@ -310,55 +312,38 @@ async fn serve_h2(
 /// Runs `nix-store -q --outputs <drv>` to get output paths, then
 /// `nix-store --check-validity` to see if they actually exist.
 fn check_store_outputs(drv: &str) -> bool {
-    let mut child = match Command::new("nix-store")
-        .envs(aos_nix_env())
-        .args(["-q", "--outputs", drv])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(_) => return false,
-    };
-
-    let (Some(stdout_pipe), Some(stderr_pipe)) = (child.stdout.take(), child.stderr.take()) else {
-        let _ = child.kill();
-        let _ = child.wait();
+    let mut query_cmd = Command::new("nix-store");
+    query_cmd.envs(aos_nix_env()).args(["-q", "--outputs", drv]);
+    let Ok(query_out) = aos_nix::store::run_nix_bounded(
+        query_cmd,
+        Some(NIX_STORE_CHECK_TIMEOUT),
+        MAX_NIX_STORE_STDOUT_BYTES,
+        MAX_NIX_STORE_STDERR_BYTES,
+        "querying derivation outputs",
+    ) else {
         return false;
     };
-
-    let (stdout_res, stderr_res) = std::thread::scope(|scope| {
-        let stdout_handle =
-            scope.spawn(move || read_bounded(stdout_pipe, MAX_NIX_STORE_STDOUT_BYTES));
-        let stderr_handle =
-            scope.spawn(move || read_bounded(stderr_pipe, MAX_NIX_STORE_STDERR_BYTES));
-        (stdout_handle.join(), stderr_handle.join())
-    });
-
-    let stdout_bytes = match (stdout_res, stderr_res) {
-        (Ok(Ok(bytes)), Ok(Ok(_))) => bytes,
-        _ => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return false;
-        }
-    };
-
-    if !child.wait().is_ok_and(|status| status.success()) {
+    if !query_out.status.success() {
         return false;
     }
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stdout = String::from_utf8_lossy(&query_out.stdout);
     let paths: Vec<&str> = stdout.lines().filter(|l| !l.is_empty()).collect();
     if paths.is_empty() {
         return false;
     }
 
-    let mut cmd = Command::new("nix-store");
-    cmd.envs(aos_nix_env());
-    cmd.arg("--check-validity");
-    for p in &paths {
-        cmd.arg(p);
-    }
-    cmd.status().map(|s| s.success()).unwrap_or(false)
+    let mut validity_cmd = Command::new("nix-store");
+    validity_cmd
+        .envs(aos_nix_env())
+        .arg("--check-validity")
+        .args(&paths);
+    aos_nix::store::run_nix_bounded(
+        validity_cmd,
+        Some(NIX_STORE_CHECK_TIMEOUT),
+        MAX_NIX_STORE_STDOUT_BYTES,
+        MAX_NIX_STORE_STDERR_BYTES,
+        "checking derivation output validity",
+    )
+    .is_ok_and(|out| out.status.success())
 }

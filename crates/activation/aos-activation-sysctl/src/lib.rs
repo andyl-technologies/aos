@@ -25,6 +25,7 @@ const MARKER_SCHEMA: &str = "aos.kernel.tunables-native-state/v1";
 const PROC_ROOT: &str = "/proc/sys";
 const STATE_ROOT: &str = "/run/aos/kernel-tunables";
 const MAX_MARKER_BYTES: usize = 256 * 1024;
+const MAX_TUNABLE_BYTES: usize = 64 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -137,17 +138,33 @@ impl KernelTunableProvider {
         serde_json::to_vec(&response).context("encoding native handler response")
     }
 
+    fn read_tunable(&self, key: &str, context_label: &str) -> Result<String> {
+        let path = self.tunable_path(key);
+        let file = fs::File::open(&path).with_context(|| format!("{context_label} {key}"))?;
+        let bytes = aos_core::io::read_bounded(file, MAX_TUNABLE_BYTES)
+            .with_context(|| format!("{context_label} {key}"))?;
+        let text = String::from_utf8(bytes).with_context(|| format!("{context_label} {key}"))?;
+        Ok(text.trim_end_matches(['\n', '\r']).to_string())
+    }
+
+    fn read_tunable_optional(&self, key: &str) -> Result<Option<String>> {
+        let path = self.tunable_path(key);
+        let file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error).with_context(|| format!("reading tunable {key}")),
+        };
+        let bytes = aos_core::io::read_bounded(file, MAX_TUNABLE_BYTES)
+            .with_context(|| format!("reading tunable {key}"))?;
+        let text = String::from_utf8(bytes).with_context(|| format!("reading tunable {key}"))?;
+        Ok(Some(text.trim_end_matches(['\n', '\r']).to_string()))
+    }
+
     fn observed_values(&self, desired: &TunableRequest) -> Result<BTreeMap<String, String>> {
         desired
             .values
             .keys()
-            .map(|key| {
-                let value = fs::read_to_string(self.tunable_path(key))
-                    .with_context(|| format!("reading tunable {key}"))?
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string();
-                Ok((key.clone(), value))
-            })
+            .map(|key| Ok((key.clone(), self.read_tunable(key, "reading tunable")?)))
             .collect()
     }
 
@@ -157,12 +174,11 @@ impl KernelTunableProvider {
     ) -> Result<Option<BTreeMap<String, String>>> {
         let mut values = BTreeMap::new();
         for key in desired.values.keys() {
-            match fs::read_to_string(self.tunable_path(key)) {
-                Ok(raw) => {
-                    values.insert(key.clone(), raw.trim_end_matches(['\n', '\r']).to_string());
+            match self.read_tunable_optional(key)? {
+                Some(value) => {
+                    values.insert(key.clone(), value);
                 }
-                Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-                Err(error) => return Err(error).with_context(|| format!("reading tunable {key}")),
+                None => return Ok(None),
             }
         }
         Ok(Some(values))
@@ -224,10 +240,7 @@ impl KernelTunableProvider {
 
         for key in desired.values.keys() {
             if !marker.baseline.contains_key(key) {
-                let baseline = fs::read_to_string(self.tunable_path(key))
-                    .with_context(|| format!("reading baseline for {key}"))?
-                    .trim_end_matches(['\n', '\r'])
-                    .to_string();
+                let baseline = self.read_tunable(key, "reading baseline for")?;
                 marker.baseline.insert(key.clone(), baseline);
             }
         }

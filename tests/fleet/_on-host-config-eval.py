@@ -1,8 +1,8 @@
 # Fleet test script extracted from tests/fleet/on-host-config-eval.nix.
-# Embedded via builtins.readFile after tool and store path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and tool and store path exports.
 
-import base64
 import json
+import shlex
 
 PROFILE = "/var/lib/profiles/system"
 
@@ -13,8 +13,8 @@ def current(machine):
     ))["generation"]
     assert isinstance(value, int) and value > 0, value
     directory = f"{PROFILE}/gen-{value}"
-    marker = json.loads(machine.succeed(f"cat {directory}/native-deployment.json"))
-    descriptor = json.loads(machine.succeed(f"cat {directory}/evaluation.json"))
+    marker = guest_read_json(machine, f"{directory}/native-deployment.json")
+    descriptor = guest_read_json(machine, f"{directory}/evaluation.json")
     assert marker["profile_generation"] == value, marker
     assert descriptor["schema"] == "aos.package.evaluation-input", descriptor
     assert descriptor["scope"] == ["profile", "system"], descriptor
@@ -48,8 +48,8 @@ def assert_live(value):
 
 
 def write_source(machine, directory, source):
-    encoded = base64.b64encode(source.encode()).decode()
-    machine.succeed(f"mkdir -p {directory}; printf '%s' {encoded} | base64 -d > {directory}/host.nix")
+    machine.succeed(f"mkdir -p {shlex.quote(directory)}")
+    guest_write_file(machine, f"{directory}/host.nix", source)
 
 
 # An empty operator worktree still evaluates the retained authored baseline.

@@ -37,9 +37,11 @@ those partitions are rollout rings within a channel, not additional channels.
 
 Release versions are SemVer without a `v` prefix, with the first three numeric
 fields used as a calendar train (`ReleaseClass::from_version` in
-`crates/release/aos-release-format/src/plan.rs`). The prerelease form selects
-the release class, and the class limits which channel kinds it may reach
-(`class_allows_channel_kind` in `plan/destinations.rs`):
+`crates/release/aos-release-format/src/plan.rs`, with destination and request
+submodules under `crates/release/aos-release-format/src/plan/` (`destinations.rs`,
+`request.rs`)). The prerelease form selects the release class, and the class
+limits which channel kinds it may reach (`class_allows_channel_kind` in
+`crates/release/aos-release-format/src/plan/destinations.rs`):
 
 | Version | Class | Allowed channel kinds |
 |---|---|---|
@@ -68,7 +70,7 @@ Hub surface uses its RPC publication protocol and its own receipt key.
 Supported surface pairs are Hub staging with Hub production, Hub staging with
 static production, and static staging with static production. Static staging
 with Hub production is rejected because a Hub cannot verify static staging
-receipts (`plan/destinations.rs`).
+receipts (`crates/release/aos-release-format/src/plan/destinations.rs`).
 
 A **destination** is one `<surface>/<channel>` target, such as
 `staging/candidate` or `production/stable-2026.3`. The plan freezes every
@@ -87,7 +89,9 @@ digest:
 
 A destination is one `(surface, registry tier, channel kind)` cell of the
 publication table (`qualification/modules/destinations.nix`), and it selects a
-named **profile** (`qualification/modules/profiles.nix`): the bundle of
+named **profile** (`qualification/modules/profiles.nix`, validated against the
+Rust qualification contract under
+`crates/release/aos-release-format/src/qualification/`): the bundle of
 requirements, claims, soak, review, matrix completeness, fitness, rollout
 rings, and override policy a release must satisfy before reaching it.
 

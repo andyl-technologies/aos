@@ -533,13 +533,13 @@ pub(super) async fn extract_optional_root_file(
             .await
             .context("joining registry root file write task")??;
         }
-        None => {
-            if dest.exists() {
-                tokio::fs::remove_file(&dest)
-                    .await
-                    .with_context(|| format!("removing stale {}", dest.display()))?;
+        None => match tokio::fs::remove_file(&dest).await {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(err).with_context(|| format!("removing stale {}", dest.display()));
             }
-        }
+        },
     }
     Ok(())
 }
@@ -552,10 +552,14 @@ pub(super) async fn count_toml_files(dir: &Path) -> usize {
 
     let mut count = 0;
     while let Ok(Some(letter_entry)) = entries.next_entry().await {
-        let letter_path = letter_entry.path();
-        if !letter_path.is_dir() {
+        if !letter_entry
+            .file_type()
+            .await
+            .is_ok_and(|file_type| file_type.is_dir())
+        {
             continue;
         }
+        let letter_path = letter_entry.path();
         let Ok(mut sub) = tokio::fs::read_dir(&letter_path).await else {
             continue;
         };

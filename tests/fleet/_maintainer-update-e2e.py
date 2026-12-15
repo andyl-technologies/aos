@@ -1,5 +1,5 @@
 # Fleet test script extracted from tests/fleet/maintainer-update-e2e.nix.
-# Embedded via builtins.readFile after fixture and tool path exports.
+# Embedded via builtins.readFile after _guest_fs_common.py and fixture and tool path exports.
 
 import json
 import shlex
@@ -274,10 +274,11 @@ assert all(
     for gate in final_gates[0]["results"]
 ), final_inspection
 
-materialization = json.loads(maintainer.succeed(
-    "find " + shlex.quote(STATE)
-    + " -path '*/attempts/0/materialization.json' -exec cat {} +"
-))
+materialization_paths = maintainer.succeed(
+    "find " + shlex.quote(STATE) + " -path '*/attempts/0/materialization.json'"
+).splitlines()
+assert len(materialization_paths) == 1, materialization_paths
+materialization = guest_read_json(maintainer, materialization_paths[0])
 assert materialization["sources"][0]["finalUrl"] == \
     "https://aos.andyl.org/_assets/style.css", materialization
 assert materialization["confinement"]["nixSandboxVerified"], materialization

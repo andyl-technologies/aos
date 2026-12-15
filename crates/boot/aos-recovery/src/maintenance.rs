@@ -7,16 +7,18 @@
 
 use std::error::Error;
 use std::fmt;
-use std::fs::{self, File};
+use std::fs;
 use std::io;
-use std::process::{Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 
+use aos_boot_media::process::{
+    DEFAULT_MAX_STDERR, DEFAULT_MAX_STDOUT, run_bounded_output, run_bounded_with_stdin,
+};
 use aos_boot_media::stderr_reason;
 
 const VAR_MAPPER: &str = "/dev/mapper/var";
 const VAR_MOUNT: &str = "/var";
-const METADATA: &str = "/run/aos-recovery/var-luks.json";
-const MAX_LUKS_METADATA_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_LUKS_METADATA_BYTES: usize = 16 * 1024 * 1024;
 
 use crate::device::discover_host_layout;
 use crate::{HELPER_TIMEOUT, run_bounded_helper};
@@ -267,16 +269,45 @@ impl MaintenanceSession {
     }
 }
 
+/// Kills and reaps an owned child process if dropped before [`Self::wait`].
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn take_stdout(&mut self) -> Option<ChildStdout> {
+        self.0.as_mut().and_then(|child| child.stdout.take())
+    }
+
+    fn wait(mut self) -> io::Result<ExitStatus> {
+        match self.0.take() {
+            Some(mut child) => child.wait(),
+            None => Err(io::Error::other("child process was already waited")),
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
 fn open_with_recovery_key(var_device: &std::path::Path) -> Result<(), MaintenanceError> {
-    fs::create_dir_all("/run/aos-recovery")?;
     let keyslot = recovery_keyslot(var_device)?;
-    let mut ask = Command::new("/bin/systemd-ask-password")
-        .args(["--timeout=0", "AOS /var recovery key:"])
-        .stdout(Stdio::piped())
-        .spawn()?;
+    let mut ask = ChildGuard::new(
+        Command::new("/bin/systemd-ask-password")
+            .args(["--timeout=0", "AOS /var recovery key:"])
+            .stdout(Stdio::piped())
+            .spawn()?,
+    );
     let password = ask
-        .stdout
-        .take()
+        .take_stdout()
         .ok_or_else(|| MaintenanceError::RecoveryToken("password pipe was not created".into()))?;
     let crypt_status = Command::new("/bin/cryptsetup")
         .args(["open", "--type", "luks", "--key-slot", &keyslot])
@@ -284,8 +315,13 @@ fn open_with_recovery_key(var_device: &std::path::Path) -> Result<(), Maintenanc
         .arg("var")
         .stdin(Stdio::from(password))
         .status()?;
-    let ask_status = ask.wait()?;
-    if !ask_status.success() || !crypt_status.success() {
+    let authenticated = if crypt_status.success() {
+        ask.wait()?.success()
+    } else {
+        drop(ask);
+        false
+    };
+    if !authenticated {
         if std::path::Path::new(VAR_MAPPER).exists() {
             let mut close_command = Command::new("/bin/cryptsetup");
             close_command.args(["close", "var"]);
@@ -303,27 +339,44 @@ fn open_with_recovery_key(var_device: &std::path::Path) -> Result<(), Maintenanc
 }
 
 fn recovery_keyslot(var_device: &std::path::Path) -> Result<String, MaintenanceError> {
-    let metadata = File::create(METADATA)?;
-    let status = Command::new("/bin/cryptsetup")
+    let mut dump_command = Command::new("/bin/cryptsetup");
+    dump_command
         .args(["luksDump", "--dump-json-metadata"])
-        .arg(var_device)
-        .stdout(Stdio::from(metadata))
-        .status()?;
-    if !status.success() {
+        .arg(var_device);
+    let dump = match run_bounded_output(
+        &mut dump_command,
+        HELPER_TIMEOUT,
+        MAX_LUKS_METADATA_BYTES,
+        DEFAULT_MAX_STDERR,
+    ) {
+        Ok(output) => output,
+        Err(error) if error.kind() == io::ErrorKind::FileTooLarge => {
+            return Err(MaintenanceError::RecoveryToken(format!(
+                "LUKS2 metadata exceeds the {MAX_LUKS_METADATA_BYTES}-byte bound"
+            )));
+        }
+        Err(error) => return Err(MaintenanceError::Io(error)),
+    };
+    if !dump.status.success() {
         return Err(MaintenanceError::RecoveryToken(
             "cryptsetup could not read LUKS2 metadata".into(),
         ));
     }
-    let size = fs::metadata(METADATA)?.len();
-    if size == 0 || size > MAX_LUKS_METADATA_BYTES {
-        return Err(MaintenanceError::RecoveryToken(format!(
-            "LUKS2 metadata exceeds the {MAX_LUKS_METADATA_BYTES}-byte bound"
-        )));
+    if dump.stdout.is_empty() {
+        return Err(MaintenanceError::RecoveryToken(
+            "cryptsetup returned empty LUKS2 metadata".into(),
+        ));
     }
 
     let mut jq_command = Command::new("/bin/jq");
-    jq_command.args(["-er", RECOVERY_SLOT_FILTER, METADATA]);
-    let output = run_bounded_helper(&mut jq_command, HELPER_TIMEOUT)?;
+    jq_command.args(["-er", RECOVERY_SLOT_FILTER]);
+    let output = run_bounded_with_stdin(
+        &mut jq_command,
+        dump.stdout.as_slice(),
+        HELPER_TIMEOUT,
+        DEFAULT_MAX_STDOUT,
+        DEFAULT_MAX_STDERR,
+    )?;
     if !output.status.success() {
         return Err(MaintenanceError::RecoveryToken(stderr_reason(&output)));
     }

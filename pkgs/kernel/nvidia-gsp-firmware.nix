@@ -6,9 +6,10 @@
   bash,
   zstd,
 }: let
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
   version = "610.43.02";
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinPublic;
     pname = "nvidia-gsp-firmware";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -41,24 +42,18 @@ in
     runtimeDeps = [];
     propagatedDeps = [];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          tail -n +1022 "$src" | zstd -d | tar -x -f - -- \
-            firmware/gsp_ga10x.bin \
-            firmware/gsp_tu10x.bin
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          mkdir -p "$out/lib/firmware/nvidia/${version}"
-          cp firmware/gsp_ga10x.bin firmware/gsp_tu10x.bin \
-            "$out/lib/firmware/nvidia/${version}/"
-        '';
-      }
-    ];
+    sourceRoot = ".";
+    unpackCmd = ''
+      tail -n +1022 "$src" | zstd -d | tar -x -f - -- \
+        firmware/gsp_ga10x.bin \
+        firmware/gsp_tu10x.bin
+    '';
+
+    installPhase = ''
+      mkdir -p "$out/lib/firmware/nvidia/${version}"
+      cp firmware/gsp_ga10x.bin firmware/gsp_tu10x.bin \
+        "$out/lib/firmware/nvidia/${version}/"
+    '';
 
     meta = {
       description = "NVIDIA GSP firmware matched to open kernel modules ${version}";

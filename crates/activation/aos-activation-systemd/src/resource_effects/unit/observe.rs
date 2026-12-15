@@ -118,8 +118,12 @@ pub(super) async fn observe(
     Ok(Observation::Current(resource_outputs(desired, &active)))
 }
 
+const MAX_PROC_SWAPS_BYTES: usize = 256 * 1024;
+
 fn verify_swap_kernel_state(source: &str, desired_enabled: bool) -> Result<()> {
-    let swaps = fs::read_to_string("/proc/swaps")?;
+    let swaps_file = fs::File::open("/proc/swaps")?;
+    let swaps_bytes = aos_core::io::read_bounded(swaps_file, MAX_PROC_SWAPS_BYTES)?;
+    let swaps = String::from_utf8(swaps_bytes)?;
     let expected = fs::metadata(source)?;
     let matches = swaps
         .lines()

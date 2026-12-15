@@ -1,5 +1,7 @@
 //! Unit tests for the HTTP(S) cache backend and Hub Connect-JSON helpers.
 
+use aos_transfer::TransferRequest;
+
 use super::*;
 use crate::backend::AuthOptions;
 use aos_transfer::TransferEngineConfig;

@@ -130,7 +130,9 @@ impl UpstreamObservationV1 {
         ] {
             validate_text(label, value)?;
         }
-        if !self.request_url.starts_with("https://") || self.request_url.contains('@') {
+        if !aos_core::net::has_scheme_ascii_case(&self.request_url, "https")
+            || self.request_url.contains('@')
+        {
             bail!("upstream observation request URL is unsafe");
         }
         if self.candidates.len() > MAX_CANDIDATES {

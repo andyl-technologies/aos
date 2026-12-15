@@ -13,7 +13,6 @@
 //! [AWS conditional writes](https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html)
 //! and [R2 S3 compatibility](https://developers.cloudflare.com/r2/api/s3/api/).
 
-use std::io::Write as _;
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -24,12 +23,13 @@ use aos_transfer::protocol::conditional::ETAG;
 use aos_transfer::{TransferEngine, TransferOutput, TransferRequest, TransferResult};
 
 use super::conditional::{
-    ConditionalResponse, read_small_object, send_conditional_put, validate_relative_path,
+    ConditionalResponse, classify_head_batch_missing, read_small_object, send_conditional_put,
+    validate_relative_path,
 };
 use super::{
     CacheBackend, ConditionalOutcome, Expectation, IMMUTABLE_CACHE_CONTROL, MUTABLE_CACHE_CONTROL,
     ObjectVersion, StaticFileIdentity, StreamingSha256Sink, TransferOptions,
-    add_static_metadata_headers,
+    add_static_metadata_headers, spool_named_blocking,
 };
 
 /// S3 cache backend.
@@ -122,29 +122,6 @@ fn identity_from_head(head: &TransferResult) -> Option<StaticFileIdentity> {
     }
 
     None
-}
-
-/// Evaluates batch S3 `HEAD` results, propagating transport/auth/5xx errors
-/// instead of silently misclassifying them as missing store paths.
-fn classify_head_batch_missing(
-    store_hashes: &[&str],
-    urls: &[String],
-    results: Vec<Result<TransferResult>>,
-) -> Result<Vec<String>> {
-    let mut missing = Vec::new();
-    for (i, result) in results.into_iter().enumerate() {
-        let head = result.with_context(|| format!("S3 HeadObject {}", urls[i]))?;
-        if head.status == 404 {
-            missing.push(store_hashes[i].to_string());
-        } else if head.status >= 400 {
-            anyhow::bail!(
-                "S3 HeadObject {} returned unexpected HTTP {}",
-                urls[i],
-                head.status
-            );
-        }
-    }
-    Ok(missing)
 }
 
 #[async_trait]
@@ -319,9 +296,7 @@ impl CacheBackend for S3Backend {
         // A rewindable file source lets the shared S3 transport select its
         // bounded multipart path for large NARs and retry safely without
         // cloning the complete payload for each attempt.
-        let mut spool = tempfile::NamedTempFile::new().context("creating S3 upload spool")?;
-        spool.write_all(data).context("writing S3 upload spool")?;
-        spool.flush().context("flushing S3 upload spool")?;
+        let spool = spool_named_blocking(data.to_vec(), "S3 upload spool").await?;
         let mut req = TransferRequest::put_file(&url, spool.path().to_path_buf());
         // NAR archives are content-addressed by the hash embedded in their
         // filename, so the bytes behind a URL never change: cache immutably.
@@ -347,7 +322,7 @@ impl CacheBackend for S3Backend {
             .collect();
         let url_refs: Vec<&str> = urls.iter().map(String::as_str).collect();
         let results = self.engine.head_batch(&url_refs).await;
-        classify_head_batch_missing(store_hashes, &urls, results)
+        classify_head_batch_missing("S3 HeadObject", store_hashes, &urls, results)
     }
 
     async fn ensure_cache_info(&self, store_dir: &str) -> Result<()> {
@@ -408,7 +383,11 @@ mod tests {
 
     use super::*;
 
-    fn head_result(status: u16, content_length: Option<u64>, headers: Vec<(&str, &str)>) -> TransferResult {
+    fn head_result(
+        status: u16,
+        content_length: Option<u64>,
+        headers: Vec<(&str, &str)>,
+    ) -> TransferResult {
         TransferResult {
             status,
             headers: headers
@@ -461,6 +440,7 @@ mod tests {
         ];
 
         let ok = classify_head_batch_missing(
+            "S3 HeadObject",
             &hashes,
             &urls,
             vec![
@@ -472,6 +452,7 @@ mod tests {
         assert_eq!(ok, vec!["bbb".to_string()]);
 
         let err = classify_head_batch_missing(
+            "S3 HeadObject",
             &hashes,
             &urls,
             vec![

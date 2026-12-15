@@ -23,7 +23,7 @@ pub async fn list(
     registry_filter: Option<&str>,
     printer: &Printer,
 ) -> Result<()> {
-    let registries = load_registries(config)?;
+    let registries = crate::install::load_registries(config)?;
     warn_unsynced_scope(config, printer);
 
     // Load profile metadata for install/upgrade/held checks.
@@ -425,17 +425,12 @@ pub async fn orphans(config: &ApmConfig, printer: &Printer) -> Result<()> {
 
 // Helpers
 
-/// Load all enabled registries from the config.
-pub(super) fn load_registries(config: &ApmConfig) -> Result<RegistrySet> {
-    crate::install::load_registries(config)
-}
-
 /// Names of enabled registries that have never been synced in the current
 /// scope's cache.
 ///
 /// A registry is unsynced here when its package cache directory
 /// (`<cache>/<name>/packages`) is absent — exactly the state that makes
-/// [`load_registries`] return it with zero packages and no error. This is the
+/// [`crate::install::load_registries`] return it with zero packages and no error. This is the
 /// silent-empty case behind "I ran `apm update --system` but `apm list` shows
 /// nothing": the sync populated one scope's cache and the query read the
 /// other's.

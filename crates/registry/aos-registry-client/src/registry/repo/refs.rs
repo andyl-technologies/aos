@@ -154,25 +154,35 @@ pub fn is_ancestor_blocking(repo_dir: &Path, ancestor: &str, descendant: &str) -
 ///
 /// Returns an error if tags cannot be listed.
 pub async fn semver_tag_object_map(repo_dir: &Path) -> Result<BTreeMap<String, semver::Version>> {
-    blocking(repo_dir, |dir| {
-        let repo = open(dir)?;
-        let names = repo.tag_names(None).context("listing tags")?;
-        let mut map = BTreeMap::new();
-        for name in names.iter() {
-            let Ok(Some(name)) = name else {
-                continue;
-            };
-            let Ok(version) = semver::Version::parse(name) else {
-                continue;
-            };
-            let Ok(object) = repo.revparse_single(&format!("{name}^{{tag}}")) else {
-                continue;
-            };
-            map.insert(object.id().to_string(), version);
-        }
-        Ok(map)
-    })
-    .await
+    blocking(repo_dir, semver_tag_object_map_blocking).await
+}
+
+/// Synchronous form of [`semver_tag_object_map`] for sync callers.
+///
+/// Lightweight tags (which have no tag object) are skipped.
+///
+/// # Errors
+///
+/// Returns an error if the repository cannot be opened or tags cannot be listed.
+pub fn semver_tag_object_map_blocking(
+    repo_dir: &Path,
+) -> Result<BTreeMap<String, semver::Version>> {
+    let repo = open(repo_dir)?;
+    let names = repo.tag_names(None).context("listing tags")?;
+    let mut map = BTreeMap::new();
+    for name in names.iter() {
+        let Ok(Some(name)) = name else {
+            continue;
+        };
+        let Ok(version) = semver::Version::parse(name) else {
+            continue;
+        };
+        let Ok(object) = repo.revparse_single(&format!("{name}^{{tag}}")) else {
+            continue;
+        };
+        map.insert(object.id().to_string(), version);
+    }
+    Ok(map)
 }
 
 /// Extract the SSHSIG signature and signed payload of a commit.

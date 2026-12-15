@@ -9,6 +9,7 @@ use aos_registry_client::cli_presentation::{self, RegistryCliMode};
 use aos_registry_client::config;
 use aos_registry_client::consumer_ops::RegistryAddRequest;
 use aos_registry_format::consumer::validate_registry_name;
+use aos_registry_format::url_scheme::{is_http_or_https_url, strip_url_scheme_prefix};
 
 use crate::registry_ops;
 
@@ -122,7 +123,7 @@ fn materialize_authoring_clone(
         fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
     }
 
-    let normalized = url.strip_prefix("git+").unwrap_or(url);
+    let normalized = strip_url_scheme_prefix(url, "git+").unwrap_or(url);
     clone_authoring_registry(&clone_dir, normalized, branch, tag, commit)
         .with_context(|| format!("cloning registry '{name}' from {url}"))?;
 
@@ -140,7 +141,7 @@ fn clone_authoring_registry(
     tag: Option<&str>,
     commit: Option<&str>,
 ) -> Result<()> {
-    if url.starts_with("http://") || url.starts_with("https://") {
+    if is_http_or_https_url(url) {
         // libgit2 cannot read the static dumb-HTTP object tree; init locally
         // and fetch through the pure-Rust reader.
         let repo = init_sha256_authoring_repository(clone_dir)?;

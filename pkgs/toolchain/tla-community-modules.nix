@@ -82,8 +82,9 @@
   };
 
   payloadGuard = ./_tla-plus/payload-guard.py;
+  mkArchivePackage = import ../build-support/_archive-package.nix {inherit lib mkDerivation;};
 in
-  mkDerivation {
+  mkArchivePackage {
     platformSupport = lib.packagePlatform.presets.linuxAndDarwinToolchain;
     pname = "tla-community-modules";
     smokeTest = lib.qualification.pythonScriptProbe {
@@ -117,123 +118,115 @@ in
     buildDeps = [buildJdk buildPackages.python3];
     runtimeDeps = [jdk bash tla-plus];
 
-    phases = [
-      {
-        name = "unpack";
-        script = ''
-          cp -R ${communitySource}/modules community-modules
+    sourceRoot = ".";
+    unpackCmd = ''
+      cp -R ${communitySource}/modules community-modules
 
-          # Extract only the module sources that are compiled; the archives
-          # also carry build wrappers and test fixtures.
-          tar xf ${commonsLang.src} ${commonsLang.dir}/src/main/java \
-            ${commonsLang.dir}/LICENSE.txt ${commonsLang.dir}/NOTICE.txt
-          tar xf ${commonsMath.src} ${commonsMath.dir}/src/main/java \
-            ${commonsMath.dir}/src/main/resources \
-            ${commonsMath.dir}/LICENSE.txt ${commonsMath.dir}/NOTICE.txt
-          tar xf ${jheaps.src} ${jheaps.dir}/src/main/java ${jheaps.dir}/LICENSE
-          tar xf ${jgrapht.src} ${jgrapht.dir}/jgrapht-core/src/main/java \
-            ${jgrapht.dir}/license-EPL.txt ${jgrapht.dir}/license-LGPL.txt
-          tar xf ${jungrapht.src} ${jungrapht.dir}/jungrapht-layout/src/main/java \
-            ${jungrapht.dir}/LICENSE
-          tar xf ${slf4j.src} ${slf4j.dir}/slf4j-api/src/main/java \
-            ${slf4j.dir}/slf4j-nop/src/main/java ${slf4j.dir}/LICENSE.txt
+      # Extract only the module sources that are compiled; the archives
+      # also carry build wrappers and test fixtures.
+      tar xf ${commonsLang.src} ${commonsLang.dir}/src/main/java \
+        ${commonsLang.dir}/LICENSE.txt ${commonsLang.dir}/NOTICE.txt
+      tar xf ${commonsMath.src} ${commonsMath.dir}/src/main/java \
+        ${commonsMath.dir}/src/main/resources \
+        ${commonsMath.dir}/LICENSE.txt ${commonsMath.dir}/NOTICE.txt
+      tar xf ${jheaps.src} ${jheaps.dir}/src/main/java ${jheaps.dir}/LICENSE
+      tar xf ${jgrapht.src} ${jgrapht.dir}/jgrapht-core/src/main/java \
+        ${jgrapht.dir}/license-EPL.txt ${jgrapht.dir}/license-LGPL.txt
+      tar xf ${jungrapht.src} ${jungrapht.dir}/jungrapht-layout/src/main/java \
+        ${jungrapht.dir}/LICENSE
+      tar xf ${slf4j.src} ${slf4j.dir}/slf4j-api/src/main/java \
+        ${slf4j.dir}/slf4j-nop/src/main/java ${slf4j.dir}/LICENSE.txt
 
-          python3 ${payloadGuard} CommunityModules community-modules \
-            ${commonsLang.dir} ${commonsMath.dir} ${jheaps.dir} ${jgrapht.dir} \
-            ${jungrapht.dir} ${slf4j.dir}
-        '';
+      python3 ${payloadGuard} CommunityModules community-modules \
+        ${commonsLang.dir} ${commonsMath.dir} ${jheaps.dir} ${jgrapht.dir} \
+        ${jungrapht.dir} ${slf4j.dir}
+    '';
+
+    buildPhase = ''
+      export JAVA_HOME="${buildJdk}"
+      export PATH="${buildJdk}/bin:$PATH"
+
+      # Compile every Java file below the given source roots into one
+      # class directory. Module descriptors are skipped because the
+      # libraries are bundled onto a single classpath. jgrapht's
+      # SørensenIndexLinkPrediction is skipped: its non-ASCII file name
+      # breaks JAR tooling, and upstream omits it from its bundled JAR
+      # for that reason (jgrapht issue 1112).
+      compile_java() {
+        output=$1
+        classpath=$2
+        shift 2
+        mkdir -p "$output"
+        find "$@" -name '*.java' ! -name module-info.java \
+          ! -name '*rensenIndexLinkPrediction.java' -print > "$output.sources"
+        javac --release 11 -encoding UTF-8 -nowarn -cp "$classpath" \
+          -d "$output" @"$output.sources"
       }
-      {
-        name = "build";
-        script = ''
-          export JAVA_HOME="${buildJdk}"
-          export PATH="${buildJdk}/bin:$PATH"
 
-          # Compile every Java file below the given source roots into one
-          # class directory. Module descriptors are skipped because the
-          # libraries are bundled onto a single classpath. jgrapht's
-          # SørensenIndexLinkPrediction is skipped: its non-ASCII file name
-          # breaks JAR tooling, and upstream omits it from its bundled JAR
-          # for that reason (jgrapht issue 1112).
-          compile_java() {
-            output=$1
-            classpath=$2
-            shift 2
-            mkdir -p "$output"
-            find "$@" -name '*.java' ! -name module-info.java \
-              ! -name '*rensenIndexLinkPrediction.java' -print > "$output.sources"
-            javac --release 11 -encoding UTF-8 -nowarn -cp "$classpath" \
-              -d "$output" @"$output.sources"
-          }
+      compile_java commons-lang-classes "" ${commonsLang.dir}/src/main/java
+      compile_java commons-math-classes "" ${commonsMath.dir}/src/main/java
+      compile_java jheaps-classes "" ${jheaps.dir}/src/main/java
+      compile_java jgrapht-classes jheaps-classes ${jgrapht.dir}/jgrapht-core/src/main/java
 
-          compile_java commons-lang-classes "" ${commonsLang.dir}/src/main/java
-          compile_java commons-math-classes "" ${commonsMath.dir}/src/main/java
-          compile_java jheaps-classes "" ${jheaps.dir}/src/main/java
-          compile_java jgrapht-classes jheaps-classes ${jgrapht.dir}/jgrapht-core/src/main/java
+      # slf4j-api compiles against placeholder org.slf4j.impl binders that
+      # its release build deletes; slf4j-nop provides the real ones.
+      compile_java slf4j-api-classes "" ${slf4j.dir}/slf4j-api/src/main/java
+      rm -r slf4j-api-classes/org/slf4j/impl
+      compile_java slf4j-nop-classes slf4j-api-classes ${slf4j.dir}/slf4j-nop/src/main/java
 
-          # slf4j-api compiles against placeholder org.slf4j.impl binders that
-          # its release build deletes; slf4j-nop provides the real ones.
-          compile_java slf4j-api-classes "" ${slf4j.dir}/slf4j-api/src/main/java
-          rm -r slf4j-api-classes/org/slf4j/impl
-          compile_java slf4j-nop-classes slf4j-api-classes ${slf4j.dir}/slf4j-nop/src/main/java
+      compile_java jungrapht-classes jgrapht-classes:jheaps-classes:slf4j-api-classes \
+        ${jungrapht.dir}/jungrapht-layout/src/main/java
 
-          compile_java jungrapht-classes jgrapht-classes:jheaps-classes:slf4j-api-classes \
-            ${jungrapht.dir}/jungrapht-layout/src/main/java
+      bundled="commons-lang-classes commons-math-classes jheaps-classes"
+      bundled="$bundled jgrapht-classes jungrapht-classes slf4j-api-classes slf4j-nop-classes"
+      classpath=$(printf '%s\n' ${tla-plus}/lib/tla2tools.jar $bundled | paste -sd: -)
+      compile_java community-classes "$classpath" community-modules
 
-          bundled="commons-lang-classes commons-math-classes jheaps-classes"
-          bundled="$bundled jgrapht-classes jungrapht-classes slf4j-api-classes slf4j-nop-classes"
-          classpath=$(printf '%s\n' ${tla-plus}/lib/tla2tools.jar $bundled | paste -sd: -)
-          compile_java community-classes "$classpath" community-modules
+      # Bundle the dependencies so the JAR alone enables every override.
+      # TLC resolves the module definitions from the classpath root.
+      for classes in $bundled; do
+        cp -R "$classes"/. community-classes/
+      done
+      cp -R ${commonsMath.dir}/src/main/resources/. community-classes/
+      cp community-modules/*.tla community-classes/
+      cp ${communitySource}/LICENSE ${communitySource}/README.md community-classes/
+    '';
 
-          # Bundle the dependencies so the JAR alone enables every override.
-          # TLC resolves the module definitions from the classpath root.
-          for classes in $bundled; do
-            cp -R "$classes"/. community-classes/
-          done
-          cp -R ${commonsMath.dir}/src/main/resources/. community-classes/
-          cp community-modules/*.tla community-classes/
-          cp ${communitySource}/LICENSE ${communitySource}/README.md community-classes/
-        '';
-      }
-      {
-        name = "install";
-        script = ''
-          licenses="$out/share/licenses/tla-community-modules"
-          mkdir -p "$out/bin" "$out/lib" "$licenses"
+    installPhase = ''
+      licenses="$out/share/licenses/tla-community-modules"
+      mkdir -p "$out/bin" "$out/lib" "$licenses"
 
-          jar --create --file "$out/lib/CommunityModules.jar" --no-manifest \
-            --date=1980-01-01T00:00:02Z -C community-classes .
+      jar --create --file "$out/lib/CommunityModules.jar" --no-manifest \
+        --date=1980-01-01T00:00:02Z -C community-classes .
 
-          cp ${communitySource}/LICENSE "$licenses/CommunityModules-LICENSE"
-          cp ${commonsLang.dir}/LICENSE.txt "$licenses/commons-lang-LICENSE.txt"
-          cp ${commonsLang.dir}/NOTICE.txt "$licenses/commons-lang-NOTICE.txt"
-          cp ${commonsMath.dir}/LICENSE.txt "$licenses/commons-math-LICENSE.txt"
-          cp ${commonsMath.dir}/NOTICE.txt "$licenses/commons-math-NOTICE.txt"
-          cp ${jheaps.dir}/LICENSE "$licenses/jheaps-LICENSE"
-          cp ${jgrapht.dir}/license-EPL.txt "$licenses/jgrapht-license-EPL.txt"
-          cp ${jgrapht.dir}/license-LGPL.txt "$licenses/jgrapht-license-LGPL.txt"
-          cp ${jungrapht.dir}/LICENSE "$licenses/jungrapht-LICENSE"
-          cp ${slf4j.dir}/LICENSE.txt "$licenses/slf4j-LICENSE.txt"
+      cp ${communitySource}/LICENSE "$licenses/CommunityModules-LICENSE"
+      cp ${commonsLang.dir}/LICENSE.txt "$licenses/commons-lang-LICENSE.txt"
+      cp ${commonsLang.dir}/NOTICE.txt "$licenses/commons-lang-NOTICE.txt"
+      cp ${commonsMath.dir}/LICENSE.txt "$licenses/commons-math-LICENSE.txt"
+      cp ${commonsMath.dir}/NOTICE.txt "$licenses/commons-math-NOTICE.txt"
+      cp ${jheaps.dir}/LICENSE "$licenses/jheaps-LICENSE"
+      cp ${jgrapht.dir}/license-EPL.txt "$licenses/jgrapht-license-EPL.txt"
+      cp ${jgrapht.dir}/license-LGPL.txt "$licenses/jgrapht-license-LGPL.txt"
+      cp ${jungrapht.dir}/LICENSE "$licenses/jungrapht-LICENSE"
+      cp ${slf4j.dir}/LICENSE.txt "$licenses/slf4j-LICENSE.txt"
 
-          # TLC loads tlc2.overrides.TLCOverrides and module files from its
-          # classpath, so the launchers only need to append this JAR.
-          classpath="${tla-plus}/lib/tla2tools.jar:$out/lib/CommunityModules.jar"
-          for entry in 'tlc tlc2.TLC' 'sany tla2sany.SANY'; do
-            set -- $entry
-            if test "$1" = tlc; then
-              java_flags=-XX:+UseParallelGC
-            else
-              java_flags=
-            fi
-            cat > "$out/bin/$1" <<WRAPPER
-          #!${bash}/bin/bash
-          exec ${jdk}/bin/java $java_flags -cp $classpath $2 "\$@"
-          WRAPPER
-            chmod +x "$out/bin/$1"
-          done
-        '';
-      }
-    ];
+      # TLC loads tlc2.overrides.TLCOverrides and module files from its
+      # classpath, so the launchers only need to append this JAR.
+      classpath="${tla-plus}/lib/tla2tools.jar:$out/lib/CommunityModules.jar"
+      for entry in 'tlc tlc2.TLC' 'sany tla2sany.SANY'; do
+        set -- $entry
+        if test "$1" = tlc; then
+          java_flags=-XX:+UseParallelGC
+        else
+          java_flags=
+        fi
+        cat > "$out/bin/$1" <<WRAPPER
+      #!${bash}/bin/bash
+      exec ${jdk}/bin/java $java_flags -cp $classpath $2 "\$@"
+      WRAPPER
+        chmod +x "$out/bin/$1"
+      done
+    '';
 
     checks = {
       self,
