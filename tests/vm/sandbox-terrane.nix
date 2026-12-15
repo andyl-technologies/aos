@@ -84,8 +84,8 @@ in
               f"/bin/sh -c {shlex.quote(cmd)}"
           )
 
-      def run_as(user, cmd):
-          return vm.succeed(_as_cmd(user, cmd))
+      def run_as(user, cmd, timeout=30):
+          return vm.succeed(_as_cmd(user, cmd), timeout=timeout)
 
       def fail_as(user, cmd):
           return vm.fail(_as_cmd(user, cmd))
@@ -122,7 +122,7 @@ in
           mount -t ext4 -o prjquota /dev/vdc /var/cache/terrane
           mkdir -p /var/cache/terrane/cache
 
-          terrane init --store file:///var/lib/terrane/store --json
+          test -f /var/lib/terrane/store/objects/f_STORE.obj || terrane init --store file:///var/lib/terrane/store --json
 
           systemctl reset-failed terrane-cache-setup.service terrane-seal.service terrane-cached.service || true
           systemctl start terrane-cache-setup.service
@@ -159,7 +159,7 @@ in
 
       # 3. Create & start `producer`, populate /work/out with data, setuid tool, symlink.
       run_as("alice", f"aos-sandbox create producer --base {shlex.quote(SANDBOX_BASE)}")
-      run_as("alice", "aos-sandbox start producer")
+      run_as("alice", "aos-sandbox start producer", timeout=90)
       run_as("alice", textwrap.dedent("""
           aos-sandbox exec producer -- /bin/sh -c '
               set -eu
@@ -182,14 +182,14 @@ in
       assert pub1["domain"] == "public", pub1
       assert pub1["commit"].startswith("blake3:"), pub1
 
-      # Verify byte-for-byte FsStore interoperability with `terrane status` AND ref log written!
+      # Verify byte-for-byte FsStore interoperability with `terrane status` AND L0 WAL segment written!
       tstat1 = json.loads(vm.succeed(
           "terrane status --store file:///var/lib/terrane/store --ref heads/artifacts --json"
       ))
       assert tstat1["domain"] == "public", tstat1
-      assert tstat1["record"]["seq"] == 1, tstat1
-      assert tstat1["record"]["target"] == pub1["commit"], (tstat1, pub1)
-      vm.succeed("test -f /var/lib/terrane/store/objects/d_public/d_logs/d_heads/d_artifacts/f_00000000000000000001.log")
+      assert tstat1["target"] == pub1["commit"], (tstat1, pub1)
+      assert tstat1["heads"] == [pub1["commit"]], (tstat1, pub1)
+      vm.succeed("test -f /var/lib/terrane/store/objects/d_public/d_wal/d_aos-sandbox/f_00000000000000000001.wal.obj")
 
       # Publish into canonical private domain `private/alice`.
       pub_priv = json.loads(run_as(
@@ -201,7 +201,7 @@ in
 
       # 5. Create & start `consumer`, attach live using typed `terrane:<ref>` syntax!
       run_as("alice", f"aos-sandbox create consumer --base {shlex.quote(SANDBOX_BASE)}")
-      run_as("alice", "aos-sandbox start consumer")
+      run_as("alice", "aos-sandbox start consumer", timeout=90)
 
       run_as("alice", "aos-sandbox attach --follow consumer art terrane:heads/artifacts")
       run_as("alice", "aos-sandbox attach --noexec consumer art_nx terrane:heads/artifacts")
@@ -255,7 +255,7 @@ in
           "alice",
           f"aos-sandbox create seeded --base {shlex.quote(SANDBOX_BASE)} --seed terrane:heads/artifacts",
       )
-      run_as("alice", "aos-sandbox start seeded")
+      run_as("alice", "aos-sandbox start seeded", timeout=90)
       assert run_as("alice", "aos-sandbox exec seeded -- cat /work/data.txt").strip() == "v2"
       assert run_as("alice", "aos-sandbox exec seeded -- /work/tool.sh").strip() == "tool-ran-v2"
       # Verify guest systemd PID 1 + in-sandbox nix-daemon.socket (zero host proxy unit)!

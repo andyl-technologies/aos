@@ -1,0 +1,7 @@
+{
+  "command": {
+    "op": "recall",
+    "target": "artifact-compromised",
+    "global": true
+  }
+}

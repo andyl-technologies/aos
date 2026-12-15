@@ -1,0 +1,12 @@
+{"reapiWithoutRecallSelectsTier2Hotcache": true,
+ "reapiWithoutRecallSelectsTier2Full": true,
+ "reapiScrubbedTier1BlocksTier2Hotcache": true,
+ "reapiScrubbedTier1BlocksTier2Full": true,
+ "nixWithoutRecallSelectsTier2Hotcache": true,
+ "nixWithoutRecallSelectsTier2Full": true,
+ "nixScrubbedTier1BlocksTier2Hotcache": true,
+ "nixScrubbedTier1BlocksTier2Full": true,
+ "nixPinnedWithoutRecallSucceeds": true,
+ "nixPinnedEdgeBlockedByTier1Recall": true,
+ "nixLivePinBlocksEvenWithUnrelatedRecall": true,
+ "nixEmptyRootsBadSnapUnauthorized": true}

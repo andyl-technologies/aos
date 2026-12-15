@@ -1,0 +1,39 @@
+{
+  "limit": 100,
+  "grace": 5,
+  "now": 10,
+  "verify": "fast",
+  "staging": [],
+  "pending": [],
+  "expectedVerity": {
+    "good": "verity-good",
+    "renamed": "verity-renamed",
+    "missing-digest": "verity-missing"
+  },
+  "sealed": [
+    {
+      "id": "good",
+      "content": "good",
+      "verity": true,
+      "mode": "440",
+      "verityDigest": "verity-good"
+    },
+    {
+      "id": "renamed",
+      "content": "other-legit-content",
+      "verity": true,
+      "mode": "440",
+      "verityDigest": "verity-other"
+    },
+    {
+      "id": "missing-digest",
+      "content": "missing",
+      "verity": true,
+      "mode": "440",
+      "verityDigest": null
+    }
+  ],
+  "entries": [],
+  "quarantined": [],
+  "leases": []
+}

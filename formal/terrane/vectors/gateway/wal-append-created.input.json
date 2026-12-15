@@ -1,0 +1,65 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "store": [],
+  "now": 100,
+  "request": {
+    "method": "POST",
+    "url": "/v1/public/wal/writer-1",
+    "ifNoneMatch": "*",
+    "token": {
+      "subject": "svc",
+      "expiry": 1000,
+      "holder": "client-key",
+      "claims": [
+        {
+          "key": "writer_id",
+          "value": "writer-1"
+        }
+      ],
+      "grants": [
+        {
+          "domain": "public",
+          "pattern": "wal/writer-1",
+          "verbs": [
+            "commit"
+          ]
+        },
+        {
+          "domain": "public",
+          "pattern": "catalog/nix",
+          "verbs": [
+            "commit"
+          ]
+        }
+      ],
+      "signature": {
+        "key": "issuer-1"
+      },
+      "blocks": []
+    },
+    "proof": {
+      "timestamp": 100,
+      "nonce": "w1",
+      "signature": {
+        "key": "client-key"
+      }
+    },
+    "body": {
+      "walSegment": {
+        "domain": "public",
+        "writer": "writer-1",
+        "seq": 1,
+        "ns": "nix",
+        "key": "pkg-a",
+        "contentId": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+        "metadata": "nar-a",
+        "attestedAt": 100,
+        "signerKey": "client-key"
+      }
+    }
+  }
+}

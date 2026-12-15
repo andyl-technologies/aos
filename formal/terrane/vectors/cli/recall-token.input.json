@@ -1,0 +1,17 @@
+{
+  "args": [
+    "recall",
+    "token",
+    "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+    "--token",
+    "/etc/terrane/admin.token",
+    "--root-token",
+    "/etc/terrane/root.token",
+    "--expires",
+    "2000",
+    "--reason",
+    "compromised",
+    "--store",
+    "https://store.example/"
+  ]
+}

@@ -1,0 +1,32 @@
+{
+  "status": 201,
+  "remembered": [
+    {
+      "timestamp": 1000,
+      "nonce": "wpp-1"
+    }
+  ],
+  "outcome": "created",
+  "effects": [
+    {
+      "writer": "writer-1",
+      "requests": [
+        {
+          "value": "54524e5041434b00000234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df79000500000068656c6c6f00277f67fb3962d94d29d637b90529f899dd36e1ab45a7ae8a9fba268e5684f03a0005000000776f726c6400b8c424f844a636a1baddbc5fbc1fe533739c7399de74eae490e9f6d50a120dc00000000000",
+          "createWal": "public/wal/writer-1/packs/64/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5-0102030405060708090a0b0c0d0e0f10.pack"
+        },
+        {
+          "value": "54524e504b49445864b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5000234e862ccc9d0e05e80d57535bfb0a9bf36a8fd3d62b6b038d21038b1e0df7900080000000500000000277f67fb3962d94d29d637b90529f899dd36e1ab45a7ae8a9fba268e5684f03a00330000000500000000b8c424f844a636a1baddbc5fbc1fe533739c7399de74eae490e9f6d50a120dc0005e00000000000000",
+          "createWal": "public/wal/writer-1/packs/64/64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5-0102030405060708090a0b0c0d0e0f10.idx"
+        }
+      ],
+      "putWalPack": "blake3:64b5c8592cfedb79f97e43370022580ccc38723038b31fd9f933498d38c055d5",
+      "domain": "public"
+    }
+  ],
+  "detail": null,
+  "bytes": "81500102030405060708090a0b0c0d0e0f10",
+  "body": {
+    "nonce": "0102030405060708090a0b0c0d0e0f10"
+  }
+}

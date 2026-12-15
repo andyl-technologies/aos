@@ -1,0 +1,11 @@
+{"problem": "narSize",
+ "lines":
+ [["StorePath", "/nix/store/1b9p07z77phvv2hf6gm9f28syp39f1ag-libfoo-2.3"],
+  ["URL", "nar/15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5.nar"],
+  ["Compression", "none"],
+  ["FileHash", "sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5"],
+  ["FileSize", "472"],
+  ["NarHash", "sha256:15fzlwr9xdwy5mvsymxj6n2ijh9h0l5hsrw7y7951bhdh3aib1l5"],
+  ["NarSize", "18446744073709551616"],
+  ["References", ""],
+  ["Sig", "cache.example.org-1:c2ln"]]}

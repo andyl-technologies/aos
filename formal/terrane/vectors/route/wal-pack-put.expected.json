@@ -1,0 +1,17 @@
+{
+  "route": {
+    "writer": "writer-1",
+    "route": "walPackPut",
+    "pack": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+    "domain": "public"
+  },
+  "required": {
+    "verb": "commit",
+    "ref": "wal/writer-1",
+    "domain": "public"
+  },
+  "rendered": {
+    "url": "/v1/public/wal/writer-1/packs/blake3:1111111111111111111111111111111111111111111111111111111111111111",
+    "method": "PUT"
+  }
+}

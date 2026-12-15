@@ -95,11 +95,14 @@ def entry (hash : Hash) (c : Bytes) : Digest × Nat :=
 def Manifest.of (hash : Hash) (chunks : List Bytes) : Manifest :=
   ⟨chunks.flatten.length, chunks.map (entry hash)⟩
 
-/-- The part of well-formedness that the manifest alone decides: the lengths
-sum to the size, and the size is above `min` (a smaller file is inline, never
-a manifest). A ranged read checks this much. -/
+/-- The part of well-formedness that the manifest alone decides (zero-fetch):
+the chunk lengths sum to `m.size`, `p.min < m.size`, every chunk has positive
+length `0 < len ≤ p.max`, and every non-final chunk has `p.min < len`. A ranged
+read and `manifestOrChunkSize` check this much before fetching any chunk body. -/
 def Manifest.shaped (p : Profile) (m : Manifest) : Bool :=
-  (m.chunks.map (·.2)).sum == m.size && decide (p.min < m.size)
+  (m.chunks.map (·.2)).sum == m.size && decide (p.min < m.size) &&
+    m.chunks.all (fun e => decide (0 < e.2) && decide (e.2 ≤ p.max)) &&
+    m.chunks.dropLast.all (fun e => decide (p.min < e.2))
 
 /-- Whether `m` is the well-formed manifest of `chunks`: it has the right
 shape, lists exactly these chunks' ids and lengths, and the chunks are cut
@@ -132,25 +135,70 @@ theorem sum_entry_lengths (hash : Hash) (chunks : List Bytes) :
   | nil => rfl
   | cons c rest ih => simp [entry, ← ih]
 
-/-- A manifest is well-formed for some chunks exactly when the chunks are the
-canonical chunking of a file larger than `min` and the manifest is the one
-built from them. -/
-theorem wellFormed_iff (p : Profile) (hash : Hash) (m : Manifest) (chunks : List Bytes) :
+private theorem dropLast_map {α β : Type} (f : α → β) :
+    ∀ (xs : List α), (xs.map f).dropLast = xs.dropLast.map f
+  | [] => rfl
+  | [_] => rfl
+  | a :: b :: rest => by simp [List.dropLast]
+
+/-- A well-formed manifest for `chunks` is the canonical manifest built from
+`chunks`, with `p.min < chunks.flatten.length` and `chunk p chunks.flatten = chunks`. -/
+theorem wellFormed_mp {p : Profile} {hash : Hash} {m : Manifest} {chunks : List Bytes}
+    (h : m.wellFormed p hash chunks = true) :
+    m = Manifest.of hash chunks ∧ p.min < chunks.flatten.length ∧
+      chunk p chunks.flatten = chunks := by
+  simp only [Manifest.wellFormed, Manifest.shaped, Bool.and_eq_true, beq_iff_eq,
+    decide_eq_true_eq, validChunking_iff] at h
+  obtain ⟨⟨⟨⟨⟨sum, large⟩, _⟩, _⟩, listed⟩, canonical⟩ := h
+  have size : m.size = chunks.flatten.length := by
+    rw [← sum, listed, sum_entry_lengths]
+  refine ⟨?_, size ▸ large, canonical⟩
+  cases m
+  simp_all [Manifest.of]
+
+/-- Under a well-formed chunker profile `p.WellFormed`, a manifest is
+well-formed for `chunks` exactly when `chunks` is the canonical chunking of a
+file larger than `min` and the manifest is the one built from them. -/
+theorem wellFormed_iff {p : Profile} (wf : p.WellFormed) (hash : Hash) (m : Manifest)
+    (chunks : List Bytes) :
     m.wellFormed p hash chunks = true ↔
       m = Manifest.of hash chunks ∧ p.min < chunks.flatten.length ∧
         chunk p chunks.flatten = chunks := by
-  simp only [Manifest.wellFormed, Manifest.shaped, Bool.and_eq_true, beq_iff_eq,
-    decide_eq_true_eq, validChunking_iff]
-  constructor
-  · intro ⟨⟨⟨sum, large⟩, listed⟩, canonical⟩
-    have size : m.size = chunks.flatten.length := by
-      rw [← sum, listed, sum_entry_lengths]
-    refine ⟨?_, size ▸ large, canonical⟩
-    cases m
-    simp_all [Manifest.of]
-  · intro ⟨built, large, canonical⟩
-    subst built
-    exact ⟨⟨⟨sum_entry_lengths hash chunks, large⟩, rfl⟩, canonical⟩
+  refine ⟨wellFormed_mp, ?_⟩
+  intro ⟨built, large, canonical⟩
+  subst built
+  have hNeNil : chunks.flatten ≠ [] := by
+    intro hNil
+    simp [hNil] at large
+  have hAllBounds : ∀ c ∈ chunks, 0 < c.length ∧ c.length ≤ p.max := by
+    intro c hc
+    have hIn : c ∈ chunk p chunks.flatten := by rwa [canonical]
+    have hPos : c ≠ [] := chunk_nonempty p chunks.flatten hNeNil c hIn
+    exact ⟨List.length_pos_iff.mpr hPos, chunk_length_le_max wf chunks.flatten c hIn⟩
+  have hInterior : ∀ c ∈ chunks.dropLast, p.min < c.length := by
+    cases hRev : chunks.reverse with
+    | nil =>
+      intro c hc
+      have hNil : chunks = [] := List.reverse_eq_nil_iff.mp hRev
+      simp [hNil] at hc
+    | cons last revFront =>
+      have hSplit : chunks = revFront.reverse ++ [last] := by
+        have h := congrArg List.reverse hRev
+        simpa using h
+      have hDrop : chunks.dropLast = revFront.reverse := by
+        rw [hSplit, List.dropLast_append_of_ne_nil (by simp)]
+        simp
+      rw [hDrop]
+      intro c hc
+      have hInt := chunk_interior_length wf (canonical.trans hSplit) c hc
+      omega
+  simp only [Manifest.wellFormed, Manifest.shaped, Manifest.of, Bool.and_eq_true, beq_iff_eq,
+    List.all_eq_true, List.mem_map, validChunking_iff, dropLast_map, decide_eq_true_eq]
+  refine ⟨⟨⟨⟨⟨sum_entry_lengths hash chunks, decide_eq_true large⟩, ?_⟩, ?_⟩, trivial⟩, canonical⟩
+  · rintro _ ⟨c, hc, rfl⟩
+    exact hAllBounds c hc
+  · rintro _ ⟨c, hc, rfl⟩
+    exact hInterior c hc
 
 /-! ## Storing -/
 
@@ -291,7 +339,8 @@ theorem fetchChunks_of {hash : Hash} {fetch : Fetch} : ∀ {chunks : List Bytes}
 /-- Reading what was stored returns the bytes, from any source that holds the
 objects `store` wrote, when the file's manifest, if it has one, fits the
 encoding. -/
-theorem read_store (p : Profile) (hash : Hash) {codec : Codec} {fits : Manifest → Prop}
+theorem read_store (p : Profile) (wf : p.WellFormed) (hash : Hash) {codec : Codec}
+    {fits : Manifest → Prop}
     (lawful : codec.Lawful fits) (bytes : Bytes) {fetch : Fetch}
     (holds : ∀ o ∈ (store p hash codec bytes).2, fetch o.id = some o.body)
     (ok : p.min < bytes.length → fits (Manifest.of hash (chunk p bytes)) := by intros; trivial) :
@@ -309,7 +358,7 @@ theorem read_store (p : Profile) (hash : Hash) {codec : Codec} {fits : Manifest 
     have chunksHeld : ∀ c ∈ chunk p bytes, fetch (hash .chunk c) = some c := fun c member =>
       holds _ (List.mem_cons_of_mem _ (List.mem_map_of_mem member))
     have wellFormed : (Manifest.of hash (chunk p bytes)).wellFormed p hash (chunk p bytes) = true :=
-      (wellFormed_iff p hash _ _).mpr
+      (wellFormed_iff wf hash _ _).mpr
         ⟨rfl, by rw [chunk_flatten]; omega, by rw [chunk_flatten]⟩
     have fetched : fetchChunks hash fetch (Manifest.of hash (chunk p bytes)).chunks =
         some (chunk p bytes) := fetchChunks_of chunksHeld
@@ -346,7 +395,7 @@ theorem read_chunked {p : Profile} {hash : Hash} {codec : Codec} {fetch : Fetch}
   split at checked
   · next wellFormed =>
     cases checked
-    obtain ⟨built, large, canonical⟩ := (wellFormed_iff p hash m chunks).mp wellFormed
+    obtain ⟨built, large, canonical⟩ := wellFormed_mp wellFormed
     exact ⟨body, (fetchVerified_some verified).2, by rw [canonical, ← built]; exact decoded, large⟩
   · cases checked
 

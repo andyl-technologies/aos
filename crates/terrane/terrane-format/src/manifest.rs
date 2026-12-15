@@ -10,16 +10,38 @@
 //! length   = uint          the chunk's length in bytes
 //! ```
 
-use terrane_cbor::{CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_cbor::{CborError, CborValue, Decoder, Encoder};
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::chunker::ChunkerProfile;
 use terrane_core::content::{
-    CborManifestCodec, ContentError, Manifest, ProductionHash, StoredContent, read as content_read,
+    ContentError, Manifest, ManifestCodec, ProductionHash, StoredContent, read as content_read,
     read_range as content_read_range, store as content_store,
 };
 use terrane_core::ident::object_id;
 
 use crate::error::FormatError;
+
+/// Maximum number of chunks a single manifest may list (`381,300`), matching
+/// `Terrane.Format.Manifest.maxChunks` so every representable manifest fits
+/// inside the 16 MiB decompressed object cap.
+pub const MAX_CHUNKS: usize = 381_300;
+
+/// Maximum file size guaranteed to chunk into at most [`MAX_CHUNKS`] chunks
+/// under the production chunker profile (`381,300 * 262,144` bytes), matching
+/// `Terrane.Format.Manifest.maxFileSize`.
+pub const MAX_FILE_SIZE: u64 = (MAX_CHUNKS as u64) * 262_144;
+
+struct FormatManifestCodec;
+
+impl ManifestCodec<Digest> for FormatManifestCodec {
+    fn encode(&self, manifest: &Manifest<Digest>) -> Result<Vec<u8>, ContentError> {
+        encode_manifest(manifest).map_err(|_| ContentError::InvalidManifestEncoding)
+    }
+
+    fn decode(&self, bytes: &[u8]) -> Result<Manifest<Digest>, ContentError> {
+        decode_manifest(bytes).map_err(|_| ContentError::InvalidManifestEncoding)
+    }
+}
 
 /// Converts a [`Manifest`] into its canonical [`CborValue`] representation.
 #[must_use]
@@ -61,6 +83,9 @@ pub fn manifest_from_cbor(value: &CborValue) -> Result<Manifest, FormatError> {
     let raw_chunks = items[1]
         .as_array()
         .ok_or(FormatError::InvalidLayout { kind: "manifest" })?;
+    if raw_chunks.len() > MAX_CHUNKS {
+        return Err(FormatError::InvalidLayout { kind: "manifest" });
+    }
 
     let mut chunks = Vec::with_capacity(raw_chunks.len());
     for raw_chunk in raw_chunks {
@@ -88,9 +113,29 @@ pub fn manifest_from_cbor(value: &CborValue) -> Result<Manifest, FormatError> {
 ///
 /// # Errors
 ///
-/// Returns [`FormatError::Cbor`] if the underlying CBOR encoder fails.
+/// Returns [`FormatError::InvalidLayout`] if `manifest.chunks.len() > MAX_CHUNKS`,
+/// or [`FormatError::Cbor`] if the underlying CBOR encoder fails.
 pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, FormatError> {
-    Ok(cbor_encode(&manifest_to_cbor(manifest))?)
+    if manifest.chunks.len() > MAX_CHUNKS {
+        return Err(FormatError::InvalidLayout { kind: "manifest" });
+    }
+    let mut enc = Encoder::with_capacity(16 + manifest.chunks.len().saturating_mul(40));
+    enc.write_array_header(2);
+    enc.write_uint(manifest.size);
+    enc.write_array_header(manifest.chunks.len() as u64);
+    for (id, length) in &manifest.chunks {
+        enc.write_array_header(2);
+        enc.write_bytes(id.as_bytes());
+        enc.write_uint(*length);
+    }
+    Ok(enc.into_bytes())
+}
+
+fn map_manifest_cbor_err(err: CborError) -> FormatError {
+    match err {
+        CborError::UnexpectedMajorType { .. } => FormatError::InvalidLayout { kind: "manifest" },
+        other => FormatError::Cbor(other),
+    }
 }
 
 /// Decodes canonical CBOR bytes into a [`Manifest`] (`Terrane.Format.Manifest.decode`).
@@ -101,8 +146,32 @@ pub fn encode_manifest(manifest: &Manifest) -> Result<Vec<u8>, FormatError> {
 /// [`FormatError::InvalidLayout`] if the decoded value does not match the
 /// manifest schema.
 pub fn decode_manifest(bytes: &[u8]) -> Result<Manifest, FormatError> {
-    let value = cbor_decode(bytes)?;
-    manifest_from_cbor(&value)
+    let mut dec = Decoder::new(bytes);
+    let top_len = dec.read_array_len().map_err(map_manifest_cbor_err)?;
+    if top_len != 2 {
+        return Err(FormatError::InvalidLayout { kind: "manifest" });
+    }
+    let size = dec.read_uint().map_err(map_manifest_cbor_err)?;
+    let chunk_count = dec.read_array_len().map_err(map_manifest_cbor_err)?;
+    if chunk_count > MAX_CHUNKS {
+        return Err(FormatError::InvalidLayout { kind: "manifest" });
+    }
+
+    let mut chunks = Vec::with_capacity(chunk_count);
+    for _ in 0..chunk_count {
+        let pair_len = dec.read_array_len().map_err(map_manifest_cbor_err)?;
+        if pair_len != 2 {
+            return Err(FormatError::InvalidLayout { kind: "manifest" });
+        }
+        let id_bytes = dec.read_bytes_borrowed().map_err(map_manifest_cbor_err)?;
+        let id = Digest::try_from(id_bytes)
+            .map_err(|_| FormatError::InvalidLayout { kind: "manifest" })?;
+        let length = dec.read_uint().map_err(map_manifest_cbor_err)?;
+        chunks.push((id, length));
+    }
+
+    dec.finish().map_err(map_manifest_cbor_err)?;
+    Ok(Manifest { size, chunks })
 }
 
 /// Computes the domain-separated object identifier for `manifest`.
@@ -121,8 +190,8 @@ pub fn manifest_id(manifest: &Manifest) -> Result<Digest, FormatError> {
 ///
 /// Returns [`ContentError`] if the manifest cannot be constructed or encoded.
 pub fn store_file(bytes: &[u8]) -> Result<StoredContent, ContentError> {
-    let profile = ChunkerProfile::production();
-    content_store(&profile, &ProductionHash, &CborManifestCodec, bytes)
+    let profile = ChunkerProfile::production_ref();
+    content_store(profile, &ProductionHash, &FormatManifestCodec, bytes)
 }
 
 /// Reads and verifies file bytes from `fetch` using production parameters
@@ -136,11 +205,11 @@ pub fn read_file<F>(fetch: F, content_ref: &ContentRef) -> Result<Vec<u8>, Conte
 where
     F: FnMut(&Digest) -> Option<Vec<u8>>,
 {
-    let profile = ChunkerProfile::production();
+    let profile = ChunkerProfile::production_ref();
     content_read(
-        &profile,
+        profile,
         &ProductionHash,
-        &CborManifestCodec,
+        &FormatManifestCodec,
         fetch,
         content_ref,
     )
@@ -162,11 +231,11 @@ pub fn read_file_range<F>(
 where
     F: FnMut(&Digest) -> Option<Vec<u8>>,
 {
-    let profile = ChunkerProfile::production();
+    let profile = ChunkerProfile::production_ref();
     content_read_range(
-        &profile,
+        profile,
         &ProductionHash,
-        &CborManifestCodec,
+        &FormatManifestCodec,
         fetch,
         content_ref,
         offset,

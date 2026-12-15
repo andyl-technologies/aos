@@ -1,0 +1,25 @@
+{
+  "bucket": [
+    {
+      "hex": "8350a1b2c3d4e5f60718293a4b5c6d7e8f900150000102030405060708090a0b0c0d0e0f",
+      "key": "STORE"
+    },
+    {
+      "hex": "a10105",
+      "key": "public/manifests/00000000000000000002-00000000000000000005.manifest"
+    }
+  ],
+  "permits": false,
+  "requests": [
+    {
+      "hex": "8350a1b2c3d4e5f60718293a4b5c6d7e8f900150000102030405060708090a0b0c0d0e0f",
+      "key": "STORE",
+      "op": "swap",
+      "tag": 0
+    },
+    {
+      "key": "gc/lease",
+      "op": "delete"
+    }
+  ]
+}

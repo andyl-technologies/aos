@@ -1,0 +1,14 @@
+{
+  "reloadScan": {
+    "reason": "equivocation",
+    "seq": 2,
+    "status": "corruptChain",
+    "writer": "writer-a"
+  },
+  "staleScan": {
+    "reason": "equivocation",
+    "seq": 2,
+    "status": "corruptChain",
+    "writer": "writer-a"
+  }
+}

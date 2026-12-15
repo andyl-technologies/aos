@@ -1,0 +1,8 @@
+{
+  "op": "microBatchEquiv",
+  "domain": "public",
+  "now": 1000,
+  "maxEntries": 3,
+  "maxBytes": 65536,
+  "longKeyLen": 1500
+}

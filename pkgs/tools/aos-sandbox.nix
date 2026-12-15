@@ -146,6 +146,27 @@ in
       util-linux
       xfsprogs
     ];
+    preBuild = ''
+      # `initBinary` is a single-file ELF output rather than a directory tree;
+      # strip its non-existent `/include` and `/lib` entries so gcc does not
+      # fail with ENOTDIR when scanning C_INCLUDE_PATH/LIBRARY_PATH.
+      strip_path_entry() {
+        out_path=""
+        old_ifs="$IFS"
+        IFS=":"
+        for item in $1; do
+          if [ -n "$item" ] && [ "$item" != "$2" ]; then
+            out_path="''${out_path:+$out_path:}$item"
+          fi
+        done
+        IFS="$old_ifs"
+        printf '%s' "$out_path"
+      }
+      C_INCLUDE_PATH="$(strip_path_entry "''${C_INCLUDE_PATH:-}" "${initBinary}/include")"
+      CPLUS_INCLUDE_PATH="$(strip_path_entry "''${CPLUS_INCLUDE_PATH:-}" "${initBinary}/include")"
+      LIBRARY_PATH="$(strip_path_entry "''${LIBRARY_PATH:-}" "${initBinary}/lib")"
+      export C_INCLUDE_PATH CPLUS_INCLUDE_PATH LIBRARY_PATH
+    '';
     postInstall = ''
       mkdir -p "$out/libexec/aos-sandbox"
       ln -s ${initBinary} "$out/libexec/aos-sandbox/aos-sbx-init"

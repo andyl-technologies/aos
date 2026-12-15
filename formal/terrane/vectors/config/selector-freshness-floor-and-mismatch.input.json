@@ -1,0 +1,43 @@
+{
+  "tiers": [
+    {
+      "kind": "bucket",
+      "location": "s3://terrane-home/store",
+      "home": true
+    }
+  ],
+  "issuers": [
+    "0101010101010101010101010101010101010101010101010101010101010101"
+  ],
+  "cache": null,
+  "exposures": [
+    {
+      "view": "heads/nix",
+      "domain": "public",
+      "surface": "nix",
+      "endpoint": "127.0.0.1:8080",
+      "reader": "following",
+      "writer": "manual",
+      "tokenFile": "/etc/terrane/nix.token",
+      "selector": "tier:100:*;fresh:strict:120",
+      "freshness": "strict:60"
+    }
+  ],
+  "gateway": {
+    "address": "0.0.0.0:8443",
+    "maxPack": 134217728,
+    "defaultSelector": "tier:100:*;fresh:strict:120"
+  },
+  "catalog": {
+    "catalogId": "0102030405060708090a0b0c0d0e0f10",
+    "snapshotKeys": [
+      "0202020202020202020202020202020202020202020202020202020202020202"
+    ],
+    "tsKeys": [
+      "0303030303030303030303030303030303030303030303030303030303030303"
+    ],
+    "compactLeaseTerm": 300,
+    "compactLeaseMargin": 30,
+    "minFreshness": 60
+  }
+}

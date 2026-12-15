@@ -1,0 +1,13 @@
+{
+  "args": [
+    "recall",
+    "payload",
+    "blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+    "--token",
+    "/etc/terrane/admin.token",
+    "--reason",
+    "unsigned-leak",
+    "--store",
+    "https://store.example/"
+  ]
+}

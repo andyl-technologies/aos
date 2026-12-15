@@ -75,8 +75,10 @@ thing: the served narinfo holds exactly the `Sig` lines of the stored one,
 byte for byte and in order (`signatures_rewrite`).
 
 A signature is added to a stored narinfo with `addSignature`, which appends
-one `Sig` line and changes nothing else. The cache accepts a line that is
-not empty, holds no newline, and holds a `:` (`validSignature`).
+one `Sig` line and changes nothing else. The cache accepts a line whose key
+name before the single `:` is non-empty printable non-whitespace ASCII
+(`0x21..0x7E`) and whose body after `:` is non-empty base64 (`A-Z`, `a-z`,
+`0-9`, `+`, `/`, `=`) (`validSignature`).
 
 ## Theorems
 
@@ -127,19 +129,47 @@ def takeLine : Bytes → Option (Bytes × Bytes)
       | some (line, after) => some (byte :: line, after)
       | none => none
 
-/-- Splits a line at its first colon. Either a space and value follow (`Key: value`),
-or the line ends immediately after the colon for an empty value (`Key:`). -/
-def splitField : Bytes → Option Line
+/-- Whether `b` is a valid narinfo field key byte: visible ASCII (`0x21..0x7E`)
+excluding `:` (`0x3A`). Rejects control bytes (`< 0x21`, including NUL, `\r`,
+`\n`, space, tab) and DEL (`0x7F`). -/
+def validKeyByte (b : UInt8) : Bool :=
+  0x21 ≤ b && b ≤ 0x7E && b ≠ colon
+
+/-- Whether `b` is allowed inside a narinfo field value: rejects NUL (`0x00`),
+CR (`0x0D`), and LF (`0x0A`). -/
+def validValueByte (b : UInt8) : Bool :=
+  b ≠ 0x00 && b ≠ 0x0D && b ≠ newline
+
+/-- Every byte in `v` is allowed in a narinfo value (no NUL, CR, or LF). -/
+def CleanValue (v : Bytes) : Prop :=
+  ∀ b ∈ v, validValueByte b = true
+
+/-- Helper that splits a line at its first colon, enforcing `validKeyByte` on
+every key byte. Either a space and value follow (`Key: value`), or the line
+ends immediately after the colon for an empty value (`Key:`). -/
+def splitFieldRaw : Bytes → Option Line
   | [] => none
   | byte :: rest =>
     if byte = colon then
       match rest with
       | [] => some ([], [])
       | next :: value => if next = space then some ([], value) else none
-    else
-      match splitField rest with
+    else if validKeyByte byte then
+      match splitFieldRaw rest with
       | some (key, value) => some (byte :: key, value)
       | none => none
+    else none
+
+/-- Splits a line at its first colon. Rejects empty keys, control/whitespace or
+non-ASCII bytes in keys (`< 0x21`, `≥ 0x7F`), and NUL/CR/LF bytes in values.
+Either a space and value follow (`Key: value`), or the line ends immediately
+after the colon for an empty value (`Key:`). -/
+def splitField (line : Bytes) : Option Line :=
+  match splitFieldRaw line with
+  | some (key, value) =>
+    if !key.isEmpty && value.all validValueByte then some (key, value)
+    else none
+  | none => none
 
 /-- Reads every line of a text. `fuel` bounds the number of lines; `parse`
 supplies enough. -/
@@ -175,10 +205,27 @@ def parse (text : Bytes) : Option Narinfo :=
   | some lines => some ⟨text, lines⟩
   | none => none
 
-/-- A line that `render` writes so that it reads back: no colon or newline
-in the key, no newline in the value. -/
+/-- A line that `render` writes so that it reads back: non-empty key of visible
+non-colon ASCII bytes (`validKeyByte`), and value holding no NUL, CR, or LF
+(`CleanValue`). -/
 def Clean (line : Line) : Prop :=
-  colon ∉ line.1 ∧ newline ∉ line.1 ∧ newline ∉ line.2
+  line.1 ≠ [] ∧ (∀ b ∈ line.1, validKeyByte b = true) ∧ CleanValue line.2
+
+/-- A valid key byte is neither colon nor newline. -/
+theorem validKeyByte_ne {b : UInt8} (h : validKeyByte b = true) : b ≠ colon ∧ b ≠ newline := by
+  simp only [validKeyByte, Bool.and_eq_true, decide_eq_true_eq] at h
+  refine ⟨h.2, fun hNl => ?_⟩
+  subst hNl
+  have h1 := h.1.1
+  revert h1
+  decide
+
+/-- A clean value holds no newline. -/
+theorem CleanValue.noNewline {v : Bytes} (h : CleanValue v) : newline ∉ v := by
+  intro hMem
+  have hB := h newline hMem
+  revert hB
+  decide
 
 /-- A line is read back up to its newline. -/
 theorem takeLine_append {line : Bytes} (rest : Bytes) (clean : newline ∉ line) :
@@ -210,56 +257,98 @@ theorem takeLine_sound {text line rest : Bytes} (taken : takeLine text = some (l
         exact ⟨fun same => differ same.symm, clean⟩
       · simp at taken
 
-/-- A key and a value are read back from their line. -/
-theorem splitField_join {key : Bytes} (value : Bytes) (clean : colon ∉ key) :
-    splitField (key ++ colon :: space :: value) = some (key, value) := by
+private theorem splitFieldRaw_join {key : Bytes} (value : Bytes)
+    (clean : ∀ b ∈ key, validKeyByte b = true) :
+    splitFieldRaw (key ++ colon :: space :: value) = some (key, value) := by
   induction key with
-  | nil => simp [splitField]
+  | nil => simp [splitFieldRaw]
   | cons byte more ih =>
-    have differ : byte ≠ colon := fun same => clean (same ▸ List.mem_cons_self)
-    simp [splitField, differ, ih fun listed => clean (List.mem_cons_of_mem _ listed)]
+    have hValid := clean byte List.mem_cons_self
+    have differ : byte ≠ colon := (validKeyByte_ne hValid).1
+    simp [splitFieldRaw, differ, hValid, ih fun b hb => clean b (List.mem_cons_of_mem _ hb)]
+
+/-- A key and a value are read back from their line. -/
+theorem splitField_join {key value : Bytes} (nonempty : key ≠ [])
+    (cleanKey : ∀ b ∈ key, validKeyByte b = true) (cleanVal : CleanValue value) :
+    splitField (key ++ colon :: space :: value) = some (key, value) := by
+  have hNe : key.isEmpty = false := List.isEmpty_eq_false_iff.mpr nonempty
+  have hVal : value.all validValueByte = true := List.all_eq_true.mpr cleanVal
+  simp [splitField, splitFieldRaw_join value cleanKey, hNe, hVal]
+
+private theorem splitFieldRaw_empty {key : Bytes} (clean : ∀ b ∈ key, validKeyByte b = true) :
+    splitFieldRaw (key ++ [colon]) = some (key, []) := by
+  induction key with
+  | nil => simp [splitFieldRaw]
+  | cons byte more ih =>
+    have hValid := clean byte List.mem_cons_self
+    have differ : byte ≠ colon := (validKeyByte_ne hValid).1
+    simp [splitFieldRaw, differ, hValid, ih fun b hb => clean b (List.mem_cons_of_mem _ hb)]
 
 /-- A key and an empty value without a trailing space (`Key:`) also read back. -/
-theorem splitField_empty {key : Bytes} (clean : colon ∉ key) :
+theorem splitField_empty {key : Bytes} (nonempty : key ≠ [])
+    (cleanKey : ∀ b ∈ key, validKeyByte b = true) :
     splitField (key ++ [colon]) = some (key, []) := by
-  induction key with
-  | nil => simp [splitField]
-  | cons byte more ih =>
-    have differ : byte ≠ colon := fun same => clean (same ▸ List.mem_cons_self)
-    simp [splitField, differ, ih fun listed => clean (List.mem_cons_of_mem _ listed)]
+  have hNe : key.isEmpty = false := List.isEmpty_eq_false_iff.mpr nonempty
+  simp [splitField, splitFieldRaw_empty cleanKey, hNe]
 
-/-- Whatever `splitField` reads was a key followed by `: ` and a value, or a
-key followed by `:` with an empty value. -/
-theorem splitField_sound {line key value : Bytes} (split : splitField line = some (key, value)) :
-    (line = key ++ colon :: space :: value ∨ (value = [] ∧ line = key ++ [colon])) ∧ colon ∉ key := by
+private theorem splitFieldRaw_sound {line key value : Bytes}
+    (split : splitFieldRaw line = some (key, value)) :
+    (line = key ++ colon :: space :: value ∨ (value = [] ∧ line = key ++ [colon])) ∧
+      ∀ b ∈ key, validKeyByte b = true := by
   induction line generalizing key with
-  | nil => simp [splitField] at split
+  | nil => simp [splitFieldRaw] at split
   | cons byte more ih =>
-    simp only [splitField] at split
+    simp only [splitFieldRaw] at split
     split at split
     · next ends =>
       split at split
       · simp only [Option.some.injEq, Prod.mk.injEq] at split
-        simp [← split.1, ← split.2, ends]
+        obtain ⟨rfl, rfl⟩ := split
+        exact ⟨.inr ⟨rfl, by simp [ends]⟩, fun _ hm => nomatch hm⟩
       · next next rest =>
         split at split
         · next isSpace =>
           simp only [Option.some.injEq, Prod.mk.injEq] at split
-          simp [← split.1, ← split.2, ends, isSpace]
+          obtain ⟨rfl, rfl⟩ := split
+          exact ⟨.inl (by simp [ends, isSpace]), fun _ hm => nomatch hm⟩
         · simp at split
-    · next differ =>
-      split at split
-      · next inner rest found =>
-        simp only [Option.some.injEq, Prod.mk.injEq] at split
-        obtain ⟨rfl, rfl⟩ := split
-        obtain ⟨whole, clean⟩ := ih found
-        refine ⟨?_, ?_⟩
-        · rcases whole with spaced | ⟨empty, bare⟩
-          · exact .inl (by simp [spaced])
-          · exact .inr ⟨empty, by simp [bare]⟩
-        · simp only [List.mem_cons, not_or]
-          exact ⟨fun same => differ same.symm, clean⟩
+    · split at split
+      · next hValid =>
+        split at split
+        · next inner rest found =>
+          simp only [Option.some.injEq, Prod.mk.injEq] at split
+          obtain ⟨rfl, rfl⟩ := split
+          obtain ⟨whole, clean⟩ := ih found
+          refine ⟨?_, fun b hb => ?_⟩
+          · rcases whole with spaced | ⟨empty, bare⟩
+            · exact .inl (by simp [spaced])
+            · exact .inr ⟨empty, by simp [bare]⟩
+          · rcases List.mem_cons.mp hb with rfl | inInner
+            · exact hValid
+            · exact clean b inInner
+        · simp at split
       · simp at split
+
+/-- Whatever `splitField` reads was a non-empty valid key followed by `: ` and
+a clean value, or a non-empty valid key followed by `:` with an empty value. -/
+theorem splitField_sound {line key value : Bytes} (split : splitField line = some (key, value)) :
+    (line = key ++ colon :: space :: value ∨ (value = [] ∧ line = key ++ [colon])) ∧
+      Clean (key, value) := by
+  unfold splitField at split
+  cases hRaw : splitFieldRaw line with
+  | none => simp [hRaw] at split
+  | some pair =>
+    rw [hRaw] at split
+    simp only at split
+    split at split
+    · next hOk =>
+      simp only [Option.some.injEq, Prod.mk.injEq] at split
+      obtain ⟨rfl, rfl⟩ := split
+      simp only [Bool.and_eq_true, Bool.not_eq_true', List.isEmpty_eq_false_iff,
+        List.all_eq_true] at hOk
+      obtain ⟨hShape, hKeyValid⟩ := splitFieldRaw_sound hRaw
+      exact ⟨hShape, hOk.1, hKeyValid, hOk.2⟩
+    · simp at split
 
 /-- Clean lines are read back from their text, given fuel for each. -/
 theorem parseLines_render {lines : List Line} (clean : ∀ line ∈ lines, Clean line) {fuel : Nat}
@@ -267,17 +356,18 @@ theorem parseLines_render {lines : List Line} (clean : ∀ line ∈ lines, Clean
   induction lines generalizing fuel with
   | nil => cases fuel <;> simp [parseLines, render]
   | cons line rest ih =>
-    obtain ⟨keyClean, keyLine, valueLine⟩ := clean line List.mem_cons_self
+    obtain ⟨keyNe, keyValid, valueClean⟩ := clean line List.mem_cons_self
     cases fuel with
     | zero => simp at enough
     | succ fuel =>
+      have keyLine : newline ∉ line.1 := fun hMem => (validKeyByte_ne (keyValid newline hMem)).2 rfl
       have whole : newline ∉ line.1 ++ colon :: space :: line.2 := by
         simp only [List.mem_append, List.mem_cons, not_or]
-        exact ⟨keyLine, by decide, by decide, valueLine⟩
+        exact ⟨keyLine, by decide, by decide, valueClean.noNewline⟩
       have later := ih (fun other listed => clean other (List.mem_cons_of_mem _ listed))
         (Nat.le_of_succ_le_succ enough)
       rw [parseLines, render, takeLine_append _ whole]
-      simp [splitField_join _ keyClean, later]
+      simp [splitField_join keyNe keyValid valueClean, later]
 
 /-- Whatever `parseLines` reads has clean lines. -/
 theorem parseLines_sound {fuel : Nat} {text : Bytes} {lines : List Line}
@@ -304,19 +394,12 @@ theorem parseLines_sound {fuel : Nat} {text : Bytes} {lines : List Line}
         split at parsed
         · next field fields split later =>
           simp only [Option.some.injEq] at parsed
-          obtain ⟨_, lineClean⟩ := takeLine_sound taken
-          obtain ⟨joined, keyClean⟩ := splitField_sound (key := field.1) (value := field.2) split
+          obtain ⟨_, fieldClean⟩ := splitField_sound (key := field.1) (value := field.2) split
           have restClean := ih later
           subst parsed
           intro other listed
           rcases List.mem_cons.mp listed with same | inRest
-          · rcases joined with spaced | ⟨empty, bare⟩
-            · rw [spaced] at lineClean
-              simp only [List.mem_append, List.mem_cons, not_or] at lineClean
-              exact same ▸ ⟨keyClean, lineClean.1, lineClean.2.2.2⟩
-            · rw [bare] at lineClean
-              simp only [List.mem_append, List.mem_singleton, not_or] at lineClean
-              exact same ▸ ⟨keyClean, lineClean.1, by simp [empty]⟩
+          · exact same ▸ fieldClean
           · exact restClean other inRest
         · simp at parsed
 
@@ -545,11 +628,32 @@ def repeated : List Bytes → Option Bytes
 def digit (c : UInt8) : Option Nat :=
   if 0x30 ≤ c ∧ c ≤ 0x39 then some (c.toNat - 0x30) else none
 
+/-- Exclusive upper bound (`2^64`) on numeric fields (`NarSize`), matching
+`Nar.limit` and preventing `u64` wrap-around in Rust implementations. -/
+def sizeLimit : Nat := 256 ^ 8
+
 /-- The number a canonical decimal text denotes: one or more digits, with no
-leading zero unless the text is `0`. -/
+leading zero unless the text is `0`, strictly below `sizeLimit` (`2^64`). -/
 def number (text : Bytes) : Option Nat :=
   if text = [] ∨ (text.head? = some 0x30 ∧ text.length ≠ 1) then none
-  else text.foldlM (fun total c => (digit c).map (total * 10 + ·)) 0
+  else
+    match text.foldlM (fun total c => (digit c).map (total * 10 + ·)) 0 with
+    | some n => if n < sizeLimit then some n else none
+    | none => none
+
+/-- Every parsed `NarSize` is strictly below `sizeLimit` (`2^64`). -/
+theorem number_bounded {text : Bytes} {n : Nat} (h : number text = some n) : n < sizeLimit := by
+  unfold number at h
+  split at h
+  · cases h
+  · cases hFold : text.foldlM (fun total c => (digit c).map (total * 10 + ·)) 0 with
+    | none => simp [hFold] at h
+    | some m =>
+      rw [hFold] at h
+      simp only at h
+      split at h
+      · next hLt => cases h; exact hLt
+      · cases h
 
 /-- The words of a value: the runs of bytes between spaces. `current` holds
 the word being read, newest byte first. -/
@@ -739,27 +843,34 @@ theorem rewrite_rewrite (lines : List Line) : rewrite (rewrite lines) = rewrite 
 /-- Rewriting keeps lines clean. -/
 theorem rewrite_clean {lines : List Line} (clean : ∀ line ∈ lines, Clean line) :
     ∀ line ∈ rewrite lines, Clean line := by
-  have value : ∀ key, newline ∉ (field key lines).getD [] := by
+  have value : ∀ key, CleanValue ((field key lines).getD []) := by
     intro key
     cases found : field key lines with
-    | none => simp
+    | none => intro _ hm; cases hm
     | some value => exact (clean _ (field_mem found)).2.2
   intro line listed
   obtain ⟨source, inLines, isLine⟩ := List.mem_map.mp listed
-  obtain ⟨keyClean, keyLine, valueLine⟩ := clean source inLines
+  obtain ⟨keyNe, keyValid, valueClean⟩ := clean source inLines
   have hash := value keyNarHash
   have size := value keyNarSize
   subst isLine
   refine ⟨by rwa [rewriteLine_key], by rwa [rewriteLine_key], ?_⟩
   unfold rewriteLine
   repeat' split
-  · simp only [List.mem_append, not_or]
-    exact ⟨by decide, fun listed => hash (List.mem_of_mem_drop listed), by decide⟩
-  · show newline ∉ ascii "none"
-    decide
+  · intro b hb
+    rcases List.mem_append.mp hb with hNar | hRest
+    · have hAll : (ascii "nar/").all validValueByte = true := by decide
+      exact List.all_eq_true.mp hAll b hNar
+    · rcases List.mem_append.mp hRest with hDrop | hExt
+      · exact hash b (List.mem_of_mem_drop hDrop)
+      · have hAll : (ascii ".nar").all validValueByte = true := by decide
+        exact List.all_eq_true.mp hAll b hExt
+  · intro b hb
+    have hAll : (ascii "none").all validValueByte = true := by decide
+    exact List.all_eq_true.mp hAll b hb
   · exact hash
   · exact size
-  · exact valueLine
+  · exact valueClean
 
 /-- The served text is a narinfo, and its lines are the rewritten lines. -/
 theorem parse_serve {text : Bytes} {info : Narinfo} (parsed : parse text = some info) :
@@ -843,19 +954,99 @@ it keeps them and never verifies one. -/
 theorem signatures_rewrite (lines : List Line) : values keySig (rewrite lines) = values keySig lines :=
   values_rewrite (by decide) lines
 
-/-- Whether a signature may be added: it is not empty, holds no newline, and
-has the `:` that separates the key name from the signature. The cache checks
-this much so the narinfo stays well formed; it does not check the
-signature. -/
-def validSignature (signature : Bytes) : Bool :=
-  !signature.isEmpty && !signature.contains newline && signature.contains colon
+/-- Decodes a single RFC 4648 base64 data character (`A-Z`, `a-z`, `0-9`, `+`, `/`)
+to its 6-bit value (`0..63`), or `none` for any other byte. -/
+def base64DataValue (b : UInt8) : Option Nat :=
+  if 0x41 ≤ b && b ≤ 0x5A then some (b.toNat - 0x41)
+  else if 0x61 ≤ b && b ≤ 0x7A then some (b.toNat - 0x61 + 26)
+  else if 0x30 ≤ b && b ≤ 0x39 then some (b.toNat - 0x30 + 52)
+  else if b == 0x2B then some 62
+  else if b == 0x2F then some 63
+  else none
 
-/-- A signature that may be added holds no newline. -/
+/-- Whether `b` is a valid non-padding base64 data character (`A-Z`, `a-z`, `0-9`, `+`, `/`). -/
+def validBase64DataByte (b : UInt8) : Bool :=
+  (base64DataValue b).isSome
+
+/-- Whether `b` is a valid base64 character (`A-Z`, `a-z`, `0-9`, `+`, `/`, `=`). -/
+def validBase64Byte (b : UInt8) : Bool :=
+  validBase64DataByte b || b == 0x3D
+
+/-- Whether the final data byte before `padLen` padding `=` characters has
+canonical zero trailing bits per RFC 4648 §3.5:
+* `padLen = 0`: no trailing-bit constraint;
+* `padLen = 1` (`=`): low 2 bits must be zero (`val % 4 == 0`, i.e.,
+  `[A, E, I, M, Q, U, Y, c, g, k, o, s, w, 0, 4, 8]`);
+* `padLen = 2` (`==`): low 4 bits must be zero (`val % 16 == 0`, i.e.,
+  `[A, Q, g, w]`). -/
+def validBase64PaddingBits (data : Bytes) (padLen : Nat) : Bool :=
+  match padLen with
+  | 0 => true
+  | 1 => (data.getLast?.bind base64DataValue).any (· % 4 == 0)
+  | 2 => (data.getLast?.bind base64DataValue).any (· % 16 == 0)
+  | _ => false
+
+/-- Whether `bytes` is a non-empty canonical RFC 4648 §3.5 base64 string:
+length is a positive multiple of 4 (`≥ 4`, `length % 4 == 0`), all data
+characters before `=` are in `[A-Za-z0-9+/]`, at least one data character is
+present, at most 2 `=` padding characters appear strictly at the end (no `=`
+before non-`=`, and not all `=`), and any unused trailing bits before `=` or
+`==` are zero. -/
+def validBase64 (bytes : Bytes) : Bool :=
+  bytes.length ≥ 4 && bytes.length % 4 == 0 &&
+    match bytes.span (· != 0x3D) with
+    | (data, pad) =>
+      !data.isEmpty && data.all validBase64DataByte &&
+        pad.length ≤ 2 && pad.all (· == 0x3D) &&
+        validBase64PaddingBits data pad.length
+
+/-- Non-canonical trailing bits before `==` (`"AB=="`, low 4 bits = 1) are rejected. -/
+theorem validBase64_rejects_noncanonical_pad2 :
+    validBase64 [0x41, 0x42, 0x3D, 0x3D] = false := by decide
+
+/-- Non-canonical trailing bits before `=` (`"ABC="`, low 2 bits = 2) are rejected. -/
+theorem validBase64_rejects_noncanonical_pad1 :
+    validBase64 [0x41, 0x42, 0x43, 0x3D] = false := by decide
+
+/-- Canonical padding (`"AQ=="` and `"ABE="`) is accepted. -/
+theorem validBase64_accepts_canonical_padding :
+    validBase64 [0x41, 0x51, 0x3D, 0x3D] = true ∧
+      validBase64 [0x41, 0x42, 0x45, 0x3D] = true := by decide
+
+/-- Whether `b` is allowed in a `Sig` key name: printable non-whitespace ASCII
+(`0x21..0x7E`), rejecting spaces, control bytes (`< 0x21`), and DEL (`0x7F`). -/
+def validSigByte (b : UInt8) : Bool :=
+  0x21 ≤ b && b ≤ 0x7E
+
+/-- Whether a signature may be added: holds a non-empty key name of printable
+non-whitespace ASCII (`0x21..0x7E`) before the single `:`, followed by a
+structurally valid RFC 4648 base64 body (`validBase64`). Rejects multiple
+colons (`foo::`, `a:b:c`), spaces, control bytes, non-base64 bytes, invalid
+lengths, all-padding (`====`), and misplaced `=` (`a=b`, `aa=b`). The cache
+checks this much so the narinfo stays well formed; it does not verify the
+cryptographic signature. -/
+def validSignature (signature : Bytes) : Bool :=
+  signature.all validSigByte &&
+    match signature.span (· != colon) with
+    | (keyName, _ :: sigBody) =>
+      !keyName.isEmpty && validBase64 sigBody
+    | _ => false
+
+/-- A signature that may be added is a clean narinfo value (holds no NUL, CR,
+or LF). -/
 theorem validSignature_oneLine {signature : Bytes} (valid : validSignature signature = true) :
-    newline ∉ signature := by
-  simp only [validSignature, Bool.and_eq_true, Bool.not_eq_true', List.contains_eq_mem,
-    decide_eq_false_iff_not] at valid
-  exact valid.1.2
+    CleanValue signature := by
+  simp only [validSignature, Bool.and_eq_true, List.all_eq_true] at valid
+  intro b hb
+  have hSig := valid.1 b hb
+  simp only [validSigByte, Bool.and_eq_true, decide_eq_true_eq] at hSig
+  have h1 := hSig.1
+  have h2 := hSig.2
+  simp only [validValueByte, Bool.and_eq_true, decide_eq_true_eq]
+  refine ⟨⟨?_, ?_⟩, ?_⟩
+  · intro hEq; subst hEq; revert h1; decide
+  · intro hEq; subst hEq; revert h1; decide
+  · intro hEq; subst hEq; revert h1; decide
 
 /-- A narinfo with one more `Sig` line, appended as its last line. Every
 other byte of the text is kept. -/
@@ -915,7 +1106,7 @@ theorem values_addSignature (info : Narinfo) (signature : Bytes) :
 /-- A narinfo with a signature added reads back as itself, with the same
 facts. -/
 theorem read_addSignature {storeDir text signature : Bytes} {info : Narinfo} {facts : Facts}
-    (accepted : read storeDir text = .ok (info, facts)) (oneLine : newline ∉ signature) :
+    (accepted : read storeDir text = .ok (info, facts)) (oneLine : CleanValue signature) :
     read storeDir (addSignature info signature).text = .ok (addSignature info signature, facts) := by
   unfold read at accepted
   split at accepted
@@ -930,7 +1121,9 @@ theorem read_addSignature {storeDir text signature : Bytes} {info : Narinfo} {fa
       have sigClean : ∀ line ∈ [(keySig, signature)], Clean line := by
         intro line listed
         rw [List.mem_singleton.mp listed]
-        exact ⟨show colon ∉ keySig by decide, show newline ∉ keySig by decide, oneLine⟩
+        exact ⟨show keySig ≠ [] by decide,
+          fun b hb => List.all_eq_true.mp (show keySig.all validKeyByte = true by decide) b hb,
+          oneLine⟩
       have sigParsed := parse_render sigClean
       have joined := parse_append parsed sigParsed
       rw [← kept] at joined

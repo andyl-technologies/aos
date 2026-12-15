@@ -1,0 +1,9 @@
+{
+  "args": [
+    "recall",
+    "content",
+    "heads/main",
+    "--store",
+    "https://store.example/"
+  ]
+}

@@ -1,0 +1,59 @@
+{
+  "op": "scopedStore",
+  "probePrefix": "public/wal/writer-a/",
+  "requests": [
+    {
+      "key": "public/wal/writer-a/00000000000000000001.wal",
+      "kind": "create",
+      "value": "seg-1"
+    },
+    {
+      "key": "public/wal/writer-a/00000000000000000001.wal",
+      "kind": "get"
+    },
+    {
+      "key": "public/wal/writer-a/00000000000000000001.wal",
+      "kind": "delete"
+    },
+    {
+      "key": "public/wal/writer-a/00000000000000000001.wal",
+      "kind": "swap",
+      "tag": 1,
+      "value": "overwrite"
+    },
+    {
+      "key": "public/wal/writer-b/00000000000000000001.wal",
+      "kind": "create",
+      "value": "cross-writer"
+    },
+    {
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest",
+      "kind": "create",
+      "value": "m1"
+    },
+    {
+      "key": "public/manifests/00000000000000000001-00000000000000000001.manifest",
+      "kind": "get"
+    }
+  ],
+  "routes": [
+    {
+      "bucket": "bucket-main",
+      "cred": "cred-ro",
+      "mode": "ro",
+      "prefix": "public/"
+    },
+    {
+      "bucket": "bucket-main",
+      "cred": "cred-wal-a",
+      "mode": "createOnly",
+      "prefix": "public/wal/writer-a/"
+    },
+    {
+      "bucket": "bucket-main",
+      "cred": "cred-compact",
+      "mode": "rw",
+      "prefix": "public/manifests/"
+    }
+  ]
+}

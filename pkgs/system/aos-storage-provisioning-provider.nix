@@ -66,8 +66,8 @@ in
           "$out/bin/aos-storage-repart" "$TMPDIR/repart-helper-check" "${coreutils}/bin/env" \
           "${util-linux}/sbin/sfdisk" "${jq}/bin/jq"
       ''}
-      ln -s aos-storage-activation "$out/bin/aos-storage-provisioning-provider"
-      ln -s aos-storage-activation "$out/bin/aos-storage-provisioning-marker-observer"
+      cp -p "$out/bin/aos-storage-activation" "$out/bin/aos-storage-provisioning-provider"
+      cp -p "$out/bin/aos-storage-activation" "$out/bin/aos-storage-provisioning-marker-observer"
       test -x "$out/bin/aos-storage-activation"
       test -x "$out/bin/aos-storage-provisioning-provider"
       test -x "$out/bin/aos-storage-provisioning-marker-observer"

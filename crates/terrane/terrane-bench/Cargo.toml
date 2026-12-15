@@ -1,0 +1,44 @@
+[package]
+name = "terrane-bench"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish = false
+description = "Zero-dependency hermetic micro- and macro-benchmark suite for Terrane throughput, latency, I/O amplification, and memory tracking"
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+clap.workspace = true
+ed25519-dalek.workspace = true
+http-body-util.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+terrane-authz.workspace = true
+terrane-cached = { path = "../terrane-cached" }
+terrane-catalog.workspace = true
+terrane-cbor.workspace = true
+terrane-checkout = { path = "../terrane-checkout" }
+terrane-cli = { path = "../terrane-cli" }
+terrane-compact.workspace = true
+terrane-core.workspace = true
+terrane-edge.workspace = true
+terrane-format.workspace = true
+terrane-fuse.workspace = true
+terrane-gc.workspace = true
+terrane-index.workspace = true
+terrane-mount.workspace = true
+terrane-pack = { path = "../terrane-pack" }
+terrane-seal = { path = "../terrane-seal" }
+terrane-store.workspace = true
+terrane-wire.workspace = true
+terraned.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tower.workspace = true
+
+[lints]
+workspace = true

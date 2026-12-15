@@ -1,0 +1,17 @@
+{
+  "domain": "private:team-a",
+  "op": "layoutRoundtrip",
+  "record": {
+    "attestedAt": 500,
+    "content": "c-1",
+    "key": "pkg-layout",
+    "labels": [
+      {
+        "key": "builder",
+        "value": "hydra"
+      }
+    ],
+    "ns": "nix",
+    "variant": "v-1"
+  }
+}

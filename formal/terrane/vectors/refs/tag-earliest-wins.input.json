@@ -1,0 +1,19 @@
+{
+  "name": "tags/v2.0",
+  "ops": [
+    {
+      "kind": "advance",
+      "target": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+      "supersedes": [],
+      "attestedAt": 200,
+      "variantId": "blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2"
+    },
+    {
+      "kind": "advance",
+      "target": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+      "supersedes": [],
+      "attestedAt": 100,
+      "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"
+    }
+  ]
+}

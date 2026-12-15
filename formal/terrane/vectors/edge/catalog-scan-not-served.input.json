@@ -1,0 +1,14 @@
+{
+  "config": {
+    "issuers": [
+      "issuer-1"
+    ]
+  },
+  "home": "https://home.example/",
+  "store": [],
+  "now": 100,
+  "request": {
+    "method": "GET",
+    "url": "/v1/public/catalog/nix?prefix=a&n=10"
+  }
+}

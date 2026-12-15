@@ -10,6 +10,7 @@ description = "Canonical CBOR Unix-socket framing, SCM_RIGHTS fd passing, and SO
 rustix = { workspace = true, features = ["fs", "net"] }
 terrane-cbor.workspace = true
 terrane-core.workspace = true
+terrane-format.workspace = true
 terrane-host-model.workspace = true
 thiserror.workspace = true
 

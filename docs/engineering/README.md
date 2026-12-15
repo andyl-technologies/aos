@@ -32,7 +32,7 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 | `pkgs/` | Package expressions, with `_`-prefixed directories for the modules and helpers a package owns | [Code style](code-style.md#nix) |
 | `modules/` | Auto-discovered system modules, organized by feature | [Code style](code-style.md#nix) |
 | `systems/` | System variants that compose modules, and test fixtures | [Boot chain](boot/README.md) |
-| `crates/` | The Rust workspace: the `aos`, `apm`, and `apr` CLIs, Hub, Crucible, and their libraries | [Rust workspace](rust-workspace.md) |
+| `crates/` | The Rust workspace: the `aos`, `apm`, and `apr` CLIs, Hub, Crucible, Terrane, and their libraries | [Rust workspace](rust-workspace.md) |
 | `api/proto/` | Protocol sources for the build and Hub APIs | [Rust workspace](rust-workspace.md#portable-data-and-native-effects) |
 | `qualification/` | The Nix-evaluated release qualification contract | [Release model](release-publishing/release-model.md) |
 | `tests/` | Check derivations; `tests/fleet/` holds the multi-VM tests | [Image-boot testing](boot/image-boot-testing.md) |
@@ -93,17 +93,18 @@ makes it. The [code style guide](code-style.md#documentation) gives the rules.
 
 ## Terrane
 
-- [Terrane content-addressed tree store](terrane.md) covers the 10-layer
-  architecture, Gear-hash CDC and Prolly trees, pack publication and two-mark
-  GC, capability tokens and disclosure domains, the wire protocol, host-cache
-  security boundaries, FUSE 7.40 and composefs/overlayfs mounts, protocol
-  surfaces, and AOS service integration.
-- [Terrane implementation architecture](terrane/README.md) covers the Rust crate
-  layers, eight-program privilege split, formal conformance completeness gate,
-  and AOS packaging and service module integration.
+- [Terrane engineering](terrane/README.md) indexes the full implementation
+  suite: 10-layer architecture, glossary, 30-crate structure, binary and key
+  formats, unified WAL/L1 catalog compaction and two-mark GC, capability tokens
+  and provenance, 15-route wire protocol and WASM edge worker, fs-verity host
+  caching, FUSE 7.40 and composefs/overlayfs mounts, Nix/REAPI/OCI/Actions
+  protocol surfaces, CLI procedures and sharded jobs, packaging, and
+  qualification gates.
+- [Terrane content-addressed tree store](terrane.md) is the single-page
+  executive overview summarizing all ten layers and qualification checks.
 - [`formal/terrane/Terrane.lean`](../../formal/terrane/Terrane.lean) is the
-  specification of Terrane, the content-addressed store with branchable
-  filesystem trees.
+  Lean 4 specification of Terrane's formats, state machines, and security
+  theorems (91 modules, 2,670 theorems, 862 conformance vectors).
 
 ## OCI containers
 

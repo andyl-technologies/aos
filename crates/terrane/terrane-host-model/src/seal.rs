@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use terrane_core::base::Digest;
 use terrane_core::ident::{file_id, hex_decode, hex_encode};
 
 use crate::error::HostModelError;
@@ -211,6 +212,10 @@ pub struct File {
     pub mode: u32,
     /// Whether file content has been fsynced since its last write.
     pub synced: bool,
+    /// Whether the inode's group is `terrane-cache` (inherited from setgid `0o2700` `staging/`).
+    pub cache_group: bool,
+    /// Kernel fs-verity digest (`FS_IOC_MEASURE_VERITY`), populated on [`SealOp::EnableVerity`].
+    pub verity_digest: Option<Digest>,
 }
 
 impl File {
@@ -221,10 +226,12 @@ impl File {
         !self.verity
     }
 
-    /// Returns whether the kernel permits enabling fs-verity (no open writers).
+    /// Returns whether the kernel permits enabling fs-verity (no open writers
+    /// and fs-verity not already enabled; `FS_IOC_ENABLE_VERITY` returns
+    /// `EEXIST` on a second call).
     #[must_use]
     pub const fn verity_allowed(&self) -> bool {
-        self.writers == 0
+        self.writers == 0 && !self.verity
     }
 }
 
@@ -330,16 +337,20 @@ pub enum SealOp<I> {
         /// Expected content id and length.
         claim: Claim<I>,
     },
-    /// Fsync `sealed/`, marking all currently linked sealed names durable.
-    FsyncDir,
+    /// Fsync the fan-out subdirectory `sealed/<fan>/`, making durable ONLY
+    /// sealed names whose fan-out subdirectory matches `fan`.
+    FsyncDir {
+        /// Target fan-out subdirectory name (empty string for single-dir models).
+        fan: String,
+    },
     /// Remove a staging name.
     Unlink {
         /// Staging name.
         name: u64,
     },
     /// Machine crash: drops all writers, replaces unsynced file content with
-    /// `garbled[inode]` (empty bytes if absent), and drops non-durable sealed
-    /// names unless listed in `keep`.
+    /// `garbled[inode]` (clearing unsynced verity state), and drops non-durable
+    /// sealed names unless listed in `keep`.
     Crash {
         /// Non-durable sealed names that happen to survive the crash.
         keep: BTreeSet<I>,
@@ -349,28 +360,58 @@ pub enum SealOp<I> {
 }
 
 /// Returns whether `file` satisfies every precondition to be hard-linked into
-/// `sealed/` under `claim` (`Terrane.Host.Seal.linkable`).
+/// `sealed/` under `claim` with an explicit kernel fs-verity digest function
+/// (`Terrane.Host.Seal.linkable`).
+#[must_use]
+pub fn linkable_with<I, F, V>(
+    measure: &F,
+    verity_measure: &V,
+    file: &File,
+    claim: &Claim<I>,
+) -> bool
+where
+    I: Eq,
+    F: Fn(&[u8]) -> I,
+    V: Fn(&[u8]) -> Digest,
+{
+    file.verity
+        && file.mode == SEALED_MODE
+        && file.cache_group
+        && file.synced
+        && file.writers == 0
+        && measure(&file.content) == claim.id
+        && file.content.len() == claim.length
+        && file.verity_digest == Some(verity_measure(&file.content))
+}
+
+/// Returns whether `file` satisfies every precondition to be hard-linked into
+/// `sealed/` under `claim` using default `file_id` verity measurement
+/// (`Terrane.Host.Seal.linkable`).
 #[must_use]
 pub fn linkable<I, F>(measure: &F, file: &File, claim: &Claim<I>) -> bool
 where
     I: Eq,
     F: Fn(&[u8]) -> I,
 {
-    file.verity
-        && file.mode == SEALED_MODE
-        && file.synced
-        && file.writers == 0
-        && measure(&file.content) == claim.id
-        && file.content.len() == claim.length
+    linkable_with(measure, &file_id, file, claim)
 }
 
-/// Applies one sealer operation to `state`, returning `None` if refused
+/// Applies one sealer operation to `state` with explicit fan-out mapping and
+/// kernel fs-verity digest function, returning `None` if refused
 /// (`Terrane.Host.Seal.apply`).
 #[must_use]
-pub fn apply_seal<I, F>(measure: &F, state: &SealFs<I>, op: &SealOp<I>) -> Option<SealFs<I>>
+pub fn apply_seal_with<I, F, Fan, V>(
+    measure: &F,
+    fanout_of: &Fan,
+    verity_measure: &V,
+    state: &SealFs<I>,
+    op: &SealOp<I>,
+) -> Option<SealFs<I>>
 where
     I: Clone + Ord,
     F: Fn(&[u8]) -> I,
+    Fan: Fn(&I) -> String,
+    V: Fn(&[u8]) -> Digest,
 {
     match op {
         SealOp::Create { name, inode } => {
@@ -386,6 +427,8 @@ where
                     verity: false,
                     mode: STAGING_MODE,
                     synced: false,
+                    cache_group: true,
+                    verity_digest: None,
                 },
             );
             next.staging.insert(*name, *inode);
@@ -420,6 +463,7 @@ where
             let mut next = state.clone();
             let entry = next.inode.get_mut(&ino)?;
             entry.verity = true;
+            entry.verity_digest = Some(verity_measure(&entry.content));
             Some(next)
         }
         SealOp::Chmod { name } => {
@@ -438,7 +482,7 @@ where
         }
         SealOp::Link { name, claim } => {
             let (ino, file) = state.file(*name)?;
-            if !linkable(measure, file, claim) {
+            if !linkable_with(measure, verity_measure, file, claim) {
                 return None;
             }
             if state.sealed.contains_key(&claim.id) {
@@ -449,9 +493,15 @@ where
             next.durable.remove(&claim.id);
             Some(next)
         }
-        SealOp::FsyncDir => {
+        SealOp::FsyncDir { fan } => {
             let mut next = state.clone();
-            next.durable = next.sealed.keys().cloned().collect();
+            next.durable
+                .retain(|id| fanout_of(id) != *fan || next.sealed.contains_key(id));
+            for id in next.sealed.keys() {
+                if fanout_of(id) == *fan {
+                    next.durable.insert(id.clone());
+                }
+            }
             Some(next)
         }
         SealOp::Unlink { name } => {
@@ -468,6 +518,8 @@ where
                 file.writers = 0;
                 if !file.synced {
                     file.content = garbled.get(ino).cloned().unwrap_or_default();
+                    file.verity = false;
+                    file.verity_digest = None;
                 }
             }
             next.sealed
@@ -475,6 +527,18 @@ where
             Some(next)
         }
     }
+}
+
+/// Applies one sealer operation to `state` using the default empty fan-out and
+/// `file_id` verity measurement, returning `None` if refused
+/// (`Terrane.Host.Seal.apply`).
+#[must_use]
+pub fn apply_seal<I, F>(measure: &F, state: &SealFs<I>, op: &SealOp<I>) -> Option<SealFs<I>>
+where
+    I: Clone + Ord,
+    F: Fn(&[u8]) -> I,
+{
+    apply_seal_with(measure, &|_: &I| String::new(), &file_id, state, op)
 }
 
 /// Builder for the canonical 9-step sealing procedure (`Terrane.Host.Seal.procedure`).
@@ -491,9 +555,10 @@ pub struct SealProcedure<I> {
 }
 
 impl<I: Clone> SealProcedure<I> {
-    /// Expands this sealing request into the exact 9 ordered [`SealOp`] steps.
+    /// Expands this sealing request into the exact 9 ordered [`SealOp`] steps,
+    /// targeting fan-out subdirectory `fan`.
     #[must_use]
-    pub fn into_ops(self) -> Vec<SealOp<I>> {
+    pub fn into_ops_with_fan(self, fan: String) -> Vec<SealOp<I>> {
         let take_len = self.source.len().min(self.claim.length);
         let copied = self.source[..take_len].to_vec();
         vec![
@@ -513,9 +578,16 @@ impl<I: Clone> SealProcedure<I> {
                 name: self.name,
                 claim: self.claim,
             },
-            SealOp::FsyncDir,
+            SealOp::FsyncDir { fan },
             SealOp::Unlink { name: self.name },
         ]
+    }
+
+    /// Expands this sealing request into the exact 9 ordered [`SealOp`] steps
+    /// using the default empty fan-out subdirectory.
+    #[must_use]
+    pub fn into_ops(self) -> Vec<SealOp<I>> {
+        self.into_ops_with_fan(String::new())
     }
 }
 
@@ -536,21 +608,44 @@ pub fn seal_procedure<I: Clone>(
     .into_ops()
 }
 
-/// Runs a sequence of [`SealOp`] operations, returning the final state and
-/// whether each operation was accepted (`Terrane.Host.Seal.run`).
+/// Convenience helper producing the 9 ordered [`SealOp`] steps targeting fan-out
+/// subdirectory `fan`.
 #[must_use]
-pub fn run_seal<I, F>(
+pub fn seal_procedure_with_fan<I: Clone>(
+    name: u64,
+    inode: u64,
+    source: &[u8],
+    claim: Claim<I>,
+    fan: String,
+) -> Vec<SealOp<I>> {
+    SealProcedure {
+        name,
+        inode,
+        source: source.to_vec(),
+        claim,
+    }
+    .into_ops_with_fan(fan)
+}
+
+/// Runs a sequence of [`SealOp`] operations with explicit fan-out mapping and
+/// verity digest function (`Terrane.Host.Seal.run`).
+#[must_use]
+pub fn run_seal_with<I, F, Fan, V>(
     measure: &F,
+    fanout_of: &Fan,
+    verity_measure: &V,
     mut state: SealFs<I>,
     ops: &[SealOp<I>],
 ) -> (SealFs<I>, Vec<bool>)
 where
     I: Clone + Ord,
     F: Fn(&[u8]) -> I,
+    Fan: Fn(&I) -> String,
+    V: Fn(&[u8]) -> Digest,
 {
     let mut results = Vec::with_capacity(ops.len());
     for op in ops {
-        match apply_seal(measure, &state, op) {
+        match apply_seal_with(measure, fanout_of, verity_measure, &state, op) {
             Some(next) => {
                 state = next;
                 results.push(true);
@@ -559,6 +654,17 @@ where
         }
     }
     (state, results)
+}
+
+/// Runs a sequence of [`SealOp`] operations, returning the final state and
+/// whether each operation was accepted (`Terrane.Host.Seal.run`).
+#[must_use]
+pub fn run_seal<I, F>(measure: &F, state: SealFs<I>, ops: &[SealOp<I>]) -> (SealFs<I>, Vec<bool>)
+where
+    I: Clone + Ord,
+    F: Fn(&[u8]) -> I,
+{
+    run_seal_with(measure, &|_: &I| String::new(), &file_id, state, ops)
 }
 
 #[cfg(test)]

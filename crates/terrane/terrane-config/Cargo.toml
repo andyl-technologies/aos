@@ -9,6 +9,7 @@ description = "Daemon configuration schema, validator, and strict JSON/TOML pars
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
+terrane-catalog.workspace = true
 terrane-core.workspace = true
 terrane-format.workspace = true
 thiserror.workspace = true

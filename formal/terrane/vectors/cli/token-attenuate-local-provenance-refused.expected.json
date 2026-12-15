@@ -1,0 +1,8 @@
+{
+  "about": [
+    "provenance",
+    "local.secret=1"
+  ],
+  "error": "badValue",
+  "status": 2
+}

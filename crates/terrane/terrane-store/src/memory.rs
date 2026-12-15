@@ -159,6 +159,29 @@ impl ObjectStore for MemoryBucket {
         }))
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let state = self.lock_state();
+        let Some(entry) = state.entries.get(key) else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(Bytes::new()));
+        }
+        let total = entry.value.len() as u64;
+        if offset >= total {
+            return Ok(None);
+        }
+        let start = usize::try_from(offset).unwrap_or(entry.value.len());
+        let take = usize::try_from(len).unwrap_or(entry.value.len());
+        let end = start.saturating_add(take).min(entry.value.len());
+        Ok(Some(entry.value.slice(start..end)))
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let state = self.lock_state();
         let now = state.now;
@@ -269,6 +292,29 @@ impl ObjectStore for UnconditionalBucket {
         }))
     }
 
+    async fn get_range(
+        &self,
+        key: &str,
+        offset: u64,
+        len: u64,
+    ) -> Result<Option<Bytes>, StoreError> {
+        let state = self.lock_state();
+        let Some(entry) = state.entries.get(key) else {
+            return Ok(None);
+        };
+        if len == 0 {
+            return Ok(Some(Bytes::new()));
+        }
+        let total = entry.value.len() as u64;
+        if offset >= total {
+            return Ok(None);
+        }
+        let start = usize::try_from(offset).unwrap_or(entry.value.len());
+        let take = usize::try_from(len).unwrap_or(entry.value.len());
+        let end = start.saturating_add(take).min(entry.value.len());
+        Ok(Some(entry.value.slice(start..end)))
+    }
+
     async fn head(&self, key: &str) -> Result<Option<HeadResult>, StoreError> {
         let state = self.lock_state();
         let now = state.now;
@@ -322,8 +368,6 @@ impl ObjectStore for UnconditionalBucket {
 
 #[cfg(test)]
 mod tests {
-    use terrane_core::refs::RefName;
-    use terrane_format::domain::Domain;
     use terrane_format::keys::StoreKey;
 
     use super::*;
@@ -451,15 +495,8 @@ mod tests {
             Err(StoreError::KeyClassViolation { .. })
         ));
         // Swap key forbids delete.
-        let Ok(ref_name) = RefName::parse("heads/main") else {
-            panic!("ref name");
-        };
-        let ref_key = StoreKey::Ref {
-            domain: Domain::Public,
-            name: ref_name,
-        };
         assert!(matches!(
-            rw.delete(&ref_key).await,
+            rw.delete(&StoreKey::Lease).await,
             Err(StoreError::KeyClassViolation { .. })
         ));
         // Probe key is forbidden through TypedStore.

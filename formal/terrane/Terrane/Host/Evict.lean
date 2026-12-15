@@ -843,11 +843,16 @@ def coveredFirst (pinned covered : κ → Bool) :
       (r.1, i :: r.2.1, r.2.2 + 1)
 
 /-- A plan that evicts covered entries before any other, sharing one
-`limit` examination budget across both covered passes and the ordinary scan. -/
+`limit` examination budget across both covered passes and the ordinary scan.
+The covered-preference passes are capped to `limit / 2` examinations so the
+fallback S3-FIFO `plan` always retains at least `limit - limit / 2` budget
+(at least 1 step whenever `limit ≥ 1`) and uncovered queues cannot starve
+eviction. -/
 def planPreferring (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ) (need : Nat) :
     Plan κ :=
-  let a := coveredFirst pinned covered limit q.probation need
-  let b := coveredFirst pinned covered (limit - a.2.2) q.main (need - bytes a.1)
+  let coveredLimit := limit / 2
+  let a := coveredFirst pinned covered coveredLimit q.probation need
+  let b := coveredFirst pinned covered (coveredLimit - a.2.2) q.main (need - bytes a.1)
   let p := plan pinned (limit - a.2.2 - b.2.2)
     { q with probation := a.2.1, main := b.2.1 } (need - bytes a.1 - bytes b.1)
   { p with
@@ -882,25 +887,42 @@ theorem coveredFirst_spec (pinned covered : κ → Bool) :
       · have ih := coveredFirst_spec pinned covered window rest need
         exact ⟨ih.1, by simp only [bytes]; omega, by dsimp only; omega⟩
 
+/-- When `coveredFirst` takes no victims, the queue is returned unchanged. -/
+theorem coveredFirst_nil_unchanged (pinned covered : κ → Bool) :
+    ∀ (window : Nat) (items : List (Item κ)) (need : Nat),
+      (coveredFirst pinned covered window items need).1 = [] →
+      (coveredFirst pinned covered window items need).2.1 = items
+  | 0, _, _, _ => rfl
+  | _ + 1, [], _, _ => rfl
+  | window + 1, i :: rest, need, hnil => by
+    simp only [coveredFirst] at hnil ⊢
+    split at hnil
+    · next hz => simp [hz]
+    · split at hnil
+      · simp at hnil
+      · next hne hskip =>
+        simp only [hne, ↓reduceIte, hskip]
+        exact congrArg (i :: ·) (coveredFirst_nil_unchanged pinned covered window rest need hnil)
+
 /-- A preferring plan examines at most `limit` entries across both covered
 passes and the ordinary scan. -/
 theorem planPreferring_examined (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
     (need : Nat) : (planPreferring pinned covered limit q need).examined ≤ limit := by
-  have ha := (coveredFirst_spec pinned covered limit q.probation need).2.2
-  have hb := (coveredFirst_spec pinned covered (limit - (coveredFirst pinned covered limit
-    q.probation need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation
+  have ha := (coveredFirst_spec pinned covered (limit / 2) q.probation need).2.2
+  have hb := (coveredFirst_spec pinned covered (limit / 2 - (coveredFirst pinned covered (limit / 2)
+    q.probation need).2.2) q.main (need - bytes (coveredFirst pinned covered (limit / 2) q.probation
     need).1)).2.2
-  have hp := plan_examined pinned (limit - (coveredFirst pinned covered limit q.probation need).2.2 -
-    (coveredFirst pinned covered (limit - (coveredFirst pinned covered limit q.probation need).2.2)
-      q.main (need - bytes (coveredFirst pinned covered limit q.probation need).1)).2.2)
+  have hp := plan_examined pinned (limit - (coveredFirst pinned covered (limit / 2) q.probation need).2.2 -
+    (coveredFirst pinned covered (limit / 2 - (coveredFirst pinned covered (limit / 2) q.probation need).2.2)
+      q.main (need - bytes (coveredFirst pinned covered (limit / 2) q.probation need).1)).2.2)
     { q with
-      probation := (coveredFirst pinned covered limit q.probation need).2.1
-      main := (coveredFirst pinned covered (limit - (coveredFirst pinned covered limit q.probation
-        need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation
+      probation := (coveredFirst pinned covered (limit / 2) q.probation need).2.1
+      main := (coveredFirst pinned covered (limit / 2 - (coveredFirst pinned covered (limit / 2) q.probation
+        need).2.2) q.main (need - bytes (coveredFirst pinned covered (limit / 2) q.probation
         need).1)).2.1 }
-    (need - bytes (coveredFirst pinned covered limit q.probation need).1 -
-      bytes (coveredFirst pinned covered (limit - (coveredFirst pinned covered limit q.probation
-        need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation need).1)).1)
+    (need - bytes (coveredFirst pinned covered (limit / 2) q.probation need).1 -
+      bytes (coveredFirst pinned covered (limit / 2 - (coveredFirst pinned covered (limit / 2) q.probation
+        need).2.2) q.main (need - bytes (coveredFirst pinned covered (limit / 2) q.probation need).1)).1)
   simp only [planPreferring]
   omega
 
@@ -913,9 +935,9 @@ theorem planPreferring_spec (pinned covered : κ → Bool) (limit : Nat) (q : Qu
     (∃ first rest, p.victims = first ++ rest ∧ ∀ v ∈ first, covered v.key = true) ∧
       (∀ v ∈ p.victims, pinned v.key = false) ∧ p.examined ≤ limit ∧
       (p.satisfied = true → need ≤ bytes p.victims) := by
-  have a := coveredFirst_spec pinned covered limit q.probation need
-  have b := coveredFirst_spec pinned covered (limit - (coveredFirst pinned covered limit
-    q.probation need).2.2) q.main (need - bytes (coveredFirst pinned covered limit q.probation
+  have a := coveredFirst_spec pinned covered (limit / 2) q.probation need
+  have b := coveredFirst_spec pinned covered (limit / 2 - (coveredFirst pinned covered (limit / 2)
+    q.probation need).2.2) q.main (need - bytes (coveredFirst pinned covered (limit / 2) q.probation
     need).1)
   refine ⟨⟨_, _, rfl, fun v mem => ?_⟩, fun v mem => ?_,
     planPreferring_examined pinned covered limit q need, fun satisfied => ?_⟩
@@ -930,6 +952,189 @@ theorem planPreferring_spec (pinned covered : κ → Bool) (limit : Nat) (q : Qu
   · have frees := plan_frees pinned _ _ _ satisfied
     simp only [planPreferring, bytes_append]
     omega
+
+/-- Every item in `coveredFirst`'s victims or remaining queue came from `items`. -/
+theorem coveredFirst_mem (pinned covered : κ → Bool) :
+    ∀ (window : Nat) (items : List (Item κ)) (need : Nat) (v : Item κ),
+      v ∈ (coveredFirst pinned covered window items need).1 ∨
+        v ∈ (coveredFirst pinned covered window items need).2.1 →
+      v ∈ items
+  | 0, items, _, _, h => by
+    simp only [coveredFirst, List.not_mem_nil, false_or] at h
+    exact h
+  | _ + 1, [], _, _, h => by simp [coveredFirst] at h
+  | window + 1, i :: rest, need, v, h => by
+    simp only [coveredFirst] at h
+    split at h
+    · simp only [List.not_mem_nil, false_or] at h
+      exact h
+    · split at h
+      · rcases h with hV | hR
+        · rcases List.mem_cons.mp hV with rfl | hTl
+          · exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest (need - i.size) v (.inl hTl))
+        · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest (need - i.size) v (.inr hR))
+      · rcases h with hV | hR
+        · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest need v (.inl hV))
+        · rcases List.mem_cons.mp hR with rfl | hTl
+          · exact List.mem_cons_self
+          · exact List.mem_cons_of_mem _ (coveredFirst_mem pinned covered window rest need v (.inr hTl))
+
+/-- With distinct keys in `items`, `coveredFirst` partitions keys without
+duplicating any key across victims and the remaining queue. -/
+theorem coveredFirst_distinct (pinned covered : κ → Bool) :
+    ∀ (window : Nat) (items : List (Item κ)) (need : Nat),
+      (items.map (·.key)).Nodup →
+      ((coveredFirst pinned covered window items need).1.map (·.key) ++
+        (coveredFirst pinned covered window items need).2.1.map (·.key)).Nodup
+  | 0, items, _, hNodup => by simpa [coveredFirst] using hNodup
+  | _ + 1, [], _, _ => by simp [coveredFirst]
+  | window + 1, i :: rest, need, hNodup => by
+    simp only [List.map_cons, List.nodup_cons] at hNodup
+    obtain ⟨hNotInRest, hRestNodup⟩ := hNodup
+    simp only [coveredFirst]
+    split
+    · simp only [List.map_nil, List.nil_append, List.map_cons, List.nodup_cons]
+      exact ⟨hNotInRest, hRestNodup⟩
+    · split
+      · have ih := coveredFirst_distinct pinned covered window rest (need - i.size) hRestNodup
+        simp only [List.map_cons, List.cons_append, List.nodup_cons]
+        refine ⟨fun hIn => hNotInRest ?_, ih⟩
+        rcases List.mem_append.mp hIn with h1 | h2
+        · obtain ⟨v, hv, hEq⟩ := List.mem_map.mp h1
+          exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered window rest (need - i.size) v (.inl hv), hEq⟩
+        · obtain ⟨v, hv, hEq⟩ := List.mem_map.mp h2
+          exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered window rest (need - i.size) v (.inr hv), hEq⟩
+      · have ih := coveredFirst_distinct pinned covered window rest need hRestNodup
+        have hNotInBoth : i.key ∉ (coveredFirst pinned covered window rest need).1.map (·.key) ∧
+            i.key ∉ (coveredFirst pinned covered window rest need).2.1.map (·.key) := by
+          constructor <;> intro hIn <;>
+            (obtain ⟨v, hv, hEq⟩ := List.mem_map.mp hIn;
+             exact hNotInRest (List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered window rest need v
+               (by first | exact .inl hv | exact .inr hv), hEq⟩))
+        simp only [List.map_cons, List.nodup_append, List.nodup_cons] at ih ⊢
+        refine ⟨ih.1, ⟨hNotInBoth.2, ih.2.1⟩, fun a ha b hb => ?_⟩
+        rcases List.mem_cons.mp hb with rfl | hbTl
+        · exact fun hEq => hNotInBoth.1 (hEq ▸ ha)
+        · exact ih.2.2 a ha b hbTl
+
+/-- With distinct keys in `q`, `planPreferring`'s victims are distinct and none
+of them remains in its output queues. -/
+theorem planPreferring_distinct (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
+    (need : Nat) (distinct : q.keys.Nodup) :
+    ((planPreferring pinned covered limit q need).victims.map (·.key) ++
+      (planPreferring pinned covered limit q need).queues.keys).Nodup := by
+  unfold planPreferring
+  dsimp only
+  let a := coveredFirst pinned covered (limit / 2) q.probation need
+  let b := coveredFirst pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1)
+  let qMid : Queues κ := { q with probation := a.2.1, main := b.2.1 }
+  let p := plan pinned (limit - a.2.2 - b.2.2) qMid (need - bytes a.1 - bytes b.1)
+  simp only [Queues.keys, List.map_append, List.nodup_append] at distinct
+  obtain ⟨hProbNd, hMainNd, hDisjOrig⟩ := distinct
+  have haNd := coveredFirst_distinct pinned covered (limit / 2) q.probation need hProbNd
+  have hbNd := coveredFirst_distinct pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) hMainNd
+  have hSubA : ∀ k ∈ a.1.map (·.key) ++ a.2.1.map (·.key), k ∈ q.probation.map (·.key) := by
+    intro k hk
+    rcases List.mem_append.mp hk with h1 | h2
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h1
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2) q.probation need v (.inl hv), rfl⟩
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h2
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2) q.probation need v (.inr hv), rfl⟩
+  have hSubB : ∀ k ∈ b.1.map (·.key) ++ b.2.1.map (·.key), k ∈ q.main.map (·.key) := by
+    intro k hk
+    rcases List.mem_append.mp hk with h1 | h2
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h1
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) v (.inl hv), rfl⟩
+    · obtain ⟨v, hv, rfl⟩ := List.mem_map.mp h2
+      exact List.mem_map.mpr ⟨v, coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) v (.inr hv), rfl⟩
+  have hMidNd : qMid.keys.Nodup := by
+    simp only [qMid, Queues.keys, List.map_append, List.nodup_append]
+    exact ⟨(List.nodup_append.mp haNd).2.1, (List.nodup_append.mp hbNd).2.1,
+      fun x hx y hy => hDisjOrig x (hSubA x (List.mem_append_right _ hx))
+        y (hSubB y (List.mem_append_right _ hy))⟩
+  have hpNd := plan_distinct pinned (limit - a.2.2 - b.2.2) qMid (need - bytes a.1 - bytes b.1) hMidNd
+  have hpKeys := plan_keys pinned (limit - a.2.2 - b.2.2) qMid (need - bytes a.1 - bytes b.1)
+  have haDisj := (List.nodup_append.mp haNd).2.2
+  have hbDisj := (List.nodup_append.mp hbNd).2.2
+  simp only [List.map_append, List.append_assoc, List.nodup_append] at haNd hbNd hpNd ⊢
+  refine ⟨haNd.1, ⟨hbNd.1, hpNd, fun x hx y hy => ?_⟩, fun x hx y hy => ?_⟩
+  · have hyMid : y ∈ a.2.1.map (·.key) ∨ y ∈ b.2.1.map (·.key) := by
+      have hIn := hpKeys y (by simpa [List.mem_append] using hy)
+      simpa [qMid, Queues.keys, List.mem_append] using hIn
+    rcases hyMid with hyA | hyB
+    · exact fun hEq => hDisjOrig y (hSubA y (List.mem_append_right _ hyA)) x (hSubB x (List.mem_append_left _ hx)) hEq.symm
+    · exact hbDisj x hx y hyB
+  · rcases List.mem_append.mp hy with hyB | hyP
+    · exact hDisjOrig x (hSubA x (List.mem_append_left _ hx)) y (hSubB y (List.mem_append_left _ hyB))
+    · have hyMid : y ∈ a.2.1.map (·.key) ∨ y ∈ b.2.1.map (·.key) := by
+        have hIn := hpKeys y (by simpa [List.mem_append] using hyP)
+        simpa [qMid, Queues.keys, List.mem_append] using hIn
+      rcases hyMid with hyA | hyB
+      · exact haDisj x hx y hyA
+      · exact hDisjOrig x (hSubA x (List.mem_append_left _ hx)) y (hSubB y (List.mem_append_right _ hyB))
+
+/-- Every victim chosen by `planPreferring` is an entry held in `q`, with its size. -/
+theorem planPreferring_victims_held (pinned covered : κ → Bool) (limit : Nat) (q : Queues κ)
+    (need : Nat) :
+    ∀ v ∈ (planPreferring pinned covered limit q need).victims, (v.key, v.size) ∈ q.held := by
+  unfold planPreferring
+  dsimp only
+  let a := coveredFirst pinned covered (limit / 2) q.probation need
+  let b := coveredFirst pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1)
+  let qMid : Queues κ := { q with probation := a.2.1, main := b.2.1 }
+  intro v hv
+  simp only [List.mem_append] at hv
+  simp only [Queues.held, List.mem_map, List.mem_append]
+  rcases hv with (hA | hB) | hP
+  · exact ⟨v, .inl (coveredFirst_mem pinned covered (limit / 2) q.probation need v (.inl hA)), rfl⟩
+  · exact ⟨v, .inr (coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) v (.inl hB)), rfl⟩
+  · have hMid := plan_victims_held pinned (limit - a.2.2 - b.2.2) qMid
+      (need - bytes a.1 - bytes b.1) v hP
+    simp only [qMid, Queues.held, List.mem_map, List.mem_append] at hMid
+    obtain ⟨w, hwA | hwB, hPair⟩ := hMid
+    · exact ⟨w, .inl (coveredFirst_mem pinned covered (limit / 2) q.probation need w (.inr hwA)), hPair⟩
+    · exact ⟨w, .inr (coveredFirst_mem pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) w (.inr hwB)), hPair⟩
+
+/-- `planPreferring` cannot be starved by uncovered queue prefixes: whenever
+`0 < need`, at least one entry in either queue is unpinned, and `limit` is at
+least `2 * (probation.length + main.length + 1)^2`, `planPreferring` always
+finds at least one victim (either a covered entry or via fallback to S3-FIFO
+`plan`). -/
+theorem planPreferring_falls_back {pinned covered : κ → Bool} {limit need : Nat} {q : Queues κ}
+    (hneed : 0 < need) (unpinned : ∃ i ∈ q.probation ++ q.main, pinned i.key = false)
+    (budget : 2 * ((q.probation.length + q.main.length + 1) *
+      (q.probation.length + q.main.length + 1)) ≤ limit) :
+    (planPreferring pinned covered limit q need).victims ≠ [] := by
+  unfold planPreferring
+  dsimp only
+  generalize haDef : coveredFirst pinned covered (limit / 2) q.probation need = a
+  generalize hbDef : coveredFirst pinned covered (limit / 2 - a.2.2) q.main (need - bytes a.1) = b
+  cases ha1 : a.1 with
+  | cons v vs => simp
+  | nil =>
+    cases hb1 : b.1 with
+    | cons w ws => simp
+    | nil =>
+      have haSpec := (coveredFirst_spec pinned covered (limit / 2) q.probation need).2.2
+      rw [haDef] at haSpec
+      have hbSpec := (coveredFirst_spec pinned covered (limit / 2 - a.2.2) q.main
+        (need - bytes a.1)).2.2
+      rw [hbDef] at hbSpec
+      have haUnchanged := coveredFirst_nil_unchanged pinned covered (limit / 2) q.probation need
+        (by rw [haDef]; exact ha1)
+      rw [haDef] at haUnchanged
+      have hbUnchanged := coveredFirst_nil_unchanged pinned covered (limit / 2 - a.2.2) q.main
+        (need - bytes a.1) (by rw [hbDef]; exact hb1)
+      rw [hbDef] at hbUnchanged
+      have hqEq : ({ q with probation := a.2.1, main := b.2.1 } : Queues κ) = q := by
+        cases q
+        simp [haUnchanged, hbUnchanged]
+      have hRemBudget : (q.probation.length + q.main.length + 1) *
+          (q.probation.length + q.main.length + 1) ≤ limit - a.2.2 - b.2.2 := by
+        omega
+      have hPlan := scan_falls_back (pinned := pinned) (q := q) hneed unpinned hRemBudget
+      simpa [hqEq, ha1, hb1, bytes] using hPlan
 
 /-! ## Eviction applied to the cache
 
@@ -950,8 +1155,9 @@ they hold is a resident entry of that size. -/
 structure Tracks (q : Queues κ) (s : State κ) : Prop where
   /-- A key is queued once. -/
   distinct : q.keys.Nodup
-  /-- A queued entry is resident with the size the queue recorded. -/
-  resident : ∀ x ∈ q.held, ∃ e ∈ s.entries, e.key = x.1 ∧ e.size = x.2 ∧ e.place = .resident
+  /-- A queued entry is resident with the quota charge the queue recorded. -/
+  resident : ∀ x ∈ q.held,
+    ∃ e ∈ s.entries, e.key = x.1 ∧ e.charge s.diskCharge = x.2 ∧ e.place = .resident
 
 /-- Deletes one key: rename away, then unlink. A refused step is skipped. -/
 def evictOne (measure : Bytes → κ) (s : State κ) (k : κ) : State κ :=
@@ -1008,14 +1214,15 @@ theorem evictOne_frees {measure : Bytes → κ} {s : State κ} {e : Entry κ} (i
       (evictOne measure s e.key).entries = remove e.key s.entries ∧
       (evictOne measure s e.key).leases = s.leases ∧ (evictOne measure s e.key).now = s.now ∧
       (evictOne measure s e.key).limit = s.limit ∧
+      (evictOne measure s e.key).diskCharge = s.diskCharge ∧
       (evictOne measure s e.key).reservations = s.reservations ∧
-      (evictOne measure s e.key).ledger.total + e.size = s.ledger.total := by
+      (evictOne measure s e.key).ledger.total + e.charge s.diskCharge = s.ledger.total := by
   have found := find_mem inv.distinct mem
-  obtain ⟨u, retired, uEntries, uQuarantined, uLeases, uNow, uLimit, uReservations⟩ :
+  obtain ⟨u, retired, uEntries, uQuarantined, uLeases, uNow, uLimit, uCharge, uReservations⟩ :
       ∃ u, apply measure s (.retire e.key) = some u ∧
         u.entries = update e.key (fun x => { x with place := .pending }) s.entries ∧
         u.quarantined = s.quarantined ∧
-        u.leases = s.leases ∧ u.now = s.now ∧ u.limit = s.limit ∧
+        u.leases = s.leases ∧ u.now = s.now ∧ u.limit = s.limit ∧ u.diskCharge = s.diskCharge ∧
         u.reservations = s.reservations := by
     simp [apply, found, resident, unpinned]
   have invU := inv_step inv retired
@@ -1024,10 +1231,10 @@ theorem evictOne_frees {measure : Bytes → κ} {s : State κ} {e : Entry κ} (i
     simpa using update_mem (k := e.key) (g := fun x => { x with place := .pending }) mem
   have found' : find e.key u.entries = some { e with place := .pending } :=
     find_mem invU.distinct moved
-  obtain ⟨t, unlinked, tEntries, tQuarantined, tLeases, tNow, tLimit, tReservations⟩ :
+  obtain ⟨t, unlinked, tEntries, tQuarantined, tLeases, tNow, tLimit, tCharge, tReservations⟩ :
       ∃ t, apply measure u (.unlink e.key) = some t ∧ t.entries = remove e.key u.entries ∧
         t.quarantined = u.quarantined ∧
-        t.leases = u.leases ∧ t.now = u.now ∧ t.limit = u.limit ∧
+        t.leases = u.leases ∧ t.now = u.now ∧ t.limit = u.limit ∧ t.diskCharge = u.diskCharge ∧
         t.reservations = u.reservations := by
     simp [apply, found']
   have invT := inv_step invU unlinked
@@ -1035,22 +1242,22 @@ theorem evictOne_frees {measure : Bytes → κ} {s : State κ} {e : Entry κ} (i
     rw [tEntries, uEntries]
     exact remove_update (k := e.key) (g := fun x => { x with place := .pending }) (fun _ => rfl)
       s.entries
-  have sums := sums_remove inv.distinct mem
+  have sums := sums_remove s.diskCharge inv.distinct mem
   simp only [resident, Place.charged, Place.leaving, ↓reduceIte, Bool.false_eq_true] at sums
   have evicted : evictOne measure s e.key = t := by
     simp [evictOne, retired, unlinked]
   have r := invT.resident
   have p := invT.pending
   have v := invT.reserved
-  rw [gone, tQuarantined, uQuarantined] at r
-  rw [gone] at p
+  rw [gone, tQuarantined, uQuarantined, tCharge, uCharge] at r
+  rw [gone, tCharge, uCharge] at p
   rw [tReservations, uReservations] at v
   have r₀ := inv.resident
   have p₀ := inv.pending
   have v₀ := inv.reserved
   rw [evicted]
   refine ⟨by simp [retired], gone, tLeases.trans uLeases, tNow.trans uNow, tLimit.trans uLimit,
-    tReservations.trans uReservations, ?_⟩
+    tCharge.trans uCharge, tReservations.trans uReservations, ?_⟩
   simp only [Ledger.total]
   omega
 
@@ -1059,21 +1266,22 @@ exactly their bytes and changes neither the limit nor the reservations. -/
 theorem evict_frees {measure : Bytes → κ} :
     ∀ (victims : List (Item κ)) {s : State κ}, Inv s → (victims.map (·.key)).Nodup →
       (∀ v ∈ victims, ∃ e ∈ s.entries,
-        e.key = v.key ∧ e.size = v.size ∧ e.place = .resident ∧ pinned s e.key = false) →
+        e.key = v.key ∧ e.charge s.diskCharge = v.size ∧ e.place = .resident ∧
+          pinned s e.key = false) →
       (evict measure s victims).ledger.total + bytes victims = s.ledger.total ∧
         (evict measure s victims).limit = s.limit ∧
         (evict measure s victims).reservations = s.reservations
   | [], _, _, _, _ => ⟨rfl, rfl, rfl⟩
   | v :: rest, s, inv, distinct, ok => by
     obtain ⟨e, mem, key, size, resident, unpinned⟩ := ok v (List.mem_cons_self ..)
-    obtain ⟨_, entries, leases, now, limit, reservations, total⟩ :=
+    obtain ⟨_, entries, leases, now, limit, charge, reservations, total⟩ :=
       evictOne_frees (measure := measure) inv mem resident unpinned
-    rw [key] at entries leases now limit reservations total
+    rw [key] at entries leases now limit charge reservations total
     simp only [List.map_cons, List.nodup_cons, List.mem_map, not_exists, not_and] at distinct
     have ih := evict_frees (measure := measure) rest (evictOne_inv inv v.key) distinct.2
       fun w later => by
         obtain ⟨x, member, xkey, xsize, xres, xpin⟩ := ok w (List.mem_cons_of_mem _ later)
-        refine ⟨x, ?_, xkey, xsize, xres, ?_⟩
+        refine ⟨x, ?_, xkey, charge ▸ xsize, xres, ?_⟩
         · rw [entries]
           exact List.mem_filter.mpr ⟨member, by
             simpa [xkey] using fun same : w.key = v.key => distinct.1 w later same⟩
@@ -1087,11 +1295,117 @@ unpinned entry, so `Cache.apply (.retire ...)` accepts each in turn. -/
 theorem plan_evictable {s : State κ} {q : Queues κ} (tracks : Tracks q s) (limit need : Nat) :
     ((plan (pinned s) limit q need).victims.map (·.key)).Nodup ∧
       ∀ v ∈ (plan (pinned s) limit q need).victims, ∃ e ∈ s.entries,
-        e.key = v.key ∧ e.size = v.size ∧ e.place = .resident ∧ pinned s e.key = false := by
+        e.key = v.key ∧ e.charge s.diskCharge = v.size ∧ e.place = .resident ∧
+          pinned s e.key = false := by
   refine ⟨(List.nodup_append.mp (plan_distinct _ limit q need tracks.distinct)).1, fun v mem => ?_⟩
   obtain ⟨e, member, key, size, resident⟩ :=
     tracks.resident _ (plan_victims_held _ limit q need v mem)
   exact ⟨e, member, key, size, resident, key ▸ plan_spares _ limit q need v mem⟩
+
+omit [DecidableEq κ] in
+private theorem plan_queues_held (pinned : κ → Bool) :
+    ∀ (limit : Nat) (q : Queues κ) (need : Nat) (x : κ × Nat),
+      x ∈ (plan pinned limit q need).queues.held → x ∈ q.held
+  | 0, _, _, _, hx => by simpa [plan] using hx
+  | limit + 1, q, need, x, hx => by
+    simp only [plan] at hx
+    split at hx
+    · exact hx
+    · split at hx
+      · exact hx
+      · next outcome q' found =>
+        exact (scan_spec found).held x (plan_queues_held pinned limit q' _ x hx)
+
+private theorem evictOne_preserves_other {measure : Bytes → κ} {s : State κ} {k : κ}
+    {e : Entry κ} (hMem : e ∈ s.entries) (hNe : e.key ≠ k) :
+    e ∈ (evictOne measure s k).entries ∧ (evictOne measure s k).diskCharge = s.diskCharge := by
+  unfold evictOne
+  cases hRet : apply measure s (.retire k) with
+  | none => exact ⟨hMem, rfl⟩
+  | some u =>
+    simp only [apply] at hRet
+    cases hFind : find k s.entries with
+    | none => simp [hFind] at hRet
+    | some entry =>
+      rw [hFind] at hRet
+      simp only at hRet
+      split at hRet
+      · cases hRet
+        have hInU : e ∈ update k (fun x => { x with place := .pending }) s.entries :=
+          List.mem_map.mpr ⟨e, hMem, by simp [hNe]⟩
+        let u' : State κ := { s with
+          entries := update k (fun x => { x with place := .pending }) s.entries
+          ledger := { s.ledger with
+            resident := s.ledger.resident - entry.charge s.diskCharge
+            pending := s.ledger.pending + entry.charge s.diskCharge } }
+        change e ∈ ((apply measure u' (.unlink k)).getD u').entries ∧
+          ((apply measure u' (.unlink k)).getD u').diskCharge = s.diskCharge
+        cases hUnl : apply measure u' (.unlink k) with
+        | none => exact ⟨hInU, rfl⟩
+        | some t =>
+          simp only [apply, u'] at hUnl
+          cases hFind2 : find k (update k (fun x => { x with place := .pending }) s.entries) with
+          | none => simp [hFind2] at hUnl
+          | some entry2 =>
+            rw [hFind2] at hUnl
+            simp only at hUnl
+            split at hUnl
+            · cases hUnl
+              exact ⟨List.mem_filter.mpr ⟨hInU, by simpa using hNe⟩, rfl⟩
+            · cases hUnl
+      · cases hRet
+
+private theorem evict_preserves_other {measure : Bytes → κ} :
+    ∀ (victims : List (Item κ)) {s : State κ} {e : Entry κ},
+      e ∈ s.entries → e.key ∉ victims.map (·.key) →
+      e ∈ (evict measure s victims).entries ∧ (evict measure s victims).diskCharge = s.diskCharge
+  | [], _, _, hMem, _ => ⟨hMem, rfl⟩
+  | v :: rest, s, e, hMem, hNotIn => by
+    simp only [List.map_cons, List.mem_cons, not_or] at hNotIn
+    have ⟨hMem1, hCh1⟩ := evictOne_preserves_other (measure := measure) hMem hNotIn.1
+    have ⟨hMem2, hCh2⟩ := evict_preserves_other (measure := measure) rest hMem1 hNotIn.2
+    exact ⟨hMem2, hCh2.trans hCh1⟩
+
+/-- Reserve-then-evict preserves `Tracks q' t`: the remaining queues still have
+distinct keys and every queued entry remains resident in `t` with the exact
+recorded quota charge. -/
+theorem reserveEvicting_tracks {measure : Bytes → κ} {scanLimit id amount : Nat} {s t : State κ}
+    {q q' : Queues κ} (tracks : Tracks q s)
+    (h : reserveEvicting measure scanLimit s q id amount = some (t, q')) :
+    Tracks q' t := by
+  unfold reserveEvicting at h
+  dsimp only at h
+  split at h
+  · let p := plan (pinned s) scanLimit q (s.ledger.total + amount - s.limit)
+    cases reserved : apply measure (evict measure s p.victims) (.reserve id amount) with
+    | none => simp [p, reserved] at h
+    | some u =>
+      simp only [p, reserved, Option.map_some, Option.some.injEq, Prod.mk.injEq] at h
+      obtain ⟨rfl, rfl⟩ := h
+      have hNd := plan_distinct (pinned s) scanLimit q (s.ledger.total + amount - s.limit) tracks.distinct
+      have hNdParts := List.nodup_append.mp hNd
+      refine ⟨hNdParts.2.1, fun x hx => ?_⟩
+      have hxInQ : x ∈ q.held := plan_queues_held (pinned s) scanLimit q _ x hx
+      obtain ⟨e, heMem, heKey, heCharge, heRes⟩ := tracks.resident x hxInQ
+      have hxInKeys : x.1 ∈ p.queues.keys := by
+        simp only [Queues.held, List.mem_map] at hx
+        obtain ⟨item, hItem, hPair⟩ := hx
+        have hK : item.key = x.1 := (Prod.mk.inj hPair).1
+        simp only [Queues.keys, List.mem_map, List.mem_append]
+        rcases List.mem_append.mp hItem with h1 | h2
+        · exact ⟨item, .inl h1, hK⟩
+        · exact ⟨item, .inr h2, hK⟩
+      have hNotVictim : e.key ∉ p.victims.map (·.key) := by
+        rw [heKey]
+        intro hInV
+        exact hNdParts.2.2 x.1 hInV x.1 hxInKeys rfl
+      have ⟨hStillIn, hChEq⟩ := evict_preserves_other (measure := measure) p.victims heMem hNotVictim
+      simp only [apply] at reserved
+      split at reserved
+      · cases reserved
+        exact ⟨e, hStillIn, heKey, hChEq ▸ heCharge, heRes⟩
+      · cases reserved
+  · simp at h
 
 /-- Reserve-then-evict keeps the invariant, and a result records the
 reservation. A refusal is `none`: the caller's state is untouched, so no

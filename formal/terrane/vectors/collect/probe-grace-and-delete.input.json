@@ -1,0 +1,33 @@
+{
+  "graph": [],
+  "timing": {
+    "writerTtl": 100,
+    "readerTtl": 100,
+    "listLag": 50,
+    "grace": 300
+  },
+  "state": {
+    "now": 100,
+    "lease": 1
+  },
+  "steps": [
+    {
+      "op": "createProbe",
+      "key": "PROBE/abc"
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "PROBE/abc"
+    },
+    {
+      "op": "tick",
+      "elapsed": 300
+    },
+    {
+      "op": "deleteProbe",
+      "epoch": 1,
+      "key": "PROBE/abc"
+    }
+  ]
+}

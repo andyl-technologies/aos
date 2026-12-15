@@ -120,9 +120,11 @@ def cli (j : Json) : Except String Json := do
 input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                     "location": STRING, "home": BOOL}, ...],
          "issuers": [HEX, ...],
-         "cache": null | {"directory": STRING, "limit": N, "grace": N},
+         "cache": null | {"directory": STRING, "limit": N, "grace": N,
+                          "tokenFile": STRING | null},
          "caches": [{"domain": STRING, "directory": STRING, "projectId": N,
-                     "limit": N, "grace": N}, ...],
+                     "limit": N, "grace": N, "maxInodes": N,
+                     "tokenFile": STRING | null}, ...],
          "exposures": [{"view": STRING,
                         "domain": STRING,
                         "surface": "mount" | "image" | "nix" | "reapi"
@@ -131,13 +133,35 @@ input:  {"tiers": [{"kind": "directory" | "shared" | "bucket" | "gateway",
                         "reader": "pinned" | "following",
                         "writer": null | "manual" | "onFsync",
                         "tokenFile": STRING,
-                        "retention": N | null}, ...],
+                        "retention": N | null,
+                        "selector": STRING | null,
+                        "freshness": STRING | null,
+                        "quotaBytes": N | null}, ...],
          "stagingAge": N,
-         "timing": {"window": N, "grace": N, "delay": N, "skew": N,
-                    "listLag": N},
+         "timing": {"writerTtl": N, "readerTtl": N, "listLag": N,
+                    "grace": N, "variantTtl": N},
          "gateway": null | {"address": STRING, "tlsCert": STRING | null,
-                            "tlsKey": STRING | null, "maxPack": N},
-         "ipcDir": STRING | null}
+                            "tlsKey": STRING | null, "maxPack": N,
+                            "defaultSelector": STRING | null,
+                            "maxScanLimit": N,
+                            "accessTouchTokenFile": STRING | null},
+         "ipcDir": STRING | null,
+         "catalog": null | {"catalogId": HEX, "snapshotKeys": [HEX, ...],
+                            "tsKeys": [HEX, ...], "compactLeaseTerm": N,
+                            "compactLeaseMargin": N, "minFreshness": N | null,
+                            "quorumRules": [{"labelKey": STRING, "labelValue": STRING,
+                                             "authorizedEndorsers": [HEX, ...],
+                                             "threshold": N}, ...],
+                            "routes": [{"prefix": STRING, "cred": STRING,
+                                        "bucket": STRING,
+                                        "mode": "readWrite" | "createSwap"
+                                              | "createOnly" | "readOnly"}, ...]},
+         "compactor": null | {"holder": STRING, "snapshotKeyFile": STRING,
+                              "tsKeyFile": STRING, "pollSeconds": N,
+                              "timestampTtl": N, "bloomBits": N,
+                              "trustedTouchWriters": [STRING, ...]},
+         "gc": null | {"holder": STRING, "leaseTerm": N, "leaseMargin": N,
+                       "sweepSeconds": N}}
 output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
      or {"error": "unknownKey", "key": STRING}
 ```
@@ -145,8 +169,9 @@ output: {"problems": [{"problem": CODE, "about": [STRING, ...]}, ...]}
 The input is a `Terrane.Config` with the field names of the structure, which
 are also the keys of the TOML file. The answer is `Terrane.Config.problems`
 in order, each as `Problem.code`; an empty list is a valid configuration.
-`domain`, `retention`, `stagingAge`, `timing`, `caches`, `gateway`, and
-`ipcDir` may be left out and then have the structure's defaults. An unknown
+`domain`, `retention`, `selector`, `freshness`, `quotaBytes`, `stagingAge`,
+`timing`, `caches`, `gateway`, `ipcDir`, `catalog`, `compactor`, and `gc` may
+be left out and then have the structure's defaults. An unknown
 key at any object level is refused with `{"error": "unknownKey", "key": ...}`.
 Any other required field that is missing, or a field of the wrong JSON type,
 is an error of the command, not a problem. -/
@@ -163,15 +188,31 @@ def checkKnownKeys (allowed : List String) (j : Json) : Except String Unit := do
 
 /-- Allowed keys at each configuration object level. -/
 def configAllowedKeys : List String :=
-  ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway", "ipcDir"]
+  ["tiers", "issuers", "cache", "caches", "exposures", "stagingAge", "timing", "gateway",
+    "ipcDir", "catalog", "compactor", "gc"]
 
 def tierAllowedKeys : List String := ["kind", "location", "home"]
-def cacheAllowedKeys : List String := ["directory", "limit", "grace"]
-def domainCacheAllowedKeys : List String := ["domain", "directory", "projectId", "limit", "grace"]
+def cacheAllowedKeys : List String := ["directory", "limit", "grace", "tokenFile"]
+def domainCacheAllowedKeys : List String :=
+  ["domain", "directory", "projectId", "limit", "grace", "maxInodes", "tokenFile"]
 def exposureAllowedKeys : List String :=
-  ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention"]
-def timingAllowedKeys : List String := ["window", "grace", "delay", "skew", "listLag"]
-def gatewayAllowedKeys : List String := ["address", "tlsCert", "tlsKey", "maxPack"]
+  ["view", "domain", "surface", "endpoint", "reader", "writer", "tokenFile", "retention",
+    "selector", "freshness", "quotaBytes"]
+def timingAllowedKeys : List String := ["writerTtl", "readerTtl", "listLag", "grace", "variantTtl"]
+def catalogAllowedKeys : List String :=
+  ["catalogId", "snapshotKeys", "tsKeys", "compactLeaseTerm", "compactLeaseMargin",
+    "minFreshness", "quorumRules", "routes"]
+def quorumRuleAllowedKeys : List String :=
+  ["labelKey", "labelValue", "authorizedEndorsers", "threshold"]
+def routeAllowedKeys : List String := ["prefix", "cred", "bucket", "mode"]
+def gatewayAllowedKeys : List String :=
+  ["address", "tlsCert", "tlsKey", "maxPack", "defaultSelector", "maxScanLimit",
+    "accessTouchTokenFile"]
+def compactorAllowedKeys : List String :=
+  ["holder", "snapshotKeyFile", "tsKeyFile", "pollSeconds", "timestampTtl", "bloomBits",
+    "trustedTouchWriters"]
+def gcAllowedKeys : List String :=
+  ["holder", "leaseTerm", "leaseMargin", "sweepSeconds"]
 
 /-- Finds the first unknown key in a JSON object or any of its known nested
 configuration tables. -/
@@ -195,6 +236,21 @@ def unknownConfigKey (j : Json) : Except String (Option String) := do
   if let .ok gateway := j.getObjVal? "gateway" then
     if gateway != .null then
       if let some key ← firstUnknownKey gatewayAllowedKeys gateway then return some key
+  if let .ok cat := j.getObjVal? "catalog" then
+    if cat != .null then
+      if let some key ← firstUnknownKey catalogAllowedKeys cat then return some key
+      if let .ok rules := cat.getObjValAs? (List Json) "quorumRules" then
+        for rule in rules do
+          if let some key ← firstUnknownKey quorumRuleAllowedKeys rule then return some key
+      if let .ok routes := cat.getObjValAs? (List Json) "routes" then
+        for route in routes do
+          if let some key ← firstUnknownKey routeAllowedKeys route then return some key
+  if let .ok comp := j.getObjVal? "compactor" then
+    if comp != .null then
+      if let some key ← firstUnknownKey compactorAllowedKeys comp then return some key
+  if let .ok gc := j.getObjVal? "gc" then
+    if gc != .null then
+      if let some key ← firstUnknownKey gcAllowedKeys gc then return some key
   return none
 
 /-- Reads a disclosure domain from a JSON string (`"public"` or private name). -/
@@ -215,12 +271,20 @@ def tierFromJson (j : Json) : Except String Config.Tier := do
 /-- Reads one per-domain cache. -/
 def domainCacheFromJson (j : Json) : Except String Config.DomainCache := do
   checkKnownKeys domainCacheAllowedKeys j
+  let maxInodes ← match j.getObjVal? "maxInodes" with
+    | .ok .null | .error _ => pure 1048576
+    | .ok v => v.getNat?
+  let tokenFile ← match j.getObjVal? "tokenFile" with
+    | .ok .null | .error _ => pure none
+    | .ok v => pure (some (← v.getStr?).toList)
   return {
     domain := configDomainFromJson (← j.getObjValAs? String "domain")
     directory := (← j.getObjValAs? String "directory").toList
     projectId := ← j.getObjValAs? Nat "projectId"
     limit := ← j.getObjValAs? Nat "limit"
     grace := ← j.getObjValAs? Nat "grace"
+    maxInodes
+    tokenFile
   }
 
 /-- Reads the optional gateway listener block. -/
@@ -233,11 +297,62 @@ def gatewayFromJson (j : Json) : Except String Config.GatewayListen := do
   let maxPack ← match j.getObjVal? "maxPack" with
     | .error _ => pure 134217728
     | .ok v => v.getNat?
+  let maxScanLimit ← match j.getObjVal? "maxScanLimit" with
+    | .ok .null | .error _ => pure 1000
+    | .ok v => v.getNat?
   return {
     address := (← j.getObjValAs? String "address").toList
     tlsCert := ← optPath "tlsCert"
     tlsKey := ← optPath "tlsKey"
     maxPack
+    defaultSelector := ← optPath "defaultSelector"
+    maxScanLimit
+    accessTouchTokenFile := ← optPath "accessTouchTokenFile"
+  }
+
+/-- Reads the optional `[compactor]` daemon block. -/
+def compactorFromJson (j : Json) : Except String Config.CompactorConfig := do
+  checkKnownKeys compactorAllowedKeys j
+  let pollSeconds ← match j.getObjVal? "pollSeconds" with
+    | .ok .null | .error _ => pure 60
+    | .ok v => v.getNat?
+  let timestampTtl ← match j.getObjVal? "timestampTtl" with
+    | .ok .null | .error _ => pure 300
+    | .ok v => v.getNat?
+  let bloomBits ← match j.getObjVal? "bloomBits" with
+    | .ok .null | .error _ => pure 65536
+    | .ok v => v.getNat?
+  let trustedTouchWriters ← match j.getObjVal? "trustedTouchWriters" with
+    | .ok .null | .error _ => pure []
+    | .ok arr =>
+      (← arr.getArr?).toList.mapM fun v => do pure (Reference.Tree.utf8 (← v.getStr?))
+  return {
+    holder := (← j.getObjValAs? String "holder").toList
+    snapshotKeyFile := (← j.getObjValAs? String "snapshotKeyFile").toList
+    tsKeyFile := (← j.getObjValAs? String "tsKeyFile").toList
+    pollSeconds
+    timestampTtl
+    bloomBits
+    trustedTouchWriters
+  }
+
+/-- Reads the optional `[gc]` daemon block. -/
+def gcFromJson (j : Json) : Except String Config.GcConfig := do
+  checkKnownKeys gcAllowedKeys j
+  let leaseTerm ← match j.getObjVal? "leaseTerm" with
+    | .ok .null | .error _ => pure 300
+    | .ok v => v.getNat?
+  let leaseMargin ← match j.getObjVal? "leaseMargin" with
+    | .ok .null | .error _ => pure 30
+    | .ok v => v.getNat?
+  let sweepSeconds ← match j.getObjVal? "sweepSeconds" with
+    | .ok .null | .error _ => pure 600
+    | .ok v => v.getNat?
+  return {
+    holder := (← j.getObjValAs? String "holder").toList
+    leaseTerm
+    leaseMargin
+    sweepSeconds
   }
 
 /-- Reads one exposure. -/
@@ -263,6 +378,10 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
   let domain ← match j.getObjVal? "domain" with
     | .ok .null | .error _ => pure Domains.Domain.public
     | .ok v => pure (configDomainFromJson (← v.getStr?))
+  let optText (field : String) : Except String (Option Cli.Text) :=
+    match j.getObjVal? field with
+    | .ok .null | .error _ => pure none
+    | .ok v => return some (← v.getStr?).toList
   return {
     view := (← j.getObjValAs? String "view").toList
     surface
@@ -274,36 +393,110 @@ def exposureFromJson (j : Json) : Except String Config.Exposure := do
       | .ok .null | .error _ => pure none
       | .ok age => some <$> age.getNat?
     domain
+    selector := ← optText "selector"
+    freshness := ← optText "freshness"
+    quotaBytes := ← match j.getObjVal? "quotaBytes" with
+      | .ok .null | .error _ => pure none
+      | .ok q => some <$> q.getNat?
+  }
+
+/-- Decodes a lowercase hexadecimal byte string. -/
+def hexBytesFromJson (digits : String) : Except String Bytes :=
+  match Ident.hexDecode (Reference.Tree.utf8 digits) with
+  | some bytes => pure bytes
+  | none => throw s!"not lowercase hexadecimal: {digits}"
+
+/-- Reads one endorsement quorum rule from `[catalog].quorumRules`. -/
+def quorumRuleFromJson (j : Json) : Except String Config.QuorumRuleConfig := do
+  checkKnownKeys quorumRuleAllowedKeys j
+  let authorizedEndorsers ←
+    (← j.getObjValAs? (List String) "authorizedEndorsers").mapM hexBytesFromJson
+  return {
+    labelKey := Reference.Tree.utf8 (← j.getObjValAs? String "labelKey")
+    labelValue := Reference.Tree.utf8 (← j.getObjValAs? String "labelValue")
+    authorizedEndorsers
+    threshold := ← j.getObjValAs? Nat "threshold"
+  }
+
+/-- Reads one prefix-scoped object-store route from `[catalog].routes`. -/
+def routeFromJson (j : Json) : Except String (Store.Route Cli.Text Cli.Text) := do
+  checkKnownKeys routeAllowedKeys j
+  let mode ← match ← j.getObjValAs? String "mode" with
+    | "readWrite" => pure Store.Mode.readWrite
+    | "createSwap" => pure .createSwap
+    | "createOnly" => pure .createOnly
+    | "readOnly" => pure .readOnly
+    | other => throw s!"unknown route mode {other}"
+  return {
+    prefix_ := Reference.Tree.utf8 (← j.getObjValAs? String "prefix")
+    cred := (← j.getObjValAs? String "cred").toList
+    bucket := (← j.getObjValAs? String "bucket").toList
+    mode
+  }
+
+/-- Reads the optional `[catalog]` block. -/
+def catalogFromJson (j : Json) : Except String Config.CatalogConfig := do
+  checkKnownKeys catalogAllowedKeys j
+  let catalogId ← hexBytesFromJson (← j.getObjValAs? String "catalogId")
+  let snapshotKeys ← (← j.getObjValAs? (List String) "snapshotKeys").mapM hexBytesFromJson
+  let tsKeys ← (← j.getObjValAs? (List String) "tsKeys").mapM hexBytesFromJson
+  let compactLeaseTerm ← j.getObjValAs? Nat "compactLeaseTerm"
+  let compactLeaseMargin ← j.getObjValAs? Nat "compactLeaseMargin"
+  let minFreshness ← match j.getObjVal? "minFreshness" with
+    | .error _ | .ok .null => pure none
+    | .ok v => some <$> v.getNat?
+  let quorumRules ← match j.getObjVal? "quorumRules" with
+    | .error _ | .ok .null => pure []
+    | .ok arr => (← arr.getArr?).toList.mapM quorumRuleFromJson
+  let routes ← match j.getObjVal? "routes" with
+    | .error _ | .ok .null => pure []
+    | .ok arr => (← arr.getArr?).toList.mapM routeFromJson
+  return {
+    catalogId
+    snapshotKeys
+    tsKeys
+    compactLeaseTerm
+    compactLeaseMargin
+    minFreshness
+    quorumRules
+    routes
   }
 
 /-- Reads a configuration, rejecting any unknown key at any object level. -/
 def configFromJson (j : Json) : Except String Terrane.Config := do
   checkKnownKeys configAllowedKeys j
   let tiers ← (← j.getObjValAs? (List Json) "tiers").mapM tierFromJson
-  let issuers ← (← j.getObjValAs? (List String) "issuers").mapM fun digits =>
-    match Ident.hexDecode (Reference.Tree.utf8 digits) with
-    | some bytes => pure bytes
-    | none => throw s!"not lowercase hexadecimal: {digits}"
+  let issuers ← (← j.getObjValAs? (List String) "issuers").mapM hexBytesFromJson
   let cache ← match ← j.getObjVal? "cache" with
     | .null => pure none
     | cache => do
       checkKnownKeys cacheAllowedKeys cache
-      pure (some (Config.Cache.mk (← cache.getObjValAs? String "directory").toList
-        (← cache.getObjValAs? Nat "limit") (← cache.getObjValAs? Nat "grace")))
+      let tokenFile ← match cache.getObjVal? "tokenFile" with
+        | .ok .null | .error _ => pure none
+        | .ok v => pure (some (← v.getStr?).toList)
+      pure (some {
+        directory := (← cache.getObjValAs? String "directory").toList
+        limit := ← cache.getObjValAs? Nat "limit"
+        grace := ← cache.getObjValAs? Nat "grace"
+        tokenFile
+      })
   let caches ← match j.getObjVal? "caches" with
     | .error _ | .ok .null => pure []
     | .ok arr => (← arr.getArr?).toList.mapM domainCacheFromJson
   let exposures ← (← j.getObjValAs? (List Json) "exposures").mapM exposureFromJson
   let timing ← match j.getObjVal? "timing" with
-    | .error _ => pure Collect.Timing.standard
+    | .error _ | .ok .null => pure Collect.Catalog.CatalogTiming.standard
     | .ok timing => do
       checkKnownKeys timingAllowedKeys timing
+      let variantTtl ← match timing.getObjVal? "variantTtl" with
+        | .error _ | .ok .null => pure Collect.Catalog.CatalogTiming.standard.variantTtl
+        | .ok v => v.getNat?
       pure {
-        window := ← timing.getObjValAs? Nat "window"
-        grace := ← timing.getObjValAs? Nat "grace"
-        delay := ← timing.getObjValAs? Nat "delay"
-        skew := ← timing.getObjValAs? Nat "skew"
+        writerTtl := ← timing.getObjValAs? Nat "writerTtl"
+        readerTtl := ← timing.getObjValAs? Nat "readerTtl"
         listLag := ← timing.getObjValAs? Nat "listLag"
+        grace := ← timing.getObjValAs? Nat "grace"
+        variantTtl
       }
   let gateway ← match j.getObjVal? "gateway" with
     | .error _ | .ok .null => pure none
@@ -311,10 +504,19 @@ def configFromJson (j : Json) : Except String Terrane.Config := do
   let ipcDir ← match j.getObjVal? "ipcDir" with
     | .error _ | .ok .null => pure none
     | .ok dir => pure (some (← dir.getStr?).toList)
+  let catalog ← match j.getObjVal? "catalog" with
+    | .error _ | .ok .null => pure none
+    | .ok cat => some <$> catalogFromJson cat
+  let compactor ← match j.getObjVal? "compactor" with
+    | .error _ | .ok .null => pure none
+    | .ok comp => some <$> compactorFromJson comp
+  let gc ← match j.getObjVal? "gc" with
+    | .error _ | .ok .null => pure none
+    | .ok g => some <$> gcFromJson g
   let base : Terrane.Config :=
-    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir }
+    { tiers, issuers, cache, exposures, timing, caches, gateway, ipcDir, catalog, compactor, gc }
   match j.getObjVal? "stagingAge" with
-  | .error _ => return base
+  | .error _ | .ok .null => return base
   | .ok age => return { base with stagingAge := ← age.getNat? }
 
 /-- The `config` command. -/
@@ -348,18 +550,15 @@ COMMAND: {"op": "init"}
           "objects": [O, ...]}
        | {"op": "tag", "name": REF, "commit": O}
        | {"op": "delete", "ref": REF}
-       | {"op": "fence", "ref": REF}
-       | {"op": "retain", "ref": REF, "new": O, "objects": [O, ...]}
        | {"op": "push", "ref": REF} | {"op": "pull", "ref": REF}
 EFFECT:  {"do": "probe" | "createStore", "site": SITE}
        | {"do": "prepare", "objects": [O, ...]}
        | {"do": "readRef", "site": SITE, "ref": REF}
        | {"do": "fetch" | "has", "site": SITE, "objects": [O, ...]}
        | {"do": "sign", "commit": O}
-       | {"do": "putPack" | "putIndex", "site": SITE, "members": [O, ...]}
-       | {"do": "swapRef", "site": SITE, "ref": REF, "expect": O | null,
+       | {"do": "putDeltaPack" | "putDeltaIndex", "site": SITE, "members": [O, ...]}
+       | {"do": "appendWal", "site": SITE, "ref": REF, "expect": O | null,
           "new": O | null, "descends": BOOL}
-       | {"do": "writeLog", "site": SITE, "ref": REF}
 SITE:    "home" | "remote"
 ```
 
@@ -382,7 +581,7 @@ output: {"steps": [{"do": "mark", "epoch": N, "live": [O, ...]}
 ```
 
 The collector's cycle, `Terrane.Procedure.cycle`, with the constants of
-`Collect.Timing.standard`. `P` is any string naming a pack.
+`Collect.Catalog.CatalogTiming.standard`. `P` is any string naming a pack.
 
 ```text
 input:  {"command": {"op": "restore", "uuid": HEX, "tag": N,
@@ -409,6 +608,13 @@ def siteToJson : Procedure.Site → Json
   | .home => "home"
   | .remote => "remote"
 
+/-- A `WalOp` as JSON. -/
+def walOpToJson : Procedure.WalOp String → Json
+  | .advance commitId parents =>
+    Json.mkObj [("advance", commitId), ("parents", toJson parents)]
+  | .delete supersedes =>
+    Json.mkObj [("delete", toJson supersedes)]
+
 /-- An effect as JSON. -/
 def effectToJson : Procedure.Effect String → Json
   | .probe site => Json.mkObj [("do", "probe"), ("site", siteToJson site)]
@@ -421,15 +627,30 @@ def effectToJson : Procedure.Effect String → Json
   | .sign commit => Json.mkObj [("do", "sign"), ("commit", commit)]
   | .has site objects =>
     Json.mkObj [("do", "has"), ("site", siteToJson site), ("objects", toJson objects)]
-  | .putPack site members =>
-    Json.mkObj [("do", "putPack"), ("site", siteToJson site), ("members", toJson members)]
-  | .putIndex site members =>
-    Json.mkObj [("do", "putIndex"), ("site", siteToJson site), ("members", toJson members)]
-  | .swapRef site ref expect new descends =>
-    Json.mkObj [("do", "swapRef"), ("site", siteToJson site), ("ref", refToJson ref),
-      ("expect", optionToJson expect), ("new", optionToJson new), ("descends", descends)]
-  | .writeLog site ref =>
-    Json.mkObj [("do", "writeLog"), ("site", siteToJson site), ("ref", refToJson ref)]
+  | .putDeltaPack site members =>
+    Json.mkObj [("do", "putDeltaPack"), ("site", siteToJson site), ("members", toJson members)]
+  | .putDeltaIndex site members =>
+    Json.mkObj [("do", "putDeltaIndex"), ("site", siteToJson site), ("members", toJson members)]
+  | .appendWal site ref op =>
+    Json.mkObj [("do", "appendWal"), ("site", siteToJson site), ("ref", refToJson ref),
+      ("op", walOpToJson op)]
+  | .appendCatalogWal site ns key target =>
+    Json.mkObj [("do", "appendCatalogWal"), ("site", siteToJson site),
+      ("ns", nameToJson ns), ("key", nameToJson key), ("target", target)]
+  | .putEndorsement site target labelKey labelValue =>
+    Json.mkObj [("do", "putEndorsement"), ("site", siteToJson site), ("target", target),
+      ("labelKey", nameToJson labelKey), ("labelValue", nameToJson labelValue)]
+  | .putRecall site target global =>
+    Json.mkObj [("do", "putRecall"), ("site", siteToJson site), ("target", target),
+      ("global", global)]
+  | .putShard site members =>
+    Json.mkObj [("do", "putShard"), ("site", siteToJson site), ("members", toJson members)]
+  | .putManifest site manifestSeq =>
+    Json.mkObj [("do", "putManifest"), ("site", siteToJson site), ("manifestSeq", manifestSeq)]
+  | .putSnapshot site epoch seq =>
+    Json.mkObj [("do", "putSnapshot"), ("site", siteToJson site), ("epoch", epoch), ("seq", seq)]
+  | .putTimestamp site seq =>
+    Json.mkObj [("do", "putTimestamp"), ("site", siteToJson site), ("seq", seq)]
 
 /-- Reads a field that may be omitted when empty. -/
 def listField (j : Json) (field : String) : Except String (List Json) :=
@@ -437,11 +658,16 @@ def listField (j : Json) (field : String) : Except String (List Json) :=
   | .ok value => do return (← value.getArr?).toList
   | .error _ => pure []
 
-/-- Reads the heads of a store's refs. -/
-def headsFromJson (j : Json) (field : String) : Except String (Refs.Name → Option String) := do
+/-- Reads the active heads of a store's refs (supporting both `"head": O` and
+multi-head `"heads": [O, ...]`). -/
+def headsFromJson (j : Json) (field : String) : Except String (Refs.Name → List String) := do
   let heads ← (← listField j field).mapM fun item => do
-    return (← refFromJson (← item.getObjVal? "name"), ← item.getObjValAs? String "head")
-  return fun name => heads.lookup name
+    let name ← refFromJson (← item.getObjVal? "name")
+    let hs ← match item.getObjVal? "heads" with
+      | .ok v => v.getArr? >>= fun a => a.toList.mapM (·.getStr?)
+      | .error _ => do pure [← item.getObjValAs? String "head"]
+    return (name, hs)
+  return fun name => (heads.lookup name).getD []
 
 /-- Reads a mutating command. -/
 def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
@@ -456,10 +682,22 @@ def commandFromJson (j : Json) : Except String (Procedure.Command String) := do
   | "fold" => return .fold (← ref "source") (← ref "target") (← object "merged") (← objects)
   | "tag" => return .tag (← ref "name") (← object "commit")
   | "delete" => return .delete (← ref "ref")
-  | "fence" => return .fence (← ref "ref")
-  | "retain" => return .retain (← ref "ref") (← object "new") (← objects)
   | "push" => return .push (← ref "ref")
   | "pull" => return .pull (← ref "ref")
+  | "promote" =>
+    return .promote (Reference.Tree.utf8 (← j.getObjValAs? String "ns"))
+      (Reference.Tree.utf8 (← j.getObjValAs? String "key")) (← object "target")
+  | "endorse" =>
+    return .endorse (← object "target")
+      (Reference.Tree.utf8 (← j.getObjValAs? String "labelKey"))
+      (Reference.Tree.utf8 (← j.getObjValAs? String "labelValue"))
+  | "recall" =>
+    let global := (j.getObjValAs? Bool "global").toOption.getD false
+    return .recall (← object "target") global
+  | "compact" =>
+    let epoch := (j.getObjValAs? Nat "epoch").toOption.getD 1
+    return .compact (← j.getObjValAs? (List (List String)) "shards")
+      epoch (← j.getObjValAs? Nat "manifestSeq")
   | other => throw s!"unknown command {other}"
 
 /-- A refusal's name. -/
@@ -471,12 +709,12 @@ def refusalName : Procedure.Refusal → String
   | .diverged => "diverged"
 
 /-- A collector step as JSON, or nothing for a step the cycle never has. -/
-def stepToJson : Collect.Event String String Unit Unit → Option Json
-  | .mark epoch live => some (Json.mkObj [("do", "mark"), ("epoch", epoch), ("live", toJson live)])
-  | .tombstone epoch pack =>
+def stepToJson : Collect.Catalog.CatalogEvent String String → Option Json
+  | .mark epoch mk => some (Json.mkObj [("do", "mark"), ("epoch", epoch), ("live", toJson mk.live)])
+  | .tombstonePack epoch pack =>
     some (Json.mkObj [("do", "tombstone"), ("epoch", epoch), ("pack", pack)])
-  | .delete epoch pack => some (Json.mkObj [("do", "delete"), ("epoch", epoch), ("pack", pack)])
-  | .restore epoch pack => some (Json.mkObj [("do", "restore"), ("epoch", epoch), ("pack", pack)])
+  | .deletePack epoch pack => some (Json.mkObj [("do", "delete"), ("epoch", epoch), ("pack", pack)])
+  | .restorePack epoch pack => some (Json.mkObj [("do", "restore"), ("epoch", epoch), ("pack", pack)])
   | .tick elapsed => some (Json.mkObj [("do", "wait"), ("seconds", elapsed)])
   | _ => none
 
@@ -485,10 +723,17 @@ def procedure (j : Json) : Except String Json := do
   let command ← j.getObjVal? "command"
   if (← command.getObjValAs? String "op") = "cycle" then
     let doomed ← command.getObjValAs? (List String) "doomed"
-    let steps := Procedure.cycle (ρ := Unit) (ω := Unit) Collect.Timing.standard
-      (← command.getObjValAs? Nat "epoch") (← command.getObjValAs? (List String) "first")
+    let firstMark : Collect.Catalog.CatalogMark String String :=
+      { taken := 0, live := ← command.getObjValAs? (List String) "first",
+        liveDeltaPacks := [], liveEpochs := [] }
+    let secondMark : Collect.Catalog.CatalogMark String String :=
+      { taken := Collect.Catalog.CatalogTiming.standard.grace,
+        live := ← command.getObjValAs? (List String) "second",
+        liveDeltaPacks := [], liveEpochs := [] }
+    let steps := Procedure.cycle Collect.Catalog.CatalogTiming.standard
+      (← command.getObjValAs? Nat "epoch") firstMark
       (← command.getObjValAs? (List String) "candidates")
-      (← command.getObjValAs? (List String) "second") (fun pack => doomed.contains pack)
+      secondMark (fun pack => doomed.contains pack)
     return Json.mkObj [("steps", Json.arr (steps.filterMap stepToJson).toArray)]
   if (← command.getObjValAs? String "op") = "restore" then
     let digits ← command.getObjValAs? String "uuid"
@@ -505,7 +750,14 @@ def procedure (j : Json) : Except String Json := do
       | some domain =>
         pure (domain, ← Reference.Tree.digestFromJson (← item.getObjVal? "pack"), nonce)
       | none => throw s!"not a domain: {name}"
-    let requests := Procedure.restore ⟨uuid⟩ (← command.getObjValAs? Nat "tag") tombstones
+    let catalogId? ← match command.getObjVal? "catalogId" with
+      | .error _ | .ok .null => pure none
+      | .ok val =>
+        let hex ← val.getStr?
+        match Ident.hexDecode (Reference.Tree.utf8 hex) with
+        | some bytes => pure (some bytes)
+        | none => throw "catalogId is not lowercase hexadecimal"
+    let requests := Procedure.restore ⟨uuid, catalogId?⟩ (← command.getObjValAs? Nat "tag") tombstones
     return Json.mkObj [("requests", Json.arr (requests.filterMap fun
       | .swap key tag value =>
         some (Json.mkObj [("request", "swap"), ("key", nameToJson (Format.Keys.render key)),
@@ -643,8 +895,10 @@ def capabilityName : Programs.Capability → String
   | .token => "token"
   | .clientKey => "clientKey"
   | .issuerKey => "issuerKey"
+  | .snapshotKey => "snapshotKey"
+  | .timestampKey => "timestampKey"
   | .storeWrite => "storeWrite"
-  | .refWrite => "refWrite"
+  | .walWrite => "walWrite"
   | .storeDelete => "storeDelete"
   | .cacheWrite => "cacheWrite"
   | .sealedWrite => "sealedWrite"

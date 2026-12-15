@@ -13,9 +13,12 @@
 //!   `Range` so clients can send arbitrary `Range` headers on `307` and
 //!   `/presign` bucket fetches.
 //! - [`runtime`]: read-only async [`EdgeBucketReader`] trait and [`EdgeRuntime`]
-//!   adapter enforcing `421` on unserved routes (including `has`),
-//!   `Cache-Control: private, no-store` on `private/*` domains, raw target
-//!   preservation, and parity with [`terrane_wire::edge::handle`].
+//!   adapter serving the 6 read-only routes (`Store`, `PackGet`, `Index`,
+//!   `Presign`, `CatalogManifest`, single-winner `CatalogGet` via zero-trust
+//!   Hotcache), enforcing active caller token revocation, `421` on unserved
+//!   routes or uncompacted WALs, `Cache-Control: private, no-store` on
+//!   `private/*` domains, raw target preservation, and parity with
+//!   [`terrane_wire::edge::handle`].
 //! - `worker_entry` (`wasm32` only): Cloudflare Worker `#[worker::event(fetch)]`
 //!   entrypoint adapting the R2 bucket binding (`TERRANE_BUCKET`) and Wrangler
 //!   variables/secrets to [`EdgeRuntime`].
@@ -37,6 +40,6 @@ mod worker_entry;
 pub use error::EdgeError;
 pub use runtime::{
     EdgeBucketReader, EdgeHttpRequest, EdgeHttpResponse, EdgeRuntime, EdgeRuntimeConfig,
-    MAX_PRESIGN_RANGES,
+    MAX_PRESIGN_RANGES, default_edge_selector,
 };
 pub use sigv4::{MAX_SIGV4_EXPIRES_SECS, SigV4Config, presign_get_url};

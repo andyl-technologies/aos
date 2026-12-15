@@ -15,8 +15,8 @@ use std::io::{Read, Write};
 use std::path::Path;
 
 use rustix::fs::{CWD, Mode, OFlags, fchmod, fstat, openat};
-use terrane_authz::{Token, decode_token_within_limits, encode_token};
-use terrane_cbor::{CborError, CborValue, decode as cbor_decode, encode as cbor_encode};
+use terrane_authz::{Token, TokenBundle as WireTokenBundle};
+use terrane_cbor::CborError;
 use thiserror::Error;
 
 /// Exact byte length of an Ed25519 private signing seed (`32` bytes).
@@ -61,48 +61,35 @@ pub struct TokenBundle {
     pub holder_privkey: [u8; HOLDER_PRIVKEY_LEN],
 }
 
-/// Encodes a [`TokenBundle`] as canonical CBOR `[token_cbor_bytes, holder_privkey_32B]`.
+/// Encodes a [`TokenBundle`] as canonical CBOR `[token_cbor_bytes, holder_privkey_32B]`,
+/// delegating to [`terrane_authz::TokenBundle::encode`].
 ///
 /// # Errors
 ///
-/// Returns [`BundleError::Token`] or [`BundleError::Cbor`] if encoding fails.
+/// Returns [`BundleError::Token`] if encoding or validation fails.
 pub fn encode_token_bundle(bundle: &TokenBundle) -> Result<Vec<u8>, BundleError> {
-    let token_bytes = encode_token(&bundle.token)?;
-    let value = CborValue::Array(vec![
-        CborValue::Bytes(token_bytes),
-        CborValue::Bytes(bundle.holder_privkey.to_vec()),
-    ]);
-    Ok(cbor_encode(&value)?)
+    let wire = WireTokenBundle {
+        token: bundle.token.clone(),
+        secret_key: bundle.holder_privkey.to_vec(),
+    };
+    Ok(wire.encode()?)
 }
 
-/// Decodes a [`TokenBundle`] from canonical CBOR bytes.
+/// Decodes a [`TokenBundle`] from canonical CBOR bytes, delegating to
+/// [`terrane_authz::TokenBundle::decode`].
 ///
 /// # Errors
 ///
 /// Returns [`BundleError`] on malformed CBOR, wrong array length, invalid
 /// inner token, or holder private key not equal to 32 bytes.
 pub fn decode_token_bundle(bytes: &[u8]) -> Result<TokenBundle, BundleError> {
-    let value = cbor_decode(bytes)?;
-    let items = value
-        .as_array()
-        .ok_or(BundleError::InvalidLayout("expected 2-element CBOR array"))?;
-    if items.len() != 2 {
-        return Err(BundleError::InvalidLayout("expected 2-element CBOR array"));
-    }
-
-    let token_bytes = items[0].as_bytes().ok_or(BundleError::InvalidLayout(
-        "token element must be CBOR bytes",
-    ))?;
-    let key_bytes = items[1].as_bytes().ok_or(BundleError::InvalidLayout(
-        "holder private key must be CBOR bytes",
-    ))?;
-    let holder_privkey: [u8; HOLDER_PRIVKEY_LEN] = key_bytes
+    let wire = WireTokenBundle::decode(bytes)?;
+    let holder_privkey: [u8; HOLDER_PRIVKEY_LEN] = wire
+        .secret_key
         .try_into()
         .map_err(|_| BundleError::InvalidLayout("holder private key must be 32 bytes"))?;
-    let token = decode_token_within_limits(token_bytes)?;
-
     Ok(TokenBundle {
-        token,
+        token: wire.token,
         holder_privkey,
     })
 }
@@ -181,6 +168,7 @@ mod tests {
             }],
             expiry: 2_000_000_000,
             holder: holder.verifying_key().to_bytes().to_vec(),
+            claims: Vec::new(),
         };
         let Ok(token) = issue_token_ed25519(&issuer, root) else {
             panic!("issue");

@@ -1,0 +1,20 @@
+{
+  "words": [
+    "compact"
+  ],
+  "flags": [
+    {
+      "value": "86400",
+      "name": "age"
+    },
+    {
+      "value": null,
+      "name": "dry-run"
+    },
+    {
+      "value": "https://store.example/",
+      "name": "store"
+    }
+  ],
+  "args": []
+}

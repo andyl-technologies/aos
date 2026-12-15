@@ -1,0 +1,11 @@
+{"status": 200,
+ "remembered": [{"timestamp": 1000, "nonce": "wh-rt-1"}],
+ "outcome": "ok",
+ "effects": [],
+ "detail": null,
+ "bytes":
+ "820a58209999999999999999999999999999999999999999999999999999999999999999",
+ "body":
+ {"nextSeq": 10,
+  "expectedPrevWalHash":
+  "blake3:9999999999999999999999999999999999999999999999999999999999999999"}}

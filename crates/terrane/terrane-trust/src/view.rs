@@ -1,10 +1,13 @@
-//! Verified commit stores, path-level blame, and bottom-up filtered tree
-//! views (`Terrane.Trust.View`).
+//! Verified commit stores, path-level blame, entry-presence fold checks, and
+//! bottom-up filtered tree views (`Terrane.Trust.View`).
 //!
-//! [`VerifiedCommitStore`] verifies every commit's signature via
-//! [`SignatureScheme`] and rejects empty signer keys before exposing the commit
-//! graph to trust selectors. [`view_tree`] filters a canonical [`Node`] bottom
-//! up, evaluating each directory's entries exactly once (never exponentially).
+//! [`VerifiedCommitStore`] and [`verified_store`] verify every commit's
+//! canonical ID, signature via [`SignatureScheme`], non-empty signer key, and
+//! entire reachable ancestry before exposing the commit graph to trust
+//! selectors. [`tree_view`] pairs [`blame_origin`] with [`holds_at`] so a
+//! trusted fold commit vouches only for entries actually present in its own
+//! tree. [`view_tree`] filters a canonical [`Node`] bottom up in a single pass,
+//! preserving raw UTF-8 path bytes verbatim.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,6 +139,160 @@ impl VerifiedCommitStore<Digest, Digest> {
     }
 }
 
+/// Returns whether a single raw commit stored at `id` has a non-empty signer,
+/// hashes to `id`, is wire-representable, and verifies under `scheme`
+/// (`Terrane.Trust.commitVerified`).
+#[must_use]
+pub fn commit_verified<T, S, F>(
+    scheme: &S,
+    tree_id: &F,
+    id: &Digest,
+    commit: &Commit<T, Digest>,
+) -> bool
+where
+    S: SignatureScheme,
+    F: Fn(&T) -> Result<Digest, TrustError>,
+{
+    if commit.signer.is_empty() {
+        return false;
+    }
+    let Ok(wire_tree) = tree_id(&commit.tree) else {
+        return false;
+    };
+    let wire = StoredCommit {
+        tree: wire_tree,
+        parents: commit.parents.clone(),
+        author: commit.author.clone(),
+        time: commit.time,
+        message: commit.message.clone(),
+        token: commit.token,
+        signer: commit.signer.clone(),
+        signature: commit.signature.clone(),
+    };
+    commit_id(&wire).is_ok_and(|computed| computed == *id)
+        && verify_commit(scheme, &wire).unwrap_or(false)
+}
+
+/// Memoized DFS computing the exact minimum verification depth (`1`-based:
+/// `1` for a root commit, `1 + max(parent_depths)` for a commit with parents),
+/// returning `None` if `id` or any reachable ancestor is missing, fails
+/// [`commit_verified`], lies on a cycle, or has depth exceeding `max_depth`.
+fn min_verified_depth<T, S, F>(
+    scheme: &S,
+    tree_id: &F,
+    raw: &BTreeMap<Digest, Commit<T, Digest>>,
+    max_depth: usize,
+    id: &Digest,
+    visiting: &mut BTreeSet<Digest>,
+    memo: &mut BTreeMap<Digest, Option<usize>>,
+) -> Option<usize>
+where
+    S: SignatureScheme,
+    F: Fn(&T) -> Result<Digest, TrustError>,
+{
+    if max_depth == 0 {
+        return None;
+    }
+    if let Some(&cached) = memo.get(id) {
+        return cached.filter(|&d| d <= max_depth);
+    }
+    if !visiting.insert(*id) {
+        return None;
+    }
+
+    let result = (|| {
+        let commit = raw.get(id)?;
+        if !commit_verified(scheme, tree_id, id, commit) {
+            return None;
+        }
+        let mut max_parent = 0usize;
+        for parent in &commit.parents {
+            let pd = min_verified_depth(
+                scheme,
+                tree_id,
+                raw,
+                max_depth.saturating_sub(1),
+                parent,
+                visiting,
+                memo,
+            )?;
+            max_parent = max_parent.max(pd);
+        }
+        let depth = max_parent.checked_add(1)?;
+        (depth <= max_depth).then_some(depth)
+    })();
+
+    visiting.remove(id);
+    // Cache only results that are independent of remaining call-site depth
+    // (a valid exact depth, or a failure observed at the top-level budget).
+    if let Some(d) = result {
+        memo.insert(*id, Some(d));
+    }
+    result
+}
+
+/// Returns whether `id` and every ancestor reachable from `id` within `fuel`
+/// steps exist in `raw` and pass [`commit_verified`]
+/// (`Terrane.Trust.allAncestorsVerified`).
+///
+/// Exhausting `fuel` (`0`) fails closed (`false`), rejecting cyclic or overly
+/// deep graphs.
+#[must_use]
+pub fn all_ancestors_verified<T, S, F>(
+    scheme: &S,
+    tree_id: &F,
+    raw: &BTreeMap<Digest, Commit<T, Digest>>,
+    fuel: usize,
+    id: &Digest,
+) -> bool
+where
+    S: SignatureScheme,
+    F: Fn(&T) -> Result<Digest, TrustError>,
+{
+    let mut visiting = BTreeSet::new();
+    let mut memo = BTreeMap::new();
+    min_verified_depth(scheme, tree_id, raw, fuel, id, &mut visiting, &mut memo).is_some()
+}
+
+/// Filters a raw commit map to keep only commits whose signer is non-empty,
+/// whose wire ID matches their slot, whose signature verifies under `scheme`,
+/// and whose entire ancestry within `fuel` steps also verifies
+/// (`Terrane.Trust.verifiedStore`).
+#[must_use]
+pub fn verified_store<T: Clone, S, F>(
+    scheme: &S,
+    tree_id: F,
+    raw: &BTreeMap<Digest, Commit<T, Digest>>,
+    fuel: usize,
+) -> VerifiedCommitStore<T, Digest>
+where
+    S: SignatureScheme,
+    F: Fn(&T) -> Result<Digest, TrustError>,
+{
+    // Compute verified commits and their exact minimum verification depth in
+    // one memoized O(V + E) pass so parents are always inserted before children.
+    let mut memo: BTreeMap<Digest, Option<usize>> = BTreeMap::new();
+    let mut visiting: BTreeSet<Digest> = BTreeSet::new();
+    let mut ranked: Vec<(usize, Digest)> = Vec::new();
+    for id in raw.keys() {
+        let depth = min_verified_depth(scheme, &tree_id, raw, fuel, id, &mut visiting, &mut memo);
+        if let Some(d) = depth {
+            ranked.push((d, *id));
+        } else {
+            memo.insert(*id, None);
+        }
+    }
+    ranked.sort();
+
+    let mut store = VerifiedCommitStore::new();
+    for (_, id) in ranked {
+        if let Some(commit) = raw.get(&id) {
+            let _ = store.history.add(id, commit.clone());
+        }
+    }
+    store
+}
+
 /// Projects the ancestors of `head` in `history` into a [`TrustHistory`]
 /// (`Terrane.Trust.ofStore`).
 #[must_use]
@@ -166,6 +323,20 @@ pub fn shallow(node: &Node) -> Node {
 #[must_use]
 pub fn entry_at(root: &Node, path: &[Vec<u8>]) -> Option<Node> {
     root.lookup(path).map(shallow)
+}
+
+/// Returns whether commit `fold`'s tree holds the exact same shallow entry at
+/// `path` as `head`'s tree (`Terrane.Trust.holdsAt`).
+#[must_use]
+pub fn holds_at<D: Clone + Ord>(
+    history: &History<Node, D>,
+    head: &D,
+    path: &[Vec<u8>],
+    fold: &D,
+) -> bool {
+    let fold_val = history.get(fold).and_then(|c| entry_at(&c.tree, path));
+    let head_val = history.get(head).and_then(|c| entry_at(&c.tree, path));
+    fold_val == head_val
 }
 
 /// Computes the full blame provenance ([`Origin`]) of `path` at `head`
@@ -338,6 +509,9 @@ where
 
 /// Computes the trust-filtered tree view of commit `head` from a
 /// [`VerifiedCommitStore`] (`Terrane.Trust.treeView`).
+///
+/// Evaluates [`holds_at`] per path so a trusted fold commit vouches only for
+/// entries actually present in its own tree.
 #[must_use]
 pub fn tree_view<R>(
     store: &VerifiedCommitStore<Node, Digest>,
@@ -358,8 +532,11 @@ where
     let compiled = trust_history.compile_selector(&cleaned, resolve, head);
     Some(view_tree(
         |path| {
-            blame_origin(store.history(), head, path)
-                .is_some_and(|origin| compiled.admits(&trust_history, &origin))
+            blame_origin(store.history(), head, path).is_some_and(|origin| {
+                compiled.admits_with_holds(&trust_history, &origin, |fold| {
+                    holds_at(store.history(), head, path, fold)
+                })
+            })
         },
         &commit.tree,
     ))
@@ -449,11 +626,11 @@ mod tests {
 
         let mut store = VerifiedCommitStore::new();
         assert_eq!(
-            store.insert_verified(&scheme, |n| Ok(root_id(n)?), t1_id, t1),
+            store.insert_verified(&scheme, |n| Ok(root_id(n)?), t1_id, t1.clone()),
             Ok(())
         );
         assert_eq!(
-            store.insert_verified(&scheme, |n| Ok(root_id(n)?), t2_id, t2),
+            store.insert_verified(&scheme, |n| Ok(root_id(n)?), t2_id, t2.clone()),
             Ok(())
         );
 
@@ -480,20 +657,19 @@ mod tests {
             panic!("forged commit_id");
         };
         assert_eq!(
-            store.insert_verified(&scheme, |n| Ok(root_id(n)?), forged_id, forged),
+            store.insert_verified(&scheme, |n| Ok(root_id(n)?), forged_id, forged.clone()),
             Err(TrustError::InvalidSignature)
         );
 
-        // Substituting a different commit ID for a legitimately signed commit is also rejected.
-        assert_eq!(
-            store.insert_verified(
-                &scheme,
-                |n| Ok(root_id(n)?),
-                Digest::new([0xFF; 32]),
-                u.clone()
-            ),
-            Err(TrustError::CommitIdMismatch)
-        );
+        // `verified_store` filters forged commits out cleanly.
+        let mut raw = BTreeMap::new();
+        raw.insert(t1_id, t1);
+        raw.insert(t2_id, t2);
+        raw.insert(forged_id, forged);
+        let filtered = verified_store(&scheme, |n| Ok(root_id(n)?), &raw, 8);
+        assert!(filtered.get(&t1_id).is_some());
+        assert!(filtered.get(&t2_id).is_some());
+        assert!(filtered.get(&forged_id).is_none());
 
         assert_eq!(
             store.insert_verified(&scheme, |n| Ok(root_id(n)?), u_id, u),

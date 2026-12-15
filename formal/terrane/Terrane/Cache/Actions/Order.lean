@@ -45,10 +45,21 @@ def best (stamp : Bytes → Nat) : List Bytes → Option Bytes
     | some other => if beats stamp other key then some other else some key
 
 /-- The candidates for a restore key: the keys whose normalized form starts
-with the normalized restore key (case-insensitive ASCII prefix matching). -/
+with the normalized restore key (case-insensitive ASCII prefix matching).
+An empty restore key (`[]`) is ignored (returns `[]`) rather than acting as a
+wildcard matching every entry in the version. -/
 def candidates (keys : List Bytes) (stem : Bytes) : List Bytes :=
-  let normStem := normalizeKey stem
-  keys.filter fun key => normStem.isPrefixOf (normalizeKey key)
+  if stem.isEmpty then []
+  else
+    let normStem := normalizeKey stem
+    keys.filter fun key => normStem.isPrefixOf (normalizeKey key)
+
+/-- An empty restore key never matches any candidate. -/
+theorem candidates_nil (keys : List Bytes) : candidates keys [] = [] := rfl
+
+/-- Normalization preserves emptiness of a key or restore stem. -/
+theorem normalizeKey_isEmpty (key : Bytes) : (normalizeKey key).isEmpty = key.isEmpty := by
+  cases key <;> rfl
 
 /-- Preference is transitive. -/
 theorem beats_trans {stamp : Bytes → Nat} {a b c : Bytes} (first : beats stamp a b = true)
@@ -198,23 +209,34 @@ theorem restore_shrink {old new : Bytes → Nat} {keys kept stems : List Bytes} 
       rw [first] at chosen
       have empty := best_none first
       have nothing : best new (candidates kept stem) = none := by
-        cases second : best new (candidates kept stem) with
-        | none => rfl
-        | some other =>
-          have listed := best_mem second
-          simp only [candidates, List.mem_filter] at listed
-          have inOld : other ∈ candidates keys stem := by
-            simp only [candidates, List.mem_filter]
-            exact ⟨fewer other listed.1, listed.2⟩
-          rw [empty] at inOld
-          cases inOld
+        cases hStem : stem.isEmpty with
+        | true => simp [candidates, hStem, best]
+        | false =>
+          cases second : best new (candidates kept stem) with
+          | none => rfl
+          | some other =>
+            have listed := best_mem second
+            simp only [candidates, hStem, Bool.false_eq_true, ↓reduceIte, List.mem_filter] at listed
+            have inOld : other ∈ candidates keys stem := by
+              simp only [candidates, hStem, Bool.false_eq_true, ↓reduceIte, List.mem_filter]
+              exact ⟨fewer other listed.1, listed.2⟩
+            rw [empty] at inOld
+            cases inOld
       rw [nothing]
       exact ih chosen
     | some winner =>
       rw [first] at chosen
       rw [Option.some.inj chosen] at first
-      have starts := (List.mem_filter.mp (best_mem first)).2
-      have member : found ∈ candidates kept stem := List.mem_filter.mpr ⟨survives, starts⟩
+      have hNotEmpty : stem.isEmpty = false := by
+        cases hStem : stem.isEmpty with
+        | false => rfl
+        | true => simp [candidates, hStem, best] at first
+      have hMemFirst := best_mem first
+      simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter] at hMemFirst
+      have starts := hMemFirst.2
+      have member : found ∈ candidates kept stem := by
+        simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter]
+        exact ⟨survives, starts⟩
       cases second : best new (candidates kept stem) with
       | none =>
         rw [best_none second] at member
@@ -222,10 +244,12 @@ theorem restore_shrink {old new : Bytes → Nat} {keys kept stems : List Bytes} 
       | some other =>
         have top : ∀ key ∈ candidates kept stem, beats new key found = false := by
           intro key listed
-          have inKept := (List.mem_filter.mp listed).1
+          simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter] at listed
+          have inKept := listed.1
           rw [beats_congr (same key inKept) (same found survives)]
-          exact best_newest first key
-            (List.mem_filter.mpr ⟨fewer key inKept, (List.mem_filter.mp listed).2⟩)
+          refine best_newest first key ?_
+          simp only [candidates, hNotEmpty, Bool.false_eq_true, ↓reduceIte, List.mem_filter]
+          exact ⟨fewer key inKept, listed.2⟩
         rw [best_unique second member top]
 
 end Terrane.Cache.Actions

@@ -1,0 +1,12 @@
+{"withinQuota": true,
+ "touchRoundtripOk": true,
+ "survivingTouchCount": 1,
+ "survivingMetadata": ["protected", "touched"],
+ "survivingBytes": 200,
+ "noOrphanTouches": true,
+ "lostTouchSafeOk": true,
+ "evictedMetadata": ["recalled", "oldest", "mid"],
+ "cascadingUnprotectOk": true,
+ "cascadingSurviving": ["ref-live", "dep-live"],
+ "cascadingEvicted": ["ref-expired", "dep-cascaded"],
+ "accessNamespaceValid": true}

@@ -1,0 +1,66 @@
+{
+  "op": "routing",
+  "domain": "public",
+  "now": 1000,
+  "freshness": "monotonic",
+  "tiers": [
+    {
+      "name": "official",
+      "priority": 100,
+      "requiredLabels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": true
+    },
+    {
+      "name": "community",
+      "priority": 50,
+      "requiredLabels": [
+        { "scope": "origin", "key": "builder", "value": "community" }
+      ],
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": true
+    }
+  ],
+  "variants": [
+    {
+      "ns": "nix",
+      "key": "pkg-a",
+      "variant": "t1-old-live",
+      "content": "content-t1-old",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 800,
+      "metadata": "t1-old-live",
+      "kind": "live"
+    },
+    {
+      "ns": "nix",
+      "key": "pkg-a",
+      "variant": "t1-tombstone",
+      "content": "content-t1-tomb",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "official" }
+      ],
+      "attestedAt": 900,
+      "metadata": "t1-tombstone",
+      "kind": "tombstone"
+    },
+    {
+      "ns": "nix",
+      "key": "pkg-a",
+      "variant": "t2-live",
+      "content": "content-t2-live",
+      "labels": [
+        { "scope": "origin", "key": "builder", "value": "community" }
+      ],
+      "attestedAt": 950,
+      "metadata": "t2-live",
+      "kind": "live"
+    }
+  ],
+  "queryNs": "nix",
+  "queryKey": "pkg-a"
+}

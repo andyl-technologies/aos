@@ -316,9 +316,11 @@ in rec {
       "//crates/linux/aos-linux-project-quota:aos_linux_project_quota_test"
       "//crates/linux/aos-linux-seccomp:aos_linux_seccomp_test"
       "//crates/terrane/terrane-authz:terrane_authz_test"
+      "//crates/terrane/terrane-bench:terrane_bench_test"
       "//crates/terrane/terrane-cache-core:terrane_cache_core_test"
       "//crates/terrane/terrane-cached:terrane_cached_bin_test"
       "//crates/terrane/terrane-cached:terrane_cached_test"
+      "//crates/terrane/terrane-catalog:terrane_catalog_test"
       "//crates/terrane/terrane-cbor:terrane_cbor_test"
       "//crates/terrane/terrane-checkout:terrane_checkout_test"
       "//crates/terrane/terrane-cli:cli_e2e_test"
@@ -331,8 +333,11 @@ in rec {
       "//crates/terrane/terrane-conformance:pr6_vectors"
       "//crates/terrane/terrane-conformance:pr7_vectors"
       "//crates/terrane/terrane-conformance:pr8_vectors"
+      "//crates/terrane/terrane-compact:terrane_compact_bin_test"
+      "//crates/terrane/terrane-compact:terrane_compact_test"
       "//crates/terrane/terrane-conformance:pr9_vectors"
       "//crates/terrane/terrane-conformance:pr10_vectors"
+      "//crates/terrane/terrane-conformance:catalog_vectors"
       "//crates/terrane/terrane-conformance:completeness_gate"
       "//crates/terrane/terrane-core:terrane_core_test"
       "//crates/terrane/terrane-edge:terrane_edge_test"
@@ -351,7 +356,6 @@ in rec {
       "//crates/terrane/terrane-nar:terrane_nar_test"
       "//crates/terrane/terrane-pack:terrane_pack_test"
       "//crates/terrane/terrane-procedure:terrane_procedure_test"
-      "//crates/terrane/terrane-publish:terrane_publish_test"
       "//crates/terrane/terrane-seal:terrane_seal_test"
       "//crates/terrane/terrane-store:s3_live"
       "//crates/terrane/terrane-store:terrane_store_test"
@@ -380,7 +384,7 @@ in rec {
     pkgs.runCommand "aos-bazel-terrane-check" {
       buildDeps = [terrane-tests terrane-package];
     } ''
-      for bin in terrane-job terraned terrane-gc terrane-cached terrane-seal terrane-fuse; do
+      for bin in terrane-job terraned terrane-gc terrane-compact terrane-cached terrane-seal terrane-fuse; do
         ${terrane-package}/bin/"$bin" --help > "$TMPDIR/$bin.help"
         grep -Fq 'Usage:' "$TMPDIR/$bin.help"
       done

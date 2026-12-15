@@ -11,20 +11,20 @@
 //! - **Real `terrane-store` backends**: reads and writes through `FsStore`
 //!   (`file://` or absolute path) with full `.idx` pack-index filtering and
 //!   support for both raw and hardened Zstd pack frames.
-//! - **Commit issuer trust & ref-log provenance**: verifies Ed25519 commit
+//! - **Commit issuer trust & WAL provenance**: verifies Ed25519 commit
 //!   signatures against configured `aos.terrane.issuers` (fail-closed) and
-//!   emits canonical `StoreKey::Log` ref-log entries on publication.
+//!   appends signed L0 WAL `ns = "refs"` segments on publication.
 //! - **NAR-sanitized sandbox exports (`publish_dir_to_terrane`)**: ingests a
 //!   sandbox directory via `terrane-checkout` (stripping setuid/setgid, device
 //!   nodes, FIFOs, ownership, and timestamps by construction), chunks files
 //!   with FastCDC + BLAKE3, builds a canonical Prolly tree, signs an Ed25519
-//!   commit, writes verified data/metadata packs and sibling indexes, advances
-//!   the target ref via CAS, and records the ref log entry.
+//!   commit, writes verified data/metadata packs and sibling indexes, and
+//!   appends a signed `RefOp::Advance` WAL segment for the target ref.
 //! - **Host-cache lease IPC (`acquire_cache_lease` / `release_cache_lease`)**:
 //!   communicates with `terrane-cached` over `terrane-host-ipc` to pin sealed
 //!   files for live sandboxes and prevent S3-FIFO eviction while mounted.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsFd;
@@ -38,31 +38,53 @@ use aos_sandbox_core::layout::STATE_ROOT;
 use bytes::Bytes;
 use ed25519_dalek::SigningKey;
 use serde_json::{Value, json};
+use terrane_authz::{
+    Ed25519TokenScheme, Envelope, Grant, Pattern, Proof, RootBlock, Verb, WRITER_ID_CLAIM_KEY,
+    issue_token_ed25519,
+};
+use terrane_catalog::hotcache::{Hotcache, hotcache_digest};
+use terrane_catalog::multimap::{
+    Manifest, Record, decode_shard, overlay_attributed, resolve_latest_manifest_keyed,
+    shard_digest, shard_tree_root,
+};
+use terrane_catalog::provenance::{ScopedLabel, TrustScope, Variant};
+use terrane_catalog::recall::{
+    RecallEntry, RecallSet, Snapshot, canonicalize_recalls, is_recalled,
+};
+use terrane_catalog::refs::{RefBinding, active_heads, pick_earliest_variant};
+use terrane_catalog::retention::tombstone_supersedes;
+use terrane_catalog::wal::{
+    EntryKind, GENESIS_HASH, PulledSegment, SegmentHeader, WalEntry, WalSegment, Watermark,
+    attribute_segment, merkle_root, segment_hash, segment_preimage,
+};
 use terrane_checkout::fs::{CheckoutError, execute_checkout, scan_directory};
 use terrane_checkout::model::ingest_root;
 use terrane_core::base::{ContentRef, Digest, Kind};
 use terrane_core::history::Commit;
 use terrane_core::ident::{format_digest, hex_decode, hex_encode, object_id, parse_digest};
-use terrane_core::refs::{RefName, RefRecord, RefTarget};
+use terrane_core::refs::{REFS_NAMESPACE, RefName, RefOp, RefSpace, decode_ref_op, encode_ref_op};
 use terrane_core::tree::Node;
 use terrane_format::commit::{
     Ed25519StrictScheme, SignatureScheme, StoredCommit, commit_id, decode_commit, encode_commit,
     preimage,
 };
 use terrane_format::domain::Domain;
-use terrane_format::keys::{NONCE_BYTES, StoreKey};
+use terrane_format::keys::{CatalogKey, NONCE_BYTES, StoreKey};
 use terrane_format::manifest::{decode_manifest, read_file, store_file};
-use terrane_format::records::LogEntry;
-use terrane_format::ref_record::{decode_ref_record, encode_ref_record};
+use terrane_format::records::StoreRecord;
 use terrane_format::tree_id::{root_id, tree_depth, written_nodes};
 use terrane_format::tree_load::tree_load;
+use terrane_format::wal_keys::WalKey;
 use terrane_host_ipc::{CacheRequest, CacheResponse, recv_cache_response, send_cache_request};
 use terrane_index::{IndexBuilder, IndexView, file_id};
 use terrane_pack::{
     HardenedZstdCodec, PackBody, PackBuilder, PackCodec, PackScanner, PackVerifier, ZstdCodec,
     decode_index, encode_index, max_decompressed,
 };
-use terrane_store::{CreateOutcome, FsStore, ObjectStore, SwapOutcome};
+use terrane_store::{CreateOutcome, FsStore, ObjectStore};
+
+/// Writer identifier used by `aos-sandbox` when appending L0 WAL segments.
+const SANDBOX_WAL_WRITER: &[u8] = b"aos-sandbox";
 
 /// Default TTL in seconds requested when acquiring a `terrane-cached` lease
 /// for a mounted sandbox attachment (24 hours).
@@ -267,12 +289,11 @@ fn now_unix_secs() -> u64 {
 
 /// Scans `source_dir` through `terrane-checkout` (enforcing the NAR tree model),
 /// builds chunks/manifests/Prolly nodes, signs an Ed25519 commit, writes
-/// content-addressed data and metadata packs + indexes through `FsStore`,
-/// advances `ref_name` via compare-and-swap, and writes the `StoreKey::Log`
-/// provenance entry.
+/// content-addressed data and metadata packs + indexes through `FsStore`, and
+/// appends a signed L0 WAL `RefOp::Advance` entry for `ref_name`.
 ///
 /// # Errors
-/// Returns a descriptive error string if ingestion, packing, signing, or CAS
+/// Returns a descriptive error string if ingestion, packing, signing, or WAL
 /// ref publication fails.
 #[allow(clippy::too_many_arguments)]
 pub fn publish_dir_to_terrane(
@@ -350,51 +371,26 @@ pub fn publish_dir_to_terrane(
             .map_err(|e| format!("pack tree node: {e:?}"))?;
     }
 
-    let ref_key = StoreKey::Ref {
-        domain: domain.clone(),
-        name: ref_name.clone(),
-    }
-    .render()
-    .map_err(|e| format!("render ref key: {e}"))?;
-
     let signing_key = load_or_create_signing_key()?;
     let signer_pub = signing_key.verifying_key().to_bytes().to_vec();
     let token_id = Digest::new(*blake3::hash(author.as_bytes()).as_bytes());
     let commit_time = now_unix_secs();
 
     let (commit_digest, next_seq) = block_on_store(async move {
-        let existing = store
-            .get(&ref_key)
-            .await
-            .map_err(|e| format!("read existing Terrane ref `{ref_key}`: {e}"))?;
-        let (parents, prev_seq, prev_epoch, mut retired, expected_etag) = match existing {
-            Some(got) => {
-                let rec = decode_ref_record(&got.value)
-                    .map_err(|e| format!("decode existing Terrane ref record: {e}"))?;
-                let (parents, retired_entry) = match rec.target {
-                    RefTarget::Commit(parent_id) => {
-                        (vec![parent_id], Some((parent_id, commit_time)))
-                    }
-                    RefTarget::Deleted => (Vec::new(), None),
-                };
-                let mut ret = rec.retired;
-                if let Some(entry) = retired_entry {
-                    ret.insert(0, entry);
-                }
-                (parents, rec.seq, rec.epoch, ret, Some(got.etag))
-            }
-            None => (Vec::new(), 0, 0, Vec::new(), None),
+        let catalog_id = ensure_store_catalog_id(&store).await?;
+        let parents = match resolve_ref_from_catalog(&store, &domain, &ref_name).await? {
+            Some(parent_id) => vec![parent_id],
+            None => Vec::new(),
         };
-        retired.truncate(64);
 
         let mut commit: StoredCommit = Commit {
             tree: tree_digest,
-            parents,
+            parents: parents.clone(),
             author: author.to_string(),
             time: commit_time,
             message: message.to_string(),
             token: token_id,
-            signer: signer_pub,
+            signer: signer_pub.clone(),
             signature: Vec::new(),
         };
         let msg_bytes = preimage(&commit).map_err(|e| format!("encode commit preimage: {e}"))?;
@@ -413,54 +409,87 @@ pub fn publish_dir_to_terrane(
             })
             .map_err(|e| format!("pack commit: {e:?}"))?;
 
-        // Crash-safe publication order: putPack -> putIndex (data first, then metadata) -> swapRef -> putLog.
+        // Crash-safe publication order: putPack -> putIndex (data first, then metadata) -> appendWal.
         if !data_builder.is_empty() {
             write_pack_and_index_async(&store, &domain, data_builder).await?;
         }
         write_pack_and_index_async(&store, &domain, meta_builder).await?;
 
-        let next_seq = prev_seq.saturating_add(1);
-        let next_rec = RefRecord {
-            target: RefTarget::Commit(commit_digest),
-            seq: next_seq,
-            epoch: prev_epoch,
-            retired,
-        };
-        let next_rec_bytes =
-            encode_ref_record(&next_rec).map_err(|e| format!("encode ref record: {e}"))?;
-        if let Some(etag) = expected_etag.as_deref() {
-            match store
-                .swap(&ref_key, etag, Bytes::from(next_rec_bytes))
-                .await
-                .map_err(|e| format!("swap Terrane ref `{ref_key}`: {e}"))?
-            {
-                SwapOutcome::Swapped { .. } => {}
-                SwapOutcome::Mismatch => {
-                    return Err(format!("CAS conflict updating Terrane ref `{ref_key}`"));
-                }
-            }
-        } else {
-            match store
-                .create(&ref_key, Bytes::from(next_rec_bytes))
-                .await
-                .map_err(|e| format!("create Terrane ref `{ref_key}`: {e}"))?
-            {
-                CreateOutcome::Created { .. } => {}
-                CreateOutcome::Taken => {
-                    return Err(format!("CAS conflict creating Terrane ref `{ref_key}`"));
-                }
-            }
-        }
+        let (next_seq, prev_hash) =
+            read_wal_head_async(&store, &domain, SANDBOX_WAL_WRITER).await?;
+        let all_pat = Pattern::parse(b"**").ok_or_else(|| "parse wildcard pattern".to_string())?;
+        let token = issue_token_ed25519(
+            &signing_key,
+            RootBlock {
+                subject: SANDBOX_WAL_WRITER.to_vec(),
+                grants: vec![Grant {
+                    domain: domain.clone(),
+                    pattern: all_pat,
+                    verbs: vec![Verb::Read, Verb::Fork, Verb::Commit, Verb::Tag, Verb::Admin],
+                }],
+                expiry: commit_time.saturating_add(3600),
+                holder: signer_pub.clone(),
+                claims: vec![(WRITER_ID_CLAIM_KEY.to_vec(), SANDBOX_WAL_WRITER.to_vec())],
+            },
+        )
+        .map_err(|e| format!("issue sandbox WAL token: {e}"))?;
 
-        // Write immutable provenance log entry (`<domain>/logs/<ref>/<seq>`).
-        let log_entry = LogEntry {
-            record: next_rec,
-            commit: Some((token_id, commit_time)),
+        let ref_op_meta = encode_ref_op(&RefOp::Advance {
+            commit_id: commit_digest,
+            parents,
+        })
+        .map_err(|e| format!("encode RefOp: {e}"))?;
+        let entries = vec![WalEntry {
+            ns: REFS_NAMESPACE.to_vec(),
+            key: ref_name.render().into_bytes(),
+            content_id: commit_digest,
+            metadata: ref_op_meta,
+            attested_at: commit_time,
+            kind: EntryKind::Live,
+        }];
+        let entries_root =
+            merkle_root(&entries).map_err(|e| format!("compute WAL entries root: {e}"))?;
+        let mut seg = WalSegment {
+            header: SegmentHeader {
+                catalog_id,
+                domain: domain.clone(),
+                writer_id: SANDBOX_WAL_WRITER.to_vec(),
+                seq: next_seq,
+                prev_wal_hash: prev_hash,
+                base_l1_epoch: 0,
+                delta_packs: Vec::new(),
+                token,
+                segment_merkle_root: entries_root,
+                filter_summary: Vec::new(),
+                signer: signer_pub,
+                signature: Vec::new(),
+            },
+            entries,
         };
-        if let Ok(log_key) = log_entry.key(domain.clone(), ref_name.clone()).render()
-            && let Ok(log_bytes) = log_entry.encode()
+        let seg_pre =
+            segment_preimage(&seg.header).map_err(|e| format!("WAL header preimage: {e}"))?;
+        seg.header.signature = Ed25519StrictScheme
+            .sign(&signing_key.to_bytes(), &seg_pre)
+            .map_err(|e| format!("sign WAL segment: {e}"))?;
+        let seg_bytes = seg
+            .encode()
+            .map_err(|e| format!("encode WAL segment: {e}"))?;
+        let wal_key = WalKey::Segment {
+            domain: domain.clone(),
+            writer: SANDBOX_WAL_WRITER.to_vec(),
+            seq: next_seq,
+        }
+        .render()
+        .map_err(|e| format!("render WAL key: {e}"))?;
+        match store
+            .create(&wal_key, Bytes::from(seg_bytes))
+            .await
+            .map_err(|e| format!("create WAL segment `{wal_key}`: {e}"))?
         {
-            let _ = store.create(&log_key, Bytes::from(log_bytes)).await;
+            CreateOutcome::Created { .. } => {}
+            CreateOutcome::Taken => {
+                return Err(format!("WAL conflict writing `{wal_key}`"));
+            }
         }
 
         Ok((commit_digest, next_seq))
@@ -475,6 +504,491 @@ pub fn publish_dir_to_terrane(
         files: file_count,
         bytes: total_bytes,
     })
+}
+
+async fn ensure_store_catalog_id(store: &FsStore) -> Result<Vec<u8>, String> {
+    let store_key = StoreKey::Store
+        .render()
+        .map_err(|e| format!("render STORE key: {e}"))?;
+    if let Some(got) = store
+        .get(&store_key)
+        .await
+        .map_err(|e| format!("read STORE record: {e}"))?
+    {
+        let rec =
+            StoreRecord::decode(&got.value).map_err(|e| format!("decode STORE record: {e}"))?;
+        return Ok(rec.catalog_id().to_vec());
+    }
+    let fresh = StoreRecord::new(random_nonce()?);
+    let encoded = fresh
+        .encode()
+        .map_err(|e| format!("encode STORE record: {e}"))?;
+    match store
+        .create(&store_key, Bytes::from(encoded))
+        .await
+        .map_err(|e| format!("create STORE record: {e}"))?
+    {
+        CreateOutcome::Created { .. } => Ok(fresh.catalog_id().to_vec()),
+        CreateOutcome::Taken => {
+            let got = store
+                .get(&store_key)
+                .await
+                .map_err(|e| format!("re-read STORE record after race: {e}"))?
+                .ok_or_else(|| "STORE record missing after CreateOutcome::Taken".to_string())?;
+            let rec =
+                StoreRecord::decode(&got.value).map_err(|e| format!("decode STORE record: {e}"))?;
+            Ok(rec.catalog_id().to_vec())
+        }
+    }
+}
+
+async fn load_latest_manifest_async(
+    store: &FsStore,
+    domain: &Domain,
+    catalog_id: &[u8],
+) -> Result<Option<Manifest>, String> {
+    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
+    let snap_prefix = format!("{dom_str}/provenance/snapshots/");
+    let snap_entries = store
+        .list_prefix(&snap_prefix)
+        .await
+        .map_err(|e| format!("list snapshots `{snap_prefix}`: {e}"))?;
+    let mut snapshot_slots: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for entry in snap_entries {
+        if let Ok(CatalogKey::Snapshot {
+            domain: snap_dom,
+            epoch,
+            seq,
+        }) = CatalogKey::parse(&entry.key)
+            && &snap_dom == domain
+        {
+            snapshot_slots.insert((epoch, seq));
+        }
+    }
+
+    let manifest_prefix = format!("{dom_str}/manifests/");
+    let manifest_entries = store
+        .list_prefix(&manifest_prefix)
+        .await
+        .map_err(|e| format!("list manifests `{manifest_prefix}`: {e}"))?;
+    let mut keyed: Vec<(Vec<u8>, Manifest)> = Vec::new();
+    for entry in manifest_entries {
+        if matches!(
+            CatalogKey::parse(&entry.key),
+            Ok(CatalogKey::Manifest { .. })
+        ) && let Some(got) = store
+            .get(&entry.key)
+            .await
+            .map_err(|e| format!("read manifest `{}`: {e}", entry.key))?
+            && let Ok(m) = Manifest::decode(&got.value)
+        {
+            keyed.push((entry.key.into_bytes(), m));
+        }
+    }
+    Ok(resolve_latest_manifest_keyed(
+        catalog_id,
+        domain,
+        |m| snapshot_slots.contains(&(m.compactor_epoch, m.seq)),
+        None,
+        &keyed,
+    ))
+}
+
+async fn read_wal_head_async(
+    store: &FsStore,
+    domain: &Domain,
+    writer_id: &[u8],
+) -> Result<(u64, Digest), String> {
+    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
+    let writer_str =
+        std::str::from_utf8(writer_id).map_err(|e| format!("invalid writer UTF-8: {e}"))?;
+    let prefix = format!("{dom_str}/wal/{writer_str}/");
+    let entries = store
+        .list_prefix(&prefix)
+        .await
+        .map_err(|e| format!("list WAL `{prefix}`: {e}"))?;
+    let mut highest: Option<(u64, String)> = None;
+    for entry in entries {
+        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key)
+            && writer.as_slice() == writer_id
+            && highest.as_ref().is_none_or(|(best, _)| seq > *best)
+        {
+            highest = Some((seq, entry.key));
+        }
+    }
+
+    let store_key = StoreKey::Store
+        .render()
+        .map_err(|e| format!("render STORE key: {e}"))?;
+    let catalog_id = match store
+        .get(&store_key)
+        .await
+        .map_err(|e| format!("read STORE: {e}"))?
+    {
+        Some(got) => StoreRecord::decode(&got.value)
+            .map(|r| r.catalog_id().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let latest_manifest = load_latest_manifest_async(store, domain, &catalog_id).await?;
+    let wm = latest_manifest
+        .as_ref()
+        .map_or(Watermark::EMPTY, |m| m.watermark_of(writer_id));
+
+    if let Some((seq, key)) = highest
+        && seq >= wm.seq
+    {
+        let Some(got) = store
+            .get(&key)
+            .await
+            .map_err(|e| format!("read WAL segment `{key}`: {e}"))?
+        else {
+            return Err(format!("WAL segment `{key}` disappeared"));
+        };
+        let seg = WalSegment::decode(&got.value)
+            .map_err(|e| format!("decode WAL segment `{key}`: {e}"))?;
+        let prev_hash = segment_hash(&seg).map_err(|e| format!("hash WAL segment `{key}`: {e}"))?;
+        return Ok((seq.saturating_add(1), prev_hash));
+    }
+    if wm.seq > 0 {
+        return Ok((wm.seq.saturating_add(1), wm.wal_hash));
+    }
+    Ok((1, GENESIS_HASH))
+}
+
+async fn resolve_ref_from_catalog(
+    store: &FsStore,
+    domain: &Domain,
+    ref_name: &RefName,
+) -> Result<Option<Digest>, String> {
+    let dom_str = domain.render().map_err(|e| format!("render domain: {e}"))?;
+
+    let store_key = StoreKey::Store
+        .render()
+        .map_err(|e| format!("render STORE key: {e}"))?;
+    let catalog_id = match store
+        .get(&store_key)
+        .await
+        .map_err(|e| format!("read STORE: {e}"))?
+    {
+        Some(got) => StoreRecord::decode(&got.value)
+            .map(|r| r.catalog_id().to_vec())
+            .unwrap_or_default(),
+        None => Vec::new(),
+    };
+
+    // 1. Load global + domain recalls.
+    let mut recall_entries = Vec::new();
+    for prefix in [
+        "provenance/recalls/".to_owned(),
+        format!("{dom_str}/provenance/recalls/"),
+    ] {
+        let listed = store
+            .list_prefix(&prefix)
+            .await
+            .map_err(|e| format!("list recalls `{prefix}`: {e}"))?;
+        for entry in listed {
+            if let Some(got) = store
+                .get(&entry.key)
+                .await
+                .map_err(|e| format!("read recall `{}`: {e}", entry.key))?
+                && let Ok(re) = RecallEntry::decode(&got.value)
+            {
+                recall_entries.push(re);
+            }
+        }
+    }
+
+    // 2. Load & cryptographically verify latest accepted manifest + snapshot
+    //    recalls + hotcache/shards.
+    let mut l1_records = Vec::new();
+    let latest_manifest = load_latest_manifest_async(store, domain, &catalog_id).await?;
+    if let Some(manifest) = &latest_manifest {
+        let snap_key = CatalogKey::Snapshot {
+            domain: domain.clone(),
+            epoch: manifest.compactor_epoch,
+            seq: manifest.seq,
+        }
+        .render()
+        .map_err(|e| format!("render snapshot key: {e}"))?;
+        if let Some(snap_got) = store
+            .get(&snap_key)
+            .await
+            .map_err(|e| format!("read snapshot `{snap_key}`: {e}"))?
+            && let Ok(snap) = Snapshot::decode(&snap_got.value)
+        {
+            recall_entries.extend(snap.recalls.entries);
+        }
+
+        let hc_key = CatalogKey::Hotcache {
+            domain: domain.clone(),
+            digest: manifest.hotcache_hash,
+        }
+        .render()
+        .map_err(|e| format!("render hotcache key: {e}"))?;
+        let got = store
+            .get(&hc_key)
+            .await
+            .map_err(|e| format!("read hotcache `{hc_key}`: {e}"))?
+            .ok_or_else(|| format!("manifest hotcache `{hc_key}` missing"))?;
+        let hc =
+            Hotcache::decode(&got.value).map_err(|e| format!("decode hotcache `{hc_key}`: {e}"))?;
+        if hotcache_digest(&hc).ok() != Some(manifest.hotcache_hash)
+            || hc.root != manifest.tree_root
+            || shard_tree_root(&hc.shards).ok() != Some(manifest.tree_root)
+        {
+            return Err(format!("manifest hotcache `{hc_key}` digest/root mismatch"));
+        }
+        for sh in &hc.shards {
+            let sh_key = CatalogKey::HotcacheShard {
+                domain: domain.clone(),
+                node_id: sh.node_id,
+            }
+            .render()
+            .map_err(|e| format!("render shard key: {e}"))?;
+            let sh_got = store
+                .get(&sh_key)
+                .await
+                .map_err(|e| format!("read shard `{sh_key}`: {e}"))?
+                .ok_or_else(|| format!("hotcache shard `{sh_key}` missing"))?;
+            let recs =
+                decode_shard(&sh_got.value).map_err(|e| format!("decode shard `{sh_key}`: {e}"))?;
+            if shard_digest(&recs).ok() != Some(sh.node_id) {
+                return Err(format!("hotcache shard `{sh_key}` digest mismatch"));
+            }
+            l1_records.extend(recs);
+        }
+    }
+
+    let recalls = RecallSet {
+        entries: canonicalize_recalls(&recall_entries),
+    };
+
+    // 3. Scan & verify L0 WAL chains above each writer's watermark.
+    let wal_prefix = format!("{dom_str}/wal/");
+    let wal_entries = store
+        .list_prefix(&wal_prefix)
+        .await
+        .map_err(|e| format!("list WAL `{wal_prefix}`: {e}"))?;
+    let mut by_writer: BTreeMap<Vec<u8>, BTreeMap<u64, (String, u64)>> = BTreeMap::new();
+    for entry in wal_entries {
+        if let Ok(WalKey::Segment { writer, seq, .. }) = WalKey::parse(&entry.key) {
+            by_writer
+                .entry(writer)
+                .or_default()
+                .insert(seq, (entry.key, entry.modified));
+        }
+    }
+
+    let mut attributed = Vec::new();
+    for (writer, slots) in by_writer {
+        let wm = latest_manifest
+            .as_ref()
+            .map_or(Watermark::EMPTY, |m| m.watermark_of(&writer));
+        let mut expected_seq = wm.seq.saturating_add(1);
+        let mut expected_prev_hash = wm.wal_hash;
+        for (seq, (key, modified)) in slots {
+            if seq <= wm.seq {
+                continue;
+            }
+            if seq != expected_seq {
+                break;
+            }
+            let Some(got) = store
+                .get(&key)
+                .await
+                .map_err(|e| format!("read WAL `{key}`: {e}"))?
+            else {
+                break;
+            };
+            let Ok(seg) = WalSegment::decode(&got.value) else {
+                break;
+            };
+            let ok = seg.header.catalog_id == catalog_id
+                && &seg.header.domain == domain
+                && seg.header.writer_id == writer
+                && seg.header.seq == seq
+                && seg.header.prev_wal_hash == expected_prev_hash
+                && merkle_root(&seg.entries).ok() == Some(seg.header.segment_merkle_root)
+                && segment_preimage(&seg.header).is_ok_and(|pre| {
+                    Ed25519StrictScheme.verify(&seg.header.signer, &pre, &seg.header.signature)
+                });
+            if !ok {
+                break;
+            }
+            let Ok(next_hash) = segment_hash(&seg) else {
+                break;
+            };
+            attributed.extend(attribute_segment(&PulledSegment {
+                key_seq: seq,
+                segment: seg,
+                server_created_at: modified,
+            }));
+            expected_seq = expected_seq.saturating_add(1);
+            expected_prev_hash = next_hash;
+        }
+    }
+
+    let dummy_proof = Proof {
+        timestamp: 0,
+        nonce: vec![0u8; 16],
+        signature: Vec::new(),
+    };
+    let dummy_env = Envelope::of(b"", b"", b"", &dummy_proof);
+    let auth_scheme = Ed25519TokenScheme::new(&dummy_env);
+    let merged = overlay_attributed(&auth_scheme, &l1_records, &attributed)
+        .map_err(|e| format!("overlay catalog records: {e}"))?;
+    let target_key = ref_name.render().into_bytes();
+
+    // 4. Resolve ref via `Terrane.Refs` (enforcing recalls, tombstones before
+    //    `active_heads`, commit-DAG antichain, and first-wins tags).
+    let mut named: Vec<RefBinding> = Vec::new();
+    for rec in &merged {
+        if rec.rkey.ns == REFS_NAMESPACE
+            && rec.rkey.key == target_key
+            && let Ok(op) = decode_ref_op(&rec.val.metadata)
+        {
+            named.push(RefBinding {
+                name: ref_name.clone(),
+                op,
+                variant: sandbox_record_to_variant(rec),
+            });
+        }
+    }
+    if named.is_empty() {
+        return Ok(None);
+    }
+    if ref_name.space() == RefSpace::Tags {
+        let live: Vec<Variant> = named
+            .iter()
+            .filter(|b| {
+                matches!(b.op, RefOp::Advance { .. })
+                    && b.variant.kind == EntryKind::Live
+                    && !is_recalled(&recalls, &b.variant)
+            })
+            .map(|b| b.variant.clone())
+            .collect();
+        return Ok(pick_earliest_variant(&live).map(|v| v.content_id));
+    }
+
+    let ancestors = load_commit_ancestors_async(store, domain).await?;
+    let ancestors_of = |cid: &Digest| ancestors.get(cid).cloned().unwrap_or_default();
+    let tombstones: Vec<Variant> = named
+        .iter()
+        .filter(|b| b.variant.kind == EntryKind::Tombstone && !is_recalled(&recalls, &b.variant))
+        .map(|b| b.variant.clone())
+        .collect();
+    let filtered: Vec<RefBinding> = named
+        .into_iter()
+        .filter(|b| {
+            b.variant.kind != EntryKind::Live
+                || !tombstones
+                    .iter()
+                    .any(|t| tombstone_supersedes(t, &b.variant))
+        })
+        .collect();
+    let heads = active_heads(&ancestors_of, &recalls, &filtered);
+    Ok(heads.into_iter().find_map(|b| match b.op {
+        RefOp::Advance { commit_id, .. } => Some(commit_id),
+        RefOp::Delete { .. } => None,
+    }))
+}
+
+fn sandbox_record_to_variant(rec: &Record) -> Variant {
+    Variant {
+        ns: rec.rkey.ns.clone(),
+        key: rec.rkey.key.clone(),
+        variant_id: rec.rkey.variant_id,
+        content_id: rec.val.content_id,
+        unsigned_payload_hash: rec.val.unsigned_payload_hash,
+        writer_token_id: rec.val.writer_token_id,
+        raw_signature: Vec::new(),
+        labels: rec
+            .val
+            .origin_claims
+            .iter()
+            .map(|(k, v)| ScopedLabel::new(TrustScope::Origin, k.clone(), v.clone()))
+            .collect(),
+        attested_at: rec.val.attested_at,
+        metadata: rec.val.metadata.clone(),
+        kind: rec.val.kind,
+    }
+}
+
+async fn load_commit_ancestors_async(
+    store: &FsStore,
+    domain: &Domain,
+) -> Result<BTreeMap<Digest, Vec<Digest>>, String> {
+    let codec = HardenedZstdCodec::default();
+    let mut parents_map: BTreeMap<Digest, Vec<Digest>> = BTreeMap::new();
+    let mut search_domains = vec![domain.clone()];
+    if *domain != Domain::Public {
+        search_domains.push(Domain::Public);
+    }
+    for dom in &search_domains {
+        let dom_str = dom.render().map_err(|e| format!("render domain: {e}"))?;
+        let prefix = format!("{dom_str}/packs/");
+        let entries = store
+            .list_prefix(&prefix)
+            .await
+            .map_err(|e| format!("list packs `{prefix}`: {e}"))?;
+        for entry in entries {
+            if !entry.key.ends_with(".pack") {
+                continue;
+            }
+            if let Some(got) = store
+                .get(&entry.key)
+                .await
+                .map_err(|e| format!("read pack `{}`: {e}", entry.key))?
+                && let Ok(frames) = PackScanner::scan(&got.value)
+            {
+                for frame in frames {
+                    if frame.kind != Kind::Commit {
+                        continue;
+                    }
+                    let raw = match frame.codec {
+                        PackCodec::Raw => frame.stored,
+                        PackCodec::Zstd => {
+                            let Ok(d) = codec
+                                .decompress_bounded(&frame.stored, max_decompressed(Kind::Commit))
+                            else {
+                                continue;
+                            };
+                            d
+                        }
+                    };
+                    if object_id(Kind::Commit, &raw) == frame.id
+                        && let Ok(c) = decode_commit(&raw)
+                    {
+                        parents_map.insert(frame.id, c.parents);
+                    }
+                }
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for &cid in parents_map.keys() {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        if let Some(ps) = parents_map.get(&cid) {
+            for &p in ps {
+                if visited.insert(p) {
+                    queue.push_back(p);
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(ps) = parents_map.get(&cur) {
+                for &p in ps {
+                    if visited.insert(p) {
+                        queue.push_back(p);
+                    }
+                }
+            }
+        }
+        out.insert(cid, visited.into_iter().collect());
+    }
+    Ok(out)
 }
 
 async fn write_pack_and_index_async(
@@ -560,29 +1074,12 @@ pub fn resolve_terrane_tree_verified(
             digest
         } else {
             let ref_name = parse_terrane_ref_name(reference)?;
-            let ref_key = StoreKey::Ref {
-                domain: domain.clone(),
-                name: ref_name,
-            }
-            .render()
-            .map_err(|e| format!("render ref key: {e}"))?;
-            let Some(got) = store
-                .get(&ref_key)
-                .await
-                .map_err(|e| format!("read Terrane ref `{ref_key}`: {e}"))?
-            else {
+            let Some(digest) = resolve_ref_from_catalog(&store, &domain, &ref_name).await? else {
                 return Err(format!(
                     "Terrane ref `{reference}` not found in domain `{domain_str}`"
                 ));
             };
-            let rec = decode_ref_record(&got.value)
-                .map_err(|e| format!("decode Terrane ref record: {e}"))?;
-            match rec.target {
-                RefTarget::Commit(digest) => digest,
-                RefTarget::Deleted => {
-                    return Err(format!("Terrane ref `{reference}` has been deleted"));
-                }
-            }
+            digest
         };
 
         // Build pack index catalog across `domain` + `Domain::Public` (per `Domain::may_reference`),
@@ -944,10 +1441,10 @@ fn collect_sealed_file_ids(
     match node {
         Node::File { content, .. } => {
             let key = content_ref_key(content);
-            if !out.contains_key(&key) {
+            if let std::collections::btree_map::Entry::Vacant(slot) = out.entry(key) {
                 let bytes = read_file(|id| objects.get(id).cloned(), content)
                     .map_err(|e| format!("read Terrane file content for sealing: {e}"))?;
-                out.insert(key, file_id(&bytes));
+                slot.insert(file_id(&bytes));
             }
             Ok(())
         }

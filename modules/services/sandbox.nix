@@ -72,6 +72,76 @@
     };
   in
     fileMods ++ inlineMod;
+
+  sandboxHostPolicy = {
+    inherit
+      (cfg)
+      enable
+      usersGroup
+      usersGid
+      adminsGroup
+      adminsGid
+      uidBase
+      projectBase
+      subnet
+      capacity
+      pool
+      maxPerUser
+      maxDisk
+      maxMemory
+      maxCpu
+      maxTasks
+      bases
+      hostRegistry
+      attachRoots
+      secretRoots
+      socketRoots
+      destinations
+      internet
+      publishLow
+      publishHigh
+      sliceMemoryMax
+      sliceCpuQuota
+      dnsUseHostResolv
+      dnsmasqExtraArgs
+      terrane
+      _resolvedSandboxBases
+      _resolvedSandboxConfigModules
+      ;
+    sandboxes =
+      lib.mapAttrs (_: sbx: {
+        inherit
+          (sbx)
+          enable
+          autoStart
+          requireStatePool
+          base
+          memory
+          cpu
+          tasks
+          disk
+          dns
+          fuse
+          allow
+          publish
+          workdir
+          env
+          secretFiles
+          configModules
+          ;
+        roots = map builtins.toString sbx.roots;
+      })
+      cfg.sandboxes;
+  };
+
+  sandboxHostConfiguration = pkgs.writeTextFile {
+    name = "aos-sandbox-host-configuration.nix";
+    text = ''
+      {...}: {
+        aos.sandbox = builtins.fromJSON ${builtins.toJSON (builtins.toJSON sandboxHostPolicy)};
+      }
+    '';
+  };
 in {
   imports = lib.optionals (!sandboxModuleLoaded) [../../pkgs/tools/_aos-sandbox/options.nix];
 
@@ -90,6 +160,11 @@ in {
 
     aos.sandbox.bases = lib.mkDefault (
       lib.unique (["${pkgs.aos-sandbox-base}"] ++ builtins.attrValues tailoredBases)
+    );
+
+    aos.activation.stages.host.configuration = [(builtins.toString sandboxHostConfiguration)];
+    aos.activation.stages.host.supplementalInputs = lib.unique (
+      ["${pkgs.aos-sandbox-base}"] ++ builtins.attrValues tailoredBases
     );
 
     aos.sandbox._resolvedSandboxBases = tailoredBases;

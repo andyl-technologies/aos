@@ -5,36 +5,36 @@ import Terrane.Authz
 
 `Terrane.Domains` says what a caller with a set of readable domains is told,
 and `Terrane.Authz` says what a token allows. This module joins them: the
-gateway takes the readable set from the token (`Token.readable`) and writes a
-ref only when the token allows the write and the reference check passes on
-the store as that token sees it (`writeRef`).
+gateway takes the readable set from the token (`Token.readable`) and appends a
+WAL catalog root only when the token allows the write on `wal/<writerId>` and
+the reference check passes on the store as that token sees it (`appendWal`).
 
 Two consequences follow. A token learns nothing about a domain it holds no
-read grant in: no answer to any query changes when such a domain changes, and
-this includes whether a ref write is accepted. And a ref a token writes in
-domain D names only objects held by D or by `public`, so no token, whatever
-it may read, can make a tree in one domain depend on another private domain.
-
-An implementer must: compute the readable domains from the verified token
-before answering anything; run the reference check of a ref write against
-those domains only; refuse the write when either the token or the check
-refuses, with the same answer.
+read grant in: no answer to any catalog query changes when such a domain
+changes, and this includes whether a WAL append is accepted. And a WAL root a
+token appends in domain D names only objects held by D or by `public`, so no
+token, whatever it may read, can make a catalog entry in one domain depend on
+another private domain.
 
 Theorems:
 
 * `observe_agree`: stores that agree on a token's readable domains answer
-  every query of that token alike.
+  every catalog query of that token alike.
 * `observe_no_grant`, `observe_unreadable`: whatever a domain the token has
   no read grant in holds, no answer changes.
 * `observe_attenuated`: a domain hidden from a token is hidden from every
   token cut from it.
-* `writeRef_authorized`: a ref is written only for an allowed request in a
-  readable domain.
-* `writeRef_closed`: every object of the written commit is held by the ref's
-  domain or by `public`.
-* `writeRef_step`, `writeRef_sound`: a write is a step of the domain model
-  and keeps the reference rule.
-* `writeRef_unreadable`: no write happens in a domain the token cannot read.
+* `appendWal_authorized`: a WAL root is appended only for an allowed write
+  verb (`.commit` or `.tag`) on `wal/<writerId>` in a readable domain.
+* `appendWal_readOnly_refused`, `appendWal_fork_refused`: `.read` and `.fork`
+  verbs are unconditionally refused by `appendWal`.
+* `appendWal_closed`: every object reachable from an appended WAL root is
+  held by its domain or by `public`.
+* `appendWal_step`, `appendWal_sound`: an accepted WAL append is a step of
+  the domain model and preserves `Domains.Sound`.
+* `appendWal_unreadable`, `appendWal_unreadable_update`: no WAL append
+  happens in a domain the token cannot read, and updating any unreadable
+  domain never changes whether a WAL append is accepted.
 -/
 
 namespace Terrane.Authz
@@ -42,7 +42,6 @@ namespace Terrane.Authz
 open Terrane.Domains
 
 variable {children : Digest → List Digest} {scheme : Scheme} {issuers : List Key} {now : Nat}
-  {epochs : Domain → Path → Nat}
 
 /-- What the gateway tells the holder of a token: the observation of a
 caller whose readable domains are the token's. -/
@@ -51,7 +50,7 @@ def Token.observe (children : Digest → List Digest) (fuel : Nat) (token : Toke
   Domains.observe children fuel token.readable s query
 
 /-- Stores that agree on every domain a token can read give that token the
-same answer to every query. -/
+same answer to every catalog query. -/
 theorem observe_agree (fuel : Nat) (token : Token) {s t : Store}
     (agree : ∀ d, d ∈ token.readable → s d = t d) (query : Query) :
     token.observe children fuel s query = token.observe children fuel t query :=
@@ -79,79 +78,109 @@ theorem observe_attenuated (fuel : Nat) (token : Token) (block : Block) (signatu
       (token.append block signature).observe children fuel s query :=
   observe_unreadable fuel _ s (fun readable => hidden (readable_append readable)) shelf query
 
-/-- A ref write through the gateway. `verb` is `commit` for a branch or job
-ref and `tag` for a tag. The write happens when the token allows the request
-and the reference check passes on what the token can read; otherwise nothing
-changes and the answer is `none`. Compare-and-swap of the ref's record is a
-further condition, specified with refs. -/
-def writeRef (scheme : Scheme) (issuers : List Key) (now : Nat) (epochs : Domain → Path → Nat)
+/-- A WAL catalog append through the gateway for writer `writerId` in domain
+`d`. The append happens when `verb` is a write verb (`.commit` or `.tag`),
+`authorize` permits `⟨d, some (walRefPath writerId), verb⟩`, and the target's
+closure resolves in the domains the token can read; otherwise nothing changes
+and the answer is `none`. -/
+def appendWal (scheme : Scheme) (issuers : List Key) (now : Nat)
     (children : Digest → List Digest) (fuel : Nat) (token : Token) (possession : Signature)
-    (s : Store) (d : Domain) (name : Path) (verb : Verb) (commit : Digest) : Option Store :=
-  if authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
-      token.observe children fuel s (.publish d commit) = .accepted true then
-    some (s.setRef d name commit)
+    (s : Store) (d : Domain) (writerId : Bytes) (verb : Verb) (root : CatalogRoot) : Option Store :=
+  if (verb = .commit ∨ verb = .tag) ∧
+      authorize scheme issuers now token ⟨d, some (walRefPath writerId), verb⟩ possession = true ∧
+      token.observe children fuel s (.publish d root.target) = .accepted true then
+    some (s.appendWal d root)
   else none
 
 variable {fuel : Nat} {token : Token} {possession : Signature} {s t : Store} {d : Domain}
-  {name : Path} {verb : Verb} {commit : Digest}
+  {writerId : Bytes} {verb : Verb} {root : CatalogRoot}
 
-/-- What a successful write did and why it was allowed. -/
-theorem writeRef_some
-    (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
-      commit = some t) :
-    authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
-      token.observe children fuel s (.publish d commit) = .accepted true ∧
-      t = s.setRef d name commit := by
-  unfold writeRef at wrote
+/-- What a successful WAL append did and why it was allowed. -/
+theorem appendWal_some
+    (wrote : appendWal scheme issuers now children fuel token possession s d writerId verb
+      root = some t) :
+    (verb = .commit ∨ verb = .tag) ∧
+      authorize scheme issuers now token ⟨d, some (walRefPath writerId), verb⟩ possession = true ∧
+      token.observe children fuel s (.publish d root.target) = .accepted true ∧
+      t = s.appendWal d root := by
+  unfold appendWal at wrote
   split at wrote
-  · next passed => exact ⟨passed.1, passed.2, (Option.some.inj wrote).symm⟩
+  · next passed => exact ⟨passed.1, passed.2.1, passed.2.2, (Option.some.inj wrote).symm⟩
   · cases wrote
 
-/-- A ref is written only for a request the token allows, in a domain the
-token can read. -/
-theorem writeRef_authorized
-    (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
-      commit = some t) :
-    authorize scheme issuers now epochs token ⟨d, some name, verb⟩ possession = true ∧
-      d ∈ token.readable :=
-  have allowed := (writeRef_some wrote).1
-  ⟨allowed, authorized_readable allowed⟩
+/-- A WAL root is appended only for an allowed write verb (`.commit` or `.tag`),
+in a domain the token can read. -/
+theorem appendWal_authorized
+    (wrote : appendWal scheme issuers now children fuel token possession s d writerId verb
+      root = some t) :
+    (verb = .commit ∨ verb = .tag) ∧
+      authorize scheme issuers now token ⟨d, some (walRefPath writerId), verb⟩ possession = true ∧
+      d ∈ token.readable := by
+  obtain ⟨hVerb, allowed, accepted, -⟩ := appendWal_some wrote
+  refine ⟨hVerb, allowed, Classical.byContradiction fun hidden => ?_⟩
+  rw [Token.observe, Domains.publish_unreadable fuel s hidden root.target] at accepted
+  simp at accepted
 
-/-- Every object of a commit written to a ref of domain `d` is held by `d`
-or by `public`, before the write and after it. A token that reads several
-private domains still cannot write a tree that spans two of them. -/
-theorem writeRef_closed
-    (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
-      commit = some t)
-    {x : Digest} (reach : Reach children commit x) :
+/-- A `.read` request can never append a WAL root through `appendWal`. -/
+theorem appendWal_readOnly_refused :
+    appendWal scheme issuers now children fuel token possession s d writerId .read root =
+      none := by
+  simp [appendWal]
+
+/-- A `.fork` request can never append a WAL root through `appendWal`. -/
+theorem appendWal_fork_refused :
+    appendWal scheme issuers now children fuel token possession s d writerId .fork root =
+      none := by
+  simp [appendWal]
+
+/-- Every object reachable from a WAL root appended in domain `d` is held by
+`d` or by `public`, before the append and after it. A token that reads several
+private domains still cannot publish an entry spanning two of them. -/
+theorem appendWal_closed
+    (wrote : appendWal scheme issuers now children fuel token possession s d writerId verb
+      root = some t)
+    {x : Digest} (reach : Reach children root.target x) :
     ((s d).holds x = true ∨ (s .public).holds x = true) ∧
       ((t d).holds x = true ∨ (t .public).holds x = true) := by
-  obtain ⟨-, accepted, rfl⟩ := writeRef_some wrote
+  obtain ⟨-, -, accepted, rfl⟩ := appendWal_some wrote
   have seen := Domains.publish_resolved fuel s accepted reach
   simp only [Store.visible, Bool.or_eq_true] at seen
-  exact ⟨seen, by simpa [setRef_holds] using seen⟩
+  exact ⟨seen, by simpa [appendWal_holds] using seen⟩
 
-/-- A write through the gateway is a step of the domain model. -/
-theorem writeRef_step
-    (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
-      commit = some t) :
+/-- A WAL append through the gateway is a step of the domain model. -/
+theorem appendWal_step
+    (wrote : appendWal scheme issuers now children fuel token possession s d writerId verb
+      root = some t) :
     Step children s t := by
-  obtain ⟨-, accepted, rfl⟩ := writeRef_some wrote
-  exact Domains.publish_step fuel s name accepted
+  obtain ⟨-, -, accepted, rfl⟩ := appendWal_some wrote
+  exact Domains.publish_step fuel s root accepted
 
-/-- A write through the gateway keeps the reference rule, so with
-`Domains.public_closed` a public tree is complete within `public` whatever
-tokens wrote the store. -/
-theorem writeRef_sound
-    (wrote : writeRef scheme issuers now epochs children fuel token possession s d name verb
-      commit = some t)
+/-- A WAL append through the gateway preserves the reference rule, so with
+`Domains.public_closed` a public catalog tree is complete within `public`
+whatever tokens wrote the store. -/
+theorem appendWal_sound
+    (wrote : appendWal scheme issuers now children fuel token possession s d writerId verb
+      root = some t)
     (sound : Sound children s) : Sound children t :=
-  (writeRef_step wrote).sound sound
+  (appendWal_step wrote).sound sound
 
-/-- No write happens in a domain the token cannot read. -/
-theorem writeRef_unreadable (hidden : d ∉ token.readable) :
-    writeRef scheme issuers now epochs children fuel token possession s d name verb commit =
+/-- No WAL append happens in a domain the token cannot read. -/
+theorem appendWal_unreadable (hidden : d ∉ token.readable) :
+    appendWal scheme issuers now children fuel token possession s d writerId verb root =
       none := by
-  simp [writeRef, unreadable_refused hidden]
+  simp [appendWal, Token.observe, Domains.publish_unreadable fuel s hidden root.target]
+
+/-- Non-interference for WAL appends: updating an unreadable domain `d'` never
+changes whether `appendWal` accepts or refuses a write. -/
+theorem appendWal_unreadable_update {d' : Domain} (hidden : d' ∉ token.readable) (shelf : Shelf) :
+    (appendWal scheme issuers now children fuel token possession (s.update d' shelf)
+        d writerId verb root).isSome =
+      (appendWal scheme issuers now children fuel token possession s
+        d writerId verb root).isSome := by
+  have hObs : token.observe children fuel (s.update d' shelf) (.publish d root.target) =
+      token.observe children fuel s (.publish d root.target) :=
+    observe_unreadable fuel token s hidden shelf (.publish d root.target)
+  simp only [appendWal, hObs]
+  split <;> rfl
 
 end Terrane.Authz

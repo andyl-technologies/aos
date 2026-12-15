@@ -40,8 +40,8 @@ pub enum FormatError {
         actual: usize,
     },
 
-    /// An inner directory node declared level `0`.
-    #[error("inner directory node must have level >= 1")]
+    /// An inner directory node declared an invalid level outside `1..=16`.
+    #[error("inner directory node must have level in 1..=16")]
     InvalidNodeLevel,
 
     /// A directory node held more than the maximum allowed 1024 items.
@@ -99,10 +99,6 @@ pub enum FormatError {
         /// Observed format version number.
         version: u64,
     },
-
-    /// A ref log entry's commit metadata disagreed with its ref record target.
-    #[error("log entry commit metadata disagrees with ref target")]
-    LogEntryMismatch,
 
     /// A signing or verification key had an invalid length or encoding.
     #[error("invalid signing key: {reason}")]

@@ -1,0 +1,54 @@
+{
+  "name": "tags/v1.0",
+  "ops": [
+    {
+      "kind": "advance",
+      "target": "blake3:1111111111111111111111111111111111111111111111111111111111111111",
+      "supersedes": [],
+      "attestedAt": 100,
+      "variantId": "blake3:a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1",
+      "labels": [
+        { "key": "builder", "value": "official" }
+      ]
+    },
+    {
+      "kind": "advance",
+      "target": "blake3:2222222222222222222222222222222222222222222222222222222222222222",
+      "supersedes": [],
+      "attestedAt": 500,
+      "variantId": "blake3:b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "labels": [
+        { "key": "builder", "value": "community" }
+      ]
+    }
+  ],
+  "rawTombstones": [
+    {
+      "attestedAt": 200,
+      "variantId": "blake3:c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3",
+      "labels": [
+        { "key": "builder", "value": "official" }
+      ]
+    }
+  ],
+  "tiers": [
+    {
+      "name": "official",
+      "priority": 10,
+      "requiredLabels": [
+        { "key": "builder", "value": "official" }
+      ],
+      "allowFallbackOnMiss": true,
+      "allowFallbackOnRecall": true
+    },
+    {
+      "name": "community",
+      "priority": 5,
+      "requiredLabels": [
+        { "key": "builder", "value": "community" }
+      ],
+      "allowFallbackOnMiss": false,
+      "allowFallbackOnRecall": false
+    }
+  ]
+}

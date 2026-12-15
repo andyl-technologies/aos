@@ -762,6 +762,39 @@ impl<'a> IndexView<'a> {
         Some(out)
     }
 
+    /// Returns the contiguous child entry index range `first..end` of directory
+    /// `entry`, or `None` if `entry` is out of bounds, not a directory, or has
+    /// out-of-range child metadata.
+    #[must_use]
+    pub fn dir_children(&self, entry: usize) -> Option<std::ops::Range<usize>> {
+        let f = self.raw_fields(entry)?;
+        if f.kind != KIND_DIR {
+            return None;
+        }
+        let first = usize::try_from(f.first).ok()?;
+        let count = usize::try_from(f.count).ok()?;
+        let end = first.checked_add(count)?;
+        if end > self.entry_count {
+            return None;
+        }
+        Some(first..end)
+    }
+
+    /// Returns the zero-copy `(name, kind)` pair of `entry`, or `None` if
+    /// `entry` is out of bounds or has an invalid kind or arena slice.
+    #[must_use]
+    pub fn entry_name_and_kind(&self, entry: usize) -> Option<(&'a [u8], FileKind)> {
+        let f = self.raw_fields(entry)?;
+        let kind = match f.kind {
+            KIND_FILE => FileKind::Regular,
+            KIND_SYMLINK => FileKind::Symlink,
+            KIND_DIR => FileKind::Directory,
+            _ => return None,
+        };
+        let name = self.slice_arena(f.name_offset, u64::from(f.name_len))?;
+        Some((name, kind))
+    }
+
     /// Finds the child entry named `name` inside directory `entry` via $O(\log k)$
     /// binary search (`Terrane.Format.Index.lookupChild`).
     ///

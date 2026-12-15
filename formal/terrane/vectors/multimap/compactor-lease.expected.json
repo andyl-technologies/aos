@@ -1,0 +1,9 @@
+{
+  "zombieRejected": true,
+  "validAccepted": true,
+  "takeoverSucceeded": true,
+  "resolvedSkipsZombieSeq": 2,
+  "resolvedSeqBeatsStaleHint": 3,
+  "newEpoch": 4,
+  "leaseExpired": true
+}

@@ -1,0 +1,15 @@
+{
+ "tree": {
+  "dir": {
+   "home": {
+    "dir": {
+     "empty": {
+      "symlink": ""
+     }
+    }
+   }
+  }
+ },
+ "subdir": "home",
+ "path": "empty"
+}

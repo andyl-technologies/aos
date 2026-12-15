@@ -88,14 +88,15 @@ def str (text : Bytes) : Bytes :=
   le 8 text.length ++ text ++ List.replicate (pad text.length) 0
 
 /-- Reads one string from the front: the string and what follows it. Fails
-when fewer bytes remain than the length and padding need, or when a padding
-byte is not zero. -/
+when `length > limit - 8` (preventing `u64` padding wraparound on `length +
+pad length`), when fewer bytes remain than the length and padding need, or
+when a padding byte is not zero. -/
 def takeStr (bytes : Bytes) : Option (Bytes × Bytes) :=
   let header := bytes.take 8
   let body := bytes.drop 8
   let length := unle header
   let padded := length + pad length
-  if header.length = 8 ∧ padded ≤ body.length ∧
+  if header.length = 8 ∧ length ≤ limit - 8 ∧ padded ≤ body.length ∧
       (body.take padded).drop length = List.replicate (pad length) 0 then
     some (body.take length, body.drop padded)
   else none
@@ -145,8 +146,11 @@ theorem length_str (text : Bytes) : (str text).length = 8 + text.length + pad te
   simp [str, length_le, Nat.add_assoc]
 
 /-- A string is read back exactly, leaving what follows. -/
-theorem takeStr_str (text rest : Bytes) (fits : text.length < limit) :
+theorem takeStr_str (text rest : Bytes) (fits : text.length ≤ limit - 8) :
     takeStr (str text ++ rest) = some (text, rest) := by
+  have fitsLt : text.length < limit := by
+    have : 8 < limit := by decide
+    omega
   have header : (str text ++ rest).take 8 = le 8 text.length := by
     simp only [str, List.append_assoc]
     exact List.take_left' (length_le 8 _)
@@ -155,7 +159,7 @@ theorem takeStr_str (text rest : Bytes) (fits : text.length < limit) :
     exact List.drop_left' (length_le 8 _)
   have length : unle (le 8 text.length) = text.length := by
     rw [unle_le]
-    exact Nat.mod_eq_of_lt fits
+    exact Nat.mod_eq_of_lt fitsLt
   have padding : ((text ++ (List.replicate (pad text.length) 0 ++ rest)).take
       (text.length + pad text.length)).drop text.length = List.replicate (pad text.length) 0 := by
     rw [← List.append_assoc, List.take_left' (by simp), List.drop_left' rfl]
@@ -165,24 +169,23 @@ theorem takeStr_str (text rest : Bytes) (fits : text.length < limit) :
       (text.length + pad text.length) = rest := by
     rw [← List.append_assoc]
     exact List.drop_left' (by simp)
-  simp only [takeStr, header, body, length, padding, payload, after, length_le]
+  simp only [takeStr, header, body, length, padding, payload, after, length_le, fits]
   simp
 
-/-- Whatever `takeStr` reads was a well-formed string at the front. -/
+/-- Whatever `takeStr` reads was a well-formed string at the front, with
+`text.length ≤ limit - 8` so `u64` 8-byte padding never wraps around. -/
 theorem takeStr_sound {bytes text rest : Bytes} (taken : takeStr bytes = some (text, rest)) :
-    bytes = str text ++ rest ∧ text.length < limit := by
+    bytes = str text ++ rest ∧ text.length ≤ limit - 8 := by
   unfold takeStr at taken
   simp only at taken
   split at taken
   · next accepted =>
-    obtain ⟨whole, enough, zeros⟩ := accepted
+    obtain ⟨whole, noWrap, enough, zeros⟩ := accepted
     simp only [Option.some.injEq, Prod.mk.injEq] at taken
-    have bound := unle_lt (bytes.take 8)
-    rw [whole] at bound
     have size : text.length = unle (bytes.take 8) := by
       rw [← taken.1, List.length_take]
       omega
-    refine ⟨?_, size ▸ bound⟩
+    refine ⟨?_, size ▸ noWrap⟩
     have written : le 8 text.length = bytes.take 8 := by
       rw [size]
       have := le_unle (bytes.take 8)
@@ -202,7 +205,7 @@ theorem takeStr_sound {bytes text rest : Bytes} (taken : takeStr bytes = some (t
   · simp at taken
 
 /-- A token is read back, leaving what follows. -/
-theorem expect_str (token rest : Bytes) (fits : token.length < limit) :
+theorem expect_str (token rest : Bytes) (fits : token.length ≤ limit - 8) :
     expect token (str token ++ rest) = some rest := by
   simp [expect, takeStr_str token rest fits]
 
@@ -282,11 +285,11 @@ def follows : Option Bytes → Bytes → Bool
 mutual
 
 /-- Whether a tree is canonical: every name is valid, every directory's
-names strictly ascend, and every content and target is shorter than
-2^64. -/
+names strictly ascend, and every content and target has length at most
+`limit - 8` (preventing `u64` 8-byte padding wraparound). -/
 def canonical : Lit → Bool
-  | .file _ contents => decide (contents.length < limit)
-  | .symlink target => decide (target.length < limit)
+  | .file _ contents => decide (contents.length ≤ limit - 8)
+  | .symlink target => decide (target.length ≤ limit - 8)
   | .dir entries => canonicalEntries none entries
 
 /-- Whether entries are canonical after a directory's previous name. -/
@@ -426,8 +429,8 @@ theorem parseNode_encodeNode (fuel : Nat) :
       parseNode fuel (encodeNode tree ++ rest) = some (tree, rest)) ∧
     (∀ entries previous rest, sizeEntries entries ≤ fuel → canonicalEntries previous entries = true →
       parseEntries fuel previous (encodeEntries entries ++ (str tokClose ++ rest)) = some (entries, rest)) := by
-  have small : ∀ count : Nat, count ≤ 16 → count < limit := fun _ short =>
-    Nat.lt_of_le_of_lt short (by decide)
+  have small : ∀ count : Nat, count ≤ 16 → count ≤ limit - 8 := fun _ short =>
+    Nat.le_trans short (by decide)
   induction fuel with
   | zero =>
     refine ⟨fun tree _ enough _ => ?_, fun entries _ _ enough _ => ?_⟩
@@ -437,12 +440,12 @@ theorem parseNode_encodeNode (fuel : Nat) :
     refine ⟨fun tree rest enough valid => ?_, fun entries previous rest enough valid => ?_⟩
     · cases tree with
       | file executable contents =>
-        have fits : contents.length < limit := by simpa [canonical] using valid
+        have fits : contents.length ≤ limit - 8 := by simpa [canonical] using valid
         cases executable <;>
           simp [encodeNode, parseNode, expect_str, takeStr_str, small, fits, tokOpen, tokType, tokRegular,
             tokExecutable, tokContents, tokClose]
       | symlink target =>
-        have fits : target.length < limit := by simpa [canonical] using valid
+        have fits : target.length ≤ limit - 8 := by simpa [canonical] using valid
         simp [encodeNode, parseNode, expect_str, takeStr_str, small, fits, tokOpen, tokType, tokRegular,
           tokSymlink, tokTarget, tokClose]
       | dir entries =>
@@ -459,11 +462,11 @@ theorem parseNode_encodeNode (fuel : Nat) :
         simp only [canonicalEntries, Bool.and_eq_true] at valid
         obtain ⟨⟨⟨named, ordered⟩, nodeValid⟩, othersValid⟩ := valid
         simp only [sizeEntries] at enough
-        have nameFits : name.length < limit := by
+        have nameFits : name.length ≤ limit - 8 := by
           have : name.length ≤ 255 := by
             simp only [validName, Bool.and_eq_true, decide_eq_true_eq] at named
             exact named.1.1.1.1.2
-          exact Nat.lt_of_le_of_lt this (by decide)
+          exact Nat.le_trans this (by decide)
         have first := ih.1 node (str tokClose ++ (encodeEntries others ++ (str tokClose ++ rest)))
           (by omega) nodeValid
         have later := ih.2 others (some name) rest (by omega) othersValid
@@ -656,11 +659,11 @@ end
 mutual
 
 /-- Whether a node is one an archive can express: every name is valid, every
-directory's names strictly ascend, and every file size and link target is
-below 2^64. This is the canonical form of a tree with the size bound. -/
+directory's names strictly ascend, and every file size and link target is at
+most `limit - 8` (preventing `u64` padding wraparound). -/
 def expressible : Node → Bool
-  | .file _ size _ => decide (size < limit)
-  | .symlink target => decide (target.length < limit)
+  | .file _ size _ => decide (size ≤ limit - 8)
+  | .symlink target => decide (target.length ≤ limit - 8)
   | .dir entries => expressibleEntries none entries
 
 /-- The same for entries after a directory's previous name. -/
@@ -869,10 +872,10 @@ theorem serialize_store {read : ContentRef → Option Bytes} {put : Bytes → Co
 
 mutual
 
-/-- Whether every file size and link target in a node is below 2^64. -/
+/-- Whether every file size and link target in a node is at most `limit - 8`. -/
 def bounded : Node → Bool
-  | .file _ size _ => decide (size < limit)
-  | .symlink target => decide (target.length < limit)
+  | .file _ size _ => decide (size ≤ limit - 8)
+  | .symlink target => decide (target.length ≤ limit - 8)
   | .dir entries => boundedEntries entries
 
 /-- The same for a directory's entries. -/
@@ -1038,12 +1041,14 @@ end
 
 mutual
 
-/-- Every file of a canonical tree is shorter than 2^64 bytes. -/
+/-- Every file of a canonical tree is shorter than 2^64 bytes (`≤ limit - 8 < limit`). -/
 theorem files_bounded : ∀ tree : Lit, canonical tree = true → ∀ contents ∈ files tree,
     contents.length < limit
   | .file _ _, valid, contents, member => by
     simp only [files, List.mem_singleton] at member
-    simpa [canonical, member] using valid
+    have hLe : contents.length ≤ limit - 8 := by simpa [canonical, member] using valid
+    have hLim : 8 < limit := by decide
+    omega
   | .symlink _, _, _, member => by simp [files] at member
   | .dir entries, valid, contents, member => by
     simp only [canonical] at valid
@@ -1080,7 +1085,8 @@ gives back the archive, from any source that holds the objects written for
 the archive's files. `fits` is the set of manifests the codec can hold. The
 codec must hold the manifest of every file shorter than 2^64 bytes, which is
 every file an archive can carry; the stored format's codec does. -/
-theorem serialize_store_content (profile : Chunker.Profile) (hash : Hash) {codec : Content.Codec}
+theorem serialize_store_content (profile : Chunker.Profile) (wf : profile.WellFormed)
+    (hash : Hash) {codec : Content.Codec}
     {fits : Content.Manifest → Prop} (lawful : codec.Lawful fits) {fetch : Content.Fetch}
     {bytes : Bytes} {tree : Lit} (parsed : parse bytes = some tree)
     (holds : ∀ contents ∈ files tree, ∀ object ∈ (Content.store profile hash codec contents).2,
@@ -1092,7 +1098,7 @@ theorem serialize_store_content (profile : Chunker.Profile) (hash : Hash) {codec
   have valid := (parse_sound parsed).1
   have loaded := literal_store_files (read := Content.read profile hash codec fetch)
     (put := fun contents => (Content.store profile hash codec contents).1) tree fun contents member =>
-      Content.read_store profile hash lawful contents (holds contents member)
+      Content.read_store profile wf hash lawful contents (holds contents member)
         (sized contents (files_bounded tree valid contents member))
   simp [serialize, store_expressible _ parsed, loaded, (parse_sound parsed).2]
 
