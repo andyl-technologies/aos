@@ -95,6 +95,7 @@ impl EventGraphState {
             previous_truth,
             last_firing,
             once_latches,
+            observed_observable_cursor: None,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         })
     }
@@ -185,6 +186,7 @@ mod event_graph_state_codec_tests {
             previous_truth: BTreeMap::from([(repeatable.clone(), true)]),
             last_firing: BTreeMap::from([(repeatable, VirtualTime { ticks: 91 })]),
             once_latches: vec![condition],
+            observed_observable_cursor: None,
             formal_sink: crate::formal_trace::FormalSinkSlot::none(),
         };
         let bytes = state.to_compact_binary();

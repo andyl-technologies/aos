@@ -548,6 +548,31 @@ impl SingleScheduler {
         self
     }
 
+    /// Projects a resolved World network delivery into host-observed trigger input.
+    ///
+    /// Routing resolved deliveries through the frontier-gated observation queue
+    /// keeps black-box timestamps bounded by the conservative frontier, so a
+    /// leading node's `BackendInput` cannot commit ahead of earlier buffered
+    /// observations from lagging siblings.
+    pub(super) fn resolved_network_observation(
+        &self,
+        event: &ScheduledEvent,
+    ) -> Option<ObservableEvent> {
+        let ScheduledEventPayload::BackendInput(input) = &event.payload else {
+            return None;
+        };
+        let link = self
+            .world_network_links
+            .values()
+            .find(|runtime| &runtime.scheduler_node == event.key.producer())
+            .map(|runtime| runtime.canonical_id.clone())?;
+        Some(ObservableEvent::network_delivered(
+            event.key.virtual_time(),
+            Some(link),
+            input.payload.clone(),
+        ))
+    }
+
     /// Projects a resolved World I/O delivery into host-observed trigger input.
     ///
     /// The scheduled completion is already authoritative for its exact time,

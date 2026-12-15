@@ -19,9 +19,11 @@ pub use host_oracle::*;
 
 pub use observable_event::{ObservableEvent, ObservableEventPayload};
 
-pub(super) use prefix::ObservableTimeTailIndex;
 pub use prefix::{
     ConditionEvaluationError, ConditionEventLogPrefix, ObservedOrderingFact, ObservedState,
+};
+pub(super) use prefix::{
+    ObservablePrefixCursor, ObservableTimeTailIndex, deferred_indices_contain,
 };
 
 pub(crate) use whitebox_markers::guest_assertion_marker_from_whitebox_body;

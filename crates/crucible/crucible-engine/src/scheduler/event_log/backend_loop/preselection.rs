@@ -222,7 +222,7 @@ where
             append_to_outcome(&mut outcome, append);
         }
         self.pending_observations.extend(pending.observations);
-        self.pending_observations.sort_by_key(ObservableEvent::at);
+        sort_pending_observations(&mut self.pending_observations);
         let committed = self
             .pending_observations
             .partition_point(|event| event.at().ticks <= outcome.frontier.ticks);

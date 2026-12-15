@@ -11,6 +11,7 @@ pub(super) struct HostConditionEvaluation<'prefix, 'state, O: ?Sized> {
     code_points: &'state BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
     mem_places: &'state BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
     scheduler_quiescence: Option<&'state SchedulerQuiescence>,
+    active_deferred_start: Option<usize>,
 }
 
 pub(super) type HostConditionEvaluationCache = BTreeMap<HostConditionLeafKey, bool>;
@@ -48,17 +49,61 @@ where
             .observable_tail_index
             .start_index_for_at(at, self.observed.observable_events.len())
     }
+
+    fn observable_event_is_deferred(&self, index: usize) -> bool {
+        deferred_indices_contain(self.observed.deferred_observable_indices, index)
+    }
+
+    fn active_deferred_observable_start(&self) -> Option<usize> {
+        self.active_deferred_start
+    }
 }
 
-fn observable_events_at<E>(
-    evaluator: &E,
-    at: VirtualTime,
-) -> crate::chunked_vec::ChunkedVecIter<'_, ObservableEvent>
+fn active_observable_events_start<E>(evaluator: &E, at: VirtualTime) -> usize
 where
     E: ConditionEvaluator + ?Sized,
 {
-    let start = evaluator.observable_events_at_start(at);
-    evaluator.observable_events_collection().iter_from(start)
+    let tail_start = evaluator.observable_events_at_start(at);
+    match evaluator.active_deferred_observable_start() {
+        Some(deferred_start) => tail_start.min(deferred_start),
+        None => tail_start,
+    }
+}
+
+fn observable_event_is_active<E>(
+    evaluator: &E,
+    index: usize,
+    event: &ObservableEvent,
+    at: VirtualTime,
+) -> bool
+where
+    E: ConditionEvaluator + ?Sized,
+{
+    if event.at() == at {
+        return true;
+    }
+    evaluator
+        .active_deferred_observable_start()
+        .is_some_and(|start| index >= start && evaluator.observable_event_is_deferred(index))
+}
+
+fn active_observable_event_matches<E>(
+    evaluator: &E,
+    matches_payload: impl Fn(&ObservableEventPayload) -> bool,
+) -> bool
+where
+    E: ConditionEvaluator + ?Sized,
+{
+    let at = evaluator.evaluation_point().at();
+    let start = active_observable_events_start(evaluator, at);
+    evaluator
+        .observable_events_collection()
+        .iter_from(start)
+        .enumerate()
+        .any(|(offset, event)| {
+            observable_event_is_active(evaluator, start + offset, event, at)
+                && matches_payload(event.payload())
+        })
 }
 
 impl<O> ConditionEvaluator for HostConditionEvaluation<'_, '_, O>
@@ -136,6 +181,7 @@ pub(in crate::trigger) struct HostConditionContext<'a> {
     pub(in crate::trigger) code_points: &'a BTreeMap<(NodeId, CodePoint), ResolvedCodePoint>,
     pub(in crate::trigger) mem_places: &'a BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
     pub(in crate::trigger) scheduler_quiescence: Option<&'a SchedulerQuiescence>,
+    pub(in crate::trigger) active_deferred_start: Option<usize>,
 }
 
 pub(in crate::trigger) fn host_condition_is_true<O>(
@@ -179,6 +225,7 @@ where
         code_points: context.code_points,
         mem_places: context.mem_places,
         scheduler_quiescence: context.scheduler_quiescence,
+        active_deferred_start: context.active_deferred_start,
     };
     evaluate_condition(&mut evaluator, condition)
 }
@@ -233,6 +280,7 @@ where
         code_points: context.code_points,
         mem_places: context.mem_places,
         scheduler_quiescence: context.scheduler_quiescence,
+        active_deferred_start: context.active_deferred_start,
     };
     condition_distance_to_satisfaction(&mut evaluator, condition)
 }
@@ -307,9 +355,13 @@ where
         return ASSERTION_PROXIMITY_UNOBSERVED_NUMERIC;
     };
     let at = evaluator.evaluation_point().at();
-    observable_events_at(evaluator, at)
-        .filter(|event| event.at() == at)
-        .filter_map(|event| {
+    let start = active_observable_events_start(evaluator, at);
+    evaluator
+        .observable_events_collection()
+        .iter_from(start)
+        .enumerate()
+        .filter(|(offset, event)| observable_event_is_active(evaluator, start + offset, event, at))
+        .filter_map(|(_offset, event)| {
             let ObservableEventPayload::MemorySample {
                 sample_icount: _,
                 node,
@@ -597,30 +649,22 @@ where
             .timer_fire_time(name)
             .is_some_and(|fire_at| fire_at == evaluator.evaluation_point().at()),
         Condition::NetworkMatch { link, predicate } => {
-            let at = evaluator.evaluation_point().at();
-            observable_event_matches(at, observable_events_at(evaluator, at), |event| {
+            active_observable_event_matches(evaluator, |event| {
                 network_event_matches(event, link.as_ref(), predicate)
             })
         }
         Condition::ConsoleMatch { node, regex } => {
             let at = evaluator.evaluation_point().at();
-            let has_console_at_boundary = observable_events_at(evaluator, at).any(|event| {
-                event.at() == at
-                    && matches!(
-                        event.payload(),
-                        ObservableEventPayload::ConsoleOutput {
-                            node: event_node,
-                            ..
-                        } if event_node == node
-                    )
-            });
-            has_console_at_boundary
-                && console_stream_matches(
-                    at,
-                    evaluator.observable_events_collection().iter(),
-                    node,
-                    regex,
+            let has_console_at_boundary = active_observable_event_matches(evaluator, |event| {
+                matches!(
+                    event,
+                    ObservableEventPayload::ConsoleOutput {
+                        node: event_node,
+                        ..
+                    } if event_node == node
                 )
+            });
+            has_console_at_boundary && console_stream_matches(evaluator, at, node, regex)
         }
         Condition::CoveragePoint { node, point } => coverage_point_matches(evaluator, node, point),
         Condition::MemoryPredicate {
@@ -630,20 +674,15 @@ where
             value,
         } => memory_predicate_matches(evaluator, node, place, *cmp, *value),
         Condition::IoPattern { node, kind } => {
-            let at = evaluator.evaluation_point().at();
-            observable_event_matches(at, observable_events_at(evaluator, at), |event| {
-                io_event_matches(event, node, *kind)
-            })
+            active_observable_event_matches(evaluator, |event| io_event_matches(event, node, *kind))
         }
         Condition::NodeState { node, state } => {
-            let at = evaluator.evaluation_point().at();
-            observable_event_matches(at, observable_events_at(evaluator, at), |event| {
+            active_observable_event_matches(evaluator, |event| {
                 node_state_event_matches(event, node, *state)
             })
         }
         Condition::AssertionState { name, state } => {
-            let at = evaluator.evaluation_point().at();
-            observable_event_matches(at, observable_events_at(evaluator, at), |event| {
+            active_observable_event_matches(evaluator, |event| {
                 assertion_state_event_matches(event, name, *state)
             })
         }
@@ -683,16 +722,6 @@ where
     }
 }
 
-pub(super) fn observable_event_matches<'a>(
-    at: VirtualTime,
-    events: impl IntoIterator<Item = &'a ObservableEvent>,
-    matches_payload: impl Fn(&ObservableEventPayload) -> bool,
-) -> bool {
-    events
-        .into_iter()
-        .any(|event| event.at() == at && matches_payload(event.payload()))
-}
-
 pub(super) fn network_event_matches(
     event: &ObservableEventPayload,
     expected_link: Option<&LinkId>,
@@ -719,27 +748,32 @@ pub(super) fn frame_predicate_matches(predicate: &FramePredicate, payload: &[u8]
     }
 }
 
-pub(super) fn console_stream_matches<'a>(
+pub(super) fn console_stream_matches<E>(
+    evaluator: &E,
     at: VirtualTime,
-    events: impl IntoIterator<Item = &'a ObservableEvent>,
     expected_node: &NodeId,
     regex: &RegexProgram,
-) -> bool {
+) -> bool
+where
+    E: ConditionEvaluator + ?Sized,
+{
     if super::console_automaton::is_plain_literal_regex(&regex.pattern) {
         let mut automaton =
             super::console_automaton::ConsoleSubstringAutomaton::new(regex.pattern.as_bytes());
         let mut matched_at_boundary = false;
-        for event in events {
+        for (index, event) in evaluator.observable_events_collection().iter().enumerate() {
             let ObservableEventPayload::ConsoleOutput { node, bytes } = event.payload() else {
                 continue;
             };
             if node != expected_node {
                 continue;
             }
-            if event.at() < at {
+            if observable_event_is_active(evaluator, index, event, at) {
+                if automaton.feed_detect_new_match(bytes) {
+                    matched_at_boundary = true;
+                }
+            } else if event.at() < at {
                 let _ = automaton.feed_detect_new_match(bytes);
-            } else if event.at() == at && automaton.feed_detect_new_match(bytes) {
-                matched_at_boundary = true;
             }
         }
         return matched_at_boundary;
@@ -750,17 +784,17 @@ pub(super) fn console_stream_matches<'a>(
     };
     let mut stream = Vec::new();
     let mut current_start = None;
-    for event in events {
+    for (index, event) in evaluator.observable_events_collection().iter().enumerate() {
         let ObservableEventPayload::ConsoleOutput { node, bytes } = event.payload() else {
             continue;
         };
         if node != expected_node {
             continue;
         }
-        if event.at() < at {
-            stream.extend_from_slice(bytes);
-        } else if event.at() == at {
+        if observable_event_is_active(evaluator, index, event, at) {
             current_start.get_or_insert(stream.len());
+            stream.extend_from_slice(bytes);
+        } else if event.at() < at {
             stream.extend_from_slice(bytes);
         }
     }
@@ -784,13 +818,16 @@ where
         return false;
     };
     let at = evaluator.evaluation_point().at();
-    if !observable_event_matches(at, observable_events_at(evaluator, at), |event| {
+    if !active_observable_event_matches(evaluator, |event| {
         coverage_event_matches(event, expected_node, resolved)
     }) {
         return false;
     }
-    for event in evaluator.observable_events_collection().iter() {
-        if event.at() < at && coverage_event_matches(event.payload(), expected_node, resolved) {
+    for (index, event) in evaluator.observable_events_collection().iter().enumerate() {
+        if !observable_event_is_active(evaluator, index, event, at)
+            && event.at() <= at
+            && coverage_event_matches(event.payload(), expected_node, resolved)
+        {
             return false;
         }
     }
@@ -834,8 +871,7 @@ where
     let Some(resolved) = evaluator.resolve_mem_place(expected_node, place) else {
         return false;
     };
-    let at = evaluator.evaluation_point().at();
-    observable_event_matches(at, observable_events_at(evaluator, at), |event| {
+    active_observable_event_matches(evaluator, |event| {
         memory_event_matches(event, expected_node, &resolved, cmp, expected_value)
     })
 }
@@ -909,8 +945,7 @@ pub(super) fn guest_marker_matches<E>(evaluator: &E, expected_marker: &MarkerId)
 where
     E: ConditionEvaluator + ?Sized,
 {
-    let at = evaluator.evaluation_point().at();
-    observable_event_matches(at, observable_events_at(evaluator, at), |event| {
+    active_observable_event_matches(evaluator, |event| {
         guest_marker_event_matches(evaluator, event, expected_marker)
     })
 }
@@ -959,7 +994,11 @@ pub struct ConditionEvaluation<O> {
     oracle: O,
     event_firings: std::sync::Arc<BTreeMap<EventId, VirtualTime>>,
     timer_fires: std::sync::Arc<BTreeMap<TimerId, VirtualTime>>,
+    scheduler_entries: crate::chunked_vec::ChunkedVec<SchedulerEventLogEntry, 64>,
     observable_events: crate::chunked_vec::ChunkedVec<ObservableEvent, 128>,
+    deferred_observable_indices: Option<crate::chunked_vec::ChunkedVec<usize, 64>>,
+    default_active_deferred_start: usize,
+    prefix_cursor: ObservablePrefixCursor,
     observable_tail_index: ObservableTimeTailIndex,
     ordering_facts: crate::chunked_vec::ChunkedVec<ObservedOrderingFact, 128>,
     scheduler_quiescence: Option<SchedulerQuiescence>,
@@ -973,13 +1012,19 @@ impl<O> ConditionEvaluation<O> {
     /// Builds a condition evaluator for one deterministic event-log prefix.
     #[must_use]
     pub fn from_log_prefix(prefix: ConditionEventLogPrefix, oracle: O) -> Self {
+        let default_active_deferred_start = prefix.default_active_deferred_start();
+        let prefix_cursor = ObservablePrefixCursor::from_prefix(&prefix);
         Self {
             point: prefix.point,
             event_log_offset: prefix.event_log_offset,
             oracle,
             event_firings: prefix.event_firings,
             timer_fires: prefix.timer_fires,
+            scheduler_entries: prefix.scheduler_entries,
             observable_events: prefix.observable_events,
+            deferred_observable_indices: prefix.deferred_observable_indices,
+            default_active_deferred_start,
+            prefix_cursor,
             observable_tail_index: prefix.observable_tail_index,
             ordering_facts: prefix.ordering_facts,
             scheduler_quiescence: None,
@@ -998,13 +1043,19 @@ impl<O> ConditionEvaluation<O> {
     /// snapshot and does not retain a borrow of `prefix`.
     #[must_use]
     pub fn from_log_prefix_ref(prefix: &ConditionEventLogPrefix, oracle: O) -> Self {
+        let default_active_deferred_start = prefix.default_active_deferred_start();
+        let prefix_cursor = ObservablePrefixCursor::from_prefix(prefix);
         Self {
             point: prefix.point,
             event_log_offset: prefix.event_log_offset,
             oracle,
             event_firings: std::sync::Arc::clone(&prefix.event_firings),
             timer_fires: std::sync::Arc::clone(&prefix.timer_fires),
+            scheduler_entries: prefix.scheduler_entries.clone(),
             observable_events: prefix.observable_events.clone(),
+            deferred_observable_indices: prefix.deferred_observable_indices.clone(),
+            default_active_deferred_start,
+            prefix_cursor,
             observable_tail_index: prefix.observable_tail_index,
             ordering_facts: prefix.ordering_facts.clone(),
             scheduler_quiescence: None,
@@ -1034,6 +1085,10 @@ impl<O> ConditionEvaluation<O> {
             point: self.point,
             event_log_offset: self.event_log_offset,
             observable_events: ObservedCollection::from_chunked(&self.observable_events),
+            deferred_observable_indices: self
+                .deferred_observable_indices
+                .as_ref()
+                .map(ObservedCollection::from_chunked),
             observable_tail_index: self.observable_tail_index,
             ordering_facts: ObservedCollection::from_chunked(&self.ordering_facts),
         }
@@ -1283,6 +1338,38 @@ where
     fn observable_events_at_start(&self, at: VirtualTime) -> usize {
         self.observable_tail_index
             .start_index_for_at(at, self.observable_events.len())
+    }
+
+    fn observable_event_is_deferred(&self, index: usize) -> bool {
+        deferred_indices_contain(
+            self.deferred_observable_indices
+                .as_ref()
+                .map(ObservedCollection::from_chunked),
+            index,
+        )
+    }
+
+    fn active_deferred_observable_start(&self) -> Option<usize> {
+        let start = self.default_active_deferred_start;
+        self.last_deferred_observable_index()
+            .is_some_and(|last| last >= start)
+            .then_some(start)
+    }
+
+    fn observable_prefix_cursor(&self) -> Option<ObservablePrefixCursor> {
+        Some(self.prefix_cursor)
+    }
+
+    fn scheduler_entry_hash_at(&self, index: usize) -> Option<ContentHash> {
+        self.scheduler_entries
+            .get(index)
+            .map(SchedulerEventLogEntry::content_hash)
+    }
+
+    fn last_deferred_observable_index(&self) -> Option<usize> {
+        self.deferred_observable_indices
+            .as_ref()
+            .and_then(|indices| indices.last().copied())
     }
 }
 

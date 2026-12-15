@@ -45,9 +45,14 @@ impl ConditionEventLogPrefix {
         }
 
         let mut observable_events = Vec::new();
+        let mut deferred_indices = Vec::new();
         let mut black_box_observation_kinds = BTreeSet::new();
         let mut ordering_facts = Vec::new();
         let mut previous_black_box_observation = self.last_black_box_observation;
+        let mut running_max_ticks = self.max_entry_ticks;
+        let mut next_observable_len = self.observable_events.len();
+        let mut open_batch_observable_start = self.open_batch_observable_start;
+        let mut trailing_batch_observable_start = self.trailing_batch_observable_start;
         for (offset, entry) in entries.iter().enumerate() {
             let expected = self
                 .scheduler_entries
@@ -90,12 +95,34 @@ impl ConditionEventLogPrefix {
                     event_at: entry.at(),
                 });
             }
+            let before_obs_len = observable_events.len();
             push_observed_state_facts(
                 entry,
                 &mut observable_events,
                 &mut black_box_observation_kinds,
                 &mut ordering_facts,
             )?;
+            if observable_events.len() > before_obs_len {
+                // Frontier-committed observations drained behind a leading
+                // sibling's higher-timestamp entry have `entry.at() < running_max_ticks`.
+                // Recording their indices lets pulse predicates observe them at
+                // the closing boundary without re-triggering historical entries.
+                let is_deferred = entry.at().ticks < running_max_ticks;
+                for _ in before_obs_len..observable_events.len() {
+                    if is_deferred {
+                        deferred_indices.push(next_observable_len);
+                    }
+                    next_observable_len += 1;
+                }
+            }
+            if matches!(
+                entry.payload(),
+                SchedulerEventLogPayload::EvaluationBoundary(_)
+            ) {
+                trailing_batch_observable_start = open_batch_observable_start;
+                open_batch_observable_start = next_observable_len;
+            }
+            running_max_ticks = running_max_ticks.max(entry.at().ticks);
         }
         let events = self
             .scheduler_entries
@@ -114,6 +141,9 @@ impl ConditionEventLogPrefix {
         self.event_log_offset = EventLogOffset::new(ContentHash::default(), 0, events);
         self.prefix_offsets.clear();
         self.last_black_box_observation = previous_black_box_observation;
+        self.max_entry_ticks = running_max_ticks;
+        self.open_batch_observable_start = open_batch_observable_start;
+        self.trailing_batch_observable_start = trailing_batch_observable_start;
         if !observable_events.is_empty() {
             let base_index = self.observable_events.len();
             for (offset, event) in observable_events.iter().enumerate() {
@@ -121,6 +151,11 @@ impl ConditionEventLogPrefix {
                     .record_event(base_index + offset, event.at());
             }
             self.observable_events.extend(observable_events);
+        }
+        if !deferred_indices.is_empty() {
+            self.deferred_observable_indices
+                .get_or_insert_with(crate::chunked_vec::ChunkedVec::new)
+                .extend(deferred_indices);
         }
         self.black_box_observation_kinds
             .extend(black_box_observation_kinds);

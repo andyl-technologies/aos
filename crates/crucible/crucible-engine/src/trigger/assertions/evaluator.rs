@@ -13,7 +13,7 @@ pub struct HostAssertionEvaluator {
     mem_places: BTreeMap<(NodeId, MemPlace), ResolvedMemPlace>,
     terminal_quiescence: Option<SchedulerQuiescence>,
     last_position: Option<HostAssertionPrefixPosition>,
-    observed_observable_cursor: Option<HostAssertionObservableCursor>,
+    observed_observable_cursor: Option<ObservablePrefixCursor>,
     formal_sink: crate::formal_trace::FormalSinkSlot,
 }
 
@@ -31,58 +31,6 @@ impl HostAssertionPrefixPosition {
         Self {
             point: prefix.point(),
             offset: prefix.event_log_offset(),
-        }
-    }
-}
-
-// Non-serialized cursor recording how many leading observable events in the
-// current growing prefix have already been folded into `guest_marker_states`.
-// Reconstructed directly from `current_prefix` on checkpoint restore.
-#[derive(Clone, Copy, Debug)]
-struct HostAssertionObservableCursor {
-    base_sequence: u64,
-    scheduler_len: usize,
-    observable_len: usize,
-    first_entry_hash: Option<ContentHash>,
-    last_entry_hash: Option<ContentHash>,
-}
-
-impl HostAssertionObservableCursor {
-    fn from_prefix(prefix: &ConditionEventLogPrefix) -> Self {
-        let scheduler_len = prefix.scheduler_entries_len();
-        let first_entry_hash = prefix.scheduler_entry_hash_at(0);
-        let last_entry_hash = scheduler_len
-            .checked_sub(1)
-            .and_then(|last| prefix.scheduler_entry_hash_at(last));
-        Self {
-            base_sequence: prefix.base_sequence,
-            scheduler_len,
-            observable_len: prefix.observable_events_len(),
-            first_entry_hash,
-            last_entry_hash,
-        }
-    }
-
-    fn start_index_for(self, prefix: &ConditionEventLogPrefix) -> usize {
-        if self.base_sequence != prefix.base_sequence
-            || self.scheduler_len > prefix.scheduler_entries_len()
-            || self.observable_len > prefix.observable_events_len()
-        {
-            return 0;
-        }
-        if self.observable_len == 0 {
-            return 0;
-        }
-        let first_matches = prefix.scheduler_entry_hash_at(0) == self.first_entry_hash;
-        let last_matches = self
-            .scheduler_len
-            .checked_sub(1)
-            .and_then(|last| prefix.scheduler_entry_hash_at(last))
-            == self.last_entry_hash;
-        if first_matches && last_matches {
-            self.observable_len
-        } else {
-            0
         }
     }
 }
@@ -246,7 +194,7 @@ impl HostAssertionEvaluatorCheckpoint {
         staged.observed_observable_cursor = self
             .wire
             .last_prefix
-            .map(|_| HostAssertionObservableCursor::from_prefix(current_prefix));
+            .map(|_| ObservablePrefixCursor::from_prefix(current_prefix));
         *evaluator = staged;
         Ok(())
     }
@@ -414,6 +362,13 @@ impl HostAssertionEvaluator {
     {
         let mut outcomes = Vec::new();
         outcomes.extend(self.observe_due_eventually_deadlines(prefix, oracle));
+        let active_deferred_start = self
+            .observed_observable_cursor
+            .and_then(|cursor| cursor.extension_start_index_for(prefix))
+            .map_or_else(
+                || prefix.active_deferred_start_from(prefix.default_active_deferred_start()),
+                |start| prefix.active_deferred_start_from(start),
+            );
         let once_latches = &mut self.once_latches;
         for state in &mut self.states {
             if let Some(outcome) = observe_host_assertion_state(
@@ -424,6 +379,7 @@ impl HostAssertionEvaluator {
                 &self.white_box_policies,
                 &self.code_points,
                 &self.mem_places,
+                active_deferred_start,
                 &self.formal_sink,
             ) {
                 outcomes.push(outcome);
@@ -469,7 +425,7 @@ impl HostAssertionEvaluator {
             }
         }
         self.last_position = Some(HostAssertionPrefixPosition::from_prefix(prefix));
-        self.observed_observable_cursor = Some(HostAssertionObservableCursor::from_prefix(prefix));
+        self.observed_observable_cursor = Some(ObservablePrefixCursor::from_prefix(prefix));
         sort_host_assertion_outcomes(&mut outcomes);
         outcomes
     }
@@ -588,6 +544,13 @@ impl HostAssertionEvaluator {
     where
         O: HostAssertionOracle + ?Sized,
     {
+        let active_deferred_start = self
+            .observed_observable_cursor
+            .and_then(|cursor| cursor.extension_start_index_for(prefix))
+            .map_or_else(
+                || prefix.active_deferred_start_from(prefix.default_active_deferred_start()),
+                |start| prefix.active_deferred_start_from(start),
+            );
         self.observe_prefix(prefix, oracle);
         let once_latches = &mut self.once_latches;
         let context = HostConditionContext {
@@ -595,6 +558,7 @@ impl HostAssertionEvaluator {
             code_points: &self.code_points,
             mem_places: &self.mem_places,
             scheduler_quiescence: self.terminal_quiescence.as_ref(),
+            active_deferred_start,
         };
         for state in &mut self.states {
             if is_terminal {

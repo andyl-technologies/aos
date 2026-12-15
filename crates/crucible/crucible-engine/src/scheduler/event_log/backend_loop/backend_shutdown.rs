@@ -111,7 +111,7 @@ where
         });
         let final_append = final_observations.and_then(|events| {
             self.pending_observations.extend(events);
-            self.pending_observations.sort_by_key(ObservableEvent::at);
+            sort_pending_observations(&mut self.pending_observations);
             let committed = self
                 .pending_observations
                 .partition_point(|event| event.at().ticks <= self.committed_frontier.ticks);

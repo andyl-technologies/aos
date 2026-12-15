@@ -642,28 +642,6 @@ impl SingleScheduler {
                 event.key.virtual_time(),
                 SchedulerEventLogPayload::ResolvedHappening(event.clone()),
             ));
-            if let ScheduledEventPayload::BackendInput(input) = &event.payload
-                && let Some(link) = self
-                    .world_network_links
-                    .values()
-                    .find(|runtime| &runtime.scheduler_node == event.key.producer())
-                    .map(|runtime| runtime.canonical_id.clone())
-            {
-                // The resolved happening retains the link's exact delivery
-                // time. Its black-box observation becomes visible at this
-                // monotone evaluation boundary so a node-local RUN ahead of
-                // the conservative frontier cannot make condition time move
-                // backwards.
-                let observation = ObservableEvent::network_delivered(
-                    evaluation_at,
-                    Some(link),
-                    input.payload.clone(),
-                );
-                payloads.push((
-                    observation.at(),
-                    SchedulerEventLogPayload::Observable(observation.payload().clone()),
-                ));
-            }
         }
         for decision in decisions {
             payloads.push((

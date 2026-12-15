@@ -333,7 +333,7 @@ where
         outcome.event_log_offset = append.offset;
     }
     pending_observations.extend(observations);
-    pending_observations.sort_by_key(ObservableEvent::at);
+    sort_pending_observations(pending_observations);
     let committed =
         pending_observations.partition_point(|event| event.at().ticks <= outcome.frontier.ticks);
     let observations = pending_observations.drain(..committed).collect::<Vec<_>>();
