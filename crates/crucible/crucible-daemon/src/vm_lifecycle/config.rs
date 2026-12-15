@@ -156,6 +156,7 @@ impl ProductionVmLifecycleConfig {
             plugin: plugin.into(),
             native_guest_architecture: architecture,
             guest_assets,
+            node_guest_assets: BTreeMap::new(),
             initrd: None,
             kernel_cmdline_prefix: None,
             root_image_format: QemuRootImageFormat::Qcow2,
@@ -363,6 +364,54 @@ impl ProductionVmLifecycleConfig {
             },
         );
         self
+    }
+
+    /// Returns this configuration with a per-node immutable root-image override.
+    ///
+    /// Preserves any existing per-node kernel, initrd, command-line, or format
+    /// overrides already set for `node`.
+    #[must_use]
+    pub fn with_node_root_image(mut self, node: NodeId, path: impl Into<PathBuf>) -> Self {
+        self.node_guest_assets.entry(node).or_default().root_image = Some(path.into());
+        self
+    }
+
+    /// Returns this configuration with a per-node guest kernel override.
+    ///
+    /// Preserves any existing per-node root-image, initrd, command-line, or
+    /// format overrides already set for `node`.
+    #[must_use]
+    pub fn with_node_kernel(mut self, node: NodeId, path: impl Into<PathBuf>) -> Self {
+        self.node_guest_assets.entry(node).or_default().kernel = Some(path.into());
+        self
+    }
+
+    /// Returns this configuration with a per-node initrd override.
+    ///
+    /// Preserves any existing per-node kernel, root-image, command-line, or
+    /// format overrides already set for `node`.
+    #[must_use]
+    pub fn with_node_initrd(mut self, node: NodeId, path: impl Into<PathBuf>) -> Self {
+        self.node_guest_assets.entry(node).or_default().initrd = Some(path.into());
+        self
+    }
+
+    /// Returns this configuration with complete per-node guest asset overrides
+    /// for `node`, replacing any previously configured overrides for `node`.
+    #[must_use]
+    pub fn with_node_guest_assets(
+        mut self,
+        node: NodeId,
+        overrides: ProductionVmNodeAssetOverrides,
+    ) -> Self {
+        self.node_guest_assets.insert(node, overrides);
+        self
+    }
+
+    /// Returns the configured per-node guest asset overrides.
+    #[must_use]
+    pub const fn node_guest_assets(&self) -> &BTreeMap<NodeId, ProductionVmNodeAssetOverrides> {
+        &self.node_guest_assets
     }
 
     /// Returns this configuration with the immutable root image's format.

@@ -27,6 +27,7 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
     store_root: &Path,
     artifact_dir: &Path,
 ) -> Result<SearchDriverPlan, CliError> {
+    let guest_assets = args.guest_assets.to_overrides()?;
     let scenario = resolve_search_scenario(args.scenario.as_deref(), store_root)?;
     validate_positive_optional_budget("--max-depth", args.max_depth)?;
     validate_positive_budget("--max-states", args.max_states)?;
@@ -71,6 +72,7 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
         delegates_policy_to_advanced_engine: true,
         opportunistic_replay_oracle_sampling: true,
         counterexamples_are_self_contained: true,
+        guest_assets,
     })
 }
 

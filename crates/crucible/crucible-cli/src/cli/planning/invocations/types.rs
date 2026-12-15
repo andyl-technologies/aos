@@ -112,6 +112,7 @@ pub(crate) struct RunInvocationPlan {
     pub(crate) outcome_exit_codes: Vec<(BackendCommandStatus, i32)>,
     pub(crate) invalid_scenario_exit_code: i32,
     pub(crate) formal_oracle: FormalOracleArgs,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -180,6 +181,7 @@ pub(crate) struct ResumeInvocationPlan {
     pub(crate) startup_commands: Vec<SessionCommandKind>,
     pub(crate) initial_control_commands: Vec<SessionCommandKind>,
     pub(crate) accepted_interactive_commands: Vec<SessionCommandKind>,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +203,7 @@ pub(crate) struct SearchDriverPlan {
     pub(crate) delegates_policy_to_advanced_engine: bool,
     pub(crate) opportunistic_replay_oracle_sampling: bool,
     pub(crate) counterexamples_are_self_contained: bool,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -262,6 +265,7 @@ pub(crate) struct FuzzDriverPlan {
     pub(crate) delegates_policy_to_advanced_engine: bool,
     pub(crate) pins_one_scenario_def_per_iteration: bool,
     pub(crate) counterexamples_are_self_contained: bool,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -554,6 +558,7 @@ pub(crate) struct VerifyInvocationPlan {
     pub(crate) writes_side_artifacts_on_divergence: bool,
     pub(crate) applies_hostile_condition_matrix: bool,
     pub(crate) outcome_exit_codes: Vec<(BackendCommandStatus, i32)>,
+    pub(crate) guest_assets: GuestAssetOverrides,
 }
 
 impl VerifyInvocationPlan {

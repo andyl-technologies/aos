@@ -278,6 +278,18 @@ pub(super) fn lifecycle_config(
     if let Some(initrd) = guests.initrd() {
         config = config.with_initrd(initrd);
     }
+    for node_guest in guests.node_guest_assets() {
+        config = config.with_node_guest_assets(
+            node_guest.node().clone(),
+            crucible_daemon::ProductionVmNodeAssetOverrides {
+                kernel: node_guest.kernel().map(Path::to_path_buf),
+                root_image: node_guest.root_image().map(Path::to_path_buf),
+                initrd: node_guest.initrd().map(Path::to_path_buf),
+                kernel_cmdline_prefix: node_guest.kernel_cmdline_prefix().map(ToOwned::to_owned),
+                root_image_format: node_guest.root_image_format().map(Into::into),
+            },
+        );
+    }
     if let Some(interval) = recipe.rendezvous_interval_ticks {
         config = config.with_rendezvous_interval_ticks(interval);
     }

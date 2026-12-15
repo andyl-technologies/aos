@@ -70,6 +70,11 @@ pub(super) fn run_store_invocation(cli: &Cli, args: &StoreArgs) -> Result<(), Cl
         StoreCommand::Repair(repair) => {
             crate::cli_store_repair::run_store_repair(repair, cli.output_format())?
         }
+        StoreCommand::Pack9p(pack_args) => {
+            let store_root = default_run_store_root(cli);
+            let hash = pack_9p_into_store(&pack_args.path, &store_root)?;
+            format!("blake3:{}", hash.to_hex())
+        }
     };
     println!("{rendered}");
     Ok(())

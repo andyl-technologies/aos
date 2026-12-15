@@ -537,6 +537,7 @@ where
         campaign_executor_socket: vec![run.executor_socket.to_path_buf()],
         campaign_packaged_executor: Some(run.deployment.to_path_buf()),
         campaign_socket_mode: 0o600,
+        guest_assets: GuestAssetArgs::default(),
     };
     let directory_store =
         directory_campaign_repository_store(run.state.join("objects"), run.state.join("refs"))?;

@@ -106,11 +106,13 @@ pub use netlink::{
     ResolvedNetworkFrameEffectsError, fragment_ethernet_ipv4, generate_network_response,
 };
 pub use ninep::{
-    FsTree, FsTreeDecodeError, NinepDevice, NinepLatency, NinepObjectVersion, NinepOperation,
-    NinepRequestIdentity, NinepRequestOpportunity, NinepResultDirective, NinepServer,
-    NinepServerSnapshot, NinepSnapshot, NinepSnapshotCodecError, NinepVirtualFid,
-    NinepVisibilityLookup, NinepVisibilityPolicy, NinepVisibilityRelease, NinepVisibilityScope,
-    NinepVisibilityState, NinepVisibilityUpdate, Node, Qid, QidType, ResolvedNinepRequestDirective,
+    DEFAULT_PACK_MAX_DEPTH, DEFAULT_PACK_MAX_ENTRIES, DEFAULT_PACK_MAX_TOTAL_BYTES, FsTree,
+    FsTreeDecodeError, FsTreeError, FsTreePackLimits, NinepDevice, NinepLatency,
+    NinepObjectVersion, NinepOperation, NinepRequestIdentity, NinepRequestOpportunity,
+    NinepResultDirective, NinepServer, NinepServerSnapshot, NinepSnapshot, NinepSnapshotCodecError,
+    NinepVirtualFid, NinepVisibilityLookup, NinepVisibilityPolicy, NinepVisibilityRelease,
+    NinepVisibilityScope, NinepVisibilityState, NinepVisibilityUpdate, Node, Qid, QidType,
+    ResolvedNinepRequestDirective,
 };
 pub use request::{
     AdditionalCompletion, AffineLatency, ComputedResponse, LatencyModel, Request, RequestId,

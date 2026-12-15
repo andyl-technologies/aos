@@ -886,3 +886,137 @@ fn capture_rejects_progress_beyond_recipe_or_terminal_frontier() {
         Err(FindingProductionReplayCaptureError::InvalidEventLog)
     ));
 }
+
+#[test]
+fn per_node_guest_assets_capture_deduplicate_and_round_trip_wire() {
+    let directory = tempfile::tempdir().expect("asset directory");
+    let kernel_path = directory.path().join("kernel");
+    let default_root_path = directory.path().join("default-root.img");
+    let custom_root_path = directory.path().join("custom-root.img");
+    let custom_root_copy_path = directory.path().join("custom-root-copy.img");
+    let kernel_bytes = b"shared-kernel-bytes";
+    let default_root_bytes = b"default-root-image-bytes";
+    let custom_root_bytes = b"per-node-custom-root-image-bytes";
+    std::fs::write(&kernel_path, kernel_bytes).expect("write kernel");
+    std::fs::write(&default_root_path, default_root_bytes).expect("write default root");
+    std::fs::write(&custom_root_path, custom_root_bytes).expect("write custom root");
+    std::fs::write(&custom_root_copy_path, custom_root_bytes).expect("write duplicate custom root");
+
+    let mut node_a = vm_node();
+    node_a.id.name = String::from("node-a");
+    node_a.kernel = Some(ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(
+        kernel_bytes,
+    )));
+    node_a.root_image = Some(ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(
+        default_root_bytes,
+    )));
+
+    let mut node_b = vm_node();
+    node_b.id.name = String::from("node-b");
+    node_b.kernel = Some(ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(
+        kernel_bytes,
+    )));
+    node_b.root_image = Some(ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(
+        custom_root_bytes,
+    )));
+
+    let mut node_c = vm_node();
+    node_c.id.name = String::from("node-c");
+    node_c.kernel = Some(ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(
+        kernel_bytes,
+    )));
+    node_c.root_image = Some(ContentAddressedBlobRef::from_hash(ContentHash::from_bytes(
+        custom_root_bytes,
+    )));
+
+    let world = World::from_nodes(vec![node_a.clone(), node_b.clone(), node_c.clone()])
+        .expect("three-node world");
+    let finding = finding_for_world(world);
+    let config = crate::ProductionVmLifecycleConfig::new(
+        "installed-qemu",
+        "installed-plugin",
+        &kernel_path,
+        &default_root_path,
+        directory.path().join("run"),
+    )
+    .with_node_root_image(node_b.id.clone(), &custom_root_path)
+    .with_node_root_image(node_c.id.clone(), &custom_root_copy_path);
+
+    let selected = config
+        .portable_replay_asset_paths(finding.artifact.scenario_form())
+        .expect("select per-node portable assets");
+    assert_eq!(selected.node_guest_assets().len(), 2);
+
+    // Exact unique byte budget proves node_b and node_c share one charged copy.
+    let exact_unique_bytes =
+        u64::try_from(kernel_bytes.len() + default_root_bytes.len() + custom_root_bytes.len())
+            .expect("unique byte sum");
+    let limits = FindingProductionReplayCaptureLimits::for_finding(&finding);
+    let captured = deployment::capture_finding_replay_deployment_with_static_limit(
+        finding.artifact.scenario_form(),
+        &selected,
+        deployment().runtime,
+        limits,
+        exact_unique_bytes,
+    )
+    .expect("deduplicated per-node deployment capture");
+    assert_eq!(captured.unique_bytes, exact_unique_bytes);
+    assert_eq!(captured.deployment.node_guest_assets().len(), 2);
+
+    let (reproduction, signature) = campaign_binding(&finding, FindingKind::Timeout);
+    let closure = GuardedCampaignReplayClosure::from_canonical_bytes(b"CCRC\0\0\0\x01\0\0\0\0")
+        .expect("empty choice closure");
+    let mut side = timeout_side();
+    side.terminal_fingerprints = vec![
+        FingerprintSample {
+            node: node_a.id.clone(),
+            at: VirtualTime { ticks: 5 },
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"fp-a"),
+            },
+        },
+        FingerprintSample {
+            node: node_b.id.clone(),
+            at: VirtualTime { ticks: 5 },
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"fp-b"),
+            },
+        },
+        FingerprintSample {
+            node: node_c.id.clone(),
+            at: VirtualTime { ticks: 5 },
+            fingerprint: crucible_engine::ExecutionFingerprint {
+                hash: ContentHash::from_bytes(b"fp-c"),
+            },
+        },
+    ];
+    let capture = FindingProductionReplayCapture::new(
+        &finding,
+        reproduction,
+        signature,
+        &closure,
+        FindingProductionReplayCaptureInput::new(
+            FindingProductionReplayRecipe::new(10_000, 64, true).expect("recipe"),
+            captured.deployment,
+            vec![side],
+            BTreeMap::new(),
+            limits,
+        ),
+    )
+    .expect("construct per-node capture");
+
+    let encoded = capture
+        .to_canonical_bytes(limits)
+        .expect("encode per-node capture");
+    let decoded = FindingProductionReplayCapture::from_canonical_bytes(&encoded, limits)
+        .expect("decode per-node capture");
+    assert_eq!(decoded, capture);
+    assert_eq!(decoded.deployment().node_guest_assets().len(), 2);
+    assert_eq!(
+        decoded.deployment().node_guest_assets()[0]
+            .root_image()
+            .expect("node-b root image")
+            .bytes(),
+        custom_root_bytes
+    );
+}

@@ -23,7 +23,9 @@ pub(crate) fn plan_run_invocation(
     store_root: &Path,
 ) -> Result<RunInvocationPlan, CliError> {
     args.formal_oracle.validate_static()?;
+    let guest_assets = args.guest_assets.to_overrides()?;
     let scenario = resolve_run_scenario(args.scenario.as_deref(), store_root)?;
+    let scenario = apply_stage_to_scenario(&scenario, &args.stage, store_root)?;
     if args.max_quanta == Some(0) {
         return Err(usage_error("--max-quanta must be greater than zero"));
     }
@@ -99,6 +101,7 @@ pub(crate) fn plan_run_invocation(
         ],
         invalid_scenario_exit_code: CliError::InvalidScenario(String::new()).exit_code(),
         formal_oracle: args.formal_oracle.clone(),
+        guest_assets,
     })
 }
 
@@ -197,6 +200,8 @@ pub(crate) fn plan_save_invocation(
         save_on: RunSaveOnArg::Never,
         watch: false,
         formal_oracle: FormalOracleArgs::default(),
+        guest_assets: args.guest_assets.clone(),
+        stage: StageArgs::default(),
         #[cfg(any(test, feature = "test-double"))]
         emit_mock_failure_artifact: false,
     };
@@ -311,6 +316,7 @@ pub(crate) fn plan_resume_invocation(
     args: &ResumeArgs,
     store_root: &Path,
 ) -> Result<ResumeInvocationPlan, CliError> {
+    let guest_assets = args.guest_assets.to_overrides()?;
     let savepoint = resolve_resume_savepoint(args.savepoint.as_deref())?;
     if let Some(duration) = &args.max_virtual_time
         && parse_run_duration_budget_ticks(duration).is_none()
@@ -358,6 +364,7 @@ pub(crate) fn plan_resume_invocation(
         startup_commands,
         initial_control_commands: vec![SessionCommandKind::Query],
         accepted_interactive_commands,
+        guest_assets,
     })
 }
 
