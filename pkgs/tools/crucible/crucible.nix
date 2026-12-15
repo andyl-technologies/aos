@@ -18,6 +18,7 @@
   util-linux,
   qemu-crucible-source,
   sqlite,
+  zstd,
   gdb,
   openssh,
   buildPackages,
@@ -115,7 +116,7 @@
     };
 
     buildDeps = [buildPackages.grep];
-    runtimeDeps = [openssl sqlite];
+    runtimeDeps = [openssl sqlite zstd];
     # The controller is the Apache side of a process boundary. Fail the build
     # if any QEMU-side implementation, guest kernel, or fixture enters either
     # its direct references or its runtime closure.
