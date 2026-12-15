@@ -717,17 +717,41 @@ pub(crate) enum ScenarioCommand {
     Validate(ScenarioValidateArgs),
 }
 
-#[derive(Args, Debug, PartialEq, Eq)]
+#[derive(Args, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ScenarioSealArgs {
     /// Input scenario TOML file, or `-` to read from stdin.
     #[arg(value_name = "INPUT")]
     pub(crate) input: PathBuf,
     /// Write sealed scenario TOML to this path instead of stdout.
-    #[arg(long, value_name = "PATH", conflicts_with = "in_place")]
+    #[arg(short = 'o', long, value_name = "PATH", conflicts_with = "in_place")]
     pub(crate) out: Option<PathBuf>,
     /// Atomically overwrite the input file in place.
     #[arg(short = 'i', long, action = ArgAction::SetTrue, conflicts_with = "out")]
     pub(crate) in_place: bool,
+    /// Hash this guest kernel file with BLAKE3 and set `kernel` on every VM node.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) kernel: Option<PathBuf>,
+    /// Hash this root image file with BLAKE3 and set `root_image` on every VM node.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) root_image: Option<PathBuf>,
+    /// Hash this initrd file with BLAKE3 and set `initrd` on every VM node.
+    #[arg(long, value_name = "PATH")]
+    pub(crate) initrd: Option<PathBuf>,
+    /// Hash and set `kernel` for one named VM node (`NODE=PATH`, repeatable).
+    #[arg(long, value_name = "NODE=PATH", action = ArgAction::Append)]
+    pub(crate) node_kernel: Vec<String>,
+    /// Hash and set `root_image` for one named VM node (`NODE=PATH`, repeatable).
+    #[arg(long, value_name = "NODE=PATH", action = ArgAction::Append)]
+    pub(crate) node_root_image: Vec<String>,
+    /// Hash and set `initrd` for one named VM node (`NODE=PATH`, repeatable).
+    #[arg(long, value_name = "NODE=PATH", action = ArgAction::Append)]
+    pub(crate) node_initrd: Vec<String>,
+    /// Fill unset --kernel/--root-image/--initrd from CRUCIBLE_* environment variables.
+    #[arg(long, action = ArgAction::SetTrue)]
+    pub(crate) use_env_assets: bool,
+    /// Hash a block disk image for one `block` I/O node (`IO_NODE=PATH`, repeatable); also stores into --store when set.
+    #[arg(long, value_name = "IO_NODE=PATH", action = ArgAction::Append)]
+    pub(crate) block_artifact: Vec<String>,
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]

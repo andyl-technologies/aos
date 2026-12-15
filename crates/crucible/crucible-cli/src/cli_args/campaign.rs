@@ -426,11 +426,21 @@ pub(crate) enum StoreCommand {
     /// Pack a host file or directory into a canonical 9p tree in --store.
     #[command(name = "pack-9p")]
     Pack9p(StorePack9pArgs),
+    /// Import a regular host file as a raw content-addressed blob in --store.
+    #[command(name = "put-blob")]
+    PutBlob(StorePutBlobArgs),
 }
 
 #[derive(Args, Debug, PartialEq, Eq)]
 pub(crate) struct StorePack9pArgs {
     /// Host file or directory to pack into a deterministic 9p FsTree.
+    #[arg(value_name = "PATH")]
+    pub(crate) path: PathBuf,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct StorePutBlobArgs {
+    /// Regular host file to store as a raw content-addressed blob.
     #[arg(value_name = "PATH")]
     pub(crate) path: PathBuf,
 }

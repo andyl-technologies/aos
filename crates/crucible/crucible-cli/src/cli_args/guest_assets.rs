@@ -131,7 +131,7 @@ impl GuestAssetArgs {
     }
 }
 
-fn validate_optional_nonempty_path(
+pub(crate) fn validate_optional_nonempty_path(
     flag: &'static str,
     path: Option<&Path>,
 ) -> Result<(), CliError> {
@@ -143,7 +143,7 @@ fn validate_optional_nonempty_path(
     Ok(())
 }
 
-fn parse_node_path_overrides(
+pub(crate) fn parse_node_path_overrides(
     flag: &'static str,
     entries: &[String],
 ) -> Result<BTreeMap<String, PathBuf>, CliError> {
@@ -196,6 +196,95 @@ impl StageArgs {
     pub(crate) fn is_active(&self) -> bool {
         !self.stage.is_empty() || self.stage_cmd.is_some()
     }
+}
+
+/// Maximum raw blob size admitted into [`crucible_engine::LocalDagStore`] (256 MiB).
+const STORE_PUT_BLOB_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+struct CountingReader<R> {
+    inner: R,
+    bytes_read: u64,
+}
+
+impl<R: std::io::Read> std::io::Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        let delta = u64::try_from(count)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "read byte count overflow"))?;
+        self.bytes_read = self.bytes_read.checked_add(delta).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "file byte count overflow")
+        })?;
+        Ok(count)
+    }
+}
+
+/// Streams a regular host file at `path` through BLAKE3 and returns its
+/// content hash and byte length without buffering the full file in memory.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when `path` does not refer to a readable regular file
+/// or cannot be read completely.
+pub(crate) fn hash_regular_file(
+    path: &Path,
+) -> Result<(crucible_engine::ContentHash, u64), CliError> {
+    let file =
+        aos_fs::open_regular(path, aos_fs::OpenRegularOptions::follow()).map_err(|error| {
+            backend_error(format!(
+                "open asset `{}` for BLAKE3 hashing failed: {error}",
+                path.display()
+            ))
+        })?;
+    let mut reader = CountingReader {
+        inner: file,
+        bytes_read: 0,
+    };
+    let hash = crucible_engine::ContentHash::from_reader(&mut reader).map_err(|error| {
+        backend_error(format!(
+            "hash asset `{}` with BLAKE3 failed: {error}",
+            path.display()
+        ))
+    })?;
+    Ok((hash, reader.bytes_read))
+}
+
+/// Reads a regular host file at `path` and writes its raw bytes into the
+/// content-addressed store at `store_root`, returning its BLAKE3 content hash
+/// and byte length.
+///
+/// # Errors
+///
+/// Returns [`CliError`] when `path` does not refer to a readable regular file,
+/// exceeds the local DAG store object limit, or cannot be written into
+/// `store_root`.
+pub(crate) fn put_blob_into_store(
+    path: &Path,
+    store_root: &Path,
+) -> Result<(crucible_engine::ContentHash, u64), CliError> {
+    let bytes = aos_fs::read_regular(
+        path,
+        aos_fs::RegularReadOptions::follow(STORE_PUT_BLOB_MAX_BYTES),
+    )
+    .map_err(|error| {
+        backend_error(format!(
+            "read blob from `{}` failed: {error}",
+            path.display()
+        ))
+    })?;
+    let byte_len = u64::try_from(bytes.len()).map_err(|_| {
+        backend_error(format!(
+            "blob `{}` length exceeds u64 range",
+            path.display()
+        ))
+    })?;
+    let store = crucible_engine::LocalDagStore::new(store_root.to_path_buf());
+    let stored = store.put(&bytes).map_err(|error| {
+        backend_error(format!(
+            "store blob in `{}` failed: {error}",
+            store.root().display()
+        ))
+    })?;
+    Ok((stored, byte_len))
 }
 
 /// Packs `path` into a deterministic [`crucible_device::FsTree`] and writes
@@ -776,6 +865,54 @@ mod tests {
         let bytes = store.get(&hash)?;
         let decoded = crucible_device::FsTree::from_canonical_bytes(&bytes)?;
         assert_eq!(decoded.content_hash(), hash.bytes);
+        Ok(())
+    }
+
+    #[test]
+    fn store_put_blob_command_parses_writes_to_store_and_rejects_non_regular()
+    -> Result<(), Box<dyn Error>> {
+        let temp = tempfile::tempdir()?;
+        let store_root = temp.path().join("store");
+        let blob_path = temp.path().join("disk.ext4");
+        let payload = b"raw ext4 block image bytes for crucible store put-blob";
+        fs::write(&blob_path, payload)?;
+
+        let cli = Cli::try_parse_from([
+            "crucible",
+            "--store",
+            &store_root.display().to_string(),
+            "store",
+            "put-blob",
+            &blob_path.display().to_string(),
+        ])?;
+        let Commands::Store(StoreArgs {
+            command: StoreCommand::PutBlob(put_args),
+        }) = cli.command
+        else {
+            panic!("expected store put-blob");
+        };
+        assert_eq!(put_args.path, blob_path);
+
+        let (hash, byte_len) = put_blob_into_store(&put_args.path, &store_root)?;
+        let expected_hash = crucible_engine::ContentHash::from_bytes(payload);
+        assert_eq!(hash, expected_hash);
+        assert_eq!(byte_len, payload.len() as u64);
+
+        let (stream_hash, stream_len) = hash_regular_file(&blob_path)?;
+        assert_eq!(stream_hash, expected_hash);
+        assert_eq!(stream_len, payload.len() as u64);
+
+        let store = crucible_engine::LocalDagStore::new(store_root.clone());
+        let stored_bytes = store.get(&hash)?;
+        assert_eq!(stored_bytes, payload);
+
+        // Directories and missing paths must fail closed.
+        let dir = temp.path().join("not-a-file");
+        fs::create_dir_all(&dir)?;
+        assert!(put_blob_into_store(&dir, &store_root).is_err());
+        assert!(hash_regular_file(&dir).is_err());
+        assert!(put_blob_into_store(&temp.path().join("missing.img"), &store_root).is_err());
+        assert!(hash_regular_file(&temp.path().join("missing.img")).is_err());
         Ok(())
     }
 
