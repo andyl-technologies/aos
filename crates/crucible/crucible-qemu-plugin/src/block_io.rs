@@ -587,6 +587,8 @@ impl PluginBlockIo {
             });
         }
 
+        PluginShmemOrdering::signal_host_publication_best_effort(slot);
+
         if let Some(next_request_id) = next_request_id {
             self.next_request_id.set(next_request_id);
         }

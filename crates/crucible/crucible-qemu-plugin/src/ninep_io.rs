@@ -382,6 +382,8 @@ impl PluginNinePIo {
             });
         }
 
+        PluginShmemOrdering::signal_host_publication_best_effort(slot);
+
         self.next_request_id.set(next_request_id);
         Ok(NinePSubmit {
             ring_index: self.outbound_ring_index,

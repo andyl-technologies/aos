@@ -1014,3 +1014,26 @@ fn assert_frame(frame: &FrameEntry, delivery_icount: u64, src_node: u32, seq: u3
     assert_eq!(frame.seq, seq);
     assert!(usize::from(frame.len) <= MAX_FRAME_DATA);
 }
+
+#[test]
+fn submit_request_signals_host_publication_after_enqueue_even_when_pipelined() {
+    let slot = NodeSlot::new(KIND_VM);
+    let mut freeze = PluginDeviceIoFreeze::new();
+    let ninep = PluginNinePIo::new(0, 4, 5);
+    start_burst(&ninep, &mut freeze, &slot);
+
+    let outbound_header = RingHeader::new();
+    let mut outbound_entries = empty_entries(4);
+    let mut outbound = outbound_ring(4, 0, &outbound_header, &mut outbound_entries);
+
+    let before_first = slot.host_publication_signal();
+    let _first = submit_raw(&ninep, &mut freeze, &slot, &mut outbound, 100);
+    let after_first = slot.host_publication_signal();
+    assert!(after_first > before_first);
+    assert_eq!(outbound_header.write_index(), 1);
+
+    let _second = submit_raw(&ninep, &mut freeze, &slot, &mut outbound, 120);
+    let after_second = slot.host_publication_signal();
+    assert!(after_second > after_first);
+    assert_eq!(outbound_header.write_index(), 2);
+}

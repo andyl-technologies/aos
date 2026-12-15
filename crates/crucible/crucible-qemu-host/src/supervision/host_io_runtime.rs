@@ -303,6 +303,7 @@ impl QemuLiveHostIoRuntime {
             worker,
             diagnostics,
             coordinator_required: false,
+            last_quiescent_check_icount: None,
         });
         Ok(self)
     }
@@ -523,6 +524,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
     ) -> Result<(), QemuAsyncDriverRuntimeError> {
         match (self.block.as_mut(), state) {
             (Some(block), Some(state)) => {
+                block.last_quiescent_check_icount = None;
                 block
                     .lock_servicer("restore block boundary state")?
                     .restore_storage_fault_state(state)
@@ -551,6 +553,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         let Some(block) = self.block.as_mut() else {
             return Ok(());
         };
+        block.last_quiescent_check_icount = None;
         block
             .worker
             .apply_boundary_actions(coordinate, evaluation_sequence, actions.to_vec())
@@ -569,6 +572,7 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
                 "live node has no shared-memory block servicer",
             )
         })?;
+        block.last_quiescent_check_icount = None;
         block
             .worker
             .install_fault_coordinator(coordinator)

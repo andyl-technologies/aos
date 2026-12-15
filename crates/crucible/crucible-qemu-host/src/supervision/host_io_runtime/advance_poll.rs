@@ -97,6 +97,9 @@ impl QemuLiveHostIoRuntime {
         self.wait_observation.begin(timeout);
         self.device_wake_publish_generation = None;
         self.completed_settlement_snapshot = None;
+        if let Some(block) = self.block.as_mut() {
+            block.last_quiescent_check_icount = None;
+        }
         self.checkpoint_idle_coordinate = checkpoint_idle_coordinate(&initial);
         if self.checkpoint_idle_coordinate.is_some() {
             // A QMP-resumed checkpoint retains the plugin's completed
@@ -157,10 +160,10 @@ impl QemuLiveHostIoRuntime {
             {
                 self.scheduler_input_publish_generation = None;
             }
-            if self
+            let device_wake_generation_observed = self
                 .device_wake_publish_generation
-                .is_some_and(|generation| snapshot.publish_gen != generation)
-            {
+                .is_some_and(|generation| snapshot.publish_gen != generation);
+            if device_wake_generation_observed {
                 self.device_wake_publish_generation = None;
             }
             let output_stop = self.network_output_stop_write_index(&snapshot)?;
@@ -180,12 +183,32 @@ impl QemuLiveHostIoRuntime {
             let block_progress = self.service_block_io(&snapshot)?;
             let ninep_progress = self.service_ninep_io(&snapshot)?;
             let accelerator_progress = self.service_accelerator_io(&snapshot)?;
-            if (block_progress || ninep_progress || accelerator_progress)
-                && self.device_wake_publish_generation.is_none()
-            {
+            let device_progress = block_progress || ninep_progress || accelerator_progress;
+            if device_progress && self.device_wake_publish_generation.is_none() {
                 self.device_wake_publish_generation = Some(snapshot.publish_gen);
             }
             self.publish_device_completion_deadline()?;
+            if device_wake_generation_observed
+                && !device_progress
+                && snapshot.device_io_active != 0
+                && snapshot.status == crucible_qemu_shmem::STATUS_RUNNING
+                && !self.block_outbound_has_unconsumed_frames()?
+            {
+                let slot_deadline = self
+                    .region
+                    .node_slot(self.vm_slot)
+                    .map_err(map_slot_error)?
+                    .device_completion_deadline_tick();
+                if slot_deadline != 0 && snapshot.current_icount < slot_deadline {
+                    // The guest may have published its pre-pin dispatch
+                    // boundary right after our previous device wake doorbell
+                    // was drained and then parked on `rr_dispatch_ceiling_event`.
+                    // Ring once after observing that publication so the vCPU
+                    // re-evaluates `max_advance_icount` with the now-drained
+                    // outbound ring instead of waiting for the liveness backstop.
+                    self.write_wake_doorbell()?;
+                }
+            }
             let idle = idle_state_from_snapshot(snapshot);
             let wake_unacknowledged = device_wake_publication_is_unobserved(
                 self.device_wake_publish_generation,
@@ -216,7 +239,7 @@ impl QemuLiveHostIoRuntime {
                     self.completed_settlement_snapshot = Some(snapshot);
                     self.clamp_completed_quantum_or_fast_skip(
                         &snapshot,
-                        block_progress || ninep_progress || accelerator_progress,
+                        device_progress,
                         output_stop.is_some(),
                         timeout.max(self.clamp_timeout),
                     )?;
@@ -230,7 +253,21 @@ impl QemuLiveHostIoRuntime {
                         self.checkpoint_idle_coordinate = None;
                         return Ok(QemuAsyncWaitOutcome::Completed);
                     }
-                    if backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16) {
+                    let pinned_device_io_stalled = backstop_timeouts > 0
+                        && snapshot.device_io_active != 0
+                        && snapshot.status == crucible_qemu_shmem::STATUS_RUNNING
+                        && !self.block_outbound_has_unconsumed_frames()?
+                        && {
+                            let slot_deadline = self
+                                .region
+                                .node_slot(self.vm_slot)
+                                .map_err(map_slot_error)?
+                                .device_completion_deadline_tick();
+                            slot_deadline != 0 && snapshot.current_icount < slot_deadline
+                        };
+                    if pinned_device_io_stalled
+                        || (backstop_timeouts > 0 && backstop_timeouts.is_multiple_of(16))
+                    {
                         if self.device_wake_publish_generation.is_none()
                             && checkpoint_idle_unreleased
                             && (snapshot.control_boundary_ack & 1) != 0
@@ -262,7 +299,9 @@ impl QemuLiveHostIoRuntime {
                 .as_ref()
                 .is_some_and(|block| block.worker.work_in_flight());
             if block_progress || block_in_flight || self.block_outbound_has_unconsumed_frames()? {
-                backstop_timeouts = 0;
+                if block_progress {
+                    backstop_timeouts = 0;
+                }
                 if block_in_flight {
                     thread::yield_now();
                 }

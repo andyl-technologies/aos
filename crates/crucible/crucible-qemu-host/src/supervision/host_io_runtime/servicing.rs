@@ -9,6 +9,10 @@ pub(super) struct BlockIoServicing {
     pub(super) diagnostics: Arc<BlockIoDiagnostics>,
     /// Whether production servicing must wait for a fresh branch-local owner.
     pub(super) coordinator_required: bool,
+    /// Guest coordinate at which an empty outbound ring already produced zero
+    /// work (`processed == 0 && delivered == 0`), avoiding redundant worker
+    /// dispatches while waiting for the guest to advance to the pinned deadline.
+    pub(super) last_quiescent_check_icount: Option<u64>,
 }
 
 impl BlockIoServicing {

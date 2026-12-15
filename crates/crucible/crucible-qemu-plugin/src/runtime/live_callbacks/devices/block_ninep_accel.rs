@@ -114,6 +114,7 @@ impl LiveDeviceCallbackState {
                 .map_err(|source| LiveDeviceCallbackError::AcceleratorFreeze { source })?;
             return Err(LiveDeviceCallbackError::AcceleratorRing { source });
         }
+        crate::PluginShmemOrdering::signal_host_publication_best_effort(slot);
         self.accelerator_pending.insert(
             sequence,
             PendingAcceleratorRequest {

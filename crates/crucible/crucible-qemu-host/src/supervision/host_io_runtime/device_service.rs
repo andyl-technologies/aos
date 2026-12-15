@@ -18,29 +18,38 @@ impl QemuLiveHostIoRuntime {
             snapshot.control_boundary_ack,
         );
         if !block.worker.work_in_flight() {
-            if !block.worker.worker_exited() && !block.worker.has_pending_completions() {
-                let slot_deadline = self
+            if !block.worker.worker_exited() {
+                let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
+                let pair = self
                     .region
-                    .node_slot(self.vm_slot)
-                    .map_err(map_slot_error)?
-                    .device_completion_deadline_tick();
-                if slot_deadline == 0 {
-                    let blk_slot = crucible_qemu_shmem::SLOT_BLK_IO as u32;
-                    let pair = self
-                        .region
-                        .node_directed_ring_pair_mut(
-                            self.vm_slot,
-                            self.vm_slot,
-                            blk_slot,
-                            blk_slot,
-                            self.vm_slot,
-                        )
-                        .map_err(map_slot_error)?;
-                    if pair.first.header.read_index() == pair.first.header.write_index() {
+                    .node_directed_ring_pair_mut(
+                        self.vm_slot,
+                        self.vm_slot,
+                        blk_slot,
+                        blk_slot,
+                        self.vm_slot,
+                    )
+                    .map_err(map_slot_error)?;
+                let outbound_empty =
+                    pair.first.header.read_index() == pair.first.header.write_index();
+                if outbound_empty {
+                    let slot_deadline = pair.node_slot.device_completion_deadline_tick();
+                    if !block.worker.has_pending_completions() && slot_deadline == 0 {
+                        return Ok(false);
+                    }
+                    if block.last_quiescent_check_icount == Some(snapshot.current_icount)
+                        && block
+                            .worker
+                            .published_completion_deadline()
+                            .is_some_and(|deadline| {
+                                slot_deadline == deadline && snapshot.current_icount < deadline
+                            })
+                    {
                         return Ok(false);
                     }
                 }
             }
+            block.last_quiescent_check_icount = None;
             self.performance.pin_call();
             let pin = block
                 .worker
@@ -93,7 +102,10 @@ impl QemuLiveHostIoRuntime {
         );
         let made_progress = serviced.processed > 0 || serviced.delivered > 0;
         if made_progress {
+            block.last_quiescent_check_icount = None;
             self.write_wake_doorbell()?;
+        } else {
+            block.last_quiescent_check_icount = Some(snapshot.current_icount);
         }
         Ok(made_progress)
     }

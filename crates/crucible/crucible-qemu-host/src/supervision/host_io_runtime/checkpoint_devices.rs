@@ -129,6 +129,7 @@ impl QemuLiveHostIoRuntime {
                 worker,
                 diagnostics: BlockIoDiagnostics::shared(),
                 coordinator_required,
+                last_quiescent_check_icount: None,
             });
         }
         if let Some((servicer, coordinator_required)) = ninep {
@@ -322,15 +323,18 @@ impl QemuLiveHostIoRuntime {
             .as_ref()
             .map(QemuLiveAcceleratorServicer::checkpoint);
         match (self.block.as_mut(), checkpoint.block.as_ref()) {
-            (Some(block), Some(checkpoint)) => block
-                .lock_servicer("restore host block-I/O checkpoint")?
-                .restore_checkpoint(execution_binding, checkpoint)
-                .map_err(|source| {
-                    QemuAsyncDriverRuntimeError::new(
-                        "restore host block-I/O checkpoint",
-                        source.to_string(),
-                    )
-                }),
+            (Some(block), Some(checkpoint)) => {
+                block.last_quiescent_check_icount = None;
+                block
+                    .lock_servicer("restore host block-I/O checkpoint")?
+                    .restore_checkpoint(execution_binding, checkpoint)
+                    .map_err(|source| {
+                        QemuAsyncDriverRuntimeError::new(
+                            "restore host block-I/O checkpoint",
+                            source.to_string(),
+                        )
+                    })
+            }
             (None, None) => Ok(()),
             _ => Err(QemuAsyncDriverRuntimeError::new(
                 "restore host-I/O checkpoint",
