@@ -73,11 +73,11 @@ selected kind is required.
 
 | `kind` | Required fields | Meaning |
 | --- | --- | --- |
-| `block` | `id`, `owner`, `shift_bits`, `artifact`, `artifact_length`, `read_base_ns`, `write_base_ns`, `flush_ns`, `get_length_ns`, `per_byte_ns` | Deterministic block sub-node backed by a content-addressed base image. `owner` is a VM ID; latency is the operation base plus the per-byte component. |
-| `nine_p` | `id`, `owner`, `shift_bits`, `artifact`, `control_ns`, `data_ns`, `per_byte_ns` | Deterministic read-only 9p filesystem sub-node. `owner` is a VM ID; control/data bases and the per-byte term model completion latency. |
+| `block` | `id`, `owner`, `artifact`, `artifact_length`, `read_base_ns`, `write_base_ns`, `flush_ns`, `get_length_ns`, `per_byte_ns` | Deterministic block sub-node backed by a content-addressed base image. `owner` is a VM ID; latency is the operation base plus the per-byte component. |
+| `nine_p` | `id`, `owner`, `artifact`, `control_ns`, `data_ns`, `per_byte_ns` | Deterministic read-only 9p filesystem sub-node. `owner` is a VM ID; control/data bases and the per-byte term model completion latency. |
 
-For both kinds, `id` is the unique device name, `shift_bits` maps device work to
-virtual time, and `artifact` is a content-addressed blob reference.
+For both kinds, `id` is the unique device name and `artifact` is a
+content-addressed blob reference.
 
 ### `[[world.link]]` fields
 

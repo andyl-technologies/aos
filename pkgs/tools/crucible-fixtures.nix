@@ -342,15 +342,21 @@ in
                       ;;
                   esac
                 done
+                mkdir -p /tmp /dev/shm
+                mount -t tmpfs tmpfs /tmp || true
+                mount -t tmpfs tmpfs /dev/shm || true
                 mkdir -p /mnt/crucible
                 if mount -t 9p -o trans=virtio,version=9p2000.L,msize=4096,cache=none,ro crucible /mnt/crucible; then
                   export PATH="/mnt/crucible/bin:/mnt/crucible:$PATH"
                   export LD_LIBRARY_PATH="/mnt/crucible/lib''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
                   echo 'CRUCIBLE_STAGE_9P_READY'
+                  stage_rc=0
                   if [ -n "$stage_exec" ]; then
-                    "$stage_exec" || true
+                    "$stage_exec" || stage_rc=$?
+                    echo "CRUCIBLE_STAGE_9P_EXIT=$stage_rc"
                   elif [ -x /mnt/crucible/entrypoint ]; then
-                    /mnt/crucible/entrypoint || true
+                    /mnt/crucible/entrypoint || stage_rc=$?
+                    echo "CRUCIBLE_STAGE_9P_EXIT=$stage_rc"
                   fi
                 else
                   echo 'CRUCIBLE_STAGE_9P_UNAVAILABLE'

@@ -15,13 +15,18 @@
 //!
 //! ```text
 //! -blockdev driver=crucible-shmem,node-name=<block_node_name>,size=<size_bytes>
-//! -device virtio-blk-pci,drive=<block_node_name>,id=<device_id>,ioeventfd=off
+//! -device virtio-blk-pci,drive=<block_node_name>,id=<device_id>,ioeventfd=off,werror=report,rerror=report,bus=<bus>,addr=<addr>
 //! ```
 //!
 //! The per-device `ioeventfd=off` is determinism-load-bearing: it makes the
 //! virtqueue kick enter the patched shmem backend synchronously at the guest's
 //! request boundary. Completion remains asynchronous and pinned by the device
 //! latency model, but host main-loop timing cannot move the request icount.
+//!
+//! Setting `werror=report,rerror=report` ensures that modeled block errors
+//! (such as `NoSpace` / `-ENOSPC` from `storage.operation_failure`) are
+//! delivered to the guest as virtio-blk I/O errors instead of pausing QEMU in
+//! `RUN_STATE_IO_ERROR`.
 
 use super::QemuLaunchCommandError;
 
@@ -105,7 +110,7 @@ impl CrucibleShmemBlockDevice {
         args.push(self.qemu_blockdev_argument());
         args.push("-device".to_owned());
         args.push(format!(
-            "virtio-blk-pci,drive={},id={},ioeventfd=off,bus={},addr={}",
+            "virtio-blk-pci,drive={},id={},ioeventfd=off,werror=report,rerror=report,bus={},addr={}",
             self.block_node_name,
             self.device_id,
             super::QEMU_PCI_BUS,
@@ -205,10 +210,27 @@ mod tests {
                 "-blockdev".to_owned(),
                 "driver=crucible-shmem,node-name=crucible-blk0,size=1048576".to_owned(),
                 "-device".to_owned(),
-                "virtio-blk-pci,drive=crucible-blk0,id=crucible-blk-device0,ioeventfd=off,bus=pcie.0,addr=0x3"
+                "virtio-blk-pci,drive=crucible-blk0,id=crucible-blk-device0,ioeventfd=off,werror=report,rerror=report,bus=pcie.0,addr=0x3"
                     .to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn device_arg_reports_read_and_write_errors_to_guest() {
+        let device = CrucibleShmemBlockDevice::new(ONE_MIB).with_ids("blk-a", "blk-a-device");
+        let mut args = Vec::new();
+        device.append_qemu_args(&mut args);
+
+        let device_arg = args
+            .windows(2)
+            .find_map(|pair| (pair[0] == "-device").then_some(pair[1].as_str()))
+            .expect("virtio-blk-pci -device argument should be emitted");
+        let properties: Vec<&str> = device_arg.split(',').collect();
+
+        assert_eq!(properties.first().copied(), Some("virtio-blk-pci"));
+        assert!(properties.contains(&"werror=report"));
+        assert!(properties.contains(&"rerror=report"));
     }
 
     #[test]
