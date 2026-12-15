@@ -59,18 +59,24 @@
   - [Manage trust and incidents](registry/trust.md)
 - [Operate Crucible](crucible/)
   - [Run Nginx and Curl in Crucible](crucible/quickstart.md)
-- [Operate Terrane](terrane/)
-  - [Overview and operating model](terrane/README.md)
-  - [Quickstart](terrane/quickstart.md)
-  - [Support boundaries](terrane/support.md)
-  - [Trees and refs](terrane/trees-and-refs.md)
-  - [Tokens and provenance](terrane/tokens-and-provenance.md)
-  - [Mounts and host cache](terrane/mounts-and-cache.md)
-  - [Services and protocol surfaces](terrane/services-and-surfaces.md)
-  - [Sharded tree jobs](terrane/jobs.md)
-  - [Cloudflare edge worker](terrane/edge-worker.md)
-  - [Reference](terrane/reference.md)
-  - [Troubleshooting](terrane/troubleshooting.md)
+- [Use and operate Terrane](terrane/)
+  - Start here
+    - [Overview](terrane/README.md)
+    - [Quickstart](terrane/quickstart.md)
+    - [Support boundaries](terrane/support.md)
+  - Store and mount trees
+    - [Trees and refs](terrane/trees-and-refs.md)
+    - [Mounts and host cache](terrane/mounts-and-cache.md)
+    - [Sharded tree jobs](terrane/jobs.md)
+  - Share across teams and fleets
+    - [Tokens and provenance](terrane/tokens-and-provenance.md)
+    - [Services and protocol surfaces](terrane/services-and-surfaces.md)
+    - [Cloudflare edge worker](terrane/edge-worker.md)
+  - Reference and troubleshooting
+    - [Reference hub](terrane/reference.md)
+    - [Command-line reference](terrane/reference-cli.md)
+    - [Configuration reference](terrane/reference-config.md)
+    - [Troubleshooting](terrane/troubleshooting.md)
 
 ## Related documentation
 

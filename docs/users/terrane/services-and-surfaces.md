@@ -7,6 +7,16 @@ under `options.aos.terrane.*`, renders `/etc/terrane/config.toml`, installs
 Distribution v1.1, and GitHub Actions Cache v2 protocol surfaces inside
 `terraned`.
 
+## Which services do you need?
+
+| Deployment goal | Services to enable |
+| --- | --- |
+| Local single-user CLI only | None — run `terrane` directly against `file://`, `s3://`, or `gs://` |
+| Shared store for teams or CI | `terraned` (HTTPS gateway) + `terrane-compact` (catalog compaction) + `terrane-gc` (reclaim unreferenced objects) |
+| Shared artifact caches (OCI, Bazel/REAPI, GitHub Actions, Nix) | Same as above, plus `[[exposures]]` in `terraned` |
+| Lazy Linux mounts on hosts or sandboxes | Add `terrane-seal` + `terrane-cached` (+ `terrane-fuse` for persistent FUSE mounts) |
+| Global read-only caching in front of R2 | Add the `terrane-edge` Cloudflare Worker (see [Cloudflare edge worker](edge-worker.md)) |
+
 ## System accounts and service topology
 
 Enabling `aos.terrane.enable = true` provisions six static system accounts

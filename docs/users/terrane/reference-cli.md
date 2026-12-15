@@ -27,7 +27,7 @@ All 29 `terrane` commands accept these 7 global flags:
 | `--store` | `<StoreUrl>` | *(none)* | Required by all store commands except `token *`, `unmount`, and `commit` on a writable overlayfs mount (falls back to `state.json`). |
 | `--domain` | `<Domain>` | `public` | Disclosure domain (`public` or private name; falls back to `state.json` on writable mount `commit`). |
 | `--ref` | `<Ref>` | `heads/main` | Target or default ref (falls back to `state.json` on writable mount `commit`). |
-| `--token` | `<Path>` | *(none)* | Mode-`0600` CBOR token bundle (`O_NOFOLLOW`, rejects `(mode & 0o077) != 0`). Required for `https://` gateways. |
+| `--token` | `<Path>` | *(none)* | Mode-`0600` CBOR token bundle (`O_NOFOLLOW`, rejects `(mode & 0o077) != 0`). Optional for direct `file://`/`s3://`/`gs://` stores; required for `https://` gateways and compacted multi-writer stores. |
 | `--selector` | `<Selector>` | `tier:0:*;fresh:monotonic` | Provenance routing selector (sent as `Terrane-Selector` over HTTP). |
 | `--freshness` | `<Freshness>` | *(from selector / `monotonic`)* | Overrides the selector's freshness mode (`monotonic` or `strict:<seconds>`). |
 | `--json` | *(switch)* | `false` | Emits machine-readable JSON on stdout. |
@@ -43,7 +43,7 @@ All 29 commands defined in
 | 2 | `commit` | `<dir:Path>` | `--message <Text>` (default `"commit"`) | Ingests directory (or writable overlayfs mount) and appends `RefOp::Advance`; refuses `tags/*`. |
 | 3 | `checkout` | `<view:View> <dir:Path>` | — | Descriptor-relative checkout into absent or empty directory (refuses occupied targets and symlinks). |
 | 4 | `fork` | `<new:Ref>` | `--from <Ref>` (default `--ref`) | Creates new branch under `heads/` from existing non-diverged ref. |
-| 5 | `merge` | `<rev:Rev>` | `--policy <Policy>` (`fail`), `--message <Text>` (`"merge"`) | Three-way merges `<rev>` into `--ref` (fast-forwards when possible; refuses `tags/*`). |
+| 5 | `merge` | `<rev:Rev>` | `--policy <Policy>` (`fail`), `--message <Text>` (`"merge"`) | Three-way merges `<rev>` into `--ref` and appends a new signed merge commit. |
 | 6 | `fold` | `<fork:Ref>` | `--into <Ref>` (default `--ref`), `--policy <Policy>` (`fail`), `--message <Text>` (`"fold"`) | Three-way merges `<fork>` into `--into`. |
 | 7 | `diff` | `<old:View> <new:View>` | `--stat` (switch) | Shows `A`/`M`/`D` path diff or `--stat` counts between two views. |
 | 8 | `log` | `[rev:Rev]` (default `--ref`) | — | Prints commit history in `(time desc, digest asc)` order. |

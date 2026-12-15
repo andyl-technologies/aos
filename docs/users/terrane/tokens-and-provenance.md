@@ -4,6 +4,11 @@ Terrane enforces access control, origin attribution, multi-party endorsements,
 and fail-closed recalls through offline-attenuable Ed25519 capability tokens
 and a unified provenance router.
 
+> **When do you need this?** Single-user local `file://` workflows do not need
+> tokens or keys. Use this guide when running a shared `terraned` HTTPS
+> gateway, isolating `private/<name>` domains, running `terrane-compact`, or
+> gating reads on CI/QA endorsements and emergency recalls.
+
 ## Disclosure domains
 
 Every object, WAL inbox, catalog shard, and HTTP route belongs to one
@@ -145,8 +150,10 @@ endorsement signatures meet the matching `[[catalog.quorumRules]]` entry in
 
 ## Selectors and freshness (`--selector` and `--freshness`)
 
-Catalog reads filter candidate variants using a tiered provenance selector and
-a snapshot freshness requirement:
+Catalog reads filter candidate variants using a semicolon-separated selector of
+`tier:<priority>:[miss:|recall:]<labels>` clauses (plus an optional
+`fresh:<mode>` clause). Each label matches an origin claim (`origin.<k>=<v>`),
+a quorum approval (`endorsed.<k>=<v>`), or a wildcard (`*`):
 
 ```sh
 # Require a QA-endorsed variant from prod origin, with a timestamp <= 60 s old:

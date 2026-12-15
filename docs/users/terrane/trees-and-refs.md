@@ -1,8 +1,13 @@
 # Trees and refs
 
-Terrane models every stored filesystem snapshot as a history-independent Prolly
-Merkle tree and every branch or tag as a conflict-free replicated data type
-(CRDT) inside the unified catalog namespace `ns = "refs"`.
+This guide covers day-to-day directory tree workflows with the `terrane` CLI:
+committing snapshots, inspecting history, branching, diffing, merging, tagging,
+checking out, and syncing between stores.
+
+> **Tokens are optional for local stores.** On direct `file://`, `s3://`, and
+> `gs://` stores, omit `--token` for single-user workflows. Pass `--token` when
+> talking to an `https://` gateway or when writing to a shared store compacted
+> by `terrane-compact` (see [Tokens and provenance](tokens-and-provenance.md)).
 
 ## Filesystem tree model
 
@@ -145,9 +150,9 @@ Merge policies (`--policy`):
 | `ours` | Keeps the target branch's entry on conflict. |
 | `theirs` | Takes the incoming branch's entry on conflict. |
 
-When `--ref` is already an ancestor of `theirs`, `merge` fast-forwards without
-creating a new merge commit. When `theirs` is already an ancestor of `--ref`,
-`merge` is a no-op.
+`merge` and `fold` perform a three-way merge against the common ancestor and
+append a new signed merge commit on the target ref (both commands refuse to
+write to `tags/*` — keep tags immutable).
 
 ### Tagging and deleting
 
@@ -186,9 +191,9 @@ terrane pull \
 
 Transfer rules:
 
-- Both `push` and `pull` require each source ref to have a single non-diverged
-  head (exit `4` if diverged).
-- Destination updates must be fast-forwards; non-fast-forward updates and
-  attempts to overwrite an existing tag fail closed with exit `4` or `3`.
+- The destination store must already be initialized with `terrane init`.
+- `push` and `pull` upload only packs missing from the destination (data packs
+  before metadata packs) and advance each destination ref when the source head
+  is not already present on the destination.
 - Replication stays within `--domain`; moving content across disclosure domains
   requires [`terrane promote`](tokens-and-provenance.md#cross-domain-promotion).
