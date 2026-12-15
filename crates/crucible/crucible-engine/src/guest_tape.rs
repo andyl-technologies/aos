@@ -67,11 +67,13 @@ use serde_json::{Map, Value, json};
 use crate::backend::BackendPhysicalStop;
 use crate::model::{AssertionPhase, IoEventKind, NodeLifecycle};
 use crate::scheduler::{
-    EventAttributeValue, EventLevel, EventSource, SchedulerEvaluationBoundaryKind,
-    SchedulerEventLogClass, SchedulerEventLogEntry, SchedulerEventLogPayload,
+    EventAttributeValue, EventDiagnosticPayload, EventLevel, EventLogTime, EventPayload,
+    EventSource, SchedulerError, SchedulerEvaluationBoundaryKind, SchedulerEventLogClass,
+    SchedulerEventLogEntry, SchedulerEventLogPayload, scheduler_event_log_entry_with_material,
     scheduler_event_log_payload_raw_material,
 };
 use crate::trigger::{GuestAssertionKind, ObservableEventPayload, ResolvedMemPlace};
+use crate::{EventId, Icount, NodeId, VirtualTime};
 
 fn is_false(value: &bool) -> bool {
     !*value
@@ -262,6 +264,10 @@ pub struct GuestTapeHeader {
     /// Optional authored host assertion definitions evaluated at quantum boundaries.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub assertions: Vec<Value>,
+    /// Optional authored fault-signal program evaluated at quantum boundaries in
+    /// closed-world differential tapes (`crucible.closed-world-tape.v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_program: Option<Value>,
 }
 
 /// One network frame emitted by a guest during a recorded quantum.
@@ -571,6 +577,102 @@ impl GuestTapeEventRecord {
             body,
             observable,
         }
+    }
+
+    /// Reports whether this record represents a default quantum evaluation
+    /// boundary entry matching `Reference/GuestTape.lean::isRecordedQuantumBoundary`.
+    #[must_use]
+    pub fn is_recorded_quantum_boundary(&self) -> bool {
+        if self.kind != "evaluation_boundary" {
+            return false;
+        }
+        match self.body.as_ref() {
+            None => self.body_kind == "evaluation_boundary" && self.detail == "quantum",
+            Some(body) => {
+                let default_attrs = self.attributes.is_empty()
+                    || matches!(
+                        self.attributes.as_slice(),
+                        [attr]
+                            if attr.get("key").and_then(Value::as_str) == Some("boundary")
+                                && attr.get("type").and_then(Value::as_str) == Some("string")
+                                && attr.get("value").and_then(Value::as_str) == Some("quantum")
+                    );
+                let boundary_kind = body.get("kind").and_then(Value::as_str);
+                let boundary = body.get("boundary").and_then(Value::as_str).unwrap_or("");
+                boundary_kind == Some("evaluation_boundary")
+                    && (boundary == "quantum" || boundary == "Quantum")
+                    && default_attrs
+            }
+        }
+    }
+
+    /// Reconstructs one non-boundary recorded tape event into an authoritative
+    /// [`SchedulerEventLogEntry`] at `(sequence, at)` matching
+    /// `WorldReducer.applyGuestStep`.
+    ///
+    /// Returns `Ok(None)` for default quantum evaluation boundaries (which are
+    /// appended once at the end of the step) and for `raw_material`-only
+    /// scheduler-internal entries that have no typed replay constructor.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SchedulerError::BoundaryViolation`] if the event kind is not
+    /// in the closed event-kind catalog or any source, level, attribute, hex
+    /// payload, or body field is malformed.
+    pub fn to_proposed_scheduler_entry(
+        &self,
+        sequence: u64,
+        at: VirtualTime,
+    ) -> Result<Option<SchedulerEventLogEntry>, SchedulerError> {
+        if self.is_recorded_quantum_boundary() {
+            return Ok(None);
+        }
+
+        let source = match self.source.as_ref() {
+            Some(value) => decode_event_source(value)?,
+            None => EventSource::Engine,
+        };
+        let level = match self.level.as_deref() {
+            Some(raw) => decode_event_level(raw)?,
+            None => EventLevel::Info,
+        };
+        let attributes = decode_event_attributes(&self.attributes)?;
+        let event_payload = EventPayload::new(self.kind.clone(), attributes);
+        let class = crate::event_catalog::event_kind_catalog_class(event_payload.kind())
+            .ok_or_else(|| SchedulerError::BoundaryViolation {
+                message: format!(
+                    "guest tape event kind `{}` is not in the closed event-kind catalog",
+                    self.kind
+                ),
+            })?;
+        let Some(payload) = decode_entry_payload_body(self, level)? else {
+            return Ok(None);
+        };
+
+        let event_time = match &payload {
+            SchedulerEventLogPayload::Observable(
+                ObservableEventPayload::ConsoleOutput { node, .. }
+                | ObservableEventPayload::NodeState { node, .. },
+            ) => EventLogTime {
+                virtual_time: at,
+                stamp: crate::scheduler::EventLogTickStamp {
+                    node: Some(node.clone()),
+                    tick: crate::SimInstant { ticks: at.ticks },
+                    retired: None,
+                },
+            },
+            _ => EventLogTime::from_virtual_time(at),
+        };
+
+        Ok(Some(scheduler_event_log_entry_with_material(
+            sequence,
+            event_time,
+            source,
+            level,
+            class,
+            event_payload,
+            payload,
+        )))
     }
 }
 
@@ -1331,6 +1433,338 @@ fn encode_observable_payload(observable: &ObservableEventPayload) -> Option<Valu
     }
 }
 
+fn boundary_violation(message: impl Into<String>) -> SchedulerError {
+    SchedulerError::BoundaryViolation {
+        message: message.into(),
+    }
+}
+
+fn decode_hex_nibble(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_bytes(hex: &str, field: &str) -> Result<Vec<u8>, SchedulerError> {
+    let raw = hex.as_bytes();
+    if !raw.len().is_multiple_of(2) {
+        return Err(boundary_violation(format!(
+            "invalid odd-length hex in `{field}`"
+        )));
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    for pair in raw.chunks_exact(2) {
+        let (Some(hi), Some(lo)) = (decode_hex_nibble(pair[0]), decode_hex_nibble(pair[1])) else {
+            return Err(boundary_violation(format!("invalid hex byte in `{field}`")));
+        };
+        out.push((hi << 4) | lo);
+    }
+    Ok(out)
+}
+
+fn decode_bytes_or_utf8(
+    obj: &Value,
+    hex_key: &str,
+    utf8_key: &str,
+) -> Result<Vec<u8>, SchedulerError> {
+    if let Some(hex) = obj.get(hex_key).and_then(Value::as_str) {
+        return decode_hex_bytes(hex, hex_key);
+    }
+    if let Some(utf8) = obj.get(utf8_key).and_then(Value::as_str) {
+        return Ok(utf8.as_bytes().to_vec());
+    }
+    Ok(Vec::new())
+}
+
+fn decode_event_level(raw: &str) -> Result<EventLevel, SchedulerError> {
+    match raw {
+        "trace" | "Trace" => Ok(EventLevel::Trace),
+        "debug" | "Debug" => Ok(EventLevel::Debug),
+        "info" | "Info" => Ok(EventLevel::Info),
+        "warn" | "Warn" => Ok(EventLevel::Warn),
+        "error" | "Error" => Ok(EventLevel::Error),
+        other => Err(boundary_violation(format!(
+            "unknown guest tape EventLevel `{other}`"
+        ))),
+    }
+}
+
+fn decode_node_lifecycle(raw: &str) -> Result<NodeLifecycle, SchedulerError> {
+    match raw {
+        "started" | "Started" => Ok(NodeLifecycle::Started),
+        "crashed" | "Crashed" => Ok(NodeLifecycle::Crashed),
+        "hung" | "Hung" => Ok(NodeLifecycle::Hung),
+        "exited" | "Exited" => Ok(NodeLifecycle::Exited),
+        other => Err(boundary_violation(format!(
+            "unknown guest tape NodeLifecycle `{other}`"
+        ))),
+    }
+}
+
+fn decode_assertion_phase(raw: &str) -> Result<AssertionPhase, SchedulerError> {
+    match raw {
+        "satisfied" | "Satisfied" => Ok(AssertionPhase::Satisfied),
+        "violated" | "Violated" => Ok(AssertionPhase::Violated),
+        other => Err(boundary_violation(format!(
+            "unknown guest tape AssertionPhase `{other}`"
+        ))),
+    }
+}
+
+fn decode_event_source(value: &Value) -> Result<EventSource, SchedulerError> {
+    let kind = value
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("engine");
+    match kind {
+        "engine" => Ok(EventSource::Engine),
+        "scenario" => {
+            let name = value
+                .get("event")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("scenario event source missing `event`"))?;
+            Ok(EventSource::Scenario {
+                event: EventId {
+                    name: name.to_owned(),
+                },
+            })
+        }
+        "node" => {
+            let name = value
+                .get("node")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("node event source missing `node`"))?;
+            Ok(EventSource::Node {
+                node: NodeId {
+                    name: name.to_owned(),
+                },
+            })
+        }
+        "guest" => {
+            let name = value
+                .get("node")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("guest event source missing `node`"))?;
+            Ok(EventSource::Guest {
+                node: NodeId {
+                    name: name.to_owned(),
+                },
+            })
+        }
+        "command" => {
+            let command_id = value.get("command_id").and_then(Value::as_u64).unwrap_or(0);
+            Ok(EventSource::Command { command_id })
+        }
+        other => Err(boundary_violation(format!(
+            "unknown guest tape EventSource kind `{other}`"
+        ))),
+    }
+}
+
+fn decode_event_attribute_value(value: &Value) -> Result<EventAttributeValue, SchedulerError> {
+    let kind = value
+        .get("type")
+        .and_then(Value::as_str)
+        .ok_or_else(|| boundary_violation("guest tape event attribute missing `type`"))?;
+    match kind {
+        "bool" => Ok(EventAttributeValue::Bool(
+            value.get("value").and_then(Value::as_bool).unwrap_or(false),
+        )),
+        "u64" => Ok(EventAttributeValue::U64(
+            value.get("value").and_then(Value::as_u64).unwrap_or(0),
+        )),
+        "u128" => {
+            let parsed = if let Some(n) = value.get("value").and_then(Value::as_u64) {
+                u128::from(n)
+            } else if let Some(s) = value.get("value").and_then(Value::as_str) {
+                s.parse::<u128>()
+                    .map_err(|_| boundary_violation("invalid u128 attribute string"))?
+            } else {
+                0
+            };
+            Ok(EventAttributeValue::U128(parsed))
+        }
+        "string" => {
+            let s = value
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("string attribute missing `value`"))?;
+            Ok(EventAttributeValue::String(s.to_owned()))
+        }
+        "bytes" => Ok(EventAttributeValue::Bytes(decode_bytes_or_utf8(
+            value, "hex", "utf8",
+        )?)),
+        "node" => {
+            let s = value
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("node attribute missing `value`"))?;
+            Ok(EventAttributeValue::Node(NodeId { name: s.to_owned() }))
+        }
+        "event" => {
+            let s = value
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("event attribute missing `value`"))?;
+            Ok(EventAttributeValue::Event(EventId { name: s.to_owned() }))
+        }
+        "virtual_time" => Ok(EventAttributeValue::VirtualTime(VirtualTime {
+            ticks: value.get("value").and_then(Value::as_u64).unwrap_or(0),
+        })),
+        "icount" => Ok(EventAttributeValue::Icount(Icount {
+            retired: value.get("value").and_then(Value::as_u64).unwrap_or(0),
+        })),
+        "level" => {
+            let s = value
+                .get("value")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("level attribute missing `value`"))?;
+            Ok(EventAttributeValue::Level(decode_event_level(s)?))
+        }
+        other => Err(boundary_violation(format!(
+            "unknown guest tape EventAttributeValue type `{other}`"
+        ))),
+    }
+}
+
+fn decode_event_attributes(
+    items: &[Value],
+) -> Result<BTreeMap<String, EventAttributeValue>, SchedulerError> {
+    let mut attributes = BTreeMap::new();
+    for item in items {
+        let key = item
+            .get("key")
+            .and_then(Value::as_str)
+            .ok_or_else(|| boundary_violation("guest tape event attribute missing `key`"))?;
+        let value = decode_event_attribute_value(item)?;
+        attributes.insert(key.to_owned(), value);
+    }
+    Ok(attributes)
+}
+
+fn decode_entry_payload_body(
+    record: &GuestTapeEventRecord,
+    default_level: EventLevel,
+) -> Result<Option<SchedulerEventLogPayload>, SchedulerError> {
+    let Some(body) = record.body.as_ref() else {
+        return match record.body_kind.as_str() {
+            "diagnostic" => Ok(Some(SchedulerEventLogPayload::Diagnostic(
+                EventDiagnosticPayload::new(record.detail.clone(), default_level, BTreeMap::new()),
+            ))),
+            "evaluation_boundary" => {
+                let boundary = match record.detail.as_str() {
+                    "rendezvous" | "Rendezvous" => SchedulerEvaluationBoundaryKind::Rendezvous,
+                    _ => SchedulerEvaluationBoundaryKind::Quantum,
+                };
+                Ok(Some(SchedulerEventLogPayload::EvaluationBoundary(boundary)))
+            }
+            _ => Ok(None),
+        };
+    };
+
+    let kind = body
+        .get("kind")
+        .and_then(Value::as_str)
+        .unwrap_or("evaluation_boundary");
+    match kind {
+        "evaluation_boundary" => {
+            let boundary = match body
+                .get("boundary")
+                .and_then(Value::as_str)
+                .unwrap_or("quantum")
+            {
+                "quantum" | "Quantum" => SchedulerEvaluationBoundaryKind::Quantum,
+                "rendezvous" | "Rendezvous" => SchedulerEvaluationBoundaryKind::Rendezvous,
+                other => {
+                    return Err(boundary_violation(format!(
+                        "unknown guest tape EvaluationBoundaryKind `{other}`"
+                    )));
+                }
+            };
+            Ok(Some(SchedulerEventLogPayload::EvaluationBoundary(boundary)))
+        }
+        "diagnostic" => {
+            let name = body
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("diagnostic body missing `name`"))?;
+            let level = match body.get("level").and_then(Value::as_str) {
+                Some(raw) => decode_event_level(raw)?,
+                None => default_level,
+            };
+            let detail_items = body
+                .get("details")
+                .and_then(Value::as_array)
+                .map_or(&[][..], Vec::as_slice);
+            let details = decode_event_attributes(detail_items)?;
+            Ok(Some(SchedulerEventLogPayload::Diagnostic(
+                EventDiagnosticPayload::new(name.to_owned(), level, details),
+            )))
+        }
+        "observable_console_output" => {
+            let node = body
+                .get("node")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("observable_console_output missing `node`"))?;
+            let bytes = decode_bytes_or_utf8(body, "hex", "utf8")?;
+            Ok(Some(SchedulerEventLogPayload::Observable(
+                ObservableEventPayload::ConsoleOutput {
+                    node: NodeId {
+                        name: node.to_owned(),
+                    },
+                    bytes,
+                },
+            )))
+        }
+        "observable_node_state" => {
+            let node = body
+                .get("node")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("observable_node_state missing `node`"))?;
+            let state_raw = body
+                .get("state")
+                .and_then(Value::as_str)
+                .ok_or_else(|| boundary_violation("observable_node_state missing `state`"))?;
+            let state = decode_node_lifecycle(state_raw)?;
+            Ok(Some(SchedulerEventLogPayload::Observable(
+                ObservableEventPayload::NodeState {
+                    node: NodeId {
+                        name: node.to_owned(),
+                    },
+                    state,
+                },
+            )))
+        }
+        "observable_assertion_state_changed" => {
+            let name = body.get("name").and_then(Value::as_str).ok_or_else(|| {
+                boundary_violation("observable_assertion_state_changed missing `name`")
+            })?;
+            let state_raw = body.get("state").and_then(Value::as_str).ok_or_else(|| {
+                boundary_violation("observable_assertion_state_changed missing `state`")
+            })?;
+            let state = decode_assertion_phase(state_raw)?;
+            Ok(Some(SchedulerEventLogPayload::Observable(
+                ObservableEventPayload::AssertionStateChanged {
+                    name: crate::model::AssertionId {
+                        name: name.to_owned(),
+                    },
+                    state,
+                },
+            )))
+        }
+        // Scheduler-internal raw_material bodies (such as Decision or
+        // ResolvedHappening) have no generic replay constructor in
+        // SchedulerEventLogPayload and are skipped when sealing live tapes.
+        "raw_material" => Ok(None),
+        other => Err(boundary_violation(format!(
+            "unknown guest tape EntryPayloadBody kind `{other}`"
+        ))),
+    }
+}
+
 fn payload_body_summary(payload: &SchedulerEventLogPayload) -> (&'static str, String) {
     match payload {
         SchedulerEventLogPayload::EvaluationBoundary(kind) => {
@@ -1729,6 +2163,7 @@ mod tests {
                 json!({ "name": "boot", "condition": { "kind": "at", "ticks": 100 } }),
             ],
             assertions: vec![json!({ "id": "ok", "kind": "always" })],
+            signal_program: Some(json!({ "nodes": [], "exported_outputs": [] })),
         };
 
         let step = GuestTapeStepRecord {

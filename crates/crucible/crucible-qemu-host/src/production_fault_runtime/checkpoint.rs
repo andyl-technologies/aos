@@ -157,6 +157,19 @@ impl ProductionFaultRuntime {
             &self.pending_qemu_observations,
             &self.pending_qemu_events,
         )?;
+        if self.formal_sink.is_enabled(TraceChannel::FAULT_SIGNAL) {
+            let rule_count = self.qemu_active_rule_ids.len();
+            for node in qemu_fingerprints.keys() {
+                self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+                    FormalTraceEvent::FaultEngineVmStateEvent {
+                        node: node.name.clone(),
+                        op: String::from("snapshot"),
+                        active_applying_count: 0,
+                        rule_count,
+                    }
+                });
+            }
+        }
         Ok(ProductionFaultRuntimeCheckpoint {
             runtime,
             host,

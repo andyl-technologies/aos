@@ -53,7 +53,7 @@ open Crucible.Protocol.FaultCommandAbi
    FaultAbiError FaultCapabilityScope FaultCommandKind
    FaultHardwareErrorClassV1 FaultHardwareErrorMechanismV1 FaultHardwareErrorRecordKindV1
    FaultInterruptDeliveryDropV1 FaultInterruptFamilyV1 FaultInterruptPolarityV1
-   FaultInterruptTriggerV1 FaultRegisterGroupV1
+   FaultInterruptTriggerV1 FaultRegisterGroupV1 FaultTargetManifestKind
    u16LE u32LE u64LE fixedBytes zeroBytes
    readU16LE readU32LE readU64LE readFixed allZeroRange payloadSlice)
 
@@ -421,11 +421,282 @@ def encodeHeader (p : NodeFaultPayloadV1) : ByteArray :=
     u16LE 0
   ]
 
+/-- Closed target-field schema `(tag, fieldType)` per `NodeFaultTargetKindV1`
+(`fault_node/payload_validation.rs::validate_closed_schema`). -/
+def targetSchemaFields : NodeFaultTargetKindV1 → List (UInt16 × NodeFaultFieldTypeV1)
+  | .node => []
+  | .vcpu => [(NODE_FIELD_T1, .u32)]
+  | .register =>
+    [(NODE_FIELD_T1, .u32), (NODE_FIELD_T2, .hash), (NODE_FIELD_T3, .hash),
+     (NODE_FIELD_T4, .u32), (NODE_FIELD_T5, .u32)]
+  | .memory =>
+    [(NODE_FIELD_T1, .hash), (NODE_FIELD_T2, .u64), (NODE_FIELD_T3, .bool),
+     (NODE_FIELD_T4, .u32), (NODE_FIELD_T5, .u64)]
+  | .interrupt =>
+    [(NODE_FIELD_T1, .hash), (NODE_FIELD_T2, .hash), (NODE_FIELD_T3, .u32),
+     (NODE_FIELD_T4, .u32)]
+  | .clock => [(NODE_FIELD_T1, .hash)]
+  | .accelerator => [(NODE_FIELD_T1, .hash)]
+
+/-- Closed parameter-field schema `(tag, fieldType)` per typed `FaultCommandKind`
+(`fault_node/payload_validation.rs::validate_closed_schema`). -/
+def commandSchemaFields : FaultCommandKind → Option (List (UInt16 × NodeFaultFieldTypeV1))
+  | .nodeLifecycle => some
+    [(NODE_FIELD_P1, .u32), (NODE_FIELD_P2, .u64), (NODE_FIELD_P3, .bytes),
+     (NODE_FIELD_P4, .u32), (NODE_FIELD_P5, .u32)]
+  | .nodeHang => some
+    [(NODE_FIELD_P1, .u32), (NODE_FIELD_P2, .bytes), (NODE_FIELD_P3, .hash),
+     (NODE_FIELD_P4, .bytes)]
+  | .cpuService => some
+    [(NODE_FIELD_P1, .bytes), (NODE_FIELD_P2, .ratio), (NODE_FIELD_P3, .u64),
+     (NODE_FIELD_P4, .u32)]
+  | .cpuVcpuState => some
+    [(NODE_FIELD_P1, .u32), (NODE_FIELD_P2, .bool), (NODE_FIELD_P3, .hash)]
+  | .cpuRegisterTransform => some
+    [(NODE_FIELD_P1, .hash), (NODE_FIELD_P2, .u32), (NODE_FIELD_P3, .u32),
+     (NODE_FIELD_P4, .u32), (NODE_FIELD_P5, .bytes), (NODE_FIELD_P6, .bool),
+     (NODE_FIELD_P7, .bytes), (NODE_FIELD_P8, .bytes)]
+  | .cpuInstructionTransform => some
+    [(NODE_FIELD_P1, .bytes), (NODE_FIELD_P2, .u32), (NODE_FIELD_P3, .hash),
+     (NODE_FIELD_P4, .bytes), (NODE_FIELD_P5, .u32)]
+  | .cpuException => some [(NODE_FIELD_P1, .bytes)]
+  | .interruptDisposition => some
+    [(NODE_FIELD_P1, .u32), (NODE_FIELD_P2, .u64), (NODE_FIELD_P3, .u32),
+     (NODE_FIELD_P4, .u64), (NODE_FIELD_P5, .u32)]
+  | .interruptStorm => some
+    [(NODE_FIELD_P1, .hash), (NODE_FIELD_P2, .u32), (NODE_FIELD_P3, .u64),
+     (NODE_FIELD_P4, .u32), (NODE_FIELD_P5, .u32), (NODE_FIELD_P6, .bytes)]
+  | .memoryAccessTransform => some
+    [(NODE_FIELD_P1, .u64), (NODE_FIELD_P2, .u64), (NODE_FIELD_P3, .u32),
+     (NODE_FIELD_P4, .bytes), (NODE_FIELD_P5, .bool), (NODE_FIELD_P6, .bytes),
+     (NODE_FIELD_P7, .bytes), (NODE_FIELD_P8, .u32), (NODE_FIELD_P9, .bool),
+     (NODE_FIELD_P10, .bool), (NODE_FIELD_P11, .hash)]
+  | .memoryEccEvent => some
+    [(NODE_FIELD_P1, .u32), (NODE_FIELD_P2, .u64), (NODE_FIELD_P3, .u64),
+     (NODE_FIELD_P4, .hash), (NODE_FIELD_P5, .hash), (NODE_FIELD_P6, .hash),
+     (NODE_FIELD_P7, .bytes), (NODE_FIELD_P8, .u32)]
+  | .memoryRegionState => some
+    [(NODE_FIELD_P1, .u64), (NODE_FIELD_P2, .u64), (NODE_FIELD_P3, .u32),
+     (NODE_FIELD_P4, .bytes)]
+  | .memoryService => some
+    [(NODE_FIELD_P1, .u64), (NODE_FIELD_P2, .bool), (NODE_FIELD_P3, .u64),
+     (NODE_FIELD_P4, .bool), (NODE_FIELD_P5, .u64), (NODE_FIELD_P6, .bytes)]
+  | .clockTransform => some
+    [(NODE_FIELD_P1, .hash), (NODE_FIELD_P2, .u32), (NODE_FIELD_P3, .i64),
+     (NODE_FIELD_P4, .ratio), (NODE_FIELD_P5, .u64), (NODE_FIELD_P6, .bytes),
+     (NODE_FIELD_P7, .u32), (NODE_FIELD_P8, .u32)]
+  | .clockSourceState => some
+    [(NODE_FIELD_P1, .hashSet), (NODE_FIELD_P2, .bytes), (NODE_FIELD_P3, .bytes)]
+  | .acceleratorLifecycle => some
+    [(NODE_FIELD_P1, .hash), (NODE_FIELD_P2, .u32), (NODE_FIELD_P3, .u32),
+     (NODE_FIELD_P4, .u32)]
+  | .acceleratorResultTransform => some
+    [(NODE_FIELD_P1, .bytes), (NODE_FIELD_P2, .bytes), (NODE_FIELD_P3, .u64),
+     (NODE_FIELD_P4, .hash)]
+  | .acceleratorMemoryEvent => some
+    [(NODE_FIELD_P1, .u64), (NODE_FIELD_P2, .u64), (NODE_FIELD_P3, .bool),
+     (NODE_FIELD_P4, .u32), (NODE_FIELD_P5, .bool), (NODE_FIELD_P6, .u64),
+     (NODE_FIELD_P7, .bool), (NODE_FIELD_P8, .bytes)]
+  | .acceleratorService => some
+    [(NODE_FIELD_P1, .ratio), (NODE_FIELD_P2, .bool), (NODE_FIELD_P3, .u64),
+     (NODE_FIELD_P4, .bool), (NODE_FIELD_P5, .u64), (NODE_FIELD_P6, .bytes)]
+  | _ => none
+
+/-- Allowed `u32` discriminant value sets per `(commandKind, tag)`
+(`fault_node/payload_validation.rs::validate_discriminants`). -/
+def allowedU32Discriminants : FaultCommandKind → List (UInt16 × List UInt32)
+  | .nodeLifecycle =>
+    [(NODE_FIELD_P1, [1, 2, 3, 4, 5, 6]),
+     (NODE_FIELD_P4, [1, 2, 3]),
+     (NODE_FIELD_P5, [1, 2, 3])]
+  | .nodeHang => [(NODE_FIELD_P1, [1, 2, 3])]
+  | .cpuService => [(NODE_FIELD_P4, [1, 2])]
+  | .cpuVcpuState => [(NODE_FIELD_P1, [1, 2, 3])]
+  | .cpuRegisterTransform => [(NODE_FIELD_P4, [1, 2, 3])]
+  | .cpuInstructionTransform => [(NODE_FIELD_P2, [1, 2, 3])]
+  | .interruptDisposition => [(NODE_FIELD_P1, [1, 2, 3, 4])]
+  | .memoryAccessTransform => [(NODE_FIELD_P3, [1, 2, 3, 4, 5])]
+  | .memoryEccEvent => [(NODE_FIELD_P1, [1, 2])]
+  | .memoryRegionState => [(NODE_FIELD_P3, [1, 2, 3])]
+  | .clockTransform =>
+    [(NODE_FIELD_P2, [1, 2, 3, 4, 5, 6]),
+     (NODE_FIELD_P7, [1, 2, 3]),
+     (NODE_FIELD_P8, [1, 2, 3])]
+  | .acceleratorLifecycle =>
+    [(NODE_FIELD_P2, [1, 2, 3]),
+     (NODE_FIELD_P3, [1, 2, 3]),
+     (NODE_FIELD_P4, [1, 2, 3])]
+  | _ => []
+
 /-- Looks up a field by tag. -/
 def findField (p : NodeFaultPayloadV1) (tag : UInt16) : Option NodeFaultFieldV1 :=
   p.fields.find? (fun f => f.tag == tag)
 
-/-- Structural, ordering, `Remove`, and `CRUCJSN1` policy-prefix validation. -/
+/-- Reads a required field by tag, failing with `.schema` if absent. -/
+def fieldWithTag (p : NodeFaultPayloadV1) (tag : UInt16) :
+    Except NodeFaultPayloadError NodeFaultFieldV1 :=
+  match p.findField tag with
+  | some f => .ok f
+  | none => .error (.schema p.commandKind.toU16)
+
+/-- Reads a little-endian `UInt32` field value. -/
+def u32Field (p : NodeFaultPayloadV1) (tag : UInt16) : Except NodeFaultPayloadError UInt32 := do
+  let f ← p.fieldWithTag tag
+  if f.value.size == 4 then return readU32LE f.value 0
+  else throw (.fieldValue tag)
+
+/-- Reads a little-endian `UInt64` field value. -/
+def u64Field (p : NodeFaultPayloadV1) (tag : UInt16) : Except NodeFaultPayloadError UInt64 := do
+  let f ← p.fieldWithTag tag
+  if f.value.size == 8 then return readU64LE f.value 0
+  else throw (.fieldValue tag)
+
+/-- Reads a 1-byte boolean field value (`0 => false`, `1 => true`). -/
+def boolField (p : NodeFaultPayloadV1) (tag : UInt16) : Except NodeFaultPayloadError Bool := do
+  let f ← p.fieldWithTag tag
+  if f.value.size == 1 && byteAt f.value 0 == 0 then return false
+  else if f.value.size == 1 && byteAt f.value 0 == 1 then return true
+  else throw (.fieldValue tag)
+
+/-- Returns `true` iff the 32-byte hash field at `tag` is all zero. -/
+def hashIsZero (p : NodeFaultPayloadV1) (tag : UInt16) : Except NodeFaultPayloadError Bool := do
+  let f ← p.fieldWithTag tag
+  if f.value.size == 32 then return isAllZero f.value
+  else throw (.fieldValue tag)
+
+/-- Validates that `tag` holds the exact 1-byte `[0]` sentinel. -/
+def validateSentinel (p : NodeFaultPayloadV1) (tag : UInt16) :
+    Except NodeFaultPayloadError Unit := do
+  let f ← p.fieldWithTag tag
+  if f.value == ByteArray.mk #[0] then return ()
+  else throw (.fieldValue tag)
+
+/-- Validates that `tag` holds a `CRUCJSN1`-prefixed policy JSON field. -/
+def validatePolicyJson (p : NodeFaultPayloadV1) (tag : UInt16) :
+    Except NodeFaultPayloadError Unit := do
+  let f ← p.fieldWithTag tag
+  if f.fieldType != .bytes || !hasPolicyJsonPrefix f.value then
+    throw (.policyJson tag)
+  return ()
+
+/-- Validates required and conditional `CRUCJSN1` policy JSON / `[0]` sentinel fields
+(`fault_node/payload_validation.rs::validate_policy_fields`). -/
+def validatePolicyFields (p : NodeFaultPayloadV1) : Except NodeFaultPayloadError Unit := do
+  for tag in requiredPolicyJsonTags p.commandKind do
+    p.validatePolicyJson tag
+  if p.commandKind == .cpuInstructionTransform then
+    if (← p.u32Field NODE_FIELD_P2) == 1 then
+      p.validatePolicyJson NODE_FIELD_P4
+    else
+      p.validateSentinel NODE_FIELD_P4
+  if p.commandKind == .memoryAccessTransform then
+    if (← p.u32Field NODE_FIELD_P3) == 5 then
+      p.validatePolicyJson NODE_FIELD_P6
+  if p.commandKind == .clockTransform then
+    let kind ← p.u32Field NODE_FIELD_P2
+    if 4 <= kind && kind <= 6 then
+      p.validatePolicyJson NODE_FIELD_P6
+    else
+      p.validateSentinel NODE_FIELD_P6
+  return ()
+
+/-- Validates closed `u32` enum ranges and `MemoryAccessTransform` `P8` access-class mask
+(`0x3f`) matching `fault_node/payload_validation.rs::validate_discriminants`. -/
+def validateDiscriminants (p : NodeFaultPayloadV1) : Except NodeFaultPayloadError Unit := do
+  for (tag, allowed) in allowedU32Discriminants p.commandKind do
+    let v ← p.u32Field tag
+    if !allowed.contains v then
+      throw (.fieldValue tag)
+  if p.commandKind == .memoryAccessTransform then
+    let classes ← p.u32Field NODE_FIELD_P8
+    if classes == 0 || (classes &&& (~~~(0x3f : UInt32))) != 0 then
+      throw (.fieldValue NODE_FIELD_P8)
+  return ()
+
+/-- Validates cross-field invariants matching
+`fault_node/payload_validation.rs::validate_cross_fields`. -/
+def validateCrossFields (p : NodeFaultPayloadV1) : Except NodeFaultPayloadError Unit := do
+  let sentinel := ByteArray.mk #[0]
+  match p.commandKind with
+  | .cpuInstructionTransform =>
+    let kind ← p.u32Field NODE_FIELD_P2
+    let p3Zero ← p.hashIsZero NODE_FIELD_P3
+    let p5 ← p.u32Field NODE_FIELD_P5
+    if kind == 1 && (p3Zero || p5 != 0) then
+      throw (.fieldValue NODE_FIELD_P3)
+    if kind == 2 && (!p3Zero || p5 != 0) then
+      throw (.fieldValue NODE_FIELD_P5)
+    if kind == 3 && (!p3Zero || p5 < 1 || p5 > 256) then
+      throw (.fieldValue NODE_FIELD_P5)
+  | .memoryAccessTransform =>
+    if (← p.u64Field NODE_FIELD_P2) == 0 then
+      throw (.fieldValue NODE_FIELD_P2)
+    let kind ← p.u32Field NODE_FIELD_P3
+    let hasValue ← p.boolField NODE_FIELD_P5
+    let violateAtomicity ← p.boolField NODE_FIELD_P9
+    let hasDmaDevice ← p.boolField NODE_FIELD_P10
+    let p11Zero ← p.hashIsZero NODE_FIELD_P11
+    let p8 ← p.u32Field NODE_FIELD_P8
+    let t3 ← p.boolField NODE_FIELD_T3
+    let dmaDeviceValid :=
+      if hasDmaDevice then
+        !p11Zero && (p8 &&& (~~~(0x18 : UInt32))) == 0 && !t3
+      else
+        p11Zero
+    let mask := (← p.fieldWithTag NODE_FIELD_P4).value
+    let value := (← p.fieldWithTag NODE_FIELD_P6).value
+    let maskHasOne := !isAllZero mask
+    let valueHasOne := !isAllZero value
+    let valueHasNonFF := (List.range value.size).any fun i => byteAt value i != 0xff
+    let valid :=
+      match kind with
+      | 1 => hasValue && !violateAtomicity && maskHasOne && mask.size == value.size
+      | 2 => !hasValue && !violateAtomicity && maskHasOne && value == sentinel
+      | 3 => !hasValue && !violateAtomicity && mask == sentinel && value == sentinel
+      | 4 => hasValue && mask == sentinel && valueHasOne && valueHasNonFF
+      | 5 => hasValue && !violateAtomicity && mask == sentinel
+      | _ => false
+    if !(valid && dmaDeviceValid) then
+      throw (.fieldValue NODE_FIELD_P3)
+  | .clockTransform =>
+    let kind ← p.u32Field NODE_FIELD_P2
+    let processIsSentinel := (← p.fieldWithTag NODE_FIELD_P6).value == sentinel
+    if (4 <= kind && kind <= 6) == processIsSentinel then
+      throw (.fieldValue NODE_FIELD_P6)
+  | .acceleratorMemoryEvent =>
+    let hasEcc ← p.boolField NODE_FIELD_P3
+    let hasSyndrome ← p.boolField NODE_FIELD_P5
+    let hasTransform ← p.boolField NODE_FIELD_P7
+    let transform := (← p.fieldWithTag NODE_FIELD_P8).value
+    let ok :=
+      (hasEcc && hasSyndrome && !hasTransform && transform == sentinel) ||
+      (!hasEcc && !hasSyndrome && hasTransform && transform != sentinel)
+    if !ok then
+      throw (.fieldValue NODE_FIELD_P7)
+  | _ => pure ()
+  return ()
+
+/-- Validates the closed per-`(commandKind, targetKind)` field schema, policy fields,
+discriminants, and cross-field constraints matching
+`fault_node/payload_validation.rs::validate_closed_schema`. -/
+def validateClosedSchema (p : NodeFaultPayloadV1) : Except NodeFaultPayloadError Unit := do
+  let target := targetSchemaFields p.targetKind
+  let some parameters := commandSchemaFields p.commandKind
+    | throw (.commandKind p.commandKind.toU16)
+  let expected := parameters ++ target
+  if p.fields.length != expected.length ||
+      !expected.all (fun (tag, ft) =>
+        match p.findField tag with
+        | some f => f.fieldType == ft
+        | none => false) then
+    throw (.schema p.commandKind.toU16)
+  p.validatePolicyFields
+  p.validateDiscriminants
+  p.validateCrossFields
+  return ()
+
+/-- Structural, ordering, `Remove`, closed-schema, discriminant, cross-field,
+and `CRUCJSN1` policy-prefix validation matching `fault_node/payload_validation.rs`. -/
 def validate (p : NodeFaultPayloadV1) : Except NodeFaultPayloadError Unit := do
   if !isTypedNodeCommandKind p.commandKind then
     throw (.commandKind p.commandKind.toU16)
@@ -445,12 +716,7 @@ def validate (p : NodeFaultPayloadV1) : Except NodeFaultPayloadError Unit := do
     throw .fieldOrder
   for f in p.fields do
     f.validate
-  for tag in requiredPolicyJsonTags p.commandKind do
-    match p.findField tag with
-    | none => throw (.schema p.commandKind.toU16)
-    | some f =>
-      if f.fieldType != .bytes || !hasPolicyJsonPrefix f.value then
-        throw (.policyJson tag)
+  p.validateClosedSchema
   return ()
 
 /-- Encodes a validated `NodeFaultPayloadV1`. -/
@@ -1337,7 +1603,67 @@ def encodeHeader (e : MemoryMutationEvidenceV1) (translationSha : ByteArray) : B
     fixedBytes 32 e.nodeFingerprint
   ]
 
-/-- Validates digests, fragment coverage, address-space context, and TB invalidation. -/
+/-- Lexicographic order on raw dirty-page intervals `(ramBlockId, start, end)`. -/
+private def dirtyIntervalLt (a b : ByteArray × UInt64 × UInt64) : Bool :=
+  if a.1 != b.1 then byteArrayLt a.1 b.1
+  else if a.2.1 != b.2.1 then a.2.1 < b.2.1
+  else a.2.2 < b.2.2
+
+/-- Deterministic insertion sort for dirty-page intervals. -/
+private def sortDirtyIntervals :
+    List (ByteArray × UInt64 × UInt64) → List (ByteArray × UInt64 × UInt64)
+  | [] => []
+  | x :: xs =>
+    let rec ins (y : ByteArray × UInt64 × UInt64) :
+        List (ByteArray × UInt64 × UInt64) → List (ByteArray × UInt64 × UInt64)
+      | [] => [y]
+      | z :: zs => if dirtyIntervalLt y z then y :: z :: zs else z :: ins y zs
+    ins x (sortDirtyIntervals xs)
+
+/-- Derives the exact sorted, coalesced 4 KiB dirty-page ranges for RAM fragments
+matching `fault_memory_evidence/mapping.rs::memory_dirty_ranges_for_fragments`. -/
+def memoryDirtyRangesForFragments (fragments : List MemoryMutationFragmentV1) :
+    Except MemoryMutationError (List MemoryDirtyRangeV1) := do
+  let pageSize : Nat := MEMORY_DIRTY_PAGE_BYTES_V1.toNat
+  let mut rawRev : List (ByteArray × UInt64 × UInt64) := []
+  for frag in fragments do
+    frag.validate
+    let lastNat := frag.ramBlockOffset.toNat + (frag.length.toNat - 1)
+    if lastNat >= 2 ^ 64 then throw .dirtyRange
+    let startNat := (frag.ramBlockOffset.toNat / pageSize) * pageSize
+    let endNat := (lastNat / pageSize + 1) * pageSize
+    if endNat >= 2 ^ 64 then throw .dirtyRange
+    rawRev := (frag.ramBlockIdentitySha256, UInt64.ofNat startNat, UInt64.ofNat endNat) :: rawRev
+  let sorted := sortDirtyIntervals rawRev.reverse
+  let rec coalesce (acc : List (ByteArray × UInt64 × UInt64)) :
+      List (ByteArray × UInt64 × UInt64) → List (ByteArray × UInt64 × UInt64)
+    | [] => acc.reverse
+    | (id, s, e) :: rest =>
+      match acc with
+      | (prevId, prevS, prevE) :: tail =>
+        if prevId == id && s <= prevE then
+          coalesce ((prevId, prevS, max prevE e) :: tail) rest
+        else
+          coalesce ((id, s, e) :: acc) rest
+      | [] => coalesce [(id, s, e)] rest
+  let merged := coalesce [] sorted
+  let mut outRev : List MemoryDirtyRangeV1 := []
+  for (id, s, e) in merged do
+    let pagesNat := (e.toNat - s.toNat) / pageSize
+    if pagesNat >= 2 ^ 32 then throw .dirtyRange
+    let range : MemoryDirtyRangeV1 := {
+      ramBlockIdentitySha256 := id
+      ramBlockOffset := s
+      pageCount := UInt32.ofNat pagesNat
+      pageSize := MEMORY_DIRTY_PAGE_BYTES_V1
+    }
+    range.validate
+    outRev := range :: outRev
+  return outRev.reverse
+
+/-- Validates digests, fragment coverage, coalesced 4 KiB dirty ranges,
+fragment-to-mapping containment, GPA/GVA address-space context and translation
+coverage, and TB invalidation matching `fault_memory_evidence/evidence.rs`. -/
 def validate (e : MemoryMutationEvidenceV1) : Except MemoryMutationError Unit := do
   let len := e.length.toNat
   let inline := e.beforeBytes.size != 0 || e.afterBytes.size != 0
@@ -1367,12 +1693,72 @@ def validate (e : MemoryMutationEvidenceV1) : Except MemoryMutationError Unit :=
     | none => throw .fragment
     | some next => expectedOff := next
   if expectedOff != e.length then throw .fragment
+  -- Dirty ranges must match the exact coalesced 4 KiB pages of `fragments`.
+  let derivedDirty ← memoryDirtyRangesForFragments e.fragments
+  if derivedDirty != e.dirtyRanges then
+    throw .dirtyRange
+  -- Every fragment must be contained within a matching mapping record.
+  let allMapped := e.fragments.all fun frag =>
+    e.mappings.any fun m =>
+      frag.guestPhysicalStart >= m.guestPhysicalStart &&
+      (match checkedAddU64 frag.guestPhysicalStart frag.length.toUInt64,
+             checkedAddU64 m.guestPhysicalStart m.length with
+       | some fEnd, some mEnd => fEnd <= mEnd
+       | _, _ => false) &&
+      frag.memoryRegionIdentitySha256 == m.memoryRegionIdentitySha256 &&
+      frag.ramBlockIdentitySha256 == m.ramBlockIdentitySha256 &&
+      frag.memoryRegionOffset ==
+        m.memoryRegionOffset + (frag.guestPhysicalStart - m.guestPhysicalStart) &&
+      frag.ramBlockOffset ==
+        m.ramBlockOffset + (frag.guestPhysicalStart - m.guestPhysicalStart)
+  if !allMapped then
+    throw .mapping
   match e.addressSpace with
   | .guestPhysical =>
     if e.vcpuIndex != MEMORY_MUTATION_NO_VCPU || !e.translations.isEmpty then
       throw .translation
+    let gpaOk := e.fragments.all fun frag =>
+      checkedAddU64 e.address frag.requestOffset.toUInt64 == some frag.guestPhysicalStart
+    if !gpaOk then
+      throw .fragment
   | .guestVirtual =>
     if e.vcpuIndex == MEMORY_MUTATION_NO_VCPU || e.translations.isEmpty then
+      throw .translation
+  if !e.translations.isEmpty then
+    let rwMask := MEMORY_TRANSLATION_PERMISSION_READ ||| MEMORY_TRANSLATION_PERMISSION_WRITE
+    let mut reqOff : UInt32 := 0
+    for rec in e.translations do
+      rec.validate
+      let some vAddr := checkedAddU64 e.address reqOff.toUInt64
+        | throw .translation
+      let some pEnd := checkedAddU64 rec.virtualPageStart rec.pageSize
+        | throw .translation
+      let remaining := e.length.toNat - reqOff.toNat
+      if vAddr < rec.virtualPageStart then
+        throw .translation
+      let avail := pEnd.toNat - vAddr.toNat
+      let expectedCovered := min avail remaining
+      if expectedCovered != rec.coveredBytes.toNat ||
+          (rec.permissions &&& rwMask) != rwMask then
+        throw .translation
+      let some nextOff := checkedAddU32 reqOff rec.coveredBytes
+        | throw .translation
+      reqOff := nextOff
+    if reqOff != e.length then
+      throw .translation
+    let fragsCovered := e.fragments.all fun frag =>
+      match checkedAddU64 e.address frag.requestOffset.toUInt64 with
+      | none => false
+      | some vAddr =>
+        e.translations.any fun rec =>
+          match checkedAddU64 rec.virtualPageStart rec.pageSize,
+                checkedAddU64 vAddr frag.length.toUInt64,
+                checkedAddU64 rec.physicalPageStart (vAddr - rec.virtualPageStart) with
+          | some pEnd, some vEnd, some gpa =>
+            vAddr >= rec.virtualPageStart && vAddr < pEnd && vEnd <= pEnd &&
+              gpa == frag.guestPhysicalStart
+          | _, _, _ => false
+    if !fragsCovered then
       throw .translation
   e.validateTbInvalidation
   return ()
@@ -1991,6 +2377,10 @@ end FaultTerminalEvidenceV1
 
 /-! ## Section 4: All 6 Target Manifests (`CRUCRGM1`, `CRUCIRM1`, `CRUCHWM1`, `CRUCCLM2`, `CRUCACM1`, `CRUCFSM1`) -/
 
+def FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1 : ByteArray := magicBytes "CRUCFTQ1"
+def FAULT_TARGET_MANIFEST_QUERY_VERSION_V1 : UInt16 := 1
+def FAULT_TARGET_MANIFEST_QUERY_V1_BYTES : Nat := 16
+
 def FAULT_REGISTER_MANIFEST_MAGIC_V1 : ByteArray := magicBytes "CRUCRGM1"
 def FAULT_REGISTER_MANIFEST_VERSION_V1 : UInt16 := 1
 def FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES : Nat := 56
@@ -2042,6 +2432,58 @@ def FAULT_HARDWARE_ERROR_VISIBILITY_INTERRUPT : UInt16 := 2
 def FAULT_HARDWARE_ERROR_VISIBILITY_EXCEPTION : UInt16 := 4
 def FAULT_HARDWARE_ERROR_VISIBILITY_V1_MASK : UInt16 := 7
 def FAULT_HARDWARE_ERROR_PRIVILEGE_V1_MASK : UInt16 := 0xF
+
+/-- Decodes a UTF-8 slice of length `len` at `offset`, failing closed on bounds or invalid UTF-8. -/
+def takeManifestUtf8 (bs : ByteArray) (offset len : Nat) : Except FaultAbiError String := do
+  if offset + len > bs.size then
+    throw .headerLength
+  let slice := readFixed bs offset len
+  match String.fromUTF8? slice with
+  | some s => return s
+  | none => throw .capabilityInvariant
+
+/-- Decodes a 1-byte wire boolean (`0 => false`, `1 => true`). -/
+def decodeManifestBool (bs : ByteArray) (offset : Nat) : Except FaultAbiError Bool :=
+  match byteAt bs offset with
+  | 0 => .ok false
+  | 1 => .ok true
+  | _ => .error .capabilityInvariant
+
+/-- Lexicographic UTF-8 byte ordering on manifest row identifiers. -/
+def stringBytesLt (a b : String) : Bool :=
+  byteArrayLt a.toUTF8 b.toUTF8
+
+/-! ### 4.0 `CRUCFTQ1` Target-Manifest Query (exact 16 B fixed) -/
+
+/-- Canonical query payload requesting one closed target-manifest family (`CRUCFTQ1`, 16 B). -/
+structure FaultTargetManifestQueryV1 where
+  kind : FaultTargetManifestKind
+  deriving BEq, DecidableEq, Repr
+
+namespace FaultTargetManifestQueryV1
+
+/-- Encodes a `CRUCFTQ1` target-manifest query into an exact 16-byte little-endian array. -/
+def encode (q : FaultTargetManifestQueryV1) : ByteArray :=
+  concatBytes [
+    FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1,
+    u16LE FAULT_TARGET_MANIFEST_QUERY_VERSION_V1,
+    u16LE q.kind.toU16,
+    zeroBytes 4
+  ]
+
+/-- Decodes and validates a 16-byte `CRUCFTQ1` target-manifest query. -/
+def decode (bytes : ByteArray) : Except FaultAbiError FaultTargetManifestQueryV1 := do
+  if bytes.size != FAULT_TARGET_MANIFEST_QUERY_V1_BYTES ||
+      readFixed bytes 0 8 != FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1 then
+    throw .headerLength
+  if readU16LE bytes 8 != FAULT_TARGET_MANIFEST_QUERY_VERSION_V1 then
+    throw .version
+  if !allZeroRange bytes 12 4 then
+    throw .reservedNonzero
+  let kind ← FaultTargetManifestKind.fromU16 (readU16LE bytes 10)
+  return { kind }
+
+end FaultTargetManifestQueryV1
 
 /-! ### 4.1 `CRUCRGM1` Register Capability Manifest -/
 
@@ -2184,6 +2626,75 @@ def encode (m : FaultRegisterCapabilityManifestV1) : Except FaultAbiError ByteAr
     throw .payloadLimit
   return m.encodeHeader body ++ body
 
+/-- Decodes and authenticates a canonical `CRUCRGM1` register capability manifest. -/
+def decode (bytes : ByteArray) : Except FaultAbiError FaultRegisterCapabilityManifestV1 := do
+  if bytes.size < FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES ||
+      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
+      readFixed bytes 0 8 != FAULT_REGISTER_MANIFEST_MAGIC_V1 then
+    throw .headerLength
+  if readU16LE bytes 8 != FAULT_REGISTER_MANIFEST_VERSION_V1 || readU16LE bytes 14 != 0 then
+    throw .version
+  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
+  let modelLen := (readU16LE bytes 12).toNat
+  let rowCount := (readU32LE bytes 16).toNat
+  let bodyLen := (readU32LE bytes 20).toNat
+  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS then
+    throw .capabilityInvariant
+  if bytes.size != FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES + bodyLen ||
+      modelLen > bodyLen || modelLen > HARD_FAULT_TARGET_NAME_BYTES then
+    throw .headerLength
+  let body := readFixed bytes FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES bodyLen
+  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
+    throw .payloadDigest
+  let cpuModel ← takeManifestUtf8 body 0 modelLen
+  let mut offset := modelLen
+  let mut rowsRev : List FaultRegisterCapabilityRowV1 := []
+  for _ in [:rowCount] do
+    if body.size < offset + FAULT_REGISTER_ROW_HEADER_V1_BYTES then
+      throw .headerLength
+    let hdr := readFixed body offset FAULT_REGISTER_ROW_HEADER_V1_BYTES
+    let numericId := readU32LE hdr 0
+    let group ← FaultRegisterGroupV1.fromU16 (readU16LE hdr 4)
+    if readU16LE hdr 6 != 0 then
+      throw .reservedNonzero
+    let widthBits := readU32LE hdr 8
+    let modelPhaseMask := readU64LE hdr 12
+    let sideEffects := readU32LE hdr 20
+    let capabilities := readU32LE hdr 24
+    let nameLen := (readU16LE hdr 28).toNat
+    let wLen := (readU16LE hdr 30).toNat
+    let rLen := (readU16LE hdr 32).toNat
+    let iLen := (readU16LE hdr 34).toNat
+    let roLen := (readU16LE hdr 36).toNat
+    let rowLen := (readU32LE hdr 38).toNat
+    let calcLen := FAULT_REGISTER_ROW_HEADER_V1_BYTES + nameLen + wLen + rLen + iLen + roLen
+    if rowLen != calcLen || body.size < offset + rowLen then
+      throw .headerLength
+    let c0 := offset + FAULT_REGISTER_ROW_HEADER_V1_BYTES
+    let name ← takeManifestUtf8 body c0 nameLen
+    let c1 := c0 + nameLen
+    let writableMask := readFixed body c1 wLen
+    let c2 := c1 + wLen
+    let reservedMask := readFixed body c2 rLen
+    let c3 := c2 + rLen
+    let ignoredMask := readFixed body c3 iLen
+    let c4 := c3 + iLen
+    let readOnlyMask := readFixed body c4 roLen
+    let row : FaultRegisterCapabilityRowV1 :=
+      { numericId, name, widthBits, group, modelPhaseMask, sideEffects, capabilities,
+        writableMask, reservedMask, ignoredMask, readOnlyMask }
+    row.validate
+    rowsRev := row :: rowsRev
+    offset := offset + rowLen
+  if offset != body.size then
+    throw .headerLength
+  let manifest : FaultRegisterCapabilityManifestV1 :=
+    { architecture, cpuModel, rows := rowsRev.reverse }
+  let reencoded ← manifest.encode
+  if reencoded != bytes then
+    throw .capabilityInvariant
+  return manifest
+
 end FaultRegisterCapabilityManifestV1
 
 /-! ### 4.2 `CRUCIRM1` Interrupt Capability Manifest -/
@@ -2277,6 +2788,14 @@ def encodeHeader (r : FaultInterruptCapabilityRowV1) : ByteArray :=
     u32LE (UInt32.ofNat rowLen)
   ]
 
+/-- Validates and encodes one interrupt capability row (header + strings + target vCPUs). -/
+def encode (r : FaultInterruptCapabilityRowV1) (arch : FaultCapabilityScope) :
+    Except FaultAbiError ByteArray := do
+  r.validate arch
+  let targets := r.targetVcpus.foldl (fun acc v => acc ++ u32LE v) ByteArray.empty
+  return r.encodeHeader ++ r.id.toUTF8 ++ r.controller.toUTF8 ++
+    r.source.toUTF8 ++ r.controllerVersion.toUTF8 ++ targets
+
 end FaultInterruptCapabilityRowV1
 
 /-- Exact interrupt manifest (`CRUCIRM1`, 56 B header). -/
@@ -2298,6 +2817,94 @@ def encodeHeader (m : FaultInterruptCapabilityManifestV1) (body : ByteArray) : B
     u32LE (UInt32.ofNat body.size),
     (Crucible.Crypto.Blake3.hash body).bytes
   ]
+
+/-- Encodes a canonical self-authenticating `CRUCIRM1` interrupt manifest. -/
+def encode (m : FaultInterruptCapabilityManifestV1) : Except FaultAbiError ByteArray := do
+  if (m.architecture != .x86_64 && m.architecture != .aarch64) ||
+      m.rows.isEmpty || m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
+      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
+    throw .capabilityInvariant
+  let mut body := ByteArray.empty
+  for row in m.rows do
+    let enc ← row.encode m.architecture
+    body := body ++ enc
+  if FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
+    throw .payloadLimit
+  return m.encodeHeader body ++ body
+
+/-- Decodes and authenticates a canonical `CRUCIRM1` interrupt manifest. -/
+def decode (bytes : ByteArray) : Except FaultAbiError FaultInterruptCapabilityManifestV1 := do
+  if bytes.size < FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES ||
+      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
+      readFixed bytes 0 8 != FAULT_INTERRUPT_MANIFEST_MAGIC_V1 then
+    throw .headerLength
+  if readU16LE bytes 8 != FAULT_INTERRUPT_MANIFEST_VERSION_V1 || readU32LE bytes 12 != 0 then
+    throw .version
+  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
+  let rowCount := (readU32LE bytes 16).toNat
+  let bodyLen := (readU32LE bytes 20).toNat
+  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS then
+    throw .capabilityInvariant
+  if bytes.size != FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES + bodyLen then
+    throw .headerLength
+  let body := readFixed bytes FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES bodyLen
+  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
+    throw .payloadDigest
+  let mut offset := 0
+  let mut rowsRev : List FaultInterruptCapabilityRowV1 := []
+  for _ in [:rowCount] do
+    if body.size < offset + FAULT_INTERRUPT_ROW_HEADER_V1_BYTES then
+      throw .headerLength
+    let hdr := readFixed body offset FAULT_INTERRUPT_ROW_HEADER_V1_BYTES
+    let family ← FaultInterruptFamilyV1.fromU16 (readU16LE hdr 0)
+    let trigger ← FaultInterruptTriggerV1.fromU16 (readU16LE hdr 2)
+    let polarity ← FaultInterruptPolarityV1.fromU16 (readU16LE hdr 4)
+    let deliveryDrop ← FaultInterruptDeliveryDropV1.fromU16 (readU16LE hdr 6)
+    let vectorStart := readU32LE hdr 8
+    let vectorEnd := readU32LE hdr 12
+    let replacementVectorStart := readU32LE hdr 16
+    let replacementVectorEnd := readU32LE hdr 20
+    let priority := readU16LE hdr 24
+    let vmstate ← decodeManifestBool hdr 26
+    if byteAt hdr 27 != 0 || readU16LE hdr 46 != 0 then
+      throw .reservedNonzero
+    let modelPhaseMask := readU64LE hdr 28
+    let targetCount := (readU16LE hdr 36).toNat
+    let idLen := (readU16LE hdr 38).toNat
+    let ctrlLen := (readU16LE hdr 40).toNat
+    let srcLen := (readU16LE hdr 42).toNat
+    let verLen := (readU16LE hdr 44).toNat
+    let rowLen := (readU32LE hdr 48).toNat
+    let calcLen :=
+      FAULT_INTERRUPT_ROW_HEADER_V1_BYTES + idLen + ctrlLen + srcLen + verLen + targetCount * 4
+    if rowLen != calcLen || body.size < offset + rowLen then
+      throw .headerLength
+    let c0 := offset + FAULT_INTERRUPT_ROW_HEADER_V1_BYTES
+    let id ← takeManifestUtf8 body c0 idLen
+    let c1 := c0 + idLen
+    let controller ← takeManifestUtf8 body c1 ctrlLen
+    let c2 := c1 + ctrlLen
+    let source ← takeManifestUtf8 body c2 srcLen
+    let c3 := c2 + srcLen
+    let controllerVersion ← takeManifestUtf8 body c3 verLen
+    let c4 := c3 + verLen
+    let mut targetsRev : List UInt32 := []
+    for t in [:targetCount] do
+      targetsRev := readU32LE body (c4 + t * 4) :: targetsRev
+    let row : FaultInterruptCapabilityRowV1 :=
+      { id, controller, source, controllerVersion, family, vectorStart, vectorEnd,
+        replacementVectorStart, replacementVectorEnd, trigger, polarity,
+        targetVcpus := targetsRev.reverse, modelPhaseMask, priority, deliveryDrop, vmstate }
+    row.validate architecture
+    rowsRev := row :: rowsRev
+    offset := offset + rowLen
+  if offset != body.size then
+    throw .headerLength
+  let manifest : FaultInterruptCapabilityManifestV1 := { architecture, rows := rowsRev.reverse }
+  let reencoded ← manifest.encode
+  if reencoded != bytes then
+    throw .capabilityInvariant
+  return manifest
 
 end FaultInterruptCapabilityManifestV1
 
@@ -2418,6 +3025,13 @@ def encodeHeader (r : FaultHardwareErrorCapabilityRowV1) : ByteArray :=
     u32LE (UInt32.ofNat rowLen)
   ]
 
+/-- Validates and encodes one hardware-error capability row. -/
+def encode (r : FaultHardwareErrorCapabilityRowV1) (arch : FaultCapabilityScope) :
+    Except FaultAbiError ByteArray := do
+  r.validate arch
+  return r.encodeHeader ++ r.id.toUTF8 ++ r.bank.toUTF8 ++ r.channel.toUTF8 ++
+    r.rank.toUTF8 ++ r.firmware.toUTF8 ++ r.state.toUTF8
+
 end FaultHardwareErrorCapabilityRowV1
 
 /-- Exact hardware-error manifest (`CRUCHWM1`, 56 B header). -/
@@ -2470,6 +3084,103 @@ def encodeHeader (m : FaultHardwareErrorCapabilityManifestV1) (body : ByteArray)
     u32LE (UInt32.ofNat body.size),
     (Crucible.Crypto.Blake3.hash body).bytes
   ]
+
+/-- Encodes a canonical self-authenticating `CRUCHWM1` hardware-error manifest
+(accepting empty `rows = []` per `fault_target_manifest/hardware.rs:317`). -/
+def encode (m : FaultHardwareErrorCapabilityManifestV1) : Except FaultAbiError ByteArray := do
+  if (m.architecture != .x86_64 && m.architecture != .aarch64) ||
+      m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
+      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
+    throw .capabilityInvariant
+  m.validateCompleteness
+  let mut body := ByteArray.empty
+  for row in m.rows do
+    let enc ← row.encode m.architecture
+    body := body ++ enc
+  if FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
+    throw .payloadLimit
+  return m.encodeHeader body ++ body
+
+/-- Decodes and authenticates a canonical `CRUCHWM1` hardware-error manifest
+(accepting `rowCount == 0` matching `fault_target_manifest/hardware.rs:317, 416`). -/
+def decode (bytes : ByteArray) : Except FaultAbiError FaultHardwareErrorCapabilityManifestV1 := do
+  if bytes.size < FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES ||
+      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
+      readFixed bytes 0 8 != FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1 then
+    throw .headerLength
+  if readU16LE bytes 8 != FAULT_HARDWARE_ERROR_MANIFEST_VERSION_V1 || readU32LE bytes 12 != 0 then
+    throw .version
+  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
+  let rowCount := (readU32LE bytes 16).toNat
+  let bodyLen := (readU32LE bytes 20).toNat
+  if rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS then
+    throw .capabilityInvariant
+  if bytes.size != FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES + bodyLen then
+    throw .headerLength
+  let body := readFixed bytes FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES bodyLen
+  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
+    throw .payloadDigest
+  let mut offset := 0
+  let mut rowsRev : List FaultHardwareErrorCapabilityRowV1 := []
+  for _ in [:rowCount] do
+    if body.size < offset + FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES then
+      throw .headerLength
+    let hdr := readFixed body offset FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES
+    let recordKind ← FaultHardwareErrorRecordKindV1.fromU16 (readU16LE hdr 0)
+    let errorClass ← FaultHardwareErrorClassV1.fromU16 (readU16LE hdr 2)
+    let mechanism ← FaultHardwareErrorMechanismV1.fromU16 (readU16LE hdr 4)
+    let visibilityMask := readU16LE hdr 6
+    let bankNumber := readU32LE hdr 8
+    let bankCount := readU32LE hdr 12
+    let vector := readU32LE hdr 16
+    if readU32LE hdr 20 != 0 || byteAt hdr 69 != 0 || readU16LE hdr 82 != 0 then
+      throw .reservedNonzero
+    let statusRequired := readU64LE hdr 24
+    let statusAllowed := readU64LE hdr 32
+    let syndromeRequired := readU64LE hdr 40
+    let syndromeAllowed := readU64LE hdr 48
+    let modelPhaseMask := readU64LE hdr 56
+    let privilegeMask := readU16LE hdr 64
+    let corrected ← decodeManifestBool hdr 66
+    let maskable ← decodeManifestBool hdr 67
+    let vmstate ← decodeManifestBool hdr 68
+    let l0 := (readU16LE hdr 70).toNat
+    let l1 := (readU16LE hdr 72).toNat
+    let l2 := (readU16LE hdr 74).toNat
+    let l3 := (readU16LE hdr 76).toNat
+    let l4 := (readU16LE hdr 78).toNat
+    let l5 := (readU16LE hdr 80).toNat
+    let rowLen := (readU32LE hdr 84).toNat
+    let calcLen := FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES + l0 + l1 + l2 + l3 + l4 + l5
+    if rowLen != calcLen || body.size < offset + rowLen then
+      throw .headerLength
+    let c0 := offset + FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES
+    let id ← takeManifestUtf8 body c0 l0
+    let c1 := c0 + l0
+    let bank ← takeManifestUtf8 body c1 l1
+    let c2 := c1 + l1
+    let channel ← takeManifestUtf8 body c2 l2
+    let c3 := c2 + l2
+    let rank ← takeManifestUtf8 body c3 l3
+    let c4 := c3 + l3
+    let firmware ← takeManifestUtf8 body c4 l4
+    let c5 := c4 + l4
+    let state ← takeManifestUtf8 body c5 l5
+    let row : FaultHardwareErrorCapabilityRowV1 :=
+      { id, bank, channel, rank, firmware, state, recordKind, errorClass, mechanism,
+        visibilityMask, bankNumber, bankCount, vector, statusRequired, statusAllowed,
+        syndromeRequired, syndromeAllowed, modelPhaseMask, privilegeMask,
+        corrected, maskable, vmstate }
+    row.validate architecture
+    rowsRev := row :: rowsRev
+    offset := offset + rowLen
+  if offset != body.size then
+    throw .headerLength
+  let manifest : FaultHardwareErrorCapabilityManifestV1 := { architecture, rows := rowsRev.reverse }
+  let reencoded ← manifest.encode
+  if reencoded != bytes then
+    throw .capabilityInvariant
+  return manifest
 
 end FaultHardwareErrorCapabilityManifestV1
 
@@ -2566,6 +3277,88 @@ def encodeHeader (m : FaultClockCapabilityManifestV2) (body : ByteArray) : ByteA
     (Crucible.Crypto.Blake3.hash body).bytes
   ]
 
+/-- Checks whether clock `sourceKind` is valid for target architecture `arch`. -/
+def clockArchMatches (arch : FaultCapabilityScope) (sourceKind : UInt16) : Bool :=
+  match arch with
+  | .x86_64 => (1 <= sourceKind && sourceKind <= 6) || sourceKind == 9
+  | .aarch64 => 7 <= sourceKind && sourceKind <= 9
+  | _ => false
+
+/-- Encodes a canonical self-authenticating `CRUCCLM2` clock manifest v2. -/
+def encode (m : FaultClockCapabilityManifestV2) : Except FaultAbiError ByteArray := do
+  if (m.architecture != .x86_64 && m.architecture != .aarch64) ||
+      m.rows.isEmpty || m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
+      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
+    throw .capabilityInvariant
+  let mut body := ByteArray.empty
+  for row in m.rows do
+    if !clockArchMatches m.architecture row.sourceKind then
+      throw .capabilityInvariant
+    row.validate
+    body := body ++ row.encodeHeader ++ row.id.toUTF8 ++ row.implementation.toUTF8
+  if FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
+    throw .payloadLimit
+  return m.encodeHeader body ++ body
+
+/-- Decodes and authenticates a canonical `CRUCCLM2` clock manifest v2. -/
+def decode (bytes : ByteArray) : Except FaultAbiError FaultClockCapabilityManifestV2 := do
+  if bytes.size < FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES ||
+      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
+      readFixed bytes 0 8 != FAULT_CLOCK_MANIFEST_MAGIC_V2 then
+    throw .headerLength
+  if readU16LE bytes 8 != FAULT_CLOCK_MANIFEST_VERSION_V2 || readU32LE bytes 12 != 0 then
+    throw .version
+  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
+  let rowCount := (readU32LE bytes 16).toNat
+  let bodyLen := (readU32LE bytes 20).toNat
+  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS ||
+      bytes.size != FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES + bodyLen then
+    throw .headerLength
+  let body := readFixed bytes FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES bodyLen
+  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
+    throw .payloadDigest
+  let mut offset := 0
+  let mut rowsRev : List FaultClockCapabilityRowV2 := []
+  for _ in [:rowCount] do
+    if body.size < offset + FAULT_CLOCK_ROW_HEADER_V2_BYTES then
+      throw .headerLength
+    let hdr := readFixed body offset FAULT_CLOCK_ROW_HEADER_V2_BYTES
+    if readU16LE hdr 6 != 0 || !allZeroRange hdr 42 6 then
+      throw .reservedNonzero
+    let idLen := (readU16LE hdr 48).toNat
+    let implLen := (readU16LE hdr 50).toNat
+    let rowLen := (readU32LE hdr 52).toNat
+    if rowLen != FAULT_CLOCK_ROW_HEADER_V2_BYTES + idLen + implLen ||
+        body.size < offset + rowLen then
+      throw .headerLength
+    let c0 := offset + FAULT_CLOCK_ROW_HEADER_V2_BYTES
+    let id ← takeManifestUtf8 body c0 idLen
+    let implementation ← takeManifestUtf8 body (c0 + idLen) implLen
+    let vmstate ← decodeManifestBool hdr 40
+    let row : FaultClockCapabilityRowV2 :=
+      { id, implementation,
+        sourceKind := readU16LE hdr 0,
+        baseDomain := readU16LE hdr 2,
+        timerRelationship := readU16LE hdr 4,
+        widthBits := readU32LE hdr 8,
+        flags := readU32LE hdr 12,
+        frequencyNumerator := readU64LE hdr 16,
+        frequencyDenominator := readU64LE hdr 24,
+        modelPhaseMask := readU64LE hdr 32,
+        vmstate,
+        monotonicity := byteAt hdr 41,
+        epochNs := readU64LE hdr 56 }
+    row.validate
+    rowsRev := row :: rowsRev
+    offset := offset + rowLen
+  if offset != body.size then
+    throw .headerLength
+  let manifest : FaultClockCapabilityManifestV2 := { architecture, rows := rowsRev.reverse }
+  let reencoded ← manifest.encode
+  if reencoded != bytes then
+    throw .capabilityInvariant
+  return manifest
+
 end FaultClockCapabilityManifestV2
 
 /-! ### 4.5 `CRUCACM1` Accelerator Capability Manifest -/
@@ -2653,6 +3446,77 @@ def encodeHeader (m : FaultAcceleratorCapabilityManifestV1) (body : ByteArray) :
     u32LE (UInt32.ofNat body.size),
     (Crucible.Crypto.Blake3.hash body).bytes
   ]
+
+/-- Encodes a canonical self-authenticating `CRUCACM1` accelerator manifest. -/
+def encode (m : FaultAcceleratorCapabilityManifestV1) : Except FaultAbiError ByteArray := do
+  if m.rows.isEmpty || m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
+      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
+    throw .capabilityInvariant
+  let mut body := ByteArray.empty
+  for row in m.rows do
+    row.validate
+    body := body ++ row.encodeHeader ++ row.id.toUTF8 ++ row.implementation.toUTF8
+  if FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
+    throw .payloadLimit
+  return m.encodeHeader body ++ body
+
+/-- Decodes and authenticates a canonical `CRUCACM1` accelerator manifest. -/
+def decode (bytes : ByteArray) : Except FaultAbiError FaultAcceleratorCapabilityManifestV1 := do
+  if bytes.size < FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES ||
+      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
+      readFixed bytes 0 8 != FAULT_ACCELERATOR_MANIFEST_MAGIC_V1 ||
+      readU16LE bytes 8 != FAULT_ACCELERATOR_MANIFEST_VERSION_V1 ||
+      readU16LE bytes 10 != 0 || readU32LE bytes 12 != 0 then
+    throw .headerLength
+  let rowCount := (readU32LE bytes 16).toNat
+  let bodyLen := (readU32LE bytes 20).toNat
+  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS ||
+      bytes.size != FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES + bodyLen then
+    throw .headerLength
+  let body := readFixed bytes FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES bodyLen
+  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
+    throw .payloadDigest
+  let mut offset := 0
+  let mut rowsRev : List FaultAcceleratorCapabilityRowV1 := []
+  for _ in [:rowCount] do
+    if body.size < offset + FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES then
+      throw .headerLength
+    let hdr := readFixed body offset FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES
+    if readU32LE hdr 20 != 0 || !allZeroRange hdr 41 7 || !allZeroRange hdr 56 8 then
+      throw .reservedNonzero
+    let idLen := (readU16LE hdr 48).toNat
+    let implLen := (readU16LE hdr 50).toNat
+    let rowLen := (readU32LE hdr 52).toNat
+    if rowLen != FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES + idLen + implLen ||
+        body.size < offset + rowLen then
+      throw .headerLength
+    let c0 := offset + FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES
+    let id ← takeManifestUtf8 body c0 idLen
+    let implementation ← takeManifestUtf8 body (c0 + idLen) implLen
+    let vmstate ← decodeManifestBool hdr 40
+    let row : FaultAcceleratorCapabilityRowV1 :=
+      { id, implementation,
+        classMask := readU16LE hdr 0,
+        faultFamilyMask := readU16LE hdr 2,
+        queueStart := readU16LE hdr 4,
+        queueEnd := readU16LE hdr 6,
+        queueDepth := readU32LE hdr 8,
+        maximumInputBytes := readU32LE hdr 12,
+        maximumOutputBytes := readU32LE hdr 16,
+        deviceMemoryBytes := readU64LE hdr 24,
+        eccModeMask := readU32LE hdr 32,
+        jobKindCount := readU32LE hdr 36,
+        vmstate }
+    row.validate
+    rowsRev := row :: rowsRev
+    offset := offset + rowLen
+  if offset != body.size then
+    throw .headerLength
+  let manifest : FaultAcceleratorCapabilityManifestV1 := { rows := rowsRev.reverse }
+  let reencoded ← manifest.encode
+  if reencoded != bytes then
+    throw .capabilityInvariant
+  return manifest
 
 end FaultAcceleratorCapabilityManifestV1
 
@@ -2753,6 +3617,7 @@ private theorem memEvidenceMagic_size : MEMORY_MUTATION_EVIDENCE_MAGIC_V1.size =
 private theorem memBatchEvMagic_size : MEMORY_MUTATION_BATCH_EVIDENCE_MAGIC_V1.size = 8 := by decide
 private theorem termQueueMagic_size : FAULT_QUEUE_TERMINAL_EVIDENCE_MAGIC_V1.size = 8 := by decide
 private theorem termResMagic_size : FAULT_RESOURCE_TERMINAL_EVIDENCE_MAGIC_V1.size = 8 := by decide
+private theorem targetManifestQueryMagic_size : FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1.size = 8 := by decide
 private theorem regManifestMagic_size : FAULT_REGISTER_MANIFEST_MAGIC_V1.size = 8 := by decide
 private theorem irqManifestMagic_size : FAULT_INTERRUPT_MANIFEST_MAGIC_V1.size = 8 := by decide
 private theorem hwManifestMagic_size : FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1.size = 8 := by decide
@@ -3549,6 +4414,137 @@ theorem systemManifest_roundtrip (m : FaultSystemCapabilityManifestV1) (hwf : m.
     bne_self_eq_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte,
     bind, Except.bind, pure, Except.pure, hval]
 
+/-- `CRUCFTQ1` target-manifest query encodes to exact 16 bytes. -/
+theorem targetManifestQuery_size (q : FaultTargetManifestQueryV1) :
+    q.encode.size = FAULT_TARGET_MANIFEST_QUERY_V1_BYTES := by
+  simp [FaultTargetManifestQueryV1.encode, concatBytes, ByteArray.size_append,
+    targetManifestQueryMagic_size, u16LE_size, zeroBytes_size, FAULT_TARGET_MANIFEST_QUERY_V1_BYTES]
+
+/-- Wire-tag roundtrip for all 6 closed `FaultTargetManifestKind` variants. -/
+theorem targetManifestKind_wire_roundtrip (k : FaultTargetManifestKind) :
+    FaultTargetManifestKind.fromU16 k.toU16 = .ok k := by
+  cases k <;> rfl
+
+/-- Lossless 16-byte `FaultTargetManifestQueryV1` (`CRUCFTQ1`) encode/decode roundtrip. -/
+theorem targetManifestQuery_roundtrip (q : FaultTargetManifestQueryV1) :
+    FaultTargetManifestQueryV1.decode q.encode = .ok q := by
+  have hsz : q.encode.size = FAULT_TARGET_MANIFEST_QUERY_V1_BYTES := targetManifestQuery_size q
+  have hmagic : readFixed q.encode 0 8 = FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1 :=
+    readFixed_head _ _ 8 targetManifestQueryMagic_size
+  have f8 : readU16LE q.encode 8 = FAULT_TARGET_MANIFEST_QUERY_VERSION_V1 :=
+    readU16LE_of_chunks [_] _ _ 8 (by simp [targetManifestQueryMagic_size])
+  have f10 : readU16LE q.encode 10 = q.kind.toU16 :=
+    readU16LE_of_chunks [_, _] _ _ 10 (by simp [targetManifestQueryMagic_size, u16LE_size])
+  have hz12 : allZeroRange q.encode 12 4 = true :=
+    allZeroRange_zeroBytes_of_chunks [_, _, _] _ 12 4 (by simp [targetManifestQueryMagic_size, u16LE_size])
+  unfold FaultTargetManifestQueryV1.decode
+  simp only [hsz, hmagic, f8, f10, hz12, targetManifestKind_wire_roundtrip,
+    bne_self_eq_false, Bool.false_or, Bool.false_eq_true, Bool.not_true, ↓reduceIte,
+    bind, Except.bind, pure, Except.pure]
+
+private theorem readFixed_raw_of_chunks (pre post : List ByteArray) (bs : ByteArray) (off n : Nat)
+    (hoff : (concatBytes pre).size = off) (hbs : bs.size = n) :
+    readFixed (concatBytes (pre ++ bs :: post)) off n = bs := by
+  rw [concatBytes_append, concatBytes, readFixed_skip _ _ _ _ (by omega), hoff, Nat.sub_self]
+  exact readFixed_head bs (concatBytes post) n hbs
+
+private theorem readFixed_zero (bs : ByteArray) (off : Nat) :
+    readFixed bs off 0 = ByteArray.empty := by
+  rfl
+
+/-- Helper isolating the 56-byte `CRUCHWM1` empty-manifest header layout from
+`Blake3.hash` reduction during kernel checking. -/
+private theorem hardwareManifest_empty_header_fields (arch : FaultCapabilityScope)
+    (hDigest : ByteArray) (hDigestSz : hDigest.size = 32) :
+    let bs := concatBytes [
+      FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1,
+      u16LE FAULT_HARDWARE_ERROR_MANIFEST_VERSION_V1,
+      u16LE arch.toU16,
+      u32LE 0,
+      u32LE 0,
+      u32LE 0,
+      hDigest
+    ]
+    bs.size = FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES ∧
+    readFixed bs 0 8 = FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1 ∧
+    readU16LE bs 8 = FAULT_HARDWARE_ERROR_MANIFEST_VERSION_V1 ∧
+    readU16LE bs 10 = arch.toU16 ∧
+    readU32LE bs 12 = 0 ∧
+    readU32LE bs 16 = 0 ∧
+    readU32LE bs 20 = 0 ∧
+    readFixed bs 24 32 = hDigest := by
+  have hmagicSz : FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1.size = 8 := by decide
+  refine ⟨?_, ?_, ?_, ?_, ?_, ?_, ?_, ?_⟩
+  · simp [concatBytes, ByteArray.size_append, hmagicSz, u16LE_size, u32LE_size, hDigestSz,
+      FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES]
+  · exact readFixed_head _ _ 8 hmagicSz
+  · exact readU16LE_of_chunks [_] _ _ 8 (by simp [hmagicSz])
+  · exact readU16LE_of_chunks [_, _] _ _ 10 (by simp [hmagicSz, u16LE_size])
+  · exact readU32LE_of_chunks [_, _, _] _ _ 12 (by simp [hmagicSz, u16LE_size])
+  · exact readU32LE_of_chunks [_, _, _, _] _ _ 16 (by simp [hmagicSz, u16LE_size, u32LE_size])
+  · exact readU32LE_of_chunks [_, _, _, _, _] _ _ 20 (by simp [hmagicSz, u16LE_size, u32LE_size])
+  · exact readFixed_raw_of_chunks [_, _, _, _, _, _] [] hDigest 24 32
+      (by simp [hmagicSz, u16LE_size, u32LE_size]) hDigestSz
+
+/-- An empty `CRUCHWM1` hardware-error manifest (`rowCount = 0`) for `x86_64`
+or `aarch64` encodes to its exact 56-byte header and decodes losslessly,
+matching `fault_target_manifest/hardware.rs:317, 416`. -/
+theorem hardwareManifest_empty_roundtrip (arch : FaultCapabilityScope)
+    (harch : arch = .x86_64 ∨ arch = .aarch64) :
+    let m : FaultHardwareErrorCapabilityManifestV1 := { architecture := arch, rows := [] }
+    (m.encode >>= FaultHardwareErrorCapabilityManifestV1.decode) = .ok m := by
+  intro m
+  have hm_enc : m.encode = .ok (m.encodeHeader ByteArray.empty) := by
+    have harchOk : (arch != .x86_64 && arch != .aarch64) = false := by
+      rcases harch with rfl | rfl <;> decide
+    unfold FaultHardwareErrorCapabilityManifestV1.encode
+    simp [m, harchOk, FaultHardwareErrorCapabilityManifestV1.validateCompleteness,
+      isStrictlyIncreasing, HARD_FAULT_TARGET_MANIFEST_ROWS,
+      FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES, HARD_FAULT_PAYLOAD_BYTES,
+      ByteArray.append_empty, pure, Except.pure, bind, Except.bind]
+  have hb3Sz : (Crucible.Crypto.Blake3.hash ByteArray.empty).bytes.size = 32 :=
+    Crucible.Crypto.Blake3.hash_size ByteArray.empty
+  have ⟨hsz, hmagic, f8, f10, f12, f16, f20, f24⟩ :=
+    hardwareManifest_empty_header_fields arch (Crucible.Crypto.Blake3.hash ByteArray.empty).bytes hb3Sz
+  have hbsEq : m.encodeHeader ByteArray.empty =
+      concatBytes [
+        FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1,
+        u16LE FAULT_HARDWARE_ERROR_MANIFEST_VERSION_V1,
+        u16LE arch.toU16,
+        u32LE 0,
+        u32LE 0,
+        u32LE 0,
+        (Crucible.Crypto.Blake3.hash ByteArray.empty).bytes
+      ] := rfl
+  have hscope : FaultCapabilityScope.fromU16 arch.toU16 = .ok arch := by
+    rcases harch with rfl | rfl <;> rfl
+  rw [hm_enc]
+  simp only [bind, Except.bind]
+  unfold FaultHardwareErrorCapabilityManifestV1.decode
+  rw [hbsEq]
+  have hreenc : (FaultHardwareErrorCapabilityManifestV1.mk arch []).encode =
+      .ok (concatBytes [
+        FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1,
+        u16LE FAULT_HARDWARE_ERROR_MANIFEST_VERSION_V1,
+        u16LE arch.toU16,
+        u32LE 0,
+        u32LE 0,
+        u32LE 0,
+        (Crucible.Crypto.Blake3.hash ByteArray.empty).bytes
+      ]) := by
+    simpa [m, hbsEq] using hm_enc
+  have hszLt : (56 < 56) = False := by decide
+  have hszGt : (HARD_FAULT_PAYLOAD_BYTES.toNat < 56) = False := by decide
+  have hrowGt : (HARD_FAULT_TARGET_MANIFEST_ROWS < 0) = False := by decide
+  have hzeroToNat : (0 : UInt32).toNat = 0 := rfl
+  have hrange0 : ([:0] : Std.Legacy.Range).size = 0 := rfl
+  simp only [hsz, hmagic, f8, f10, f12, f16, f20, f24, hscope, hzeroToNat,
+    FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES, Nat.add_zero,
+    hszLt, hszGt, hrowGt, readFixed_zero, ByteArray.size_empty,
+    decide_false, bne_self_eq_false, Bool.false_or, Bool.false_eq_true, ↓reduceIte,
+    bind, Except.bind, pure, Except.pure, Std.Legacy.Range.forIn_eq_forIn_range',
+    hrange0, List.range'_zero, List.forIn_nil, List.reverse_nil, hreenc, m]
+
 end RoundtripProofs
 
 /-! ### Fail-closed rejection theorems -/
@@ -3713,5 +4709,53 @@ theorem faultEventHeader_rejects_bad_sha256_digest (h : FaultEventHeaderV1) (pay
     h.authenticatePayload payload = .error .evidenceDigest := by
   unfold FaultEventHeaderV1.authenticatePayload
   simp [hgoodB3, bne_iff_ne.mpr hbadSha]
+
+/-- Bad magic on `CRUCFTQ1` target-manifest query fails closed with `.headerLength`. -/
+theorem targetManifestQuery_rejects_bad_magic (bytes : ByteArray)
+    (hbad : readFixed bytes 0 8 ≠ FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1) :
+    FaultTargetManifestQueryV1.decode bytes = .error .headerLength := by
+  unfold FaultTargetManifestQueryV1.decode
+  have hne : (readFixed bytes 0 8 != FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1) = true := bne_iff_ne.mpr hbad
+  simp [hne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+
+/-- Bad magic on `CRUCRGM1` register manifest fails closed with `.headerLength`. -/
+theorem registerManifest_rejects_bad_magic (bytes : ByteArray)
+    (hbad : readFixed bytes 0 8 ≠ FAULT_REGISTER_MANIFEST_MAGIC_V1) :
+    FaultRegisterCapabilityManifestV1.decode bytes = .error .headerLength := by
+  unfold FaultRegisterCapabilityManifestV1.decode
+  have hne : (readFixed bytes 0 8 != FAULT_REGISTER_MANIFEST_MAGIC_V1) = true := bne_iff_ne.mpr hbad
+  simp [hne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+
+/-- Bad magic on `CRUCIRM1` interrupt manifest fails closed with `.headerLength`. -/
+theorem interruptManifest_rejects_bad_magic (bytes : ByteArray)
+    (hbad : readFixed bytes 0 8 ≠ FAULT_INTERRUPT_MANIFEST_MAGIC_V1) :
+    FaultInterruptCapabilityManifestV1.decode bytes = .error .headerLength := by
+  unfold FaultInterruptCapabilityManifestV1.decode
+  have hne : (readFixed bytes 0 8 != FAULT_INTERRUPT_MANIFEST_MAGIC_V1) = true := bne_iff_ne.mpr hbad
+  simp [hne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+
+/-- Bad magic on `CRUCHWM1` hardware-error manifest fails closed with `.headerLength`. -/
+theorem hardwareManifest_rejects_bad_magic (bytes : ByteArray)
+    (hbad : readFixed bytes 0 8 ≠ FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1) :
+    FaultHardwareErrorCapabilityManifestV1.decode bytes = .error .headerLength := by
+  unfold FaultHardwareErrorCapabilityManifestV1.decode
+  have hne : (readFixed bytes 0 8 != FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1) = true := bne_iff_ne.mpr hbad
+  simp [hne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+
+/-- Bad magic on `CRUCCLM2` clock manifest v2 fails closed with `.headerLength`. -/
+theorem clockManifest_rejects_bad_magic (bytes : ByteArray)
+    (hbad : readFixed bytes 0 8 ≠ FAULT_CLOCK_MANIFEST_MAGIC_V2) :
+    FaultClockCapabilityManifestV2.decode bytes = .error .headerLength := by
+  unfold FaultClockCapabilityManifestV2.decode
+  have hne : (readFixed bytes 0 8 != FAULT_CLOCK_MANIFEST_MAGIC_V2) = true := bne_iff_ne.mpr hbad
+  simp [hne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+
+/-- Bad magic on `CRUCACM1` accelerator manifest fails closed with `.headerLength`. -/
+theorem acceleratorManifest_rejects_bad_magic (bytes : ByteArray)
+    (hbad : readFixed bytes 0 8 ≠ FAULT_ACCELERATOR_MANIFEST_MAGIC_V1) :
+    FaultAcceleratorCapabilityManifestV1.decode bytes = .error .headerLength := by
+  unfold FaultAcceleratorCapabilityManifestV1.decode
+  have hne : (readFixed bytes 0 8 != FAULT_ACCELERATOR_MANIFEST_MAGIC_V1) = true := bne_iff_ne.mpr hbad
+  simp [hne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
 
 end Crucible.Protocol.NodeFaultCodec

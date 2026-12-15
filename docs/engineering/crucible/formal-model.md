@@ -54,8 +54,8 @@ Lean's standard three (`propext`, `Classical.choice`, `Quot.sound`). Platform
 and cryptographic assumptions are stated explicitly as definitions and theorem
 hypotheses rather than axioms.
 
-Across the full formal specification, the audit covers 48,523 `Crucible`
-declarations across 94 modules (1,058 public theorems, zero `sorry`).
+Across the full formal specification, the audit covers 48,711 `Crucible`
+declarations across 94 modules (1,071 public theorems, zero `sorry`).
 
 ## Program table and boundary theorems
 
@@ -1044,7 +1044,7 @@ closed-world `crucible.guest-tape.v1` replay schema, and the standalone
   the 71 canonical effects), unknown `physical_stop`, unknown block/9P op,
   `reached_icount > published_ceiling_icount`, or 1-byte mismatch in
   `offset_prefix_hex`, `entry_prefix_digest_hex`, `causal_prefix_digest_hex`,
-  `segment_chain_digest_hex`, `elogseg_hex`, or `state_root_v0_hex`. Proves 15
+  `segment_chain_digest_hex`, `elogseg_hex`, or `state_root_v0_hex`. Proves 17
   public theorems including `stateRootV0_domain_size`, `stateRootV0_size`,
   `stateRootV0_deterministic`, `physicalStop_all_length`,
   `physicalStop_all_nodup`, `physicalStop_str_roundtrip`,
@@ -1056,14 +1056,14 @@ closed-world `crucible.guest-tape.v1` replay schema, and the standalone
 
 [`Reference/DiffRun.lean`](../../../formal/crucible/Reference/DiffRun.lean)
 exposes both the `"state-root-diff-run"` vector command
-(`vectors/state-root-diff-run.json`, 16 golden vectors across `"state_root_v0"`
+(`vectors/state-root-diff-run.json`, 20 golden vectors across `"state_root_v0"`
 and `"diff_run"`, including `BTreeMap` ordering invariance, full 10-part
 preimages, valid multi-quantum checkpointed tapes, fail-closed vocabulary/ceiling
 rejections, and 1-byte `offset_prefix_hex` / `state_root_v0_hex` divergence
 bisection) and the direct `crucible-model diff-run` CLI subcommand:
 
 ```text
-crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] <TAPE_FILE | ->
+crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution | --formal-resolution event|fault-boundary] <TAPE_FILE | ->
 ```
 
 `diff-run` reads a `crucible.guest-tape.v1` JSON tape from `<TAPE_FILE>` or
@@ -1212,7 +1212,7 @@ clocks:
   models multi-vCPU deterministic round-robin cursor stepping, quantum-boundary
   vCPU switching, the scheduler-to-plugin `PreemptionMailbox` (strict
   authorization-window enforcement), deterministic IPI delivery boundary
-  arithmetic (`deterministic_ipi_delivery_icount`), rational `cpu.service`
+  arithmetic (`deterministicIpiDeliveryIcount`), rational `cpu.service`
   capacity discipline (`work_conserving` vs `strict_cap`), `node.hang`
   watchdogs, `node.lifecycle` volatile/device state policies, and two weakened
   counterexamples (`clampOutOfWindowPreemption_violates_auth_window`,
@@ -1268,7 +1268,7 @@ instruction-boundary slices along with their bit-exact binary evidence codecs:
 exposes `memory-fault-bus` (`vectors/memory-fault-bus.json`, 5 cases),
 `register-file` (`vectors/register-file.json`, 6 cases), `interrupt-model`
 (`vectors/interrupt-model.json`, 7 cases), `instruction-boundary`
-(`vectors/instruction-boundary.json`, 9 cases), and the live stateful
+(`vectors/instruction-boundary.json`, 11 cases), and the live stateful
 `cpu-fault-slices` oracle (`required_channels: [fault_signal, shmem_rr]`).
 
 ## Co-Simulated Accelerator, Closed-World Composition & Multi-Resolution Validation Modes
@@ -1321,7 +1321,7 @@ exposes `accelerator-exec` (`vectors/accelerator-exec.json`, 12 cases),
 ### Multi-resolution validation modes & explicit ISA boundary
 
 Both the `crucible` CLI (`--formal-resolution`) and `crucible-model diff-run`
-(`--resolution`) expose explicit validation resolution levels:
+(`--resolution` / `--formal-resolution`) expose explicit validation resolution levels:
 
 - **`event`** (default): validates quantum-level control, scheduler, device,
   and explicitly attached workload/engine boundaries (`crucible.guest-tape.v1`
@@ -1344,9 +1344,9 @@ Both the `crucible` CLI (`--formal-resolution`) and `crucible-model diff-run`
 
 ## Trace profiles and `crucible.formal-oracle.v1`
 
-`crucible-model` exposes offline conformance vectors (49 vector files, 449
+`crucible-model` exposes offline conformance vectors (49 vector files, 451
 cases total), closed-world differential tape replay (`diff-run` with
-`--resolution event|fault-boundary`), campaign and content-store closure
+`--resolution | --formal-resolution event|fault-boundary`), campaign and content-store closure
 auditing (`diff-campaign`), and 19 live stateful oracle backends implemented in
 [`Reference/Protocol.lean`](../../../formal/crucible/Reference/Protocol.lean):
 
@@ -1354,7 +1354,7 @@ auditing (`diff-campaign`), and 19 live stateful oracle backends implemented in
 crucible-model COMMAND INPUT
 crucible-model replay DIRECTORY
 crucible-model record DIRECTORY
-crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution event|fault-boundary] <TAPE_FILE | ->
+crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution | --formal-resolution event|fault-boundary] <TAPE_FILE | ->
 crucible-model diff-campaign <MANIFEST_OR_DIR | ->
 crucible-model check-trace [--framing ndjson|length-prefixed] MODEL
 crucible-model serve [--framing ndjson|length-prefixed] MODEL

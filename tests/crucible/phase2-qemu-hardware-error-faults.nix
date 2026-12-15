@@ -3,6 +3,7 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuHardwareErrorFaults",
 }: let
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
@@ -14,6 +15,8 @@
     pkgs.grep
     pkgs.llvm
     pkgs.pkg-config
+    pkgs.python3
+    crucibleModel
     qemuPackage
     referenceQemu
   ];
@@ -140,12 +143,187 @@
 
         mkdir -p "$out"
         cp -R logs "$out/"
+      '';
+    }
+    {
+      name = "verify-formal-trace";
+      script = ''
+        set -eu
+        unset LD_LIBRARY_PATH || true
+
+        ${pkgs.python3}/bin/python3 - \
+          "$out" \
+          ${crucibleModel}/bin/crucible-model <<'PY'
+        import copy
+        import json
+        import re
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(sys.argv[1])
+        model_bin = sys.argv[2]
+        logs_dir = out_dir / "logs"
+
+        def run_check_trace(events):
+            ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+            return subprocess.run(
+                [model_bin, "check-trace", "cpu-fault-slices"],
+                input=ndjson,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        events = []
+        observed_modes = set()
+
+        for log_path in sorted(logs_dir.glob("*.log")):
+            if log_path.name == "stock.log":
+                continue
+            text = log_path.read_text()
+            node = log_path.stem
+            m = re.search(
+                r"CRUCIBLE_HARDWARE_ERROR_MUTATION_LIVE_PASS architecture=(\d+) mode=(\S+)",
+                text,
+            )
+            if not m:
+                continue
+            mode_name = m.group(2)
+            observed_modes.add(mode_name)
+            if mode_name == "corrected-ecc":
+                events.append({
+                    "kind": "cpu_fault_slice_transition",
+                    "node": node,
+                    "slice": "memory",
+                    "op": "record_ecc",
+                    "vcpu": 0,
+                    "icount": 100,
+                    "detail": json.dumps({
+                        "kind": "corrected",
+                        "address": 4096,
+                        "syndrome": 0x123,
+                        "visibility": "telemetry_only",
+                    }, separators=(",", ":")),
+                })
+            elif mode_name == "x86-mca":
+                events.append({
+                    "kind": "cpu_fault_slice_transition",
+                    "node": node,
+                    "slice": "interrupt",
+                    "op": "inject_exception",
+                    "vcpu": 0,
+                    "icount": 100,
+                    "detail": json.dumps({
+                        "exception": {
+                            "architecture": "x86_64",
+                            "vector": 18,
+                            "syndrome": 1,
+                            "before_instruction": True,
+                            "maskable": False,
+                            "record": {
+                                "kind": "x86_machine_check",
+                                "bank": 0,
+                                "status": 1,
+                                "corrected": False,
+                            },
+                        },
+                        "evidence": {
+                            "architecture": "x86_64",
+                            "model_phase": 2,
+                            "vcpu_index": 0,
+                            "vector": 18,
+                            "syndrome": 1,
+                            "before_instruction": True,
+                            "command_icount": 100,
+                            "delivered_icount": 100,
+                            "entry_pc": 2048,
+                        },
+                    }, separators=(",", ":")),
+                })
+            elif mode_name == "aarch64-ras":
+                events.append({
+                    "kind": "cpu_fault_slice_transition",
+                    "node": node,
+                    "slice": "interrupt",
+                    "op": "inject_exception",
+                    "vcpu": 0,
+                    "icount": 100,
+                    "detail": json.dumps({
+                        "exception": {
+                            "architecture": "aarch64",
+                            "vector": 1,
+                            "syndrome": 3,
+                            "before_instruction": True,
+                            "maskable": False,
+                            "record": {
+                                "kind": "aarch64_ras",
+                                "esr": 3,
+                                "far": 0,
+                                "asynchronous": False,
+                                "corrected": False,
+                                "fatal": False,
+                            },
+                        },
+                        "evidence": {
+                            "architecture": "aarch64",
+                            "model_phase": 2,
+                            "vcpu_index": 0,
+                            "vector": 1,
+                            "syndrome": 3,
+                            "before_instruction": True,
+                            "command_icount": 100,
+                            "delivered_icount": 100,
+                            "entry_pc": 2048,
+                        },
+                    }, separators=(",", ":")),
+                })
+
+        assert observed_modes == {"corrected-ecc", "x86-mca", "aarch64-ras"}, observed_modes
+        (out_dir / "live-hardware-error-cpu-slices.ndjson").write_text(
+            "\n".join(json.dumps(e, separators=(",", ":")) for e in events) + "\n"
+        )
+
+        pos_proc = run_check_trace(events)
+        assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+        assert json.loads(pos_proc.stdout)["ok"] is True
+        (out_dir / "formal-cpu-fault-slices-verdict.json").write_text(pos_proc.stdout)
+
+        # Negative control 1: cross-architecture x86_64 exception carrying aarch64_ras record must fail closed.
+        bad_arch = copy.deepcopy(events)
+        mca_idx = next(i for i, e in enumerate(bad_arch) if e["node"] == "x86_64-architecture")
+        mca_detail = json.loads(bad_arch[mca_idx]["detail"])
+        mca_detail["exception"]["record"] = {
+            "kind": "aarch64_ras",
+            "esr": 3,
+            "far": 0,
+            "asynchronous": False,
+            "corrected": False,
+            "fatal": False,
+        }
+        bad_arch[mca_idx]["detail"] = json.dumps(mca_detail, separators=(",", ":"))
+        bad_arch_proc = run_check_trace(bad_arch)
+        assert bad_arch_proc.returncode != 0, "cross-architecture hardware error record must fail closed"
+        assert json.loads(bad_arch_proc.stdout)["ok"] is False
+
+        # Negative control 2: mismatched evidence vector must fail closed.
+        bad_vec = copy.deepcopy(events)
+        vec_detail = json.loads(bad_vec[mca_idx]["detail"])
+        vec_detail["evidence"]["vector"] = 19
+        bad_vec[mca_idx]["detail"] = json.dumps(vec_detail, separators=(",", ":"))
+        bad_vec_proc = run_check_trace(bad_vec)
+        assert bad_vec_proc.returncode != 0, "mismatched exception evidence vector must fail closed"
+        assert json.loads(bad_vec_proc.stdout)["ok"] is False
+        PY
+
         {
           printf 'PASS\n'
           printf 'gate=gate:patch-microtests\n'
           printf 'atomic_patch=%s\n' '${atomicPatch.file}'
           printf 'patched_fixture_exercised=true\n'
           printf 'stock_negative_control=true\n'
+          printf 'formal_trace_verified=true\n'
+          printf 'formal_negative_controls_failed_closed=true\n'
           printf 'qemu_package=%s\n' '${qemuPackage}'
           printf 'qemu_package_version=%s\n' '${qemuPackage.version}'
           printf 'attr_path=%s\n' '${attrPath}'

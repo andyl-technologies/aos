@@ -3,6 +3,7 @@ import Crucible.Cpu.InterruptModel
 import Crucible.Cpu.MemoryFaultBus
 import Crucible.Cpu.RegisterFile
 import Crucible.Crypto.Blake3
+import Crucible.Crypto.StableHasher
 import Crucible.Device.AcceleratorExec
 import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Catalog
@@ -87,6 +88,12 @@ private def parseU16 (j : Json) (key : String) (default : UInt16 := 0) : UInt16 
 private def defaultDeviceId : ByteArray :=
   mkBytes ACCELERATOR_DEVICE_ID_BYTES fun _ => (0x11 : UInt8)
 
+/-- Computes the exact 32-byte `fault_object_id_hash_v1(name)` matching
+`crates/crucible/crucible-qemu-shmem/src/shmem/fault_target_manifest.rs`. -/
+private def faultObjectIdHashV1 (name : String) : ByteArray :=
+  (Crucible.Crypto.StableHasher.contentHashFromCanonicalMaterial
+    "crucible.fault-object.v1" name.toUTF8).bytes
+
 private def parseDeviceId (j : Json) : Except String ByteArray := do
   match fieldOpt String j "device_id_hex" with
   | some h =>
@@ -99,9 +106,9 @@ private def parseDeviceId (j : Json) : Except String ByteArray := do
       match bytesOfHex? s with
       | some bs =>
         if bs.size == ACCELERATOR_DEVICE_ID_BYTES then return bs
-        else return (Crucible.Crypto.Blake3.hash ("crucible.fault-object-id.v1\x00".toUTF8 ++ s.toUTF8)).bytes
+        else return faultObjectIdHashV1 s
       | none =>
-        return (Crucible.Crypto.Blake3.hash ("crucible.fault-object-id.v1\x00".toUTF8 ++ s.toUTF8)).bytes
+        return faultObjectIdHashV1 s
     | none => return defaultDeviceId
 
 private def parseAccelClass (j : Json) : Except String AcceleratorClass := do
@@ -614,8 +621,9 @@ private def parseExpectedRamMerkleDigests (j : Json) :
     return some parsed
   | some _ => throw "'expected_ram_merkle_digests' must be a JSON array"
 
-private def parseClosedWorldStep (defaultIdx : Nat) (j : Json) :
-    Except String ClosedWorldStep := do
+private def parseClosedWorldStep (defaultIdx : Nat) (j : Json)
+    (accelStates : List (String × Crucible.Device.AcceleratorExec.State)) :
+    Except String (ClosedWorldStep × List (String × Crucible.Device.AcceleratorExec.State)) := do
   let base ← Reference.GuestTape.parseGuestStepRecord defaultIdx j
   let signalInputs ← parseSignalInputs j
   let faultEngineEvents ← (items j "fault_engine_events").mapM parseFaultEngineEvent
@@ -625,7 +633,9 @@ private def parseClosedWorldStep (defaultIdx : Nat) (j : Json) :
   let registerEvents ← (items j "register_events").mapM Reference.CpuFaultSlices.parseRegisterEvent
   let interruptEvents ← (items j "interrupt_events").mapM Reference.CpuFaultSlices.parseInterruptEvent
   let instructionEvents ← (items j "instruction_events").mapM Reference.CpuFaultSlices.parseInstructionEvent
-  let acceleratorEvents ← (items j "accelerator_events").mapM fun aj => do
+  let mut curAccels := accelStates
+  let mut accelEventsRev : List (String × Crucible.Device.AcceleratorExec.Event) := []
+  for aj in items j "accelerator_events" do
     let accelId :=
       match fieldOpt String aj "accelerator_id" with
       | some id => id
@@ -633,10 +643,14 @@ private def parseClosedWorldStep (defaultIdx : Nat) (j : Json) :
     let evJson :=
       if (fieldOpt String aj "op").isSome then aj
       else (Reference.GuestTape.fieldOptObj aj "event").getD aj
-    let ev ← parseAcceleratorEvent evJson none
-    return (accelId, ev)
+    let curSt := (assocLookup accelId curAccels).getD Crucible.Device.AcceleratorExec.State.init
+    let ev ← parseAcceleratorEvent evJson (some curSt)
+    let (_, nextSt) := Crucible.Device.AcceleratorExec.machine.attempt curSt ev
+    curAccels := assocUpdate accelId nextSt curAccels
+    accelEventsRev := (accelId, ev) :: accelEventsRev
+  let acceleratorEvents := accelEventsRev.reverse
   let expectedRamMerkleDigests? ← parseExpectedRamMerkleDigests j
-  return {
+  return ({
     base
     signalInputs
     faultEngineEvents
@@ -648,7 +662,7 @@ private def parseClosedWorldStep (defaultIdx : Nat) (j : Json) :
     instructionEvents
     acceleratorEvents
     expectedRamMerkleDigests?
-  }
+  }, curAccels)
 
 /-- Parses a `crucible.closed-world-tape.v1` (or upgraded `crucible.guest-tape.v1`)
 JSON document into a `ClosedWorldTape`, hydrating any configured inline
@@ -692,12 +706,17 @@ def parseClosedWorldTape (j : Json)
   let defaultQuantum := fieldOr Nat subCfg "rr_switch_quantum" 16
   let defaultArch ← parseArchScope (fieldOr String subCfg "architecture" "x86_64")
   let defaultStartPc := parseU64 subCfg "start_pc" 0x1000
-  let mkRrInit (vcpus quantum : Nat) : Crucible.Vm.RrMachine.State :=
+  let mkRrInit (vcpus quantum : Nat) : Except String Crucible.Vm.RrMachine.State := do
+    if vcpus == 0 then
+      throw "vcpu_count must be > 0"
+    if quantum == 0 then
+      throw "rr_switch_quantum must be > 0"
     let base := Crucible.Vm.RrMachine.State.init
-    { base with
+    return { base with
       vcpuCount := vcpus
       vcpuStates := List.replicate vcpus .online
       rrSwitchQuantum := quantum }
+  let defaultRrInit ← mkRrInit defaultVcpus defaultQuantum
   let mut faultEngines : List (String × Crucible.Vm.FaultEngine.State) := []
   let mut rrMachines : List (String × Crucible.Vm.RrMachine.State) := []
   let mut clocks : List (String × Crucible.Vm.ClockModel.State) := []
@@ -708,7 +727,7 @@ def parseClosedWorldTape (j : Json)
   if autoInit then
     for n in world.nodes do
       faultEngines := assocUpdate n.nodeId Crucible.Vm.FaultEngine.State.init faultEngines
-      rrMachines := assocUpdate n.nodeId (mkRrInit defaultVcpus defaultQuantum) rrMachines
+      rrMachines := assocUpdate n.nodeId defaultRrInit rrMachines
       clocks := assocUpdate n.nodeId Crucible.Vm.ClockModel.State.init clocks
       memoryBuses := assocUpdate n.nodeId (Crucible.Cpu.MemoryFaultBus.State.init defaultPages) memoryBuses
       registerFiles := assocUpdate n.nodeId
@@ -723,8 +742,9 @@ def parseClosedWorldTape (j : Json)
     let quantum := fieldOr Nat nj "rr_switch_quantum" defaultQuantum
     let arch ← parseArchScope (fieldOr String nj "architecture" "x86_64")
     let startPc := parseU64 nj "start_pc" defaultStartPc
+    let rrInit ← mkRrInit vcpus quantum
     faultEngines := assocUpdate nodeId Crucible.Vm.FaultEngine.State.init faultEngines
-    rrMachines := assocUpdate nodeId (mkRrInit vcpus quantum) rrMachines
+    rrMachines := assocUpdate nodeId rrInit rrMachines
     clocks := assocUpdate nodeId Crucible.Vm.ClockModel.State.init clocks
     memoryBuses := assocUpdate nodeId (Crucible.Cpu.MemoryFaultBus.State.init pages) memoryBuses
     registerFiles := assocUpdate nodeId
@@ -750,7 +770,13 @@ def parseClosedWorldTape (j : Json)
       | _ => throw "each element of 'accelerators' must be a string or object"
   | _ => pure ()
   let rawSteps := items j "steps"
-  let steps ← (rawSteps.zipIdx).mapM fun (sj, idx) => parseClosedWorldStep idx sj
+  let mut parsedStepsRev : List ClosedWorldStep := []
+  let mut runningAccels := accelerators
+  for (sj, idx) in rawSteps.zipIdx do
+    let (step, nextAccels) ← parseClosedWorldStep idx sj runningAccels
+    parsedStepsRev := step :: parsedStepsRev
+    runningAccels := nextAccels
+  let steps := parsedStepsRev.reverse
   let expectedFinal := (Reference.GuestTape.fieldOptObj j "expected_final").map
     Reference.GuestTape.parseExpectedSnapshot
   return {
@@ -918,7 +944,11 @@ private def stepLiveTraceEvent (s : LiveAcceleratorState) (ev : Json) :
   let kind ← field String ev "kind"
   match kind with
   | "accelerator_transition" => stepLiveAcceleratorTransition s ev
-  | other => .error s!"unknown live accelerator event kind '{other}'"
+  | other =>
+    if Reference.Protocol.faultSignalSiblingKinds.contains other then
+      return (true, none, s)
+    else
+      .error s!"unknown live accelerator event kind '{other}'"
 
 private def stepAbstractEvent (s : LiveAcceleratorState) (evJson : Json) :
     Except String (Bool × Option String × LiveAcceleratorState) := do

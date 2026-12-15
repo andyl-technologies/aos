@@ -18,7 +18,7 @@ Exposes:
    * `"diff_run"` — evaluates a closed-world `crucible.guest-tape.v1`
      `GuestTape` through `WorldReducer` and verified `Bisection.bisect`.
 2. Direct CLI subcommand:
-   `crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution <event | fault-boundary>] <TAPE_FILE | ->`
+   `crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution | --formal-resolution <event | fault-boundary>] <TAPE_FILE | ->`
    reading a `crucible.guest-tape.v1` or `crucible.closed-world-tape.v1` JSON
    tape from `<TAPE_FILE>` or `stdin` (`-`), printing a structured JSON verdict,
    and exiting `0` on zero-byte divergence or `1` on any unknown event/op,
@@ -98,9 +98,18 @@ private def parseCliArgs :
     parseCliArgs rest mode (some res) path
   | ["--resolution"], _, _, _ =>
     .error "missing value for '--resolution' (expected 'event' or 'fault-boundary')"
+  | "--formal-resolution" :: val :: rest, mode, _, path => do
+    let res ← Reference.Accelerator.parseClosedWorldResolution val
+    parseCliArgs rest mode (some res) path
+  | ["--formal-resolution"], _, _, _ =>
+    .error "missing value for '--formal-resolution' (expected 'event' or 'fault-boundary')"
   | arg :: rest, mode, res?, path =>
     if arg.startsWith "--resolution=" then do
       let val := (arg.drop 13).toString
+      let res ← Reference.Accelerator.parseClosedWorldResolution val
+      parseCliArgs rest mode (some res) path
+    else if arg.startsWith "--formal-resolution=" then do
+      let val := (arg.drop 20).toString
       let res ← Reference.Accelerator.parseClosedWorldResolution val
       parseCliArgs rest mode (some res) path
     else if arg.startsWith "--" then
@@ -110,13 +119,13 @@ private def parseCliArgs :
       | none => parseCliArgs rest mode res? (some arg)
       | some _ => .error s!"unexpected extra argument '{arg}'"
 
-/-- Entry point for `crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution <event | fault-boundary>] <TAPE_FILE | ->`.
+/-- Entry point for `crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution | --formal-resolution <event | fault-boundary>] <TAPE_FILE | ->`.
 Exits `0` on zero-byte divergence, `1` on any unknown event/op, submachine refusal,
 or 1-byte mismatch, and `2` on CLI usage errors. -/
 def runDiffRunCli (args : List String) : IO UInt32 := do
   match parseCliArgs args .verifyCheckpoints none none with
   | .error msg =>
-    IO.eprintln s!"usage: crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution <event | fault-boundary>] <TAPE_FILE | ->\nerror: {msg}"
+    IO.eprintln s!"usage: crucible-model diff-run [--verify-every-quantum | --verify-checkpoints | --bisect] [--resolution | --formal-resolution <event | fault-boundary>] <TAPE_FILE | ->\nerror: {msg}"
     return 2
   | .ok (mode, resOverride?, path) =>
     let text ←

@@ -316,6 +316,7 @@ impl SingleScheduler {
             nineps: Vec::new(),
             event_graph: Vec::new(),
             assertions: Vec::new(),
+            signal_program: None,
         }
     }
 

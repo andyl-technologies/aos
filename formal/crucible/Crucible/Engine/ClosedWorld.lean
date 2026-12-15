@@ -83,7 +83,8 @@ differential replay evaluator:
 namespace Crucible.Engine.ClosedWorld
 
 open Crucible
-open Crucible.Crypto.Blake3 (Blake3Digest)
+open Crucible.Codec.Jcs (u64BE)
+open Crucible.Crypto.Blake3 (Blake3Digest bytesToHex hash hash_size)
 open Crucible.Engine.FaultSignal.Values (SignalValue SignalCoordinate SignalDomain SignalEvalError)
 open Crucible.Engine.FaultSignal.SourcesAndPure
   (SignalArtifactBundle SignalEvaluationRequest SignalChoiceContext TelemetryKey)
@@ -93,11 +94,12 @@ open Crucible.Engine.Scheduler.WorldReducer (WorldState)
 open Crucible.Engine.StateRootV0
   (StateRootWorldConfig GuestStepRecord GuestTape ExpectedDigestSnapshot
    QuantumDigestSnapshot DivergenceReport DiffRunMode DiffRunOutcome
-   PhysicalStop GUEST_TAPE_SCHEMA
+   PhysicalStop GUEST_TAPE_SCHEMA updateLenPrefixed
    evalTapeStep snapshotOfWorld checkExpectedSnapshot
    validateBlockOps validateNinepOps prefixMatches prefixMatches_monotone)
 open Crucible.Engine.TemporalGraph.Bisection
   (bisect bisect_finds_first_divergent_index bisect_unique_first_divergent_of_monotone)
+open Crucible.Engine.Trigger.ConditionsExec (sortUniqueBy)
 open Crucible.Vm
 open Crucible.Cpu
 open Crucible.Device
@@ -286,6 +288,8 @@ structure ClosedWorldState where
   signalArtifacts : SignalArtifactBundle := {}
   /-- Mutable checkpointable evaluator state for `signalProgram?`. -/
   signalState : SignalEvaluatorState := {}
+  /-- Evaluated exported `SignalValue` outputs retained from the most recent quantum. -/
+  lastSignalOutputs : List (String × SignalValue) := []
   /-- Named co-simulated accelerator device states (`accelerator.*`). -/
   accelerators : List (String × AcceleratorExec.State) := []
   /-- Per-node QEMU fault engine 2PC/ordering/VMState ledgers. -/
@@ -408,30 +412,41 @@ theorem mem_assocUpdate_cases {β : Type} {k : String} {v : β} {m : List (Strin
         · exact .inr (List.mem_cons_of_mem _ hm)
 
 /-- Steps any guarded `StepMachine` through `events` via `StepMachine.attempt`,
-failing closed with a structured `DivergenceReport` on the first guard refusal. -/
+failing closed with a structured `DivergenceReport` (including optional
+sub-quantum `(commandSequence, icount, phase)` coordinates) on the first guard
+refusal. -/
 def stepMachineEvents {σ ε ρ : Type} [Repr ρ]
     (m : StepMachine σ ε ρ)
     (quantumIndex : UInt64)
     (subsystem field : String)
-    (s : σ) : List ε → Except DivergenceReport σ
+    (s : σ)
+    (events : List ε)
+    (extractCoords : σ → ε → Option UInt64 × Option UInt64 × Option String :=
+      fun _ _ => (none, none, none)) : Except DivergenceReport σ :=
+  match events with
   | [] => .ok s
   | e :: rest =>
     match m.attempt s e with
-    | (none, s') => stepMachineEvents m quantumIndex subsystem field s' rest
+    | (none, s') => stepMachineEvents m quantumIndex subsystem field s' rest extractCoords
     | (some why, _) =>
+      let (cmdSeq?, ic?, ph?) := extractCoords s e
       .error
         { quantumIndex
           subsystem
           field
           expected := "guard accepted"
-          actual := reprStr why }
+          actual := reprStr why
+          commandSequence := cmdSeq?
+          icount := ic?
+          phase := ph? }
 
 /-- Every successful `stepMachineEvents` run corresponds to a valid `Star m.step`
 trace of the underlying guarded machine. -/
 theorem stepMachineEvents_reaches {σ ε ρ : Type} [Repr ρ]
     (m : StepMachine σ ε ρ) (q : UInt64) (sub fld : String)
     {s t : σ} {events : List ε}
-    (hok : stepMachineEvents m q sub fld s events = .ok t) :
+    {extractCoords : σ → ε → Option UInt64 × Option UInt64 × Option String}
+    (hok : stepMachineEvents m q sub fld s events extractCoords = .ok t) :
     Star m.step s t := by
   induction events generalizing s with
   | nil =>
@@ -454,8 +469,12 @@ def stepNodeSubmachine {σ ε ρ : Type} [Repr ρ]
     (m : StepMachine σ ε ρ)
     (quantumIndex : UInt64)
     (subsystem field nodeId : String)
-    (entries : List (String × σ)) :
-    List ε → Except DivergenceReport (List (String × σ))
+    (entries : List (String × σ))
+    (events : List ε)
+    (extractCoords : σ → ε → Option UInt64 × Option UInt64 × Option String :=
+      fun _ _ => (none, none, none)) :
+    Except DivergenceReport (List (String × σ)) :=
+  match events with
   | [] => .ok entries
   | e :: rest =>
     match assocLookup nodeId entries with
@@ -467,17 +486,110 @@ def stepNodeSubmachine {σ ε ρ : Type} [Repr ρ]
           expected := "configured node"
           actual := nodeId }
     | some cur => do
-      let next ← stepMachineEvents m quantumIndex subsystem field cur (e :: rest)
+      let next ← stepMachineEvents m quantumIndex subsystem field cur (e :: rest) extractCoords
       return assocUpdate nodeId next entries
+
+/-- Extracts sub-quantum `(commandSequence, icount, phase)` coordinates from a
+`FaultEngine.Event` for precise divergence localization. -/
+def faultEngineEventCoords (s : FaultEngine.State) :
+    FaultEngine.Event → Option UInt64 × Option UInt64 × Option String
+  | .receive seq _ phase _ target _ _ _ _ => (some seq.toUInt64, some target.toUInt64, some s!"phase_{phase}")
+  | .validate seq => (some seq.toUInt64, some s.currentIcount.toUInt64, some "validate")
+  | .arm seq => (some seq.toUInt64, some s.currentIcount.toUInt64, some "arm")
+  | .reach seq atIcount => (some seq.toUInt64, some atIcount.toUInt64, some "reach")
+  | .beginApply seq => (some seq.toUInt64, some s.currentIcount.toUInt64, some "begin_apply")
+  | .finishApply seq appliedIcount _ _ _ => (some seq.toUInt64, some appliedIcount.toUInt64, some "finish_apply")
+  | .finishPrepare seq => (some seq.toUInt64, some s.currentIcount.toUInt64, some "finish_prepare")
+  | .refuse seq _ => (some seq.toUInt64, some s.currentIcount.toUInt64, some "refuse")
+  | .cancel seq => (some seq.toUInt64, some s.currentIcount.toUInt64, some "cancel")
+  | .acknowledge seq => (some seq.toUInt64, some s.currentIcount.toUInt64, some "acknowledge")
+  | .commitBoundaryBatch seqs =>
+    (seqs.head?.map Nat.toUInt64, some s.currentIcount.toUInt64, some "commit_boundary_batch")
+  | .recordFatal _ => (none, some s.currentIcount.toUInt64, some "record_fatal")
+  | .captureSnapshot => (none, some s.currentIcount.toUInt64, some "capture_snapshot")
+  | .restoreFromLedger => (none, some s.currentIcount.toUInt64, some "restore_from_ledger")
+
+private def rrEventCoords (s : RrMachine.State) :
+    RrMachine.Event → Option UInt64 × Option UInt64 × Option String
+  | .retire _ => (none, some s.rawRetired.toUInt64, some "retire")
+  | .rrSwitch _ => (none, some s.rawRetired.toUInt64, some "rr_switch")
+  | .advanceIdle _ => (none, some s.rawRetired.toUInt64, some "advance_idle")
+  | .publishPreemption _ _ _ _ => (some (s.mailbox.publishedSeq + 1).toUInt64, some s.rawRetired.toUInt64, some "publish_preemption")
+  | .consumePreemption seq => (some seq.toUInt64, some s.rawRetired.toUInt64, some "consume_preemption")
+  | .sendIpi _ _ _ => (none, some s.rawRetired.toUInt64, some "send_ipi")
+  | .deliverDueIpis => (none, some s.rawRetired.toUInt64, some "deliver_due_ipis")
+  | .configureCpuService _ => (none, some s.rawRetired.toUInt64, some "configure_cpu_service")
+  | .setVcpuState _ _ => (none, some s.rawRetired.toUInt64, some "set_vcpu_state")
+  | .triggerHang _ _ => (none, some s.rawRetired.toUInt64, some "trigger_hang")
+  | .recoverHang => (none, some s.rawRetired.toUInt64, some "recover_hang")
+  | .applyLifecycle _ _ _ => (none, some s.rawRetired.toUInt64, some "apply_lifecycle")
+
+private def clockEventCoords (s : ClockModel.State) :
+    ClockModel.Event → Option UInt64 × Option UInt64 × Option String
+  | .advanceBase _ => (none, some s.baseLogicalTicks.toUInt64, some "advance_base")
+  | .setTransform _ _ _ => (none, some s.baseLogicalTicks.toUInt64, some "set_transform")
+  | .readClock => (none, some s.baseLogicalTicks.toUInt64, some "read_clock")
+  | .transitionSource _ _ => (none, some s.baseLogicalTicks.toUInt64, some "transition_source")
+  | .armTimer _ _ => (none, some s.baseLogicalTicks.toUInt64, some "arm_timer")
+  | .checkOverdueTimer => (none, some s.baseLogicalTicks.toUInt64, some "check_overdue_timer")
+
+private def memoryEventCoords (ic : UInt64) (_ : MemoryFaultBus.State) :
+    MemoryFaultBus.Event → Option UInt64 × Option UInt64 × Option String
+  | .commitBatch _ => (none, some ic, some "commit_batch")
+  | .installAccessRule _ => (none, some ic, some "install_access_rule")
+  | .installRegionRule _ => (none, some ic, some "install_region_rule")
+  | .configureService _ => (none, some ic, some "configure_service")
+  | .recordEcc _ => (none, some ic, some "record_ecc")
+  | .memoryAccess _ _ _ _ => (none, some ic, some "memory_access")
+  | .advanceTime _ => (none, some ic, some "advance_time")
+  | .syncMerkle => (none, some ic, some "sync_merkle")
+
+private def registerEventCoords (ic : UInt64) (_ : RegisterFile.State) :
+    RegisterFile.Event → Option UInt64 × Option UInt64 × Option String
+  | .registerDescriptor _ => (none, some ic, some "register_descriptor")
+  | .applyTransform _ _ phase _ _ _ _ _ _ => (none, some ic, some s!"phase_{phase}")
+  | .reapplyStuckRules _ => (none, some ic, some "reapply_stuck_rules")
+  | .verifyEvidence ev => (none, some ev.observedIcount, some s!"phase_{ev.modelPhase.toNat}")
+
+private def interruptEventCoords (ic : UInt64) (_ : InterruptModel.State) :
+    InterruptModel.Event → Option UInt64 × Option UInt64 × Option String
+  | .registerLine _ _ _ _ _ _ _ => (none, some ic, some "register_line")
+  | .raiseIrq _ => (none, some ic, some "raise_irq")
+  | .applyDisposition _ _ => (none, some ic, some "apply_disposition")
+  | .routeIrq _ _ => (none, some ic, some "route_irq")
+  | .deliverIrq _ => (none, some ic, some "deliver_irq")
+  | .armStorm _ => (none, some ic, some "arm_storm")
+  | .stepStorm => (none, some ic, some "step_storm")
+  | .injectException _ ev => (none, some ev.deliveredIcount, some s!"phase_{ev.modelPhase.toNat}")
+
+private def instructionEventCoords (s : InstructionBoundary.State) :
+    InstructionBoundary.Event → Option UInt64 × Option UInt64 × Option String
+  | .armRule _ => (none, some s.currentIcount.toUInt64, some "arm_rule")
+  | .disarmRule _ => (none, some s.currentIcount.toUInt64, some "disarm_rule")
+  | .translateTb _ _ _ => (none, some s.currentIcount.toUInt64, some "translate_tb")
+  | .executeStep _ _ _ => (none, some s.currentIcount.toUInt64, some "execute_step")
+  | .recordEvidence ev => (none, some ev.header.observedIcount, some "record_evidence")
+
+private def acceleratorEventCoords (fallbackIc : UInt64) :
+    AcceleratorExec.Event → Option UInt64 × Option UInt64 × Option String
+  | .submitJob e => (some e.sequence, some e.submitIcount, some "submit_job")
+  | .completeNextJob ic => (none, some ic, some "complete_next_job")
+  | .cancelJob e _ => (some e.sequence, some e.submitIcount, some "cancel_job")
+  | .applyLifecycle _ => (none, some fallbackIc, some "apply_lifecycle")
+  | .armResultTransform _ => (none, some fallbackIc, some "arm_result_transform")
+  | .applyMemoryEvent _ => (none, some fallbackIc, some "apply_memory_event")
+  | .configureService _ => (none, some fallbackIc, some "configure_service")
 
 /-- Steps a list of `(acceleratorId, AcceleratorExec.Event)` transitions in
 canonical order via `AcceleratorExec.machine.attempt`, failing closed on an
 unknown accelerator ID or any guard refusal. -/
 def stepAcceleratorEvents
     (quantumIndex : UInt64)
-    (accels : List (String × AcceleratorExec.State)) :
-    List (String × AcceleratorExec.Event) →
-      Except DivergenceReport (List (String × AcceleratorExec.State))
+    (accels : List (String × AcceleratorExec.State))
+    (events : List (String × AcceleratorExec.Event))
+    (fallbackIcount : UInt64 := 0) :
+      Except DivergenceReport (List (String × AcceleratorExec.State)) :=
+  match events with
   | [] => .ok accels
   | (accelId, ev) :: rest =>
     match assocLookup accelId accels with
@@ -491,14 +603,18 @@ def stepAcceleratorEvents
     | some cur =>
       match AcceleratorExec.machine.attempt cur ev with
       | (none, next) =>
-        stepAcceleratorEvents quantumIndex (assocUpdate accelId next accels) rest
+        stepAcceleratorEvents quantumIndex (assocUpdate accelId next accels) rest fallbackIcount
       | (some why, _) =>
+        let (cmdSeq?, ic?, ph?) := acceleratorEventCoords fallbackIcount ev
         .error
           { quantumIndex
             subsystem := "accelerator"
             field := "accelerator_events"
             expected := "guard accepted"
-            actual := reprStr why }
+            actual := reprStr why
+            commandSequence := cmdSeq?
+            icount := ic?
+            phase := ph? }
 
 private def upsertTelemetry
     (key : TelemetryKey)
@@ -524,14 +640,179 @@ private def coordinateForSignalOutput
     | .state => .state "closed_world" step.nodeId step.quantumIndex.toNat
   | none => .virtualTime w.frontierTicks.toNat
 
+/-- Canonical deterministic string encoding of any `SignalValue`. -/
+def canonicalSignalValueStr : SignalValue → String
+  | .bool b => s!"bool({b})"
+  | .i64 v => s!"i64({v})"
+  | .u64 v => s!"u64({v})"
+  | .ratio r => s!"ratio({r.numerator}/{r.denominator})"
+  | .durationNanos v => s!"duration_ns({v})"
+  | .ratePerSecond v => s!"rate_per_sec({v})"
+  | .probabilityMillionths v => s!"prob_ppm({v})"
+  | .enum schema variant => s!"enum({schema}:{variant})"
+  | .event schema payload => s!"event({schema}:{bytesToHex payload})"
+  | .vector2 x y => s!"vec2({canonicalSignalValueStr x},{canonicalSignalValueStr y})"
+  | .vector3 x y z =>
+    s!"vec3({canonicalSignalValueStr x},{canonicalSignalValueStr y},{canonicalSignalValueStr z})"
+  | .bytes bs => s!"bytes({bytesToHex bs})"
+
+/-- Domain separator for `closedWorldSubmachineDigest` (`37` bytes). -/
+def CLOSED_WORLD_SUBMACHINE_DIGEST_DOMAIN : ByteArray :=
+  "crucible.closed-world-submachines.v1".toUTF8.push 0
+
+private def feStateTag : FaultEngine.CommandState → UInt8
+  | .received => 1
+  | .validated => 2
+  | .armed => 3
+  | .reached => 4
+  | .applying => 5
+  | .applied => 6
+  | .acknowledged => 7
+  | .canceled => 8
+  | .notApplicable => 9
+  | .pastBoundary => 10
+  | .rejected => 11
+
+private def encodeFaultEngineSummary (fe : FaultEngine.State) : ByteArray :=
+  let head :=
+    u64BE fe.currentIcount.toUInt64
+      ++ u64BE fe.publishedCeiling.toUInt64
+      ++ ByteArray.mk #[if fe.fatal then 1 else 0]
+      ++ u64BE fe.snapshotsTaken.toUInt64
+      ++ u64BE fe.committedLedger.length.toUInt64
+      ++ u64BE fe.ruleIndex.length.toUInt64
+      ++ u64BE fe.lastBoundaryOrder.length.toUInt64
+  let withOrder := fe.lastBoundaryOrder.foldl (fun acc seq => acc ++ u64BE seq.toUInt64) head
+  let withCmdCount := withOrder ++ u64BE fe.commands.length.toUInt64
+  fe.commands.foldl (fun acc c =>
+    acc
+      ++ u64BE c.sequence.toUInt64
+      ++ ByteArray.mk #[feStateTag c.state]
+      ++ u64BE c.phase.toUInt64
+      ++ u64BE c.targetIcount.toUInt64
+      ++ u64BE c.ceilingIcount.toUInt64
+      ++ u64BE c.appliedIcount.toUInt64) withCmdCount
+
+private def encodeRrMachineSummary (rr : RrMachine.State) : ByteArray :=
+  u64BE rr.vcpuCount.toUInt64
+    ++ u64BE rr.rrCurrentVcpu.toUInt64
+    ++ u64BE rr.rrCursorPosition.toUInt64
+    ++ u64BE rr.rrSwitchQuantum.toUInt64
+    ++ u64BE rr.rawRetired.toUInt64
+    ++ u64BE rr.idleBias.toUInt64
+    ++ u64BE rr.mailbox.publishedSeq.toUInt64
+    ++ u64BE rr.mailbox.consumedSeq.toUInt64
+    ++ u64BE rr.mailbox.atTick.toUInt64
+    ++ ByteArray.mk #[if rr.hangActive then 1 else 0]
+    ++ u64BE rr.pendingIpis.length.toUInt64
+
+private def encodeClockSummary (clk : ClockModel.State) : ByteArray :=
+  u64BE clk.sourceKind.wireCode.toUInt64
+    ++ u64BE clk.baseLogicalTicks.toUInt64
+    ++ u64BE clk.lastObservedNanos.toUInt64
+    ++ u64BE clk.sampleCount.toUInt64
+    ++ u64BE clk.timersFired.toUInt64
+    ++ ByteArray.mk #[if clk.faultedOnBackward then 1 else 0]
+
+private def encodeMemoryBusSummary (mem : MemoryFaultBus.State) : ByteArray :=
+  let digests := mem.ram.toMerklePageDigests
+  let head :=
+    u64BE mem.ram.totalPages.toUInt64
+      ++ u64BE mem.committedBatches.toUInt64
+      ++ u64BE mem.rowhammerFlips.toUInt64
+      ++ u64BE mem.merkleEpoch.toUInt64
+      ++ ByteArray.mk #[if mem.merkleSynced then 1 else 0]
+      ++ u64BE mem.eccLog.length.toUInt64
+      ++ u64BE digests.length.toUInt64
+  digests.foldl (fun acc dRes =>
+    match dRes with
+    | .ok pd => acc ++ ByteArray.mk #[1] ++ pd.digest.bytes
+    | .error _ => acc ++ ByteArray.mk #[0]) head
+
+private def encodeRegisterFileSummary (rf : RegisterFile.State) : ByteArray :=
+  let head :=
+    u64BE rf.regFile.archFile.architecture.toU16.toUInt64
+      ++ u64BE rf.regFile.archFile.descriptors.length.toUInt64
+      ++ u64BE rf.verifiedCount.toUInt64
+      ++ u64BE rf.regFile.stuckRules.length.toUInt64
+      ++ u64BE rf.regFile.values.length.toUInt64
+  rf.regFile.values.foldl (fun acc slot =>
+    acc ++ u64BE slot.vcpu.toUInt64 ++ u64BE slot.regId.toUInt64 ++ updateLenPrefixed slot.bytes) head
+
+private def encodeInterruptSummary (irq : InterruptModel.State) : ByteArray :=
+  u64BE irq.raisedCount.toUInt64
+    ++ u64BE irq.routedCount.toUInt64
+    ++ u64BE irq.deliveredCount.toUInt64
+    ++ u64BE irq.droppedCount.toUInt64
+    ++ u64BE irq.rependedLevelCount.toUInt64
+    ++ u64BE irq.stormEmitted.toUInt64
+    ++ u64BE irq.exceptionsInjected.toUInt64
+    ++ u64BE irq.lines.length.toUInt64
+
+private def encodeInstructionSummary (ins : InstructionBoundary.State) : ByteArray :=
+  u64BE ins.currentPc
+    ++ u64BE ins.currentIcount.toUInt64
+    ++ u64BE ins.armedRules.length.toUInt64
+    ++ u64BE ins.skipsApplied.toUInt64
+    ++ u64BE ins.replaysApplied.toUInt64
+    ++ u64BE ins.resultCorruptsApplied.toUInt64
+    ++ u64BE ins.missedTransforms.toUInt64
+    ++ u64BE ins.evidenceLog.length.toUInt64
+
+private def encodeAcceleratorSummary (acc : AcceleratorExec.State) : ByteArray :=
+  let head :=
+    ByteArray.mk #[if acc.devicePresent then 1 else 0]
+      ++ u64BE acc.servicer.pending.length.toUInt64
+      ++ u64BE acc.servicer.completedCount.toUInt64
+      ++ u64BE acc.servicer.cancelledCount.toUInt64
+      ++ u64BE acc.resultTransforms.length.toUInt64
+      ++ u64BE acc.memoryEvents.length.toUInt64
+      ++ u64BE acc.lifecycleTransitions.toUInt64
+      ++ u64BE acc.exclusivityViolations.toUInt64
+      ++ u64BE acc.servicer.completions.length.toUInt64
+  acc.servicer.completions.foldl (fun b entry =>
+    b ++ (AcceleratorExec.durableEntryDigest entry).bytes) head
+
+private def encodeSortedMap {β : Type} (enc : β → ByteArray) (entries : List (String × β)) :
+    ByteArray :=
+  let sorted := sortUniqueBy (fun (kv : String × β) => kv.1) entries
+  sorted.foldl (fun acc (k, v) =>
+    acc ++ updateLenPrefixed k.toUTF8 ++ updateLenPrefixed (enc v))
+    (u64BE sorted.length.toUInt64)
+
+private def encodeSignalOutputs (outs : List (String × SignalValue)) : ByteArray :=
+  let sorted := sortUniqueBy (fun (kv : String × SignalValue) => kv.1) outs
+  sorted.foldl (fun acc (k, v) =>
+    acc ++ updateLenPrefixed k.toUTF8 ++ updateLenPrefixed (canonicalSignalValueStr v).toUTF8)
+    (u64BE sorted.length.toUInt64)
+
+/-- Computes the canonical 32-byte BLAKE3 submachine state digest covering
+`FaultEngine`, `RrMachine`, `ClockModel`, `MemoryFaultBus` (including every
+live 4 KiB RAM Merkle page digest), `RegisterFile`, `InterruptModel`,
+`InstructionBoundary`, `AcceleratorExec`, and `lastSignalOutputs`. -/
+def closedWorldSubmachineDigest (st : ClosedWorldState) : Blake3Digest :=
+  hash (
+    CLOSED_WORLD_SUBMACHINE_DIGEST_DOMAIN
+      ++ encodeSortedMap encodeFaultEngineSummary st.faultEngines
+      ++ encodeSortedMap encodeRrMachineSummary st.rrMachines
+      ++ encodeSortedMap encodeClockSummary st.clocks
+      ++ encodeSortedMap encodeMemoryBusSummary st.memoryBuses
+      ++ encodeSortedMap encodeRegisterFileSummary st.registerFiles
+      ++ encodeSortedMap encodeInterruptSummary st.interruptModels
+      ++ encodeSortedMap encodeInstructionSummary st.instructionBoundaries
+      ++ encodeSortedMap encodeAcceleratorSummary st.accelerators
+      ++ encodeSignalOutputs st.lastSignalOutputs
+  )
+
 private def evalExportedSignalOutputs
     (prog : SignalProgram)
     (artifacts : SignalArtifactBundle)
     (w : WorldState)
     (step : GuestStepRecord)
-    (st : SignalEvaluatorState) :
-    List String → Except DivergenceReport SignalEvaluatorState
-  | [] => .ok st
+    (st : SignalEvaluatorState)
+    (accRev : List (String × SignalValue)) :
+    List String → Except DivergenceReport (SignalEvaluatorState × List (String × SignalValue))
+  | [] => .ok (st, accRev.reverse)
   | outId :: rest =>
     let req : SignalEvaluationRequest :=
       { output := outId
@@ -541,24 +822,30 @@ private def evalExportedSignalOutputs
           { scenarioSeed := w.rng.worldKey.bytes
             consumer := step.nodeId } }
     match SignalEvaluatorState.evaluate prog artifacts st req with
-    | .ok (_, nextSt) =>
-      evalExportedSignalOutputs prog artifacts w step nextSt rest
+    | .ok (.value v, nextSt) =>
+      evalExportedSignalOutputs prog artifacts w step nextSt ((outId, v) :: accRev) rest
+    | .ok (.inactive, nextSt) =>
+      evalExportedSignalOutputs prog artifacts w step nextSt accRev rest
     | .error err =>
       .error
         { quantumIndex := step.quantumIndex
           subsystem := "signal_evaluator"
           field := outId
           expected := "valid signal evaluation"
-          actual := err.code }
+          actual := err.code
+          icount := some step.reachedIcount
+          phase := some "signal_eval" }
 
 /-- Steps the inline exact-rational `SignalEvaluator` when `st.signalProgram?`
-is configured, injecting `step.signalInputs` into delayed boundary telemetry and
-evaluating every exported output fail-closed. -/
+is configured, injecting `step.signalInputs` into delayed boundary telemetry,
+evaluating every exported output fail-closed, and retaining the evaluated
+`(outputId, SignalValue)` pairs. -/
 def stepSignalProgram
     (st : ClosedWorldState)
-    (step : ClosedWorldStep) : Except DivergenceReport SignalEvaluatorState :=
+    (step : ClosedWorldStep) :
+    Except DivergenceReport (SignalEvaluatorState × List (String × SignalValue)) :=
   match st.signalProgram? with
-  | none => .ok st.signalState
+  | none => .ok (st.signalState, [])
   | some prog =>
     let updatedTelemetry :=
       step.signalInputs.foldl (fun acc (name, val) =>
@@ -569,7 +856,7 @@ def stepSignalProgram
     let stWithInputs : SignalEvaluatorState :=
       { st.signalState with boundary := { telemetry := updatedTelemetry } }
     evalExportedSignalOutputs prog st.signalArtifacts st.world step.base
-      stWithInputs prog.exportedOutputs
+      stWithInputs [] prog.exportedOutputs
 
 private def checkRamPageDigests
     (quantumIndex : UInt64)
@@ -639,6 +926,14 @@ private def checkOptionalCheckpoint
 
 /-! ## Part 4: Unified `stepClosedWorld` and `diffClosedWorld` -/
 
+/-- Attaches the canonical `closedWorldSubmachineDigest` and retained
+`lastSignalOutputs` onto a `QuantumDigestSnapshot`. -/
+def enrichClosedWorldSnapshot (st : ClosedWorldState) (snap : QuantumDigestSnapshot) :
+    QuantumDigestSnapshot :=
+  { snap with
+    submachineDigestHex := some (closedWorldSubmachineDigest st).toHex
+    signalOutputs := some (st.lastSignalOutputs.map fun (k, v) => (k, canonicalSignalValueStr v)) }
+
 /-- Executes one step of the unified closed-world specification under
 `resolution`:
 
@@ -661,46 +956,50 @@ def stepClosedWorld
     Except DivergenceReport (ClosedWorldState × QuantumDigestSnapshot) :=
   let q := step.base.quantumIndex
   let nodeId := step.base.nodeId
+  let ic := step.base.reachedIcount
   match resolution with
   | .event => do
-    let (world', snap) ← evalTapeStep st.stateRootConfig st.world step.base
-    checkOptionalCheckpoint q snap step.base.expectedCheckpoint
+    let (world', snap0) ← evalTapeStep st.stateRootConfig st.world step.base
     let activeCfg := step.base.stateRootOverride.getD st.stateRootConfig
-    return ({ st with world := world', stateRootConfig := activeCfg }, snap)
+    let nextState : ClosedWorldState :=
+      { st with world := world', stateRootConfig := activeCfg }
+    let snap := enrichClosedWorldSnapshot nextState snap0
+    checkOptionalCheckpoint q snap step.base.expectedCheckpoint
+    return (nextState, snap)
   | .faultBoundary => do
-    let signalState' ← stepSignalProgram st step
+    let (signalState', signalOutputs') ← stepSignalProgram st step
     let faultEngines' ←
       stepNodeSubmachine FaultEngine.machine q "fault_engine" "fault_engine_events"
-        nodeId st.faultEngines step.faultEngineEvents
+        nodeId st.faultEngines step.faultEngineEvents faultEngineEventCoords
     let rrMachines' ←
       stepNodeSubmachine RrMachine.machine q "rr_machine" "rr_events"
-        nodeId st.rrMachines step.rrEvents
+        nodeId st.rrMachines step.rrEvents rrEventCoords
     let clocks' ←
       stepNodeSubmachine ClockModel.machine q "clock_model" "clock_events"
-        nodeId st.clocks step.clockEvents
+        nodeId st.clocks step.clockEvents clockEventCoords
     let memoryBuses' ←
       stepNodeSubmachine MemoryFaultBus.machine q "memory_fault_bus" "memory_events"
-        nodeId st.memoryBuses step.memoryEvents
+        nodeId st.memoryBuses step.memoryEvents (memoryEventCoords ic)
     let registerFiles' ←
       stepNodeSubmachine RegisterFile.machine q "register_file" "register_events"
-        nodeId st.registerFiles step.registerEvents
+        nodeId st.registerFiles step.registerEvents (registerEventCoords ic)
     let interruptModels' ←
       stepNodeSubmachine InterruptModel.machine q "interrupt_model" "interrupt_events"
-        nodeId st.interruptModels step.interruptEvents
+        nodeId st.interruptModels step.interruptEvents (interruptEventCoords ic)
     let instructionBoundaries' ←
       stepNodeSubmachine InstructionBoundary.machine q "instruction_boundary" "instruction_events"
-        nodeId st.instructionBoundaries step.instructionEvents
+        nodeId st.instructionBoundaries step.instructionEvents instructionEventCoords
     let accelerators' ←
-      stepAcceleratorEvents q st.accelerators step.acceleratorEvents
+      stepAcceleratorEvents q st.accelerators step.acceleratorEvents ic
     verifyRamMerkleDigests q nodeId memoryBuses' step.expectedRamMerkleDigests?
-    let (world', snap) ← evalTapeStep st.stateRootConfig st.world step.base
-    checkOptionalCheckpoint q snap step.base.expectedCheckpoint
+    let (world', snap0) ← evalTapeStep st.stateRootConfig st.world step.base
     let activeCfg := step.base.stateRootOverride.getD st.stateRootConfig
     let nextState : ClosedWorldState :=
       { st with
         world := world'
         stateRootConfig := activeCfg
         signalState := signalState'
+        lastSignalOutputs := signalOutputs'
         accelerators := accelerators'
         faultEngines := faultEngines'
         rrMachines := rrMachines'
@@ -709,6 +1008,8 @@ def stepClosedWorld
         registerFiles := registerFiles'
         interruptModels := interruptModels'
         instructionBoundaries := instructionBoundaries' }
+    let snap := enrichClosedWorldSnapshot nextState snap0
+    checkOptionalCheckpoint q snap step.base.expectedCheckpoint
     return (nextState, snap)
 
 private def simulateClosedWorldSteps
@@ -775,7 +1076,7 @@ def diffClosedWorld
       let finalSnap : QuantumDigestSnapshot :=
         match snaps.reverse with
         | last :: _ => last
-        | [] => snapshotOfWorld finalSt.stateRootConfig finalSt.world 0 none
+        | [] => enrichClosedWorldSnapshot finalSt (snapshotOfWorld finalSt.stateRootConfig finalSt.world 0 none)
       let lastMatchQ : Option UInt64 :=
         (snaps.reverse.head?).map (·.quantumIndex)
       match tape.expectedFinal with
@@ -830,8 +1131,9 @@ private theorem stepNodeSubmachine_preserves {σ ε ρ : Type} [Repr ρ]
     (hpres : ∀ a b, inv a → m.step a b → inv b)
     {entries entries' : List (String × σ)}
     {events : List ε}
+    {extractCoords : σ → ε → Option UInt64 × Option UInt64 × Option String}
     (hinv : MapInv inv entries)
-    (hok : stepNodeSubmachine m q sub fld nodeId entries events = .ok entries') :
+    (hok : stepNodeSubmachine m q sub fld nodeId entries events extractCoords = .ok entries') :
     MapInv inv entries' := by
   cases events with
   | nil =>
@@ -844,7 +1146,7 @@ private theorem stepNodeSubmachine_preserves {σ ε ρ : Type} [Repr ρ]
       simp [hlu] at hok
     | some cur =>
       simp only [hlu, bind, Except.bind] at hok
-      cases hrun : stepMachineEvents m q sub fld cur (e :: rest) with
+      cases hrun : stepMachineEvents m q sub fld cur (e :: rest) extractCoords with
       | error div =>
         simp [hrun] at hok
       | ok next =>
@@ -862,8 +1164,9 @@ private theorem stepAcceleratorEvents_preserves
     (q : UInt64)
     {accels accels' : List (String × AcceleratorExec.State)}
     {events : List (String × AcceleratorExec.Event)}
+    {fallbackIcount : UInt64}
     (hinv : MapInv AcceleratorExec.Inv accels)
-    (hok : stepAcceleratorEvents q accels events = .ok accels') :
+    (hok : stepAcceleratorEvents q accels events fallbackIcount = .ok accels') :
     MapInv AcceleratorExec.Inv accels' := by
   induction events generalizing accels with
   | nil =>
@@ -979,6 +1282,17 @@ theorem closedWorld_covers_all_71_effects :
       exact ⟨.cpuInstructionTransform,
         Crucible.Engine.FaultSignal.Catalog.effectKind_all_complete _, rfl⟩
 
+/-- `closedWorldSubmachineDigest` always produces an exact 32-byte BLAKE3 digest. -/
+theorem closedWorldSubmachineDigest_size (st : ClosedWorldState) :
+    (closedWorldSubmachineDigest st).bytes.size = 32 :=
+  hash_size _
+
+/-- `closedWorldSubmachineDigest` is strictly deterministic in `ClosedWorldState`. -/
+theorem closedWorldSubmachineDigest_deterministic
+    (s₁ s₂ : ClosedWorldState) (hs : s₁ = s₂) :
+    closedWorldSubmachineDigest s₁ = closedWorldSubmachineDigest s₂ := by
+  subst hs; rfl
+
 /-- `stepClosedWorld` is strictly deterministic in `(resolution, state, step)`. -/
 theorem stepClosedWorld_deterministic
     (r₁ r₂ : ClosedWorldResolution) (hr : r₁ = r₂)
@@ -1057,7 +1371,8 @@ private theorem diffClosedWorld_of_first_step_error
 /-- **Fail-closed `FaultEngine` guard refusal (single-step)**: in
 `.faultBoundary` resolution, if `FaultEngine.machine.check` refuses the first
 command event for `step.base.nodeId`, `stepClosedWorld` fails closed with an
-exact `DivergenceReport` naming `subsystem = "fault_engine"`. -/
+exact `DivergenceReport` naming `subsystem = "fault_engine"` and its
+sub-quantum `(commandSequence, icount, phase)` coordinates. -/
 theorem stepClosedWorld_faultBoundary_rejects_fault_engine_refusal
     (st : ClosedWorldState)
     (step : ClosedWorldStep)
@@ -1075,14 +1390,18 @@ theorem stepClosedWorld_faultBoundary_rejects_fault_engine_refusal
           subsystem := "fault_engine"
           field := "fault_engine_events"
           expected := "guard accepted"
-          actual := reprStr why } := by
+          actual := reprStr why
+          commandSequence := (faultEngineEventCoords fe ev).1
+          icount := (faultEngineEventCoords fe ev).2.1
+          phase := (faultEngineEventCoords fe ev).2.2 } := by
   unfold stepClosedWorld
   simp only [stepSignalProgram, hnoSig, hevs, stepNodeSubmachine, hfe, stepMachineEvents,
     StepMachine.attempt, href, bind, Except.bind]
 
 /-- **Fail-closed `FaultEngine` guard refusal**: in `.faultBoundary` resolution,
 any `FaultEngine` guard refusal on the leading step causes `diffClosedWorld` to
-fail closed and report the exact refused command at quantum 0. -/
+fail closed and report the exact refused command and sub-quantum coordinates at
+quantum 0. -/
 theorem closedWorld_faultBoundary_rejects_fault_engine_refusal
     (st : ClosedWorldState)
     (step : ClosedWorldStep)
@@ -1111,14 +1430,20 @@ theorem closedWorld_faultBoundary_rejects_fault_engine_refusal
           expected := "guard accepted"
           actual := reprStr why
           bisected := true
-          lastMatchingQuantum := none }
+          lastMatchingQuantum := none
+          commandSequence := (faultEngineEventCoords fe ev).1
+          icount := (faultEngineEventCoords fe ev).2.1
+          phase := (faultEngineEventCoords fe ev).2.2 }
         0 := by
   let d : DivergenceReport :=
     { quantumIndex := step.base.quantumIndex
       subsystem := "fault_engine"
       field := "fault_engine_events"
       expected := "guard accepted"
-      actual := reprStr why }
+      actual := reprStr why
+      commandSequence := (faultEngineEventCoords fe ev).1
+      icount := (faultEngineEventCoords fe ev).2.1
+      phase := (faultEngineEventCoords fe ev).2.2 }
   exact diffClosedWorld_of_first_step_error .faultBoundary st step rest expFinal mode d
     (stepClosedWorld_faultBoundary_rejects_fault_engine_refusal
       st step fe ev evRest why hnoSig hfe hevs href)
@@ -1203,7 +1528,9 @@ theorem closedWorld_preserves_submachine_invariants
     | ok pair =>
       rcases pair with ⟨world', s0⟩
       simp only [heval] at hok
-      cases hck : checkOptionalCheckpoint step.base.quantumIndex s0 step.base.expectedCheckpoint with
+      cases hck : checkOptionalCheckpoint step.base.quantumIndex
+          (enrichClosedWorldSnapshot { st with world := world', stateRootConfig := step.base.stateRootOverride.getD st.stateRootConfig } s0)
+          step.base.expectedCheckpoint with
       | error div => simp [hck] at hok
       | ok u =>
         cases u
@@ -1223,50 +1550,51 @@ theorem closedWorld_preserves_submachine_invariants
     simp only [bind, Except.bind] at hok
     cases hsig : stepSignalProgram st step with
     | error _ => simp [hsig] at hok
-    | ok sig' =>
+    | ok sigPair =>
+      rcases sigPair with ⟨sig', outs'⟩
       simp only [hsig] at hok
       cases hfe : stepNodeSubmachine FaultEngine.machine step.base.quantumIndex
           "fault_engine" "fault_engine_events" step.base.nodeId st.faultEngines
-          step.faultEngineEvents with
+          step.faultEngineEvents faultEngineEventCoords with
       | error _ => simp [hfe] at hok
       | ok fe' =>
         simp only [hfe] at hok
         cases hrr : stepNodeSubmachine RrMachine.machine step.base.quantumIndex
-            "rr_machine" "rr_events" step.base.nodeId st.rrMachines step.rrEvents with
+            "rr_machine" "rr_events" step.base.nodeId st.rrMachines step.rrEvents rrEventCoords with
         | error _ => simp [hrr] at hok
         | ok rr' =>
           simp only [hrr] at hok
           cases hclk : stepNodeSubmachine ClockModel.machine step.base.quantumIndex
-              "clock_model" "clock_events" step.base.nodeId st.clocks step.clockEvents with
+              "clock_model" "clock_events" step.base.nodeId st.clocks step.clockEvents clockEventCoords with
           | error _ => simp [hclk] at hok
           | ok clk' =>
             simp only [hclk] at hok
             cases hmem : stepNodeSubmachine MemoryFaultBus.machine step.base.quantumIndex
                 "memory_fault_bus" "memory_events" step.base.nodeId st.memoryBuses
-                step.memoryEvents with
+                step.memoryEvents (memoryEventCoords step.base.reachedIcount) with
             | error _ => simp [hmem] at hok
             | ok mem' =>
               simp only [hmem] at hok
               cases hreg : stepNodeSubmachine RegisterFile.machine step.base.quantumIndex
                   "register_file" "register_events" step.base.nodeId st.registerFiles
-                  step.registerEvents with
+                  step.registerEvents (registerEventCoords step.base.reachedIcount) with
               | error _ => simp [hreg] at hok
               | ok reg' =>
                 simp only [hreg] at hok
                 cases hirq : stepNodeSubmachine InterruptModel.machine step.base.quantumIndex
                     "interrupt_model" "interrupt_events" step.base.nodeId st.interruptModels
-                    step.interruptEvents with
+                    step.interruptEvents (interruptEventCoords step.base.reachedIcount) with
                 | error _ => simp [hirq] at hok
                 | ok irq' =>
                   simp only [hirq] at hok
                   cases hins : stepNodeSubmachine InstructionBoundary.machine
                       step.base.quantumIndex "instruction_boundary" "instruction_events"
-                      step.base.nodeId st.instructionBoundaries step.instructionEvents with
+                      step.base.nodeId st.instructionBoundaries step.instructionEvents instructionEventCoords with
                   | error _ => simp [hins] at hok
                   | ok ins' =>
                     simp only [hins] at hok
                     cases hacc : stepAcceleratorEvents step.base.quantumIndex
-                        st.accelerators step.acceleratorEvents with
+                        st.accelerators step.acceleratorEvents step.base.reachedIcount with
                     | error _ => simp [hacc] at hok
                     | ok acc' =>
                       simp only [hacc] at hok
@@ -1281,12 +1609,30 @@ theorem closedWorld_preserves_submachine_invariants
                         | ok pair =>
                           rcases pair with ⟨world', s0⟩
                           simp only [heval] at hok
-                          cases hck : checkOptionalCheckpoint step.base.quantumIndex s0
+                          let nextSt : ClosedWorldState :=
+                            { st with
+                              world := world'
+                              stateRootConfig := step.base.stateRootOverride.getD st.stateRootConfig
+                              signalState := sig'
+                              lastSignalOutputs := outs'
+                              accelerators := acc'
+                              faultEngines := fe'
+                              rrMachines := rr'
+                              clocks := clk'
+                              memoryBuses := mem'
+                              registerFiles := reg'
+                              interruptModels := irq'
+                              instructionBoundaries := ins' }
+                          cases hck : checkOptionalCheckpoint step.base.quantumIndex
+                              (enrichClosedWorldSnapshot nextSt s0)
                               step.base.expectedCheckpoint with
-                          | error _ => simp [hck] at hok
+                          | error _ =>
+                            rw [hck] at hok
+                            cases hok
                           | ok u2 =>
                             cases u2
-                            simp only [hck, pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hok
+                            rw [hck] at hok
+                            simp only [pure, Except.pure, Except.ok.injEq, Prod.mk.injEq] at hok
                             rcases hok with ⟨rfl, rfl⟩
                             exact
                               { faultEngines :=

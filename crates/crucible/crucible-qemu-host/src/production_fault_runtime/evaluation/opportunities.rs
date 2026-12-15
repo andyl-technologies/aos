@@ -60,6 +60,7 @@ impl ProductionFaultRuntime {
             self.resource_limits,
             maximum_event_records,
         );
+        sink.set_formal_sink(self.formal_sink.cloned_sink());
         let runtime = self
             .runtime
             .as_mut()

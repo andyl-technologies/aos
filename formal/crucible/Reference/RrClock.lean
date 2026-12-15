@@ -645,6 +645,8 @@ private structure LiveRrClockState where
   clockRules : Crucible.Vm.ClockModel.Rules
   rrNodes : List (String × Crucible.Vm.RrMachine.State)
   clockSources : List (String × Crucible.Vm.ClockModel.State)
+  liveClockObserved : List (String × Nat)
+  explicitClockTransforms : List String
   defaultRr : Crucible.Vm.RrMachine.State
   defaultClock : Crucible.Vm.ClockModel.State
 
@@ -655,6 +657,8 @@ private def LiveRrClockState.init (cfg : Json) : Except String LiveRrClockState 
     clockRules := parseClockRules cfg
     rrNodes := []
     clockSources := []
+    liveClockObserved := []
+    explicitClockTransforms := []
     defaultRr := initRrState cfg
     defaultClock
   }
@@ -693,6 +697,38 @@ private def parseLiveClockSourceState (s : String) :
   | "fallback" => .ok (.fallback "fallback")
   | other => .error s!"unknown clock source_state '{other}'"
 
+private def parseLivePreemptionKind (ev : Json) (defaultFrom defaultTo : Nat) :
+    Except String Crucible.Vm.RrMachine.PreemptionKind := do
+  match ev.getObjVal? "preemption_kind" with
+  | .error _ | .ok .null => return .vcpuSwitch defaultFrom defaultTo
+  | .ok (.str "none") => return .none
+  | .ok (.str "vcpu_switch") =>
+    let fromVcpu := fieldOr Nat ev "from_vcpu" defaultFrom
+    let toVcpu := fieldOr Nat ev "to_vcpu" defaultTo
+    return .vcpuSwitch fromVcpu toVcpu
+  | .ok (.str "interrupt_at") =>
+    let targetVcpu := fieldOr Nat ev "target_vcpu" defaultTo
+    let irq := fieldOr Nat ev "irq" 32
+    return .interruptAt targetVcpu irq
+  | .ok obj@(.obj _) => parsePreemptionKind (Json.mkObj [("kind", obj)])
+  | .ok _ => throw "preemption_kind must be string, object, or null"
+
+private def syncRrCounters (cur : Crucible.Vm.RrMachine.State) (rawRetired idleBias : Nat) :
+    Except String Crucible.Vm.RrMachine.State := do
+  let afterRetire ←
+    if rawRetired > cur.rawRetired then
+      match Crucible.Vm.RrMachine.machine.attempt cur (.retire (rawRetired - cur.rawRetired)) with
+      | (none, next) => .ok next
+      | (some r, _) => .error (rrRefusalName r)
+    else
+      .ok cur
+  if idleBias > afterRetire.idleBias then
+    match Crucible.Vm.RrMachine.machine.attempt afterRetire (.advanceIdle (idleBias - afterRetire.idleBias)) with
+    | (none, next) => .ok next
+    | (some r, _) => .error (rrRefusalName r)
+  else
+    .ok afterRetire
+
 private def stepLiveRrTransition (s : LiveRrClockState) (ev : Json) :
     Except String (Bool × Option String × LiveRrClockState) := do
   let node ← field String ev "node"
@@ -705,6 +741,8 @@ private def stepLiveRrTransition (s : LiveRrClockState) (ev : Json) :
   let seq? := fieldOpt Nat ev "sequence"
   if switchQuantum == 0 then
     return (false, some "invalid_switch_quantum", s)
+  if cursorPosition > switchQuantum then
+    return (false, some "invalid_cursor_position", s)
   let cur0 := getRrNode s node
   if rawRetired < cur0.rawRetired then
     return (false, some "raw_retired_regression", s)
@@ -712,74 +750,148 @@ private def stepLiveRrTransition (s : LiveRrClockState) (ev : Json) :
     return (false, some "idle_bias_regression", s)
   let cur := ensureVcpuCapacity cur0 currentVcpu switchQuantum
   let commit := fun (next : Crucible.Vm.RrMachine.State) =>
-    let aligned :=
-      { next with
-        rrCurrentVcpu := currentVcpu
-        rrCursorPosition := cursorPosition
-        rawRetired := rawRetired
-        idleBias := idleBias }
     (true, (none : Option String),
       { s with
-        rrNodes := setAssoc node aligned s.rrNodes
-        defaultRr := aligned })
+        rrNodes := setAssoc node next s.rrNodes
+        defaultRr := next })
+  let stepWithSync := fun (evModel : Crucible.Vm.RrMachine.Event) =>
+    match syncRrCounters cur rawRetired idleBias with
+    | .error reason => (false, some reason, s)
+    | .ok pre =>
+      match Crucible.Vm.RrMachine.machine.attempt pre evModel with
+      | (none, next) => commit next
+      | (some r, _) => (false, some (rrRefusalName r), s)
   match op with
   | "retire" =>
     let delta := rawRetired - cur.rawRetired
-    match Crucible.Vm.RrMachine.machine.attempt cur (.retire delta) with
+    let pre ←
+      if idleBias > cur.idleBias then
+        match Crucible.Vm.RrMachine.machine.attempt cur (.advanceIdle (idleBias - cur.idleBias)) with
+        | (none, next) => pure next
+        | (some r, _) => return (false, some (rrRefusalName r), s)
+      else
+        pure cur
+    match Crucible.Vm.RrMachine.machine.attempt pre (.retire delta) with
     | (none, next) => return commit next
     | (some r, _) => return (false, some (rrRefusalName r), s)
   | "rr_switch" | "switch_vcpu" =>
-    let pre :=
-      if rawRetired > cur.rawRetired then
-        { cur with rawRetired := rawRetired }
-      else
-        cur
-    match Crucible.Vm.RrMachine.machine.attempt pre (.rrSwitch currentVcpu) with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    let targetVcpu := fieldOr Nat ev "to_vcpu" currentVcpu
+    let curCap := ensureVcpuCapacity cur targetVcpu switchQuantum
+    match syncRrCounters curCap rawRetired idleBias with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match Crucible.Vm.RrMachine.machine.attempt pre (.rrSwitch targetVcpu) with
+      | (none, next) => return commit next
+      | (some r, _) => return (false, some (rrRefusalName r), s)
   | "advance_idle" =>
     let delta := idleBias - cur.idleBias
-    match Crucible.Vm.RrMachine.machine.attempt cur (.advanceIdle delta) with
+    let pre ←
+      if rawRetired > cur.rawRetired then
+        match Crucible.Vm.RrMachine.machine.attempt cur (.retire (rawRetired - cur.rawRetired)) with
+        | (none, next) => pure next
+        | (some r, _) => return (false, some (rrRefusalName r), s)
+      else
+        pure cur
+    match Crucible.Vm.RrMachine.machine.attempt pre (.advanceIdle delta) with
     | (none, next) => return commit next
     | (some r, _) => return (false, some (rrRefusalName r), s)
   | "publish_preemption" =>
-    if let some seq := seq? then
-      if seq != cur.mailbox.publishedSeq + 1 then
-        return (false, some "preemption_sequence_mismatch", s)
-    let tick := Crucible.Vm.RrMachine.logicalTick cur
-    let evModel :=
-      Crucible.Vm.RrMachine.Event.publishPreemption
-        (.vcpuSwitch cur.rrCurrentVcpu currentVcpu) tick tick tick
-    match Crucible.Vm.RrMachine.machine.attempt cur evModel with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    match syncRrCounters cur rawRetired idleBias with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      if let some seq := seq? then
+        if seq != pre.mailbox.publishedSeq + 1 then
+          return (false, some "preemption_sequence_mismatch", s)
+      let pKind ←
+        match parseLivePreemptionKind ev pre.rrCurrentVcpu currentVcpu with
+        | .ok k => pure k
+        | .error _ => return (false, some "invalid_preemption_kind", s)
+      let defaultTick := Crucible.Vm.RrMachine.logicalTick pre
+      let atTick := fieldOr Nat ev "at_tick" defaultTick
+      let deadline :=
+        match fieldOpt Nat ev "deadline_tick" with
+        | some d => d
+        | none => fieldOr Nat ev "deadline" defaultTick
+      let ceiling :=
+        match fieldOpt Nat ev "ceiling_tick" with
+        | some c => c
+        | none => fieldOr Nat ev "ceiling" defaultTick
+      match Crucible.Vm.RrMachine.machine.attempt pre
+          (.publishPreemption pKind atTick deadline ceiling) with
+      | (none, next) => return commit next
+      | (some r, _) => return (false, some (rrRefusalName r), s)
   | "consume_preemption" | "ack_preemption" =>
     let seq := seq?.getD cur.mailbox.publishedSeq
-    match Crucible.Vm.RrMachine.machine.attempt cur (.consumePreemption seq) with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    return stepWithSync (.consumePreemption seq)
   | "send_ipi" =>
-    match Crucible.Vm.RrMachine.machine.attempt cur (.sendIpi cur.rrCurrentVcpu currentVcpu 0) with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    let fromVcpu := fieldOr Nat ev "from_vcpu" cur.rrCurrentVcpu
+    let toVcpu := fieldOr Nat ev "to_vcpu" currentVcpu
+    let fixedLatency :=
+      fieldOr Nat ev "fixed_latency" (fieldOr Nat ev "fixed_latency_icount" 0)
+    let curCap := ensureVcpuCapacity (ensureVcpuCapacity cur fromVcpu switchQuantum) toVcpu switchQuantum
+    match syncRrCounters curCap rawRetired idleBias with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match Crucible.Vm.RrMachine.machine.attempt pre (.sendIpi fromVcpu toVcpu fixedLatency) with
+      | (none, next) => return commit next
+      | (some r, _) => return (false, some (rrRefusalName r), s)
   | "deliver_due_ipis" | "deliver_ipi" =>
-    let pre :=
-      if rawRetired > cur.rawRetired then
-        { cur with rawRetired := rawRetired }
-      else
-        cur
-    match Crucible.Vm.RrMachine.machine.attempt pre .deliverDueIpis with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    return stepWithSync .deliverDueIpis
+  | "configure_cpu_service" =>
+    let capacityNum ← field Nat ev "capacity_num"
+    let capacityDen ← field Nat ev "capacity_den"
+    let quantumInstructions := fieldOr Nat ev "quantum_instructions" switchQuantum
+    let discStr := fieldOr String ev "discipline" "work_conserving"
+    let discipline ←
+      match parseRrDiscipline discStr with
+      | .ok d => pure d
+      | .error _ => return (false, some "invalid_service_config", s)
+    return stepWithSync (.configureCpuService
+      { capacityNum, capacityDen, quantumInstructions, discipline })
+  | "set_vcpu_state" =>
+    let vcpu := fieldOr Nat ev "vcpu" currentVcpu
+    let stStr ← field String ev "state"
+    let vcpuState ←
+      match parseRrVcpuState stStr with
+      | .ok st => pure st
+      | .error _ => return (false, some "invalid_vcpu_state", s)
+    return stepWithSync (.setVcpuState vcpu vcpuState)
   | "trigger_hang" =>
-    match Crucible.Vm.RrMachine.machine.attempt cur (.triggerHang .node .disabled) with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    let scope ←
+      match parseHangScope ev with
+      | .ok sc => pure sc
+      | .error _ => return (false, some "invalid_hang_scope", s)
+    let watchdog ←
+      match parseWatchdogPolicy ev with
+      | .ok wd => pure wd
+      | .error _ => return (false, some "invalid_watchdog_policy", s)
+    return stepWithSync (.triggerHang scope watchdog)
   | "recover_hang" =>
-    match Crucible.Vm.RrMachine.machine.attempt cur .recoverHang with
-    | (none, next) => return commit next
-    | (some r, _) => return (false, some (rrRefusalName r), s)
+    return stepWithSync .recoverHang
+  | "apply_lifecycle" =>
+    let trStr ← field String ev "transition"
+    let tr ←
+      match parseRrLifecycle trStr with
+      | .ok t => pure t
+      | .error _ => return (false, some "invalid_lifecycle_transition", s)
+    let volStr := fieldOr String ev "volatile_policy" "preserve"
+    let devStr := fieldOr String ev "device_policy" "preserve"
+    let volPol ←
+      match parseRrStatePolicy volStr with
+      | .ok p => pure p
+      | .error _ => return (false, some "invalid_state_policy", s)
+    let devPol ←
+      match parseRrStatePolicy devStr with
+      | .ok p => pure p
+      | .error _ => return (false, some "invalid_state_policy", s)
+    return stepWithSync (.applyLifecycle tr volPol devPol)
   | other => return (false, some s!"unknown_rr_op:{other}", s)
+
+private def clockStepAttempt (st : Crucible.Vm.ClockModel.State)
+    (ev : Crucible.Vm.ClockModel.Event) : Except String Crucible.Vm.ClockModel.State :=
+  match Crucible.Vm.ClockModel.machine.attempt st ev with
+  | (none, next) => .ok next
+  | (some r, _) => .error (clockRefusalName r)
 
 private def stepLiveClockTransition (s : LiveRrClockState) (ev : Json) :
     Except String (Bool × Option String × LiveRrClockState) := do
@@ -800,75 +912,141 @@ private def stepLiveClockTransition (s : LiveRrClockState) (ev : Json) :
     | .error _ => return (false, some "invalid_source_state", s)
   let key := s!"{node}/{source}"
   let cur0 := getClockSource s key
+  let prevObserved := (s.liveClockObserved.lookup key).getD cur0.lastObservedNanos
   if baseTicks < cur0.baseLogicalTicks then
     return (false, some "base_ticks_regression", s)
-  let cur : Crucible.Vm.ClockModel.State :=
-    { cur0 with
-      monotonicity := mono
-      sourceState := srcState }
-  let checkObservedMonotonicity : Except String Unit :=
-    match Crucible.Vm.ClockModel.effectiveMonotonicity cur.rules mono with
+  let advanceBaseIfNeeded (st : Crucible.Vm.ClockModel.State) :
+      Except String Crucible.Vm.ClockModel.State :=
+    if baseTicks > st.baseLogicalTicks then
+      clockStepAttempt st (.advanceBase (baseTicks - st.baseLogicalTicks))
+    else
+      .ok st
+  let syncSourceIfNeeded (st : Crucible.Vm.ClockModel.State) :
+      Except String Crucible.Vm.ClockModel.State :=
+    if srcState != st.sourceState then
+      clockStepAttempt st (.transitionSource srcState st.syncPolicy)
+    else
+      .ok st
+  let syncMonoIfNeeded (st : Crucible.Vm.ClockModel.State) :
+      Except String Crucible.Vm.ClockModel.State :=
+    if mono != st.monotonicity then
+      clockStepAttempt st (.setTransform st.mutation mono st.overduePolicy)
+    else
+      .ok st
+  let checkObserved (st : Crucible.Vm.ClockModel.State) : Except String Unit := do
+    if st.sourceState == .failed .stop && st.sampleCount > 0 && observedNanos != prevObserved then
+      throw "failed_stop_clock_changed"
+    match Crucible.Vm.ClockModel.effectiveMonotonicity st.rules mono with
     | .allowBackward => .ok ()
     | .clampMonotonic =>
-      if observedNanos < cur.lastObservedNanos then
+      if observedNanos < prevObserved then
         .error "clock_monotonicity_regression"
       else
         .ok ()
     | .faultOnBackward =>
-      match Crucible.Vm.ClockModel.applyMonotonicity cur.lastObservedNanos observedNanos .faultOnBackward with
+      match Crucible.Vm.ClockModel.applyMonotonicity prevObserved observedNanos .faultOnBackward with
       | .ok _ => .ok ()
       | .error _ => .error "source_faulted_on_backward"
-  let commit := fun (next : Crucible.Vm.ClockModel.State) =>
-    let aligned :=
-      { next with
-        baseLogicalTicks := baseTicks
-        lastObservedNanos := observedNanos
-        monotonicity := mono
-        sourceState := srcState }
+  let commit (next : Crucible.Vm.ClockModel.State) (markExplicit : Bool := false) :=
+    let nextExplicit :=
+      if markExplicit && !s.explicitClockTransforms.contains key then
+        key :: s.explicitClockTransforms
+      else
+        s.explicitClockTransforms
     (true, (none : Option String),
       { s with
-        clockSources := setAssoc key aligned s.clockSources
-        defaultClock := aligned })
+        clockSources := setAssoc key next s.clockSources
+        liveClockObserved := setAssoc key observedNanos s.liveClockObserved
+        explicitClockTransforms := nextExplicit
+        defaultClock := next })
   match op with
   | "advance_base" =>
-    let delta := baseTicks - cur.baseLogicalTicks
-    match Crucible.Vm.ClockModel.machine.attempt cur (.advanceBase delta) with
-    | (some r, _) => return (false, some (clockRefusalName r), s)
-    | (none, next) =>
-      match checkObservedMonotonicity with
-      | .error reason => return (false, some reason, s)
-      | .ok () => return commit next
-  | "read_clock" | "read" =>
-    let pre :=
-      if baseTicks > cur.baseLogicalTicks then
-        { cur with baseLogicalTicks := baseTicks }
-      else
-        cur
-    match Crucible.Vm.ClockModel.machine.attempt pre .readClock with
-    | (some r, _) => return (false, some (clockRefusalName r), s)
-    | (none, next) =>
-      match checkObservedMonotonicity with
-      | .error reason => return (false, some reason, s)
-      | .ok () => return commit next
-  | "set_transform" | "transform" =>
-    match checkObservedMonotonicity with
+    match syncSourceIfNeeded cur0 >>= syncMonoIfNeeded with
     | .error reason => return (false, some reason, s)
-    | .ok () => return commit cur
-  | "transition_source" | "source_state" =>
-    match Crucible.Vm.ClockModel.machine.attempt cur (.transitionSource srcState cur.syncPolicy) with
-    | (some r, _) => return (false, some (clockRefusalName r), s)
-    | (none, next) =>
-      match checkObservedMonotonicity with
+    | .ok pre =>
+      let delta := baseTicks - pre.baseLogicalTicks
+      match clockStepAttempt pre (.advanceBase delta) with
       | .error reason => return (false, some reason, s)
-      | .ok () => return commit next
+      | .ok next =>
+        match checkObserved next with
+        | .error reason => return (false, some reason, s)
+        | .ok () => return commit next
+  | "set_transform" | "transform" =>
+    let hasMutation := (ev.getObjVal? "mutation").isOk
+    let mutation ←
+      if hasMutation then
+        match parseClockMutation ev with
+        | .ok m => pure m
+        | .error _ => return (false, some "invalid_mutation", s)
+      else
+        pure cur0.mutation
+    let overdue ←
+      match fieldOpt String ev "overdue_policy" with
+      | none => pure cur0.overduePolicy
+      | some oStr =>
+        match parseOverduePolicy oStr with
+        | .ok o => pure o
+        | .error _ => return (false, some "invalid_overdue_policy", s)
+    match syncSourceIfNeeded cur0 >>= advanceBaseIfNeeded with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match clockStepAttempt pre (.setTransform mutation mono overdue) with
+      | .error reason => return (false, some reason, s)
+      | .ok next =>
+        match checkObserved next with
+        | .error reason => return (false, some reason, s)
+        | .ok () => return commit next hasMutation
+  | "transition_source" | "source_state" =>
+    let tr ←
+      if (ev.getObjVal? "transition").isOk then
+        match parseSourceTransition ev with
+        | .ok t => pure t
+        | .error _ => return (false, some "invalid_source_state", s)
+      else
+        pure srcState
+    let sync ←
+      match parseSyncPolicy ev with
+      | .ok sp => pure sp
+      | .error _ => return (false, some "invalid_sync_policy", s)
+    match advanceBaseIfNeeded cur0 with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match clockStepAttempt pre (.transitionSource tr sync) >>= syncMonoIfNeeded with
+      | .error reason => return (false, some reason, s)
+      | .ok next =>
+        match checkObserved next with
+        | .error reason => return (false, some reason, s)
+        | .ok () => return commit next
+  | "read_clock" | "read" =>
+    match syncSourceIfNeeded cur0 >>= syncMonoIfNeeded >>= advanceBaseIfNeeded with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match clockStepAttempt pre .readClock with
+      | .error reason => return (false, some reason, s)
+      | .ok next =>
+        if next.faultedOnBackward then
+          return (false, some "source_faulted_on_backward", s)
+        if s.explicitClockTransforms.contains key && observedNanos != next.lastObservedNanos then
+          return (false, some "observed_nanos_transform_mismatch", s)
+        match checkObserved next with
+        | .error reason => return (false, some reason, s)
+        | .ok () => return commit next
   | "arm_timer" | "timer_rearm" =>
-    match Crucible.Vm.ClockModel.machine.attempt cur (.armTimer observedNanos 0) with
-    | (some r, _) => return (false, some (clockRefusalName r), s)
-    | (none, next) => return commit next
+    let deadline := fieldOr Nat ev "deadline_nanos" observedNanos
+    let period := fieldOr Nat ev "period_nanos" 0
+    match syncSourceIfNeeded cur0 >>= syncMonoIfNeeded >>= advanceBaseIfNeeded with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match clockStepAttempt pre (.armTimer deadline period) with
+      | .error reason => return (false, some reason, s)
+      | .ok next => return commit next
   | "check_overdue_timer" =>
-    match Crucible.Vm.ClockModel.machine.attempt cur .checkOverdueTimer with
-    | (some r, _) => return (false, some (clockRefusalName r), s)
-    | (none, next) => return commit next
+    match syncSourceIfNeeded cur0 >>= syncMonoIfNeeded >>= advanceBaseIfNeeded with
+    | .error reason => return (false, some reason, s)
+    | .ok pre =>
+      match clockStepAttempt pre .checkOverdueTimer with
+      | .error reason => return (false, some reason, s)
+      | .ok next => return commit next
   | other => return (false, some s!"unknown_clock_op:{other}", s)
 
 private def stepLiveTraceEvent (s : LiveRrClockState) (ev : Json) :
@@ -877,7 +1055,12 @@ private def stepLiveTraceEvent (s : LiveRrClockState) (ev : Json) :
   match kind with
   | "rr_machine_transition" => stepLiveRrTransition s ev
   | "clock_model_transition" => stepLiveClockTransition s ev
-  | other => .error s!"unknown live rr-clock event kind '{other}'"
+  | other =>
+    if Reference.Protocol.faultSignalSiblingKinds.contains other ||
+        Reference.Protocol.shmemRrSiblingKinds.contains other then
+      return (true, none, s)
+    else
+      .error s!"unknown live rr-clock event kind '{other}'"
 
 private def isRrOp : String → Bool
   | "retire" | "rr_switch" | "advance_idle" | "publish_preemption" | "consume_preemption"

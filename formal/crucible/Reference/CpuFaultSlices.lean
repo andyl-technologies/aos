@@ -1430,7 +1430,12 @@ private def stepLiveTraceEvent (s : LiveCpuSlicesState) (ev : Json) :
   let kind ← field String ev "kind"
   match kind with
   | "cpu_fault_slice_transition" => stepLiveCpuSliceTransition s ev
-  | other => .error s!"unknown live cpu-fault-slices event kind '{other}'"
+  | other =>
+    if Reference.Protocol.faultSignalSiblingKinds.contains other ||
+        Reference.Protocol.shmemRrSiblingKinds.contains other then
+      return (true, none, s)
+    else
+      .error s!"unknown live cpu-fault-slices event kind '{other}'"
 
 private def stepAbstractEvent (s : LiveCpuSlicesState) (evJson : Json) :
     Except String (Bool × Option String × LiveCpuSlicesState) := do

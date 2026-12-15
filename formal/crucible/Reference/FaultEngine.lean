@@ -31,12 +31,7 @@ Provides:
 open Lean
 open Crucible.Crypto.Blake3 (byteAt bytesToHex bytesOfHex?)
 open Crucible.Protocol.FaultCommandAbi
-  (HARD_FAULT_PAYLOAD_BYTES
-   FaultAbiError FaultCapabilityScope FaultCommandKind
-   FaultHardwareErrorClassV1 FaultHardwareErrorMechanismV1 FaultHardwareErrorRecordKindV1
-   FaultInterruptDeliveryDropV1 FaultInterruptFamilyV1 FaultInterruptPolarityV1
-   FaultInterruptTriggerV1 FaultRegisterGroupV1 FaultTargetManifestKind
-   u16LE u32LE u64LE zeroBytes readU16LE readU32LE readU64LE readFixed allZeroRange)
+  (FaultCommandKind FaultTargetManifestKind u32LE zeroBytes)
 open Crucible.Protocol.NodeFaultCodec
 
 namespace Reference.FaultEngine
@@ -191,459 +186,6 @@ def cryptoSha256Command : Reference.Command :=
   ("crypto-sha256", runCryptoSha256)
 
 /-! ## Section 2: `node-fault-codec` vector command -/
-
-private def takeUtf8 (bs : ByteArray) (offset len : Nat) : Except FaultAbiError String := do
-  if offset + len > bs.size then
-    throw .headerLength
-  let slice := readFixed bs offset len
-  match String.fromUTF8? slice with
-  | some s => return s
-  | none => throw .capabilityInvariant
-
-private def decodeBoolByte (bs : ByteArray) (offset : Nat) : Except FaultAbiError Bool :=
-  match byteAt bs offset with
-  | 0 => .ok false
-  | 1 => .ok true
-  | _ => .error .capabilityInvariant
-
-private def stringBytesLt (a b : String) : Bool :=
-  byteArrayLt a.toUTF8 b.toUTF8
-
-/-! ### Target-manifest query (`CRUCFTQ1`) and 5 variable-length manifest decoders -/
-
-private def FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1 : ByteArray := magicBytes "CRUCFTQ1"
-private def FAULT_TARGET_MANIFEST_QUERY_V1_BYTES : Nat := 16
-
-private def encodeTargetManifestQuery (kind : FaultTargetManifestKind) : ByteArray :=
-  concatBytes [FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1, u16LE 1, u16LE kind.toU16, zeroBytes 4]
-
-private def decodeTargetManifestQuery (bytes : ByteArray) :
-    Except FaultAbiError FaultTargetManifestKind := do
-  if bytes.size != FAULT_TARGET_MANIFEST_QUERY_V1_BYTES ||
-      readFixed bytes 0 8 != FAULT_TARGET_MANIFEST_QUERY_MAGIC_V1 then
-    throw .headerLength
-  if readU16LE bytes 8 != 1 then
-    throw .version
-  if !allZeroRange bytes 12 4 then
-    throw .reservedNonzero
-  FaultTargetManifestKind.fromU16 (readU16LE bytes 10)
-
-private def decodeRegisterManifest (bytes : ByteArray) :
-    Except FaultAbiError FaultRegisterCapabilityManifestV1 := do
-  if bytes.size < FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES ||
-      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
-      readFixed bytes 0 8 != FAULT_REGISTER_MANIFEST_MAGIC_V1 then
-    throw .headerLength
-  if readU16LE bytes 8 != FAULT_REGISTER_MANIFEST_VERSION_V1 || readU16LE bytes 14 != 0 then
-    throw .version
-  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
-  let modelLen := (readU16LE bytes 12).toNat
-  let rowCount := (readU32LE bytes 16).toNat
-  let bodyLen := (readU32LE bytes 20).toNat
-  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS then
-    throw .capabilityInvariant
-  if bytes.size != FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES + bodyLen ||
-      modelLen > bodyLen || modelLen > HARD_FAULT_TARGET_NAME_BYTES then
-    throw .headerLength
-  let body := readFixed bytes FAULT_REGISTER_MANIFEST_HEADER_V1_BYTES bodyLen
-  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
-    throw .payloadDigest
-  let cpuModel ← takeUtf8 body 0 modelLen
-  let mut offset := modelLen
-  let mut rowsRev : List FaultRegisterCapabilityRowV1 := []
-  for _ in [:rowCount] do
-    if body.size < offset + FAULT_REGISTER_ROW_HEADER_V1_BYTES then
-      throw .headerLength
-    let hdr := readFixed body offset FAULT_REGISTER_ROW_HEADER_V1_BYTES
-    let numericId := readU32LE hdr 0
-    let group ← FaultRegisterGroupV1.fromU16 (readU16LE hdr 4)
-    if readU16LE hdr 6 != 0 then
-      throw .reservedNonzero
-    let widthBits := readU32LE hdr 8
-    let modelPhaseMask := readU64LE hdr 12
-    let sideEffects := readU32LE hdr 20
-    let capabilities := readU32LE hdr 24
-    let nameLen := (readU16LE hdr 28).toNat
-    let wLen := (readU16LE hdr 30).toNat
-    let rLen := (readU16LE hdr 32).toNat
-    let iLen := (readU16LE hdr 34).toNat
-    let roLen := (readU16LE hdr 36).toNat
-    let rowLen := (readU32LE hdr 38).toNat
-    let calcLen := FAULT_REGISTER_ROW_HEADER_V1_BYTES + nameLen + wLen + rLen + iLen + roLen
-    if rowLen != calcLen || body.size < offset + rowLen then
-      throw .headerLength
-    let c0 := offset + FAULT_REGISTER_ROW_HEADER_V1_BYTES
-    let name ← takeUtf8 body c0 nameLen
-    let c1 := c0 + nameLen
-    let writableMask := readFixed body c1 wLen
-    let c2 := c1 + wLen
-    let reservedMask := readFixed body c2 rLen
-    let c3 := c2 + rLen
-    let ignoredMask := readFixed body c3 iLen
-    let c4 := c3 + iLen
-    let readOnlyMask := readFixed body c4 roLen
-    let row : FaultRegisterCapabilityRowV1 :=
-      { numericId, name, widthBits, group, modelPhaseMask, sideEffects, capabilities,
-        writableMask, reservedMask, ignoredMask, readOnlyMask }
-    row.validate
-    rowsRev := row :: rowsRev
-    offset := offset + rowLen
-  if offset != body.size then
-    throw .headerLength
-  let manifest : FaultRegisterCapabilityManifestV1 :=
-    { architecture, cpuModel, rows := rowsRev.reverse }
-  let reencoded ← manifest.encode
-  if reencoded != bytes then
-    throw .capabilityInvariant
-  return manifest
-
-private def encodeInterruptRow (arch : FaultCapabilityScope)
-    (r : FaultInterruptCapabilityRowV1) : Except FaultAbiError ByteArray := do
-  r.validate arch
-  let targets := r.targetVcpus.foldl (fun acc v => acc ++ u32LE v) ByteArray.empty
-  return r.encodeHeader ++ r.id.toUTF8 ++ r.controller.toUTF8 ++
-    r.source.toUTF8 ++ r.controllerVersion.toUTF8 ++ targets
-
-private def encodeInterruptManifest (m : FaultInterruptCapabilityManifestV1) :
-    Except FaultAbiError ByteArray := do
-  if (m.architecture != .x86_64 && m.architecture != .aarch64) ||
-      m.rows.isEmpty || m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
-      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
-    throw .capabilityInvariant
-  let mut body := ByteArray.empty
-  for row in m.rows do
-    let enc ← encodeInterruptRow m.architecture row
-    body := body ++ enc
-  if FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
-    throw .payloadLimit
-  return m.encodeHeader body ++ body
-
-private def decodeInterruptManifest (bytes : ByteArray) :
-    Except FaultAbiError FaultInterruptCapabilityManifestV1 := do
-  if bytes.size < FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES ||
-      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
-      readFixed bytes 0 8 != FAULT_INTERRUPT_MANIFEST_MAGIC_V1 then
-    throw .headerLength
-  if readU16LE bytes 8 != FAULT_INTERRUPT_MANIFEST_VERSION_V1 || readU32LE bytes 12 != 0 then
-    throw .version
-  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
-  let rowCount := (readU32LE bytes 16).toNat
-  let bodyLen := (readU32LE bytes 20).toNat
-  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS then
-    throw .capabilityInvariant
-  if bytes.size != FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES + bodyLen then
-    throw .headerLength
-  let body := readFixed bytes FAULT_INTERRUPT_MANIFEST_HEADER_V1_BYTES bodyLen
-  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
-    throw .payloadDigest
-  let mut offset := 0
-  let mut rowsRev : List FaultInterruptCapabilityRowV1 := []
-  for _ in [:rowCount] do
-    if body.size < offset + FAULT_INTERRUPT_ROW_HEADER_V1_BYTES then
-      throw .headerLength
-    let hdr := readFixed body offset FAULT_INTERRUPT_ROW_HEADER_V1_BYTES
-    let family ← FaultInterruptFamilyV1.fromU16 (readU16LE hdr 0)
-    let trigger ← FaultInterruptTriggerV1.fromU16 (readU16LE hdr 2)
-    let polarity ← FaultInterruptPolarityV1.fromU16 (readU16LE hdr 4)
-    let deliveryDrop ← FaultInterruptDeliveryDropV1.fromU16 (readU16LE hdr 6)
-    let vectorStart := readU32LE hdr 8
-    let vectorEnd := readU32LE hdr 12
-    let replacementVectorStart := readU32LE hdr 16
-    let replacementVectorEnd := readU32LE hdr 20
-    let priority := readU16LE hdr 24
-    let vmstate ← decodeBoolByte hdr 26
-    if byteAt hdr 27 != 0 || readU16LE hdr 46 != 0 then
-      throw .reservedNonzero
-    let modelPhaseMask := readU64LE hdr 28
-    let targetCount := (readU16LE hdr 36).toNat
-    let idLen := (readU16LE hdr 38).toNat
-    let ctrlLen := (readU16LE hdr 40).toNat
-    let srcLen := (readU16LE hdr 42).toNat
-    let verLen := (readU16LE hdr 44).toNat
-    let rowLen := (readU32LE hdr 48).toNat
-    let calcLen :=
-      FAULT_INTERRUPT_ROW_HEADER_V1_BYTES + idLen + ctrlLen + srcLen + verLen + targetCount * 4
-    if rowLen != calcLen || body.size < offset + rowLen then
-      throw .headerLength
-    let c0 := offset + FAULT_INTERRUPT_ROW_HEADER_V1_BYTES
-    let id ← takeUtf8 body c0 idLen
-    let c1 := c0 + idLen
-    let controller ← takeUtf8 body c1 ctrlLen
-    let c2 := c1 + ctrlLen
-    let source ← takeUtf8 body c2 srcLen
-    let c3 := c2 + srcLen
-    let controllerVersion ← takeUtf8 body c3 verLen
-    let c4 := c3 + verLen
-    let mut targetsRev : List UInt32 := []
-    for t in [:targetCount] do
-      targetsRev := readU32LE body (c4 + t * 4) :: targetsRev
-    let row : FaultInterruptCapabilityRowV1 :=
-      { id, controller, source, controllerVersion, family, vectorStart, vectorEnd,
-        replacementVectorStart, replacementVectorEnd, trigger, polarity,
-        targetVcpus := targetsRev.reverse, modelPhaseMask, priority, deliveryDrop, vmstate }
-    row.validate architecture
-    rowsRev := row :: rowsRev
-    offset := offset + rowLen
-  if offset != body.size then
-    throw .headerLength
-  let manifest : FaultInterruptCapabilityManifestV1 := { architecture, rows := rowsRev.reverse }
-  let reencoded ← encodeInterruptManifest manifest
-  if reencoded != bytes then
-    throw .capabilityInvariant
-  return manifest
-
-private def encodeHardwareRow (arch : FaultCapabilityScope)
-    (r : FaultHardwareErrorCapabilityRowV1) : Except FaultAbiError ByteArray := do
-  r.validate arch
-  return r.encodeHeader ++ r.id.toUTF8 ++ r.bank.toUTF8 ++ r.channel.toUTF8 ++
-    r.rank.toUTF8 ++ r.firmware.toUTF8 ++ r.state.toUTF8
-
-private def encodeHardwareManifest (m : FaultHardwareErrorCapabilityManifestV1) :
-    Except FaultAbiError ByteArray := do
-  if (m.architecture != .x86_64 && m.architecture != .aarch64) ||
-      m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
-      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
-    throw .capabilityInvariant
-  m.validateCompleteness
-  let mut body := ByteArray.empty
-  for row in m.rows do
-    let enc ← encodeHardwareRow m.architecture row
-    body := body ++ enc
-  if FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
-    throw .payloadLimit
-  return m.encodeHeader body ++ body
-
-private def decodeHardwareManifest (bytes : ByteArray) :
-    Except FaultAbiError FaultHardwareErrorCapabilityManifestV1 := do
-  if bytes.size < FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES ||
-      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
-      readFixed bytes 0 8 != FAULT_HARDWARE_ERROR_MANIFEST_MAGIC_V1 then
-    throw .headerLength
-  if readU16LE bytes 8 != FAULT_HARDWARE_ERROR_MANIFEST_VERSION_V1 || readU32LE bytes 12 != 0 then
-    throw .version
-  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
-  let rowCount := (readU32LE bytes 16).toNat
-  let bodyLen := (readU32LE bytes 20).toNat
-  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS then
-    throw .capabilityInvariant
-  if bytes.size != FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES + bodyLen then
-    throw .headerLength
-  let body := readFixed bytes FAULT_HARDWARE_ERROR_MANIFEST_HEADER_V1_BYTES bodyLen
-  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
-    throw .payloadDigest
-  let mut offset := 0
-  let mut rowsRev : List FaultHardwareErrorCapabilityRowV1 := []
-  for _ in [:rowCount] do
-    if body.size < offset + FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES then
-      throw .headerLength
-    let hdr := readFixed body offset FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES
-    let recordKind ← FaultHardwareErrorRecordKindV1.fromU16 (readU16LE hdr 0)
-    let errorClass ← FaultHardwareErrorClassV1.fromU16 (readU16LE hdr 2)
-    let mechanism ← FaultHardwareErrorMechanismV1.fromU16 (readU16LE hdr 4)
-    let visibilityMask := readU16LE hdr 6
-    let bankNumber := readU32LE hdr 8
-    let bankCount := readU32LE hdr 12
-    let vector := readU32LE hdr 16
-    if readU32LE hdr 20 != 0 || byteAt hdr 69 != 0 || readU16LE hdr 82 != 0 then
-      throw .reservedNonzero
-    let statusRequired := readU64LE hdr 24
-    let statusAllowed := readU64LE hdr 32
-    let syndromeRequired := readU64LE hdr 40
-    let syndromeAllowed := readU64LE hdr 48
-    let modelPhaseMask := readU64LE hdr 56
-    let privilegeMask := readU16LE hdr 64
-    let corrected ← decodeBoolByte hdr 66
-    let maskable ← decodeBoolByte hdr 67
-    let vmstate ← decodeBoolByte hdr 68
-    let l0 := (readU16LE hdr 70).toNat
-    let l1 := (readU16LE hdr 72).toNat
-    let l2 := (readU16LE hdr 74).toNat
-    let l3 := (readU16LE hdr 76).toNat
-    let l4 := (readU16LE hdr 78).toNat
-    let l5 := (readU16LE hdr 80).toNat
-    let rowLen := (readU32LE hdr 84).toNat
-    let calcLen := FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES + l0 + l1 + l2 + l3 + l4 + l5
-    if rowLen != calcLen || body.size < offset + rowLen then
-      throw .headerLength
-    let c0 := offset + FAULT_HARDWARE_ERROR_ROW_HEADER_V1_BYTES
-    let id ← takeUtf8 body c0 l0
-    let c1 := c0 + l0
-    let bank ← takeUtf8 body c1 l1
-    let c2 := c1 + l1
-    let channel ← takeUtf8 body c2 l2
-    let c3 := c2 + l2
-    let rank ← takeUtf8 body c3 l3
-    let c4 := c3 + l3
-    let firmware ← takeUtf8 body c4 l4
-    let c5 := c4 + l4
-    let state ← takeUtf8 body c5 l5
-    let row : FaultHardwareErrorCapabilityRowV1 :=
-      { id, bank, channel, rank, firmware, state, recordKind, errorClass, mechanism,
-        visibilityMask, bankNumber, bankCount, vector, statusRequired, statusAllowed,
-        syndromeRequired, syndromeAllowed, modelPhaseMask, privilegeMask,
-        corrected, maskable, vmstate }
-    row.validate architecture
-    rowsRev := row :: rowsRev
-    offset := offset + rowLen
-  if offset != body.size then
-    throw .headerLength
-  let manifest : FaultHardwareErrorCapabilityManifestV1 := { architecture, rows := rowsRev.reverse }
-  let reencoded ← encodeHardwareManifest manifest
-  if reencoded != bytes then
-    throw .capabilityInvariant
-  return manifest
-
-private def clockArchMatches (arch : FaultCapabilityScope) (sourceKind : UInt16) : Bool :=
-  match arch with
-  | .x86_64 => (1 <= sourceKind && sourceKind <= 6) || sourceKind == 9
-  | .aarch64 => 7 <= sourceKind && sourceKind <= 9
-  | _ => false
-
-private def encodeClockManifest (m : FaultClockCapabilityManifestV2) :
-    Except FaultAbiError ByteArray := do
-  if (m.architecture != .x86_64 && m.architecture != .aarch64) ||
-      m.rows.isEmpty || m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
-      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
-    throw .capabilityInvariant
-  let mut body := ByteArray.empty
-  for row in m.rows do
-    if !clockArchMatches m.architecture row.sourceKind then
-      throw .capabilityInvariant
-    row.validate
-    body := body ++ row.encodeHeader ++ row.id.toUTF8 ++ row.implementation.toUTF8
-  if FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
-    throw .payloadLimit
-  return m.encodeHeader body ++ body
-
-private def decodeClockManifest (bytes : ByteArray) :
-    Except FaultAbiError FaultClockCapabilityManifestV2 := do
-  if bytes.size < FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES ||
-      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
-      readFixed bytes 0 8 != FAULT_CLOCK_MANIFEST_MAGIC_V2 then
-    throw .headerLength
-  if readU16LE bytes 8 != FAULT_CLOCK_MANIFEST_VERSION_V2 || readU32LE bytes 12 != 0 then
-    throw .version
-  let architecture ← FaultCapabilityScope.fromU16 (readU16LE bytes 10)
-  let rowCount := (readU32LE bytes 16).toNat
-  let bodyLen := (readU32LE bytes 20).toNat
-  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS ||
-      bytes.size != FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES + bodyLen then
-    throw .headerLength
-  let body := readFixed bytes FAULT_CLOCK_MANIFEST_HEADER_V2_BYTES bodyLen
-  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
-    throw .payloadDigest
-  let mut offset := 0
-  let mut rowsRev : List FaultClockCapabilityRowV2 := []
-  for _ in [:rowCount] do
-    if body.size < offset + FAULT_CLOCK_ROW_HEADER_V2_BYTES then
-      throw .headerLength
-    let hdr := readFixed body offset FAULT_CLOCK_ROW_HEADER_V2_BYTES
-    if readU16LE hdr 6 != 0 || !allZeroRange hdr 42 6 then
-      throw .reservedNonzero
-    let idLen := (readU16LE hdr 48).toNat
-    let implLen := (readU16LE hdr 50).toNat
-    let rowLen := (readU32LE hdr 52).toNat
-    if rowLen != FAULT_CLOCK_ROW_HEADER_V2_BYTES + idLen + implLen ||
-        body.size < offset + rowLen then
-      throw .headerLength
-    let c0 := offset + FAULT_CLOCK_ROW_HEADER_V2_BYTES
-    let id ← takeUtf8 body c0 idLen
-    let implementation ← takeUtf8 body (c0 + idLen) implLen
-    let vmstate ← decodeBoolByte hdr 40
-    let row : FaultClockCapabilityRowV2 :=
-      { id, implementation,
-        sourceKind := readU16LE hdr 0,
-        baseDomain := readU16LE hdr 2,
-        timerRelationship := readU16LE hdr 4,
-        widthBits := readU32LE hdr 8,
-        flags := readU32LE hdr 12,
-        frequencyNumerator := readU64LE hdr 16,
-        frequencyDenominator := readU64LE hdr 24,
-        modelPhaseMask := readU64LE hdr 32,
-        vmstate,
-        monotonicity := byteAt hdr 41,
-        epochNs := readU64LE hdr 56 }
-    row.validate
-    rowsRev := row :: rowsRev
-    offset := offset + rowLen
-  if offset != body.size then
-    throw .headerLength
-  let manifest : FaultClockCapabilityManifestV2 := { architecture, rows := rowsRev.reverse }
-  let reencoded ← encodeClockManifest manifest
-  if reencoded != bytes then
-    throw .capabilityInvariant
-  return manifest
-
-private def encodeAcceleratorManifest (m : FaultAcceleratorCapabilityManifestV1) :
-    Except FaultAbiError ByteArray := do
-  if m.rows.isEmpty || m.rows.length > HARD_FAULT_TARGET_MANIFEST_ROWS ||
-      !isStrictlyIncreasing (fun a b => stringBytesLt a.id b.id) m.rows then
-    throw .capabilityInvariant
-  let mut body := ByteArray.empty
-  for row in m.rows do
-    row.validate
-    body := body ++ row.encodeHeader ++ row.id.toUTF8 ++ row.implementation.toUTF8
-  if FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES + body.size > HARD_FAULT_PAYLOAD_BYTES.toNat then
-    throw .payloadLimit
-  return m.encodeHeader body ++ body
-
-private def decodeAcceleratorManifest (bytes : ByteArray) :
-    Except FaultAbiError FaultAcceleratorCapabilityManifestV1 := do
-  if bytes.size < FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES ||
-      bytes.size > HARD_FAULT_PAYLOAD_BYTES.toNat ||
-      readFixed bytes 0 8 != FAULT_ACCELERATOR_MANIFEST_MAGIC_V1 ||
-      readU16LE bytes 8 != FAULT_ACCELERATOR_MANIFEST_VERSION_V1 ||
-      readU16LE bytes 10 != 0 || readU32LE bytes 12 != 0 then
-    throw .headerLength
-  let rowCount := (readU32LE bytes 16).toNat
-  let bodyLen := (readU32LE bytes 20).toNat
-  if rowCount == 0 || rowCount > HARD_FAULT_TARGET_MANIFEST_ROWS ||
-      bytes.size != FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES + bodyLen then
-    throw .headerLength
-  let body := readFixed bytes FAULT_ACCELERATOR_MANIFEST_HEADER_V1_BYTES bodyLen
-  if readFixed bytes 24 32 != (Crucible.Crypto.Blake3.hash body).bytes then
-    throw .payloadDigest
-  let mut offset := 0
-  let mut rowsRev : List FaultAcceleratorCapabilityRowV1 := []
-  for _ in [:rowCount] do
-    if body.size < offset + FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES then
-      throw .headerLength
-    let hdr := readFixed body offset FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES
-    if readU32LE hdr 20 != 0 || !allZeroRange hdr 41 7 || !allZeroRange hdr 56 8 then
-      throw .reservedNonzero
-    let idLen := (readU16LE hdr 48).toNat
-    let implLen := (readU16LE hdr 50).toNat
-    let rowLen := (readU32LE hdr 52).toNat
-    if rowLen != FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES + idLen + implLen ||
-        body.size < offset + rowLen then
-      throw .headerLength
-    let c0 := offset + FAULT_ACCELERATOR_ROW_HEADER_V1_BYTES
-    let id ← takeUtf8 body c0 idLen
-    let implementation ← takeUtf8 body (c0 + idLen) implLen
-    let vmstate ← decodeBoolByte hdr 40
-    let row : FaultAcceleratorCapabilityRowV1 :=
-      { id, implementation,
-        classMask := readU16LE hdr 0,
-        faultFamilyMask := readU16LE hdr 2,
-        queueStart := readU16LE hdr 4,
-        queueEnd := readU16LE hdr 6,
-        queueDepth := readU32LE hdr 8,
-        maximumInputBytes := readU32LE hdr 12,
-        maximumOutputBytes := readU32LE hdr 16,
-        deviceMemoryBytes := readU64LE hdr 24,
-        eccModeMask := readU32LE hdr 32,
-        jobKindCount := readU32LE hdr 36,
-        vmstate }
-    row.validate
-    rowsRev := row :: rowsRev
-    offset := offset + rowLen
-  if offset != body.size then
-    throw .headerLength
-  let manifest : FaultAcceleratorCapabilityManifestV1 := { rows := rowsRev.reverse }
-  let reencoded ← encodeAcceleratorManifest manifest
-  if reencoded != bytes then
-    throw .capabilityInvariant
-  return manifest
 
 /-! ### JSON parsers for `node-fault-codec` inputs -/
 
@@ -938,16 +480,16 @@ def runNodeFaultCodec (input : Json) : Except String Json := do
   | "target_manifest_query" | "crucftq1" =>
     if (fieldOpt String input "bytes_hex").isSome then
       let raw ← parseReqHex input "bytes_hex"
-      match decodeTargetManifestQuery raw with
-      | .ok k =>
-        return Json.mkObj [("ok", Json.bool true), ("kind", Json.num k.toU16.toNat)]
+      match FaultTargetManifestQueryV1.decode raw with
+      | .ok q =>
+        return Json.mkObj [("ok", Json.bool true), ("kind", Json.num q.kind.toU16.toNat)]
       | .error err =>
         return Json.mkObj [("ok", Json.bool false), ("error", Json.str err.asStr)]
     else
       let tag := UInt16.ofNat (← field Nat input "kind")
       match FaultTargetManifestKind.fromU16 tag with
       | .ok k =>
-        let enc := encodeTargetManifestQuery k
+        let enc := ({ kind := k } : FaultTargetManifestQueryV1).encode
         return Json.mkObj
           [("ok", Json.bool true),
            ("len", Json.num enc.size),
@@ -956,7 +498,7 @@ def runNodeFaultCodec (input : Json) : Except String Json := do
         return Json.mkObj [("ok", Json.bool false), ("error", Json.str err.asStr)]
   | "decode_register_manifest" | "crucrgm1_decode" =>
     let raw ← parseReqHex input "bytes_hex"
-    match decodeRegisterManifest raw with
+    match FaultRegisterCapabilityManifestV1.decode raw with
     | .ok m =>
       return Json.mkObj
         [("ok", Json.bool true),
@@ -967,7 +509,7 @@ def runNodeFaultCodec (input : Json) : Except String Json := do
       return Json.mkObj [("ok", Json.bool false), ("error", Json.str err.asStr)]
   | "decode_interrupt_manifest" | "crucirm1_decode" =>
     let raw ← parseReqHex input "bytes_hex"
-    match decodeInterruptManifest raw with
+    match FaultInterruptCapabilityManifestV1.decode raw with
     | .ok m =>
       return Json.mkObj
         [("ok", Json.bool true),
@@ -977,7 +519,7 @@ def runNodeFaultCodec (input : Json) : Except String Json := do
       return Json.mkObj [("ok", Json.bool false), ("error", Json.str err.asStr)]
   | "decode_hardware_error_manifest" | "cruchwm1_decode" =>
     let raw ← parseReqHex input "bytes_hex"
-    match decodeHardwareManifest raw with
+    match FaultHardwareErrorCapabilityManifestV1.decode raw with
     | .ok m =>
       return Json.mkObj
         [("ok", Json.bool true),
@@ -987,7 +529,7 @@ def runNodeFaultCodec (input : Json) : Except String Json := do
       return Json.mkObj [("ok", Json.bool false), ("error", Json.str err.asStr)]
   | "decode_clock_manifest" | "crucclm2_decode" =>
     let raw ← parseReqHex input "bytes_hex"
-    match decodeClockManifest raw with
+    match FaultClockCapabilityManifestV2.decode raw with
     | .ok m =>
       return Json.mkObj
         [("ok", Json.bool true),
@@ -997,7 +539,7 @@ def runNodeFaultCodec (input : Json) : Except String Json := do
       return Json.mkObj [("ok", Json.bool false), ("error", Json.str err.asStr)]
   | "decode_accelerator_manifest" | "crucacm1_decode" =>
     let raw ← parseReqHex input "bytes_hex"
-    match decodeAcceleratorManifest raw with
+    match FaultAcceleratorCapabilityManifestV1.decode raw with
     | .ok m =>
       return Json.mkObj
         [("ok", Json.bool true),
@@ -1402,11 +944,16 @@ private def stepLiveTraceEvent (s : LiveFaultEngineState) (ev : Json) :
     let ceilingIcount ← field Nat ev "ceiling_icount"
     let curRunner := getNodeState s node
     let mut cur := curRunner.core
-    if (Crucible.Vm.FaultEngine.findCommand cur.commands seq).isNone then
+    match Crucible.Vm.FaultEngine.findCommand cur.commands seq with
+    | none =>
       match bootstrapCommandToFromState cur seq cmdKind phase prepareOnly
           targetIcount ceilingIcount fromState with
       | .ok next => cur := next
       | .error reason => return (false, some reason, s)
+    | some tracked =>
+      let normFrom := if fromState == "cancelled" then "canceled" else fromState
+      if normFrom != feCommandStateName tracked.state then
+        return (false, some "from_state_mismatch", s)
     let transitionRes : Except String Crucible.Vm.FaultEngine.State :=
       match toState with
       | "received" =>
@@ -1464,13 +1011,15 @@ private def stepLiveTraceEvent (s : LiveFaultEngineState) (ev : Json) :
       else
         if !isStrictlyIncreasing (· < ·) seqs then
           return (false, some "non_canonical_batch_order", s)
-    let nextCore :=
+    if cur.fatal then
+      return (false, some "fatal_escalated", s)
+    let nextCore ←
       if committed && allTracked then
         match feStepAttempt cur (.commitBoundaryBatch seqs) with
-        | .ok c => c
-        | .error _ => cur
+        | .ok c => pure c
+        | .error reason => return (false, some reason, s)
       else
-        { cur with lastBoundaryOrder := seqs }
+        pure { cur with lastBoundaryOrder := seqs }
     let nextRunner := { curRunner with core := nextCore }
     return (true, none,
       { s with
@@ -1507,7 +1056,11 @@ private def stepLiveTraceEvent (s : LiveFaultEngineState) (ev : Json) :
             nodes := setNodeState node nextRunner s.nodes
             defaultNode := nextRunner })
     | other => .error s!"unknown fault_engine_vmstate_event op '{other}'"
-  | other => .error s!"unknown live fault-engine event kind '{other}'"
+  | other =>
+    if Reference.Protocol.faultSignalSiblingKinds.contains other then
+      return (true, none, s)
+    else
+      .error s!"unknown live fault-engine event kind '{other}'"
 
 /-- Stateful oracle backend for `"fault-engine"` (`required_channels: [fault_signal]`). -/
 def faultEngineOracle : Reference.Protocol.OracleModel where

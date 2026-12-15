@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 ANDYL Technologies
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
 #include <glib.h>
@@ -45,8 +45,11 @@ static bool event_observed;
 static bool finished;
 static bool initialized;
 static bool command_submitted;
+static uint64_t last_submitted_target_icount;
+static bool last_submitted_prepare_only;
 static GByteArray *guest_ready;
 static uint8_t device_id[32];
+static char device_id_hex[65];
 static uint8_t first_after_hash[32];
 static uint8_t *payload;
 static size_t payload_len;
@@ -354,13 +357,13 @@ static void validate_lifecycle_evidence(const uint8_t *evidence)
         }
         break;
     case CASE_RECONNECT_PRESERVE:
-        if (new_lifecycle != 1 || transition != 2 || queue_policy != 1 ||
+        if (new_lifecycle != 1 || transition != 3 || queue_policy != 1 ||
             memory_policy != 1 || new_reset_gen != 1 || new_memory_gen != 0) {
             fail("CRUCALE1 reconnect-preserve fields mismatch");
         }
         break;
     case CASE_RESET_CLEAR:
-        if (new_lifecycle != 1 || transition != 3 || queue_policy != 3 ||
+        if (new_lifecycle != 1 || transition != 2 || queue_policy != 3 ||
             memory_policy != 2 || new_reset_gen != 1 || new_memory_gen != 1) {
             fail("CRUCALE1 reset-clear fields mismatch");
         }
@@ -368,6 +371,14 @@ static void validate_lifecycle_evidence(const uint8_t *evidence)
     default:
         fail("unexpected CRUCALE1 evidence for non-lifecycle case");
     }
+    g_printerr(
+        "CRUCIBLE_ACCEL_MODEL_EVENT architecture=%u case=%s op=apply_lifecycle "
+        "device_id_hex=%s transition=%u queue_policy=%u memory_policy=%u "
+        "old_lifecycle=%u new_lifecycle=%u reset_gen=%" G_GUINT64_FORMAT
+        " memory_gen=%" G_GUINT64_FORMAT "\n",
+        architecture, case_name, device_id_hex, transition, queue_policy,
+        memory_policy, old_lifecycle, new_lifecycle, new_reset_gen,
+        new_memory_gen);
 }
 
 static void validate_memory_evidence(const uint8_t *evidence)
@@ -407,6 +418,13 @@ static void validate_memory_evidence(const uint8_t *evidence)
     default:
         fail("unexpected CRUCAMI1 evidence for non-memory case");
     }
+    g_printerr(
+        "CRUCIBLE_ACCEL_MODEL_EVENT architecture=%u case=%s op=apply_memory_event "
+        "offset=%" G_GUINT64_FORMAT " length=%" G_GUINT64_FORMAT
+        " ecc=%u has_syndrome=%u syndrome=%" G_GUINT64_FORMAT
+        " memory_gen=%" G_GUINT64_FORMAT "\n",
+        architecture, case_name, start, length, ecc, has_syndrome, syndrome,
+        memory_gen);
 }
 
 static void poll_events(void)
@@ -464,6 +482,8 @@ static void submit_payload(uint64_t sequence, uint64_t target_icount,
     command.authorization_ceiling_icount = target_icount;
     command.target_tick = target_tick;
     command.authorization_ceiling_tick = target_tick;
+    last_submitted_target_icount = target_icount;
+    last_submitted_prepare_only = prepare_only;
     if (precondition) {
         memcpy(command.expected_precondition_hash, precondition, 32);
     } else {
@@ -499,6 +519,14 @@ static void completion(void *opaque)
     if (status != 1 || result.command_kind != command_kind) {
         fail("accelerator fault command completion was absent or malformed");
     }
+    g_printerr(
+        "CRUCIBLE_ACCEL_FE_EVENT architecture=%u case=%s seq=%" G_GUINT64_FORMAT
+        " kind=%u phase=%u prepare_only=%u status=%u target_icount=%" G_GUINT64_FORMAT
+        " observed_icount=%" G_GUINT64_FORMAT " observed_tick=%" G_GUINT64_FORMAT "\n",
+        architecture, case_name, result.command_sequence, result.command_kind,
+        command.phase, last_submitted_prepare_only ? 1 : 0, result.status,
+        last_submitted_target_icount, result.observed_icount,
+        result.observed_tick);
     if (result.command_sequence == 1 &&
         result.status == CRUCIBLE_FAULT_STATUS_PREPARED) {
         uint64_t commit_icount =
@@ -521,6 +549,10 @@ static void completion(void *opaque)
             if (memcmp(result.before_hash, result.after_hash, 32) == 0) {
                 fail("service rule UPSERT gen=1 did not update canonical rule-table digest");
             }
+            g_printerr(
+                "CRUCIBLE_ACCEL_MODEL_EVENT architecture=%u case=%s "
+                "op=configure_service generation=1 seq=%" G_GUINT64_FORMAT "\n",
+                architecture, case_name, result.command_sequence);
             memcpy(first_after_hash, result.after_hash, 32);
             submit_payload(3, prep_update_icount,
                            result.observed_tick +
@@ -549,6 +581,10 @@ static void completion(void *opaque)
         if (memcmp(result.after_hash, first_after_hash, 32) == 0) {
             fail("service rule UPSERT gen=2 did not advance canonical rule-table digest");
         }
+        g_printerr(
+            "CRUCIBLE_ACCEL_MODEL_EVENT architecture=%u case=%s "
+            "op=configure_service generation=2 seq=%" G_GUINT64_FORMAT "\n",
+            architecture, case_name, result.command_sequence);
         update_applied = true;
     } else {
         g_printerr("accelerator result status=%u sequence=%" G_GUINT64_FORMAT
@@ -711,6 +747,9 @@ static void initialize_accelerator(void)
         fail("realized accelerator manifest did not match virtio-crucible-accelerator-v1 contract");
     }
     compute_fault_object_id(row.id, device_id);
+    for (size_t index = 0; index < sizeof(device_id); index++) {
+        g_snprintf(device_id_hex + index * 2, 3, "%02x", device_id[index]);
+    }
 
     switch (case_kind) {
     case CASE_DISAPPEAR_PRESERVE:
@@ -721,12 +760,12 @@ static void initialize_accelerator(void)
     case CASE_RECONNECT_PRESERVE:
         expect_event = true;
         expected_magic = "CRUCALE1";
-        payload = build_lifecycle_payload(2, 1, 1, &payload_len);
+        payload = build_lifecycle_payload(3, 1, 1, &payload_len);
         break;
     case CASE_RESET_CLEAR:
         expect_event = true;
         expected_magic = "CRUCALE1";
-        payload = build_lifecycle_payload(3, 3, 2, &payload_len);
+        payload = build_lifecycle_payload(2, 3, 2, &payload_len);
         break;
     case CASE_MEMORY_CORRECTED:
         expect_event = true;

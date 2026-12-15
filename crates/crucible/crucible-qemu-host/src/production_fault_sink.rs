@@ -7,7 +7,9 @@
 //! the still-hidden host transaction; ambiguous QEMU visibility is terminal.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use crucible_engine::formal_trace::FormalEventSink;
 use crucible_engine::model::{
     ContentHash, FaultActionCommitError, FaultActionSink, FaultAdapter, FaultRuntimeError,
     HostFaultActionSink, PreparedActionBatch, PreparedActionResult, RejectedActionBatch,
@@ -61,6 +63,25 @@ impl<'a> ProductionFaultActionSink<'a> {
             ),
             prepared: None,
         }
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to the live QEMU
+    /// transaction sink.
+    ///
+    /// Events are emitted lazily on
+    /// [`TraceChannel::FAULT_SIGNAL`](crucible_engine::formal_trace::TraceChannel::FAULT_SIGNAL)
+    /// and [`TraceChannel::SHMEM_RR`](crucible_engine::formal_trace::TraceChannel::SHMEM_RR)
+    /// and never allocate or influence simulation state when disabled.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to the live
+    /// QEMU transaction sink.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.qemu.set_formal_sink(sink);
     }
 
     /// Removes authenticated QEMU APPLY-result identities committed by the sink.

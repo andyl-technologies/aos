@@ -1,7 +1,9 @@
 """Exercise exact QEMU preemption before retirement and across VMState restore."""
 
 import argparse
+import copy
 import json
+import re
 import socket
 import subprocess
 import tempfile
@@ -178,6 +180,7 @@ def snapshot_and_restore(arm_binary, plugin, directory):
             f"{destination_output}"
         )
     require_handoff(destination_output, 57)
+    return output, destination_output
 
 
 def interrupt_at_exact_tick(x86_binary, plugin, directory):
@@ -220,10 +223,148 @@ def interrupt_at_exact_tick(x86_binary, plugin, directory):
         ):
             if marker not in output:
                 raise AssertionError(f"missing interrupt marker {marker}:\n{output}")
+        return output
     finally:
         if process.poll() is None:
             process.kill()
             process.communicate()
+
+
+def extract_rr_events(node_name, outputs):
+    events = []
+    switch_quantum = 256
+    cursor = 0
+    last_raw = 0
+    last_idle = 0
+    seq = 0
+
+    def emit(op, vcpu, raw_retired, idle_bias, sequence=None):
+        nonlocal cursor
+        ev = {
+            "kind": "rr_machine_transition",
+            "node": node_name,
+            "op": op,
+            "current_vcpu": vcpu,
+            "cursor_position": cursor,
+            "switch_quantum": switch_quantum,
+            "raw_retired": raw_retired,
+            "idle_bias": idle_bias,
+        }
+        if sequence is not None:
+            ev["sequence"] = sequence
+        events.append(ev)
+        cursor += 1
+
+    for text in outputs:
+        for line in text.splitlines():
+            m_adv = re.search(
+                r"PREEMPTION_ADVANCE status=0 time=(\d+) raw=(\d+) tick=(\d+)",
+                line,
+            )
+            if m_adv:
+                adv_time = int(m_adv.group(1))
+                raw_val = int(m_adv.group(2))
+                last_raw = max(last_raw, raw_val)
+                if adv_time > last_idle:
+                    last_idle = adv_time
+                    emit("advance_idle", 0, last_raw, last_idle)
+                continue
+
+            m_sub = re.search(
+                r"PREEMPTION_SUBMIT rc=0 raw=(\d+) tick=(\d+)",
+                line,
+            )
+            if m_sub:
+                raw_val = int(m_sub.group(1))
+                last_raw = max(last_raw, raw_val)
+                seq += 1
+                emit("publish_preemption", 1, last_raw, last_idle, sequence=seq)
+                continue
+
+            m_ho = re.search(
+                r"PREEMPTION_HANDOFF from=(\d+) to=(\d+) raw=(\d+) tick=(\d+) retired=(\d+)",
+                line,
+            )
+            if m_ho:
+                from_vcpu = int(m_ho.group(1))
+                to_vcpu = int(m_ho.group(2))
+                raw_val = int(m_ho.group(3))
+                if raw_val > last_raw:
+                    last_raw = raw_val
+                    emit("retire", from_vcpu, last_raw, last_idle)
+                emit("consume_preemption", to_vcpu, last_raw, last_idle, sequence=seq)
+                continue
+
+            m_irq = re.search(
+                r"PREEMPTION_INTERRUPT_BOUNDARY vcpu=(\d+) raw=(\d+) tick=(\d+) vmstop=0",
+                line,
+            )
+            if m_irq:
+                vcpu = int(m_irq.group(1))
+                raw_val = int(m_irq.group(2))
+                if raw_val > last_raw:
+                    last_raw = raw_val
+                    emit("retire", vcpu, last_raw, last_idle)
+                emit("consume_preemption", vcpu, last_raw, last_idle, sequence=seq)
+
+    return events
+
+
+def verify_formal_rr_clock(model_bin, events, trace_dir):
+    def run_check_trace(trace):
+        ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in trace) + "\n"
+        return subprocess.run(
+            [str(model_bin), "check-trace", "rr-clock"],
+            input=ndjson,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+    ops = {ev["op"] for ev in events}
+    for required in ("publish_preemption", "retire", "consume_preemption", "advance_idle"):
+        if required not in ops:
+            raise AssertionError(f"missing {required} in live preemption trace: {ops}")
+
+    if trace_dir is not None:
+        trace_dir.mkdir(parents=True, exist_ok=True)
+        (trace_dir / "live-exact-preemption-rr.ndjson").write_text(
+            "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+        )
+
+    pos_proc = run_check_trace(events)
+    if pos_proc.returncode != 0:
+        raise AssertionError(
+            f"crucible-model check-trace rr-clock rejected live trace: "
+            f"rc={pos_proc.returncode} stdout={pos_proc.stdout} stderr={pos_proc.stderr}"
+        )
+    pos_verdict = json.loads(pos_proc.stdout)
+    if pos_verdict.get("ok") is not True:
+        raise AssertionError(f"unexpected positive verdict: {pos_verdict}")
+    if trace_dir is not None:
+        (trace_dir / "formal-rr-clock-verdict.json").write_text(pos_proc.stdout)
+
+    # Negative control 1: duplicate publish before consume must fail closed.
+    bad_dup = copy.deepcopy(events)
+    first_pub_idx = next(
+        idx for idx, ev in enumerate(bad_dup) if ev["op"] == "publish_preemption"
+    )
+    dup_ev = copy.deepcopy(bad_dup[first_pub_idx])
+    dup_ev["sequence"] = dup_ev["sequence"] + 1
+    bad_dup.insert(first_pub_idx + 1, dup_ev)
+    bad_dup_proc = run_check_trace(bad_dup)
+    if bad_dup_proc.returncode == 0 or json.loads(bad_dup_proc.stdout).get("ok") is not False:
+        raise AssertionError("duplicate pending preemption must fail closed")
+
+    # Negative control 2: wrong consume sequence must fail closed.
+    bad_seq = copy.deepcopy(events)
+    first_cons_idx = next(
+        idx for idx, ev in enumerate(bad_seq) if ev["op"] == "consume_preemption"
+    )
+    bad_seq[first_cons_idx]["sequence"] = 99
+    bad_seq_proc = run_check_trace(bad_seq)
+    if bad_seq_proc.returncode == 0 or json.loads(bad_seq_proc.stdout).get("ok") is not False:
+        raise AssertionError("mismatched preemption consume sequence must fail closed")
 
 
 def main():
@@ -231,6 +372,8 @@ def main():
     parser.add_argument("--x86", type=Path, required=True)
     parser.add_argument("--arm", type=Path, required=True)
     parser.add_argument("--plugin", type=Path, required=True)
+    parser.add_argument("--model", type=Path, default=None)
+    parser.add_argument("--trace-dir", type=Path, default=None)
     args = parser.parse_args()
 
     direct = subprocess.run(
@@ -246,9 +389,20 @@ def main():
     require_rejections(direct.stdout, 0)
 
     with tempfile.TemporaryDirectory(prefix="crucible-exact-preemption-") as path:
-        snapshot_and_restore(args.arm, args.plugin, Path(path))
-        interrupt_at_exact_tick(args.x86, args.plugin, Path(path))
+        snap_src, snap_dst = snapshot_and_restore(args.arm, args.plugin, Path(path))
+        irq_out = interrupt_at_exact_tick(args.x86, args.plugin, Path(path))
+
+    if args.model is not None:
+        rr_events = []
+        rr_events.extend(extract_rr_events("x86-direct", [direct.stdout]))
+        rr_events.extend(extract_rr_events("arm-snapshot-restore", [snap_src, snap_dst]))
+        rr_events.extend(extract_rr_events("x86-interrupt", [irq_out]))
+        verify_formal_rr_clock(args.model, rr_events, args.trace_dir)
+
     print("PASS exact preemption at 50 ps with 1 retirement, restored pending command at 57 ps, and LAPIC interrupt")
+    if args.model is not None:
+        print("formal_trace_verified=true")
+        print("formal_negative_controls_failed_closed=true")
 
 
 if __name__ == "__main__":

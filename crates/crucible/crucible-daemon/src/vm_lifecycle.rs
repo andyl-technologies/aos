@@ -862,6 +862,7 @@ pub fn guest_tape_header_for_scenario(
         nineps: Vec::new(),
         event_graph: Vec::new(),
         assertions: Vec::new(),
+        signal_program: None,
     }
 }
 
@@ -1111,8 +1112,9 @@ fn compute_live_tape_state_root_v0(
 ///
 /// Each retained step preserves its live QEMU `node_id`, `run_seq`,
 /// `before_icount`, `published_ceiling_icount`, `reached_icount`,
-/// `physical_stop`, `tx_frames`, `block_ops`, `ninep_ops`, `fault_effects`,
-/// `console_hex`, `console_utf8`, `scheduler_bytes_hex`, and
+/// `physical_stop`, `tx_frames`, `block_ops`, `ninep_ops`, non-boundary
+/// `events` (diagnostics, observables, and node-state transitions),
+/// `fault_effects`, `console_hex`, `console_utf8`, `scheduler_bytes_hex`, and
 /// `state_root_override`, and pairs them with fresh Rust-computed
 /// `EventLogOffset`, `EntryPrefixDigest`, `CausalPrefixDigest`,
 /// `CRUCIBLE-ELOGSEG` v6 bytes, `SegmentChainDigest`, and `StateRootV0` values
@@ -1122,9 +1124,10 @@ fn compute_live_tape_state_root_v0(
 /// # Errors
 ///
 /// Returns [`SchedulerError::BoundaryViolation`] if `recorded_steps` is empty,
-/// `max_steps` is zero, a step references an unknown node, an encoded hex field
-/// is malformed, or Rust `EventLog` / assertion continuation encoding rejects a
-/// boundary entry.
+/// `max_steps` is zero, `header.event_graph` or `header.assertions` is
+/// non-empty, a step references an unknown node, an encoded hex field or
+/// recorded event is malformed, or Rust `EventLog` / assertion continuation
+/// encoding rejects a boundary entry.
 pub fn seal_live_guest_tape(
     mut header: crucible_engine::GuestTapeHeader,
     recorded_steps: &[crucible_engine::GuestTapeStepRecord],
@@ -1133,6 +1136,15 @@ pub fn seal_live_guest_tape(
     if max_steps == 0 || recorded_steps.is_empty() {
         return Err(SchedulerError::BoundaryViolation {
             message: String::from("live guest tape requires at least one recorded QEMU quantum"),
+        });
+    }
+    if !header.event_graph.is_empty() || !header.assertions.is_empty() {
+        return Err(SchedulerError::BoundaryViolation {
+            message: String::from(
+                "live guest tape sealing cannot accept non-empty header.event_graph or header.assertions: \
+                 live sealing currently seals scheduler, console, diagnostic, observable, and device \
+                 boundaries without reconstructing compiled Properties or EventGraph from raw JSON",
+            ),
         });
     }
 
@@ -1230,9 +1242,11 @@ pub fn seal_live_guest_tape(
         let at_ticks = frontier_ticks.max(after_ticks);
 
         // Mirror `Reference/DiffRun.lean` and `WorldReducer.applyGuestStep`:
-        // `console_utf8` takes precedence over `console_hex`, and any console
-        // payload is committed atomically before the quantum boundary entry in
-        // the same `CRUCIBLE-ELOGSEG` v6 segment.
+        // non-boundary live `recorded.events` (diagnostics, observables,
+        // node-state transitions) are replayed first, followed by any
+        // `console_utf8`/`console_hex` observation (`console_utf8` takes
+        // precedence over `console_hex`), and finally the quantum boundary
+        // entry in the same atomic `CRUCIBLE-ELOGSEG` v6 segment.
         let console_bytes = match recorded.console_utf8.as_deref() {
             Some(utf8) => Some(utf8.as_bytes().to_vec()),
             None => match recorded.console_hex.as_deref() {
@@ -1240,23 +1254,38 @@ pub fn seal_live_guest_tape(
                 None => None,
             },
         };
-        let append = match console_bytes {
-            Some(bytes) => event_log.append_observations_at_boundary(
-                [ObservableEvent::console_output(
-                    VirtualTime { ticks: at_ticks },
-                    NodeId {
-                        name: recorded.node_id.clone(),
-                    },
-                    bytes,
-                )],
+        let preserved_events: Vec<crucible_engine::GuestTapeEventRecord> = recorded
+            .events
+            .iter()
+            .filter(|event| {
+                if event.is_recorded_quantum_boundary() {
+                    return false;
+                }
+                if console_bytes.is_some()
+                    && (event.kind == "console_output"
+                        || event.body_kind == "observable_console_output")
+                {
+                    return false;
+                }
+                true
+            })
+            .cloned()
+            .collect();
+        let console_observations = console_bytes.into_iter().map(|bytes| {
+            ObservableEvent::console_output(
                 VirtualTime { ticks: at_ticks },
-                crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
-            )?,
-            None => event_log.append_evaluation_boundary(
-                VirtualTime { ticks: at_ticks },
-                crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
-            )?,
-        };
+                NodeId {
+                    name: recorded.node_id.clone(),
+                },
+                bytes,
+            )
+        });
+        let (append, proposed_count) = event_log.append_proposed_and_observations_at_boundary(
+            &preserved_events,
+            console_observations,
+            VirtualTime { ticks: at_ticks },
+            crucible_engine::SchedulerEvaluationBoundaryKind::Quantum,
+        )?;
 
         let _ =
             assertion_evaluator.observe_prefix(event_log.condition_prefix(), &mut assertion_oracle);
@@ -1300,20 +1329,21 @@ pub fn seal_live_guest_tape(
         let state_root_hex = state_root.to_hex();
         last_state_root_hex = Some(state_root_hex.clone());
 
-        // Retain only the evaluation-boundary entry in `step.events`; any
-        // `console_output` entry is already synthesized deterministically by
-        // `WorldReducer.applyGuestStep` from `console_hex`/`console_utf8`.
-        let events = append
+        // Preserve all replayed non-boundary live events alongside the trailing
+        // quantum evaluation-boundary entry; any `console_output` synthesized
+        // from `console_hex`/`console_utf8` is omitted here because
+        // `WorldReducer.applyGuestStep` synthesizes it deterministically.
+        let mut events = append
             .entries
             .iter()
-            .filter(|entry| {
-                matches!(
-                    entry.payload(),
-                    crucible_engine::SchedulerEventLogPayload::EvaluationBoundary(_)
-                )
-            })
+            .take(proposed_count)
             .map(crucible_engine::GuestTapeEventRecord::from_scheduler_entry)
-            .collect();
+            .collect::<Vec<_>>();
+        if let Some(boundary_entry) = append.entries.last() {
+            events.push(crucible_engine::GuestTapeEventRecord::from_scheduler_entry(
+                boundary_entry,
+            ));
+        }
         let offset = event_log.offset();
         let entry_prefix = event_log.entry_prefix_digest();
         let causal_prefix = event_log.causal_prefix_digest();

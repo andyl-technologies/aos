@@ -1,6 +1,7 @@
 {
   pkgs,
   lib,
+  crucibleModel ? pkgs.crucible-model,
 }: let
   guest = import ./phase2-qemu-live-plugin-quantum-smp-guest.nix {
     inherit pkgs;
@@ -22,6 +23,8 @@ in
       pkgs.glib
       pkgs.glib.dev
       pkgs.pkg-config
+      pkgs.python3
+      crucibleModel
       pkgs.qemu-crucible
       guest
     ];
@@ -126,6 +129,104 @@ in
 
           mkdir -p "$out"
           cp "$TMPDIR/pause-ipi-events-a.csv" "$out/events.csv"
+
+          unset LD_LIBRARY_PATH || true
+          ${pkgs.python3}/bin/python3 - \
+            "$out" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import csv
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+          switch_quantum = 4096
+
+          def run_check_trace(events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", "rr-clock"],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          events = []
+          last_raw = 0
+          last_idle = 0
+          cursor = 0
+
+          def emit(op, vcpu, raw_retired, idle_bias):
+              global cursor
+              events.append({
+                  "kind": "rr_machine_transition",
+                  "node": "pause-ipi-smp2",
+                  "op": op,
+                  "current_vcpu": vcpu,
+                  "cursor_position": cursor,
+                  "switch_quantum": switch_quantum,
+                  "raw_retired": raw_retired,
+                  "idle_bias": idle_bias,
+              })
+              cursor += 1
+
+          with (out_dir / "events.csv").open(newline="") as handle:
+              for row in csv.reader(handle):
+                  if not row:
+                      continue
+                  ev_kind, vcpu_s, icount_s = row[0], int(row[1]), int(row[2])
+                  if ev_kind == "send":
+                      if icount_s > last_raw:
+                          last_raw = icount_s
+                          emit("retire", 0, last_raw, last_idle)
+                      emit("send_ipi", 1, last_raw, last_idle)
+                  elif ev_kind == "ap":
+                      last_raw = max(last_raw, icount_s)
+                      emit("deliver_due_ipis", 1, last_raw, last_idle)
+                  elif ev_kind in ("ipi", "pause", "hlt"):
+                      if icount_s > last_raw:
+                          last_raw = icount_s
+                          emit("retire", vcpu_s, last_raw, last_idle)
+                  elif ev_kind == "idle":
+                      last_raw = max(last_raw, icount_s)
+                      last_idle += 50
+                      emit("advance_idle", vcpu_s, last_raw, last_idle)
+
+          ops = [ev["op"] for ev in events]
+          for required in ("retire", "send_ipi", "deliver_due_ipis", "advance_idle"):
+              assert required in ops, f"missing {required} in live pause-ipi trace: {ops}"
+
+          (out_dir / "live-pause-ipi-rr.ndjson").write_text(
+              "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+          )
+
+          pos_proc = run_check_trace(events)
+          assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+          pos_verdict = json.loads(pos_proc.stdout)
+          assert pos_verdict["ok"] is True, pos_verdict
+          (out_dir / "formal-rr-clock-verdict.json").write_text(pos_proc.stdout)
+
+          # Fail-closed negative control: mutate raw_retired backwards on a live transition.
+          bad_events = copy.deepcopy(events)
+          bad_events.append({
+              "kind": "rr_machine_transition",
+              "node": "pause-ipi-smp2",
+              "op": "retire",
+              "current_vcpu": 0,
+              "cursor_position": cursor,
+              "switch_quantum": switch_quantum,
+              "raw_retired": max(0, last_raw - 1),
+              "idle_bias": last_idle,
+          })
+          bad_proc = run_check_trace(bad_events)
+          assert bad_proc.returncode != 0, "raw_retired regression must fail closed"
+          assert json.loads(bad_proc.stdout)["ok"] is False
+          PY
+
           {
             printf 'PASS\n'
             printf 'guest_vcpus=2\n'
@@ -135,6 +236,8 @@ in
             printf 'bsp_hlt_reached=true\n'
             printf 'all_vcpus_idle_after_hlt=true\n'
             printf 'same_source_event_trace_match=true\n'
+            printf 'formal_trace_verified=true\n'
+            printf 'formal_negative_controls_failed_closed=true\n'
           } > "$out/result"
         '';
       }

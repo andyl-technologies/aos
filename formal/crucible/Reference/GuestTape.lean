@@ -553,7 +553,8 @@ def parseExpectedSnapshot (j : Json) : ExpectedDigestSnapshot :=
     causalPrefixCount := parseOptU64 j "causal_prefix_count"
     segmentChainDigestHex := fieldOpt String j "segment_chain_digest_hex"
     elogsegHex := fieldOpt String j "elogseg_hex"
-    stateRootV0Hex := fieldOpt String j "state_root_v0_hex" }
+    stateRootV0Hex := fieldOpt String j "state_root_v0_hex"
+    submachineDigestHex := fieldOpt String j "submachine_digest_hex" }
 
 def parseGuestStepRecord (defaultIdx : Nat) (j : Json) : Except String GuestStepRecord := do
   let quantumIndex := parseU64 j "quantum_index" defaultIdx.toUInt64
@@ -644,7 +645,7 @@ def parseDiffRunMode (s : String) : Except String DiffRunMode :=
 /-! ## JSON rendering -/
 
 def renderSnapshot (s : QuantumDigestSnapshot) : Json :=
-  Json.mkObj [
+  let base : List (String × Json) := [
     ("quantum_index", toJson s.quantumIndex.toNat),
     ("quanta", toJson s.quanta.toNat),
     ("frontier_ticks", toJson s.frontierTicks.toNat),
@@ -659,9 +660,19 @@ def renderSnapshot (s : QuantumDigestSnapshot) : Json :=
     ("elogseg_hex", toJson s.elogsegHex),
     ("state_root_v0_hex", toJson s.stateRootV0Hex)
   ]
+  let withDigest :=
+    match s.submachineDigestHex with
+    | some h => base ++ [("submachine_digest_hex", toJson h)]
+    | none => base
+  let withSignals :=
+    match s.signalOutputs with
+    | some outs =>
+      withDigest ++ [("signal_outputs", Json.mkObj (outs.map fun (k, v) => (k, Json.str v)))]
+    | none => withDigest
+  Json.mkObj withSignals
 
 def renderDivergence (d : DivergenceReport) : Json :=
-  Json.mkObj [
+  let base : List (String × Json) := [
     ("quantum_index", toJson d.quantumIndex.toNat),
     ("subsystem", toJson d.subsystem),
     ("field", toJson d.field),
@@ -670,6 +681,19 @@ def renderDivergence (d : DivergenceReport) : Json :=
     ("bisected", toJson d.bisected),
     ("last_matching_quantum", optJson (fun q => toJson q.toNat) d.lastMatchingQuantum)
   ]
+  let withCmd :=
+    match d.commandSequence with
+    | some seq => base ++ [("command_sequence", toJson seq.toNat)]
+    | none => base
+  let withIcount :=
+    match d.icount with
+    | some ic => withCmd ++ [("icount", toJson ic.toNat)]
+    | none => withCmd
+  let withPhase :=
+    match d.phase with
+    | some ph => withIcount ++ [("phase", toJson ph)]
+    | none => withIcount
+  Json.mkObj withPhase
 
 def renderDiffRunOutcome (mode : DiffRunMode) : DiffRunOutcome → Json
   | .ok quanta finalSnap ckVerified snaps =>

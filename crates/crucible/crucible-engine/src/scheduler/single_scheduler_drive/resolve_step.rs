@@ -201,6 +201,7 @@ impl SingleScheduler {
     /// [`Self::record_guest_tape_step`] when a guest-tape sink is attached,
     /// guaranteeing zero perturbation to scheduler state and zero allocation on
     /// the hot path when recording is disabled.
+    // crucible-lint: allow rust-allow -- commit entrypoint preserves separate physical stop, boundary event, and read-only observer inputs.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::scheduler) fn commit_prepared_host_run_with_stop_and_observations(
         &mut self,

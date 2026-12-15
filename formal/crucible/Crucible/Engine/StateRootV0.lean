@@ -442,6 +442,7 @@ structure ExpectedDigestSnapshot where
   segmentChainDigestHex : Option String := none
   elogsegHex : Option String := none
   stateRootV0Hex : Option String := none
+  submachineDigestHex : Option String := none
   deriving DecidableEq, Repr, BEq
 
 /-- Auxiliary `StateRootV0` context carried by a `GuestTape` header. -/
@@ -518,9 +519,12 @@ structure QuantumDigestSnapshot where
   segmentChainDigestHex : String
   elogsegHex : String
   stateRootV0Hex : String
+  submachineDigestHex : Option String := none
+  signalOutputs : Option (List (String × String)) := none
   deriving DecidableEq, Repr, BEq
 
-/-- Structured divergence report pinpointing the exact first mismatched field. -/
+/-- Structured divergence report pinpointing the exact first mismatched field
+(and optional sub-quantum coordinates when a closed-world submachine fails). -/
 structure DivergenceReport where
   quantumIndex : UInt64
   subsystem : String
@@ -529,6 +533,9 @@ structure DivergenceReport where
   actual : String
   bisected : Bool := false
   lastMatchingQuantum : Option UInt64 := none
+  commandSequence : Option UInt64 := none
+  icount : Option UInt64 := none
+  phase : Option String := none
   deriving DecidableEq, Repr, BEq
 
 /-- Verdict returned by `diffRun`. -/
@@ -651,6 +658,7 @@ def checkExpectedSnapshot
     |>.orElse (fun _ => checkOptStr quantumIndex "run_journal" "segment_chain_digest_hex" exp.segmentChainDigestHex actual.segmentChainDigestHex)
     |>.orElse (fun _ => checkOptStr quantumIndex "event_log" "elogseg_hex" exp.elogsegHex actual.elogsegHex)
     |>.orElse (fun _ => checkOptStr quantumIndex "state_root_v0" "state_root_v0_hex" exp.stateRootV0Hex actual.stateRootV0Hex)
+    |>.orElse (fun _ => checkOptStr quantumIndex "closed_world" "submachine_digest_hex" exp.submachineDigestHex (actual.submachineDigestHex.getD ""))
 
 /-- Validates all block ops in a step against the closed `BLOCK_OP_KINDS` set. -/
 def validateBlockOps (quantumIndex : UInt64) : List GuestBlockOp → Option DivergenceReport

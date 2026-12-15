@@ -27,7 +27,7 @@ pub(crate) const FAULT_BOUNDARY_FORMAL_MODELS: [&str; 4] = [
 
 /// Validation resolution level controlling which formal oracle layers are attached.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
-pub enum FormalResolution {
+pub(crate) enum FormalResolution {
     /// Validate event-level control, scheduler, and workload boundaries only.
     #[default]
     Event,
@@ -333,9 +333,7 @@ impl FormalOracleArgs {
     /// lifecycle.
     #[must_use]
     pub(crate) fn is_active(&self) -> bool {
-        self.formal_resolution != FormalResolution::Event
-            || self.has_attached_oracles()
-            || self.has_explicit_trace_config()
+        self.has_attached_oracles() || self.has_explicit_trace_config()
     }
 
     /// Fails closed when local sidecar flags (`--formal-model`,
@@ -355,6 +353,16 @@ impl FormalOracleArgs {
     /// validates the resolved [`crucible_engine::TraceConfig`] fail-closed
     /// before any VM or session launches.
     pub(crate) fn spawn_and_resolve(&self) -> Result<ResolvedFormalOracles, CliError> {
+        let model_program = std::env::var_os(CRUCIBLE_MODEL_ENV)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("crucible-model"));
+        self.spawn_and_resolve_with_model_program(&model_program)
+    }
+
+    pub(crate) fn spawn_and_resolve_with_model_program(
+        &self,
+        model_program: &std::ffi::OsStr,
+    ) -> Result<ResolvedFormalOracles, CliError> {
         self.validate_flag_syntax()?;
         let effective_models = self.effective_formal_models()?;
 
@@ -362,14 +370,10 @@ impl FormalOracleArgs {
         let encoding = self.oracle_encoding.oracle_encoding();
         let dedup_mode = self.abstract_dedup.abstract_dedup_mode();
 
-        let model_program = std::env::var_os(CRUCIBLE_MODEL_ENV)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| OsString::from("crucible-model"));
-
         let mut spawned = Vec::with_capacity(effective_models.len() + self.workload_oracle.len());
         for model in &effective_models {
             let client = crucible_session::FormalOracleClient::spawn_command(
-                &model_program,
+                model_program,
                 ["serve", model.as_str()],
                 mode,
                 encoding,
@@ -377,7 +381,7 @@ impl FormalOracleArgs {
             .map_err(|error| {
                 backend_error(format!(
                     "failed to spawn formal model oracle `{model}` via `{}`: {error}",
-                    Path::new(&model_program).display()
+                    Path::new(model_program).display()
                 ))
             })?;
             spawned.push(client);
@@ -1179,7 +1183,10 @@ mod tests {
             ),
             mk_cap(
                 "crucible-model/cpu-fault-slices",
-                &[crucible_engine::TraceChannel::FAULT_SIGNAL],
+                &[
+                    crucible_engine::TraceChannel::FAULT_SIGNAL,
+                    crucible_engine::TraceChannel::SHMEM_RR,
+                ],
             ),
             mk_cap(
                 "crucible-model/accelerator",
@@ -1240,6 +1247,169 @@ mod tests {
             ])
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn formal_resolution_fault_boundary_spawns_and_evaluates_mixed_channel_events()
+    -> Result<(), Box<dyn Error>> {
+        use ::crucible_engine::{FormalEventSink, FormalTraceEvent, TraceChannel};
+
+        let require_model =
+            std::env::var_os("CRUCIBLE_FORMAL_REQUIRE_MODEL").is_some_and(|value| value == "1");
+        let env_model = std::env::var_os(CRUCIBLE_MODEL_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let lake_model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|root| root.join("formal/crucible/.lake/build/bin/crucible-model"))
+            .filter(|path| path.is_file());
+
+        let Some(model_bin) = env_model.clone().or(lake_model) else {
+            if require_model {
+                return Err(
+                    "CRUCIBLE_FORMAL_REQUIRE_MODEL=1 set, but compiled `crucible-model` binary was not found"
+                        .into(),
+                );
+            }
+            return Ok(());
+        };
+
+        let args = FormalOracleArgs {
+            formal_resolution: FormalResolution::FaultBoundary,
+            oracle_mode: OracleModeArg::FailClosed,
+            ..FormalOracleArgs::default()
+        };
+        let resolved = if env_model.is_some() {
+            args.spawn_and_resolve()?
+        } else {
+            args.spawn_and_resolve_with_model_program(model_bin.as_os_str())?
+        };
+        assert_eq!(resolved.capabilities().len(), 4);
+        assert!(
+            resolved
+                .trace_config()
+                .is_enabled(TraceChannel::FAULT_SIGNAL)
+        );
+        assert!(resolved.trace_config().is_enabled(TraceChannel::SHMEM_RR));
+
+        let sink = resolved.new_shared_sink();
+        let valid_batch = [
+            FormalTraceEvent::AppliedFaultObserved {
+                virtual_time_ticks: 5_000,
+                fault_id: String::from("bind-0"),
+                target: String::from("node-0"),
+                kind: String::from("memory.service"),
+                active: true,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("reached"),
+                to_state: String::from("applying"),
+                status: None,
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applying"),
+                to_state: String::from("applied"),
+                status: Some(String::from("applied")),
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applied"),
+                to_state: String::from("acknowledged"),
+                status: Some(String::from("applied")),
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineBoundaryBatch {
+                node: String::from("node-0"),
+                boundary_icount: 100,
+                command_count: 1,
+                canonical_sequences: vec![1],
+                committed: true,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("node-0"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 100,
+                switch_quantum: 4_096,
+                raw_retired: 100,
+                idle_bias: 0,
+                sequence: Some(1),
+            },
+            FormalTraceEvent::ClockModelTransition {
+                node: String::from("node-0"),
+                source: String::from("x86-tsc-vcpu-0"),
+                op: String::from("transform"),
+                base_ticks: 100,
+                observed_nanos: 100,
+                monotonicity: String::from("clamp_monotonic"),
+                source_state: String::from("healthy"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("configure_service"),
+                vcpu: 0,
+                icount: 100,
+                detail: String::from(r#"{"latency_ps":250,"scope":"node"}"#),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("service"),
+                sequence: 1,
+                job_kind: 0,
+                status: 0,
+                detail: String::from(
+                    r#"{"capacity_numerator":1,"capacity_denominator":1,"temperature_millikelvin":300000,"power_milliwatts":150000}"#,
+                ),
+            },
+        ];
+        for event in &valid_batch {
+            sink.record(event.clone());
+        }
+
+        let eval = resolved.drain_and_evaluate(&sink, 1)?;
+        assert_eq!(eval.evaluated_events, valid_batch.len());
+        assert!(eval.violations.is_empty());
+
+        // A real invalid sub-quantum event must fail closed.
+        sink.record(FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("node-0"),
+            op: String::from("snapshot"),
+            active_applying_count: 1,
+            rule_count: 0,
+        });
+        let err = resolved
+            .drain_and_evaluate(&sink, 2)
+            .expect_err("snapshot while applying must fail closed");
+        assert!(
+            err.to_string().contains("failed closed"),
+            "unexpected fail-closed error: {err}"
+        );
+
         Ok(())
     }
 }

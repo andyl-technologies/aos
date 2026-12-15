@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 -/
 import Crucible.Core.Machine
+import Crucible.Cpu.RegisterFile
 import Crucible.Crypto.Blake3
 import Crucible.Crypto.Sha256
 import Crucible.Protocol.FaultCommandAbi
@@ -40,9 +41,11 @@ safety contract across the Apache-2.0 / GPL-2.0-only process boundary.
    FIPS 180-4 SHA-256 authentication under `PORT_IO_DOMAIN` (`"crucible.port-io.v1\0"`).
 2. **Bit-exact `CRUCIEV1` (`FaultInstructionEvidenceV1`) codec**:
    608-byte fixed header + `1..=32`-byte instruction encoding + validated detail
-   (`CRUCREG1` prefix for applied `resultCorrupt`, `CRUCIOP1` transcript for
-   applied x86 port-I/O `replay` with `opcodeClass = 0x0100_0008`, `≤ 32 B` for
-   `error`, empty otherwise, and `outcome ≠ .applied → afterStateSha256 = beforeStateSha256`).
+   (full `CRUCREG1` register-evidence validation via
+   `RegisterFile.decodeRegisterEvidence` for applied `resultCorrupt`, `CRUCIOP1`
+   transcript for applied x86 port-I/O `replay` with `opcodeClass = 0x0100_0008`,
+   `≤ 32 B` for `error`, empty otherwise, and
+   `outcome = .suppressed → afterStateSha256 = beforeStateSha256`).
 3. **Instruction-boundary transform & TB-split safety model**:
    `InstructionMetadata`, `ArmedInstructionRule`, and `TbBoundaryPlan` modeling
    `CRUCIBLE_FAULT_ACTIVE_INSTRUCTION` forcing single-instruction TB split and
@@ -534,11 +537,12 @@ def inputMatchValid (h : FaultInstructionEvidenceHeaderV1) : Bool :=
     | _, _ => true
   presenceOk && matchOk
 
-/-- Validates all header invariants including non-applied state-hash preservation
-(`outcome ≠ .applied → afterStateSha256 = beforeStateSha256`) and system-state
-SHA-256 consistency. -/
+/-- Validates all header invariants including suppressed state-hash preservation
+(`outcome = .suppressed → afterStateSha256 = beforeStateSha256`; `.error` may
+carry a post-revalidation failure state hash) and system-state SHA-256
+consistency. -/
 def validate (h : FaultInstructionEvidenceHeaderV1) : Except FaultAbiError Unit :=
-  if h.outcome != .applied && h.afterStateSha256 != h.beforeStateSha256 then
+  if h.outcome == .suppressed && h.afterStateSha256 != h.beforeStateSha256 then
     .error .capabilityInvariant
   else if h.version != 1 ||
       !(h.architecture == .x86_64 || h.architecture == .aarch64) ||
@@ -747,7 +751,7 @@ def detailValid (ev : FaultInstructionEvidenceV1) : Bool :=
   match ev.header.outcome, ev.header.mutationKind with
   | .suppressed, _ => ev.detail.size == 0
   | .applied, .resultCorrupt =>
-    ev.detail.size >= 8 && readFixed ev.detail 0 8 == FAULT_REGISTER_EVIDENCE_MAGIC_V1
+    (Crucible.Cpu.RegisterFile.decodeRegisterEvidence ev.detail).isOk
   | .applied, .replay =>
     if ev.header.opcodeClass == X86_PORT_IO_OPCODE_CLASS then
       ev.detail.size >= 8 &&
@@ -2489,15 +2493,16 @@ theorem instructionEvidence_rejects_bad_magic (bytes : ByteArray)
         simp [hpre, hbne, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
       simp [hhdr, bind, Except.bind]
 
-/-- Any non-applied instruction evidence record (`suppressed` or `error`) whose
-`afterStateSha256` differs from `beforeStateSha256` fails validation and encoding. -/
+/-- Any suppressed instruction evidence record whose `afterStateSha256` differs
+from `beforeStateSha256` fails validation and encoding. -/
 theorem instructionEvidence_rejects_non_applied_state_change (ev : FaultInstructionEvidenceV1)
-    (hnot : ev.header.outcome ≠ .applied)
+    (hsup : ev.header.outcome = .suppressed)
     (hdiff : ev.header.afterStateSha256 ≠ ev.header.beforeStateSha256) :
     ev.header.validate = .error .capabilityInvariant ∧
       ev.validate = .error .capabilityInvariant ∧
       encodeInstructionEvidence ev = .error .capabilityInvariant := by
-  have h1 : (ev.header.outcome != .applied) = true := bne_iff_ne.mpr hnot
+  have h1 : (ev.header.outcome == .suppressed) = true := by
+    rw [hsup]; rfl
   have h2 : (ev.header.afterStateSha256 != ev.header.beforeStateSha256) = true :=
     bne_iff_ne.mpr hdiff
   have hhdr : ev.header.validate = .error .capabilityInvariant := by
@@ -2510,6 +2515,38 @@ theorem instructionEvidence_rejects_non_applied_state_change (ev : FaultInstruct
     unfold encodeInstructionEvidence
     simp [hval, bind, Except.bind]
   exact ⟨hhdr, hval, henc⟩
+
+/-- Any applied `resultCorrupt` instruction evidence record whose detail bytes
+fail full `CRUCREG1` register-evidence decoding fails validation and encoding. -/
+theorem instructionEvidence_rejects_malformed_register_detail (ev : FaultInstructionEvidenceV1)
+    (hout : ev.header.outcome = .applied)
+    (hkind : ev.header.mutationKind = .resultCorrupt)
+    (hbad : (Crucible.Cpu.RegisterFile.decodeRegisterEvidence ev.detail).isOk = false) :
+    ev.validate = .error .capabilityInvariant ∧
+      encodeInstructionEvidence ev = .error .capabilityInvariant := by
+  have hdet : ev.detailValid = false := by
+    unfold FaultInstructionEvidenceV1.detailValid
+    simp [hout, hkind, hbad]
+  have hval : ev.validate = .error .capabilityInvariant := by
+    unfold FaultInstructionEvidenceV1.validate
+    cases hhdr : ev.header.validate with
+    | error err =>
+      -- `FaultInstructionEvidenceHeaderV1.validate` only returns `.capabilityInvariant`.
+      have herr : err = .capabilityInvariant := by
+        unfold FaultInstructionEvidenceHeaderV1.validate at hhdr
+        split at hhdr
+        · injection hhdr with heq; exact heq.symm
+        · split at hhdr
+          · injection hhdr with heq; exact heq.symm
+          · cases hhdr
+      subst herr
+      simp [bind, Except.bind]
+    | ok _ =>
+      simp [hdet, throw, throwThe, MonadExceptOf.throw, bind, Except.bind]
+  have henc : encodeInstructionEvidence ev = .error .capabilityInvariant := by
+    unfold encodeInstructionEvidence
+    simp [hval, bind, Except.bind]
+  exact ⟨hval, henc⟩
 
 /-! ### Instruction-boundary safety and liveness theorems -/
 

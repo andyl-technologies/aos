@@ -535,6 +535,7 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 after_hash: result_header.after_hash,
             };
             applied = true;
+            self.emit_memory_batch_domain_event(&prepared);
             if let Some(batches) = committed_batches.as_mut() {
                 batches
                     .entry((prepared.node.name.clone(), prepared.coordinate))
@@ -595,6 +596,7 @@ impl FaultActionSink for QemuFaultActionSink<'_> {
                 result,
                 FaultResultStatus::Applied,
             )?;
+            self.emit_typed_action_domain_event(&prepared, sequence, &evidence);
             let evidence_hash = typed_node_application_evidence_hash(&evidence, coordinate);
             let action = prepared.action_id;
             let committed_id = prepared.action.committed_state_id();

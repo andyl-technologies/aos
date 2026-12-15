@@ -4,7 +4,7 @@
  *
  * Copyright (c) 2026 ANDYL Technologies
  *
- * SPDX-License-Identifier: GPL-2.0-or-later
+ * SPDX-License-Identifier: GPL-2.0-only
  */
 
 #include <glib.h>
@@ -44,18 +44,35 @@ static uint16_t command_kind;
 static bool expect_prepare_rejection;
 static bool expect_read_event;
 static bool expect_read_error_flag;
+static bool expect_recovery_step;
 static const char *expected_magic;
+static char *primary_source_name;
+static uint32_t configured_monotonicity = 2;
 
 static bool result_applied;
+static bool recovery_applied;
 static bool primary_event_observed;
+static unsigned int primary_events_observed;
 static bool read_event_observed;
 static bool finished;
 static bool initialized;
 static bool command_submitted;
+static uint64_t last_submitted_target_icount;
+static bool last_submitted_prepare_only;
 static GByteArray *guest_ready;
 static uint8_t *payload;
 static size_t payload_len;
+static uint8_t *recovery_payload;
+static size_t recovery_payload_len;
 static struct qemu_plugin_crucible_fault_command command;
+
+static uint64_t get_u64(const uint8_t *bytes)
+{
+    uint64_t lo = crucible_test_event_u32(bytes);
+    uint64_t hi = crucible_test_event_u32(bytes + 4);
+
+    return lo | (hi << 32);
+}
 
 static void fail(const char *message)
 {
@@ -167,7 +184,8 @@ static void append_json(GByteArray *bytes, uint16_t tag, const char *json)
 }
 
 static void append_header(GByteArray *bytes, uint16_t kind, uint16_t operation,
-                          uint16_t model_phase, uint16_t field_count)
+                          uint16_t model_phase, uint64_t generation,
+                          uint16_t field_count)
 {
     uint8_t header[CRUCIBLE_NODE_FAULT_PAYLOAD_HEADER_V1_BYTES] = { 0 };
 
@@ -180,9 +198,9 @@ static void append_header(GByteArray *bytes, uint16_t kind, uint16_t operation,
             CRUCIBLE_NODE_FAULT_TARGET_CLOCK);
     put_u16(header + CRUCIBLE_NODE_FAULT_PAYLOAD_MODEL_PHASE_OFFSET,
             model_phase);
-    put_u64(header + CRUCIBLE_NODE_FAULT_PAYLOAD_GENERATION_OFFSET, 1);
+    put_u64(header + CRUCIBLE_NODE_FAULT_PAYLOAD_GENERATION_OFFSET, generation);
     memset(header + CRUCIBLE_NODE_FAULT_PAYLOAD_ACTION_HASH_OFFSET,
-           (uint8_t)(0x50 + (uint8_t)case_kind), 32);
+           (uint8_t)(0x50 + (uint8_t)case_kind + (uint8_t)(generation - 1)), 32);
     memset(header + CRUCIBLE_NODE_FAULT_PAYLOAD_TARGET_HASH_OFFSET, 0x62, 32);
     memset(header + CRUCIBLE_NODE_FAULT_PAYLOAD_SCHEMA_HASH_OFFSET, 0x63, 32);
     put_u16(header + CRUCIBLE_NODE_FAULT_PAYLOAD_FIELD_COUNT_OFFSET,
@@ -199,7 +217,7 @@ static uint8_t *build_clock_transform_payload(
     g_autoptr(GByteArray) bytes = g_byte_array_sized_new(512);
 
     append_header(bytes, CRUCIBLE_FAULT_COMMAND_CLOCK_TRANSFORM, operation,
-                  CRUCIBLE_MODEL_PHASE_CLOCK_READ, 9);
+                  CRUCIBLE_MODEL_PHASE_CLOCK_READ, 1, 9);
     append_hash(bytes, CRUCIBLE_NODE_FAULT_FIELD_P1, source_id);
     append_u32(bytes, CRUCIBLE_NODE_FAULT_FIELD_P2, kind);
     append_i64(bytes, CRUCIBLE_NODE_FAULT_FIELD_P3, signed_val);
@@ -218,14 +236,14 @@ static uint8_t *build_clock_transform_payload(
 }
 
 static uint8_t *build_clock_source_state_payload(
-    const uint8_t source_id[32], const char *transition_json,
-    const char *sync_json, size_t *length)
+    const uint8_t source_id[32], uint64_t generation,
+    const char *transition_json, const char *sync_json, size_t *length)
 {
     g_autoptr(GByteArray) bytes = g_byte_array_sized_new(512);
 
     append_header(bytes, CRUCIBLE_FAULT_COMMAND_CLOCK_SOURCE_STATE,
                   CRUCIBLE_NODE_FAULT_OPERATION_UPSERT,
-                  CRUCIBLE_MODEL_PHASE_SOURCE_SWITCH, 4);
+                  CRUCIBLE_MODEL_PHASE_SOURCE_SWITCH, generation, 4);
     append_hash_set_single(bytes, CRUCIBLE_NODE_FAULT_FIELD_P1, source_id);
     append_json(bytes, CRUCIBLE_NODE_FAULT_FIELD_P2, transition_json);
     append_json(bytes, CRUCIBLE_NODE_FAULT_FIELD_P3, sync_json);
@@ -237,6 +255,10 @@ static uint8_t *build_clock_source_state_payload(
 static void maybe_finish(void)
 {
     if (finished || !result_applied || !primary_event_observed) {
+        return;
+    }
+    if (expect_recovery_step &&
+        (!recovery_applied || primary_events_observed < 2)) {
         return;
     }
     if (expect_read_event && !read_event_observed) {
@@ -276,11 +298,59 @@ static void poll_events(void)
             evidence_len < 16) {
             fail("clock fault event was unauthenticated or malformed");
         }
+        if (memcmp(evidence, "CRUCCIM2", 8) == 0 && evidence_len >= 40) {
+            uint64_t obs_icount = get_u64(evidence + 16);
+            uint64_t raw_ps = get_u64(evidence + 24);
+            uint64_t observed_ps = get_u64(evidence + 32);
+
+            g_printerr(
+                "CRUCIBLE_CLOCK_MODEL_EVENT architecture=%u case=%s source=%s "
+                "magic=CRUCCIM2 op=set_transform observed_icount=%" G_GUINT64_FORMAT
+                " raw_ps=%" G_GUINT64_FORMAT " observed_ps=%" G_GUINT64_FORMAT
+                " monotonicity=%u old_state=1 new_state=1 read_error=0\n",
+                architecture, case_name,
+                primary_source_name ? primary_source_name : "primary",
+                obs_icount, raw_ps, observed_ps, configured_monotonicity);
+        } else if (memcmp(evidence, "CRUCCSE2", 8) == 0 && evidence_len >= 56) {
+            uint32_t old_state = crucible_test_event_u32(evidence + 12);
+            uint32_t new_state = crucible_test_event_u32(evidence + 16);
+            uint64_t raw_ps = get_u64(evidence + 32);
+            uint64_t anchor_ps = get_u64(evidence + 48);
+
+            if (expect_recovery_step) {
+                if (primary_events_observed == 0) {
+                    if (old_state != 1 || new_state != 2) {
+                        fail("recovery step 1 did not transition healthy->degraded");
+                    }
+                } else if (primary_events_observed == 1) {
+                    if (old_state != 2 || new_state != 1) {
+                        fail("recovery step 2 did not transition degraded->healthy");
+                    }
+                }
+            }
+            g_printerr(
+                "CRUCIBLE_CLOCK_MODEL_EVENT architecture=%u case=%s source=%s "
+                "magic=CRUCCSE2 op=transition_source observed_icount=%" G_GUINT64_FORMAT
+                " raw_ps=%" G_GUINT64_FORMAT " observed_ps=%" G_GUINT64_FORMAT
+                " monotonicity=%u old_state=%u new_state=%u read_error=0\n",
+                architecture, case_name,
+                primary_source_name ? primary_source_name : "primary",
+                qemu_plugin_icount_raw(), raw_ps, anchor_ps,
+                configured_monotonicity, old_state, new_state);
+        }
         if (expected_magic && memcmp(evidence, expected_magic, 8) == 0) {
             primary_event_observed = true;
+            primary_events_observed++;
         }
         if (memcmp(evidence, "CRUCCRE2", 8) == 0) {
             uint32_t read_error_word = crucible_test_event_u32(evidence + 12);
+            uint64_t obs_icount = evidence_len >= 48 ? get_u64(evidence + 16) : 0;
+            uint64_t raw_ps = evidence_len >= 48 ? get_u64(evidence + 32) : 0;
+            uint64_t final_ps = evidence_len >= 48 ? get_u64(evidence + 40) : 0;
+            uint32_t mono = evidence_len >= 116 ?
+                crucible_test_event_u32(evidence + 104) : configured_monotonicity;
+            uint32_t src_state = evidence_len >= 116 ?
+                crucible_test_event_u32(evidence + 112) : 1;
 
             if (expect_read_error_flag && read_error_word != 1) {
                 fail("expected read_error=1 in CRUCCRE2 read evidence");
@@ -288,15 +358,26 @@ static void poll_events(void)
             if (!expect_read_error_flag && read_error_word != 0) {
                 fail("unexpected read_error=1 in CRUCCRE2 read evidence");
             }
+            g_printerr(
+                "CRUCIBLE_CLOCK_MODEL_EVENT architecture=%u case=%s source=%s "
+                "magic=CRUCCRE2 op=read_clock observed_icount=%" G_GUINT64_FORMAT
+                " raw_ps=%" G_GUINT64_FORMAT " observed_ps=%" G_GUINT64_FORMAT
+                " monotonicity=%u old_state=%u new_state=%u read_error=%u\n",
+                architecture, case_name,
+                primary_source_name ? primary_source_name : "primary",
+                obs_icount, raw_ps, final_ps, mono, src_state, src_state,
+                read_error_word);
             read_event_observed = true;
         }
     } while (status == 1);
     maybe_finish();
 }
 
-static void submit(uint64_t sequence, uint64_t target_icount,
-                   uint64_t target_tick, bool prepare_only,
-                   const uint8_t precondition[32])
+static void submit_payload(uint64_t sequence, uint64_t target_icount,
+                           uint64_t target_tick, bool prepare_only,
+                           const uint8_t precondition[32],
+                           const uint8_t *active_payload,
+                           size_t active_payload_len)
 {
     command.command_flags = prepare_only ?
         CRUCIBLE_FAULT_COMMAND_FLAG_PREPARE_ONLY : 0;
@@ -305,12 +386,15 @@ static void submit(uint64_t sequence, uint64_t target_icount,
     command.authorization_ceiling_icount = target_icount;
     command.target_tick = target_tick;
     command.authorization_ceiling_tick = target_tick;
+    last_submitted_target_icount = target_icount;
+    last_submitted_prepare_only = prepare_only;
     if (precondition) {
         memcpy(command.expected_precondition_hash, precondition, 32);
     } else {
         memset(command.expected_precondition_hash, 0, 32);
     }
-    if (qemu_plugin_crucible_fault_submit(&command, payload, payload_len) != 0) {
+    if (qemu_plugin_crucible_fault_submit(
+            &command, active_payload, active_payload_len) != 0) {
         fail("clock fault command submission was rejected");
     }
     qemu_plugin_force_vcpu_exit();
@@ -339,6 +423,14 @@ static void completion(void *opaque)
     if (status != 1 || result.command_kind != command_kind) {
         fail("clock fault command completion was absent or malformed");
     }
+    g_printerr(
+        "CRUCIBLE_CLOCK_FE_EVENT architecture=%u case=%s seq=%" G_GUINT64_FORMAT
+        " kind=%u phase=%u prepare_only=%u status=%u target_icount=%" G_GUINT64_FORMAT
+        " observed_icount=%" G_GUINT64_FORMAT " observed_tick=%" G_GUINT64_FORMAT "\n",
+        architecture, case_name, result.command_sequence, result.command_kind,
+        command.phase, last_submitted_prepare_only ? 1 : 0, result.status,
+        last_submitted_target_icount, result.observed_icount,
+        result.observed_tick);
     if (expect_prepare_rejection) {
         if (result.command_sequence == 1 &&
             (result.status == CRUCIBLE_FAULT_STATUS_UNSUPPORTED_CAPABILITY ||
@@ -361,13 +453,43 @@ static void completion(void *opaque)
             next_aligned_icount(result.observed_icount, 16);
         uint64_t commit_delta = commit_icount - result.observed_icount;
 
-        submit(2, commit_icount,
-               result.observed_tick +
-                   commit_delta * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
-               false, result.before_hash);
+        submit_payload(2, commit_icount,
+                       result.observed_tick +
+                           commit_delta * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                       false, result.before_hash, payload, payload_len);
     } else if (result.command_sequence == 2 &&
                result.status == CRUCIBLE_FAULT_STATUS_APPLIED) {
         result_applied = true;
+        if (expect_recovery_step) {
+            uint64_t prep_recovery_icount =
+                next_aligned_icount(result.observed_icount, 16);
+            uint64_t prep_recovery_delta =
+                prep_recovery_icount - result.observed_icount;
+
+            poll_events();
+            submit_payload(3, prep_recovery_icount,
+                           result.observed_tick +
+                               prep_recovery_delta *
+                                   CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                           true, NULL, recovery_payload, recovery_payload_len);
+            return;
+        }
+    } else if (expect_recovery_step && result.command_sequence == 3 &&
+               result.status == CRUCIBLE_FAULT_STATUS_PREPARED) {
+        uint64_t commit_recovery_icount =
+            next_aligned_icount(result.observed_icount, 16);
+        uint64_t commit_recovery_delta =
+            commit_recovery_icount - result.observed_icount;
+
+        submit_payload(4, commit_recovery_icount,
+                       result.observed_tick +
+                           commit_recovery_delta *
+                               CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                       false, result.before_hash, recovery_payload,
+                       recovery_payload_len);
+    } else if (expect_recovery_step && result.command_sequence == 4 &&
+               result.status == CRUCIBLE_FAULT_STATUS_APPLIED) {
+        recovery_applied = true;
     } else {
         g_printerr("clock result status=%u sequence=%" G_GUINT64_FORMAT
                    " kind=%u payload_len=%zu\n",
@@ -401,10 +523,10 @@ static void tb_exec(unsigned int cpu_index, void *opaque)
         command_submitted = true;
         prepare_icount = next_aligned_icount(icount, 2048);
         prepare_delta = prepare_icount - icount;
-        submit(1, prepare_icount,
-               (uint64_t)tick +
-                   prepare_delta * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
-               true, NULL);
+        submit_payload(1, prepare_icount,
+                       (uint64_t)tick +
+                           prepare_delta * CRUCIBLE_SHMEM_TICKS_PER_INSTRUCTION,
+                       true, NULL, payload, payload_len);
     }
     poll_events();
 }
@@ -421,11 +543,14 @@ static void at_exit(void *opaque)
     (void)opaque;
     poll_events();
     if (!finished) {
-        g_printerr("clock fixture state result=%d primary_event=%d read_event=%d\n",
-                   result_applied, primary_event_observed, read_event_observed);
+        g_printerr("clock fixture state result=%d recovery=%d primary_events=%u read_event=%d\n",
+                   result_applied, recovery_applied, primary_events_observed,
+                   read_event_observed);
         fail("QEMU exited before the clock mutation was observed");
     }
     g_free(payload);
+    g_free(recovery_payload);
+    g_free(primary_source_name);
     g_byte_array_unref(guest_ready);
 }
 
@@ -581,23 +706,28 @@ static void initialize_clock(void)
     fallback_index = select_row_by_id(rows, row_count, fallback_preferred,
                                       primary_index,
                                       rows[primary_index].base_domain);
+    primary_source_name = g_strdup(rows[primary_index].id ?
+                                   rows[primary_index].id : "primary");
     crucible_test_identity(primary_identity, 0x40, primary_index + 1);
 
     switch (case_kind) {
     case CASE_OFFSET_CLAMP_FIRE:
         expected_magic = "CRUCCIM2";
+        configured_monotonicity = 2;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_APPLY,
             1, 1000000, 1, 1, 0, NULL, 2, 1, &payload_len);
         break;
     case CASE_DRIFT_ALLOW_RESCHEDULE:
         expected_magic = "CRUCCIM2";
+        configured_monotonicity = 1;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_APPLY,
             2, 0, 1000001, 1000000, 0, NULL, 1, 3, &payload_len);
         break;
     case CASE_JUMP_FAULT_DROP:
         expected_magic = "CRUCCIM2";
+        configured_monotonicity = 3;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_APPLY,
             3, -10000, 1, 1, 0, NULL, 3, 2, &payload_len);
@@ -605,6 +735,7 @@ static void initialize_clock(void)
     case CASE_FREEZE_RESUME:
         expected_magic = "CRUCCRE2";
         expect_read_event = true;
+        configured_monotonicity = 2;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_UPSERT,
             4, 0, 1, 1, 2000000, "\"resume_from_frozen\"", 2, 1, &payload_len);
@@ -612,6 +743,7 @@ static void initialize_clock(void)
     case CASE_FREEZE_CATCH_UP:
         expected_magic = "CRUCCRE2";
         expect_read_event = true;
+        configured_monotonicity = 1;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_UPSERT,
             4, 0, 1, 1, 2100000, "\"catch_up_jump\"", 1, 2, &payload_len);
@@ -619,6 +751,7 @@ static void initialize_clock(void)
     case CASE_JITTER_TABLE:
         expected_magic = "CRUCCRE2";
         expect_read_event = true;
+        configured_monotonicity = 2;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_UPSERT,
             5, 0, 1, 1, 50, "[-50,0,50]", 2, 3, &payload_len);
@@ -626,6 +759,7 @@ static void initialize_clock(void)
     case CASE_WANDER_PROCESS:
         expected_magic = "CRUCCRE2";
         expect_read_event = true;
+        configured_monotonicity = 2;
         payload = build_clock_transform_payload(
             primary_identity, CRUCIBLE_NODE_FAULT_OPERATION_UPSERT,
             6, 0, 1, 1, 0,
@@ -638,21 +772,30 @@ static void initialize_clock(void)
     case CASE_SOURCE_DEGRADED_STEP:
         expected_magic = "CRUCCSE2";
         payload = build_clock_source_state_payload(
-            primary_identity, "{\"kind\":\"degraded\"}",
+            primary_identity, 1, "{\"kind\":\"degraded\"}",
             "{\"kind\":\"step\"}", &payload_len);
         break;
     case CASE_SOURCE_HEALTHY_STEP:
+        expected_magic = "CRUCCSE2";
+        payload = build_clock_source_state_payload(
+            primary_identity, 1, "{\"kind\":\"healthy\"}",
+            "{\"kind\":\"step\"}", &payload_len);
+        break;
     case CASE_SOURCE_RECOVERED_STEP:
     case CASE_SOURCE_FINAL_HEALTHY:
         expected_magic = "CRUCCSE2";
+        expect_recovery_step = true;
         payload = build_clock_source_state_payload(
-            primary_identity, "{\"kind\":\"healthy\"}",
+            primary_identity, 1, "{\"kind\":\"degraded\"}",
             "{\"kind\":\"step\"}", &payload_len);
+        recovery_payload = build_clock_source_state_payload(
+            primary_identity, 2, "{\"kind\":\"healthy\"}",
+            "{\"kind\":\"step\"}", &recovery_payload_len);
         break;
     case CASE_SOURCE_FAILED_STOP:
         expected_magic = "CRUCCSE2";
         payload = build_clock_source_state_payload(
-            primary_identity,
+            primary_identity, 1,
             "{\"kind\":\"failed\",\"parameters\":{\"behavior\":\"stop\"}}",
             "{\"kind\":\"step\"}", &payload_len);
         break;
@@ -665,7 +808,7 @@ static void initialize_clock(void)
             expect_read_error_flag = true;
         }
         payload = build_clock_source_state_payload(
-            primary_identity,
+            primary_identity, 1,
             "{\"kind\":\"failed\",\"parameters\":{\"behavior\":\"read_error\"}}",
             "{\"kind\":\"step\"}", &payload_len);
         break;
@@ -676,7 +819,7 @@ static void initialize_clock(void)
 
         expected_magic = "CRUCCSE2";
         payload = build_clock_source_state_payload(
-            primary_identity, transition,
+            primary_identity, 1, transition,
             "{\"kind\":\"slew\",\"parameters\":{"
             "\"rate\":{\"denominator\":16,\"numerator\":1},"
             "\"threshold_nanos\":1000}}",

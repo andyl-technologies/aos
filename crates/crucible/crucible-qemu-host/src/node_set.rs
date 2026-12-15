@@ -8,9 +8,11 @@
 use std::collections::BTreeMap;
 #[cfg(target_os = "linux")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::thread;
 
+use crucible_engine::formal_trace::{FormalEventSink, FormalSinkSlot};
 use crucible_engine::{
     BackendEffect, BackendError, BackendNetworkOutput, BackendPhysicalStop, BackendRngEvidence,
     BackendSnapshot, FingerprintSample, Icount, NodeId, ObservableEvent, SimulationBackend,
@@ -157,6 +159,7 @@ pub struct QemuNodeSet {
     parked_campaign_markers: BTreeMap<NodeId, QemuParkedCampaignMarker>,
     retained_observable_events: Vec<ObservableEvent>,
     last_host_parallelism: Option<QemuHostParallelismEvidence>,
+    formal_sink: FormalSinkSlot,
 }
 
 /// One QEMU VMStop bound to a campaign marker and its exact retired count.
@@ -235,12 +238,30 @@ enum PendingSelectableRetention {
 }
 
 impl QemuNodeSet {
+    /// Attaches a zero-perturbation formal-trace observer sink to every live
+    /// node in this set and to any node inserted subsequently.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to every live
+    /// node in this set.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+        for (node_id, backend) in &mut self.nodes {
+            backend.set_formal_sink(&node_id.name, self.formal_sink.cloned_sink());
+        }
+    }
+
     /// Inserts a live node under its scheduler identity.
     ///
     /// Returns the prior node when `node` was already present.
-    pub fn insert(&mut self, node: NodeId, backend: QemuNode) -> Option<QemuNode> {
+    pub fn insert(&mut self, node: NodeId, mut backend: QemuNode) -> Option<QemuNode> {
         self.permanently_closed.retain(|closed| closed != &node);
         self.parked_campaign_markers.remove(&node);
+        backend.set_formal_sink(&node.name, self.formal_sink.cloned_sink());
         self.nodes.insert(node, backend)
     }
 

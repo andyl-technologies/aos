@@ -4013,6 +4013,7 @@ fn clock_overdue_code(name: &str) -> Result<u32, Box<dyn Error>> {
     }
 }
 
+// crucible-lint: allow rust-allow -- test helper mirrors the independent P1-P8 clock-transform payload fields.
 #[allow(clippy::too_many_arguments)]
 fn build_clock_transform_payload_v1(
     source_hash: [u8; 32],

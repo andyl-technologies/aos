@@ -604,6 +604,17 @@ impl QemuHostIoRuntime for QemuLiveHostIoRuntime {
         Ok(())
     }
 
+    fn set_formal_sink(
+        &mut self,
+        node_id: &str,
+        sink: Option<std::sync::Arc<dyn crucible_engine::formal_trace::FormalEventSink>>,
+    ) {
+        if let Some(accelerator) = self.accelerator.as_mut() {
+            accelerator.set_node_id(node_id);
+            accelerator.set_formal_sink(sink);
+        }
+    }
+
     fn yield_to_control_plane(&mut self) -> Result<(), QemuAsyncDriverRuntimeError> {
         Ok(())
     }

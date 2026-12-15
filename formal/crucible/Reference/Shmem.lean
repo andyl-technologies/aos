@@ -432,7 +432,11 @@ private def stepLiveShmemRr (s : ShmemRrState) (ev : Json) :
   | "rr_boundary_exec_state" | "rr_boundary_fault_mask" =>
     let (accepted, refusal?, nextRr) ← Reference.RrBoundary.stepLiveTraceEvent s.rrRules s.rr ev
     return (accepted, refusal?, { s with rr := nextRr })
-  | other => .error s!"unknown live shmem-rr event kind '{other}'"
+  | other =>
+    if Reference.Protocol.shmemRrSiblingKinds.contains other then
+      return (true, none, s)
+    else
+      .error s!"unknown live shmem-rr event kind '{other}'"
 
 /-- Steps one abstract `"op"` event against `ShmemRrState`. -/
 private def stepAbstractShmemRr (s : ShmemRrState) (ev : Json) :

@@ -101,6 +101,7 @@ impl ProductionFaultRuntime {
             lifecycle_work_in_flight: None,
             lifecycle_release_in_flight: None,
             pending_search_choices: self.pending_search_choices.clone(),
+            formal_sink: self.formal_sink.clone(),
         })
     }
 
@@ -183,7 +184,51 @@ impl ProductionFaultRuntime {
             lifecycle_work_in_flight: None,
             lifecycle_release_in_flight: None,
             pending_search_choices: Vec::new(),
+            formal_sink: FormalSinkSlot::none(),
         })
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to this runtime.
+    ///
+    /// The sink is forwarded to every [`ProductionFaultActionSink`] constructed
+    /// during boundary and opportunity evaluation and is also used to emit
+    /// [`FormalTraceEvent::FaultEngineVmStateEvent`] snapshot/restore markers.
+    /// Observer state is excluded from checkpoints and never perturbs
+    /// simulation behavior.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to this runtime.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+    }
+
+    /// Emits [`FormalTraceEvent::FaultEngineVmStateEvent`] (`op: "restore"`)
+    /// markers on [`TraceChannel::FAULT_SIGNAL`] for every live node in `nodes`
+    /// when a formal sink is attached and enabled.
+    pub fn emit_vmstate_restore(&self, nodes: &QemuNodeSet) {
+        if !self.formal_sink.is_enabled(TraceChannel::FAULT_SIGNAL) {
+            return;
+        }
+        let mut node_names = nodes
+            .node_ids()
+            .map(|id| id.name.as_str())
+            .collect::<Vec<_>>();
+        node_names.sort_unstable();
+        let rule_count = self.qemu_active_rule_ids.len();
+        for node in node_names {
+            self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+                FormalTraceEvent::FaultEngineVmStateEvent {
+                    node: node.to_owned(),
+                    op: String::from("restore"),
+                    active_applying_count: 0,
+                    rule_count,
+                }
+            });
+        }
     }
 
     /// Restores one authenticated production continuation.
@@ -413,6 +458,7 @@ impl ProductionFaultRuntime {
             lifecycle_work_in_flight: None,
             lifecycle_release_in_flight: None,
             pending_search_choices: Vec::new(),
+            formal_sink: FormalSinkSlot::none(),
         })
     }
 

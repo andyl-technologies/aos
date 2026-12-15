@@ -70,7 +70,7 @@ pub(super) fn validate_campaign_replay_command(command: &CampaignCommand) -> Res
     args.formal_oracle.validate_static()?;
     if args.hash_only && args.formal_oracle.has_attached_oracles() {
         return Err(usage_error(
-            "--formal-model and --workload-oracle require live QEMU replay and cannot be combined with --hash-only",
+            "--formal-model, --workload-oracle, and --formal-resolution require live QEMU replay and cannot be combined with --hash-only",
         ));
     }
     campaign_name(&args.name)?;

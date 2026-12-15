@@ -506,6 +506,16 @@ impl QemuNode {
         Ok(())
     }
 
+    /// Replaces or clears the zero-perturbation formal-trace observer sink on
+    /// this node's host-I/O servicers.
+    pub fn set_formal_sink(
+        &mut self,
+        node_id: &str,
+        sink: Option<std::sync::Arc<dyn crucible_engine::formal_trace::FormalEventSink>>,
+    ) {
+        self.host_io_runtime.set_formal_sink(node_id, sink);
+    }
+
     /// Returns whether a block or 9p fault coordinator is installed on this node.
     #[must_use]
     pub(crate) const fn has_fault_coordinator(&self) -> bool {

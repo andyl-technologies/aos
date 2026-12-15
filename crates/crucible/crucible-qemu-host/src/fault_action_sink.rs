@@ -38,6 +38,8 @@ use std::sync::Arc;
 mod event_staging;
 #[path = "fault_action_sink/evidence.rs"]
 mod evidence;
+#[path = "fault_action_sink/formal_events.rs"]
+mod formal_events;
 #[path = "fault_action_sink/memory_payload.rs"]
 mod memory_payload;
 #[path = "fault_action_sink/node_payload.rs"]
@@ -160,9 +162,9 @@ impl<'a> QemuFaultActionSink<'a> {
 
     /// Attaches a zero-perturbation formal-trace observer sink to this transaction sink.
     ///
-    /// Events are emitted lazily on [`TraceChannel::FaultSignal`] and never
-    /// allocate or influence simulation state when no sink is attached or the
-    /// channel is disabled.
+    /// Events are emitted lazily on [`TraceChannel::FAULT_SIGNAL`] and
+    /// [`TraceChannel::SHMEM_RR`] and never allocate or influence simulation
+    /// state when no sink is attached or the channel is disabled.
     #[must_use]
     pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
         self.set_formal_sink(Some(sink));

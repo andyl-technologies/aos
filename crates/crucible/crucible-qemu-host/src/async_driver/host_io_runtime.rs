@@ -403,6 +403,15 @@ pub trait QemuHostIoRuntime: Send {
         ))
     }
 
+    /// Replaces or clears the zero-perturbation formal-trace observer sink on
+    /// attached host-I/O servicers (such as the live accelerator servicer).
+    fn set_formal_sink(
+        &mut self,
+        _node_id: &str,
+        _sink: Option<std::sync::Arc<dyn crucible_engine::formal_trace::FormalEventSink>>,
+    ) {
+    }
+
     /// Yields once so control-plane work can run between quanta.
     ///
     /// # Errors

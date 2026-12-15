@@ -25,6 +25,29 @@ namespace Reference.Protocol
 /-- Wire protocol identifier negotiated in `hello`. -/
 def protocolVersion : String := "crucible.formal-oracle.v1"
 
+/-- Known live `FormalTraceEvent` kinds carried on `TraceChannel.faultSignal`.
+Multiple concurrent oracles subscribe to `FAULT_SIGNAL` under
+`--formal-resolution fault-boundary`; sibling event kinds owned by another
+oracle on the same channel are accepted as observational no-ops while unknown
+kinds still fail closed. -/
+def faultSignalSiblingKinds : List String :=
+  ["applied_fault_observed",
+   "fault_binding_2pc_transition",
+   "fault_mirror_action_synced",
+   "fault_engine_command_transition",
+   "fault_engine_boundary_batch",
+   "fault_engine_vmstate_event",
+   "clock_model_transition",
+   "cpu_fault_slice_transition",
+   "accelerator_transition"]
+
+/-- Known live `FormalTraceEvent` kinds carried on `TraceChannel.shmemRr`. -/
+def shmemRrSiblingKinds : List String :=
+  ["shmem_slot_snapshot",
+   "rr_boundary_transition",
+   "rr_machine_transition",
+   "control_lifecycle_transition"]
+
 /-- Upper bound on a single length-prefixed frame (64 MiB). -/
 def maxFrameBytes : Nat := 64 * 1024 * 1024
 
