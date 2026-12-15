@@ -6,17 +6,19 @@
 //! offset  0: u32 nr                   (syscall number)
 //! offset  4: u32 arch                 (AUDIT_ARCH_*)
 //! offset  8: u64 instruction_pointer
-//! offset 16: u64 args[0]              (fd for ioctl)
-//! offset 24: u64 args[1]              (request command for ioctl; lo=24, hi=28 on LE)
+//! offset 16: u64 args[0]              (e.g. flags for clone, domain for socket, option for prctl)
+//! offset 24: u64 args[1]              (e.g. request command for ioctl; lo=24, hi=28 on LE)
+//! offset 32..64: u64 args[2..6]
 //! ```
 //!
 //! Both [`SeccompDenylist`] and [`SeccompAllowlist`] compile strictly forward
 //! classic BPF programs whose jump offsets are bounded below `u8::MAX` by
-//! emitting comparisons in fixed-size chunks. On `x86_64`, the prologue also
-//! kills any syscall with [`X32_SYSCALL_BIT`] set so x32 ABI numbers cannot
-//! bypass native syscall tables.
+//! emitting comparisons in fixed-size chunks (with 32-bit `BPF_JA` trampolines
+//! whenever an argument-filtered rule body exceeds `u8::MAX` instructions). On
+//! `x86_64`, the prologue also kills any syscall with [`X32_SYSCALL_BIT`] set
+//! so x32 ABI numbers cannot bypass native syscall tables.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 
 use thiserror::Error;
@@ -64,18 +66,53 @@ const SECCOMP_SET_MODE_FILTER: libc::c_uint = 1;
 // Offsets within `struct seccomp_data` on 64-bit little-endian Linux.
 const OFFSET_NR: u32 = 0;
 const OFFSET_ARCH: u32 = 4;
+const OFFSET_ARGS_BASE: u32 = 16;
 const OFFSET_ARG1_LO: u32 = 24;
-const OFFSET_ARG1_HI: u32 = 28;
 
 // Classic BPF opcode components from `<linux/filter.h>`.
 const BPF_LD: u16 = 0x00;
+const BPF_ALU: u16 = 0x04;
 const BPF_JMP: u16 = 0x05;
 const BPF_RET: u16 = 0x06;
 const BPF_W: u16 = 0x00;
 const BPF_ABS: u16 = 0x20;
+const BPF_JA: u16 = 0x00;
 const BPF_JEQ: u16 = 0x10;
 const BPF_JGE: u16 = 0x30;
+const BPF_JSET: u16 = 0x40;
+const BPF_AND: u16 = 0x50;
 const BPF_K: u16 = 0x00;
+
+/// Identifies one of the six 64-bit syscall arguments in `struct seccomp_data`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum SyscallArg {
+    /// First syscall argument (`args[0]`, byte offset 16).
+    Arg0 = 0,
+    /// Second syscall argument (`args[1]`, byte offset 24).
+    Arg1 = 1,
+    /// Third syscall argument (`args[2]`, byte offset 32).
+    Arg2 = 2,
+    /// Fourth syscall argument (`args[3]`, byte offset 40).
+    Arg3 = 3,
+    /// Fifth syscall argument (`args[4]`, byte offset 48).
+    Arg4 = 4,
+    /// Sixth syscall argument (`args[5]`, byte offset 56).
+    Arg5 = 5,
+}
+
+impl SyscallArg {
+    /// Byte offset of the low 32 bits of this argument on 64-bit little-endian Linux.
+    #[must_use]
+    pub const fn offset_lo(self) -> u32 {
+        OFFSET_ARGS_BASE + (self as u32) * 8
+    }
+
+    /// Byte offset of the high 32 bits of this argument on 64-bit little-endian Linux.
+    #[must_use]
+    pub const fn offset_hi(self) -> u32 {
+        self.offset_lo() + 4
+    }
+}
 
 // Maximum comparisons per shared-return chunk so `jt` never exceeds `u8::MAX`.
 const MATCH_CHUNK_SIZE: usize = 200;
@@ -334,13 +371,34 @@ impl SeccompDenylist {
     }
 }
 
-/// Default-deny seccomp filter that allows only specified syscalls and
-/// explicitly permitted `ioctl` request codes.
+/// Per-argument bitmask constraint requiring all bits in `required` and
+/// forbidding every bit in `forbidden` on the canonical low 32 bits of an
+/// argument (with zero upper 32 bits).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ArgBitmaskConstraint {
+    required: u32,
+    forbidden: u32,
+}
+
+/// Argument-level allow constraints attached to a single syscall number.
+///
+/// Every constraint recorded for a syscall must hold for the syscall to be
+/// allowed (logical AND).
+#[derive(Clone, Debug, Default)]
+struct SyscallArgConstraints {
+    values: BTreeMap<SyscallArg, BTreeSet<u32>>,
+    masks: BTreeMap<SyscallArg, ArgBitmaskConstraint>,
+}
+
+/// Default-deny seccomp filter that allows only specified syscalls,
+/// argument-filtered syscalls (including `ioctl` request codes), and optional
+/// per-syscall errno overrides.
 #[derive(Clone, Debug)]
 pub struct SeccompAllowlist {
     default_errno: u16,
     allowed_syscalls: BTreeSet<u32>,
-    allowed_ioctl_commands: BTreeSet<u32>,
+    denied_syscall_errnos: BTreeMap<u32, u16>,
+    arg_constraints: BTreeMap<u32, SyscallArgConstraints>,
 }
 
 impl Default for SeccompAllowlist {
@@ -364,11 +422,17 @@ impl SeccompAllowlist {
         Self {
             default_errno: errno,
             allowed_syscalls: BTreeSet::new(),
-            allowed_ioctl_commands: BTreeSet::new(),
+            denied_syscall_errnos: BTreeMap::new(),
+            arg_constraints: BTreeMap::new(),
         }
     }
 
     /// Allows syscall `nr` unconditionally.
+    ///
+    /// Explicit errno overrides ([`Self::deny_syscall_with_errno`]) and
+    /// argument filters ([`Self::allow_syscall_arg_values`],
+    /// [`Self::allow_syscall_arg_mask`], [`Self::allow_ioctl_command`]) always
+    /// take precedence over an unconditional allow for the same syscall number.
     #[must_use]
     pub fn allow_syscall(mut self, nr: u32) -> Self {
         self.allowed_syscalls.insert(nr);
@@ -382,25 +446,98 @@ impl SeccompAllowlist {
         self
     }
 
+    /// Denies syscall `nr` with an explicit `errno` instead of the allowlist's
+    /// default errno.
+    ///
+    /// Explicit errno overrides always take precedence over unconditional or
+    /// argument-filtered allow rules for `nr` (fail-closed). This is useful
+    /// for returning `ENOSYS` on `SYS_clone3` so glibc `pthread_create` falls
+    /// back to inspectable `SYS_clone`.
+    #[must_use]
+    pub fn deny_syscall_with_errno(mut self, nr: u32, errno: u16) -> Self {
+        self.denied_syscall_errnos.insert(nr, errno);
+        self
+    }
+
+    /// Allows syscall `nr` only when `arg` is a canonical zero-extended 32-bit
+    /// value (upper 32 bits equal to `0`) matching one of `values`.
+    ///
+    /// Calling this method multiple times for the same `(nr, arg)` unions the
+    /// permitted values. Calling it for distinct arguments of the same `nr`
+    /// requires every argument constraint to hold. Passing an empty `values`
+    /// iterator still registers the constraint so `nr` fails closed rather than
+    /// falling back to an unconditional allow.
+    #[must_use]
+    pub fn allow_syscall_arg_values(
+        mut self,
+        nr: u32,
+        arg: SyscallArg,
+        values: impl IntoIterator<Item = u32>,
+    ) -> Self {
+        self.arg_constraints
+            .entry(nr)
+            .or_default()
+            .values
+            .entry(arg)
+            .or_default()
+            .extend(values);
+        self
+    }
+
+    /// Allows syscall `nr` only when `arg` has zero upper 32 bits, every bit in
+    /// `required` is set (`(lo & required) == required`), and no bit in
+    /// `forbidden` is set (`(lo & forbidden) == 0`).
+    ///
+    /// Calling this method multiple times for the same `(nr, arg)` tightens the
+    /// constraint by OR-ing both `required` and `forbidden`.
+    #[must_use]
+    pub fn allow_syscall_arg_mask(
+        mut self,
+        nr: u32,
+        arg: SyscallArg,
+        required: u32,
+        forbidden: u32,
+    ) -> Self {
+        let entry = self
+            .arg_constraints
+            .entry(nr)
+            .or_default()
+            .masks
+            .entry(arg)
+            .or_default();
+        entry.required |= required;
+        entry.forbidden |= forbidden;
+        self
+    }
+
     /// Allows `ioctl(2)` when `args[1]` equals `cmd` (with zero upper 32 bits).
     #[must_use]
-    pub fn allow_ioctl_command(mut self, cmd: u32) -> Self {
-        self.allowed_ioctl_commands.insert(cmd);
-        self
+    pub fn allow_ioctl_command(self, cmd: u32) -> Self {
+        self.allow_syscall_arg_values(libc::SYS_ioctl as u32, SyscallArg::Arg1, [cmd])
     }
 
     /// Allows `ioctl(2)` for each request code in `cmds`.
     #[must_use]
-    pub fn allow_ioctl_commands(mut self, cmds: impl IntoIterator<Item = u32>) -> Self {
-        self.allowed_ioctl_commands.extend(cmds);
-        self
+    pub fn allow_ioctl_commands(self, cmds: impl IntoIterator<Item = u32>) -> Self {
+        let cmds: Vec<u32> = cmds.into_iter().collect();
+        if cmds.is_empty() {
+            return self;
+        }
+        self.allow_syscall_arg_values(libc::SYS_ioctl as u32, SyscallArg::Arg1, cmds)
     }
 
     /// Compiles the allowlist into a classic BPF [`SeccompProgram`].
     ///
-    /// If any `ioctl` request codes were registered through
-    /// [`Self::allow_ioctl_command`], `SYS_ioctl` is always routed through the
-    /// command allowlist rather than being unconditionally allowed.
+    /// Rule precedence is fail-closed regardless of builder call order:
+    /// 1. Syscalls in [`Self::deny_syscall_with_errno`] always return their
+    ///    configured errno.
+    /// 2. Syscalls with argument constraints ([`Self::allow_syscall_arg_values`],
+    ///    [`Self::allow_syscall_arg_mask`], [`Self::allow_ioctl_command`]) are
+    ///    never unconditionally allowed and must satisfy all registered
+    ///    argument predicates.
+    /// 3. Remaining syscalls in [`Self::allow_syscall`] are allowed
+    ///    unconditionally.
+    /// 4. Every other syscall fails with the allowlist's default errno.
     ///
     /// # Errors
     ///
@@ -409,28 +546,39 @@ impl SeccompAllowlist {
     pub fn compile(&self) -> Result<SeccompProgram, SeccompError> {
         let mut insns = Vec::new();
         let deny_action = seccomp_ret_errno(self.default_errno);
-        let ioctl_nr = libc::SYS_ioctl as u32;
 
         emit_arch_and_nr_prologue(&mut insns);
 
+        // Emit explicit per-syscall errno overrides first so they take
+        // precedence over any allow rule for the same syscall number.
+        let mut overrides_by_errno: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+        for (&nr, &errno) in &self.denied_syscall_errnos {
+            overrides_by_errno.entry(errno).or_default().push(nr);
+        }
+        for (errno, nrs) in overrides_by_errno {
+            emit_match_chunks(&mut insns, &nrs, seccomp_ret_errno(errno));
+        }
+
+        // Emit unconditional allows, excluding any syscall with an explicit
+        // errno override or argument constraint.
         let syscalls: Vec<u32> = self
             .allowed_syscalls
             .iter()
             .copied()
-            .filter(|&nr| self.allowed_ioctl_commands.is_empty() || nr != ioctl_nr)
+            .filter(|nr| {
+                !self.denied_syscall_errnos.contains_key(nr)
+                    && !self.arg_constraints.contains_key(nr)
+            })
             .collect();
         emit_match_chunks(&mut insns, &syscalls, SECCOMP_RET_ALLOW);
 
-        if !self.allowed_ioctl_commands.is_empty() {
-            insns.push(bpf_jump_eq(ioctl_nr, 1, 0));
-            insns.push(bpf_ret(deny_action));
-            // Require canonical zero-extended 32-bit ioctl request codes.
-            insns.push(bpf_load_abs_word(OFFSET_ARG1_HI));
-            insns.push(bpf_jump_eq(0, 1, 0));
-            insns.push(bpf_ret(deny_action));
-            insns.push(bpf_load_abs_word(OFFSET_ARG1_LO));
-            let cmds: Vec<u32> = self.allowed_ioctl_commands.iter().copied().collect();
-            emit_match_chunks(&mut insns, &cmds, SECCOMP_RET_ALLOW);
+        // Emit argument-filtered syscall rules. Each rule body terminates with
+        // a `BPF_RET` on every path, so the skip path preserves `A == nr`.
+        for (&nr, constraints) in &self.arg_constraints {
+            if self.denied_syscall_errnos.contains_key(&nr) {
+                continue;
+            }
+            emit_syscall_arg_rule(&mut insns, nr, constraints, deny_action)?;
         }
 
         insns.push(bpf_ret(deny_action));
@@ -446,6 +594,127 @@ impl SeccompAllowlist {
     /// `SYS_seccomp` fails.
     pub fn install(&self) -> Result<(), SeccompError> {
         self.compile()?.install()
+    }
+}
+
+fn emit_syscall_arg_rule(
+    insns: &mut Vec<libc::sock_filter>,
+    nr: u32,
+    constraints: &SyscallArgConstraints,
+    deny_action: u32,
+) -> Result<(), SeccompError> {
+    let mut body = Vec::new();
+
+    // Fail closed immediately if any value constraint has an empty allow set.
+    if constraints.values.values().any(BTreeSet::is_empty) {
+        body.push(bpf_ret(deny_action));
+    } else {
+        // Emit bitmask predicates first (each falls through on match and
+        // returns `deny_action` on failure).
+        for (&arg, &mask) in &constraints.masks {
+            emit_arg_zero_hi_check(&mut body, arg, deny_action);
+            body.push(bpf_load_abs_word(arg.offset_lo()));
+
+            if mask.forbidden != 0 {
+                // `JSET` does not mutate accumulator `A`, so the subsequent
+                // `required` check can reuse the loaded low word directly.
+                body.push(bpf_jump_set(mask.forbidden, 0, 1));
+                body.push(bpf_ret(deny_action));
+            }
+
+            if mask.required != 0 {
+                if mask.required.is_power_of_two() {
+                    body.push(bpf_jump_set(mask.required, 1, 0));
+                    body.push(bpf_ret(deny_action));
+                } else {
+                    body.push(bpf_alu_and(mask.required));
+                    body.push(bpf_jump_eq(mask.required, 1, 0));
+                    body.push(bpf_ret(deny_action));
+                }
+            }
+        }
+
+        if constraints.values.is_empty() {
+            body.push(bpf_ret(SECCOMP_RET_ALLOW));
+        } else {
+            let value_count = constraints.values.len();
+            for (idx, (&arg, allowed)) in constraints.values.iter().enumerate() {
+                let is_final = idx + 1 == value_count;
+                let vals: Vec<u32> = allowed.iter().copied().collect();
+                emit_value_check_or_deny(&mut body, arg, &vals, deny_action, is_final);
+            }
+        }
+    }
+
+    if let Ok(skip) = u8::try_from(body.len()) {
+        insns.push(bpf_jump_eq(nr, 0, skip));
+    } else {
+        let Ok(skip) = u32::try_from(body.len()) else {
+            return Err(SeccompError::ProgramTooLarge {
+                len: insns.len().saturating_add(body.len()),
+                max: BPF_MAXINSNS,
+            });
+        };
+        insns.push(bpf_jump_eq(nr, 1, 0));
+        insns.push(bpf_jump_always(skip));
+    }
+    insns.extend(body);
+    Ok(())
+}
+
+fn emit_arg_zero_hi_check(insns: &mut Vec<libc::sock_filter>, arg: SyscallArg, deny_action: u32) {
+    // Require canonical zero-extended 32-bit values so callers cannot smuggle
+    // nonzero upper bits past 32-bit argument comparisons.
+    insns.push(bpf_load_abs_word(arg.offset_hi()));
+    insns.push(bpf_jump_eq(0, 1, 0));
+    insns.push(bpf_ret(deny_action));
+}
+
+fn emit_value_check_or_deny(
+    body: &mut Vec<libc::sock_filter>,
+    arg: SyscallArg,
+    values: &[u32],
+    deny_action: u32,
+    is_final: bool,
+) {
+    emit_arg_zero_hi_check(body, arg, deny_action);
+    body.push(bpf_load_abs_word(arg.offset_lo()));
+
+    if is_final {
+        emit_match_chunks(body, values, SECCOMP_RET_ALLOW);
+        body.push(bpf_ret(deny_action));
+        return;
+    }
+
+    let chunks: Vec<&[u32]> = values.chunks(MATCH_CHUNK_SIZE).collect();
+    for (chunk_idx, chunk) in chunks.iter().enumerate() {
+        let last = chunk.len() - 1;
+        let is_last_chunk = chunk_idx + 1 == chunks.len();
+
+        if is_last_chunk {
+            for (index, &value) in chunk.iter().enumerate() {
+                // Jump over the remaining comparisons and the trailing
+                // `RET deny_action` to reach the next predicate.
+                let skip_to_next_predicate = (last - index + 1) as u8;
+                body.push(bpf_jump_eq(value, skip_to_next_predicate, 0));
+            }
+            body.push(bpf_ret(deny_action));
+        } else {
+            // Every subsequent chunk emits `chunk.len() + 1` instructions.
+            let after_len: u32 = chunks[chunk_idx + 1..]
+                .iter()
+                .map(|c| (c.len() + 1) as u32)
+                .sum();
+            for (index, &value) in chunk.iter().enumerate() {
+                if index == last {
+                    body.push(bpf_jump_eq(value, 0, 1));
+                } else {
+                    let to_ja = (last - index) as u8;
+                    body.push(bpf_jump_eq(value, to_ja, 0));
+                }
+            }
+            body.push(bpf_jump_always(after_len));
+        }
     }
 }
 
@@ -488,12 +757,39 @@ const fn bpf_load_abs_word(offset: u32) -> libc::sock_filter {
     }
 }
 
+const fn bpf_alu_and(mask: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: BPF_ALU | BPF_AND | BPF_K,
+        jt: 0,
+        jf: 0,
+        k: mask,
+    }
+}
+
+const fn bpf_jump_always(offset: u32) -> libc::sock_filter {
+    libc::sock_filter {
+        code: BPF_JMP | BPF_JA,
+        jt: 0,
+        jf: 0,
+        k: offset,
+    }
+}
+
 const fn bpf_jump_eq(value: u32, jt: u8, jf: u8) -> libc::sock_filter {
     libc::sock_filter {
         code: BPF_JMP | BPF_JEQ | BPF_K,
         jt,
         jf,
         k: value,
+    }
+}
+
+const fn bpf_jump_set(mask: u32, jt: u8, jf: u8) -> libc::sock_filter {
+    libc::sock_filter {
+        code: BPF_JMP | BPF_JSET | BPF_K,
+        jt,
+        jf,
+        k: mask,
     }
 }
 
@@ -540,12 +836,27 @@ pub(crate) fn evaluate_bpf(program: &SeccompProgram, arch: u32, nr: u32, args: [
                 acc = u32::from_ne_bytes(bytes);
                 pc += 1;
             }
+            code if code == (BPF_ALU | BPF_AND | BPF_K) => {
+                acc &= insn.k;
+                pc += 1;
+            }
+            code if code == (BPF_JMP | BPF_JA) => {
+                pc += 1 + (insn.k as usize);
+            }
             code if code == (BPF_JMP | BPF_JEQ | BPF_K) => {
                 let delta = if acc == insn.k { insn.jt } else { insn.jf };
                 pc += 1 + usize::from(delta);
             }
             code if code == (BPF_JMP | BPF_JGE | BPF_K) => {
                 let delta = if acc >= insn.k { insn.jt } else { insn.jf };
+                pc += 1 + usize::from(delta);
+            }
+            code if code == (BPF_JMP | BPF_JSET | BPF_K) => {
+                let delta = if (acc & insn.k) != 0 {
+                    insn.jt
+                } else {
+                    insn.jf
+                };
                 pc += 1 + usize::from(delta);
             }
             code if code == (BPF_RET | BPF_K) => return insn.k,
@@ -674,5 +985,130 @@ mod tests {
             ),
             seccomp_ret_errno(libc::EPERM as u16)
         );
+    }
+
+    #[test]
+    fn syscall_arg_offsets_match_seccomp_data_layout() {
+        assert_eq!(SyscallArg::Arg0.offset_lo(), 16);
+        assert_eq!(SyscallArg::Arg0.offset_hi(), 20);
+        assert_eq!(SyscallArg::Arg1.offset_lo(), 24);
+        assert_eq!(SyscallArg::Arg1.offset_hi(), 28);
+        assert_eq!(SyscallArg::Arg5.offset_lo(), 56);
+        assert_eq!(SyscallArg::Arg5.offset_hi(), 60);
+    }
+
+    #[test]
+    fn deny_syscall_with_errno_overrides_allow_rules_fail_closed() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+        let enosys = seccomp_ret_errno(libc::ENOSYS as u16);
+
+        let program = SeccompAllowlist::new()
+            .allow_syscall(100)
+            .deny_syscall_with_errno(100, libc::ENOSYS as u16)
+            .allow_syscall_arg_values(101, SyscallArg::Arg0, [1, 2])
+            .deny_syscall_with_errno(101, libc::ENOSYS as u16)
+            .allow_syscall(102)
+            .compile()
+            .unwrap_or_else(|err| panic!("compile allowlist: {err}"));
+
+        assert_eq!(evaluate_bpf(&program, arch, 100, [0; 6]), enosys);
+        assert_eq!(
+            evaluate_bpf(&program, arch, 101, [1, 0, 0, 0, 0, 0]),
+            enosys
+        );
+        assert_eq!(evaluate_bpf(&program, arch, 102, [0; 6]), SECCOMP_RET_ALLOW);
+        assert_eq!(evaluate_bpf(&program, arch, 103, [0; 6]), eperm);
+    }
+
+    #[test]
+    fn allowlist_arg_mask_enforces_required_forbidden_and_zero_upper_bits() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+
+        // Multi-bit `required` (0x03) plus `forbidden` (0xF0).
+        let program = SeccompAllowlist::new()
+            .allow_syscall(200)
+            .allow_syscall_arg_mask(200, SyscallArg::Arg0, 0x01, 0x10)
+            .allow_syscall_arg_mask(200, SyscallArg::Arg0, 0x02, 0x20)
+            .compile()
+            .unwrap_or_else(|err| panic!("compile arg mask allowlist: {err}"));
+
+        assert_eq!(
+            evaluate_bpf(&program, arch, 200, [0x03, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            evaluate_bpf(&program, arch, 200, [0x07, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        // Missing one required bit fails closed.
+        assert_eq!(
+            evaluate_bpf(&program, arch, 200, [0x01, 0, 0, 0, 0, 0]),
+            eperm
+        );
+        // Forbidden bit set fails closed.
+        assert_eq!(
+            evaluate_bpf(&program, arch, 200, [0x13, 0, 0, 0, 0, 0]),
+            eperm
+        );
+        assert_eq!(
+            evaluate_bpf(&program, arch, 200, [0x23, 0, 0, 0, 0, 0]),
+            eperm
+        );
+        // Nonzero high 32 bits fail closed.
+        assert_eq!(
+            evaluate_bpf(&program, arch, 200, [(1u64 << 32) | 0x03, 0, 0, 0, 0, 0]),
+            eperm
+        );
+    }
+
+    #[test]
+    fn allowlist_multi_arg_and_large_value_rules_use_ja_trampolines() {
+        let arch = current_audit_arch();
+        let eperm = seccomp_ret_errno(libc::EPERM as u16);
+
+        // Syscall 300 has >255 allowed values on Arg0 (non-final predicate) AND
+        // a value constraint on Arg1, followed by another rule for syscall 301
+        // so both per-rule `BPF_JA` skip and intra-rule multi-chunk `BPF_JA`
+        // trampolines are exercised.
+        let program = SeccompAllowlist::new()
+            .allow_syscall_arg_values(300, SyscallArg::Arg0, 0..450)
+            .allow_syscall_arg_values(300, SyscallArg::Arg1, [7, 9])
+            .allow_syscall_arg_values(301, SyscallArg::Arg0, [42])
+            .allow_syscall(302)
+            .allow_syscall_arg_values(302, SyscallArg::Arg0, [])
+            .compile()
+            .unwrap_or_else(|err| panic!("compile multi-arg allowlist: {err}"));
+
+        assert!(program.len() <= BPF_MAXINSNS);
+        for v0 in [0u64, 199, 200, 399, 400, 449] {
+            assert_eq!(
+                evaluate_bpf(&program, arch, 300, [v0, 7, 0, 0, 0, 0]),
+                SECCOMP_RET_ALLOW,
+                "syscall 300 arg0={v0} arg1=7 should be allowed"
+            );
+            assert_eq!(
+                evaluate_bpf(&program, arch, 300, [v0, 8, 0, 0, 0, 0]),
+                eperm,
+                "syscall 300 arg0={v0} arg1=8 should be denied"
+            );
+        }
+        assert_eq!(
+            evaluate_bpf(&program, arch, 300, [450, 7, 0, 0, 0, 0]),
+            eperm
+        );
+        // Rule 301 must still be reached cleanly with `A == nr` intact after
+        // jumping over rule 300's >255-instruction body.
+        assert_eq!(
+            evaluate_bpf(&program, arch, 301, [42, 0, 0, 0, 0, 0]),
+            SECCOMP_RET_ALLOW
+        );
+        assert_eq!(
+            evaluate_bpf(&program, arch, 301, [43, 0, 0, 0, 0, 0]),
+            eperm
+        );
+        // Empty value allowlist overrides unconditional allow and fails closed.
+        assert_eq!(evaluate_bpf(&program, arch, 302, [0; 6]), eperm);
     }
 }

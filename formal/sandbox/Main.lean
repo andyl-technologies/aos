@@ -56,7 +56,8 @@ def commands : List (String × (Json → Except String Json)) :=
    ("confine", ConfineCmd.run), ("ids", IdsCmd.run), ("report", ReportCmd.run),
    ("disclosure", DisclosureCmd.run), ("exports", ExportsCmd.run),
    ("layers", LayersCmd.run), ("secrets", SecretsCmd.run),
-   ("caches", CachesCmd.run)]
+   ("caches", CachesCmd.run), ("nesting", NestingCmd.run),
+   ("net-proxy", NetProxyCmd.run)]
 
 def usage : IO UInt32 := do
   IO.eprintln s!"usage: sandbox-model COMMAND INPUT\ncommands: {" ".intercalate (commands.map (·.1))}"

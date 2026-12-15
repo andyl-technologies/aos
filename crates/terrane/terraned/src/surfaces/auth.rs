@@ -62,6 +62,9 @@ pub(super) fn check_auth(
     writer_out: &mut Option<SurfaceWriter>,
 ) -> Result<(), AuthCheckError> {
     if let Some(verified) = &auth.preverified_writer {
+        if !policy.enabled {
+            return Err(AuthCheckError::Forbidden);
+        }
         if verb == Verb::Commit && !policy.writable {
             return Err(AuthCheckError::Forbidden);
         }
@@ -70,7 +73,11 @@ pub(super) fn check_auth(
     }
 
     let has_auth_header = headers.contains_key(header::AUTHORIZATION);
-    if verb == Verb::Read && policy.public_read && !has_auth_header {
+    if verb == Verb::Read
+        && policy.public_read
+        && policy.domain == Domain::Public
+        && !has_auth_header
+    {
         return Ok(());
     }
 
@@ -208,6 +215,19 @@ pub(super) fn auth_error_http(err: AuthCheckError) -> Response<Body> {
             status_response(StatusCode::FORBIDDEN, "text/plain", b"forbidden".to_vec())
         }
     }
+}
+
+/// Translates an [`AuthCheckError`] honoring [`SurfaceExposurePolicy::hide_existence`]:
+/// returns `404 Not Found` when existence hiding is enabled, otherwise delegates
+/// to [`auth_error_http`].
+pub(super) fn auth_error_http_for_policy(
+    err: AuthCheckError,
+    policy: &SurfaceExposurePolicy,
+) -> Response<Body> {
+    if policy.hide_existence {
+        return status_response(StatusCode::NOT_FOUND, "text/plain", b"not found".to_vec());
+    }
+    auth_error_http(err)
 }
 
 /// Splits raw `k=v&...` query parameters without URL decoding.

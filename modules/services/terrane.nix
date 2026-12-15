@@ -351,12 +351,14 @@
       "g terrane-seal 423"
       "g terrane-fuse 424"
       "g terrane-compact 425"
+      "g terrane-reapi 426"
       ''u terraned 420:420 "Terrane HTTP gateway daemon" / /sbin/nologin''
       ''u terrane-gc 421:421 "Terrane garbage collector daemon" / /sbin/nologin''
       ''u terrane-cache 422:422 "Terrane host cache daemon" / /sbin/nologin''
       ''u terrane-seal 423:423 "Terrane fs-verity sealer daemon" / /sbin/nologin''
       ''u terrane-fuse 424:424 "Terrane read-only FUSE server" / /sbin/nologin''
       ''u terrane-compact 425:425 "Terrane L0 WAL to L1 catalog compactor" / /sbin/nologin''
+      "m terraned terrane-reapi"
       "m terrane-seal terrane-cache"
       "m terrane-fuse terrane-cache"
     ]
@@ -366,13 +368,187 @@
       "m terrane-compact terraned"
     ];
 
+  reapiDomainTokenArgs = lib.concatMapStrings (
+    domain: " --reapi-domain-token ${lib.escapeShellArg "${domain}=${cfg.gateway.reapiDomainTokens.${domain}}"}"
+  ) (builtins.attrNames cfg.gateway.reapiDomainTokens);
+
+  reapiUnixArgs =
+    lib.optionalString (cfg.gateway.reapiUnixSocket != null) (
+      " --reapi-unix-socket ${lib.escapeShellArg cfg.gateway.reapiUnixSocket}"
+      + " --reapi-unix-mode ${lib.escapeShellArg cfg.gateway.reapiUnixMode}"
+      + lib.concatMapStrings (uid: " --reapi-unix-allowed-uid ${toString uid}") cfg.gateway.reapiUnixAllowedUids
+      + lib.concatMapStrings (gid: " --reapi-unix-allowed-gid ${toString gid}") cfg.gateway.reapiUnixAllowedGids
+    )
+    + reapiDomainTokenArgs;
+
+  domainCacheNames = builtins.attrNames cfg.cache.domains;
+
+  isValidDomainCacheSlug = slug:
+    builtins.stringLength slug
+    >= 1
+    && builtins.stringLength slug <= 63
+    && builtins.match "[a-z0-9-]+" slug != null;
+
+  isValidCacheDomainName = domain:
+    domain
+    == "public"
+    || (
+      lib.hasPrefix "private/" domain
+      && isValidDomain (lib.removePrefix "private/" domain)
+      && (lib.removePrefix "private/" domain) != "public"
+    );
+
+  domainCacheProjectIds =
+    lib.optionals cfg.cache.enable [cfg.cache.projectId]
+    ++ map (slug: cfg.cache.domains.${slug}.projectId) domainCacheNames;
+
+  domainCacheAllTiers =
+    lib.concatMap (slug: cfg.cache.domains.${slug}.extraTiers) domainCacheNames;
+
+  mkDomainCacheServices = slug: domCfg: let
+    domRoot = "${cfg.cache.directory}/domains/${slug}";
+    domIpc = "${cfg.ipcDir}/domains/${slug}";
+    domTierArgs =
+      lib.concatMapStrings (
+        path: " \\\n  --tier ${lib.escapeShellArg path}"
+      )
+      domCfg.extraTiers;
+    setupCmd =
+      "+${pkgs.terrane}/bin/terrane-cached --setup-root"
+      + " --root ${lib.escapeShellArg domRoot}"
+      + " --project-id ${toString domCfg.projectId}"
+      + " --limit-bytes ${toString domCfg.limit}"
+      + " --seal-uid 423"
+      + " --cache-uid 422"
+      + " --cache-gid 422";
+    setupDomIpcCmd = "+${pkgs.coreutils}/bin/install -d -m 3770 -o 422 -g 422 ${lib.escapeShellArg domIpc}";
+    setupUnit = "terrane-cache-setup-${slug}";
+    sealUnit = "terrane-seal-${slug}";
+    cacheUnit = "terrane-cached-${slug}";
+  in {
+    ${setupUnit} = {
+      description = "Terrane domain cache (${domCfg.domain}) quota and layout initialization";
+      wantedBy = ["multi-user.target"];
+      after = ["local-fs.target" "systemd-tmpfiles-setup.service" "terrane-accounts.service"];
+      requires = ["terrane-accounts.service"];
+      before = ["${sealUnit}.service" "${cacheUnit}.service"];
+      serviceConfig =
+        setupHardening
+        // {
+          Type = "oneshot";
+          RemainAfterExit = "yes";
+          RestrictAddressFamilies = ["AF_UNIX"];
+          ReadWritePaths = [
+            "-${domRoot}"
+            "-${domIpc}"
+          ];
+          ExecStartPre = [setupDomIpcCmd];
+          ExecStart = setupCmd;
+        };
+    };
+
+    ${sealUnit} = {
+      description = "Terrane network-less fs-verity sealer (${domCfg.domain})";
+      wantedBy = ["multi-user.target"];
+      after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service"];
+      requires = ["terrane-accounts.service" "${setupUnit}.service"];
+      partOf = ["${cacheUnit}.service"];
+      serviceConfig =
+        commonHardening
+        // {
+          Type = "simple";
+          User = "terrane-seal";
+          Group = "terrane-seal";
+          SupplementaryGroups = ["terrane-cache"];
+          PrivateNetwork = "yes";
+          RestrictAddressFamilies = ["AF_UNIX"];
+          ReadWritePaths = [
+            domRoot
+            domIpc
+          ];
+          Restart = "on-failure";
+          RestartSec = 2;
+        };
+      script = ''
+        exec ${pkgs.terrane}/bin/terrane-seal \
+          --socket ${lib.escapeShellArg "${domIpc}/seal.sock"} \
+          --root ${lib.escapeShellArg domRoot} \
+          --cache-uid 422
+      '';
+    };
+
+    ${cacheUnit} = {
+      description = "Terrane host content cache daemon (${domCfg.domain})";
+      wantedBy = ["multi-user.target"];
+      after = ["local-fs.target" "terrane-accounts.service" "${setupUnit}.service" "${sealUnit}.service"];
+      requires = ["terrane-accounts.service" "${setupUnit}.service"];
+      bindsTo = ["${sealUnit}.service"];
+      partOf = ["${sealUnit}.service"];
+      serviceConfig =
+        commonHardening
+        // environmentFileConfig
+        // {
+          Type = "simple";
+          User = "terrane-cache";
+          Group = "terrane-cache";
+          UMask = "0007";
+          RestrictAddressFamilies = ["AF_UNIX" "AF_INET" "AF_INET6"];
+          ReadWritePaths =
+            [
+              domRoot
+              domIpc
+            ]
+            ++ lib.optionals (cfg.storeKind == "directory") [localStorePath];
+          Restart = "on-failure";
+          RestartSec = 2;
+        }
+        // lib.optionalAttrs (domCfg.extraTiers != []) {
+          ReadOnlyPaths = domCfg.extraTiers;
+        }
+        // lib.optionalAttrs (cfg.storeKind == "directory") {
+          SupplementaryGroups = ["terraned"];
+        };
+      script = ''
+        exec ${pkgs.terrane}/bin/terrane-cached \
+          --socket ${lib.escapeShellArg "${domIpc}/cache.sock"} \
+          --sealer-socket ${lib.escapeShellArg "${domIpc}/seal.sock"} \
+          --root ${lib.escapeShellArg domRoot} \
+          --domain ${lib.escapeShellArg domCfg.domain} \
+          --limit-bytes ${toString domCfg.limit} \
+          --grace-secs ${toString domCfg.grace} \
+          --store ${lib.escapeShellArg cfg.storeLocation} \
+          --sealer-uid 423 \
+          --reader-uid 424${lib.optionalString ((options.aos ? sandbox) && config.aos.sandbox.enable) " \\\n          --reader-uid 0"}${domTierArgs}
+      '';
+    };
+  };
+
   tmpfilesLines =
     [
       "d ${cfg.ipcDir} 3770 terrane-cache terrane-cache - -"
     ]
+    ++ lib.optionals (domainCacheNames != []) [
+      "d ${cfg.ipcDir}/domains 3770 terrane-cache terrane-cache - -"
+      "d ${cfg.cache.directory}/domains 0750 terrane-cache terrane-cache - -"
+    ]
+    ++ lib.concatMap (slug: [
+      "d ${cfg.ipcDir}/domains/${slug} 3770 terrane-cache terrane-cache - -"
+      "d ${cfg.cache.directory}/domains/${slug} 0750 terrane-cache terrane-cache - -"
+    ])
+    domainCacheNames
     ++ lib.optionals (cfg.storeKind == "directory") [
       "d ${localStorePath} 2770 terraned terraned - -"
     ]
+    ++ lib.optionals (cfg.gateway.reapiUnixSocket != null && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run") (
+      let
+        reapiDir = builtins.dirOf cfg.gateway.reapiUnixSocket;
+        reapiParent = builtins.dirOf reapiDir;
+      in
+        lib.optional (reapiParent != "/run" && reapiParent != "/") "d ${reapiParent} 0755 terraned terraned - -"
+        # Setgid (`2750`) ensures the bound Unix socket inherits `reapiUnixGroup`
+        # while blocking all world traversal.
+        ++ ["d ${reapiDir} 2750 terraned ${cfg.gateway.reapiUnixGroup} - -"]
+    )
     ++ lib.optionals cfg.cache.enable [
       # Keep the domain cache root empty until `terrane-cache-setup.service`
       # runs `terrane-cached --setup-root`, which requires an empty root on
@@ -588,6 +764,54 @@ in {
         type = lib.types.nullOr lib.types.str;
         default = null;
         description = "Optional clean non-root absolute path to a token bundle used to emit authenticated `ns = \"access\"` LRU touch entries.";
+      };
+
+      reapiUnixSocket = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional clean absolute Unix-domain socket path in a dedicated subdirectory (e.g. `/run/terraned/reapi/reapi.sock`) where `terraned` exposes HTTP/2 gRPC REAPI v2 with Bazel `:authority` normalization.";
+      };
+
+      reapiUnixMode = lib.mkOption {
+        type = lib.types.str;
+        default = "0660";
+        description = "Octal permission mode applied to `reapiUnixSocket` (world permission bits are forbidden; defaults to `0660`).";
+      };
+
+      reapiUnixGroup = lib.mkOption {
+        type = lib.types.str;
+        default = "terrane-reapi";
+        description = "Host group owning the dedicated `reapiUnixSocket` parent directory (`2750`) and socket (defaults to `terrane-reapi`, GID 426).";
+      };
+
+      reapiUnixAllowedUids = lib.mkOption {
+        type = lib.types.listOf lib.types.int;
+        default =
+          [0]
+          ++ lib.optional (
+            (options.aos ? sandbox)
+            && config.aos.sandbox.enable
+            && config.aos.sandbox.netProxy.enable
+            && config.aos.sandbox.netProxy.terraneReapiSocket != null
+          )
+          config.aos.sandbox.netProxy.uid;
+        defaultText = lib.literalExpression "[0] (plus `aos.sandbox.netProxy.uid` when `aos-net-proxy` targets the Terrane REAPI socket)";
+        description = "Host UIDs authorized via `SO_PEERCRED` to connect to `reapiUnixSocket`.";
+      };
+
+      reapiUnixAllowedGids = lib.mkOption {
+        type = lib.types.listOf lib.types.int;
+        default = [];
+        description = "Optional host GIDs authorized via `SO_PEERCRED` to connect to `reapiUnixSocket`.";
+      };
+
+      reapiDomainTokens = lib.mkOption {
+        type = lib.types.attrsOf lib.types.str;
+        default = {};
+        example = {
+          "private/team-a" = "/etc/terrane/reapi-team-a.token";
+        };
+        description = "Optional per-domain REAPI `TokenBundle` file paths passed to `terraned` via `--reapi-domain-token <domain>=<path>` for durable multi-domain REAPI WAL persistence.";
       };
     };
 
@@ -805,6 +1029,42 @@ in {
         default = 422;
         description = "Nonzero ext4 project quota identifier bound to `cache.directory` during root pre-start setup.";
       };
+
+      domains = lib.mkOption {
+        type = lib.types.attrsOf (lib.types.submodule {
+          options = {
+            domain = lib.mkOption {
+              type = lib.types.str;
+              description = "Disclosure domain name (`public` or `private/<name>`) served by this isolated `(terrane-cached, terrane-seal)` pair.";
+            };
+
+            limit = lib.mkOption {
+              type = lib.types.int;
+              default = 68719476736;
+              description = "Maximum domain host cache size in bytes.";
+            };
+
+            grace = lib.mkOption {
+              type = lib.types.int;
+              default = 600;
+              description = "Seconds an unleased domain cache entry is retained before eviction.";
+            };
+
+            projectId = lib.mkOption {
+              type = lib.types.int;
+              description = "Nonzero ext4 project quota identifier unique to this disclosure domain cache root.";
+            };
+
+            extraTiers = lib.mkOption {
+              type = lib.types.listOf lib.types.str;
+              default = [];
+              description = "Read-only local `--tier` directories dedicated exclusively to this domain (must never be shared across distinct domains).";
+            };
+          };
+        });
+        default = {};
+        description = "Per-domain isolated `(terrane-cached, terrane-seal)` daemon pairs keyed by slug (e.g. `public`, `private-team-a`), placing sockets under `<ipcDir>/domains/<slug>/{cache,seal}.sock` and roots under `<cache.directory>/domains/<slug>`.";
+      };
     };
 
     fuseMount = {
@@ -885,6 +1145,43 @@ in {
       {
         assertion = cfg.gateway.maxPack > 0;
         message = "aos.terrane.gateway.maxPack must be positive";
+      }
+      {
+        assertion =
+          cfg.gateway.reapiUnixSocket
+          == null
+          || (
+            isCleanAbsolutePath cfg.gateway.reapiUnixSocket
+            && builtins.dirOf cfg.gateway.reapiUnixSocket != "/run"
+          );
+        message = "aos.terrane.gateway.reapiUnixSocket must be a clean absolute path in a dedicated subdirectory (e.g. /run/terraned/reapi/reapi.sock), not directly under /run";
+      }
+      {
+        assertion =
+          cfg.gateway.reapiUnixSocket
+          == null
+          || builtins.match "0?[0-7]{2}0" cfg.gateway.reapiUnixMode != null;
+        message = "aos.terrane.gateway.reapiUnixMode must be an octal mode with zero world permission bits (e.g. \"0660\" or \"0600\")";
+      }
+      {
+        assertion = cfg.gateway.reapiUnixSocket == null || cfg.gateway.reapiUnixGroup != "";
+        message = "aos.terrane.gateway.reapiUnixGroup must be non-empty when reapiUnixSocket is set";
+      }
+      {
+        assertion = builtins.all (uid: uid >= 0) cfg.gateway.reapiUnixAllowedUids;
+        message = "every entry in aos.terrane.gateway.reapiUnixAllowedUids must be a non-negative UID";
+      }
+      {
+        assertion = builtins.all (gid: gid >= 0) cfg.gateway.reapiUnixAllowedGids;
+        message = "every entry in aos.terrane.gateway.reapiUnixAllowedGids must be a non-negative GID";
+      }
+      {
+        assertion = builtins.all (
+          domain:
+            isValidCacheDomainName domain
+            && isNonRootCleanAbsolutePath cfg.gateway.reapiDomainTokens.${domain}
+        ) (builtins.attrNames cfg.gateway.reapiDomainTokens);
+        message = "every entry in aos.terrane.gateway.reapiDomainTokens must map a valid domain (`public` or `private/<name>`) to a clean non-root absolute tokenFile path";
       }
       {
         assertion = !cfg.collector.enable || effectiveGcSweepSeconds > 0;
@@ -1167,6 +1464,38 @@ in {
         assertion = !cfg.fuseMount.enable || cfg.fuseMount.leaseId == null || cfg.fuseMount.leaseId > 0;
         message = "aos.terrane.fuseMount.leaseId must be null or positive when fuseMount is enabled";
       }
+      {
+        assertion = builtins.all isValidDomainCacheSlug domainCacheNames;
+        message = "every key in aos.terrane.cache.domains must be 1-63 lowercase ASCII letters, digits, or hyphens";
+      }
+      {
+        assertion = builtins.all (slug: isValidCacheDomainName cfg.cache.domains.${slug}.domain) domainCacheNames;
+        message = "every entry in aos.terrane.cache.domains must specify domain `public` or `private/<name>`";
+      }
+      {
+        assertion =
+          builtins.all (
+            slug:
+              cfg.cache.domains.${slug}.limit
+              > 0
+              && cfg.cache.domains.${slug}.grace >= 0
+              && cfg.cache.domains.${slug}.projectId > 0
+          )
+          domainCacheNames;
+        message = "every entry in aos.terrane.cache.domains requires positive limit, non-negative grace, and positive projectId";
+      }
+      {
+        assertion = builtins.length (lib.unique domainCacheProjectIds) == builtins.length domainCacheProjectIds;
+        message = "every domain cache in aos.terrane.cache.domains must use a distinct ext4 projectId";
+      }
+      {
+        assertion = builtins.all isCleanAbsolutePath domainCacheAllTiers;
+        message = "every extraTier path in aos.terrane.cache.domains must be a clean absolute path";
+      }
+      {
+        assertion = builtins.length (lib.unique domainCacheAllTiers) == builtins.length domainCacheAllTiers;
+        message = "distinct domains in aos.terrane.cache.domains must never share --tier directories";
+      }
     ];
 
     environment.systemPackages = [pkgs.terrane pkgs.composefs];
@@ -1202,6 +1531,10 @@ in {
         gid = 425;
         members = [];
       };
+      terrane-reapi = {
+        gid = 426;
+        members = ["terraned"];
+      };
     };
 
     aos.users.users = {
@@ -1211,7 +1544,7 @@ in {
         home = "/";
         shell = "/sbin/nologin";
         description = "Terrane HTTP gateway daemon";
-        extraGroups = [];
+        extraGroups = ["terrane-reapi"];
       };
       terrane-gc = {
         uid = 421;
@@ -1298,12 +1631,17 @@ in {
               Restart = "on-failure";
               RestartSec = 2;
             }
-            // lib.optionalAttrs (cfg.storeKind == "directory") {
+            // lib.optionalAttrs (cfg.storeKind == "directory" || cfg.gateway.reapiUnixSocket != null) {
               UMask = "0007";
-              ReadWritePaths = [localStorePath];
+              ReadWritePaths =
+                lib.optional (cfg.storeKind == "directory") localStorePath
+                ++ lib.optional (cfg.gateway.reapiUnixSocket != null) (builtins.dirOf cfg.gateway.reapiUnixSocket);
+            }
+            // lib.optionalAttrs (cfg.gateway.reapiUnixSocket != null && cfg.gateway.reapiUnixGroup != "terraned") {
+              SupplementaryGroups = [cfg.gateway.reapiUnixGroup];
             };
           script = ''
-            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml
+            exec ${pkgs.terrane}/bin/terraned --config /etc/terrane/config.toml${reapiUnixArgs}
           '';
         };
       })
@@ -1478,6 +1816,9 @@ in {
           '';
         };
       })
+      (lib.mkIf (domainCacheNames != []) (
+        lib.mkMerge (map (slug: mkDomainCacheServices slug cfg.cache.domains.${slug}) domainCacheNames)
+      ))
       (lib.mkIf cfg.fuseMount.enable {
         terrane-fuse = {
           description = "Terrane read-only FUSE server";

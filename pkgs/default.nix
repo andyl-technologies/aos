@@ -18,9 +18,10 @@
   sharedRustIncremental ? false,
   sharedAccacheDir ? null,
   sharedAccacheStateDir ? null,
+  sharedAccacheReapiSocket ? null,
   ordinaryToolchainPackages ? null,
 }:
-assert (sharedAccacheDir == null) == (sharedAccacheStateDir == null);
+assert (sharedAccacheDir == null && sharedAccacheReapiSocket == null) == (sharedAccacheStateDir == null);
 assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
   anySharedCache =
     sharedGoCacheDir
@@ -29,7 +30,8 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     || sharedBazelRemoteSocket != null
     || sharedRustTargetDir != null
     || sharedRustIncremental
-    || sharedAccacheDir != null;
+    || sharedAccacheDir != null
+    || sharedAccacheReapiSocket != null;
 
   fetchurl = lib.fetchurl;
   fetchgit = lib.fetchgit;
@@ -214,8 +216,7 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         else phase
     ) (args.phases or []);
     cacheCCompilers =
-      sharedAccacheDir
-      != null
+      (sharedAccacheDir != null || sharedAccacheReapiSocket != null)
       && sharedAccacheStateDir != null
       && (args.cacheCCompilers or false)
       && (args.sharedBuildCache or true)
@@ -234,12 +235,21 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
         ++ (args.propagatedDeps or []);
       cacheDir = sharedAccacheDir;
       stateDir = sharedAccacheStateDir;
+      reapiSocket = sharedAccacheReapiSocket;
       llvmOptions = args.accacheLlvmOptions or {};
     };
     lowerArgs =
       (builtins.removeAttrs args ["abilities" "module" "moduleDeps" "catalogName" "platformSupport" "smokeTest" "configModule" "sharedBuildCache" "cacheCCompilers" "accacheLlvmOptions" "outputPackages"])
       // lib.optionalAttrs (args ? version) {inherit (release) version;}
       // lib.optionalAttrs cacheCCompilers (builtins.removeAttrs cCompilerCacheEnvironment ["RUSTC_WRAPPER"])
+      // lib.optionalAttrs (
+        sharedAccacheReapiSocket
+        != null
+        && args ? ACCACHE_MANIFEST
+        && !(args ? ACCACHE_REAPI_SOCKET)
+      ) {
+        ACCACHE_REAPI_SOCKET = sharedAccacheReapiSocket;
+      }
       // {
         meta =
           (args.meta or {})
@@ -345,6 +355,13 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
       sharedAccacheStateDir
       ;
   };
+  mkAccacheEnvironment = args:
+    languageBuilders.mkAccacheEnvironment (
+      lib.optionalAttrs (sharedAccacheReapiSocket != null) {
+        reapiSocket = sharedAccacheReapiSocket;
+      }
+      // args
+    );
   inherit
     (languageBuilders)
     fetchCargoDeps
@@ -352,7 +369,6 @@ assert !sharedBazelRemoteExec || sharedBazelRemoteSocket != null; let
     fetchGoModules
     fetchNpmDeps
     fetchBazelDeps
-    mkAccacheEnvironment
     addBuilderOverrides
     mkCargoPackage
     mkAosCargoPackage

@@ -15,7 +15,7 @@
     "admins": 10,
     "uidBase": 1073741824,
     "projectBase": 5000,
-    "subnet": "203.0.113.0/24",
+    "subnet": "93.184.216.0/24",
     "capacity": 4,
     "pool": 42949672960,
     "maxPerUser": 2,

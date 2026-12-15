@@ -33,10 +33,10 @@ pub use bpf::{
     AUDIT_ARCH_AARCH64, AUDIT_ARCH_X86_64, BPF_MAXINSNS, FS_IOC_ENABLE_VERITY, FS_IOC_FSSETXATTR,
     FS_IOC_GETFLAGS, FS_IOC_MEASURE_VERITY, FS_IOC_SETFLAGS, FS_IOC32_SETFLAGS,
     SECCOMP_FILTER_FLAG_TSYNC, SECCOMP_RET_ALLOW, SECCOMP_RET_ERRNO, SECCOMP_RET_KILL_PROCESS,
-    SYS_FILE_SETATTR, SeccompAllowlist, SeccompDenylist, SeccompError, SeccompProgram,
+    SYS_FILE_SETATTR, SeccompAllowlist, SeccompDenylist, SeccompError, SeccompProgram, SyscallArg,
     X32_SYSCALL_BIT, current_audit_arch, seccomp_ret_errno,
 };
 pub use profiles::{
-    terrane_cached_profile, terrane_compact_profile, terrane_quota_escape_denylist,
-    terrane_seal_profile,
+    net_proxy_profile, terrane_cached_profile, terrane_compact_profile,
+    terrane_quota_escape_denylist, terrane_seal_profile,
 };

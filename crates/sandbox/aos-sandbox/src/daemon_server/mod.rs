@@ -22,6 +22,8 @@
 //! - [`configure_net`]: `configure`, `allow`, `deny`, and `aos-sbx-net` firewall helpers.
 
 mod activation;
+mod build_brokers;
+mod child_listeners;
 mod config_modules;
 mod configure_net;
 mod context;
@@ -31,6 +33,8 @@ mod exports;
 mod helpers;
 mod identity;
 mod lifecycle;
+mod nesting;
+mod net_proxy_sync;
 mod observe;
 mod storage;
 
@@ -47,17 +51,24 @@ use aos_sandbox_core::layout::{POLICY_PATH, RUN_ROOT, STATE_ROOT, daemon_socket}
 use aos_sandbox_core::report::AuditRecord;
 use aos_sandbox_core::wire::{Request, RequestKind, WireResult};
 use serde_json::json;
+use tokio::sync::Semaphore;
 
 use crate::audit::{AUDIT_JOURNAL_SOCKET, write_audit};
-use crate::ipc::{FrameError, read_json_frame, write_json_frame};
+use crate::ipc::{
+    DEFAULT_FRAME_TIMEOUT, FrameError, read_json_frame, set_frame_timeouts, write_json_frame,
+};
 use crate::state::load_host_policy;
 use crate::sys::peer_cred;
 use crate::systemd::SystemdClient;
 
-use context::{AuditLogger, RequestCtx};
+use context::{AuditLogger, CallerOrigin, RequestCtx};
 pub use identity::{
     ResolvedGuestIdentity, resolve_guest_identity_from_root, select_login_shell_argv,
 };
+
+/// Upper bound on concurrent client connections accepted on the global host
+/// `daemon.sock`, preventing unbounded OS thread spawning under connection floods.
+const MAX_CONCURRENT_HOST_CONNECTIONS: usize = 256;
 
 /// Daemon runtime configuration resolved from environment or defaults.
 #[derive(Debug, Clone)]
@@ -74,12 +85,62 @@ pub struct DaemonConfig {
     pub socket_proxyd_bin: String,
     /// Fixed PATH for helper executables.
     pub helper_path: String,
+    /// Optional `aos-net-proxy` host-only admin control socket (`/run/aos-net-proxy/admin.sock`).
+    pub net_proxy_admin_socket: Option<PathBuf>,
+    /// Optional `aos-net-proxy` host-only fetch socket (`/run/aos-net-proxy/fetch.sock`).
+    pub net_proxy_fetch_socket: Option<PathBuf>,
+    /// Optional TCP port on the sandbox gateway where `aos-net-proxy` listens
+    /// for `SO_MARK`-authenticated `HTTP CONNECT` / plain HTTP requests.
+    pub net_proxy_port: Option<u16>,
+    /// Whether `HTTP CONNECT` tunneling through `aos-net-proxy` is enabled for online sandboxes.
+    pub net_proxy_connect_enabled: bool,
+    /// Whether `aos-net-proxy` enforces TLS `ClientHello` SNI == `CONNECT` host matching.
+    pub net_proxy_require_sni_match: bool,
+    /// Whether per-sandbox `aos-build-broker` instances may permit FOD upstream fetches.
+    pub net_proxy_allow_fod_network: bool,
+    /// Optional upstream `terraned` REAPI v2 Unix socket path forwarded to `aos-build-broker`.
+    pub terrane_reapi_socket: Option<PathBuf>,
+    /// Optional host directory receiving domain-partitioned Terrane WAL records from `aos-build-broker`.
+    pub build_broker_wal_dir: Option<PathBuf>,
 }
 
 impl DaemonConfig {
     /// Builds configuration from environment overrides and canonical defaults.
     #[must_use]
     pub fn from_env() -> Self {
+        let net_proxy_port = std::env::var("AOS_NET_PROXY_PORT")
+            .ok()
+            .and_then(|v| v.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        let net_proxy_admin_socket = std::env::var("AOS_NET_PROXY_ADMIN_SOCKET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let net_proxy_fetch_socket = std::env::var("AOS_NET_PROXY_FETCH_SOCKET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let net_proxy_connect_enabled = std::env::var("AOS_NET_PROXY_CONNECT_ENABLED")
+            .ok()
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let net_proxy_require_sni_match = std::env::var("AOS_NET_PROXY_REQUIRE_SNI_MATCH")
+            .ok()
+            .map(|v| !matches!(v.as_str(), "0" | "false" | "no"))
+            .unwrap_or(true);
+        let net_proxy_allow_fod_network = std::env::var("AOS_NET_PROXY_ALLOW_FOD_NETWORK")
+            .ok()
+            .map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+            .unwrap_or(false);
+        let terrane_reapi_socket = std::env::var("AOS_TERRANE_REAPI_SOCKET")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let build_broker_wal_dir = std::env::var("AOS_BUILD_BROKER_WAL_DIR")
+            .ok()
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+
         Self {
             policy_path: PathBuf::from(
                 std::env::var("AOS_SANDBOX_POLICY").unwrap_or_else(|_| POLICY_PATH.to_string()),
@@ -98,6 +159,14 @@ impl DaemonConfig {
             helper_path: std::env::var("AOS_SANDBOX_HELPER_PATH")
                 .or_else(|_| std::env::var("PATH"))
                 .unwrap_or_else(|_| "/run/current-system/sw/bin".to_string()),
+            net_proxy_admin_socket,
+            net_proxy_fetch_socket,
+            net_proxy_port,
+            net_proxy_connect_enabled,
+            net_proxy_require_sni_match,
+            net_proxy_allow_fod_network,
+            terrane_reapi_socket,
+            build_broker_wal_dir,
         }
     }
 }
@@ -125,12 +194,19 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), String> {
     let listener = tokio::net::UnixListener::from_std(std_listener)
         .map_err(|e| format!("wrap async unix listener: {e}"))?;
     let rt_handle = tokio::runtime::Handle::current();
+    let conn_limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_HOST_CONNECTIONS));
 
     loop {
         let (tokio_stream, _) = match listener.accept().await {
             Ok(pair) => pair,
             Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err) => return Err(format!("accept client: {err}")),
+        };
+        let Ok(permit) = Arc::clone(&conn_limiter).try_acquire_owned() else {
+            // Bounded concurrency: drop excess connections immediately instead of
+            // spawning unbounded blocking OS threads.
+            drop(tokio_stream);
+            continue;
         };
         let std_stream = match tokio_stream.into_std() {
             Ok(s) => s,
@@ -150,6 +226,7 @@ pub async fn run_daemon(config: DaemonConfig) -> Result<(), String> {
         // Tokio runtime so long-lived `wait`, `logs --follow`, and `create --seed`
         // connections never head-of-line block other clients.
         std::thread::spawn(move || {
+            let _permit = permit;
             if let Err(err) = handle.block_on(handle_connection(&cfg, &sys, std_stream)) {
                 eprintln!("aos-sandboxd: connection error: {err}");
             }
@@ -182,6 +259,7 @@ async fn handle_connection(
     systemd: &SystemdClient,
     mut stream: UnixStream,
 ) -> Result<(), String> {
+    let _ = set_frame_timeouts(&stream, DEFAULT_FRAME_TIMEOUT);
     let cred = peer_cred(stream.as_fd()).map_err(|e| format!("SO_PEERCRED: {e}"))?;
     let raw_req = match read_json_frame(&mut stream) {
         Ok(val) => val,
@@ -261,6 +339,148 @@ async fn handle_connection(
     }
 
     let ctx = RequestCtx::new(config, &policy, cred, peer, peer_home, systemd, &raw_req);
+    dispatch_request(&ctx, request, &mut stream).await
+}
+
+/// Handles one RPC connection arriving on a per-sandbox attenuated socket
+/// (`/run/aos-sandbox/<parent_id>/child.sock`, bind-mounted at `/run/host/sandbox.sock`
+/// inside `parent_id`).
+///
+/// Enforces:
+/// - `SO_PEERCRED` UID lies strictly inside `parent_id`'s shifted userns slot
+///   range (`[host_uid(uid_base, slot, 0), +65536)`), rejecting host root and
+///   all other users/slots.
+/// - Caller identity is bound unforgeably to `parent_id` (never guest claims).
+/// - Strict positive verb allowlist ([`nesting::sandbox_verb_allowed`]).
+/// - Targeted operations are restricted strictly to `subtree_descendants(parent_id)`
+///   (and re-verified under `host_lock()` in every mutating handler).
+/// - `Create` forces `child.spec.nesting.parent = Some(parent_id)` and clears
+///   `grants`; full ancestor-chain attenuation runs under `host_lock()` in every
+///   mutating handler (`create`, `fork`, `configure`, `attach`, `allow`, `roots`).
+pub(crate) async fn handle_connection_from_sandbox(
+    config: &DaemonConfig,
+    systemd: &SystemdClient,
+    parent_id: u64,
+    mut stream: UnixStream,
+) -> Result<(), String> {
+    use aos_sandbox_core::nesting::is_strict_ancestor;
+
+    use crate::state::{list_sandboxes, load_sandbox};
+    use crate::sys::lookup_user;
+
+    let _ = set_frame_timeouts(&stream, DEFAULT_FRAME_TIMEOUT);
+    let cred = peer_cred(stream.as_fd()).map_err(|e| format!("SO_PEERCRED: {e}"))?;
+    let raw_req = match read_json_frame(&mut stream) {
+        Ok(val) => val,
+        Err(FrameError::TooLarge(_)) | Err(FrameError::Eof) => return Ok(()),
+        Err(_) => {
+            let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "invalid"}));
+            return Ok(());
+        }
+    };
+    let policy = match load_host_policy(Some(&config.policy_path)) {
+        Ok(pol) => pol,
+        Err(err) => {
+            let _ = write_json_frame(
+                &mut stream,
+                &json!({"version": 1, "result": "unavailable", "message": err.to_string()}),
+            );
+            return Ok(());
+        }
+    };
+    let Some(parent) = load_sandbox(parent_id).ok().flatten() else {
+        let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "denied"}));
+        return Ok(());
+    };
+    if !nesting::peer_uid_in_sandbox_slot(cred.uid, policy.uid_base, parent.meta.slot) {
+        let audit = AuditLogger::new(&config.audit_socket);
+        let reply = audit.audit_and_reply(
+            AuditRecord {
+                verb: "child-connect".to_string(),
+                sandbox: Some(parent_id),
+                peer_uid: cred.uid,
+                peer_pid: cred.pid,
+                result: WireResult::Decided(Response::Denied),
+                created: None,
+                detail: Some("peer-uid-outside-sandbox-slot".to_string()),
+            },
+            json!({"version": 1, "result": "denied"}),
+        );
+        let _ = write_json_frame(&mut stream, &reply);
+        return Ok(());
+    }
+    if parent.spec.nesting.max_depth == 0 {
+        let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "denied"}));
+        return Ok(());
+    }
+
+    let request = match Request::from_json(&raw_req) {
+        Ok(req) => req,
+        Err(_) => {
+            let _ = write_json_frame(&mut stream, &json!({"version": 1, "result": "invalid"}));
+            return Ok(());
+        }
+    };
+
+    let (owner_home, _gid, owner_groups) = lookup_user(parent.meta.owner)
+        .unwrap_or_else(|_| ("/nonexistent".to_string(), 0, Vec::new()));
+    let owner_peer = aos_sandbox_core::authz::Peer {
+        uid: parent.meta.owner,
+        groups: owner_groups,
+    };
+    let ctx = RequestCtx::with_origin(
+        config,
+        &policy,
+        cred,
+        owner_peer,
+        owner_home,
+        systemd,
+        &raw_req,
+        CallerOrigin::Sandbox { parent_id },
+    );
+
+    if !nesting::sandbox_verb_allowed(&request, &raw_req) {
+        ctx.send_simple_audited(
+            &mut stream,
+            request.verb(),
+            target_sandbox_id(&request),
+            WireResult::Decided(Response::Denied),
+        );
+        return Ok(());
+    }
+
+    let all = list_sandboxes().unwrap_or_default();
+    let parents = nesting::parent_map(&all);
+
+    // Enforce strict subtree isolation on every targeted request (re-checked
+    // under `host_lock()` inside every mutating handler).
+    if let Some(target_id) = target_sandbox_id(&request)
+        && !is_strict_ancestor(&parents, parent_id, target_id)
+    {
+        ctx.send_simple_audited(
+            &mut stream,
+            request.verb(),
+            Some(target_id),
+            WireResult::Decided(Response::NotFound),
+        );
+        return Ok(());
+    }
+
+    let request = match request {
+        Request::Create {
+            mut spec,
+            mut grants,
+            seed,
+        } => {
+            // Pin parentage unforgeably to `parent_id` and strip initial grants;
+            // full ancestor-chain attenuation runs under `host_lock()` in `handle_create`.
+            spec.nesting.parent = Some(parent_id);
+            grants.clear();
+            Request::Create { spec, grants, seed }
+        }
+        other => other,
+    };
+
     dispatch_request(&ctx, request, &mut stream).await
 }
 

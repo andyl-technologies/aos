@@ -34,7 +34,7 @@ use terrane_surfaces::reapi_proto::GRPC_INTERNAL;
 use self::actions::twirp_error;
 use self::auth::{apply_private_cache_control, status_response};
 use self::oci::oci_error_response;
-use self::reapi::grpc_error;
+use self::reapi::{ReapiDispatchOut, grpc_error};
 
 pub use self::auth::SurfaceAuthContext;
 pub use self::reapi::{decode_grpc_frames, encode_grpc_frame, encode_grpc_frame_raw};
@@ -70,6 +70,10 @@ pub struct SurfaceExposurePolicy {
     pub freshness: Option<FreshnessMode>,
     /// Optional per-exposure quota in bytes.
     pub quota_bytes: Option<u64>,
+    /// When `true`, collapse authentication and authorization failures to
+    /// `404 Not Found` (HTTP) / `NOT_FOUND` (gRPC) so private exposures never
+    /// leak existence or writability through `401`/`403` distinctions.
+    pub hide_existence: bool,
 }
 
 impl Default for SurfaceExposurePolicy {
@@ -85,6 +89,7 @@ impl Default for SurfaceExposurePolicy {
             selector: None,
             freshness: None,
             quota_bytes: None,
+            hide_existence: false,
         }
     }
 }
@@ -171,8 +176,18 @@ pub struct SurfaceWriter {
 pub struct SurfaceRollback {
     /// Pre-mutation Nix surface state.
     pub prev_nix_state: Option<NixServeState>,
-    /// Pre-mutation REAPI catalog state.
+    /// Pre-mutation REAPI catalog state (either the default exposure domain in
+    /// [`SurfaceRegistry::reapi_state`] or the targeted non-default entry in
+    /// [`SurfaceRegistry::reapi_domain_states`]).
     pub prev_reapi_state: Option<ReapiCatalogState>,
+    /// Key into [`SurfaceRegistry::reapi_domain_states`] when a REAPI mutation
+    /// targeted a non-default disclosure domain (`None` for the default domain).
+    pub reapi_domain_key: Option<String>,
+    /// Whether `reapi_domain_key` already existed in
+    /// [`SurfaceRegistry::reapi_domain_states`] before the mutation. When
+    /// `false`, rollback removes the newly inserted entry rather than leaving
+    /// an empty domain state behind.
+    pub reapi_domain_existed: bool,
     /// Pre-mutation OCI catalog state.
     pub prev_oci_state: Option<OciCatalogState>,
     /// Pre-mutation Actions catalog state.
@@ -198,6 +213,9 @@ pub struct SurfaceDispatch {
     pub rollback: Option<SurfaceRollback>,
     /// Authoring token metadata if the request carried a verified token.
     pub writer: Option<SurfaceWriter>,
+    /// Resolved target disclosure [`Domain`] for this dispatch (always set for
+    /// multi-domain [`SurfaceId::Reapi`] requests and for all mounted surfaces).
+    pub target_domain: Option<Domain>,
 }
 
 /// Active REAPI v2 ByteStream upload session.
@@ -260,8 +278,11 @@ pub struct SurfaceRegistry {
 
     /// REAPI v2 instance configuration.
     pub reapi_config: ReapiConfig,
-    /// Unified REAPI WAL/L1 catalog state.
+    /// Unified REAPI WAL/L1 catalog state backing the default REAPI v2 instance.
     pub reapi_state: ReapiCatalogState,
+    /// Per-disclosure-domain isolated REAPI v2 catalog states (`"private/<name>"`)
+    /// so multi-tenant sandboxes never share CAS or ActionCache entries across domains.
+    pub reapi_domain_states: BTreeMap<String, ReapiCatalogState>,
     /// Active REAPI ByteStream uploads keyed by `resource_name`.
     pub reapi_uploads: BTreeMap<String, ReapiUploadSession>,
     /// Authorization policy for the REAPI surface.
@@ -289,6 +310,12 @@ pub struct SurfaceRegistry {
     /// exposure's `token_file` (or configured explicitly in tests).
     pub exposure_bundles: BTreeMap<SurfaceId, TokenBundle>,
 
+    /// Optional per-disclosure-domain [`TokenBundle`] writers for
+    /// [`SurfaceId::Reapi`] (`--reapi-domain-token <domain>=<path>`), enabling
+    /// least-privilege single-domain WAL signing tokens alongside the default
+    /// REAPI exposure token.
+    pub reapi_domain_bundles: BTreeMap<Domain, TokenBundle>,
+
     /// Configured default incomplete-upload staging age in seconds.
     pub staging_age: u64,
     /// Maximum allowed decompressed blob or upload session size in bytes.
@@ -311,6 +338,7 @@ impl SurfaceRegistry {
             nix_policy: SurfaceExposurePolicy::default(),
             reapi_config: ReapiConfig::default(),
             reapi_state: ReapiCatalogState::default(),
+            reapi_domain_states: BTreeMap::new(),
             reapi_uploads: BTreeMap::new(),
             reapi_policy: SurfaceExposurePolicy::default(),
             oci_state: OciCatalogState::empty(),
@@ -322,6 +350,7 @@ impl SurfaceRegistry {
             next_actions_id: 1,
             actions_policy: SurfaceExposurePolicy::default(),
             exposure_bundles: BTreeMap::new(),
+            reapi_domain_bundles: BTreeMap::new(),
             staging_age: nix_surface::STAGING_LIMIT,
             max_pack: DEFAULT_MAX_SURFACE_PAYLOAD,
         }
@@ -342,6 +371,24 @@ impl SurfaceRegistry {
     #[must_use]
     pub fn exposure_bundle(&self, surface: SurfaceId) -> Option<&TokenBundle> {
         self.exposure_bundles.get(&surface)
+    }
+
+    /// Returns the [`TokenBundle`] writer for `(surface, domain)`: for
+    /// [`SurfaceId::Reapi`], prefers an explicit per-domain bundle in
+    /// [`Self::reapi_domain_bundles`] before falling back to
+    /// [`Self::exposure_bundle`].
+    #[must_use]
+    pub fn exposure_bundle_for_domain(
+        &self,
+        surface: SurfaceId,
+        domain: &Domain,
+    ) -> Option<&TokenBundle> {
+        if surface == SurfaceId::Reapi
+            && let Some(bundle) = self.reapi_domain_bundles.get(domain)
+        {
+            return Some(bundle);
+        }
+        self.exposure_bundle(surface)
     }
 
     /// Returns the effective staging/retention age in seconds for `surface`.
@@ -371,7 +418,15 @@ impl SurfaceRegistry {
                 }
             }
             SurfaceId::Reapi => {
-                if let Some(prev) = rollback.prev_reapi_state {
+                if let Some(domain_key) = rollback.reapi_domain_key {
+                    if rollback.reapi_domain_existed {
+                        if let Some(prev) = rollback.prev_reapi_state {
+                            self.reapi_domain_states.insert(domain_key, prev);
+                        }
+                    } else {
+                        self.reapi_domain_states.remove(&domain_key);
+                    }
+                } else if let Some(prev) = rollback.prev_reapi_state {
                     self.reapi_state = prev;
                 }
                 if let Some((resource, session)) = rollback.restored_reapi_upload {
@@ -441,19 +496,50 @@ impl SurfaceRegistry {
         body: &[u8],
         auth: &mut SurfaceAuthContext<'_>,
     ) -> Option<SurfaceDispatch> {
+        let mut noop_loader = |_domain: &Domain, _domain_key: &str| None;
+        self.try_handle_detailed_with_reapi_loader(
+            method,
+            raw_target,
+            raw_path,
+            raw_query,
+            headers,
+            body,
+            auth,
+            &mut noop_loader,
+        )
+    }
+
+    /// Dispatches a raw HTTP request to one of the enabled protocol surfaces,
+    /// invoking `reapi_loader` lazily after REAPI authorization succeeds when a
+    /// non-default disclosure domain is not yet cached in
+    /// [`Self::reapi_domain_states`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn try_handle_detailed_with_reapi_loader(
+        &mut self,
+        method: &Method,
+        raw_target: &str,
+        raw_path: &str,
+        raw_query: &str,
+        headers: &HeaderMap,
+        body: &[u8],
+        auth: &mut SurfaceAuthContext<'_>,
+        reapi_loader: &mut dyn FnMut(&Domain, &str) -> Option<ReapiCatalogState>,
+    ) -> Option<SurfaceDispatch> {
         if raw_path == "/reapi/v2/capabilities" {
             if !self.reapi_policy.enabled {
                 return None;
             }
+            let target_domain = self.reapi_policy.domain.clone();
             let mut response =
                 self.handle_reapi_capabilities_json(method, raw_target, headers, body, auth);
-            apply_private_cache_control(&mut response, &self.reapi_policy.domain);
+            apply_private_cache_control(&mut response, &target_domain);
             return Some(SurfaceDispatch {
                 surface: SurfaceId::Reapi,
                 response,
                 state_changed: false,
                 rollback: None,
                 writer: None,
+                target_domain: Some(target_domain),
             });
         }
 
@@ -465,8 +551,9 @@ impl SurfaceRegistry {
         let maybe_mutating = is_potentially_mutating(surface, method, raw_path);
         let prev_nix_state =
             (maybe_mutating && surface == SurfaceId::Nix).then(|| self.nix_state.clone());
-        let prev_reapi_state =
-            (maybe_mutating && surface == SurfaceId::Reapi).then(|| self.reapi_state.clone());
+        let mut prev_reapi_state: Option<ReapiCatalogState> = None;
+        let mut reapi_domain_key: Option<String> = None;
+        let mut reapi_domain_existed = false;
         let prev_oci_state =
             (maybe_mutating && surface == SurfaceId::Oci).then(|| self.oci_state.clone());
         let prev_actions_state =
@@ -477,6 +564,7 @@ impl SurfaceRegistry {
         let mut restored_oci_upload: Option<(String, OciUploadSession)> = None;
         let mut restored_actions_upload: Option<(u64, ActionsUploadSession)> = None;
 
+        let mut resolved_domain = self.policy(surface).domain.clone();
         let mut response = match surface {
             SurfaceId::Nix => self.handle_nix(
                 method,
@@ -487,16 +575,26 @@ impl SurfaceRegistry {
                 auth,
                 &mut writer,
             ),
-            SurfaceId::Reapi => self.handle_reapi_grpc(
-                method,
-                raw_target,
-                raw_path,
-                headers,
-                body,
-                auth,
-                &mut writer,
-                &mut restored_reapi_upload,
-            ),
+            SurfaceId::Reapi => {
+                let mut reapi_out = ReapiDispatchOut::new(resolved_domain.clone());
+                let resp = self.handle_reapi_grpc(
+                    method,
+                    raw_target,
+                    raw_path,
+                    headers,
+                    body,
+                    auth,
+                    reapi_loader,
+                    &mut reapi_out,
+                );
+                writer = reapi_out.writer;
+                restored_reapi_upload = reapi_out.restored_upload;
+                resolved_domain = reapi_out.resolved_domain;
+                prev_reapi_state = reapi_out.prev_state;
+                reapi_domain_key = reapi_out.domain_key;
+                reapi_domain_existed = reapi_out.domain_existed;
+                resp
+            }
             SurfaceId::Oci => self.handle_oci(
                 method,
                 raw_target,
@@ -521,16 +619,20 @@ impl SurfaceRegistry {
             ),
         };
 
-        let domain = self.policy(surface).domain.clone();
-        apply_private_cache_control(&mut response, &domain);
+        apply_private_cache_control(&mut response, &resolved_domain);
 
         let state_changed = match surface {
             SurfaceId::Nix => prev_nix_state
                 .as_ref()
                 .is_some_and(|prev| prev.entries != self.nix_state.entries),
             SurfaceId::Reapi => prev_reapi_state.as_ref().is_some_and(|prev| {
-                prev.cas_blobs != self.reapi_state.cas_blobs
-                    || prev.ac_results != self.reapi_state.ac_results
+                let curr = match reapi_domain_key.as_deref() {
+                    None => Some(&self.reapi_state),
+                    Some(dom) => self.reapi_domain_states.get(dom),
+                };
+                curr.is_some_and(|curr| {
+                    prev.cas_blobs != curr.cas_blobs || prev.ac_results != curr.ac_results
+                })
             }),
             SurfaceId::Oci => prev_oci_state.as_ref().is_some_and(|prev| {
                 prev.blobs != self.oci_state.blobs
@@ -546,6 +648,8 @@ impl SurfaceRegistry {
         let rollback = state_changed.then_some(SurfaceRollback {
             prev_nix_state,
             prev_reapi_state,
+            reapi_domain_key,
+            reapi_domain_existed,
             prev_oci_state,
             prev_actions_state,
             restored_reapi_upload,
@@ -558,6 +662,7 @@ impl SurfaceRegistry {
             state_changed,
             rollback,
             writer,
+            target_domain: Some(resolved_domain),
         })
     }
 }

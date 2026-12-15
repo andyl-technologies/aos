@@ -59,6 +59,10 @@ theorem Cidr.contains_all {c : Cidr} (all : c.bits = 0) (valid : c.valid = true)
 def Cidr.within (inner outer : Cidr) : Bool :=
   decide (outer.bits ≤ inner.bits) && decide (inner.bits ≤ 32) && outer.contains inner.base
 
+/-- Whether two valid ranges share at least one IPv4 address. -/
+def Cidr.overlaps (a b : Cidr) : Bool :=
+  a.valid && b.valid && (a.within b || b.within a)
+
 /-- A range inside another contains none of what the other does not. -/
 theorem Cidr.within_contains {inner outer : Cidr} (inside : inner.within outer = true)
     {address : Nat} (has : inner.contains address = true) : outer.contains address = true := by
@@ -73,9 +77,10 @@ theorem Cidr.within_contains {inner outer : Cidr} (inside : inner.within outer =
   rw [coarser address, has, ← coarser]
   exact base
 
-/-- The ranges the keyword `internet` never covers: this network, private
-use, shared address space, loopback, link local (which holds cloud metadata
-services), multicast, and reserved. -/
+/-- The ranges the keyword `internet` never covers (RFC 6890): this network,
+private use, shared address space, loopback, link local (which holds cloud
+metadata services), IETF protocol assignments, TEST-NET-1/2/3, deprecated 6to4
+relay anycast, benchmarking, multicast, and reserved. -/
 def reserved : List Cidr :=
   [⟨0, 8⟩,                 -- 0.0.0.0/8
    ⟨167772160, 8⟩,         -- 10.0.0.0/8
@@ -83,7 +88,13 @@ def reserved : List Cidr :=
    ⟨2130706432, 8⟩,        -- 127.0.0.0/8
    ⟨2851995648, 16⟩,       -- 169.254.0.0/16
    ⟨2886729728, 12⟩,       -- 172.16.0.0/12
+   ⟨3221225472, 24⟩,       -- 192.0.0.0/24
+   ⟨3221225984, 24⟩,       -- 192.0.2.0/24
+   ⟨3227017984, 24⟩,       -- 192.88.99.0/24
    ⟨3232235520, 16⟩,       -- 192.168.0.0/16
+   ⟨3323068416, 15⟩,       -- 198.18.0.0/15
+   ⟨3325256704, 24⟩,       -- 198.51.100.0/24
+   ⟨3405803776, 24⟩,       -- 203.0.113.0/24
    ⟨3758096384, 4⟩,        -- 224.0.0.0/4
    ⟨4026531840, 4⟩]        -- 240.0.0.0/4
 
@@ -91,8 +102,14 @@ def reserved : List Cidr :=
 def internet (address : Nat) : Bool :=
   !reserved.any fun range => range.contains address
 
-/-- The loopback range. -/
+/-- The unspecified / "this network" range (`0.0.0.0/8`). -/
+def unspecified : Cidr := ⟨0, 8⟩
+
+/-- The loopback range (`127.0.0.0/8`). -/
 def loopback : Cidr := ⟨2130706432, 8⟩
+
+/-- The link-local / cloud metadata range (`169.254.0.0/16`). -/
+def linkLocal : Cidr := ⟨2851995648, 16⟩
 
 /-- An address in dotted-quad notation. -/
 def dotted (address : Nat) : Text :=

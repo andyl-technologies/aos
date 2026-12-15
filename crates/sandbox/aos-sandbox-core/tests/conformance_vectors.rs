@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::PathBuf;
 
 use aos_sandbox_core::activation::{
@@ -135,8 +136,8 @@ fn replays_all_formal_conformance_vectors() {
         failures.join("\n\n")
     );
     assert_eq!(
-        total_vectors, 261,
-        "expected all 261 formal conformance vectors to be replayed"
+        total_vectors, 282,
+        "expected all 282 formal conformance vectors to be replayed"
     );
 }
 
@@ -158,6 +159,8 @@ fn dispatch_vector(command: &str, input: &Value) -> Value {
         "ids" => run_ids_vector(input),
         "layers" => run_layers_vector(input),
         "layout" => run_layout_vector(input),
+        "net-proxy" => run_net_proxy_vector(input),
+        "nesting" => run_nesting_vector(input),
         "netsteps" => run_netsteps_vector(input),
         "network" => run_network_vector(input),
         "ports" => run_ports_vector(input),
@@ -1191,6 +1194,8 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     };
     let command = ExecCommand {
         argv: Vec::new(),
@@ -1286,6 +1291,38 @@ fn dummy_request(verb: &str, id: u64, fresh: u64, name: String, seed: bool) -> R
     }
 }
 
+fn run_nesting_vector(input: &Value) -> Value {
+    use aos_sandbox_core::nesting::{
+        NestingSpec, child_attenuated, child_host_authority_free, domain_allowed,
+        network_attenuated,
+    };
+
+    let mut parent_spec = Spec::from_json(&input["parentSpec"]).expect("parentSpec");
+    parent_spec.nesting = NestingSpec::from_json(&input["parentNesting"]).expect("parentNesting");
+    let parent_domain = input["parentDomain"].as_str().expect("parentDomain");
+    let active_children = u32::try_from(input["activeChildren"].as_u64().expect("activeChildren"))
+        .expect("activeChildren u32");
+    let used_disk = input["usedDisk"].as_u64().expect("usedDisk");
+
+    let mut child_spec = Spec::from_json(&input["childSpec"]).expect("childSpec");
+    child_spec.nesting = NestingSpec::from_json(&input["childNesting"]).expect("childNesting");
+    let child_domain = input["childDomain"].as_str().expect("childDomain");
+
+    json!({
+        "childAttenuated": child_attenuated(
+            &parent_spec,
+            parent_domain,
+            active_children,
+            used_disk,
+            &child_spec,
+            child_domain,
+        ),
+        "childHostAuthorityFree": child_host_authority_free(&child_spec),
+        "domainAllowed": domain_allowed(parent_domain, child_domain),
+        "networkAttenuated": network_attenuated(&parent_spec.network, &child_spec.network),
+    })
+}
+
 fn run_programs_vector() -> Value {
     // The `programs` table is Lean's mechanical module/command inventory
     // verified against the source tree and `vectors/` by `tests/formal`.
@@ -1295,10 +1332,187 @@ fn run_programs_vector() -> Value {
         serde_json::from_str(&fs::read_to_string(&expected_path).expect("read programs table"))
             .expect("parse programs table");
     let programs = table["programs"].as_array().expect("programs array");
-    assert_eq!(programs.len(), 10, "expected all 10 runtime binaries");
+    assert_eq!(programs.len(), 12, "expected all 12 runtime binaries");
     let commands = table["commands"].as_array().expect("commands array");
-    assert_eq!(commands.len(), 32, "expected all 32 vector commands");
+    assert_eq!(commands.len(), 34, "expected all 34 vector commands");
     table
+}
+
+fn run_net_proxy_vector(input: &Value) -> Value {
+    use aos_sandbox_core::nesting::network_attenuated;
+    use aos_sandbox_core::net_proxy::{
+        ConnectPolicy, FetchModeKind, HostPattern, HttpScheme, attenuate_proxy_network,
+        authorize_arbitrary_url, authorize_connect, authorize_resolved_addr, decode_so_mark,
+        encode_so_mark, host_patterns_attenuated, ipv4_mapped_v6, redirect_scheme_allowed,
+        singleflight_route,
+    };
+
+    let parse_host_patterns = |val: &Value| -> Vec<HostPattern> {
+        val.as_array()
+            .expect("host patterns array")
+            .iter()
+            .map(|p| match p["kind"].as_str().expect("kind") {
+                "exact" => HostPattern::Exact(p["value"].as_str().expect("value").to_string()),
+                "wildcard" => {
+                    HostPattern::Wildcard(p["value"].as_str().expect("value").to_string())
+                }
+                other => panic!("unknown hostPattern kind {other}"),
+            })
+            .collect()
+    };
+
+    let parse_ip = |val: &Value| -> IpAddr {
+        match val["family"].as_str().expect("family") {
+            "v4" => IpAddr::V4(
+                val["addr"]
+                    .as_str()
+                    .expect("addr")
+                    .parse::<Ipv4Addr>()
+                    .expect("v4"),
+            ),
+            "v4mapped" => IpAddr::V6(ipv4_mapped_v6(
+                val["addr"]
+                    .as_str()
+                    .expect("addr")
+                    .parse::<Ipv4Addr>()
+                    .expect("v4"),
+            )),
+            "v6" => {
+                let s: Vec<u16> = val["segments"]
+                    .as_array()
+                    .expect("segments")
+                    .iter()
+                    .map(|n| u16::try_from(n.as_u64().expect("seg")).expect("u16"))
+                    .collect();
+                IpAddr::V6(Ipv6Addr::new(
+                    s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7],
+                ))
+            }
+            other => panic!("unknown ip family {other}"),
+        }
+    };
+
+    let parse_scheme = |s: &str| -> HttpScheme {
+        match s {
+            "https" => HttpScheme::Https,
+            "http" => HttpScheme::Http,
+            other => panic!("unknown scheme {other}"),
+        }
+    };
+
+    match input["op"].as_str().expect("op") {
+        "soMark" => {
+            let id = input["sandboxId"].as_u64().expect("sandboxId");
+            let raw = u32::try_from(input["rawMark"].as_u64().expect("rawMark")).expect("u32");
+            let enc = encode_so_mark(id);
+            json!({
+                "encoded": enc,
+                "decodedEncoded": enc.and_then(decode_so_mark),
+                "decodedRaw": decode_so_mark(raw),
+            })
+        }
+        "hostPatterns" => {
+            let parent = parse_host_patterns(&input["parent"]);
+            let child = parse_host_patterns(&input["child"]);
+            let hosts = str_vec(&input["hosts"]);
+            let matches: Vec<Value> = hosts
+                .iter()
+                .map(|h| {
+                    json!({
+                        "host": h,
+                        "parentMatches": parent.iter().any(|p| p.matches(h)),
+                        "childMatches": child.iter().any(|p| p.matches(h)),
+                    })
+                })
+                .collect();
+            json!({
+                "attenuated": host_patterns_attenuated(&parent, &child),
+                "matches": matches,
+            })
+        }
+        "ipCheck" => {
+            let net = Network::from_json(&input["network"]).expect("network");
+            let domain = input["domain"].as_str().expect("domain");
+            let allow_v6 = input["allowIpv6"].as_bool().expect("allowIpv6");
+            let results: Vec<Value> = input["cases"]
+                .as_array()
+                .expect("cases")
+                .iter()
+                .map(|c| {
+                    let ip = parse_ip(&c["ip"]);
+                    let port = u16::try_from(c["port"].as_u64().expect("port")).expect("u16");
+                    json!({
+                        "allowed": authorize_resolved_addr(&net, domain, ip, port, allow_v6),
+                    })
+                })
+                .collect();
+            json!({ "results": results })
+        }
+        "attenuate" => {
+            let parent_net = Network::from_json(&input["parentNetwork"]).expect("parentNetwork");
+            let allow_net = input["allowNet"].as_bool().expect("allowNet");
+            let is_eligible = input["isEligible"].as_bool().expect("isEligible");
+            let domain = input["domain"].as_str().expect("domain");
+            let out = attenuate_proxy_network(&parent_net, allow_net, is_eligible, domain);
+            json!({
+                "network": {
+                    "dns": out.dns,
+                    "allowCount": out.allow.len(),
+                    "publishCount": out.publish.len(),
+                    "hasInternet": out.allow.iter().any(|r| matches!(r.target, Target::Internet)),
+                    "hasCidr": out.allow.iter().any(|r| matches!(r.target, Target::Cidr(_))),
+                },
+                "refinesParent": network_attenuated(&parent_net, &out),
+            })
+        }
+        "connect" => {
+            let net = Network::from_json(&input["network"]).expect("network");
+            let hosts = parse_host_patterns(&input["hosts"]);
+            let pol = ConnectPolicy {
+                connect_allowed: input["connectAllowed"].as_bool().expect("connectAllowed"),
+                require_sni_match: input["requireSniMatch"].as_bool().expect("requireSniMatch"),
+                hosts,
+                network: net,
+                domain: input["domain"].as_str().expect("domain").to_string(),
+                allow_tainted_explicit_cidr: input["allowTaintedExplicitCidr"]
+                    .as_bool()
+                    .expect("allowTaintedExplicitCidr"),
+            };
+            let host = input["host"].as_str().expect("host");
+            let port = u16::try_from(input["port"].as_u64().expect("port")).expect("u16");
+            let is_ip = input["isIpLiteral"].as_bool().expect("isIpLiteral");
+            let sni = input.get("observedSni").and_then(Value::as_str);
+            json!({
+                "authorized": authorize_connect(&pol, host, port, is_ip, sni),
+            })
+        }
+        "fetch" => {
+            let mode = match input["mode"]["kind"].as_str().expect("mode kind") {
+                "cacheOnly" => FetchModeKind::CacheOnly,
+                "mirrorByHash" => FetchModeKind::MirrorByHash,
+                "attenuatedNetwork" => FetchModeKind::AttenuatedNetwork {
+                    allow_tainted_explicit_cidr: input["mode"]["allowTaintedExplicitCidr"]
+                        .as_bool()
+                        .expect("allowTaintedExplicitCidr"),
+                },
+                other => panic!("unknown fetch mode {other}"),
+            };
+            let allow_fetch = input["allowFetchNet"].as_bool().expect("allowFetchNet");
+            let net = Network::from_json(&input["network"]).expect("network");
+            let domain = input["domain"].as_str().expect("domain");
+            let is_ip = input["isIpLiteral"].as_bool().expect("isIpLiteral");
+            let url = input["guestUrl"].as_str().expect("guestUrl");
+            let from_s = parse_scheme(input["fromScheme"].as_str().expect("fromScheme"));
+            let to_s = parse_scheme(input["toScheme"].as_str().expect("toScheme"));
+            let allow_http = input["allowHttp"].as_bool().expect("allowHttp");
+            json!({
+                "urlAuthorized": authorize_arbitrary_url(mode, allow_fetch, &net, domain, is_ip),
+                "redirectAllowed": redirect_scheme_allowed(from_s, to_s, allow_http),
+                "singleflightRoute": singleflight_route(mode, url),
+            })
+        }
+        other => panic!("unknown net-proxy op {other}"),
+    }
 }
 
 fn run_confine_vector(input: &Value) -> Value {

@@ -456,4 +456,188 @@ def run (j : Json) : Except String Json := do
 
 end CachesCmd
 
+/-! ## `nesting`: hierarchical nested sandbox attenuation checks
+
+```text
+input:  {"parentSpec": SPEC,
+         "parentNesting": {"maxDepth": N, "maxChildren": N, "diskPool": BYTES},
+         "parentDomain": DOMAIN,
+         "activeChildren": N,
+         "usedDisk": BYTES,
+         "childSpec": SPEC,
+         "childNesting": {"maxDepth": N, "maxChildren": N, "diskPool": BYTES},
+         "childDomain": DOMAIN}
+output: {"childAttenuated": BOOL,
+         "domainAllowed": BOOL,
+         "childHostAuthorityFree": BOOL,
+         "networkAttenuated": BOOL}
+```
+-/
+
+namespace NestingCmd
+
+open Nesting
+
+def parseNestingPolicy (j : Json) : Except String NestingPolicy := do
+  return {
+    maxDepth := ← j.getObjValAs? Nat "maxDepth"
+    maxChildren := ← j.getObjValAs? Nat "maxChildren"
+    diskPool := ← j.getObjValAs? Nat "diskPool"
+    buildBroker := fieldOr Bool j "buildBroker" false
+  }
+
+def run (j : Json) : Except String Json := do
+  let parentSpec ← parseSpec (← j.getObjVal? "parentSpec")
+  let parentNesting ← parseNestingPolicy (← j.getObjVal? "parentNesting")
+  let parentDomain ← j.getObjValAs? String "parentDomain"
+  let activeChildren ← j.getObjValAs? Nat "activeChildren"
+  let usedDisk ← j.getObjValAs? Nat "usedDisk"
+  let childSpec ← parseSpec (← j.getObjVal? "childSpec")
+  let childNesting ← parseNestingPolicy (← j.getObjVal? "childNesting")
+  let childDomain ← j.getObjValAs? String "childDomain"
+  return Json.mkObj [
+    ("childAttenuated", toJson (childAttenuated parentSpec parentNesting parentDomain
+      activeChildren usedDisk childSpec childNesting childDomain)),
+    ("domainAllowed", toJson (domainAllowed parentDomain childDomain)),
+    ("childHostAuthorityFree", toJson (childHostAuthorityFree childSpec)),
+    ("networkAttenuated", toJson (networkAttenuated parentSpec.network childSpec.network))
+  ]
+
+end NestingCmd
+
+/-! ## `net-proxy`: shared host network proxy policy checks (`Sandbox.NetProxy`) -/
+
+namespace NetProxyCmd
+
+open NetProxy
+
+def parseHostPattern (j : Json) : Except String HostPattern := do
+  match (← j.getObjValAs? String "kind") with
+  | "exact" => return .exact (← j.getObjValAs? String "value")
+  | "wildcard" => return .wildcard (← j.getObjValAs? String "value")
+  | other => throw s!"unknown hostPattern kind {other}"
+
+def parseIpAddr (j : Json) : Except String IpAddr := do
+  match (← j.getObjValAs? String "family") with
+  | "v4" =>
+    match Addr.dotted? (← j.getObjValAs? String "addr").toList with
+    | some a => return .v4 a
+    | none => throw "invalid IPv4 address"
+  | "v4mapped" =>
+    match Addr.dotted? (← j.getObjValAs? String "addr").toList with
+    | some a => return mkIpv4Mapped a
+    | none => throw "invalid IPv4-mapped address"
+  | "v6" =>
+    let segs ← j.getObjValAs? (List Nat) "segments"
+    match segs with
+    | [s0, s1, s2, s3, s4, s5, s6, s7] => return .v6 s0 s1 s2 s3 s4 s5 s6 s7
+    | _ => throw "v6 segments must have length 8"
+  | other => throw s!"unknown ip family {other}"
+
+def parseScheme (s : String) : Except String Scheme :=
+  match s with
+  | "https" => return .https
+  | "http" => return .http
+  | other => throw s!"unknown scheme {other}"
+
+def parseMode (j : Json) : Except String FetchEgressMode := do
+  match (← j.getObjValAs? String "kind") with
+  | "cacheOnly" => return .cacheOnly
+  | "mirrorByHash" => return .mirrorByHash
+  | "attenuatedNetwork" =>
+    return .attenuatedNetwork (← j.getObjValAs? Bool "allowTaintedExplicitCidr")
+  | other => throw s!"unknown fetch mode {other}"
+
+def netJson (net : Spec.Network) : Json :=
+  Json.mkObj [
+    ("dns", toJson net.dns),
+    ("allowCount", toJson net.allow.length),
+    ("publishCount", toJson net.publish.length),
+    ("hasInternet", toJson (net.allow.any fun r => match r.target with | .internet => true | _ => false)),
+    ("hasCidr", toJson (net.allow.any fun r => match r.target with | .cidr _ => true | _ => false))
+  ]
+
+def run (j : Json) : Except String Json := do
+  match (← j.getObjValAs? String "op") with
+  | "soMark" =>
+    let id ← j.getObjValAs? Nat "sandboxId"
+    let rawMark ← j.getObjValAs? Nat "rawMark"
+    let enc := encodeSoMark? id
+    return Json.mkObj [
+      ("encoded", match enc with | none => Json.null | some m => toJson m),
+      ("decodedEncoded", match enc.bind decodeSoMark? with | none => Json.null | some d => toJson d),
+      ("decodedRaw", match decodeSoMark? rawMark with | none => Json.null | some d => toJson d)
+    ]
+  | "hostPatterns" =>
+    let parent ← (← j.getObjValAs? (List Json) "parent").mapM parseHostPattern
+    let child ← (← j.getObjValAs? (List Json) "child").mapM parseHostPattern
+    let hosts ← j.getObjValAs? (List String) "hosts"
+    let hostMatches := hosts.map fun h =>
+      Json.mkObj [
+        ("host", toJson h),
+        ("parentMatches", toJson (parent.any (·.matches h))),
+        ("childMatches", toJson (child.any (·.matches h)))
+      ]
+    return Json.mkObj [
+      ("attenuated", toJson (hostPatternsAttenuated parent child)),
+      ("matches", Json.arr hostMatches.toArray)
+    ]
+  | "ipCheck" =>
+    let net ← parseNetwork (← j.getObjVal? "network")
+    let domain ← j.getObjValAs? String "domain"
+    let allowV6 ← j.getObjValAs? Bool "allowIpv6"
+    let cases ← (← j.getObjValAs? (List Json) "cases").mapM fun c => do
+      let ip ← parseIpAddr (← c.getObjVal? "ip")
+      let port ← c.getObjValAs? Nat "port"
+      return Json.mkObj [
+        ("allowed", toJson (authorizeResolvedAddr net domain ip port allowV6))
+      ]
+    return Json.mkObj [("results", Json.arr cases.toArray)]
+  | "attenuate" =>
+    let parentNet ← parseNetwork (← j.getObjVal? "parentNetwork")
+    let allowNet ← j.getObjValAs? Bool "allowNet"
+    let isEligible ← j.getObjValAs? Bool "isEligible"
+    let domain ← j.getObjValAs? String "domain"
+    let out := attenuateProxyNetwork parentNet allowNet isEligible domain
+    return Json.mkObj [
+      ("network", netJson out),
+      ("refinesParent", toJson (Nesting.networkAttenuated parentNet out))
+    ]
+  | "connect" =>
+    let net ← parseNetwork (← j.getObjVal? "network")
+    let hosts ← (← j.getObjValAs? (List Json) "hosts").mapM parseHostPattern
+    let pol : ConnectPolicy := {
+      connectAllowed := ← j.getObjValAs? Bool "connectAllowed"
+      requireSniMatch := ← j.getObjValAs? Bool "requireSniMatch"
+      hosts := hosts
+      network := net
+      domain := ← j.getObjValAs? String "domain"
+      allowTaintedExplicitCidr := ← j.getObjValAs? Bool "allowTaintedExplicitCidr"
+    }
+    let host ← j.getObjValAs? String "host"
+    let port ← j.getObjValAs? Nat "port"
+    let isIp ← j.getObjValAs? Bool "isIpLiteral"
+    let sni := fieldOpt String j "observedSni"
+    return Json.mkObj [
+      ("authorized", toJson (authorizeConnect pol host port isIp sni))
+    ]
+  | "fetch" =>
+    let mode ← parseMode (← j.getObjVal? "mode")
+    let allowFetch ← j.getObjValAs? Bool "allowFetchNet"
+    let net ← parseNetwork (← j.getObjVal? "network")
+    let domain ← j.getObjValAs? String "domain"
+    let isIp ← j.getObjValAs? Bool "isIpLiteral"
+    let url ← j.getObjValAs? String "guestUrl"
+    let fromS ← parseScheme (← j.getObjValAs? String "fromScheme")
+    let toS ← parseScheme (← j.getObjValAs? String "toScheme")
+    let allowHttp ← j.getObjValAs? Bool "allowHttp"
+    return Json.mkObj [
+      ("urlAuthorized", toJson (authorizeArbitraryUrl mode allowFetch net domain isIp)),
+      ("redirectAllowed", toJson (redirectSchemeAllowed fromS toS allowHttp)),
+      ("singleflightRoute", toJson (singleflightRoute mode url))
+    ]
+  | other => throw s!"unknown net-proxy op {other}"
+
+end NetProxyCmd
+
 end Reference

@@ -363,6 +363,196 @@ in {
       };
     };
 
+    buildBroker = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Enable the host `aos-build-broker` daemon (Nix worker protocol + REAPI v2 execution over ephemeral direct-PID-1 sandboxes).";
+      };
+
+      socketPath = lib.mkOption {
+        type = lib.types.str;
+        default = "/run/aos-sandbox/host-build.sock";
+        description = "Unix domain socket path where `aos-build-broker` serves the Nix worker protocol for host clients.";
+      };
+
+      reapiSocketPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "/run/terraned/reapi/reapi.sock";
+        description = "Optional Unix domain socket path for the local Terrane REAPI v2 sidecar (must reside in a dedicated subdirectory, e.g. `/run/terraned/reapi/reapi.sock`).";
+      };
+
+      reapiListenSocketPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "/run/aos-sandbox/host-reapi.sock";
+        description = "Optional Unix domain socket path where the host `aos-build-broker` serves HTTP/2 gRPC REAPI v2.";
+      };
+
+      walDir = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = "/var/lib/aos-sandbox/.wal";
+        description = "Optional host directory receiving domain-partitioned canonical CBOR Terrane WAL provenance records from `aos-build-broker`.";
+      };
+
+      networkPolicyPath = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional `0600` JSON file containing the live `Network` policy for the host `aos-build-broker`.";
+      };
+
+      domain = lib.mkOption {
+        type = lib.types.str;
+        default = "public";
+        description = "Default disclosure domain for host-level `aos-build-broker` realizations.";
+      };
+
+      retireHostNixDaemon = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Disable the host `nix-daemon` service when `aos.sandbox.buildBroker.enable` is true.";
+      };
+    };
+
+    netProxy = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Enable the shared unprivileged `aos-net-proxy` daemon serving SO_MARK HTTP CONNECT and content-addressed fetches.";
+      };
+
+      mode = lib.mkOption {
+        type = lib.types.enum ["cache-only" "mirror-by-hash" "attenuated-network"];
+        default = "cache-only";
+        description = "Host-level egress policy for content-addressed fetches (`cache-only`, `mirror-by-hash`, or `attenuated-network`).";
+      };
+
+      listenPort = lib.mkOption {
+        type = lib.types.int;
+        default = 3128;
+        description = "TCP port on the sandbox gateway IP where `aos-net-proxy` serves SO_MARK-authenticated HTTP CONNECT / plain HTTP requests.";
+      };
+
+      connectAllowed = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow online sandboxes to tunnel outbound traffic via credential-free SO_MARK HTTP CONNECT through `aos-net-proxy`.";
+      };
+
+      requireSniMatch = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = "Require observed TLS ClientHello SNI to match the HTTP CONNECT hostname before forwarding any payload bytes upstream.";
+      };
+
+      allowHttp = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow plain `http://` URLs in content-addressed fetches and plain HTTP proxy requests (HTTPS-only when false).";
+      };
+
+      allowIpv6 = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow global unicast IPv6 upstream addresses (IPv4-only when false).";
+      };
+
+      allowTaintedExplicitCidr = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow `private/*` sandboxes to fetch arbitrary URLs over explicit non-Internet CIDR allow rules.";
+      };
+
+      allowFodNetwork = lib.mkOption {
+        type = lib.types.bool;
+        default = false;
+        description = "Allow per-sandbox `aos-build-broker` instances to perform attenuated upstream FOD fetches through `aos-net-proxy`.";
+      };
+
+      mirrors = lib.mkOption {
+        type = lib.types.listOf (lib.types.submodule {
+          options = {
+            baseUrl = lib.mkOption {
+              type = lib.types.str;
+              description = "Base URL of the content-addressed mirror serving `<baseUrl>/by-hash/<alg>/<hex>`.";
+            };
+            allowPrivateIp = lib.mkOption {
+              type = lib.types.bool;
+              default = false;
+              description = "Allow this host-pinned mirror endpoint to resolve to non-internet (e.g. RFC1918) addresses.";
+            };
+          };
+        });
+        default = [];
+        description = "Ordered host-pinned content-addressed mirrors queried by hash before guest URLs.";
+      };
+
+      cacheMaxBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 2147483648;
+        description = "Maximum on-disk verified blob cache size in bytes for `aos-net-proxy` (default 2 GiB).";
+      };
+
+      maxFetchBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 1073741824;
+        description = "Maximum payload size in bytes accepted for a single content-addressed fetch (default 1 GiB).";
+      };
+
+      maxRedirects = lib.mkOption {
+        type = lib.types.int;
+        default = 5;
+        description = "Maximum validated HTTP redirect hops followed per upstream URL attempt.";
+      };
+
+      extraCaBundle = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional path to an extra PEM root CA bundle loaded by `aos-net-proxy` before seccomp activation.";
+      };
+
+      terraneReapiSocket = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional Unix domain socket path in a dedicated subdirectory (e.g. `/run/terraned/reapi/reapi.sock`) for `terraned`'s domain-partitioned REAPI v2 CAS backing `TerraneFetchBlobStore`.";
+      };
+
+      memoryMaxBytes = lib.mkOption {
+        type = lib.types.int;
+        default = 536870912;
+        description = "Cgroup `MemoryMax` limit in bytes for `aos-net-proxy.service` (default 512 MiB).";
+      };
+
+      openFiles = lib.mkOption {
+        type = lib.types.int;
+        default = 4096;
+        description = "`LimitNOFILE` open-file descriptor ceiling for `aos-net-proxy.service` (default 4096).";
+      };
+
+      user = lib.mkOption {
+        type = lib.types.str;
+        default = "aos-net-proxy";
+        description = "Dedicated unprivileged host user running `aos-net-proxy`.";
+      };
+
+      uid = lib.mkOption {
+        type = lib.types.int;
+        default = 962;
+        description = "Numeric UID for the `aos-net-proxy` user.";
+      };
+
+      group = lib.mkOption {
+        type = lib.types.str;
+        default = "aos-net-proxy";
+        description = "Dedicated unprivileged host group for `aos-net-proxy`.";
+      };
+
+      gid = lib.mkOption {
+        type = lib.types.int;
+        default = 962;
+        description = "Numeric GID for the `aos-net-proxy` group.";
+      };
+    };
+
     sandboxes = lib.mkOption {
       type = lib.types.attrsOf sandboxSubmodule;
       default = {};

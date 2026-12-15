@@ -14,9 +14,10 @@ use aos_sandbox_core::cli::{
     GrantArg, Invocation, RuleArg, RuleTarget, SecretFrom, canonical_path, parse_publish,
     parse_rule, parse_secret, parse_size,
 };
+use aos_sandbox_core::nesting::NestingSpec;
 use aos_sandbox_core::spec::{
-    Allow, AttachSource, Attachment, Cache, Limits, MAX_CONFIG_MODULE_BYTES, MAX_CONFIG_MODULES,
-    Network, Secret, SecretSource, Socket, Spec, Target,
+    Allow, AttachSource, Attachment, Cache, InitMode, Limits, MAX_CONFIG_MODULE_BYTES,
+    MAX_CONFIG_MODULES, Network, Secret, SecretSource, Socket, Spec, Target,
 };
 use base64::Engine;
 use serde_json::{Value, json};
@@ -293,6 +294,8 @@ fn default_spec(name: String, base: String) -> Spec {
         group: 0,
         workdir: "/work".to_string(),
         env: Vec::new(),
+        init_mode: aos_sandbox_core::spec::InitMode::Systemd,
+        nesting: aos_sandbox_core::nesting::NestingSpec::default(),
     }
 }
 
@@ -584,6 +587,19 @@ fn apply_spec_overlay(spec: &mut Spec, overlay: &Value) -> Result<(), (i32, Stri
                 ))
             })
             .collect();
+    }
+    if let Some(mode_raw) = obj.get("initMode").and_then(Value::as_str) {
+        spec.init_mode = match mode_raw {
+            "systemd" => InitMode::Systemd,
+            "ephemeral" => InitMode::Ephemeral,
+            other => {
+                return Err((2, format!("invalid initMode `{other}` in spec/profile")));
+            }
+        };
+    }
+    if let Some(nesting_val) = obj.get("nesting") {
+        spec.nesting = NestingSpec::from_json(nesting_val)
+            .map_err(|e| (2, format!("invalid nesting in spec/profile: {e}")))?;
     }
     Ok(())
 }

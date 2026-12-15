@@ -101,4 +101,13 @@ pub enum IpcError {
         /// Diagnostic description of the schema violation.
         detail: &'static str,
     },
+
+    /// Remote daemon rejected the request with a typed wire error response.
+    #[error("remote IPC error ({code:?}): {message}")]
+    Remote {
+        /// Wire error classification returned by the remote daemon.
+        code: IpcErrorCode,
+        /// Human-readable diagnostic message from the remote daemon.
+        message: String,
+    },
 }

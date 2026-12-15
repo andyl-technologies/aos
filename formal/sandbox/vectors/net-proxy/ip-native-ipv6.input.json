@@ -1,0 +1,98 @@
+{
+  "op": "ipCheck",
+  "network": {
+    "dns": true,
+    "allow": [
+      {
+        "to": "internet",
+        "port": 443,
+        "proto": "tcp"
+      }
+    ],
+    "publish": []
+  },
+  "domain": "public",
+  "allowIpv6": true,
+  "cases": [
+    {
+      "ip": {
+        "family": "v6",
+        "segments": [
+          9734,
+          10240,
+          544,
+          1,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v6",
+        "segments": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v6",
+        "segments": [
+          64512,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v6",
+        "segments": [
+          65152,
+          0,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      "port": 443
+    },
+    {
+      "ip": {
+        "family": "v6",
+        "segments": [
+          8193,
+          3512,
+          0,
+          0,
+          0,
+          0,
+          0,
+          1
+        ]
+      },
+      "port": 443
+    }
+  ]
+}

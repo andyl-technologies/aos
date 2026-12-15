@@ -21,14 +21,19 @@
 //!   [5, [[id(bytes32), size(uint), alloc(uint)]], [next_cursor?]] RecoveredPage
 //!
 //! CacheRequest:
-//!   [1, [key(bytes32), ...], ttl_secs(uint)]      AcquireLease
-//!   [2, lease_id(uint)]                           ReleaseLease
-//!   [3, lease_id(uint), file_id(bytes32)]         OpenSealed (without on-miss ref)
+//!   [1, [key(bytes32), ...], ttl_secs(uint)]                      AcquireLease
+//!   [1, [key(bytes32), ...], ttl_secs(uint), delegate_uid(uint)]  AcquireLease (root-only delegation)
+//!   [2, lease_id(uint)]                                           ReleaseLease
+//!   [3, lease_id(uint), file_id(bytes32)]                         OpenSealed (without on-miss ref)
 //!   [3, lease_id(uint), file_id(bytes32), ref_tag(uint 0|1), ref_id(bytes32), expected_size(uint)]
-//!                                                 OpenSealed (with on-miss ContentRef)
-//!   [4, handle_id(uint)]                          CloseHandle
+//!                                                                 OpenSealed (with on-miss ContentRef)
+//!   [4, handle_id(uint)]                                          CloseHandle
 //!   [5, lease_id(uint), ref_tag(uint 0|1), ref_id(bytes32), offset(uint), len(uint)] ReadRange
-//!   [6, file_id(bytes32)]                         MeasureVerity
+//!   [6, file_id(bytes32)]                                         MeasureVerity (legacy unleased; rejected)
+//!   [6, lease_id(uint), file_id(bytes32)]                         MeasureVerity (lease-gated)
+//!   [7, lease_id(uint), [key(bytes32), ...]]                      ExtendLease
+//!   [8, lease_id(uint), [key(bytes32), ...], [ttl_secs?], replace_keys(uint 0|1)]
+//!                                                                 RenewLease
 //!
 //! CacheResponse:
 //!   [1, lease_id(uint), expiry(uint)]             LeaseAcquired
@@ -38,6 +43,8 @@
 //!   [5, bytes(bytes)]                             RangeData
 //!   [6, verity_sha256(bytes32)]                   VerityMeasured
 //!   [7, code(uint), message(text)]                Error
+//!   [8, lease_id(uint), key_count(uint)]          LeaseExtended
+//!   [9, lease_id(uint), key_count(uint), expiry(uint)] LeaseRenewed
 //! ```
 
 use terrane_cbor::{CborValue, decode, encode};
@@ -152,11 +159,46 @@ pub enum SealerResponse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CacheRequest {
     /// Acquire a durable lease pinning `keys` for `ttl_secs` seconds.
+    ///
+    /// When `delegate_uid` is `Some(uid)`, the root caller (`SO_PEERCRED.uid == 0`)
+    /// delegates ownership of the newly minted lease to `uid` (for example,
+    /// `terrane-fuse`). Non-root callers requesting delegation are rejected.
     AcquireLease {
         /// Content keys to pin.
         keys: Vec<Digest>,
         /// Requested lease duration in seconds.
         ttl_secs: u64,
+        /// Optional root-only delegated owner UID for the lease.
+        delegate_uid: Option<u32>,
+    },
+    /// Append additional `keys` to an existing live lease owned by the caller
+    /// (or root), allowing closures larger than one IPC frame to be pinned
+    /// across multiple paginated requests.
+    ExtendLease {
+        /// Live lease identifier to extend.
+        lease_id: u64,
+        /// Additional content keys to pin under `lease_id`.
+        keys: Vec<Digest>,
+    },
+    /// Renew an existing live lease's expiry and optionally replace or append
+    /// its pinned content key set.
+    ///
+    /// When `replace_keys` is `true`, the lease's pinned key set is replaced
+    /// with `keys` (pruning any keys omitted from `keys`). When `replace_keys`
+    /// is `false`, `keys` are appended to the existing pinned key set. When
+    /// `ttl_secs` is `Some(ttl)`, the lease's expiry is updated to
+    /// `now + min(ttl, MAX_LEASE_TTL_SECS)`.
+    RenewLease {
+        /// Live lease identifier to renew.
+        lease_id: u64,
+        /// Content keys to replace or append under `lease_id`.
+        keys: Vec<Digest>,
+        /// Optional new TTL in seconds from current daemon time (clamped to
+        /// `MAX_LEASE_TTL_SECS`). `None` preserves the current expiry.
+        ttl_secs: Option<u64>,
+        /// When `true`, replaces the lease's key set with `keys` instead of
+        /// appending monotonically.
+        replace_keys: bool,
     },
     /// Release a live lease, transitioning it into the grace period.
     ReleaseLease {
@@ -193,7 +235,11 @@ pub enum CacheRequest {
         len: u64,
     },
     /// Measure the kernel SHA-256 fs-verity digest of sealed `file_id`.
+    ///
+    /// Requires a live lease owned by the caller covering `file_id`.
     MeasureVerity {
+        /// Live lease identifier covering `file_id` (`None` is rejected fail-closed).
+        lease_id: Option<u64>,
         /// Sealed file identifier.
         file_id: Digest,
     },
@@ -204,7 +250,9 @@ impl CacheRequest {
     #[must_use]
     pub const fn verb(&self) -> CacheVerb {
         match self {
-            Self::AcquireLease { .. } => CacheVerb::AcquireLease,
+            Self::AcquireLease { .. } | Self::ExtendLease { .. } | Self::RenewLease { .. } => {
+                CacheVerb::AcquireLease
+            }
             Self::ReleaseLease { .. } => CacheVerb::ReleaseLease,
             Self::OpenSealed { .. } => CacheVerb::OpenSealed,
             Self::CloseHandle { .. } => CacheVerb::CloseHandle,
@@ -222,6 +270,22 @@ pub enum CacheResponse {
         /// Assigned lease identifier.
         lease_id: u64,
         /// Expiry timestamp (seconds).
+        expiry: u64,
+    },
+    /// Additional keys durably appended to an existing live lease.
+    LeaseExtended {
+        /// Extended lease identifier.
+        lease_id: u64,
+        /// Total deduplicated key count pinned by `lease_id` after extension.
+        key_count: u64,
+    },
+    /// Existing live lease durably renewed (with updated key set and/or expiry).
+    LeaseRenewed {
+        /// Renewed lease identifier.
+        lease_id: u64,
+        /// Total deduplicated key count pinned by `lease_id` after renewal.
+        key_count: u64,
+        /// Resulting expiry timestamp (seconds).
         expiry: u64,
     },
     /// Lease released into grace period.
@@ -309,6 +373,26 @@ fn expect_len(items: &[CborValue], expected: usize) -> Result<(), IpcError> {
         Err(IpcError::InvalidMessage {
             detail: "unexpected IPC array arity",
         })
+    }
+}
+
+fn encode_opt_uint(opt: Option<u64>) -> CborValue {
+    match opt {
+        Some(n) => CborValue::Array(vec![CborValue::Uint(n)]),
+        None => CborValue::Array(Vec::new()),
+    }
+}
+
+fn read_opt_uint(value: &CborValue) -> Result<Option<u64>, IpcError> {
+    let items = value.as_array().ok_or(IpcError::InvalidMessage {
+        detail: "optional uint must be a 0- or 1-element CBOR array",
+    })?;
+    match items.len() {
+        0 => Ok(None),
+        1 => Ok(Some(read_uint(&items[0])?)),
+        _ => Err(IpcError::InvalidMessage {
+            detail: "optional uint array must have 0 or 1 element",
+        }),
     }
 }
 
@@ -560,15 +644,52 @@ pub fn decode_sealer_response(bytes: &[u8]) -> Result<SealerResponse, IpcError> 
 /// Returns [`IpcError::Cbor`] if encoding fails.
 pub fn encode_cache_request(req: &CacheRequest) -> Result<Vec<u8>, IpcError> {
     let value = match req {
-        CacheRequest::AcquireLease { keys, ttl_secs } => {
+        CacheRequest::AcquireLease {
+            keys,
+            ttl_secs,
+            delegate_uid,
+        } => {
+            let encoded_keys = keys
+                .iter()
+                .map(|k| CborValue::Bytes(k.as_bytes().to_vec()))
+                .collect();
+            let mut fields = vec![
+                CborValue::Uint(1),
+                CborValue::Array(encoded_keys),
+                CborValue::Uint(*ttl_secs),
+            ];
+            if let Some(uid) = delegate_uid {
+                fields.push(CborValue::Uint(u64::from(*uid)));
+            }
+            CborValue::Array(fields)
+        }
+        CacheRequest::ExtendLease { lease_id, keys } => {
             let encoded_keys = keys
                 .iter()
                 .map(|k| CborValue::Bytes(k.as_bytes().to_vec()))
                 .collect();
             CborValue::Array(vec![
-                CborValue::Uint(1),
+                CborValue::Uint(7),
+                CborValue::Uint(*lease_id),
                 CborValue::Array(encoded_keys),
-                CborValue::Uint(*ttl_secs),
+            ])
+        }
+        CacheRequest::RenewLease {
+            lease_id,
+            keys,
+            ttl_secs,
+            replace_keys,
+        } => {
+            let encoded_keys = keys
+                .iter()
+                .map(|k| CborValue::Bytes(k.as_bytes().to_vec()))
+                .collect();
+            CborValue::Array(vec![
+                CborValue::Uint(8),
+                CborValue::Uint(*lease_id),
+                CborValue::Array(encoded_keys),
+                encode_opt_uint(*ttl_secs),
+                cbor_bool(*replace_keys),
             ])
         }
         CacheRequest::ReleaseLease { lease_id } => {
@@ -621,10 +742,17 @@ pub fn encode_cache_request(req: &CacheRequest) -> Result<Vec<u8>, IpcError> {
                 CborValue::Uint(*len),
             ])
         }
-        CacheRequest::MeasureVerity { file_id } => CborValue::Array(vec![
-            CborValue::Uint(6),
-            CborValue::Bytes(file_id.as_bytes().to_vec()),
-        ]),
+        CacheRequest::MeasureVerity { lease_id, file_id } => match lease_id {
+            None => CborValue::Array(vec![
+                CborValue::Uint(6),
+                CborValue::Bytes(file_id.as_bytes().to_vec()),
+            ]),
+            Some(lid) => CborValue::Array(vec![
+                CborValue::Uint(6),
+                CborValue::Uint(*lid),
+                CborValue::Bytes(file_id.as_bytes().to_vec()),
+            ]),
+        },
     };
     Ok(encode(&value)?)
 }
@@ -644,7 +772,11 @@ pub fn decode_cache_request(bytes: &[u8]) -> Result<CacheRequest, IpcError> {
     })?;
     match read_uint(tag)? {
         1 => {
-            expect_len(items, 3)?;
+            if items.len() != 3 && items.len() != 4 {
+                return Err(IpcError::InvalidMessage {
+                    detail: "unexpected AcquireLease array arity",
+                });
+            }
             let raw_keys = items[1].as_array().ok_or(IpcError::InvalidMessage {
                 detail: "lease keys must be a CBOR array",
             })?;
@@ -652,9 +784,19 @@ pub fn decode_cache_request(bytes: &[u8]) -> Result<CacheRequest, IpcError> {
             for raw in raw_keys {
                 keys.push(read_digest(raw)?);
             }
+            let delegate_uid = if items.len() == 4 {
+                let raw = read_uint(&items[3])?;
+                let uid = u32::try_from(raw).map_err(|_| IpcError::InvalidMessage {
+                    detail: "AcquireLease delegate_uid exceeds u32",
+                })?;
+                Some(uid)
+            } else {
+                None
+            };
             Ok(CacheRequest::AcquireLease {
                 keys,
                 ttl_secs: read_uint(&items[2])?,
+                delegate_uid,
             })
         }
         2 => {
@@ -716,10 +858,48 @@ pub fn decode_cache_request(bytes: &[u8]) -> Result<CacheRequest, IpcError> {
                 len: read_uint(&items[5])?,
             })
         }
-        6 => {
-            expect_len(items, 2)?;
-            Ok(CacheRequest::MeasureVerity {
+        6 => match items.len() {
+            2 => Ok(CacheRequest::MeasureVerity {
+                lease_id: None,
                 file_id: read_digest(&items[1])?,
+            }),
+            3 => Ok(CacheRequest::MeasureVerity {
+                lease_id: Some(read_uint(&items[1])?),
+                file_id: read_digest(&items[2])?,
+            }),
+            _ => Err(IpcError::InvalidMessage {
+                detail: "unexpected MeasureVerity array arity",
+            }),
+        },
+        7 => {
+            expect_len(items, 3)?;
+            let lease_id = read_uint(&items[1])?;
+            let raw_keys = items[2].as_array().ok_or(IpcError::InvalidMessage {
+                detail: "extend lease keys must be a CBOR array",
+            })?;
+            let mut keys = Vec::with_capacity(raw_keys.len());
+            for raw in raw_keys {
+                keys.push(read_digest(raw)?);
+            }
+            Ok(CacheRequest::ExtendLease { lease_id, keys })
+        }
+        8 => {
+            expect_len(items, 5)?;
+            let lease_id = read_uint(&items[1])?;
+            let raw_keys = items[2].as_array().ok_or(IpcError::InvalidMessage {
+                detail: "renew lease keys must be a CBOR array",
+            })?;
+            let mut keys = Vec::with_capacity(raw_keys.len());
+            for raw in raw_keys {
+                keys.push(read_digest(raw)?);
+            }
+            let ttl_secs = read_opt_uint(&items[3])?;
+            let replace_keys = read_bool(&items[4])?;
+            Ok(CacheRequest::RenewLease {
+                lease_id,
+                keys,
+                ttl_secs,
+                replace_keys,
             })
         }
         _ => Err(IpcError::InvalidMessage {
@@ -756,6 +936,24 @@ pub fn encode_cache_response(resp: &CacheResponse) -> Result<Vec<u8>, IpcError> 
             CborValue::Uint(7),
             CborValue::Uint(code.as_u64()),
             CborValue::Text(message.as_bytes().to_vec()),
+        ]),
+        CacheResponse::LeaseExtended {
+            lease_id,
+            key_count,
+        } => CborValue::Array(vec![
+            CborValue::Uint(8),
+            CborValue::Uint(*lease_id),
+            CborValue::Uint(*key_count),
+        ]),
+        CacheResponse::LeaseRenewed {
+            lease_id,
+            key_count,
+            expiry,
+        } => CborValue::Array(vec![
+            CborValue::Uint(9),
+            CborValue::Uint(*lease_id),
+            CborValue::Uint(*key_count),
+            CborValue::Uint(*expiry),
         ]),
     };
     Ok(encode(&value)?)
@@ -820,6 +1018,21 @@ pub fn decode_cache_response(bytes: &[u8]) -> Result<CacheResponse, IpcError> {
             Ok(CacheResponse::Error {
                 code,
                 message: read_text(&items[2])?,
+            })
+        }
+        8 => {
+            expect_len(items, 3)?;
+            Ok(CacheResponse::LeaseExtended {
+                lease_id: read_uint(&items[1])?,
+                key_count: read_uint(&items[2])?,
+            })
+        }
+        9 => {
+            expect_len(items, 4)?;
+            Ok(CacheResponse::LeaseRenewed {
+                lease_id: read_uint(&items[1])?,
+                key_count: read_uint(&items[2])?,
+                expiry: read_uint(&items[3])?,
             })
         }
         _ => Err(IpcError::InvalidMessage {

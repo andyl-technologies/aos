@@ -1,0 +1,30 @@
+{
+  "op": "hostPatterns",
+  "parent": [
+    {
+      "kind": "wildcard",
+      "value": "crates.io"
+    },
+    {
+      "kind": "exact",
+      "value": "github.com"
+    }
+  ],
+  "child": [
+    {
+      "kind": "exact",
+      "value": "static.crates.io"
+    },
+    {
+      "kind": "wildcard",
+      "value": "cdn.crates.io"
+    }
+  ],
+  "hosts": [
+    "static.crates.io",
+    "a.cdn.crates.io",
+    "github.com",
+    "evil.com",
+    "crates.io"
+  ]
+}

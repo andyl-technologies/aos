@@ -193,12 +193,20 @@ pub(crate) fn run_store_sync_helper(
     if !helper_exists(config, "aos-sbx-store") {
         return Ok(());
     }
+    let is_ephemeral = sbx.spec.init_mode == aos_sandbox_core::spec::InitMode::Ephemeral;
+    let store_mode = if sbx.spec.nesting.build_broker || is_ephemeral {
+        "broker"
+    } else {
+        "local"
+    };
     let job = json!({
         "desired": sbx.spec.roots,
         "init": policy.init,
         "base": sbx.spec.base,
         "slot": sbx.meta.slot,
         "uidBase": policy.uid_base,
+        "storeMode": store_mode,
+        "ephemeral": is_ephemeral,
     });
     run_helper(config, &HelperCall::StoreSync(sbx.meta.id), &job, None).map(|_| ())
 }

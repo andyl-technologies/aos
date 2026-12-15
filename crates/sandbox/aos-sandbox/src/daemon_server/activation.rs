@@ -16,11 +16,11 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use aos_sandbox_core::addr::format_dotted;
-use aos_sandbox_core::firewall::remove as fw_remove;
+use aos_sandbox_core::firewall::remove_with_proxy as fw_remove_with_proxy;
 use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::host_policy::{HostPolicy, Root};
 use aos_sandbox_core::layout::{
-    Item, RUN_ROOT, Runtime, SLICE, netns, publish_unit, socket_unit, unit,
+    Item, RUN_ROOT, Runtime, SLICE, netns, publish_unit, sandbox_slice_for_chain, socket_unit, unit,
 };
 use aos_sandbox_core::report::UnitState;
 use aos_sandbox_core::spec::{MAX_SECRET_BYTES, SecretSource};
@@ -31,7 +31,10 @@ use serde_json::{Map, Value, json};
 use crate::state::{
     LoadedSandbox, list_sandbox_dir_ids, list_sandboxes, load_host_policy, load_sandbox,
 };
-use crate::sys::{FileLock, atomic_write_file, create_pipe, open_under_allowed_roots_as_user};
+use crate::sys::{
+    FileLock, atomic_write_file, create_pipe, open_under_allowed_roots_as_user,
+    verify_socket_under_allowed_roots_as_user,
+};
 use crate::systemd::SystemdClient;
 
 use super::DaemonConfig;
@@ -41,6 +44,7 @@ use super::helpers::{
     helper_exists, run_bind_sync_helper, run_helper, run_helper_with_extra_fds,
     run_store_sync_helper,
 };
+use super::nesting::{ancestor_chain_for, ensure_private_run_dir};
 
 /// Reconciles live units, runtime mounts, and network namespaces on daemon startup.
 pub(crate) async fn recover_on_startup(config: &DaemonConfig, systemd: &SystemdClient) {
@@ -51,11 +55,20 @@ pub(crate) async fn recover_on_startup(config: &DaemonConfig, systemd: &SystemdC
         let _lock = FileLock::lock_exclusive(Path::new(&Item::Lock.path(*id))).ok();
         let obs = systemd.observe_unit(&unit(*id)).await;
         if obs.unit_state() != UnitState::Absent {
+            // Scrub any staged credential files left behind by a mid-start daemon crash.
+            unstage_secrets(*id);
             if let (Some(pol), Ok(Some(sbx))) = (&policy, load_sandbox(*id)) {
                 let all = list_sandboxes().unwrap_or_default();
                 let _ = run_net_rules_helper(config, pol, &sbx, &all);
+                let _ = super::net_proxy_sync::sync_sandbox_policy(config, &sbx, false);
                 let _ = run_store_sync_helper(config, pol, &sbx);
                 let _ = run_bind_sync_helper(config, pol, &sbx);
+                if sbx.spec.nesting.max_depth > 0 {
+                    let _ = super::child_listeners::start_child_listener(config, systemd, *id);
+                }
+                if sbx.spec.nesting.build_broker {
+                    let _ = super::build_brokers::start_build_broker(config, pol, &sbx);
+                }
             }
         } else {
             let _ = stop_sandbox_locked(config, systemd, policy.as_ref(), *id).await;
@@ -96,7 +109,14 @@ pub(crate) async fn recover_on_startup(config: &DaemonConfig, systemd: &SystemdC
                 && !dir_ids.contains(&id)
             {
                 let job = match &policy {
-                    Some(pol) => json!({"script": fw_remove(pol.subnet, id)}),
+                    Some(pol) => json!({
+                        "script": fw_remove_with_proxy(
+                            pol.subnet,
+                            id,
+                            pol.gateway(),
+                            config.net_proxy_port,
+                        )
+                    }),
                     None => json!({}),
                 };
                 let _ = run_helper(config, &HelperCall::NetDown(id), &job, None);
@@ -204,6 +224,10 @@ pub(crate) async fn start_sandbox_locked(
             .map_err(|e| ("net", format!("create isolated netns: {e}")))?;
     }
 
+    // Register the sandbox's immutable ID, disclosure domain, and network policy
+    // with `aos-net-proxy` BEFORE starting the container unit or build broker.
+    super::net_proxy_sync::sync_sandbox_policy(config, sbx, false).map_err(|e| ("net-proxy", e))?;
+
     // 3. store (`aos-sbx-store sync`)
     if helper_exists(config, "aos-sbx-store") {
         run_store_sync_helper(config, policy, sbx).map_err(|m| ("store", m))?;
@@ -251,6 +275,20 @@ pub(crate) async fn start_sandbox_locked(
             .map_err(|e| ("publish", e))?;
     }
 
+    // Bind per-sandbox attenuated child daemon socket BEFORE starting the
+    // container unit so `--bind=<child.sock>:/run/host/sandbox.sock` succeeds.
+    if sbx.spec.nesting.max_depth > 0 {
+        super::child_listeners::start_child_listener(config, systemd, id)
+            .map_err(|e| ("child-socket", e))?;
+    }
+
+    // Bind per-sandbox `aos-build-broker` socket BEFORE starting the container
+    // unit so `--bind=<build.sock>:/run/host/build.sock` succeeds.
+    if sbx.spec.nesting.build_broker {
+        super::build_brokers::start_build_broker(config, policy, sbx)
+            .map_err(|e| ("build-broker", e))?;
+    }
+
     // 6. unit: stage secrets -> start sockets -> start sandbox -> unstage secrets
     stage_secrets(
         policy,
@@ -264,30 +302,26 @@ pub(crate) async fn start_sandbox_locked(
 
     // Start forwarded Unix socket proxies (running as the sandbox owner).
     if !sbx.spec.sockets.is_empty() {
+        ensure_private_run_dir(id).map_err(|e| ("sockets", e))?;
         let sockets_dir = Runtime::Sockets.path(id);
         fs::create_dir_all(&sockets_dir)
             .map_err(|e| ("sockets", format!("mkdir sockets dir: {e}")))?;
+        // `/run/aos-sandbox/<id>` is strictly `0o700` (`root:root`), blocking all
+        // non-root host traversal into `sockets/`. `sockets/` itself stays `0o755`
+        // because `systemd-nspawn` bind-mounts it un-idmapped onto `/run/host/sockets`,
+        // where shifted guest UIDs (`uid_first..+65536`) need `o+rx` to connect.
         let _ = fs::set_permissions(&sockets_dir, fs::Permissions::from_mode(0o755));
         for sock in &sbx.spec.sockets {
-            // Verify the socket's parent directory beneath `socketRoots` as the sandbox owner
-            // using `openat2(RESOLVE_BENEATH)` before spawning `systemd-socket-proxyd`.
-            let parent_dir = Path::new(&sock.path)
-                .parent()
-                .map(|p| p.to_string_lossy().into_owned())
-                .ok_or_else(|| {
-                    (
-                        "sockets",
-                        format!("socket `{}` has no parent dir", sock.path),
-                    )
-                })?;
-            let _parent_fd = open_under_allowed_roots_as_user(
+            // Verify the full socket leaf path beneath `socketRoots` as the sandbox owner
+            // using `openat2(O_PATH | O_NOFOLLOW | RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS |
+            // RESOLVE_NO_MAGICLINKS)` + `fstat(S_IFSOCK)` before spawning `systemd-socket-proxyd`.
+            let _sock_fd = verify_socket_under_allowed_roots_as_user(
                 &policy.socket_roots,
                 owner_home,
-                &parent_dir,
+                &sock.path,
                 sbx.meta.owner,
                 owner_gid,
                 owner_groups,
-                true,
             )
             .map_err(|e| {
                 (
@@ -348,6 +382,22 @@ pub(crate) async fn start_sandbox_locked(
         uid_base: policy.uid_base,
         init: policy.init.clone(),
     };
+    let ancestors = ancestor_chain_for(all, sbx);
+    let self_slice_id = (sbx.spec.nesting.max_depth > 0).then_some(id);
+    let slice_name = sandbox_slice_for_chain(&ancestors, self_slice_id);
+
+    // Hard-cap the parent slice (`aos-sandbox-p<...>-p<id>.slice`) with this
+    // sandbox's MemoryMax, MemorySwapMax=0, CPUQuotaPerSecUSec, and TasksMax
+    // before starting the unit so the parent + all descendants share one ceiling.
+    if sbx.spec.nesting.max_depth > 0
+        && let Err(err) = systemd
+            .set_slice_limits(&slice_name, &sbx.spec.limits)
+            .await
+    {
+        unstage_secrets(id);
+        return Err(("unit", err));
+    }
+
     let has_host_config = !list_config_modules(id).is_empty();
     let start_unit_res = systemd
         .start_sandbox_unit(
@@ -357,6 +407,7 @@ pub(crate) async fn start_sandbox_locked(
             exec_sock_fd,
             has_host_config,
             policy.host_registry.as_deref(),
+            Some(&slice_name),
         )
         .await;
     // Always unstage secrets immediately once the unit starts or fails.
@@ -408,12 +459,18 @@ pub(crate) async fn stop_sandbox_locked(
         let _ = run_helper(config, &HelperCall::StoreDown(id), &json!({}), None);
     }
 
+    // Stop any per-sandbox build broker, revoke proxy policy (kills live CONNECT
+    // tunnels immediately), and stop attenuated child daemon socket before tearing down runtime dirs.
+    super::build_brokers::stop_build_broker(id);
+    super::net_proxy_sync::remove_sandbox_policy(config, id);
+    super::child_listeners::stop_child_listener(id);
+
     // 5. net
     if helper_exists(config, "aos-sbx-net")
         && let Some(pol) = policy
     {
         let slot = load_sandbox(id).ok().flatten().map_or(0, |s| s.meta.slot);
-        let script = fw_remove(pol.subnet, id);
+        let script = fw_remove_with_proxy(pol.subnet, id, pol.gateway(), config.net_proxy_port);
         let job = json!({
             "address": format_dotted(pol.address(slot as u32)),
             "script": script,

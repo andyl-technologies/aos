@@ -35,7 +35,10 @@ use aos_sandbox_core::spec::{AttachSource, Attachment};
 use serde_json::{Value, json};
 
 use crate::rootfs::{parse_helper_args, read_stdin_json};
-use crate::sys::{create_idmap_userns, create_pipe, recv_msg_with_fds, send_msg_with_fds};
+use crate::sys::{
+    create_idmap_userns, create_pipe, read_proc_starttime, recv_msg_with_fds, send_msg_with_fds,
+    send_verified_signal,
+};
 use crate::terrane_bridge::{
     SANDBOX_CACHE_LEASE_TTL_SECS, materialize_terrane_tree, release_cache_lease,
     resolve_terrane_tree_verified, try_acquire_cache_lease,
@@ -457,16 +460,22 @@ fn sync_one_attachment(
                 let _ = fs::set_permissions(&index_path, fs::Permissions::from_mode(0o644));
             }
 
-            // Acquire a durable `terrane-cached` lease pinning all sealed files in this tree
-            // so S3-FIFO eviction cannot drop entries while mounted in the sandbox.
+            // Acquire a durable `terrane-cached` lease on the domain-isolated
+            // cache socket (`domains/public` or `domains/private-<name>`) so
+            // S3-FIFO eviction cannot drop entries while mounted, without ever
+            // probing `public`'s socket for private attachments.
             let acquired_lease = if !job.terrane_ipc_dir.is_empty() {
-                try_acquire_cache_lease(
-                    Path::new(&job.terrane_ipc_dir),
-                    &resolved.sealed_file_ids,
-                    SANDBOX_CACHE_LEASE_TTL_SECS,
-                )
-                .ok()
-                .flatten()
+                crate::scoped_store::domain_cache_ipc_dir(Path::new(&job.terrane_ipc_dir), domain)
+                    .ok()
+                    .and_then(|dom_ipc| {
+                        try_acquire_cache_lease(
+                            &dom_ipc,
+                            &resolved.sealed_file_ids,
+                            SANDBOX_CACHE_LEASE_TTL_SECS,
+                        )
+                        .ok()
+                        .flatten()
+                    })
             } else {
                 None
             };
@@ -501,6 +510,7 @@ fn sync_one_attachment(
                     ipc_dir: job.terrane_ipc_dir.clone(),
                     lease_id: Some(lease_id),
                     fuse_pid: Some(fuse_pid),
+                    proc_starttime: read_proc_starttime(fuse_pid).ok(),
                     fuse_mount: Some(fuse_mount.to_string_lossy().into_owned()),
                 });
                 (fd, true, true, None)
@@ -512,6 +522,7 @@ fn sync_one_attachment(
                         ipc_dir: job.terrane_ipc_dir.clone(),
                         lease_id: Some(lease_id),
                         fuse_pid: None,
+                        proc_starttime: None,
                         fuse_mount: None,
                     });
                 }
@@ -728,10 +739,17 @@ fn child_open_as_owner(
     write: bool,
     sock: BorrowedFd<'_>,
 ) -> i32 {
-    // SAFETY: Permanently dropping supplementary groups, GID, and UID to owner.
+    // SAFETY: Permanently dropping supplementary groups, GID, and UID to owner; fail closed on any error.
     unsafe {
-        let _ = libc::setgroups(owner.groups.len(), owner.groups.as_ptr());
-        if libc::setgid(owner.gid) != 0 || libc::setuid(owner.uid) != 0 {
+        let groups_ptr = if owner.groups.is_empty() {
+            std::ptr::null()
+        } else {
+            owner.groups.as_ptr()
+        };
+        if libc::setgroups(owner.groups.len(), groups_ptr) != 0
+            || libc::setgid(owner.gid) != 0
+            || libc::setuid(owner.uid) != 0
+        {
             return 1;
         }
     }
@@ -1069,6 +1087,7 @@ struct TerraneMountRecord {
     ipc_dir: String,
     lease_id: Option<u64>,
     fuse_pid: Option<u32>,
+    proc_starttime: Option<u64>,
     fuse_mount: Option<String>,
 }
 
@@ -1177,6 +1196,7 @@ fn record_terrane_mount(id: u64, att_name: &str, rec: &TerraneMountRecord) {
             "ipcDir": rec.ipc_dir,
             "leaseId": rec.lease_id,
             "fusePid": rec.fuse_pid,
+            "procStarttime": rec.proc_starttime,
             "fuseMount": rec.fuse_mount,
         });
         let _ = fs::write(dir.join(format!("{att_name}.json")), payload.to_string());
@@ -1189,14 +1209,8 @@ fn teardown_terrane_record(rec: &TerraneMountRecord) {
         detach_mount(mp_path);
         let _ = fs::remove_dir(mp_path);
     }
-    if let Some(pid) = rec.fuse_pid
-        && let Ok(raw_pid) = i32::try_from(pid)
-        && raw_pid > 1
-    {
-        // SAFETY: Sending SIGTERM to the detached `terrane-fuse` server we spawned.
-        unsafe {
-            let _ = libc::kill(raw_pid, libc::SIGTERM);
-        }
+    if let Some(pid) = rec.fuse_pid {
+        let _ = send_verified_signal(pid, rec.proc_starttime, libc::SIGTERM);
     }
     if let Some(lease_id) = rec.lease_id
         && !rec.ipc_dir.is_empty()
@@ -1217,6 +1231,7 @@ fn parse_terrane_record_json(val: &Value) -> TerraneMountRecord {
             .get("fusePid")
             .and_then(Value::as_u64)
             .and_then(|v| u32::try_from(v).ok()),
+        proc_starttime: val.get("procStarttime").and_then(Value::as_u64),
         fuse_mount: val
             .get("fuseMount")
             .and_then(Value::as_str)

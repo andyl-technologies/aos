@@ -15,6 +15,9 @@ use aos_sandbox_core::daemon::admit;
 use aos_sandbox_core::helpers::HelperCall;
 use aos_sandbox_core::layout::{Item, host_lock};
 use aos_sandbox_core::lifecycle::{Op, next};
+use aos_sandbox_core::nesting::{
+    effective_disclosure_domain, is_strict_ancestor, join_disclosure_domains,
+};
 use aos_sandbox_core::report::AuditRecord;
 use aos_sandbox_core::spec::{Spec, Target, valid_terrane_domain, valid_terrane_ref};
 use aos_sandbox_core::wire::WireResult;
@@ -29,14 +32,17 @@ use crate::sys::FileLock;
 use crate::terrane_bridge::{materialize_terrane_tree, resolve_terrane_tree_verified};
 
 use super::config_modules::{copy_config_modules, parse_config_modules, write_config_modules};
-use super::context::{LockMode, RequestCtx, references_valid};
+use super::context::{CallerOrigin, LockMode, RequestCtx, references_valid};
 use super::helpers::{lchown_tree_recursive, run_helper, run_helper_with_stdin_stream};
+use super::nesting::{
+    check_nesting_attenuation, parent_map, send_nesting_refusals, sticky_taint_for_domain,
+};
 
 /// Handles a `create` request, including dry-run checks and optional workspace seeding.
 pub(crate) fn handle_create(
     ctx: &RequestCtx<'_>,
-    spec: Spec,
-    grants: Vec<Grant>,
+    mut spec: Spec,
+    mut grants: Vec<Grant>,
     seed: bool,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
@@ -46,6 +52,16 @@ pub(crate) fn handle_create(
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let seed_terrane = ctx.raw_req.get("seed_terrane").cloned();
+    let seed_terrane_domain = seed_terrane.as_ref().map(|st| {
+        st.get("domain")
+            .and_then(Value::as_str)
+            .unwrap_or("public")
+            .to_string()
+    });
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        spec.nesting.parent = Some(parent_id);
+        grants.clear();
+    }
     let config_modules = match parse_config_modules(ctx.raw_req.get("config_modules")) {
         Ok(mods) => mods,
         Err(_) => {
@@ -68,7 +84,7 @@ pub(crate) fn handle_create(
     }
 
     if dry_run {
-        return handle_create_dry_run(ctx, &spec, stream);
+        return handle_create_dry_run(ctx, &spec, seed_terrane_domain.as_deref(), stream);
     }
 
     let problems = spec.problems();
@@ -76,6 +92,19 @@ pub(crate) fn handle_create(
         ctx.audit_problems(stream, "create", None, &problems);
         return Ok(());
     }
+
+    let effective_domain = match effective_disclosure_domain(&spec, None).and_then(|dom| {
+        match seed_terrane_domain.as_deref() {
+            Some(sd) => join_disclosure_domains(&dom, sd),
+            None => Ok(dom),
+        }
+    }) {
+        Ok(dom) => dom,
+        Err(_) => {
+            ctx.send_simple_audited(stream, "create", None, WireResult::Invalid);
+            return Ok(());
+        }
+    };
 
     let refusals = ctx
         .policy
@@ -86,6 +115,23 @@ pub(crate) fn handle_create(
     }
 
     let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+
+    // Enforce full ancestor-chain monotonic attenuation under `host_lock()`.
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        let nesting_refusals = check_nesting_attenuation(
+            &existing,
+            parent_id,
+            parent_id,
+            None,
+            &spec,
+            None,
+            seed_terrane_domain.as_deref(),
+        );
+        if !nesting_refusals.is_empty() {
+            send_nesting_refusals(ctx, stream, "create", Some(parent_id), &nesting_refusals);
+            return Ok(());
+        }
+    }
     if existing
         .values()
         .any(|s| s.meta.owner == ctx.peer.uid && s.spec.name == spec.name)
@@ -190,6 +236,7 @@ pub(crate) fn handle_create(
         owner: ctx.peer.uid,
         slot,
         created,
+        disclosure_taint: sticky_taint_for_domain(&effective_domain),
     };
 
     if let Err(err) = write_meta(&meta)
@@ -255,16 +302,30 @@ pub(crate) fn handle_create(
 fn handle_create_dry_run(
     ctx: &RequestCtx<'_>,
     spec: &Spec,
+    seed_terrane_domain: Option<&str>,
     stream: &mut UnixStream,
 ) -> Result<(), String> {
     let problems: Vec<Value> = spec.problems().iter().map(|p| p.to_json()).collect();
-    let refusals: Vec<Value> = ctx
+    let mut refusals: Vec<Value> = ctx
         .policy
         .refusals(&ctx.peer_home, is_admin(&ctx.authz_pol, &ctx.peer), spec)
         .iter()
         .map(|r| r.to_json())
         .collect();
     let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        for r in check_nesting_attenuation(
+            &existing,
+            parent_id,
+            parent_id,
+            None,
+            spec,
+            None,
+            seed_terrane_domain,
+        ) {
+            refusals.push(json!(r.code()));
+        }
+    }
     let mut conflicts = Vec::new();
     if existing
         .values()
@@ -513,6 +574,44 @@ pub(crate) async fn handle_fork(
     }
 
     let existing = list_sandboxes().map_err(|e| format!("list sandboxes: {e}"))?;
+
+    let parent_effective_domain =
+        match effective_disclosure_domain(&parent.spec, parent.meta.disclosure_taint.as_deref()) {
+            Ok(dom) => dom,
+            Err(_) => {
+                ctx.send_simple_audited(stream, "fork", Some(id), WireResult::Invalid);
+                return Ok(());
+            }
+        };
+    let child_taint = sticky_taint_for_domain(&parent_effective_domain);
+
+    if let CallerOrigin::Sandbox { parent_id } = ctx.origin {
+        let parents = parent_map(&existing);
+        if !is_strict_ancestor(&parents, parent_id, id) {
+            ctx.send_simple_audited(
+                stream,
+                "fork",
+                Some(id),
+                WireResult::Decided(Response::NotFound),
+            );
+            return Ok(());
+        }
+        child_spec.nesting.parent = Some(parent_id);
+        let nesting_refusals = check_nesting_attenuation(
+            &existing,
+            parent_id,
+            parent_id,
+            None,
+            &child_spec,
+            child_taint.as_deref(),
+            None,
+        );
+        if !nesting_refusals.is_empty() {
+            send_nesting_refusals(ctx, stream, "fork", Some(id), &nesting_refusals);
+            return Ok(());
+        }
+    }
+
     if existing
         .values()
         .any(|s| s.meta.owner == ctx.peer.uid && s.spec.name == child_spec.name)
@@ -622,6 +721,7 @@ pub(crate) async fn handle_fork(
         owner: ctx.peer.uid,
         slot,
         created,
+        disclosure_taint: child_taint,
     };
 
     if let Err(err) = write_meta(&meta)

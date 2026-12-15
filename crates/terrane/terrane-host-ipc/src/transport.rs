@@ -7,6 +7,7 @@ use std::io::{self, IoSlice, IoSliceMut};
 use std::mem::{MaybeUninit, size_of};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
@@ -15,6 +16,7 @@ use rustix::net::{
     RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags, SendAncillaryBuffer,
     SendAncillaryMessage, SendFlags, recvmsg, sendmsg,
 };
+use terrane_core::base::Digest;
 
 use crate::codec::{
     CacheRequest, CacheResponse, SealerRequest, SealerResponse, decode_cache_request,
@@ -25,6 +27,19 @@ use crate::error::IpcError;
 
 /// Maximum permitted length in bytes of a single canonical CBOR IPC frame (1 MiB).
 pub const MAX_IPC_FRAME: usize = 1024 * 1024;
+
+/// Maximum number of content digests sent in one `AcquireLease`, `ExtendLease`,
+/// or `RenewLease` frame (~573 KiB CBOR, safely under [`MAX_IPC_FRAME`]).
+pub const LEASE_BATCH_KEYS: usize = 16_384;
+
+/// Outcome returned by [`renew_cache_lease`] and [`renew_cache_lease_at_socket`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeaseRenewal {
+    /// Total deduplicated key count pinned by the lease after renewal.
+    pub key_count: u64,
+    /// Resulting monotonic lease expiry timestamp in whole seconds.
+    pub expiry: u64,
+}
 
 /// Decoded IPC frame payload paired with an optional `SCM_RIGHTS` descriptor.
 pub type ReceivedFrame = (Vec<u8>, Option<OwnedFd>);
@@ -582,6 +597,79 @@ pub fn recv_cache_response(
         return Err(IpcError::UnexpectedDescriptorCount { expected, actual });
     }
     Ok((resp, fd))
+}
+
+/// Renews an existing live `terrane-cached` lease over `sock`, optionally
+/// updating its expiry (`ttl_secs`) and either replacing (`replace_keys = true`)
+/// or appending (`replace_keys = false`) its pinned key set.
+///
+/// Automatically paginates key sets larger than [`LEASE_BATCH_KEYS`] across
+/// multiple `RenewLease` frames: the first frame applies `replace_keys` and
+/// `ttl_secs`, and any subsequent frames append the remaining keys with
+/// `replace_keys = false` and `ttl_secs = None`.
+///
+/// # Errors
+///
+/// Returns [`IpcError::Remote`] if `terrane-cached` rejects the renewal (for
+/// example due to an unauthorized UID, expired lease, or invalid TTL),
+/// [`IpcError::InvalidMessage`] on an unexpected response variant, or
+/// [`IpcError`] on transport/CBOR failure.
+pub fn renew_cache_lease(
+    sock: BorrowedFd<'_>,
+    lease_id: u64,
+    keys: &[Digest],
+    ttl_secs: Option<u64>,
+    replace_keys: bool,
+) -> Result<LeaseRenewal, IpcError> {
+    let mut chunks = keys.chunks(LEASE_BATCH_KEYS);
+    let first_batch = chunks.next().unwrap_or(&[]);
+
+    let send_one = |batch: &[Digest],
+                    batch_ttl: Option<u64>,
+                    batch_replace: bool|
+     -> Result<LeaseRenewal, IpcError> {
+        let req = CacheRequest::RenewLease {
+            lease_id,
+            keys: batch.to_vec(),
+            ttl_secs: batch_ttl,
+            replace_keys: batch_replace,
+        };
+        send_cache_request(sock, &req)?;
+        let (resp, _) = recv_cache_response(sock)?;
+        match resp {
+            CacheResponse::LeaseRenewed {
+                key_count, expiry, ..
+            } => Ok(LeaseRenewal { key_count, expiry }),
+            CacheResponse::Error { code, message } => Err(IpcError::Remote { code, message }),
+            _ => Err(IpcError::InvalidMessage {
+                detail: "unexpected CacheResponse for RenewLease",
+            }),
+        }
+    };
+
+    let mut renewal = send_one(first_batch, ttl_secs, replace_keys)?;
+    for batch in chunks {
+        renewal = send_one(batch, None, false)?;
+    }
+    Ok(renewal)
+}
+
+/// Connects to `terrane-cached` at `socket_path` and calls
+/// [`renew_cache_lease`].
+///
+/// # Errors
+///
+/// Returns [`IpcError::Io`] if connecting to `socket_path` fails, or any error
+/// returned by [`renew_cache_lease`].
+pub fn renew_cache_lease_at_socket(
+    socket_path: &Path,
+    lease_id: u64,
+    keys: &[Digest],
+    ttl_secs: Option<u64>,
+    replace_keys: bool,
+) -> Result<LeaseRenewal, IpcError> {
+    let stream = UnixStream::connect(socket_path)?;
+    renew_cache_lease(stream.as_fd(), lease_id, keys, ttl_secs, replace_keys)
 }
 
 #[allow(dead_code)]

@@ -204,13 +204,12 @@ theorem firewall_ignores_foreign_owners
 /-- Neither `Unit.properties`, `Unit.argv`, `Report.Audit.fields`, nor
 `Init.environment` depends on any secret's runtime value, and every secret
 variable in `Init.environment` carries only a `Value.credential` name pointer
-(never a `Value.literal` value). -/
+(never a `Value.literal` value), regardless of `spec.env` or `cmd.env`. -/
 theorem secret_env_entries_are_credentials (spec : Spec.Spec) (account : Init.Account)
     (cmd : Wire.Command) (term : Option Text) (secret : Spec.Secret) (envName : Text)
     (inSecrets : secret ∈ spec.secrets) (hasEnv : secret.env = some envName)
     (notSocket : ∀ sock ∈ spec.sockets, sock.env ≠ some envName)
-    (notSpecEnv : ∀ entry ∈ spec.env, entry.1 ≠ envName)
-    (notCmdEnv : ∀ entry ∈ cmd.env, entry.1 ≠ envName)
+    (notCredDir : envName ≠ t!"CREDENTIALS_DIRECTORY")
     (distinctSecrets : ∀ s ∈ spec.secrets, s.env = some envName → s.name = secret.name) :
     ∃ v, (envName, v) ∈ Init.environment spec account cmd term ∧
       v = .credential secret.name := by
@@ -264,22 +263,8 @@ theorem secret_env_entries_are_credentials (spec : Spec.Spec) (account : Init.Ac
       simp only at hname
       subst hname
       rw [distinctSecrets s hs hse]
-  have h1 := foldl_intro
-    (List.foldl Init.set
-      (List.foldl Init.set []
-        [(t!"PATH", .literal t!"/var/lib/profiles/per-user/root/current/bin:/var/lib/profiles/per-user/root/current/sbin:/run/host/profile/bin:/run/host/profile/sbin:/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin"),
-         (t!"HOME", .literal account.home), (t!"USER", .literal account.name),
-         (t!"LOGNAME", .literal account.name), (t!"SHELL", .literal account.shell),
-         (t!"CREDENTIALS_DIRECTORY", .literal t!"/run/host/credentials")])
-      (match cmd.tty, term with
-       | true, some term => [(t!"TERM", .literal term)]
-       | _, _ => []))
-    _ inSecList allSec
-  have h2 := foldl_keeps _
-    (spec.sockets.filterMap fun socket =>
-      socket.env.map fun name => (name, Init.Value.literal (t!"/run/host/sockets/" ++ socket.name)))
-    h1 (by
-    intro e he hname
+  refine foldl_keeps _ _ (foldl_keeps _ _ (foldl_intro _ _ inSecList allSec) ?_) ?_
+  · intro e he hname
     obtain ⟨sock, hsock, hmap⟩ := List.mem_filterMap.mp he
     cases hse : sock.env with
     | none => simp [hse] at hmap
@@ -288,14 +273,10 @@ theorem secret_env_entries_are_credentials (spec : Spec.Spec) (account : Init.Ac
       subst hmap
       simp only at hname
       subst hname
-      exact absurd hse (notSocket sock hsock))
-  have h3 := foldl_keeps _ (spec.env.map fun entry => (entry.1, Init.Value.literal entry.2)) h2 (by
-    intro e he hname
-    obtain ⟨entry, hentry, rfl⟩ := List.mem_map.mp he
-    exact absurd hname (notSpecEnv entry hentry))
-  exact foldl_keeps _ (cmd.env.map fun entry => (entry.1, Init.Value.literal entry.2)) h3 (by
-    intro e he hname
-    obtain ⟨entry, hentry, rfl⟩ := List.mem_map.mp he
-    exact absurd hname (notCmdEnv entry hentry))
+      exact absurd hse (notSocket sock hsock)
+  · intro e he hname
+    simp only [List.mem_singleton] at he
+    subst he
+    exact absurd hname.symm notCredDir
 
 end Sandbox.Disclosure

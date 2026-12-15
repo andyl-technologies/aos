@@ -1,0 +1,25 @@
+{
+  "op": "fetch",
+  "mode": {
+    "kind": "attenuatedNetwork",
+    "allowTaintedExplicitCidr": false
+  },
+  "allowFetchNet": true,
+  "network": {
+    "dns": false,
+    "allow": [
+      {
+        "to": "internet",
+        "port": 443,
+        "proto": "tcp"
+      }
+    ],
+    "publish": []
+  },
+  "domain": "public",
+  "isIpLiteral": false,
+  "guestUrl": "https://example.org/pkg.tar.gz",
+  "fromScheme": "https",
+  "toScheme": "https",
+  "allowHttp": false
+}
