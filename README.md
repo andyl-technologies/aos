@@ -30,9 +30,8 @@ Check the [support-status matrix](docs/users/aos/support-status.md) before plann
 - **[Crucible](docs/users/crucible/)** provides deterministic state-space
   exploration and debugging for unmodified QEMU guests.
 - **[Terrane](docs/users/terrane/)** is a content-addressed object store with
-  branchable filesystem trees, a unified L0 WAL / L1 Prolly labeled-multimap
-  catalog, cryptographic provenance and recalls, fs-verity host caching, FUSE
-  7.40 and composefs mounts, and opt-in Nix/REAPI/OCI/Actions cache surfaces.
+  branchable filesystem trees, FUSE and composefs mounts, and opt-in
+  Nix/REAPI/OCI/Actions cache surfaces.
 
 ## Documentation
 
