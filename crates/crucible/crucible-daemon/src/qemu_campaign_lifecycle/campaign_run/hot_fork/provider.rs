@@ -115,6 +115,17 @@ where
         let genesis = Configuration::genesis(scenario_def.clone());
         let empty_signal_replay = SignalFaultCampaignReplayPlan::empty(genesis.clone());
 
+        // Capture the retained post-boot template under a derived child
+        // cancellation so its long-lived resource guard does not occupy the
+        // calling attempt's own hook slot when the attempt hot-forks from it.
+        let capture_context = AttemptExecutionContext::new(
+            context.resources(),
+            crucible_campaign::ExecutionRetentionIntent::Discard,
+            context.cancellation().derive_child(),
+            crate::ExecutionCheckpointRequest::default(),
+            crucible_campaign::AttemptRetentionPolicyDisposition::Disabled,
+        );
+
         let mut lifecycle = self
             .post_boot_factory
             .start_fresh_lifecycle(
@@ -122,7 +133,7 @@ where
                 input.scenario(),
                 &genesis,
                 &empty_signal_replay,
-                context,
+                &capture_context,
             )
             .ok()?;
 

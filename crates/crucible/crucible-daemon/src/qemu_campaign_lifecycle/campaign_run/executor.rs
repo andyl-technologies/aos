@@ -526,10 +526,14 @@ where
         execution_bytes[8..].copy_from_slice(&derived.as_bytes()[..8]);
         let execution_id = ExecutionId::from_bytes(execution_bytes)
             .map_err(SynchronousCampaignExecutorError::Protocol)?;
+        // Each attempt runs as its own execution incarnation so retained
+        // hot-fork template worlds and subsequent attempts each own a distinct
+        // resource-hook slot while still observing campaign-wide cancellation.
+        let attempt_cancellation = self.cancellation.derive_child();
         let context = AttemptExecutionContext::new(
             request.resources(),
             request.retention(),
-            self.cancellation.clone(),
+            attempt_cancellation,
             ExecutionCheckpointRequest::default(),
             request.retention_policy(),
         )
@@ -537,7 +541,10 @@ where
         let product = match self.worker.model_mut().execute(&input, &context) {
             Ok(product) => product,
             Err(failure) => {
-                reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed)?;
+                // `execute` returned `Err`, so routers that only arm pending
+                // reconciliation on `Ok` have no pending route to reconcile;
+                // attempt cleanup without masking the underlying execution error.
+                let _ = reconcile_model(self.worker.model_mut(), AttemptExecutionDisposition::Failed);
                 return Err(SynchronousCampaignExecutorError::Execution(failure));
             }
         };
