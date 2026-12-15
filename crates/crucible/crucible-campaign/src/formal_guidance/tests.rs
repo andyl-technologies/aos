@@ -1404,3 +1404,136 @@ fn coverage_projection_with_semantic_coverage_feeds_branch_puct_novelty() {
     assert_eq!(score_plain.novelty_bonus_micros(), 0);
     assert!(score_novel.total_micros() > score_plain.total_micros());
 }
+
+#[test]
+fn formal_guided_puct_branch_point_inheritance_prioritizes_cliff_and_enforces_dedup_modes() {
+    let (request, _edge_a, pos_a, _edge_b, pos_b) = test_puct_request_with_two_candidates();
+    let idle = OracleGuidance {
+        abstract_state_key: String::from("beam=clear|inflight=idle"),
+        transition_kind: String::from("keepalive"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), 5_000)]),
+        fork_interest: ForkInterest {
+            priority: 10,
+            tags: Vec::new(),
+            recommended_anchor: false,
+        },
+        causally_relevant_seqs: vec![0],
+    };
+    let cliff = OracleGuidance {
+        abstract_state_key: String::from("beam=fade|inflight=critical"),
+        transition_kind: String::from("beam_handoff"),
+        margins: BTreeMap::from([(String::from("bdp_headroom"), 4)]),
+        fork_interest: ForkInterest {
+            priority: 950,
+            tags: vec![String::from("near_bdp_cliff")],
+            recommended_anchor: true,
+        },
+        causally_relevant_seqs: vec![1, 2],
+    };
+
+    // Parent-observation branch-point guidance: first visit to idle (pos_a) vs
+    // first visit to cliff (pos_b) ranks cliff strictly ahead of higher-PUCT idle.
+    let mut soft_planner =
+        FormalGuidedPuctPlanner::new(GuidedRankingConfig::for_dedup_mode(AbstractDedupMode::Soft));
+    let (idle_bp, idle_dec) = soft_planner.record_observation_guidance(&idle);
+    assert_eq!(idle_dec, SemanticDedupDecision::Explore);
+    assert_eq!(idle_bp.prior_abstract_visits, 0);
+    let (cliff_bp, cliff_dec) = soft_planner.record_observation_guidance(&cliff);
+    assert_eq!(cliff_dec, SemanticDedupDecision::Explore);
+    assert_eq!(cliff_bp.prior_abstract_visits, 0);
+    soft_planner.register_branch_point_guidance(pos_a.branch_point(), idle_bp);
+    soft_planner.register_branch_point_guidance(pos_b.branch_point(), cliff_bp);
+
+    let out = soft_planner
+        .plan(&request)
+        .expect("branch-point guided plan");
+    let PlannerProposalDisposition::Issue { selected, .. } = out.proposal().disposition() else {
+        panic!("expected issue disposition");
+    };
+    assert_eq!(*selected, pos_b);
+
+    // Second visit to `idle` under Hard dedup returns Prune, while Soft returns Deprioritize.
+    let (revisit_soft, soft_dec) = soft_planner.record_observation_guidance(&idle);
+    assert_eq!(revisit_soft.prior_abstract_visits, 1);
+    assert!(matches!(
+        soft_dec,
+        SemanticDedupDecision::Deprioritize {
+            revisit_count: 1,
+            ..
+        }
+    ));
+
+    let mut hard_planner =
+        FormalGuidedPuctPlanner::new(GuidedRankingConfig::for_dedup_mode(AbstractDedupMode::Hard));
+    let (_, first_hard) = hard_planner.record_observation_guidance(&idle);
+    assert_eq!(first_hard, SemanticDedupDecision::Explore);
+    let (revisit_hard, second_hard) = hard_planner.record_observation_guidance(&idle);
+    assert_eq!(revisit_hard.prior_abstract_visits, 1);
+    assert_eq!(second_hard, SemanticDedupDecision::Prune);
+
+    // FormalGuidedPuctPlanner::basis() produces a distinct descriptor accepted by itself.
+    let guided_basis = FormalGuidedPuctPlanner::basis().expect("formal guided puct basis");
+    assert!(
+        FormalGuidedPuctPlanner::supports_descriptor(guided_basis.engine())
+            .expect("guided supports descriptor")
+    );
+    assert!(
+        !CanonicalPuctPlanner::supports_descriptor(guided_basis.engine())
+            .expect("canonical does not claim guided descriptor")
+    );
+}
+
+#[test]
+fn formal_guided_search_planner_basis_and_dedup_decisions_are_distinct_and_deterministic() {
+    let bfs_basis =
+        crate::FormalGuidedSearchPlanner::basis(crate::CanonicalSearchStrategy::BreadthFirst)
+            .expect("formal guided bfs basis");
+    assert!(
+        crate::FormalGuidedSearchPlanner::supports_descriptor(bfs_basis.engine())
+            .expect("guided search supports descriptor")
+    );
+    assert!(
+        !crate::CanonicalSearchPlanner::supports_descriptor(bfs_basis.engine())
+            .expect("canonical search does not claim guided descriptor")
+    );
+
+    let idle = OracleGuidance {
+        abstract_state_key: String::from("state=idle"),
+        transition_kind: String::from("noop"),
+        margins: BTreeMap::from([(String::from("headroom"), 5_000)]),
+        fork_interest: ForkInterest {
+            priority: 10,
+            tags: Vec::new(),
+            recommended_anchor: false,
+        },
+        causally_relevant_seqs: vec![0],
+    };
+    let mut soft_search = crate::FormalGuidedSearchPlanner::new(
+        crate::CanonicalSearchStrategy::BreadthFirst,
+        GuidedRankingConfig::for_dedup_mode(AbstractDedupMode::Soft),
+    );
+    assert_eq!(
+        soft_search.record_observation_guidance(&idle).1,
+        SemanticDedupDecision::Explore
+    );
+    assert!(matches!(
+        soft_search.record_observation_guidance(&idle).1,
+        SemanticDedupDecision::Deprioritize {
+            revisit_count: 1,
+            ..
+        }
+    ));
+
+    let mut hard_search = crate::FormalGuidedSearchPlanner::new(
+        crate::CanonicalSearchStrategy::BreadthFirst,
+        GuidedRankingConfig::for_dedup_mode(AbstractDedupMode::Hard),
+    );
+    assert_eq!(
+        hard_search.record_observation_guidance(&idle).1,
+        SemanticDedupDecision::Explore
+    );
+    assert_eq!(
+        hard_search.record_observation_guidance(&idle).1,
+        SemanticDedupDecision::Prune
+    );
+}

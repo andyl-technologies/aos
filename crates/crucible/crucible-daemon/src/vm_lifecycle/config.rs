@@ -268,6 +268,14 @@ impl ProductionVmLifecycleConfig {
         self
     }
 
+    /// Clears any observation-only [`FormalEventSink`](crucible_engine::FormalEventSink)
+    /// attached to this lifecycle configuration.
+    #[must_use]
+    pub fn without_formal_sink(mut self) -> Self {
+        self.formal_sink = None;
+        self
+    }
+
     /// Returns the optional observation-only [`GuestTapeSink`]
     /// attached to this lifecycle, when configured.
     #[must_use]

@@ -19,7 +19,10 @@ mod puct;
 mod statistical;
 
 pub use frontier::{CanonicalFrontierPlanner, CanonicalFrontierPlannerBasis};
-pub use puct::{CanonicalPuctPlanner, CanonicalPuctPlannerBasis, FormalGuidedPuctPlanner};
+pub use puct::{
+    BranchPointGuidance, CanonicalPuctPlanner, CanonicalPuctPlannerBasis, FormalGuidedPuctPlanner,
+    FormalGuidedPuctPlannerBasis,
+};
 
 const ENGINE_NAME: &str = "crucible-canonical-frontier";
 const ENGINE_PROTOCOL_VERSION: u32 = 1;

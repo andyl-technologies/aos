@@ -208,6 +208,7 @@ pub(crate) struct SearchDriverPlan {
     pub(crate) delegates_policy_to_advanced_engine: bool,
     pub(crate) opportunistic_replay_oracle_sampling: bool,
     pub(crate) counterexamples_are_self_contained: bool,
+    pub(crate) formal_oracle: FormalOracleArgs,
     pub(crate) guest_assets: GuestAssetOverrides,
 }
 

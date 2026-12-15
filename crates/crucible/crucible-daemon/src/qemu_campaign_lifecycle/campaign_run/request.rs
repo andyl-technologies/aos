@@ -44,6 +44,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) resume_source: Option<GuardedDefaultCampaignResumeSource>,
     pub(super) exploration: Option<GuardedCampaignExploration>,
     pub(super) supplemental_finding_oracle: Option<Arc<dyn GuardedCampaignFindingOracle>>,
+    pub(super) formal_oracle: Option<Arc<dyn GuardedCampaignFormalOracleEvaluator>>,
 }
 
 impl GuardedDefaultCampaignRunRequest {
@@ -77,6 +78,7 @@ impl GuardedDefaultCampaignRunRequest {
             resume_source: None,
             exploration: None,
             supplemental_finding_oracle: None,
+            formal_oracle: None,
         }
     }
 
@@ -164,6 +166,18 @@ impl GuardedDefaultCampaignRunRequest {
         oracle: Box<dyn GuardedCampaignFindingOracle>,
     ) -> Self {
         self.supplemental_finding_oracle = Some(Arc::from(oracle));
+        self
+    }
+
+    /// Attaches a per-attempt Lean formal oracle evaluator for guided frontier
+    /// ranking, semantic abstract-state deduplication, and safety violation
+    /// reporting during local campaign exploration.
+    #[must_use]
+    pub fn with_formal_oracle_evaluator(
+        mut self,
+        evaluator: Arc<dyn GuardedCampaignFormalOracleEvaluator>,
+    ) -> Self {
+        self.formal_oracle = Some(evaluator);
         self
     }
 
@@ -315,6 +329,8 @@ pub struct GuardedDefaultCampaignObservation {
     pub(super) observation_evidence: Option<CrucibleMeasurementReplayEvidence>,
     pub(super) replay_closure: GuardedCampaignReplayClosure,
     pub(super) supplemental_finding: Option<GuardedCampaignSupplementalFinding>,
+    pub(super) formal_guidance: Option<crucible_campaign::OracleGuidance>,
+    pub(super) formal_oracle_violations: Vec<crucible_session::FormalOracleViolation>,
     pub(super) timeout: Option<GuardedCampaignTimeoutEvidence>,
 }
 
@@ -377,6 +393,20 @@ impl GuardedDefaultCampaignObservation {
     #[must_use]
     pub const fn supplemental_finding(&self) -> Option<&GuardedCampaignSupplementalFinding> {
         self.supplemental_finding.as_ref()
+    }
+
+    /// Returns the latest formal-oracle search guidance snapshot captured for
+    /// this observation, when a guidance-capable formal oracle was attached.
+    #[must_use]
+    pub const fn formal_guidance(&self) -> Option<&crucible_campaign::OracleGuidance> {
+        self.formal_guidance.as_ref()
+    }
+
+    /// Returns all structured formal-oracle safety invariant violations
+    /// reported for this observation.
+    #[must_use]
+    pub fn formal_oracle_violations(&self) -> &[crucible_session::FormalOracleViolation] {
+        &self.formal_oracle_violations
     }
 
     /// Returns the timeout bound and reached scheduler coordinate, when present.

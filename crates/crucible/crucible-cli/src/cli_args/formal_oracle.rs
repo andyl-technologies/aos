@@ -1,7 +1,8 @@
 //! Formal-oracle attachment, trace profile, and channel override CLI arguments.
 //!
-//! [`FormalOracleArgs`] is flattened into `crucible run`, `crucible debug`,
-//! `crucible replay`, `crucible campaign replay`, and `crucible campaign debug`.
+//! [`FormalOracleArgs`] is flattened into `crucible run`, `crucible search`,
+//! `crucible debug`, `crucible replay`, `crucible campaign replay`, and
+//! `crucible campaign debug`.
 //! It resolves `--trace-profile`, repeatable `--trace-enable` (`CHAN[:CAP]`),
 //! and repeatable `--trace-disable` (`CHAN`) into a validated
 //! [`crucible_engine::TraceConfig`] while failing closed on malformed channel
@@ -617,6 +618,178 @@ impl ResolvedFormalOracles {
             evaluated_events,
             violations,
         })
+    }
+
+    /// Builds the canonical [`crucible_campaign::FormalOracleLineagePin`]
+    /// committing to the attached oracle digests, union of required trace
+    /// channels, and active semantic deduplication mode.
+    ///
+    /// Returns `Ok(None)` when no oracle sidecars were spawned.
+    pub(crate) fn lineage_pin(
+        &self,
+    ) -> Result<Option<crucible_campaign::FormalOracleLineagePin>, CliError> {
+        if self.capabilities.is_empty() {
+            return Ok(None);
+        }
+
+        let oracle_digest = if self.capabilities.len() == 1 {
+            self.capabilities[0].oracle_digest.clone()
+        } else {
+            let mut pairs: Vec<(&str, &str)> = self
+                .capabilities
+                .iter()
+                .map(|caps| (caps.oracle_id.as_str(), caps.oracle_digest.as_str()))
+                .collect();
+            pairs.sort_unstable();
+            let mut material = String::new();
+            for (id, digest) in pairs {
+                material.push_str(id);
+                material.push('=');
+                material.push_str(digest);
+                material.push('\n');
+            }
+            content_address_bytes(material.as_bytes())
+        };
+
+        let required_channels: Vec<crucible_campaign::ChannelRequirement> = self
+            .capabilities
+            .iter()
+            .flat_map(|caps| caps.required_channels.iter().copied())
+            .collect();
+
+        let pin = crucible_campaign::FormalOracleLineagePin::new(
+            oracle_digest,
+            required_channels,
+            self.dedup_mode,
+        )
+        .map_err(|error| backend_error(format!("construct formal oracle lineage pin: {error}")))?;
+        Ok(Some(pin))
+    }
+
+    /// Queries all guidance-capable attached oracles for deterministic
+    /// [`crucible_campaign::AdversarialSeed`] prefixes.
+    ///
+    /// Fails closed on infrastructure, transport, crash, or timeout errors;
+    /// ignores an oracle reporting only an unsupported `adversarial_seeds`
+    /// query field.
+    pub(crate) fn query_adversarial_seeds(
+        &self,
+    ) -> Result<Vec<crucible_campaign::AdversarialSeed>, CliError> {
+        let mut seeds = Vec::new();
+        for (client, caps) in self.clients.iter().zip(&self.capabilities) {
+            if !caps.supports_guidance {
+                continue;
+            }
+            let result = {
+                let mut guard = client.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.query_adversarial_seeds()
+            };
+            match result {
+                Ok(oracle_seeds) => seeds.extend(oracle_seeds),
+                Err(crucible_session::FormalOracleError::ProtocolMismatch { .. }) => {}
+                Err(error) => {
+                    return Err(backend_error(format!(
+                        "formal oracle `{}` adversarial seed query failed: {error}",
+                        caps.oracle_id
+                    )));
+                }
+            }
+        }
+        Ok(seeds)
+    }
+
+    /// Resets every spawned oracle cleanly, drains buffered trace events for
+    /// one completed search attempt, and evaluates them at `quantum_index`.
+    ///
+    /// Returns `(evaluated_events, latest_guidance, violations)` while failing
+    /// closed on any oracle reset, transport, crash, timeout, or protocol error.
+    pub(crate) fn reset_and_evaluate_attempt(
+        &self,
+        sink: &crucible_session::SessionFormalTraceSink,
+        quantum_index: u64,
+    ) -> Result<
+        (
+            usize,
+            Option<crucible_campaign::OracleGuidance>,
+            Vec<crucible_session::FormalOracleViolation>,
+        ),
+        CliError,
+    > {
+        let drained = sink.drain();
+        let evaluated_events = drained.len();
+        if self.clients.is_empty() {
+            return Ok((evaluated_events, None, Vec::new()));
+        }
+
+        let mut latest_guidance = None;
+        let mut violations = Vec::new();
+        for (client, caps) in self.clients.iter().zip(&self.capabilities) {
+            let subscribed = crucible_session::oracle_subscribed_mask(caps);
+            let mut guard = client.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.reset(None).map_err(|error| {
+                backend_error(format!(
+                    "formal oracle `{}` reset failed: {error}",
+                    caps.oracle_id
+                ))
+            })?;
+
+            let filtered: Vec<crucible_engine::FormalTraceEvent> = if subscribed.is_empty() {
+                drained.clone()
+            } else {
+                drained
+                    .iter()
+                    .filter(|event| subscribed.contains(event.channel()))
+                    .cloned()
+                    .collect()
+            };
+
+            if filtered.is_empty() {
+                if caps.supports_guidance {
+                    match guard.query(Some("guidance")) {
+                        Ok(value) if !value.is_null() => {
+                            let parsed: crucible_campaign::OracleGuidance =
+                                serde_json::from_value(value).map_err(|error| {
+                                    backend_error(format!(
+                                        "formal oracle `{}` returned invalid guidance query payload: {error}",
+                                        caps.oracle_id
+                                    ))
+                                })?;
+                            latest_guidance = Some(parsed);
+                        }
+                        Ok(_) => {}
+                        Err(crucible_session::FormalOracleError::ProtocolMismatch { .. }) => {}
+                        Err(error) => {
+                            return Err(backend_error(format!(
+                                "formal oracle `{}` guidance query failed: {error}",
+                                caps.oracle_id
+                            )));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            let verdict = guard
+                .step_batch(quantum_index, &filtered)
+                .map_err(|error| {
+                    backend_error(format!(
+                        "formal oracle `{}` evaluation failed: {error}",
+                        caps.oracle_id
+                    ))
+                })?;
+            match verdict {
+                crucible_session::OracleStepVerdict::Accepted { guidance, .. } => {
+                    if let Some(snapshot) = guidance {
+                        latest_guidance = Some(snapshot);
+                    }
+                }
+                crucible_session::OracleStepVerdict::Violation(violation) => {
+                    violations.push(violation);
+                }
+            }
+        }
+
+        Ok((evaluated_events, latest_guidance, violations))
     }
 }
 
@@ -1411,5 +1584,314 @@ mod tests {
         );
 
         Ok(())
+    }
+
+    #[test]
+    fn search_formal_oracle_flags_parse_plan_and_reject_remote_daemon() -> Result<(), Box<dyn Error>>
+    {
+        let search_cli = Cli::try_parse_from([
+            "crucible",
+            "search",
+            "builtin:happy-path.scn",
+            "--strategy",
+            "guided",
+            "--max-states",
+            "12",
+            "--formal-model",
+            "scheduler",
+            "--workload-oracle",
+            "/opt/oracles/spatial-pacing-oracle",
+            "--trace-profile",
+            "workload-net",
+            "--trace-enable",
+            "net_frames:512",
+            "--trace-disable",
+            "guest-markers",
+            "--oracle-mode",
+            "fail-closed",
+            "--oracle-encoding",
+            "binary-v1",
+            "--abstract-dedup",
+            "hard",
+            "--formal-resolution",
+            "fault-boundary",
+        ])?;
+        let Commands::Search(search_args) = &search_cli.command else {
+            panic!("expected search subcommand");
+        };
+        assert_eq!(search_args.formal_oracle.formal_model, vec!["scheduler"]);
+        assert_eq!(
+            search_args.formal_oracle.workload_oracle,
+            vec![PathBuf::from("/opt/oracles/spatial-pacing-oracle")]
+        );
+        assert_eq!(
+            search_args.formal_oracle.trace_profile,
+            TraceProfileArg::WorkloadNet
+        );
+        assert_eq!(
+            search_args.formal_oracle.trace_enable,
+            vec!["net_frames:512"]
+        );
+        assert_eq!(
+            search_args.formal_oracle.trace_disable,
+            vec!["guest-markers"]
+        );
+        assert_eq!(
+            search_args.formal_oracle.oracle_mode.oracle_mode(),
+            crucible_session::FormalOracleMode::FailClosed
+        );
+        assert_eq!(
+            search_args.formal_oracle.oracle_encoding.oracle_encoding(),
+            crucible_engine::OracleEncoding::BinaryV1
+        );
+        assert_eq!(
+            search_args
+                .formal_oracle
+                .abstract_dedup
+                .abstract_dedup_mode(),
+            crucible_engine::AbstractDedupMode::Hard
+        );
+        assert_eq!(
+            search_args.formal_oracle.formal_resolution,
+            FormalResolution::FaultBoundary
+        );
+
+        let temp = tempfile::TempDir::new()?;
+        let search_plan = plan_search_invocation(search_args, temp.path())?;
+        assert_eq!(search_plan.formal_oracle, search_args.formal_oracle);
+
+        // Combining `--daemon` with `--workload-oracle` in `crucible search` must fail closed.
+        let remote_search_cli = Cli::try_parse_from([
+            "crucible",
+            "--daemon",
+            "http://127.0.0.1:9000",
+            "--trusted-unauthenticated-daemon",
+            "search",
+            "builtin:happy-path.scn",
+            "--workload-oracle",
+            "/opt/oracles/spatial-pacing-oracle",
+        ])?;
+        let remote_err = plan_backend_selection(&remote_search_cli)
+            .expect_err("remote --daemon with --workload-oracle in search must fail closed");
+        assert_eq!(remote_err.exit_code(), 64);
+        assert!(
+            remote_err.to_string().contains("search"),
+            "remote daemon error should name `search`: {remote_err}"
+        );
+
+        // Missing `--workload-oracle` path fails closed on local double search workflow too.
+        let missing_cli = Cli::try_parse_from([
+            "crucible",
+            "--backend",
+            "double",
+            "search",
+            "builtin:happy-path.scn",
+            "--workload-oracle",
+            "/nonexistent/crucible-search-workload-oracle",
+        ])?;
+        let Commands::Search(missing_args) = &missing_cli.command else {
+            panic!("expected search subcommand");
+        };
+        let missing_plan = plan_search_invocation(missing_args, temp.path())?;
+        let thin_plan = plan_cli_invocation(&missing_cli);
+        let backend_plan =
+            plan_backend_selection(&missing_cli)?.expect("search requires backend selection");
+        let spawn_err =
+            run_local_double_search_workflow(&thin_plan, &backend_plan, None, &missing_plan)
+                .expect_err("missing workload oracle executable must fail closed");
+        assert!(
+            spawn_err
+                .to_string()
+                .contains("failed to spawn workload oracle"),
+            "unexpected error for missing workload oracle: {spawn_err}"
+        );
+
+        // Invalid channel cap fails closed statically during `plan_search_invocation`.
+        let bad_cap_cli = Cli::try_parse_from([
+            "crucible",
+            "search",
+            "builtin:happy-path.scn",
+            "--trace-enable",
+            "barrier:16",
+        ])?;
+        let Commands::Search(bad_cap_args) = &bad_cap_cli.command else {
+            panic!("expected search subcommand");
+        };
+        let bad_cap_err = plan_search_invocation(bad_cap_args, temp.path())
+            .expect_err("non-payload channel cap must fail closed");
+        assert_eq!(bad_cap_err.exit_code(), 64);
+        Ok(())
+    }
+
+    #[test]
+    fn search_formal_oracle_resets_per_attempt_captures_guidance_and_fails_closed_on_bad_caps()
+    -> Result<(), Box<dyn Error>> {
+        use ::crucible_engine::FormalEventSink;
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::TempDir::new()?;
+        let python = which_program("python3").or_else(|| which_program("bash"));
+        let Some(python_path) = which_program("python3") else {
+            let _ = python;
+            return Ok(());
+        };
+        let script = temp.path().join("mock-guidance-oracle");
+        let body = format!(
+            concat!(
+                "#!{}\n",
+                "import json, sys\n",
+                "step_count = 0\n",
+                "for raw in sys.stdin:\n",
+                "    raw = raw.strip()\n",
+                "    if not raw:\n",
+                "        continue\n",
+                "    req = json.loads(raw)\n",
+                "    op = req.get('op')\n",
+                "    if op == 'hello':\n",
+                "        print(json.dumps({{\n",
+                "            'ok': True,\n",
+                "            'protocol': 'crucible.formal-oracle.v1',\n",
+                "            'encoding': req.get('encoding', 'ndjson'),\n",
+                "            'oracle_id': 'test/mock-search-oracle',\n",
+                "            'oracle_digest': 'blake3:mocksearch01',\n",
+                "            'model': 'mock-search',\n",
+                "            'required_channels': [{{'channel': 'net_frames', 'min_payload_bytes': 128}}],\n",
+                "            'optional_channels': [],\n",
+                "            'supports_guidance': True,\n",
+                "        }}), flush=True)\n",
+                "    elif op == 'reset':\n",
+                "        step_count = 0\n",
+                "        print(json.dumps({{'ok': True, 'step_count': 0, 'state': {{'steps': 0}}}}), flush=True)\n",
+                "    elif op == 'query':\n",
+                "        field = req.get('field')\n",
+                "        if field == 'adversarial_seeds':\n",
+                "            print(json.dumps({{'ok': True, 'value': []}}), flush=True)\n",
+                "        elif field == 'guidance':\n",
+                "            print(json.dumps({{'ok': True, 'value': {{\n",
+                "                'abstract_state_key': 'state=idle',\n",
+                "                'transition_kind': 'idle',\n",
+                "                'margins': {{'bdp_headroom': 5000}},\n",
+                "                'fork_interest': {{'priority': 10, 'tags': ['idle'], 'recommended_anchor': False}},\n",
+                "                'causally_relevant_seqs': [],\n",
+                "            }}}}), flush=True)\n",
+                "        else:\n",
+                "            print(json.dumps({{'ok': True, 'state': {{'steps': step_count}}}}), flush=True)\n",
+                "    elif op == 'step_batch':\n",
+                "        events = req.get('events', [])\n",
+                "        step_count += len(events)\n",
+                "        if any(e.get('bytes', 0) >= 9999 for e in events):\n",
+                "            print(json.dumps({{\n",
+                "                'ok': False,\n",
+                "                'applied': 0,\n",
+                "                'state': {{'steps': step_count}},\n",
+                "                'results': [{{\n",
+                "                    'index': 0,\n",
+                "                    'ok': False,\n",
+                "                    'invariant': 'bdp_limit',\n",
+                "                    'failed_guard': 'frame_exceeded_bdp',\n",
+                "                    'reason': 'frame bytes exceeded bdp',\n",
+                "                    'causal_event_seqs': [0],\n",
+                "                }}],\n",
+                "            }}), flush=True)\n",
+                "        else:\n",
+                "            print(json.dumps({{\n",
+                "                'ok': True,\n",
+                "                'applied': len(events),\n",
+                "                'state': {{'steps': step_count}},\n",
+                "                'guidance': {{\n",
+                "                    'abstract_state_key': f'steps={{step_count}}',\n",
+                "                    'transition_kind': 'tx_frame',\n",
+                "                    'margins': {{'bdp_headroom': 4}},\n",
+                "                    'fork_interest': {{'priority': 950, 'tags': ['near_bdp_cliff'], 'recommended_anchor': True}},\n",
+                "                    'causally_relevant_seqs': [0],\n",
+                "                }},\n",
+                "            }}), flush=True)\n",
+            ),
+            python_path.display()
+        );
+        fs::write(&script, body)?;
+        let mut perms = fs::metadata(&script)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms)?;
+
+        // Incompatible channel cap (`net_frames:64` < oracle minimum `128`) fails closed!
+        let bad_cap = FormalOracleArgs {
+            workload_oracle: vec![script.clone()],
+            trace_enable: vec![String::from("net_frames:64")],
+            oracle_encoding: OracleEncodingArg::Ndjson,
+            ..FormalOracleArgs::default()
+        };
+        let cap_err = match bad_cap.spawn_and_resolve() {
+            Ok(_) => panic!("net_frames:64 below oracle minimum 128 must fail closed"),
+            Err(error) => error,
+        };
+        assert_eq!(cap_err.exit_code(), 64, "unexpected cap_err: {cap_err}");
+
+        // Valid attachment negotiates auto mask, pins lineage, resets per attempt,
+        // captures GuidanceSnapshot, and surfaces violations cleanly!
+        let ok_args = FormalOracleArgs {
+            workload_oracle: vec![script],
+            oracle_mode: OracleModeArg::FailClosed,
+            oracle_encoding: OracleEncodingArg::Ndjson,
+            abstract_dedup: AbstractDedupArg::Hard,
+            ..FormalOracleArgs::default()
+        };
+        let resolved = ok_args.spawn_and_resolve()?;
+        let pin = resolved
+            .lineage_pin()?
+            .expect("attached oracle must produce lineage pin");
+        assert_eq!(pin.oracle_digest, "blake3:mocksearch01");
+        assert_eq!(pin.dedup_mode, crucible_campaign::AbstractDedupMode::Hard);
+
+        let sink = resolved.new_shared_sink();
+        let make_frame = |bytes: u32| crucible_engine::FormalTraceEvent::NetFrameObserved {
+            virtual_time_ticks: 100,
+            src_node: String::from("node-a"),
+            dst_node: String::from("node-b"),
+            link_id: String::from("link-0"),
+            priority: 0,
+            seq: 1,
+            bytes,
+            action: String::from("tx"),
+            payload_prefix_hex: String::new(),
+        };
+
+        // Attempt 1: 1 normal frame -> steps=1 and cliff guidance snapshot.
+        sink.record(make_frame(256));
+        let (count1, guidance1, violations1) = resolved.reset_and_evaluate_attempt(&sink, 1)?;
+        assert_eq!(count1, 1);
+        assert!(violations1.is_empty());
+        let g1 = guidance1.expect("attempt 1 must return guidance snapshot");
+        assert_eq!(g1.abstract_state_key, "steps=1");
+        assert_eq!(g1.margins.get("bdp_headroom"), Some(&4));
+        assert_eq!(g1.fork_interest.priority, 950);
+        assert!(g1.fork_interest.recommended_anchor);
+
+        // Attempt 2: 1 normal frame -> reset guarantees `steps=1` again (100% deterministic)!
+        sink.record(make_frame(256));
+        let (count2, guidance2, violations2) = resolved.reset_and_evaluate_attempt(&sink, 1)?;
+        assert_eq!(count2, 1);
+        assert!(violations2.is_empty());
+        assert_eq!(guidance2, Some(g1));
+
+        // Attempt 3: oversized frame triggers structured FormalOracleViolation!
+        sink.record(make_frame(9999));
+        let (count3, _, violations3) = resolved.reset_and_evaluate_attempt(&sink, 2)?;
+        assert_eq!(count3, 1);
+        assert_eq!(violations3.len(), 1);
+        assert_eq!(violations3[0].invariant, "bdp_limit");
+        assert_eq!(violations3[0].failed_guard, "frame_exceeded_bdp");
+        Ok(())
+    }
+
+    fn which_program(name: &str) -> Option<PathBuf> {
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(name);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        None
     }
 }

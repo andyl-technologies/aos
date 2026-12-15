@@ -223,6 +223,9 @@ where
     /// An authenticated supplemental search oracle could not evaluate an observation.
     #[error("guarded default campaign supplemental finding evaluation failed: {0}")]
     SupplementalFinding(#[source] GuardedCampaignFindingOracleError),
+    /// An attached formal oracle failed closed during reset or attempt evaluation.
+    #[error("guarded default campaign formal oracle failed: {0}")]
+    FormalOracle(#[source] GuardedCampaignFormalOracleError),
     /// A recorded logical resume checkpoint could not be reconstructed exactly.
     #[error("guarded default campaign resume checkpoint failed: {0}")]
     ResumeCheckpoint(#[source] crucible_engine::EngineError),

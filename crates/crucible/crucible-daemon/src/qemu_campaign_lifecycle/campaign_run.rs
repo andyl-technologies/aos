@@ -67,6 +67,7 @@ mod driver_loop;
 mod executor;
 mod exploration;
 mod finding_export;
+mod formal_guidance;
 mod oracle;
 mod replay_closure;
 mod request;
@@ -103,6 +104,11 @@ pub use finding_export::{
     GuardedCampaignFindingProof, GuardedCampaignFindingQueryProof,
     GuardedCampaignFindingTriageReplayProof, GuardedCampaignFindingTriageReplaySegmentProof,
     GuardedCampaignFindingTriageReplaySet,
+};
+use formal_guidance::SharedFormalGuidedPlanner;
+pub use formal_guidance::{
+    GuardedCampaignFormalOracleError, GuardedCampaignFormalOracleEvaluator,
+    GuardedCampaignFormalOracleOutcome,
 };
 use oracle::SUPPLEMENTAL_FINDING_SOURCE_SCHEMA;
 pub use oracle::{

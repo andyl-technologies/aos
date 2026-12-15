@@ -263,6 +263,8 @@ pub(crate) struct SearchArgs {
     #[arg(long, value_name = "path")]
     pub(crate) retained_evidence: Option<PathBuf>,
     #[command(flatten)]
+    pub(crate) formal_oracle: FormalOracleArgs,
+    #[command(flatten)]
     pub(crate) guest_assets: GuestAssetArgs,
     #[command(flatten)]
     pub(crate) stage: StageArgs,

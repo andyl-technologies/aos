@@ -27,6 +27,7 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
     store_root: &Path,
     artifact_dir: &Path,
 ) -> Result<SearchDriverPlan, CliError> {
+    args.formal_oracle.validate_static()?;
     let guest_assets = args.guest_assets.to_overrides()?;
     let scenario = resolve_search_scenario(args.scenario.as_deref(), store_root)?;
     let scenario = apply_stage_to_scenario(&scenario, &args.stage, store_root)?;
@@ -85,6 +86,7 @@ pub(crate) fn plan_search_invocation_with_artifact_dir(
         delegates_policy_to_advanced_engine: true,
         opportunistic_replay_oracle_sampling: true,
         counterexamples_are_self_contained: true,
+        formal_oracle: args.formal_oracle.clone(),
         guest_assets,
     })
 }

@@ -153,6 +153,54 @@ impl PlannerExecutionSupervisor<crucible_campaign::CanonicalBeamPlanner> for Loc
     }
 }
 
+impl PlannerExecutionSupervisor<super::formal_guidance::SharedFormalGuidedPuctEngine>
+    for LocalPlannerMeter
+{
+    type Error = LocalPlannerMeterError;
+
+    fn execute(
+        &mut self,
+        engine: &mut super::formal_guidance::SharedFormalGuidedPuctEngine,
+        request: &PlannerRequest,
+    ) -> Result<SupervisedPlannerExecution<CampaignCodecError>, Self::Error> {
+        let measured_fuel = u64::try_from(request.invocation().scan_page().positions().len())
+            .ok()
+            .and_then(|positions| positions.checked_add(1))
+            .ok_or(LocalPlannerMeterError::FuelOverflow)?;
+        if measured_fuel > request.invocation().budget().fuel() {
+            return Err(LocalPlannerMeterError::FuelExceeded);
+        }
+        Ok(SupervisedPlannerExecution::new(
+            engine.plan(request),
+            measured_fuel,
+        ))
+    }
+}
+
+impl PlannerExecutionSupervisor<super::formal_guidance::SharedFormalGuidedSearchEngine>
+    for LocalPlannerMeter
+{
+    type Error = LocalPlannerMeterError;
+
+    fn execute(
+        &mut self,
+        engine: &mut super::formal_guidance::SharedFormalGuidedSearchEngine,
+        request: &PlannerRequest,
+    ) -> Result<SupervisedPlannerExecution<CampaignCodecError>, Self::Error> {
+        let measured_fuel = u64::try_from(request.invocation().scan_page().positions().len())
+            .ok()
+            .and_then(|positions| positions.checked_add(1))
+            .ok_or(LocalPlannerMeterError::FuelOverflow)?;
+        if measured_fuel > request.invocation().budget().fuel() {
+            return Err(LocalPlannerMeterError::FuelExceeded);
+        }
+        Ok(SupervisedPlannerExecution::new(
+            engine.plan(request),
+            measured_fuel,
+        ))
+    }
+}
+
 pub(super) struct SynchronousCampaignExecutor<M> {
     store: CampaignExecutorStore,
     exact_retention: Arc<dyn FindingExactRetentionSource>,

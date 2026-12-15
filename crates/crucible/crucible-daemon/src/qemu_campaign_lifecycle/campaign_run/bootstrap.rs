@@ -55,15 +55,16 @@ where
     let supplemental_oracle = request.supplemental_finding_oracle.clone();
     let main_driver = QemuFreshSupplementalModeledDriver::new(supplemental_oracle.clone());
     let main = QemuFreshExecutionRunner::new(lifecycle_factory, main_driver);
+    let replay_lifecycle = request.lifecycle.clone().without_formal_sink();
     let replay_production = QemuAttemptProductionVmLifecycleFactory::new(
-        request.lifecycle.clone(),
+        replay_lifecycle.clone(),
         ComposedQemuAttemptResourceGuardFactory::new(host),
     )
     .with_terminal_checkpoints(Arc::clone(&checkpoints));
     let (replay_lifecycles, replay_evidence) =
         QemuObservedFreshAttemptLifecycleFactory::with_evidence(replay_production);
     let replay_capture = crate::automatic_finding_runner::QemuFindingReplayCaptureProducer::new(
-        request.lifecycle.clone(),
+        replay_lifecycle,
         replay_evidence,
         crucible_campaign::MAX_FINDING_REPLAY_PUBLICATION_STATIC_BYTES,
     );
@@ -337,7 +338,11 @@ where
             .map_err(GuardedDefaultCampaignRunError::ExecutorCapacity)?,
         None => executor_service,
     };
-    let planner = local_campaign_planner(&repository, request.exploration)?;
+    let (planner, formal_planner) = local_campaign_planner(
+        &repository,
+        request.exploration,
+        request.formal_oracle.as_deref(),
+    )?;
     let executor = CampaignExecutorDriver::new(
         Arc::clone(&repository),
         crucible_campaign::ExecutorClient::new(executor_service),
@@ -398,6 +403,8 @@ where
             scenario_content,
             executor_store: &store,
             supplemental_finding_oracle: request.supplemental_finding_oracle.as_deref(),
+            formal_oracle: request.formal_oracle.as_deref(),
+            formal_planner,
         },
         vec![created_state, running_state],
         watch_frames,
@@ -476,7 +483,7 @@ where
         schedule: request.initial_schedule.clone(),
     }
     .id();
-    CampaignLineage::new(
+    let lineage = CampaignLineage::new(
         scenario,
         scenario_content,
         crucible_campaign::ConfigurationId::from_hash(CampaignHash::from_bytes(genesis.bytes)),
@@ -496,7 +503,17 @@ where
         encoded.payload_schema(),
         crate::EXACT_CHECKPOINT_ROOT_SCHEMA_VERSION,
     )
-    .map_err(GuardedDefaultCampaignRunError::Codec)
+    .map_err(GuardedDefaultCampaignRunError::Codec)?;
+    if let Some(pin) = request
+        .formal_oracle
+        .as_deref()
+        .and_then(GuardedCampaignFormalOracleEvaluator::lineage_pin)
+    {
+        return lineage
+            .with_formal_oracle(pin)
+            .map_err(GuardedDefaultCampaignRunError::Codec);
+    }
+    Ok(lineage)
 }
 
 pub(super) fn validate_initial_replay<E>(

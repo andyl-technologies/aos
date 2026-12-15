@@ -281,6 +281,10 @@ impl<S> CampaignPlannerDriver<S> {
                 || CanonicalBeamPlanner::supports_descriptor(request.engine())
                     .map_err(CampaignRepositoryError::from)?
                 || CanonicalSearchPlanner::supports_descriptor(request.engine())
+                    .map_err(CampaignRepositoryError::from)?
+                || crate::FormalGuidedPuctPlanner::supports_descriptor(request.engine())
+                    .map_err(CampaignRepositoryError::from)?
+                || crate::FormalGuidedSearchPlanner::supports_descriptor(request.engine())
                     .map_err(CampaignRepositoryError::from)?)
         {
             // A complete scan may have passed blocked pages before an empty
