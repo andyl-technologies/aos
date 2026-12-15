@@ -113,5 +113,80 @@ pub const MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES: usize = 512 * 1024 * 1024;
 /// Maximum property-by-event evaluations admitted by one fresh-attempt seal.
 pub const MAX_QEMU_CAMPAIGN_ASSERTION_EVENT_VISITS: usize = 1_000_000;
 
+/// Configurable operational bounds for modeled QEMU campaign attempt projection.
+///
+/// [`Default::default`] preserves [`MAX_QEMU_CAMPAIGN_EVENT_LOG_ENTRIES`],
+/// [`MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES`], and
+/// [`MAX_QEMU_CAMPAIGN_ASSERTION_EVENT_VISITS`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QemuCampaignDriverLimits {
+    /// Maximum scheduler entries retained by one in-memory attempt projection.
+    pub max_event_log_entries: usize,
+    /// Maximum aggregate canonical event material retained by one attempt.
+    pub max_event_log_bytes: usize,
+    /// Maximum property-by-event evaluations admitted when sealing one attempt.
+    pub max_assertion_event_visits: usize,
+}
+
+impl QemuCampaignDriverLimits {
+    /// Returns these limits with a different retained event-log entry ceiling.
+    #[must_use]
+    pub const fn with_max_event_log_entries(mut self, max_event_log_entries: usize) -> Self {
+        self.max_event_log_entries = max_event_log_entries;
+        self
+    }
+
+    /// Returns these limits with a different retained event-log byte ceiling.
+    #[must_use]
+    pub const fn with_max_event_log_bytes(mut self, max_event_log_bytes: usize) -> Self {
+        self.max_event_log_bytes = max_event_log_bytes;
+        self
+    }
+
+    /// Returns these limits with a different assertion-event visit ceiling.
+    #[must_use]
+    pub const fn with_max_assertion_event_visits(
+        mut self,
+        max_assertion_event_visits: usize,
+    ) -> Self {
+        self.max_assertion_event_visits = max_assertion_event_visits;
+        self
+    }
+
+    /// Validates that every configured driver bound is nonzero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuFreshModeledDriverError::LimitExceeded`] when any bound is zero.
+    pub fn validate(self) -> Result<(), QemuFreshModeledDriverError> {
+        if self.max_event_log_entries == 0 {
+            return Err(QemuFreshModeledDriverError::LimitExceeded {
+                limit: "fresh-campaign-event-log-entry-count",
+            });
+        }
+        if self.max_event_log_bytes == 0 {
+            return Err(QemuFreshModeledDriverError::LimitExceeded {
+                limit: "fresh-campaign-event-log-bytes",
+            });
+        }
+        if self.max_assertion_event_visits == 0 {
+            return Err(QemuFreshModeledDriverError::LimitExceeded {
+                limit: "fresh-campaign-assertion-event-visits",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for QemuCampaignDriverLimits {
+    fn default() -> Self {
+        Self {
+            max_event_log_entries: MAX_QEMU_CAMPAIGN_EVENT_LOG_ENTRIES,
+            max_event_log_bytes: MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES,
+            max_assertion_event_visits: MAX_QEMU_CAMPAIGN_ASSERTION_EVENT_VISITS,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;

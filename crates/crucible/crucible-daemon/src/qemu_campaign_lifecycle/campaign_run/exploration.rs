@@ -19,12 +19,12 @@ use crucible_campaign::{
 };
 use crucible_engine::Seed;
 
+use super::GuardedDefaultCampaignRunError;
 use super::executor::{LocalPlannerMeter, LocalPlannerMeterError};
 use super::formal_guidance::{
     GuardedCampaignFormalOracleEvaluator, SharedFormalGuidedPlanner, SharedFormalGuidedPuctEngine,
     SharedFormalGuidedSearchEngine,
 };
-use super::{DEFAULT_RUN_PLANNER_SCAN, GuardedDefaultCampaignRunError};
 
 type AuthorizedSearchPlanner =
     AuthorizedPlannerService<crucible_campaign::CanonicalSearchPlanner, LocalPlannerMeter>;
@@ -348,6 +348,7 @@ pub(super) fn local_campaign_planner<E>(
     repository: &std::sync::Arc<CampaignRepository>,
     exploration: Option<GuardedCampaignExploration>,
     formal_oracle: Option<&dyn GuardedCampaignFormalOracleEvaluator>,
+    planner_scan_limit: u32,
 ) -> Result<
     (
         CampaignPlannerDriver<LocalCampaignPlannerService>,
@@ -456,7 +457,7 @@ where
         engine,
         artifact,
         initial_state,
-        DEFAULT_RUN_PLANNER_SCAN,
+        planner_scan_limit,
         planning_budget,
     )
     .map_err(GuardedDefaultCampaignRunError::PlannerConfiguration)?;

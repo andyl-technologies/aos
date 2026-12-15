@@ -100,8 +100,8 @@ pub use pin::{PinCampaignRequest, PinCampaignResponse};
 pub use query::{
     CampaignChoiceEntry, CampaignChoiceObject, CampaignChoiceObjectKind, CampaignFindingObject,
     CampaignFindingObjectKind, CampaignFindingOccurrence, CampaignFindingOccurrenceObject,
-    CampaignFindingOccurrenceObjectKind, CampaignGraphEntry, ExplainCampaignAttemptRequest,
-    ExplainCampaignAttemptResponse, GetCampaignChoiceObjectRequest,
+    CampaignFindingOccurrenceObjectKind, CampaignGraphEntry, CampaignQueryPageLimits,
+    ExplainCampaignAttemptRequest, ExplainCampaignAttemptResponse, GetCampaignChoiceObjectRequest,
     GetCampaignChoiceObjectResponse, GetCampaignFindingObjectRequest,
     GetCampaignFindingObjectResponse, GetCampaignFindingOccurrenceObjectRequest,
     GetCampaignFindingOccurrenceObjectResponse, GetCampaignFrontierObjectRequest,

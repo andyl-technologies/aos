@@ -89,8 +89,16 @@ impl std::fmt::Debug for QemuHotForkChildConsoleObservation {
 }
 
 impl QemuHotForkChildConsoleObservation {
+    #[cfg(test)]
     pub(crate) fn from_stream(output: UnixStream) -> Result<Self, io::Error> {
-        let spool = QemuConsoleObservationSpool::new();
+        Self::from_stream_with_max_bytes(output, crate::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES)
+    }
+
+    pub(crate) fn from_stream_with_max_bytes(
+        output: UnixStream,
+        max_bytes: usize,
+    ) -> Result<Self, io::Error> {
+        let spool = QemuConsoleObservationSpool::with_max_bytes(max_bytes);
         let reader = QemuConsoleObservationReader::new(output, spool.clone())?;
         Ok(Self { reader, spool })
     }
@@ -401,12 +409,18 @@ impl QemuNode {
                 source.to_string(),
             )
         })?;
-        QemuHotForkChildConsoleObservation::from_stream(output).map_err(|source| {
-            QemuNodeChannelError::new(
-                "configure hot-fork child console observation",
-                source.to_string(),
-            )
-        })
+        let max_bytes = self.console_observation.as_ref().map_or(
+            crate::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES,
+            |observation| observation.spool.max_bytes(),
+        );
+        QemuHotForkChildConsoleObservation::from_stream_with_max_bytes(output, max_bytes).map_err(
+            |source| {
+                QemuNodeChannelError::new(
+                    "configure hot-fork child console observation",
+                    source.to_string(),
+                )
+            },
+        )
     }
 
     pub(super) fn consume_hot_fork_child_console_host_endpoint(

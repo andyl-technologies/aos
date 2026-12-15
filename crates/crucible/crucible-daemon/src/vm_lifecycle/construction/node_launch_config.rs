@@ -171,13 +171,18 @@ impl<'a> NodeLaunchContext<'a> {
         .with_whitebox(whitebox)
         .with_coverage(self.config.coverage)
         .with_fingerprint(crucible_qemu_host::QemuLaunchPluginSwitch::On)
-        .with_queue_capacity(PRODUCTION_QUEUE_CAPACITY)
+        .with_queue_capacity(self.config.queue_capacity)
         .with_completion_timeout(self.config.completion_timeout)
         .with_unbounded_advance_completion(self.config.unbounded_advance_completion)
         .with_console_capture()
+        .with_max_console_observation_bytes(self.config.max_console_observation_bytes)
         .with_guest_derived_code_buffer()
         .with_process_generation(generation)
         .with_fault_resource_limits(self.source.plan().fault_signals().resource_limits());
+
+        if self.config.qmp_override {
+            launch = launch.with_qmp_config(self.config.qmp);
+        }
 
         if self.basis.campaign_marker_parking {
             if vm.white_box != crucible_engine::WhiteBoxPolicy::Enabled {

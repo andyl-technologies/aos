@@ -124,8 +124,8 @@ pub(crate) use snapshot_tag::QmpSnapshotTag;
 use transport::{QmpOperationDeadline, snapshot_job_id};
 use types::QmpCommandReturn;
 pub use types::{
-    QmpCommandComplete, QmpCommandKind, QmpDescriptorName, QmpGreeting, QmpIoTimeoutPolicy,
-    QmpJobPollPolicy, QmpRunState, QmpRunStateKind, QmpTimeoutStream,
+    QmpClientConfig, QmpCommandComplete, QmpCommandKind, QmpDescriptorName, QmpGreeting,
+    QmpIoTimeoutPolicy, QmpJobPollPolicy, QmpRunState, QmpRunStateKind, QmpTimeoutStream,
 };
 pub use vmstate_control::QemuQmpVmStateControlChannel;
 
@@ -197,11 +197,21 @@ where
     /// greeting is not a QMP greeting, when the capabilities request cannot be
     /// written, or when QMP reports an error response.
     pub fn connect(stream: S) -> Result<Self, QmpError> {
-        Self::connect_with_policies(
-            stream,
-            QmpJobPollPolicy::default(),
-            QmpIoTimeoutPolicy::default(),
-        )
+        Self::connect_with_config(stream, QmpClientConfig::default())
+    }
+
+    /// Connects a client using an explicit [`QmpClientConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError`] when any timeout or framing bound in `config` is
+    /// zero, when the greeting cannot be read or decoded, when the greeting is
+    /// not a QMP greeting, when the capabilities request cannot be written, or
+    /// when QMP cannot enable the required OOB capability or reports another
+    /// error response.
+    pub fn connect_with_config(stream: S, config: QmpClientConfig) -> Result<Self, QmpError> {
+        config.validate()?;
+        Self::connect_with_policies(stream, config.job_poll_policy(), config.io_timeout_policy())
     }
 
     /// Connects a client with explicit snapshot-job and stream timeout policies.

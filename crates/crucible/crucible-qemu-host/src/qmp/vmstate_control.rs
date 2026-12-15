@@ -15,11 +15,12 @@ use crucible_qemu_shmem::SetupRegionBackingIdentity;
 use super::{
     QmpCheckpointCapture, QmpCheckpointCaptureRequest, QmpCheckpointEpochState,
     QmpCheckpointIdentity, QmpCheckpointRestore, QmpCheckpointRestoreRequest, QmpClient,
-    QmpCommandComplete, QmpDescriptorName, QmpError, QmpHotForkAsyncWorkerBarrierState,
-    QmpHotForkBlockBarrierState, QmpHotForkBlockSnapshotBinding, QmpHotForkChildProcessState,
-    QmpHotForkChildRuntimeState, QmpHotForkPluginBarrierState, QmpHotForkPluginResourceInventory,
-    QmpHotForkRcuBarrierState, QmpHotForkRequest, QmpHotForkState, QmpHotForkTemplateState,
-    QmpIoTimeoutPolicy, QmpJobPollPolicy, QmpRunStateKind, QmpSnapshotTag, QmpTimeoutStream,
+    QmpClientConfig, QmpCommandComplete, QmpDescriptorName, QmpError,
+    QmpHotForkAsyncWorkerBarrierState, QmpHotForkBlockBarrierState, QmpHotForkBlockSnapshotBinding,
+    QmpHotForkChildProcessState, QmpHotForkChildRuntimeState, QmpHotForkPluginBarrierState,
+    QmpHotForkPluginResourceInventory, QmpHotForkRcuBarrierState, QmpHotForkRequest,
+    QmpHotForkState, QmpHotForkTemplateState, QmpIoTimeoutPolicy, QmpJobPollPolicy,
+    QmpRunStateKind, QmpSnapshotTag, QmpTimeoutStream,
 };
 #[cfg(target_os = "linux")]
 use crate::QemuHotForkCommandError;
@@ -222,6 +223,16 @@ where
         io_timeout_policy: QmpIoTimeoutPolicy,
     ) -> Result<Self, QmpError> {
         QmpClient::connect_with_policies(stream, job_poll_policy, io_timeout_policy).map(Self::new)
+    }
+
+    /// Connects using an explicit [`QmpClientConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError`] when `config` is invalid or QMP connection setup
+    /// or capability negotiation fails.
+    pub fn connect_with_config(stream: S, config: QmpClientConfig) -> Result<Self, QmpError> {
+        QmpClient::connect_with_config(stream, config).map(Self::new)
     }
 
     /// Returns the wrapped typed QMP client.

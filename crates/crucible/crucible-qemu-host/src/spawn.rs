@@ -60,9 +60,71 @@ const CHILD_SOURCE_FD_MIN: RawFd = QEMU_ROOT_OVERLAY_WRITE_LAUNCH_FD + 1;
 const CGROUP_ATTACH_SELF: &[u8] = b"0\n";
 const MAX_SUPERVISOR_GROUPS: usize = 65_536;
 const VMSTATE_FILE_NAME_C: &[u8] = b"crucible-vmstate.qcow2\0";
-const GUARDED_IMAGE_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
-const GUARDED_IMAGE_TOOL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default wall-clock ceiling for one guarded image-tool subprocess (such as `qemu-img`).
+pub const DEFAULT_GUARDED_IMAGE_TOOL_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Default wall-clock ceiling to force-kill and reap a failed guarded helper subprocess.
+pub const DEFAULT_GUARDED_IMAGE_TOOL_REAP_TIMEOUT: Duration = Duration::from_secs(5);
+
 const GUARDED_IMAGE_TOOL_POLL_INTERVAL: Duration = Duration::from_millis(2);
+
+/// Operational timeout bounds for guarded QEMU image-tool and helper subprocesses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QemuSpawnTimeouts {
+    /// Maximum wall-clock duration for one guarded image-tool invocation.
+    pub image_tool_timeout: Duration,
+    /// Maximum wall-clock duration to force-kill and reap a failed helper.
+    pub reap_timeout: Duration,
+}
+
+impl QemuSpawnTimeouts {
+    /// Returns these timeouts with a different guarded image-tool deadline.
+    #[must_use]
+    pub const fn with_image_tool_timeout(mut self, timeout: Duration) -> Self {
+        self.image_tool_timeout = timeout;
+        self
+    }
+
+    /// Returns these timeouts with a different failed-helper reap deadline.
+    #[must_use]
+    pub const fn with_reap_timeout(mut self, timeout: Duration) -> Self {
+        self.reap_timeout = timeout;
+        self
+    }
+
+    /// Validates that both timeout bounds are nonzero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuSpawnError::Io`] when either timeout is zero.
+    pub fn validate(self) -> Result<(), QemuSpawnError> {
+        if self.image_tool_timeout.is_zero() {
+            return Err(QemuSpawnError::Io {
+                operation: "validate guarded image tool timeout",
+                source: io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "image_tool_timeout must be nonzero",
+                ),
+            });
+        }
+        if self.reap_timeout.is_zero() {
+            return Err(QemuSpawnError::Io {
+                operation: "validate guarded helper reap timeout",
+                source: io::Error::new(io::ErrorKind::InvalidInput, "reap_timeout must be nonzero"),
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for QemuSpawnTimeouts {
+    fn default() -> Self {
+        Self {
+            image_tool_timeout: DEFAULT_GUARDED_IMAGE_TOOL_TIMEOUT,
+            reap_timeout: DEFAULT_GUARDED_IMAGE_TOOL_REAP_TIMEOUT,
+        }
+    }
+}
 
 pub(crate) use contract::QemuChildCredentials;
 use contract::*;

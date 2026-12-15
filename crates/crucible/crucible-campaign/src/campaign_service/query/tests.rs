@@ -1487,3 +1487,58 @@ fn choice_object_reads_authenticate_exact_opportunity_dependencies() {
     ));
     assert!(substituted.validate_for(&domain_request).is_err());
 }
+
+#[test]
+fn campaign_query_page_limits_default_and_allow_raised_request_bounds() {
+    let defaults = CampaignQueryPageLimits::default();
+    assert_eq!(defaults.graph_page_items, MAX_CAMPAIGN_QUERY_PAGE_ITEMS);
+    assert_eq!(
+        defaults.choice_page_items,
+        MAX_CAMPAIGN_CHOICE_QUERY_PAGE_ITEMS
+    );
+    assert_eq!(
+        defaults.frontier_page_items,
+        MAX_CAMPAIGN_FRONTIER_QUERY_PAGE_ITEMS
+    );
+    assert_eq!(
+        defaults.finding_page_items,
+        MAX_CAMPAIGN_FINDING_QUERY_PAGE_ITEMS
+    );
+    assert_eq!(
+        defaults.finding_occurrence_page_items,
+        MAX_CAMPAIGN_FINDING_OCCURRENCE_QUERY_PAGE_ITEMS
+    );
+    assert_eq!(
+        defaults.request_attempt_page_items,
+        MAX_CAMPAIGN_REQUEST_ATTEMPT_PAGE_ITEMS
+    );
+    assert!(defaults.validate().is_ok());
+    assert!(defaults.with_finding_page_items(0).validate().is_err());
+
+    let raised = defaults
+        .with_finding_page_items(64)
+        .with_choice_page_items(128)
+        .with_frontier_page_items(128)
+        .with_finding_occurrence_page_items(16)
+        .with_request_attempt_page_items(64);
+    assert!(raised.validate().is_ok());
+
+    let principal = CampaignPrincipal::new("operator:alice").expect("principal");
+    let campaign = CampaignName::new("network-recovery").expect("campaign");
+    let snap = snapshot("current");
+    let finding_req = QueryCampaignFindingsRequest::new_with_limits(
+        principal.clone(),
+        campaign.clone(),
+        snap,
+        None,
+        64,
+        raised,
+    )
+    .expect("raised finding page request");
+    assert_eq!(finding_req.limit(), 64);
+
+    let choice_req =
+        QueryCampaignChoicesRequest::new_with_limits(principal, campaign, snap, None, 128, raised)
+            .expect("raised choice page request");
+    assert_eq!(choice_req.limit(), 128);
+}

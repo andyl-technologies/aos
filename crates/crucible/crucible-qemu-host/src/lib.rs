@@ -117,6 +117,7 @@ pub use checkpoint::{
     QemuLiveBlockIoServicerCheckpoint, QemuNetworkTransportCheckpoint,
     QemuNodeCheckpointCodecError, QemuNodeContinuationCheckpoint,
 };
+pub use console_observation::DEFAULT_MAX_CONSOLE_OBSERVATION_BYTES;
 pub use coverage::{QemuBasicBlockCoverageBridge, QemuCoverageError};
 pub use crash_detection::{
     QemuBoundedAwaitTimeout, QemuChannelFailure, QemuChildExitProbe, QemuChildStatusProbeError,
@@ -289,10 +290,10 @@ pub use qmp::{
     QMP_QUERY_JOBS_COMMAND, QMP_QUERY_STATUS_COMMAND, QMP_QUIT_COMMAND_NAME,
     QMP_SNAPSHOT_DELETE_COMMAND, QMP_SNAPSHOT_SAVE_COMMAND, QMP_SNAPSHOT_VMSTATE_DEVICE,
     QMP_STOP_COMMAND, QemuQmpVmStateControlChannel, QmpCheckpointEpochState, QmpCheckpointIdentity,
-    QmpCheckpointRamKind, QmpClient, QmpCommandComplete, QmpCommandKind, QmpDescriptorName,
-    QmpError, QmpGreeting, QmpHotForkBlockBarrierState, QmpHotForkBlockSealCandidate,
-    QmpHotForkBlockSealRequest, QmpHotForkBlockSealState, QmpHotForkBlockSealedRoot,
-    QmpHotForkBlockSnapshotBinding, QmpHotForkBlockSnapshotBindingError,
+    QmpCheckpointRamKind, QmpClient, QmpClientConfig, QmpCommandComplete, QmpCommandKind,
+    QmpDescriptorName, QmpError, QmpGreeting, QmpHotForkBlockBarrierState,
+    QmpHotForkBlockSealCandidate, QmpHotForkBlockSealRequest, QmpHotForkBlockSealState,
+    QmpHotForkBlockSealedRoot, QmpHotForkBlockSnapshotBinding, QmpHotForkBlockSnapshotBindingError,
     QmpHotForkBlockSnapshotRoot, QmpHotForkBlockSourceProof, QmpHotForkChildCgroupIdentity,
     QmpHotForkChildConsoleState, QmpHotForkChildDiagnosticState, QmpHotForkChildFile,
     QmpHotForkChildFileRoot, QmpHotForkChildFilesState, QmpHotForkChildProcessContractIdentity,
@@ -348,8 +349,9 @@ pub use shutdown::{
 pub(crate) use spawn::spawn_prepared_qemu_child_with_fds_in_directory_guarded;
 #[cfg(target_os = "linux")]
 pub use spawn::{
+    DEFAULT_GUARDED_IMAGE_TOOL_REAP_TIMEOUT, DEFAULT_GUARDED_IMAGE_TOOL_TIMEOUT,
     QemuChildProcessContract, QemuPreparedRunDirectory, QemuSpawnError, QemuSpawnHostResources,
-    QemuSpawnSetupResources, QemuSpawnedChild,
+    QemuSpawnSetupResources, QemuSpawnTimeouts, QemuSpawnedChild,
 };
 pub use storage_array::{
     StorageArrayError, StorageArrayMemberWrite, StorageArrayWritePlan, plan_storage_array_write,
@@ -400,7 +402,8 @@ pub use supervision::{
 };
 #[cfg(target_os = "linux")]
 pub use unprivileged_attempt_host::{
-    DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT, UnprivilegedAttemptCancellationSignal,
+    DEFAULT_UNPRIVILEGED_CGROUP_DRAIN_DEADLINE, DEFAULT_UNPRIVILEGED_FINISH_TIMEOUT,
+    DEFAULT_UNPRIVILEGED_PIDS_MAX, UnprivilegedAttemptCancellationSignal,
     UnprivilegedAttemptHostConfig, UnprivilegedAttemptHostFactory, UnprivilegedAttemptHostOwner,
 };
 

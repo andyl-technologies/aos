@@ -1,6 +1,157 @@
 //! Request, observation, and timeout-evidence value types for guarded campaign runs.
 
+use std::time::Duration;
+
 use super::*;
+
+/// Configurable operational limits for one guarded default campaign run.
+///
+/// [`Default::default`] preserves the historical built-in operational caps
+/// (`65_536` choices, `512 MiB` ephemeral repository, `1_024` scan limits,
+/// `1_000_000` supervisor steps, `64` reconciliation steps, `512 MiB` finding
+/// export ceiling, and `300s` finding export deadline). Every bound is strictly
+/// operational and never enters canonical scenario or configuration identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GuardedCampaignRunLimits {
+    /// Maximum branch choices admitted in one non-exploration guarded run.
+    pub max_choices: u64,
+    /// Maximum bytes retained by the ephemeral campaign blob repository.
+    pub repository_max_bytes: u64,
+    /// Maximum pending assignments scanned per executor driver step.
+    pub executor_scan_limit: usize,
+    /// Maximum frontier positions scanned per planner driver step.
+    pub planner_scan_limit: u32,
+    /// Maximum supervisor iterations allowed before failing closed.
+    pub max_supervisor_steps: usize,
+    /// Maximum reconciliation steps per attempt execution model teardown.
+    pub reconciliation_steps: usize,
+    /// Maximum aggregate bytes retained while exporting final finding proofs.
+    pub finding_export_max_bytes: usize,
+    /// Maximum wall-clock duration allowed for final finding-proof export.
+    pub finding_export_deadline: Duration,
+}
+
+impl GuardedCampaignRunLimits {
+    /// Returns these limits with a different choice ceiling.
+    #[must_use]
+    pub const fn with_max_choices(mut self, max_choices: u64) -> Self {
+        self.max_choices = max_choices;
+        self
+    }
+
+    /// Returns these limits with a different ephemeral repository byte cap.
+    #[must_use]
+    pub const fn with_repository_max_bytes(mut self, repository_max_bytes: u64) -> Self {
+        self.repository_max_bytes = repository_max_bytes;
+        self
+    }
+
+    /// Returns these limits with a different executor scan window.
+    #[must_use]
+    pub const fn with_executor_scan_limit(mut self, executor_scan_limit: usize) -> Self {
+        self.executor_scan_limit = executor_scan_limit;
+        self
+    }
+
+    /// Returns these limits with a different planner scan window.
+    #[must_use]
+    pub const fn with_planner_scan_limit(mut self, planner_scan_limit: u32) -> Self {
+        self.planner_scan_limit = planner_scan_limit;
+        self
+    }
+
+    /// Returns these limits with a different supervisor step ceiling.
+    #[must_use]
+    pub const fn with_max_supervisor_steps(mut self, max_supervisor_steps: usize) -> Self {
+        self.max_supervisor_steps = max_supervisor_steps;
+        self
+    }
+
+    /// Returns these limits with a different model reconciliation step ceiling.
+    #[must_use]
+    pub const fn with_reconciliation_steps(mut self, reconciliation_steps: usize) -> Self {
+        self.reconciliation_steps = reconciliation_steps;
+        self
+    }
+
+    /// Returns these limits with a different finding-export byte ceiling.
+    #[must_use]
+    pub const fn with_finding_export_max_bytes(mut self, finding_export_max_bytes: usize) -> Self {
+        self.finding_export_max_bytes = finding_export_max_bytes;
+        self
+    }
+
+    /// Returns these limits with a different finding-export wall-clock deadline.
+    #[must_use]
+    pub const fn with_finding_export_deadline(mut self, finding_export_deadline: Duration) -> Self {
+        self.finding_export_deadline = finding_export_deadline;
+        self
+    }
+
+    /// Validates that every configured operational limit is nonzero.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError::InvalidValue`] when any bound is zero.
+    pub fn validate(self) -> Result<(), CampaignCodecError> {
+        if self.max_choices == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign max_choices must be nonzero",
+            });
+        }
+        if self.repository_max_bytes == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign repository_max_bytes must be nonzero",
+            });
+        }
+        if self.executor_scan_limit == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign executor_scan_limit must be nonzero",
+            });
+        }
+        if self.planner_scan_limit == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign planner_scan_limit must be nonzero",
+            });
+        }
+        if self.max_supervisor_steps == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign max_supervisor_steps must be nonzero",
+            });
+        }
+        if self.reconciliation_steps == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign reconciliation_steps must be nonzero",
+            });
+        }
+        if self.finding_export_max_bytes == 0 {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign finding_export_max_bytes must be nonzero",
+            });
+        }
+        if self.finding_export_deadline.is_zero() {
+            return Err(CampaignCodecError::InvalidValue {
+                reason: "guarded campaign finding_export_deadline must be nonzero",
+            });
+        }
+        Ok(())
+    }
+}
+
+impl Default for GuardedCampaignRunLimits {
+    fn default() -> Self {
+        Self {
+            max_choices: DEFAULT_RUN_MAX_CHOICES,
+            repository_max_bytes: DEFAULT_RUN_REPOSITORY_BYTES,
+            executor_scan_limit: DEFAULT_RUN_EXECUTOR_SCAN,
+            planner_scan_limit: DEFAULT_RUN_PLANNER_SCAN,
+            max_supervisor_steps: DEFAULT_RUN_MAX_SUPERVISOR_STEPS,
+            reconciliation_steps: DEFAULT_RUN_RECONCILIATION_STEPS,
+            finding_export_max_bytes: finding_export::DEFAULT_FINDING_EXPORT_MAX_BYTES,
+            finding_export_deadline: finding_export::DEFAULT_FINDING_EXPORT_DEADLINE,
+        }
+    }
+}
 
 /// Groups a portable observation proof with its retained raw source evidence.
 ///
@@ -45,6 +196,7 @@ pub struct GuardedDefaultCampaignRunRequest {
     pub(super) exploration: Option<GuardedCampaignExploration>,
     pub(super) supplemental_finding_oracle: Option<Arc<dyn GuardedCampaignFindingOracle>>,
     pub(super) formal_oracle: Option<Arc<dyn GuardedCampaignFormalOracleEvaluator>>,
+    pub(super) limits: GuardedCampaignRunLimits,
 }
 
 impl GuardedDefaultCampaignRunRequest {
@@ -79,7 +231,21 @@ impl GuardedDefaultCampaignRunRequest {
             exploration: None,
             supplemental_finding_oracle: None,
             formal_oracle: None,
+            limits: GuardedCampaignRunLimits::default(),
         }
+    }
+
+    /// Configures operational campaign-run caps, scan limits, and export bounds.
+    #[must_use]
+    pub const fn with_limits(mut self, limits: GuardedCampaignRunLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    /// Returns the configured operational campaign-run limits.
+    #[must_use]
+    pub const fn limits(&self) -> GuardedCampaignRunLimits {
+        self.limits
     }
 
     /// Uses one caller-owned cancellation signal for every campaign attempt.
@@ -473,5 +639,69 @@ impl GuardedCampaignTimeoutEvidence {
     #[must_use]
     pub const fn frontier(self) -> crucible_engine::VirtualTime {
         self.frontier
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_campaign_run_limits_preserve_defaults_and_validate() {
+        let defaults = GuardedCampaignRunLimits::default();
+        assert_eq!(defaults.max_choices, DEFAULT_RUN_MAX_CHOICES);
+        assert_eq!(defaults.repository_max_bytes, DEFAULT_RUN_REPOSITORY_BYTES);
+        assert_eq!(defaults.executor_scan_limit, DEFAULT_RUN_EXECUTOR_SCAN);
+        assert_eq!(defaults.planner_scan_limit, DEFAULT_RUN_PLANNER_SCAN);
+        assert_eq!(
+            defaults.max_supervisor_steps,
+            DEFAULT_RUN_MAX_SUPERVISOR_STEPS
+        );
+        assert_eq!(
+            defaults.reconciliation_steps,
+            DEFAULT_RUN_RECONCILIATION_STEPS
+        );
+        assert_eq!(
+            defaults.finding_export_max_bytes,
+            finding_export::DEFAULT_FINDING_EXPORT_MAX_BYTES
+        );
+        assert_eq!(
+            defaults.finding_export_deadline,
+            finding_export::DEFAULT_FINDING_EXPORT_DEADLINE
+        );
+        assert!(defaults.validate().is_ok());
+
+        let custom = defaults
+            .with_max_choices(100_000)
+            .with_repository_max_bytes(1024 * 1024 * 1024)
+            .with_executor_scan_limit(2_048)
+            .with_planner_scan_limit(4_096)
+            .with_max_supervisor_steps(2_000_000)
+            .with_reconciliation_steps(128)
+            .with_finding_export_max_bytes(256 * 1024 * 1024)
+            .with_finding_export_deadline(Duration::from_secs(600));
+        assert!(custom.validate().is_ok());
+        assert_eq!(custom.max_choices, 100_000);
+        assert_eq!(custom.reconciliation_steps, 128);
+        assert_eq!(custom.finding_export_deadline, Duration::from_secs(600));
+
+        assert!(defaults.with_max_choices(0).validate().is_err());
+        assert!(defaults.with_repository_max_bytes(0).validate().is_err());
+        assert!(defaults.with_executor_scan_limit(0).validate().is_err());
+        assert!(defaults.with_planner_scan_limit(0).validate().is_err());
+        assert!(defaults.with_max_supervisor_steps(0).validate().is_err());
+        assert!(defaults.with_reconciliation_steps(0).validate().is_err());
+        assert!(
+            defaults
+                .with_finding_export_max_bytes(0)
+                .validate()
+                .is_err()
+        );
+        assert!(
+            defaults
+                .with_finding_export_deadline(Duration::ZERO)
+                .validate()
+                .is_err()
+        );
     }
 }

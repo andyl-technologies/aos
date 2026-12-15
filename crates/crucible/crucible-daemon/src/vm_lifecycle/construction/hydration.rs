@@ -385,13 +385,22 @@ fn validate_world_and_runtime_bounds(
     if config.run_ceiling_ticks == 0
         || config.quantum_budget == 0
         || config.maximum_host_workers == 0
-        || config.maximum_host_workers > quantum_loop::MAX_PRODUCTION_QEMU_HOST_WORKERS
+        || config.queue_capacity == 0
+        || !config.queue_capacity.is_power_of_two()
+        || config.max_trigger_settle_batches == 0
+        || config.max_run_state_bytes == 0
+        || config.max_console_observation_bytes == 0
         || config.rendezvous_interval_ticks == Some(0)
         || config.max_quantum_ticks == Some(0)
     {
         return Err(loop_factory_error(
             "production QEMU lifecycle bounds must be nonzero",
         ));
+    }
+    if let Err(error) = config.qmp.validate() {
+        return Err(loop_factory_error(format!(
+            "invalid production QEMU QMP client configuration: {error}"
+        )));
     }
     if let Some(debug) = &config.debug
         && debug

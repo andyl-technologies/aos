@@ -81,7 +81,34 @@ impl QueryCampaignRequestAttemptsRequest {
         after: Option<ProposalId>,
         limit: u32,
     ) -> Result<Self, CampaignCodecError> {
-        if limit == 0 || limit > MAX_CAMPAIGN_REQUEST_ATTEMPT_PAGE_ITEMS {
+        Self::new_with_limits(
+            principal,
+            campaign,
+            snapshot,
+            branch_request,
+            after,
+            limit,
+            CampaignQueryPageLimits::default(),
+        )
+    }
+
+    /// Builds a request-local attempt query validated against `limits`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CampaignCodecError`] when `limit` is zero or exceeds
+    /// `limits.request_attempt_page_items`, or when the request exceeds the
+    /// service message bound.
+    pub fn new_with_limits(
+        principal: CampaignPrincipal,
+        campaign: CampaignName,
+        snapshot: CampaignSnapshotId,
+        branch_request: BranchRequestId,
+        after: Option<ProposalId>,
+        limit: u32,
+        limits: CampaignQueryPageLimits,
+    ) -> Result<Self, CampaignCodecError> {
+        if limit == 0 || limit > limits.request_attempt_page_items {
             return Err(CampaignCodecError::LimitExceeded {
                 limit: "campaign-request-attempt-page-items",
             });

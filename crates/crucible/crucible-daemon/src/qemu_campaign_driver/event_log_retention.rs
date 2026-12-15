@@ -48,12 +48,26 @@ pub(super) fn append_event_entries(
     retained_bytes: &mut usize,
     entries: Vec<SchedulerEventLogEntry>,
 ) -> Result<(), QemuFreshModeledDriverError> {
+    append_event_entries_with_limits(
+        event_log,
+        retained_bytes,
+        entries,
+        QemuCampaignDriverLimits::default(),
+    )
+}
+
+pub(super) fn append_event_entries_with_limits(
+    event_log: &mut Vec<SchedulerEventLogEntry>,
+    retained_bytes: &mut usize,
+    entries: Vec<SchedulerEventLogEntry>,
+    limits: QemuCampaignDriverLimits,
+) -> Result<(), QemuFreshModeledDriverError> {
     let total = event_log.len().checked_add(entries.len()).ok_or(
         QemuFreshModeledDriverError::LimitExceeded {
             limit: "fresh-campaign-event-log-entry-count",
         },
     )?;
-    if total > MAX_QEMU_CAMPAIGN_EVENT_LOG_ENTRIES {
+    if total > limits.max_event_log_entries {
         return Err(QemuFreshModeledDriverError::LimitExceeded {
             limit: "fresh-campaign-event-log-entry-count",
         });
@@ -70,7 +84,7 @@ pub(super) fn append_event_entries(
             limit: "fresh-campaign-event-log-bytes",
         },
     )?;
-    if total_bytes > MAX_QEMU_CAMPAIGN_EVENT_LOG_BYTES {
+    if total_bytes > limits.max_event_log_bytes {
         return Err(QemuFreshModeledDriverError::LimitExceeded {
             limit: "fresh-campaign-event-log-bytes",
         });

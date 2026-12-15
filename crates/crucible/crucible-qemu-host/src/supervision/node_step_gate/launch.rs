@@ -230,9 +230,9 @@ pub(super) fn build_live_node_with_authority(
             })
     );
 
-    let console_spool = console_observation
-        .as_ref()
-        .map(|_stream| QemuConsoleObservationSpool::new());
+    let console_spool = console_observation.as_ref().map(|_stream| {
+        QemuConsoleObservationSpool::with_max_bytes(config.max_console_observation_bytes)
+    });
     let runtime = launch_try!(
         QemuLiveHostIoRuntime::from_shmem_fd(
             setup.shmem_as_fd(),
@@ -356,10 +356,9 @@ pub(super) fn build_live_node_with_authority(
         boot_backpressure_payload,
     ));
     let mut qmp = launch_try!(
-        crate::QemuQmpVmStateControlChannel::connect_unix_socket_with_policies(
+        crate::QemuQmpVmStateControlChannel::connect_unix_socket_with_config(
             qmp_config.socket_path(run_directory_path),
-            crate::QmpJobPollPolicy::default(),
-            crate::QmpIoTimeoutPolicy::from_command_timeout(config.completion_timeout),
+            config.qmp_config(),
         )
         .map_err(|source| QemuLiveNodeStepGateError::QmpConnect { source })
     );

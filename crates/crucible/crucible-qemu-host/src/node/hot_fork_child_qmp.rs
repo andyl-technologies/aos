@@ -137,10 +137,24 @@ impl QemuHotForkChildQmpHostEndpoint {
         self,
     ) -> Result<crate::QemuQmpVmStateControlChannel<UnixStream>, QemuHotForkChildQmpHandshakeError>
     {
+        self.connect_with_config(crate::QmpClientConfig::default())
+    }
+
+    /// Negotiates and authenticates the private child QMP connection using `config`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QemuHotForkChildQmpHandshakeError`] when `config` is invalid,
+    /// QMP negotiation fails, or the exact child-state query fails.
+    pub fn connect_with_config(
+        self,
+        config: crate::QmpClientConfig,
+    ) -> Result<crate::QemuQmpVmStateControlChannel<UnixStream>, QemuHotForkChildQmpHandshakeError>
+    {
         self.host
             .set_nonblocking(false)
             .map_err(|source| QemuHotForkChildQmpHandshakeError::Configure { source })?;
-        let mut client = crate::QmpClient::connect(self.host)
+        let mut client = crate::QmpClient::connect_with_config(self.host, config)
             .map_err(|source| QemuHotForkChildQmpHandshakeError::Qmp { source })?;
         let state = client
             .query_hot_fork_child_qmp()

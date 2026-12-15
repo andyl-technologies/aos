@@ -5,7 +5,7 @@ use std::os::fd::{AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
-use super::{QmpClient, QmpError, QmpIoTimeoutPolicy, QmpJobPollPolicy};
+use super::{QmpClient, QmpClientConfig, QmpError, QmpIoTimeoutPolicy, QmpJobPollPolicy};
 use crate::QemuQmpVmStateControlChannel;
 
 pub(super) fn send_bytes_with_descriptor(
@@ -114,6 +114,23 @@ impl QmpClient<UnixStream> {
             .map_err(|source| QmpError::from_io("connect QMP Unix socket", source))?;
         Self::connect_with_policies(stream, job_poll_policy, io_timeout_policy)
     }
+
+    /// Connects to a QMP Unix socket using an explicit [`QmpClientConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError`] when `config` is invalid, the Unix socket cannot be
+    /// opened, the QMP greeting cannot be read or decoded, or capability
+    /// negotiation fails.
+    pub fn connect_unix_socket_with_config(
+        path: impl AsRef<Path>,
+        config: QmpClientConfig,
+    ) -> Result<Self, QmpError> {
+        config.validate()?;
+        let stream = crate::unix_socket_path::connect(path.as_ref())
+            .map_err(|source| QmpError::from_io("connect QMP Unix socket", source))?;
+        Self::connect_with_config(stream, config)
+    }
 }
 
 impl QemuQmpVmStateControlChannel<UnixStream> {
@@ -140,5 +157,18 @@ impl QemuQmpVmStateControlChannel<UnixStream> {
     ) -> Result<Self, QmpError> {
         QmpClient::connect_unix_socket_with_policies(path, job_poll_policy, io_timeout_policy)
             .map(Self::new)
+    }
+
+    /// Connects a VMState control channel to a Unix socket using an explicit [`QmpClientConfig`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`QmpError`] when `config` is invalid, the Unix socket cannot be
+    /// opened, or QMP connection setup fails.
+    pub fn connect_unix_socket_with_config(
+        path: impl AsRef<Path>,
+        config: QmpClientConfig,
+    ) -> Result<Self, QmpError> {
+        QmpClient::connect_unix_socket_with_config(path, config).map(Self::new)
     }
 }

@@ -227,14 +227,14 @@ pub use campaign_run::{
     GuardedCampaignFindingTriageReplaySegmentProof, GuardedCampaignFindingTriageReplaySet,
     GuardedCampaignFormalOracleError, GuardedCampaignFormalOracleEvaluator,
     GuardedCampaignFormalOracleOutcome, GuardedCampaignReplayClosure,
-    GuardedCampaignReplayClosureError, GuardedCampaignSupplementalFinding,
-    GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignInvariantError,
-    GuardedDefaultCampaignObservation, GuardedDefaultCampaignObservationSource,
-    GuardedDefaultCampaignProductionRunnerError, GuardedDefaultCampaignResumeProof,
-    GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError, GuardedDefaultCampaignRunRequest,
-    GuardedDefaultCampaignSavepoint, GuardedDefaultCampaignSupervisorError,
-    GuardedDefaultCampaignWatchFrame, run_guarded_default_campaign,
-    validate_remote_resume_replay_closure,
+    GuardedCampaignReplayClosureError, GuardedCampaignRunLimits,
+    GuardedCampaignSupplementalFinding, GuardedCampaignTimeoutEvidence,
+    GuardedDefaultCampaignInvariantError, GuardedDefaultCampaignObservation,
+    GuardedDefaultCampaignObservationSource, GuardedDefaultCampaignProductionRunnerError,
+    GuardedDefaultCampaignResumeProof, GuardedDefaultCampaignRun, GuardedDefaultCampaignRunError,
+    GuardedDefaultCampaignRunRequest, GuardedDefaultCampaignSavepoint,
+    GuardedDefaultCampaignSupervisorError, GuardedDefaultCampaignWatchFrame,
+    run_guarded_default_campaign, validate_remote_resume_replay_closure,
 };
 
 #[cfg(test)]

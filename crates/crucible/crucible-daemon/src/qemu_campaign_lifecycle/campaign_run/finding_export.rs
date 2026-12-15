@@ -21,12 +21,13 @@ use crate::{ExecutionCancellation, supervision::ProcessDeadline};
 
 use super::GuardedDefaultCampaignRunError;
 
-const MAX_FINDING_EXPORT_BYTES: usize = 512 * 1024 * 1024;
+pub(super) const DEFAULT_FINDING_EXPORT_MAX_BYTES: usize = 512 * 1024 * 1024;
 const MAX_FINDING_EXPORT_EXCHANGES: usize = 1_000_000;
-const FINDING_EXPORT_DEADLINE: Duration = Duration::from_secs(300);
+pub(super) const DEFAULT_FINDING_EXPORT_DEADLINE: Duration = Duration::from_secs(300);
 
 struct FindingExportBudget {
     deadline: ProcessDeadline,
+    max_bytes: usize,
     bytes: usize,
     exchanges: usize,
 }
@@ -108,11 +109,15 @@ where
 }
 
 impl FindingExportBudget {
-    fn new() -> Result<Self, super::GuardedDefaultCampaignInvariantError> {
-        let deadline = ProcessDeadline::after(FINDING_EXPORT_DEADLINE)
+    fn new(
+        max_bytes: usize,
+        deadline_duration: Duration,
+    ) -> Result<Self, super::GuardedDefaultCampaignInvariantError> {
+        let deadline = ProcessDeadline::after(deadline_duration)
             .ok_or(super::GuardedDefaultCampaignInvariantError::FindingExportDeadline)?;
         Ok(Self {
             deadline,
+            max_bytes,
             bytes: 0,
             exchanges: 0,
         })
@@ -140,7 +145,7 @@ impl FindingExportBudget {
             .checked_add(request_bytes)
             .and_then(|bytes| bytes.checked_add(response_bytes))
             .ok_or(super::GuardedDefaultCampaignInvariantError::FindingExportLimit)?;
-        if self.exchanges > MAX_FINDING_EXPORT_EXCHANGES || self.bytes > MAX_FINDING_EXPORT_BYTES {
+        if self.exchanges > MAX_FINDING_EXPORT_EXCHANGES || self.bytes > self.max_bytes {
             return Err(super::GuardedDefaultCampaignInvariantError::FindingExportLimit);
         }
         Ok(())
@@ -386,6 +391,7 @@ impl GuardedCampaignFindingExport {
     }
 }
 
+#[cfg(test)]
 pub(super) fn capture_final_finding_export<C, E>(
     client: &C,
     principal: &CampaignPrincipal,
@@ -397,7 +403,31 @@ where
     C: FindingExportClient,
     E: std::error::Error + 'static,
 {
-    let mut budget = FindingExportBudget::new()?;
+    capture_final_finding_export_with_limits(
+        client,
+        principal,
+        campaign,
+        snapshot,
+        cancellation,
+        DEFAULT_FINDING_EXPORT_MAX_BYTES,
+        DEFAULT_FINDING_EXPORT_DEADLINE,
+    )
+}
+
+pub(super) fn capture_final_finding_export_with_limits<C, E>(
+    client: &C,
+    principal: &CampaignPrincipal,
+    campaign: &CampaignName,
+    snapshot: CampaignSnapshotId,
+    cancellation: &ExecutionCancellation,
+    max_bytes: usize,
+    deadline: Duration,
+) -> Result<GuardedCampaignFindingExport, GuardedDefaultCampaignRunError<E>>
+where
+    C: FindingExportClient,
+    E: std::error::Error + 'static,
+{
+    let mut budget = FindingExportBudget::new(max_bytes, deadline)?;
     let context = FindingExportContext {
         client,
         principal,

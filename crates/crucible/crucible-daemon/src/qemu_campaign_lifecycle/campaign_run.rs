@@ -98,7 +98,7 @@ pub use exploration::{
     GuardedCampaignBranchAcceptance, GuardedCampaignExploration,
     GuardedCampaignExplorationCompletion, GuardedCampaignExplorationStrategy,
 };
-use finding_export::capture_final_finding_export;
+use finding_export::capture_final_finding_export_with_limits;
 pub use finding_export::{
     GuardedCampaignFindingExport, GuardedCampaignFindingObjectProof,
     GuardedCampaignFindingOccurrenceObjectProof, GuardedCampaignFindingOccurrenceProof,
@@ -124,7 +124,7 @@ pub use replay_closure::{
     validate_remote_resume_replay_closure,
 };
 pub use request::{
-    GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignObservation,
+    GuardedCampaignRunLimits, GuardedCampaignTimeoutEvidence, GuardedDefaultCampaignObservation,
     GuardedDefaultCampaignObservationSource, GuardedDefaultCampaignRunRequest,
 };
 use result::*;
