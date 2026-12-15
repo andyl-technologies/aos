@@ -5,12 +5,14 @@ in [`formal/crucible/`](../../../formal/crucible/lakefile.toml) (see
 [Formal model](formal-model.md)) and the Rust/QEMU Crucible implementation
 across the entire closed-world stack above guest CPU instruction execution.
 
-- **Specification scope**: 94 Lean 4 modules, 48,711 audited `Crucible`
+- **Specification scope**: 95 Lean 4 modules, 49,497 audited `Crucible`
   declarations (`#audit_crucible_axioms` passing, zero `sorry`,
-  `autoImplicit = false`, `warningAsError = true`), 1,071 public theorems, 49
-  offline vector suites (451 cases total), 19 stateful
-  `crucible.formal-oracle.v1` live oracle backends, and 2 closed-world
-  differential CLI verifiers (`crucible-model diff-run` with
+  `autoImplicit = false`, `warningAsError = true`), 1,081 public theorems, 50
+  offline vector suites (459 cases total), 19 stateful
+  `crucible.formal-oracle.v1` live oracle backends, 1 standalone autonomous
+  host+device simulator (`crucible-model run-autonomous` with
+  `--resolution | --formal-resolution event|fault-boundary --verify-replay`),
+  and 2 closed-world differential CLI verifiers (`crucible-model diff-run` with
   `--resolution | --formal-resolution event|fault-boundary` and
   `crucible-model diff-campaign`).
 - **Open P0 conformance gaps**: **0**.
@@ -25,7 +27,7 @@ oracle or differential CLI drivers that verify its runtime traces and artifacts.
 | --- | --- | --- | --- | --- |
 | M0 | `crucible-determinism` | `Crucible.Core.Time`, `Crucible.Core.Rng`, `Crucible.Core.Order`, `Crucible.Core.Digest`, `Crucible.Core.Trace`, `Crucible.Core.Relation`, `Crucible.Core.Machine` | `time-grid.json` (8), `rng-domain.json` (7), `order-key.json` (3), `trace-profile.json` (6) | All oracles validate trace coverage via `Crucible.Core.Trace` |
 | M0 | `crucible-node-format`, `crucible-node-transport` | `Crucible.NodeContract`, `Crucible.Protocol.Cnp` | `node-contract.json` (5), `cnp.json` (3) | `node-contract`, `cnp-session` |
-| Suite boundary | Nine-program boundary (`crucible` suite) | `Crucible.Programs` | `programs.json` (1) | Verified by `tests/formal/default.nix` tree check (94 modules, 49 commands) |
+| Suite boundary | Nine-program boundary (`crucible` suite) | `Crucible.Programs` | `programs.json` (1) | Verified by `tests/formal/default.nix` tree check (95 modules, 50 commands) |
 | M1 | `crucible-qemu-shmem`, `crucible-qemu-protocol` | `Crucible.Protocol.Shmem`, `Crucible.Protocol.SpscRing`, `Crucible.Protocol.Control`, `Crucible.Protocol.FaultArena` | `shmem.json` (5), `spsc-ring.json` (3), `control-lifecycle.json` (3), `fault-arena.json` (2) | `shmem-rr` |
 | M1 | `qemu-crucible` (GPL patch), `crucible-qemu-plugin` | `Crucible.Vm.RrBoundary`, `Crucible.Vm.Registration`, `Crucible.Vm.IdlePlan`, `Crucible.Vm.Checkpoint`, `Crucible.Vm.HotFork` | `rr-boundary.json` (3), `vm-lifecycle.json` (15) | `rr-boundary`, `hot-fork` |
 | M1 | `crucible-engine` (scheduler spine) | `Crucible.Engine.Scheduler.Horizon`, `Crucible.Engine.Scheduler.Concurrent`, `Crucible.Engine.Scheduler.Admission`, `Crucible.Engine.Scheduler.HeldStop`, `Crucible.Engine.Scheduler.RunJournal` | `scheduler.json` (11) | `scheduler` |
@@ -53,6 +55,7 @@ oracle or differential CLI drivers that verify its runtime traces and artifacts.
 | Multi-vCPU RR, Preemption, IPIs & Virtual Clocks | `crucible-qemu-protocol`, `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin` | `Crucible.Vm.RrMachine`, `Crucible.Vm.ClockModel` | `rr-machine.json` (6), `clock-model.json` (4) | `rr-clock` live oracle (`shmem_rr`, `fault_signal`) and IPI / mailbox / clock-transform Rust conformance tests |
 | Fault-Interacting CPU & Memory Slices | `crucible-qemu-shmem`, `crucible-qemu-host`, `qemu-crucible`, `crucible-qemu-plugin`, `crucible-engine` | `Crucible.Cpu.MemoryFaultBus`, `Crucible.Cpu.RegisterFile`, `Crucible.Cpu.InterruptModel`, `Crucible.Cpu.InstructionBoundary` | `memory-fault-bus.json` (5), `register-file.json` (6), `interrupt-model.json` (7), `instruction-boundary.json` (11) | `cpu-fault-slices` live oracle (`fault_signal`, `shmem_rr`) and bit-exact `CRUCREG1`/`CRUCEEV1`/`CRUCIEV1`/`CRUCIOP1`/Merkle Rust conformance tests |
 | Co-Simulated Accelerator & Closed-World Composition | `crucible-qemu-shmem`, `crucible-qemu-host`, `crucible-engine`, `crucible-daemon`, `crucible-cli` | `Crucible.Device.AcceleratorExec`, `Crucible.Engine.ClosedWorld` | `accelerator-exec.json` (12), `closed-world.json` (8) | `accelerator` live oracle (`fault_signal`), `crucible-model diff-run --resolution\|--formal-resolution event\|fault-boundary`, and `crucible --formal-resolution event\|fault-boundary` |
+| Autonomous Closed-World Host+Device Execution | `crucible-engine`, `crucible-daemon` (standalone scheduler + internal fault feedback loop above guest ISA) | `Crucible.Engine.AutonomousWorld` | `autonomous-world.json` (8) | Direct CLI `crucible-model run-autonomous <SCENARIO_FILE \| -> [--resolution\|--formal-resolution event\|fault-boundary] [--verify-replay]` with bit-exact `diffClosedWorld` replay equivalence |
 
 `crucible-test-support` is test-only harness infrastructure that consumes the
 vector suites and live oracle protocol rather than owning production invariants.

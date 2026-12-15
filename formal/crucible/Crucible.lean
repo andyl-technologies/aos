@@ -29,6 +29,7 @@ import Crucible.Device.NetLink
 import Crucible.Device.NetLinkExec
 import Crucible.Device.Ninep
 import Crucible.Device.NinepExec
+import Crucible.Engine.AutonomousWorld
 import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Catalog
@@ -366,6 +367,11 @@ privilege and license boundaries.
   10 subsystems, dual `.event` / `.faultBoundary` resolution, inline
   `SignalEvaluator`, live 4 KiB RAM Merkle verification, `ClosedWorldInv`, and
   verified `Bisection.bisect` divergence localization.
+* `Crucible.Engine.AutonomousWorld` — autonomous closed-world executable
+  host+device simulator above guest CPU instruction execution with pluggable
+  `GuestModel`, built-in `AutomatonGuest`, fail-closed `FaultBindingRule`
+  routing & 7-step `FaultEngine` synthesis, hung-node scheduling exclusion,
+  `ClosedWorldInv` preservation, and exact `ClosedWorld` replay equivalence.
 * `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
   `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
 * `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer

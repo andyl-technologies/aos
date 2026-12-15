@@ -3070,3 +3070,120 @@ fn live_single_scheduler_guest_tape_passes_crucible_model_diff_run_with_zero_div
 
     Ok(())
 }
+
+fn run_crucible_model_autonomous_cli(
+    model_bin: &Path,
+    extra_args: &[&str],
+    scenario_json: &str,
+) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let mut cmd = Command::new(model_bin);
+    cmd.arg("run-autonomous").args(extra_args).arg("-");
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(scenario_json.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    Ok((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+#[test]
+fn autonomous_closed_world_vectors_and_cli_replay_equivalence() -> Result<(), Box<dyn Error>> {
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    let vectors_path = vectors_dir().join("autonomous-world.json");
+    let raw = fs::read_to_string(&vectors_path)?;
+    let cases: Vec<Value> = serde_json::from_str(&raw)?;
+    assert!(
+        cases.len() >= 8,
+        "expected >= 8 standalone autonomous closed-world vectors, got {}",
+        cases.len()
+    );
+
+    // 1. Replay every standalone autonomous vector through `crucible-model autonomous-world`
+    //    and verify exact agreement with the committed expected verdicts, including
+    //    `replay_verified == true` and bit-identical StateRootV0 / submachine digests.
+    for case in &cases {
+        let name = req_str(case, "name")?;
+        let temp = TempJsonFile::create("crucible-autonomous-world", &case["input"])?;
+        let output = Command::new(&model_bin)
+            .arg("autonomous-world")
+            .arg(&temp.path)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "crucible-model autonomous-world failed on {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            actual, case["expected"],
+            "autonomous-world vector '{name}' diverged from expected verdict"
+        );
+    }
+
+    // 2. Drive the direct `crucible-model run-autonomous` CLI over stdin (`-`) on the
+    //    multi-node hardware fault feedback scenario in both `fault-boundary` and `event`
+    //    resolutions with `--verify-replay`, and verify fail-closed `--resolution instruction`.
+    let hw_case = cases
+        .iter()
+        .find(|c| c["name"] == json!("autonomous_hardware_fault_feedback_clock_memory_hang"))
+        .ok_or("missing autonomous_hardware_fault_feedback_clock_memory_hang vector")?;
+    let hw_json = serde_json::to_string(&hw_case["input"])?;
+
+    let (fb_code, fb_out, fb_err) = run_crucible_model_autonomous_cli(
+        &model_bin,
+        &["--formal-resolution", "fault-boundary", "--verify-replay"],
+        &hw_json,
+    )?;
+    assert_eq!(
+        fb_code,
+        Some(0),
+        "run-autonomous fault-boundary failed: {fb_err}"
+    );
+    let fb_verdict: Value = serde_json::from_str(&fb_out)?;
+    assert_eq!(fb_verdict["ok"], json!(true));
+    assert_eq!(fb_verdict["replay_verification"]["ok"], json!(true));
+    assert_eq!(
+        fb_verdict["final"]["state_root_v0_hex"],
+        hw_case["expected"]["final"]["state_root_v0_hex"]
+    );
+    assert_eq!(
+        fb_verdict["final"]["submachine_digest_hex"],
+        hw_case["expected"]["final"]["submachine_digest_hex"]
+    );
+
+    let (ev_code, ev_out, ev_err) = run_crucible_model_autonomous_cli(
+        &model_bin,
+        &["--resolution=event", "--verify-replay"],
+        &hw_json,
+    )?;
+    assert_eq!(ev_code, Some(0), "run-autonomous event failed: {ev_err}");
+    let ev_verdict: Value = serde_json::from_str(&ev_out)?;
+    assert_eq!(ev_verdict["ok"], json!(true));
+    assert_eq!(ev_verdict["resolution"], json!("event"));
+    assert_eq!(ev_verdict["replay_verification"]["ok"], json!(true));
+
+    let (insn_code, _insn_out, insn_err) =
+        run_crucible_model_autonomous_cli(&model_bin, &["--resolution", "instruction"], &hw_json)?;
+    assert_eq!(
+        insn_code,
+        Some(2),
+        "run-autonomous --resolution instruction must fail closed with exit 2"
+    );
+    assert!(
+        insn_err.contains("instruction"),
+        "expected instruction rejection diagnostic, got: {insn_err}"
+    );
+
+    Ok(())
+}

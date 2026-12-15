@@ -1,5 +1,6 @@
 import Reference.Accelerator
 import Reference.Authority
+import Reference.AutonomousWorld
 import Reference.Campaign
 import Reference.Control
 import Reference.Core
@@ -52,6 +53,7 @@ Lean theorems are proved about.
 | `Reference.Devices` | Deterministic `IoCore`, `Block`, `Ninep`, `NetLink` | `Crucible.Device.*` |
 | `Reference.DeviceExec` | Byte-exact `NetLinkExec`, `BlockExec`, `NinepExec` device reference engines | `Crucible.Device.*Exec` |
 | `Reference.Accelerator` | Bit-exact 4,736 B `AcceleratorEntry` codec, GPU/TPU/FPGA servicer, `ClosedWorld` 71-effect composition & dual-resolution replay, `"accelerator"` oracle | `Crucible.Device.AcceleratorExec`, `Crucible.Engine.ClosedWorld` |
+| `Reference.AutonomousWorld` | Autonomous closed-world simulator (`"autonomous-world"` & `run-autonomous`), `AutomatonGuest`, internal `SignalEvaluator → FaultEngine` feedback, and replay verification | `Crucible.Engine.AutonomousWorld` |
 | `Reference.ProtocolRam` | `FaultArena`, CNP/1 & `PeerCredPolicy`, RAM `DirtyTracker`/Merkle, `"cnp-session"` oracle | `Crucible.Protocol.*`, `Crucible.Ram` |
 | `Reference.Scheduler` | Horizon, concurrent confluence, admission, held stop, 8 MiB Run Journal | `Crucible.Engine.Scheduler.*` |
 | `Reference.Topology` | Dynamic `TopologyEpoch` transitions, route validity, frame queueing | `Crucible.Engine.Topology` |
@@ -80,6 +82,7 @@ def commands : List Command :=
   Core.commands ++ CryptoCodecs.commands ++ NodeContract.commands ++ Shmem.commands ++
     RrBoundary.commands ++ RrClock.commands ++ CpuFaultSlices.commands ++ VmLifecycle.commands ++
     RamPaging.commands ++ Devices.commands ++ DeviceExec.commands ++ Accelerator.commands ++
+    AutonomousWorld.commands ++
     ProtocolRam.commands ++ Scheduler.commands ++ Topology.commands ++
     FaultAdaptersAbi.commands ++ FaultEngine.commands ++
     FaultSignal.commands ++ SignalEval.commands ++ Triggers.commands ++
@@ -100,4 +103,5 @@ def main (args : List String) : IO UInt32 :=
   match args with
   | "diff-run" :: rest => Reference.DiffRun.runDiffRunCli rest
   | "diff-campaign" :: rest => Reference.DiffCampaign.runDiffCampaignCli rest
+  | "run-autonomous" :: rest => Reference.AutonomousWorld.runAutonomousCli rest
   | _ => runMain "crucible-model" commands oracles args
