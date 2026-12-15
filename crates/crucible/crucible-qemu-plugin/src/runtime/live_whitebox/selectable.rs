@@ -21,9 +21,9 @@ use std::sync::Arc;
 use super::*;
 use crate::{
     SelectableCallbackCoordinate, SelectableCatalog, SelectableCatalogError,
-    SelectableDoorbellOutcome, SelectableDoorbellServiceError, SelectableRegistrationService,
-    SelectableReplyDisposition, SelectableReplyService, WhiteboxGuestInputCapability,
-    WhiteboxGuestInputWriter, handle_whitebox_selectable_callback,
+    SelectableCatalogPhase, SelectableDoorbellOutcome, SelectableDoorbellServiceError,
+    SelectableRegistrationService, SelectableReplyDisposition, SelectableReplyService,
+    WhiteboxGuestInputCapability, WhiteboxGuestInputWriter, handle_whitebox_selectable_callback,
 };
 
 const _: () =
@@ -322,7 +322,25 @@ impl LiveSelectableState {
     }
 
     /// Freezes the exact setup catalog at the guest readiness marker.
+    #[cfg(test)]
     pub(super) fn freeze(&mut self) -> Result<(), LiveWhiteboxError> {
+        self.catalog
+            .freeze()
+            .map(|_proof| ())
+            .map_err(callback_error)
+    }
+
+    /// Freezes the setup catalog if it is still registering.
+    ///
+    /// Guest reboots inside the same QEMU process and terminal lifecycle
+    /// replacements (such as `PowerCycle`, `Reset`, or `Crash`) that launch
+    /// with an already-frozen continuation re-emit `setup_complete` on Boot #2.
+    /// Mirroring host-side marker draining, a subsequent readiness marker keeps
+    /// the catalog frozen without allowing new registrations.
+    pub(super) fn freeze_if_registering(&mut self) -> Result<(), LiveWhiteboxError> {
+        if self.catalog.phase() == SelectableCatalogPhase::Frozen {
+            return Ok(());
+        }
         self.catalog
             .freeze()
             .map(|_proof| ())

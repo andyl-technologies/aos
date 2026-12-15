@@ -721,8 +721,10 @@ impl LiveWhiteboxState {
                 && let Some(selectable) = self.selectable.as_mut()
             {
                 // Reconcile required declarations before the readiness marker
-                // can enter the host-observable output ring.
-                selectable.freeze()?;
+                // can enter the host-observable output ring. Subsequent boots
+                // (guest reboot or lifecycle replacement carrying a frozen
+                // continuation) keep the catalog frozen.
+                selectable.freeze_if_registering()?;
             }
             self.marker_sink
                 .bind_callback_coordinate(raw_icount, trap_tick_ps);
