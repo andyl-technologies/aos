@@ -25,7 +25,7 @@ pub const MAX_BRANCH_EDGE_VISIT_PROJECTION_CREDITS: u64 = 65_536;
 pub const MAX_BRANCH_EDGE_VISIT_PROJECTION_BYTES: usize = 128 * 1024 * 1024;
 
 /// Maximum canonical work bytes inspected by one branch novelty projection.
-pub const MAX_BRANCH_NOVELTY_PROJECTION_BYTES: usize = 128 * 1024 * 1024;
+pub const MAX_BRANCH_NOVELTY_PROJECTION_BYTES: usize = 512 * 1024 * 1024;
 
 /// Maximum observation-root entries scanned by one branch novelty projection.
 pub const MAX_BRANCH_NOVELTY_ROOT_ENTRIES: u64 = 1_000_000;
@@ -34,10 +34,13 @@ pub const MAX_BRANCH_NOVELTY_ROOT_ENTRIES: u64 = 1_000_000;
 pub const MAX_BRANCH_NOVELTY_OBSERVATIONS: u64 = 65_536;
 
 /// Maximum coverage-identity visits charged by one branch novelty projection.
-pub const MAX_BRANCH_NOVELTY_IDENTITY_VISITS: u64 = 1_000_000;
+pub const MAX_BRANCH_NOVELTY_IDENTITY_VISITS: u64 = 16_000_000;
 
 /// Maximum branch-relevant unique identities retained during novelty projection.
-pub const MAX_BRANCH_NOVELTY_IDENTITIES: usize = 65_536;
+///
+/// Each VM node contributes up to 65,536 coverage buckets, so multi-VM worlds
+/// routinely exceed a single-node 65,536-identity cap on the first observation.
+pub const MAX_BRANCH_NOVELTY_IDENTITIES: usize = 1_048_576;
 
 /// Maximum canonical finding bytes folded into one branch reward projection.
 pub const MAX_BRANCH_FINDING_PROJECTION_BYTES: usize = 128 * 1024 * 1024;
