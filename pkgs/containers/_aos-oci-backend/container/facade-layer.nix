@@ -66,6 +66,7 @@ in
     src = null;
     buildDeps = [
       pkgs.bash
+      pkgs.binutils
       pkgs.coreutils
       pkgs.findutils
       pkgs.gzip
@@ -113,6 +114,103 @@ in
           ${explicitScripts}
 
           populate_facade_tree root/usr/bin entries.jsonl collisions.jsonl allowed-store-paths ${rootArguments}
+
+          # Verify every ELF executable exposed by the container's package roots
+          # has no scrubbed RUNPATH/RPATH placeholder and resolves its program
+          # interpreter and every DT_NEEDED library inside the realized closure.
+          validate_elf_runtime_links() {
+            elf_path="$1"
+            [ -f "$elf_path" ] && [ ! -L "$elf_path" ] || return 0
+            elf_magic=$(od -An -tx1 -N4 "$elf_path" 2>/dev/null | tr -d ' \n')
+            [ "$elf_magic" = "7f454c46" ] || return 0
+
+            interp=$(readelf -lW "$elf_path" 2>/dev/null \
+              | sed -n 's/.*Requesting program interpreter: \([^]]*\)].*/\1/p' \
+              | head -n 1)
+            interp_dir=""
+            if [ -n "$interp" ]; then
+              if [ ! -e "$interp" ]; then
+                echo "container ELF interpreter is absent on host: $elf_path -> $interp" >&2
+                exit 1
+              fi
+              validate_store_target_membership allowed-store-paths "$interp" || {
+                echo "container ELF interpreter is absent from the image closure: $elf_path -> $interp" >&2
+                exit 1
+              }
+              interp_dir=$(dirname "$interp")
+            fi
+
+            dyn_section=$(readelf -dW "$elf_path" 2>/dev/null || true)
+            search_paths=$(printf '%s\n' "$dyn_section" \
+              | sed -n \
+                  -e 's/.*(RUNPATH).*\[\(.*\)\]/\1/p' \
+                  -e 's/.*(RPATH).*\[\(.*\)\]/\1/p' \
+              | tr '\n' ':')
+
+            case ":$search_paths:" in
+              *:/nix/store/eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee-*)
+                echo "container ELF has scrubbed store reference in RUNPATH/RPATH: $elf_path" >&2
+                exit 1
+                ;;
+            esac
+
+            elf_dir=$(dirname "$elf_path")
+            needed_list=$(printf '%s\n' "$dyn_section" \
+              | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')
+            if [ -z "$needed_list" ]; then
+              return 0
+            fi
+
+            printf '%s\n' "$needed_list" | while IFS= read -r soname; do
+              [ -n "$soname" ] || continue
+              case "$soname" in
+                linux-vdso.so.*) continue ;;
+              esac
+
+              found_library=0
+              old_ifs=$IFS
+              IFS=:
+              for raw_dir in $search_paths "$interp_dir"; do
+                IFS=$old_ifs
+                [ -n "$raw_dir" ] || continue
+                expanded_dir=$(printf '%s\n' "$raw_dir" \
+                  | sed \
+                      -e 's|\$ORIGIN|'"$elf_dir"'|g' \
+                      -e 's|\''${ORIGIN}|'"$elf_dir"'|g')
+                candidate="$expanded_dir/$soname"
+                if [ -e "$candidate" ]; then
+                  resolved=$(readlink -f -- "$candidate")
+                  if validate_store_target_membership allowed-store-paths "$candidate" \
+                    && validate_store_target_membership allowed-store-paths "$resolved"; then
+                    found_library=1
+                    break
+                  fi
+                fi
+              done
+              IFS=$old_ifs
+
+              if [ "$found_library" -ne 1 ]; then
+                echo "container ELF DT_NEEDED library '$soname' is absent from the image closure: $elf_path" >&2
+                exit 1
+              fi
+            done
+          }
+
+          jq -r '.target' entries.jsonl > elf-candidates.all
+          for package_root in ${rootArguments}; do
+            for bin_subdir in bin sbin; do
+              if [ -d "$package_root/$bin_subdir" ]; then
+                find "$package_root/$bin_subdir" -maxdepth 1 -type f -perm -0111 \
+                  >> elf-candidates.all
+              fi
+            done
+          done
+          sort -u elf-candidates.all > elf-candidates.unique
+          while IFS= read -r elf_candidate; do
+            [ -n "$elf_candidate" ] || continue
+            validate_elf_runtime_links "$elf_candidate"
+          done < elf-candidates.unique
+          rm -f elf-candidates.all elf-candidates.unique
 
           # Compare one line per record, without deduplication: an additional
           # provider for an already reviewed command is a new collision and
