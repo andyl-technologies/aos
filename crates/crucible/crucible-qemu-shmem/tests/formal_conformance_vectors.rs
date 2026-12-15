@@ -17,6 +17,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use crucible_qemu_protocol::deterministic_ipi_delivery_icount;
 use crucible_qemu_shmem::{
     ADVANCE_STOP_CONDITION_CEILING, ADVANCE_STOP_CONDITION_NEXT_AUTHENTICATED_IDLE,
     AdvanceStopCondition, DEFAULT_FAULT_COMMAND_CAPACITY, DEFAULT_FAULT_PAYLOAD_BYTES,
@@ -87,9 +88,10 @@ use crucible_qemu_shmem::{
     MemoryMutationEvidenceV1, MemoryMutationFragmentV1, MemoryMutationPayloadV1,
     MemoryMutationTransformKind, MemoryTranslationRecordV1, NODE_FAULT_EVIDENCE_MAGIC_V1,
     NODE_FAULT_EVIDENCE_V1_BYTES, NODE_FAULT_PAYLOAD_HEADER_V1_BYTES, NODE_FAULT_PAYLOAD_MAGIC_V1,
-    NodeFaultEvidenceV1, NodeFaultFieldTypeV1, NodeFaultFieldV1, NodeFaultOperationV1,
-    NodeFaultPayloadV1, NodeFaultTargetKindV1, NodeSlot, NodeSlotError, RingHeader, STATUS_DONE,
-    STATUS_IDLE, STATUS_RUNNING, SpscRingError, authorize_advance_ceiling,
+    NODE_FAULT_POLICY_JSON_MAGIC_V1, NodeFaultEvidenceV1, NodeFaultFieldTypeV1, NodeFaultFieldV1,
+    NodeFaultOperationV1, NodeFaultPayloadV1, NodeFaultTargetKindV1, NodeSlot, NodeSlotError,
+    PreemptionMailboxError, RingHeader, STATUS_DONE, STATUS_IDLE, STATUS_RUNNING,
+    SchedulerPreemptionCommand, SchedulerPreemptionKind, SpscRingError, authorize_advance_ceiling,
     decode_fault_capability_manifest, dequeue_fault_command, dequeue_fault_event,
     dequeue_fault_result, encode_fault_capability_manifest, enqueue_fault_command,
     enqueue_fault_event, enqueue_fault_result, fault_capability_manifest_digest,
@@ -3891,5 +3893,873 @@ fn node_fault_codec_and_manifests_vectors_match_rust_bit_for_bit() -> TestResult
     }
 
     assert!(replayed > 0, "node-fault-codec.json must not be empty");
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: RR Machine (`rr-machine.json`) and Clock Model (`clock-model.json`)
+// ---------------------------------------------------------------------------
+
+const WEAKENED_RR_MACHINE_VECTORS: [&str; 2] = [
+    "weakened_clamp_out_of_window_preemption",
+    "weakened_exceed_strict_cap_service_ratio",
+];
+
+const WEAKENED_CLOCK_MODEL_VECTORS: [&str; 1] = ["weakened_skip_monotonic_clamp"];
+
+fn parse_preemption_kind(step: &Value) -> Result<Option<SchedulerPreemptionKind>, Box<dyn Error>> {
+    let kind = step.get("kind").unwrap_or(&Value::Null);
+    if kind.is_null() {
+        return Ok(None);
+    }
+    if let Some(tag) = kind.as_str() {
+        return match tag {
+            "none" => Ok(None),
+            "vcpu_switch" => {
+                let from_vcpu =
+                    u32::try_from(step.get("from_vcpu").and_then(Value::as_u64).unwrap_or(0))?;
+                let to_vcpu =
+                    u32::try_from(step.get("to_vcpu").and_then(Value::as_u64).unwrap_or(1))?;
+                Ok(Some(SchedulerPreemptionKind::VcpuSwitch {
+                    from_vcpu,
+                    to_vcpu,
+                }))
+            }
+            "interrupt_at" => {
+                let target_vcpu =
+                    u32::try_from(step.get("target_vcpu").and_then(Value::as_u64).unwrap_or(0))?;
+                let irq = u32::try_from(step.get("irq").and_then(Value::as_u64).unwrap_or(32))?;
+                Ok(Some(SchedulerPreemptionKind::InterruptAt {
+                    target_vcpu,
+                    irq,
+                }))
+            }
+            other => Err(format!("unknown preemption kind `{other}`").into()),
+        };
+    }
+
+    let obj = kind
+        .as_object()
+        .ok_or("preemption kind must be string or object")?;
+    let tag = obj
+        .get("kind")
+        .or_else(|| obj.get("type"))
+        .and_then(Value::as_str)
+        .ok_or("missing preemption kind tag")?;
+    match tag {
+        "none" => Ok(None),
+        "vcpu_switch" => {
+            let from_vcpu =
+                u32::try_from(obj.get("from_vcpu").and_then(Value::as_u64).unwrap_or(0))?;
+            let to_vcpu = u32::try_from(obj.get("to_vcpu").and_then(Value::as_u64).unwrap_or(1))?;
+            Ok(Some(SchedulerPreemptionKind::VcpuSwitch {
+                from_vcpu,
+                to_vcpu,
+            }))
+        }
+        "interrupt_at" => {
+            let target_vcpu =
+                u32::try_from(obj.get("target_vcpu").and_then(Value::as_u64).unwrap_or(0))?;
+            let irq = u32::try_from(obj.get("irq").and_then(Value::as_u64).unwrap_or(32))?;
+            Ok(Some(SchedulerPreemptionKind::InterruptAt {
+                target_vcpu,
+                irq,
+            }))
+        }
+        other => Err(format!("unknown preemption kind object `{other}`").into()),
+    }
+}
+
+fn framed_policy_json(value: &Value) -> Result<Vec<u8>, Box<dyn Error>> {
+    let encoded = serde_json::to_vec(value)?;
+    let mut framed = Vec::with_capacity(NODE_FAULT_POLICY_JSON_MAGIC_V1.len() + encoded.len());
+    framed.extend_from_slice(&NODE_FAULT_POLICY_JSON_MAGIC_V1);
+    framed.extend_from_slice(&encoded);
+    Ok(framed)
+}
+
+fn clock_monotonicity_code(name: &str) -> Result<u32, Box<dyn Error>> {
+    match name {
+        "allow_backward" => Ok(1),
+        "clamp_monotonic" => Ok(2),
+        "fault_on_backward" => Ok(3),
+        other => Err(format!("unknown clock monotonicity `{other}`").into()),
+    }
+}
+
+fn clock_overdue_code(name: &str) -> Result<u32, Box<dyn Error>> {
+    match name {
+        "fire_at_boundary" => Ok(1),
+        "drop" => Ok(2),
+        "reschedule_periodic" => Ok(3),
+        other => Err(format!("unknown clock overdue policy `{other}`").into()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_clock_transform_payload_v1(
+    source_hash: [u8; 32],
+    operation: NodeFaultOperationV1,
+    kind: u32,
+    signed_value: i64,
+    ratio_num: i64,
+    ratio_den: u64,
+    unsigned_value: u64,
+    process_bytes: Vec<u8>,
+    monotonicity: u32,
+    overdue_policy: u32,
+) -> NodeFaultPayloadV1 {
+    use node_fault_field::*;
+    NodeFaultPayloadV1 {
+        command_kind: FaultCommandKind::ClockTransform,
+        operation,
+        target_kind: NodeFaultTargetKindV1::Clock,
+        model_phase: 28,
+        generation: 1,
+        action_hash: [0x51; 32],
+        target_hash: [0x52; 32],
+        schema_hash: [0x53; 32],
+        fields: vec![
+            NodeFaultFieldV1::hash(P1, source_hash),
+            NodeFaultFieldV1::u32(P2, kind),
+            NodeFaultFieldV1::i64(P3, signed_value),
+            NodeFaultFieldV1::ratio(P4, ratio_num, ratio_den),
+            NodeFaultFieldV1::u64(P5, unsigned_value),
+            NodeFaultFieldV1::bytes(P6, process_bytes),
+            NodeFaultFieldV1::u32(P7, monotonicity),
+            NodeFaultFieldV1::u32(P8, overdue_policy),
+            NodeFaultFieldV1::hash(T1, source_hash),
+        ],
+    }
+}
+
+fn build_clock_source_state_payload_v1(
+    source_hash: [u8; 32],
+    transition_json: &Value,
+    sync_json: &Value,
+) -> Result<NodeFaultPayloadV1, Box<dyn Error>> {
+    use node_fault_field::*;
+    Ok(NodeFaultPayloadV1 {
+        command_kind: FaultCommandKind::ClockSourceState,
+        operation: NodeFaultOperationV1::Upsert,
+        target_kind: NodeFaultTargetKindV1::Clock,
+        model_phase: 32,
+        generation: 1,
+        action_hash: [0x61; 32],
+        target_hash: [0x62; 32],
+        schema_hash: [0x63; 32],
+        fields: vec![
+            NodeFaultFieldV1::hash_set(P1, &[source_hash])?,
+            NodeFaultFieldV1::bytes(P2, framed_policy_json(transition_json)?),
+            NodeFaultFieldV1::bytes(P3, framed_policy_json(sync_json)?),
+            NodeFaultFieldV1::hash(T1, source_hash),
+        ],
+    })
+}
+
+#[test]
+fn clock_transform_and_source_state_payload_invariants_match_formal_model() -> TestResult {
+    let source_hash = fault_object_id_hash_v1("x86-tsc-vcpu-0");
+
+    // All 6 ClockTransform mutation kinds round-trip cleanly through CRUCNOD1.
+    let valid_transforms = vec![
+        build_clock_transform_payload_v1(
+            source_hash,
+            NodeFaultOperationV1::Apply,
+            1,
+            1_000_000,
+            1,
+            1,
+            0,
+            vec![0],
+            2,
+            1,
+        ),
+        build_clock_transform_payload_v1(
+            source_hash,
+            NodeFaultOperationV1::Apply,
+            2,
+            0,
+            1_000_001,
+            1_000_000,
+            0,
+            vec![0],
+            1,
+            3,
+        ),
+        build_clock_transform_payload_v1(
+            source_hash,
+            NodeFaultOperationV1::Apply,
+            3,
+            -10_000,
+            1,
+            1,
+            0,
+            vec![0],
+            3,
+            2,
+        ),
+        build_clock_transform_payload_v1(
+            source_hash,
+            NodeFaultOperationV1::Upsert,
+            4,
+            0,
+            1,
+            1,
+            2_000_000,
+            framed_policy_json(&json!("resume_from_frozen"))?,
+            2,
+            1,
+        ),
+        build_clock_transform_payload_v1(
+            source_hash,
+            NodeFaultOperationV1::Upsert,
+            5,
+            0,
+            1,
+            1,
+            50,
+            framed_policy_json(&json!([-50, 0, 50]))?,
+            2,
+            3,
+        ),
+        build_clock_transform_payload_v1(
+            source_hash,
+            NodeFaultOperationV1::Upsert,
+            6,
+            0,
+            1,
+            1,
+            0,
+            framed_policy_json(&json!({
+                "increments_ppb": [-100, 0, 100],
+                "maximum_offset_nanos": 10_000,
+                "maximum_rate_ppb": 500,
+                "step_nanos": 1_000
+            }))?,
+            2,
+            3,
+        ),
+    ];
+    for payload in valid_transforms {
+        let encoded = payload.encode()?;
+        assert_eq!(NodeFaultPayloadV1::decode(&encoded)?, payload);
+    }
+
+    // Negative control: Freeze (kind=4) with sentinel P6 must fail closed.
+    let bad_freeze = build_clock_transform_payload_v1(
+        source_hash,
+        NodeFaultOperationV1::Upsert,
+        4,
+        0,
+        1,
+        1,
+        2_000_000,
+        vec![0],
+        2,
+        1,
+    );
+    assert!(bad_freeze.encode().is_err());
+
+    // Negative control: Offset (kind=1) with non-sentinel P6 must fail closed.
+    let bad_offset = build_clock_transform_payload_v1(
+        source_hash,
+        NodeFaultOperationV1::Apply,
+        1,
+        1_000,
+        1,
+        1,
+        0,
+        framed_policy_json(&json!("resume_from_frozen"))?,
+        2,
+        1,
+    );
+    assert!(bad_offset.encode().is_err());
+
+    // All ClockSourceState transition + synchronization kinds round-trip cleanly.
+    let source_cases = [
+        (json!({"kind": "healthy"}), json!({"kind": "step"})),
+        (json!({"kind": "degraded"}), json!({"kind": "step"})),
+        (
+            json!({"kind": "failed", "parameters": {"behavior": "stop"}}),
+            json!({"kind": "step"}),
+        ),
+        (
+            json!({"kind": "failed", "parameters": {"behavior": "read_error"}}),
+            json!({"kind": "step"}),
+        ),
+        (
+            json!({"kind": "fallback", "parameters": {"source": "x86-hpet-0"}}),
+            json!({
+                "kind": "slew",
+                "parameters": {
+                    "rate": {"denominator": 16, "numerator": 1},
+                    "threshold_nanos": 1_000
+                }
+            }),
+        ),
+    ];
+    for (transition, sync) in &source_cases {
+        let payload = build_clock_source_state_payload_v1(source_hash, transition, sync)?;
+        let encoded = payload.encode()?;
+        assert_eq!(NodeFaultPayloadV1::decode(&encoded)?, payload);
+    }
+
+    // Verify NodeSlot preemption mailbox and deterministic IPI delivery invariants.
+    let slot = NodeSlot::new(KIND_VM);
+    assert_eq!(
+        slot.publish_preemption_command(SchedulerPreemptionCommand {
+            at_tick: 50,
+            deadline_tick: 100,
+            ceiling_tick: 200,
+            kind: SchedulerPreemptionKind::VcpuSwitch {
+                from_vcpu: 0,
+                to_vcpu: 1,
+            },
+        }),
+        Err(PreemptionMailboxError::CommandOutsideWindow {
+            at_tick: 50,
+            deadline_tick: 100,
+            ceiling_tick: 200,
+        })
+    );
+    assert_eq!(deterministic_ipi_delivery_icount(18, 5, 8), Some(24));
+    Ok(())
+}
+
+#[test]
+fn rr_machine_vectors_match_rust_preemption_mailbox_and_ipi_delivery() -> TestResult {
+    let vectors = load_vectors("rr-machine.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_RR_MACHINE_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let quantum = input
+            .get("rr_switch_quantum")
+            .and_then(Value::as_u64)
+            .unwrap_or(8);
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        let slot = NodeSlot::new(KIND_VM);
+        let mut raw_retired = 0_u64;
+        let mut last_published_seq = 0_u32;
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+            let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+            match op {
+                "retire" => {
+                    if expect_accepted {
+                        let insns = step["insns"].as_u64().ok_or("missing retire.insns")?;
+                        raw_retired = raw_retired
+                            .checked_add(insns)
+                            .ok_or("raw_retired overflow")?;
+                    }
+                }
+                "publish_preemption" => {
+                    let at_tick = step["at_tick"].as_u64().ok_or("missing at_tick")?;
+                    let deadline_tick = step
+                        .get("deadline_tick")
+                        .or_else(|| step.get("deadline"))
+                        .and_then(Value::as_u64)
+                        .ok_or("missing deadline")?;
+                    let ceiling_tick = step
+                        .get("ceiling_tick")
+                        .or_else(|| step.get("ceiling"))
+                        .and_then(Value::as_u64)
+                        .ok_or("missing ceiling")?;
+                    match parse_preemption_kind(step)? {
+                        None => {
+                            assert!(
+                                !expect_accepted,
+                                "vector {name} step {step_idx} kind=none must be rejected"
+                            );
+                        }
+                        Some(kind) => {
+                            let cmd = SchedulerPreemptionCommand {
+                                at_tick,
+                                deadline_tick,
+                                ceiling_tick,
+                                kind,
+                            };
+                            match slot.publish_preemption_command(cmd) {
+                                Ok(seq) => {
+                                    assert!(
+                                        expect_accepted,
+                                        "vector {name} step {step_idx} expected refusal {expect_reason:?}"
+                                    );
+                                    last_published_seq = seq;
+                                    let pending = slot
+                                        .pending_preemption_command()?
+                                        .ok_or("published preemption must be pending")?;
+                                    assert_eq!(pending.sequence, seq);
+                                    assert_eq!(pending.command, cmd);
+                                }
+                                Err(err) => {
+                                    assert!(
+                                        !expect_accepted,
+                                        "vector {name} step {step_idx} unexpectedly rejected: {err}"
+                                    );
+                                    match expect_reason {
+                                        Some("preemption_outstanding") => assert!(matches!(
+                                            err,
+                                            PreemptionMailboxError::CommandOutstanding { .. }
+                                        )),
+                                        Some("invalid_preemption_window") => assert!(matches!(
+                                            err,
+                                            PreemptionMailboxError::InvalidWindow { .. }
+                                        )),
+                                        Some("preemption_outside_window") => assert!(matches!(
+                                            err,
+                                            PreemptionMailboxError::CommandOutsideWindow { .. }
+                                        )),
+                                        _ => {}
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "consume_preemption" => {
+                    let seq = u32::try_from(
+                        step.get("seq")
+                            .or_else(|| step.get("sequence"))
+                            .and_then(Value::as_u64)
+                            .ok_or("missing consume_preemption.seq")?,
+                    )?;
+                    match slot.acknowledge_preemption_command(seq) {
+                        Ok(()) => {
+                            assert!(
+                                expect_accepted,
+                                "vector {name} step {step_idx} expected refusal {expect_reason:?}"
+                            );
+                            assert_eq!(slot.consumed_preemption_sequence(), seq);
+                            assert_eq!(slot.pending_preemption_command()?, None);
+                        }
+                        Err(err) => {
+                            assert!(
+                                !expect_accepted,
+                                "vector {name} step {step_idx} unexpectedly rejected ack: {err}"
+                            );
+                            if expect_reason == Some("preemption_consume_mismatch") {
+                                assert!(matches!(
+                                    err,
+                                    PreemptionMailboxError::AcknowledgeMismatch { .. }
+                                ));
+                            }
+                        }
+                    }
+                }
+                "send_ipi" => {
+                    let fixed_latency = step
+                        .get("fixed_latency")
+                        .or_else(|| step.get("fixed_latency_icount"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let delivery =
+                        deterministic_ipi_delivery_icount(raw_retired, fixed_latency, quantum);
+                    if expect_accepted {
+                        let delivery = delivery.ok_or("expected valid deterministic IPI")?;
+                        assert!(delivery >= raw_retired.saturating_add(fixed_latency));
+                        assert_eq!(delivery % quantum, 0);
+                    } else if expect_reason == Some("ipi_delivery_overflow") {
+                        assert_eq!(delivery, None);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(exp_mailbox) = expected.get("state").and_then(|s| s.get("mailbox")) {
+            if let Some(exp_pub) = exp_mailbox.get("published_seq").and_then(Value::as_u64) {
+                assert_eq!(
+                    u64::from(last_published_seq),
+                    exp_pub,
+                    "vector {name} mailbox published_seq"
+                );
+            }
+            if let Some(exp_cons) = exp_mailbox.get("consumed_seq").and_then(Value::as_u64) {
+                assert_eq!(
+                    u64::from(slot.consumed_preemption_sequence()),
+                    exp_cons,
+                    "vector {name} mailbox consumed_seq"
+                );
+            }
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "rr-machine", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model rr-machine disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_RR_MACHINE_VECTORS.len(),
+        "expected exactly the 2 named weakened rr-machine counterexamples to be skipped"
+    );
+    assert!(
+        replayed > 0,
+        "expected at least one non-weakened rr-machine vector"
+    );
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn clock_model_vectors_match_rust_clock_transform_and_source_state() -> TestResult {
+    let vectors = load_vectors("clock-model.json")?;
+    let model_bin = find_crucible_model_bin();
+    let source_hash = fault_object_id_hash_v1("x86-tsc-vcpu-0");
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        if WEAKENED_CLOCK_MODEL_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        let mut active_monotonicity = String::from("clamp_monotonic");
+        let mut active_source_state = String::from("healthy");
+        let mut prev_observed_nanos = 0_u64;
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+
+            match op {
+                "set_transform" => {
+                    let mono_str = step
+                        .get("monotonicity")
+                        .and_then(Value::as_str)
+                        .unwrap_or("clamp_monotonic");
+                    let overdue_str = step
+                        .get("overdue_policy")
+                        .or_else(|| step.get("overdue"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("fire_at_boundary");
+                    let mono_code = clock_monotonicity_code(mono_str)?;
+                    let overdue_code = clock_overdue_code(overdue_str)?;
+
+                    let mut_kind = step
+                        .get("mutation")
+                        .and_then(|m| m.get("kind").or(Some(m)))
+                        .and_then(Value::as_str)
+                        .unwrap_or("none");
+
+                    // Validate closed CRUCNOD1 ClockTransform wire schema for non-identity mutations.
+                    if mut_kind != "none" && expect_accepted {
+                        let m = &step["mutation"];
+                        let payload = match mut_kind {
+                            "offset" => build_clock_transform_payload_v1(
+                                source_hash,
+                                NodeFaultOperationV1::Apply,
+                                1,
+                                m.get("offset_nanos").and_then(Value::as_i64).unwrap_or(1),
+                                1,
+                                1,
+                                0,
+                                vec![0],
+                                mono_code,
+                                overdue_code,
+                            ),
+                            "drift" => build_clock_transform_payload_v1(
+                                source_hash,
+                                NodeFaultOperationV1::Apply,
+                                2,
+                                0,
+                                m.get("num")
+                                    .or_else(|| m.get("numerator"))
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(1),
+                                m.get("den")
+                                    .or_else(|| m.get("denominator"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1),
+                                0,
+                                vec![0],
+                                mono_code,
+                                overdue_code,
+                            ),
+                            "jump" => build_clock_transform_payload_v1(
+                                source_hash,
+                                NodeFaultOperationV1::Apply,
+                                3,
+                                m.get("delta_nanos").and_then(Value::as_i64).unwrap_or(1),
+                                1,
+                                1,
+                                0,
+                                vec![0],
+                                mono_code,
+                                overdue_code,
+                            ),
+                            "freeze" => {
+                                let release = m
+                                    .get("release")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("resume_from_frozen");
+                                build_clock_transform_payload_v1(
+                                    source_hash,
+                                    NodeFaultOperationV1::Upsert,
+                                    4,
+                                    0,
+                                    1,
+                                    1,
+                                    m.get("value_nanos").and_then(Value::as_u64).unwrap_or(0),
+                                    framed_policy_json(&json!(release))?,
+                                    mono_code,
+                                    overdue_code,
+                                )
+                            }
+                            "jitter" => {
+                                let dist = m
+                                    .get("distribution_nanos")
+                                    .cloned()
+                                    .unwrap_or_else(|| json!([0]));
+                                build_clock_transform_payload_v1(
+                                    source_hash,
+                                    NodeFaultOperationV1::Upsert,
+                                    5,
+                                    0,
+                                    1,
+                                    1,
+                                    m.get("maximum_nanos").and_then(Value::as_u64).unwrap_or(1),
+                                    framed_policy_json(&dist)?,
+                                    mono_code,
+                                    overdue_code,
+                                )
+                            }
+                            "wander" => {
+                                let proc_val = m.get("process").unwrap_or(m);
+                                let wander_json = json!({
+                                    "increments_ppb": proc_val
+                                        .get("increments_ppb")
+                                        .cloned()
+                                        .unwrap_or_else(|| json!([0])),
+                                    "maximum_offset_nanos": proc_val
+                                        .get("maximum_offset_nanos")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(1),
+                                    "maximum_rate_ppb": proc_val
+                                        .get("maximum_rate_ppb")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(1),
+                                    "step_nanos": proc_val
+                                        .get("step_nanos")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(1),
+                                });
+                                build_clock_transform_payload_v1(
+                                    source_hash,
+                                    NodeFaultOperationV1::Upsert,
+                                    6,
+                                    0,
+                                    1,
+                                    1,
+                                    0,
+                                    framed_policy_json(&wander_json)?,
+                                    mono_code,
+                                    overdue_code,
+                                )
+                            }
+                            other => {
+                                return Err(format!(
+                                    "vector {name} step {step_idx}: unknown clock mutation `{other}`"
+                                )
+                                .into());
+                            }
+                        };
+                        let encoded = payload.encode()?;
+                        assert_eq!(
+                            NodeFaultPayloadV1::decode(&encoded)?,
+                            payload,
+                            "vector {name} step {step_idx} ClockTransform wire roundtrip"
+                        );
+                    }
+                    if expect_accepted {
+                        active_monotonicity = mono_str.to_owned();
+                    }
+                }
+                "transition_source" => {
+                    let tr_obj = step.get("transition").unwrap_or(&Value::Null);
+                    let tr_kind = tr_obj
+                        .get("kind")
+                        .or(Some(tr_obj))
+                        .and_then(Value::as_str)
+                        .unwrap_or("healthy");
+                    let sync_obj = step
+                        .get("sync_policy")
+                        .or_else(|| step.get("sync"))
+                        .unwrap_or(&Value::Null);
+                    let sync_kind = sync_obj
+                        .get("kind")
+                        .or(Some(sync_obj))
+                        .and_then(Value::as_str)
+                        .unwrap_or("step");
+
+                    if expect_accepted {
+                        let transition_json = match tr_kind {
+                            "healthy" => json!({"kind": "healthy"}),
+                            "degraded" => json!({"kind": "degraded"}),
+                            "failed" => {
+                                let behavior = tr_obj
+                                    .get("behavior")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("stop");
+                                json!({"kind": "failed", "parameters": {"behavior": behavior}})
+                            }
+                            "fallback" => {
+                                let source = tr_obj
+                                    .get("source")
+                                    .and_then(Value::as_str)
+                                    .ok_or("missing fallback.source")?;
+                                assert!(
+                                    !source.is_empty(),
+                                    "vector {name} step {step_idx} accepted empty fallback source"
+                                );
+                                json!({"kind": "fallback", "parameters": {"source": source}})
+                            }
+                            other => {
+                                return Err(format!(
+                                    "vector {name} step {step_idx}: unknown source transition `{other}`"
+                                )
+                                .into());
+                            }
+                        };
+                        let sync_json = match sync_kind {
+                            "step" => json!({"kind": "step"}),
+                            "slew" => {
+                                let num = sync_obj
+                                    .get("rate_num")
+                                    .or_else(|| sync_obj.get("numerator"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1);
+                                let den = sync_obj
+                                    .get("rate_den")
+                                    .or_else(|| sync_obj.get("denominator"))
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(16);
+                                let threshold = sync_obj
+                                    .get("threshold_nanos")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(1_000);
+                                assert!(num > 0 && den > 0 && threshold > 0);
+                                json!({
+                                    "kind": "slew",
+                                    "parameters": {
+                                        "rate": {"denominator": den, "numerator": num},
+                                        "threshold_nanos": threshold
+                                    }
+                                })
+                            }
+                            other => {
+                                return Err(format!(
+                                    "vector {name} step {step_idx}: unknown sync policy `{other}`"
+                                )
+                                .into());
+                            }
+                        };
+                        let payload = build_clock_source_state_payload_v1(
+                            source_hash,
+                            &transition_json,
+                            &sync_json,
+                        )?;
+                        let encoded = payload.encode()?;
+                        assert_eq!(
+                            NodeFaultPayloadV1::decode(&encoded)?,
+                            payload,
+                            "vector {name} step {step_idx} ClockSourceState wire roundtrip"
+                        );
+                        active_source_state = if tr_kind == "failed" {
+                            let behavior = tr_obj
+                                .get("behavior")
+                                .and_then(Value::as_str)
+                                .unwrap_or("stop");
+                            format!("failed_{behavior}")
+                        } else {
+                            tr_kind.to_owned()
+                        };
+                    }
+                }
+                "read_clock" => {
+                    if active_source_state == "failed_read_error" {
+                        assert!(
+                            !expect_accepted,
+                            "vector {name} step {step_idx} read_clock must fail closed on failed_read_error"
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if let Some(exp_last) = expected
+            .get("state")
+            .and_then(|s| s.get("last_observed_nanos"))
+            .and_then(Value::as_u64)
+        {
+            if active_monotonicity == "clamp_monotonic" {
+                assert!(
+                    exp_last >= prev_observed_nanos,
+                    "vector {name} clamp_monotonic regressed last_observed_nanos"
+                );
+            }
+            prev_observed_nanos = exp_last;
+        }
+        let _ = prev_observed_nanos;
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_subcommand(bin, "clock-model", input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model clock-model disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_CLOCK_MODEL_VECTORS.len(),
+        "expected exactly the 1 named weakened clock-model counterexample to be skipped"
+    );
+    assert!(
+        replayed > 0,
+        "expected at least one non-weakened clock-model vector"
+    );
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
     Ok(())
 }

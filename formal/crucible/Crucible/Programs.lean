@@ -78,12 +78,12 @@ structure Program where
 /-- Every model command an implementation must reproduce, named after its file
 under `vectors/`. -/
 def modelCommands : List String :=
-  ["authority", "campaign", "cnp", "codecs-exec", "control", "control-lifecycle",
+  ["authority", "campaign", "clock-model", "cnp", "codecs-exec", "control", "control-lifecycle",
    "crypto-blake3", "crypto-sha256", "debug-gateway", "device-exec", "devices",
    "diff-campaign", "fault-adapters-abi", "fault-arena", "fault-engine",
    "fault-signal", "guidance", "node-contract", "node-fault-codec", "order-key",
    "ram-merkle-exec", "ram-paging", "ram-tracker", "rng-domain", "rng-exec",
-   "rr-boundary", "scheduler", "shmem", "signal-eval", "spsc-ring",
+   "rr-boundary", "rr-machine", "scheduler", "shmem", "signal-eval", "spsc-ring",
    "state-root-diff-run", "store", "temporal-graph", "time-grid", "topology",
    "trace-profile", "triggers", "vm-lifecycle", "workload", "world-reducer"]
 
@@ -106,11 +106,11 @@ def qemuCrucible : Program where
   modules :=
     ["Crucible.Core.Time", "Crucible.Core.Trace", "Crucible.Crypto.Sha256",
      "Crucible.DebugGateway", "Crucible.Protocol.NodeFaultCodec",
-     "Crucible.Vm.Checkpoint", "Crucible.Vm.FaultEngine", "Crucible.Vm.HotFork",
-     "Crucible.Vm.RrBoundary"]
+     "Crucible.Vm.Checkpoint", "Crucible.Vm.ClockModel", "Crucible.Vm.FaultEngine",
+     "Crucible.Vm.HotFork", "Crucible.Vm.RrBoundary", "Crucible.Vm.RrMachine"]
   vectors :=
-    ["crypto-sha256", "debug-gateway", "fault-engine", "node-fault-codec",
-     "rr-boundary", "time-grid", "trace-profile", "vm-lifecycle"]
+    ["clock-model", "crypto-sha256", "debug-gateway", "fault-engine", "node-fault-codec",
+     "rr-boundary", "rr-machine", "time-grid", "trace-profile", "vm-lifecycle"]
   denied :=
     [.readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -125,11 +125,12 @@ def crucibleQemuPlugin : Program where
      "Crucible.Crypto.Sha256", "Crucible.Protocol.Control",
      "Crucible.Protocol.FaultArena", "Crucible.Protocol.FaultCommandAbi",
      "Crucible.Protocol.NodeFaultCodec", "Crucible.Protocol.Shmem",
-     "Crucible.Protocol.SpscRing", "Crucible.Vm.Guest", "Crucible.Vm.IdlePlan",
-     "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary"]
+     "Crucible.Protocol.SpscRing", "Crucible.Vm.ClockModel", "Crucible.Vm.Guest",
+     "Crucible.Vm.IdlePlan", "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary",
+     "Crucible.Vm.RrMachine"]
   vectors :=
-    ["control-lifecycle", "crypto-sha256", "fault-adapters-abi", "fault-arena",
-     "node-fault-codec", "order-key", "rr-boundary", "shmem", "spsc-ring",
+    ["clock-model", "control-lifecycle", "crypto-sha256", "fault-adapters-abi", "fault-arena",
+     "node-fault-codec", "order-key", "rr-boundary", "rr-machine", "shmem", "spsc-ring",
      "time-grid", "trace-profile", "vm-lifecycle"]
   denied :=
     [.readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
@@ -161,14 +162,16 @@ def crucibleQemuHost : Program where
      "Crucible.Protocol.Control", "Crucible.Protocol.FaultArena",
      "Crucible.Protocol.FaultCommandAbi", "Crucible.Protocol.NodeFaultCodec",
      "Crucible.Protocol.Shmem", "Crucible.Protocol.SpscRing", "Crucible.Ram",
-     "Crucible.Ram.MerkleExec", "Crucible.Vm.Checkpoint", "Crucible.Vm.FaultEngine",
-     "Crucible.Vm.HotFork", "Crucible.Vm.IdlePlan", "Crucible.Vm.RamPaging",
-     "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary"]
+     "Crucible.Ram.MerkleExec", "Crucible.Vm.Checkpoint", "Crucible.Vm.ClockModel",
+     "Crucible.Vm.FaultEngine", "Crucible.Vm.HotFork", "Crucible.Vm.IdlePlan",
+     "Crucible.Vm.RamPaging", "Crucible.Vm.Registration", "Crucible.Vm.RrBoundary",
+     "Crucible.Vm.RrMachine"]
   vectors :=
-    ["control-lifecycle", "crypto-sha256", "device-exec", "devices",
+    ["clock-model", "control-lifecycle", "crypto-sha256", "device-exec", "devices",
      "fault-adapters-abi", "fault-arena", "fault-engine", "node-contract",
      "node-fault-codec", "order-key", "ram-merkle-exec", "ram-paging", "ram-tracker",
-     "rr-boundary", "shmem", "spsc-ring", "time-grid", "trace-profile", "vm-lifecycle"]
+     "rr-boundary", "rr-machine", "shmem", "spsc-ring", "time-grid", "trace-profile",
+     "vm-lifecycle"]
   denied :=
     [.linkGplQemu, .readHostClockInCore, .mutateCanonicalState, .holdRunAuthority,
      .writeCommittedObject, .exceedPublishedCeiling]
@@ -206,12 +209,13 @@ def crucibleEngine : Program where
      "Crucible.Engine.Trigger.OfflineBisim", "Crucible.Engine.Trigger.Quantifiers",
      "Crucible.NodeContract", "Crucible.Protocol.FaultCommandAbi",
      "Crucible.Protocol.NodeFaultCodec", "Crucible.Ram.MerkleExec",
+     "Crucible.Vm.ClockModel", "Crucible.Vm.RrMachine",
      "Crucible.Workload.Env", "Crucible.Workload.Guidance"]
   vectors :=
-    ["campaign", "codecs-exec", "crypto-blake3", "crypto-sha256", "device-exec", "devices",
-     "diff-campaign", "fault-adapters-abi", "fault-signal", "guidance", "node-contract",
+    ["campaign", "clock-model", "codecs-exec", "crypto-blake3", "crypto-sha256", "device-exec",
+     "devices", "diff-campaign", "fault-adapters-abi", "fault-signal", "guidance", "node-contract",
      "node-fault-codec", "order-key", "ram-merkle-exec", "rng-domain", "rng-exec",
-     "scheduler", "signal-eval", "state-root-diff-run",
+     "rr-machine", "scheduler", "signal-eval", "state-root-diff-run",
      "temporal-graph", "time-grid", "topology", "trace-profile", "triggers",
      "workload", "world-reducer"]
   denied :=

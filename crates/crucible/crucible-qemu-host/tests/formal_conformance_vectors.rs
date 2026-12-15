@@ -1864,3 +1864,186 @@ fn live_fault_engine_ndjson_validates_against_crucible_model() -> TestResult {
 
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Stage 3: Live `crucible-model check-trace rr-clock` conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_rr_clock_ndjson_validates_against_crucible_model() -> TestResult {
+    let sink = VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask() | TraceChannel::FAULT_SIGNAL);
+
+    let valid_events = vec![
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("retire"),
+            current_vcpu: 0,
+            cursor_position: 0,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: None,
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("rr_switch"),
+            current_vcpu: 1,
+            cursor_position: 1,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: None,
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("publish_preemption"),
+            current_vcpu: 1,
+            cursor_position: 1,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: Some(1),
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("consume_preemption"),
+            current_vcpu: 1,
+            cursor_position: 1,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: Some(1),
+        },
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("advance_base"),
+            base_ticks: 5_000,
+            observed_nanos: 5,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("read_clock"),
+            base_ticks: 10_000,
+            observed_nanos: 10,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+    ];
+
+    for event in &valid_events {
+        sink.record(event.clone());
+    }
+
+    let ndjson = sink.to_ndjson()?;
+    assert_eq!(ndjson.lines().count(), valid_events.len());
+    for (line, expected_event) in ndjson.lines().zip(&valid_events) {
+        let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(&decoded, expected_event);
+        assert!(matches!(
+            decoded.channel(),
+            TraceChannel::SHMEM_RR | TraceChannel::FAULT_SIGNAL
+        ));
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        // Standalone Cargo-only environments without `crucible-model` built skip
+        // subprocess invocation while keeping NDJSON serialization checks active.
+        return Ok(());
+    };
+
+    // Positive control: `crucible-model check-trace rr-clock`.
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &ndjson)?;
+    assert!(ok, "check-trace rr-clock failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    // Negative control (a): `RrMachineTransition` with zero switch quantum or
+    // raw_retired regression MUST fail closed.
+    let bad_rr = [
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("retire"),
+            current_vcpu: 0,
+            cursor_position: 0,
+            switch_quantum: 8,
+            raw_retired: 16,
+            idle_bias: 0,
+            sequence: None,
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("retire"),
+            current_vcpu: 0,
+            cursor_position: 0,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: None,
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (rr_ok, rr_verdict) = run_check_trace(&model_bin, "rr-clock", &bad_rr)?;
+    assert!(!rr_ok, "raw_retired regression must fail closed");
+    assert_eq!(rr_verdict["ok"], Value::Bool(false));
+
+    // Negative control (b): `ClockModelTransition` with backward `observed_nanos`
+    // under `clamp_monotonic` MUST fail closed.
+    let bad_clock = [
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("read_clock"),
+            base_ticks: 10_000,
+            observed_nanos: 100,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("read_clock"),
+            base_ticks: 15_000,
+            observed_nanos: 50,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (clock_ok, clock_verdict) = run_check_trace(&model_bin, "rr-clock", &bad_clock)?;
+    assert!(
+        !clock_ok,
+        "backward observed_nanos under clamp_monotonic must fail closed"
+    );
+    assert_eq!(clock_verdict["ok"], Value::Bool(false));
+
+    // Negative control (c): `ClockModelTransition` `read_clock` while
+    // `source_state = "failed_read_error"` MUST fail closed.
+    let bad_read_error = serde_json::to_string(&FormalTraceEvent::ClockModelTransition {
+        node: String::from("node-0"),
+        source: String::from("x86-tsc-vcpu-0"),
+        op: String::from("read_clock"),
+        base_ticks: 20_000,
+        observed_nanos: 20,
+        monotonicity: String::from("clamp_monotonic"),
+        source_state: String::from("failed_read_error"),
+    })? + "\n";
+    let (read_err_ok, read_err_verdict) = run_check_trace(&model_bin, "rr-clock", &bad_read_error)?;
+    assert!(
+        !read_err_ok,
+        "read_clock on failed_read_error source must fail closed"
+    );
+    assert_eq!(read_err_verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}

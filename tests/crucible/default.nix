@@ -91,6 +91,10 @@ in rec {
       inherit pkgs lib;
       attrPath = "checks.crucible.phase2.qemuCheckpointDeltaFlight";
     };
+    qemuClockFaults = import ./phase2-qemu-clock-faults.nix {
+      inherit pkgs lib;
+      attrPath = "checks.crucible.phase2.qemuClockFaults";
+    };
     qemuDeviceCompletionAdvance = import ./phase2-qemu-device-completion-advance.nix {inherit pkgs lib;};
     qemuExactPreemptionLive = import ./phase2-qemu-exact-preemption-live.nix {inherit pkgs;};
     qemuExactSnapshotRestore = import ./phase2-qemu-exact-snapshot-restore.nix {

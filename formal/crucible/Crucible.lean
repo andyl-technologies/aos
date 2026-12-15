@@ -69,6 +69,7 @@ import Crucible.Ram.MerkleExec
 import Crucible.Store
 import Crucible.Store.Exec
 import Crucible.Vm.Checkpoint
+import Crucible.Vm.ClockModel
 import Crucible.Vm.FaultEngine
 import Crucible.Vm.Guest
 import Crucible.Vm.HotFork
@@ -76,6 +77,7 @@ import Crucible.Vm.IdlePlan
 import Crucible.Vm.RamPaging
 import Crucible.Vm.Registration
 import Crucible.Vm.RrBoundary
+import Crucible.Vm.RrMachine
 import Crucible.Workload
 import Crucible.Workload.Env
 import Crucible.Workload.Guidance
@@ -326,6 +328,13 @@ privilege and license boundaries.
 * `Crucible.Vm.FaultEngine` — QEMU deterministic fault-injection engine
   lifecycle, canonical `BoundaryOrderKey` permutation confluence, non-cancelable
   `applying`, quiescent VMState snapshot/restore, and weakened counterexamples.
+* `Crucible.Vm.RrMachine` — multi-vCPU deterministic RR execution, scheduler-to-plugin
+  preemption mailbox, deterministic IPI delivery boundary arithmetic, rational CPU
+  service capacity discipline, hangs/watchdogs, node lifecycle state policies, and
+  weakened counterexamples.
+* `Crucible.Vm.ClockModel` — architectural x86 TSC / AArch64 CNTVCT projections,
+  closed 9-source clock families, 6-mutation transforms, bounded wander, monotonicity
+  policies, overdue timer resolution, source transitions, and weakened counterexample.
 * `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
   `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
 * `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer

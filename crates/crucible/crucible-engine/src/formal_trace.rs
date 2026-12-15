@@ -1007,6 +1007,44 @@ pub enum FormalTraceEvent {
         /// Number of installed persistent fault rules captured or restored by VMState.
         rule_count: usize,
     },
+
+    /// One multi-vCPU deterministic RR execution, preemption mailbox, IPI, or service-cap transition occurred.
+    RrMachineTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Canonical RR machine operation label (e.g. `"retire"`, `"switch_vcpu"`, `"publish_preemption"`, `"ack_preemption"`, `"deliver_ipi"`).
+        op: String,
+        /// Active vCPU index owning the deterministic RR execution cursor.
+        current_vcpu: u32,
+        /// Retired instructions within the current RR switch quantum (`0..switch_quantum`).
+        cursor_position: u64,
+        /// Configured deterministic RR switch quantum in retired instructions.
+        switch_quantum: u64,
+        /// Cumulative raw retired instruction count across all vCPUs on this node.
+        raw_retired: u64,
+        /// Cumulative idle-advance bias ticks added while all vCPUs were halted.
+        idle_bias: u64,
+        /// Optional monotonic preemption mailbox or IPI sequence number associated with the transition.
+        sequence: Option<u64>,
+    },
+
+    /// One guest virtual clock transform or clock source-state transition was observed.
+    ClockModelTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Stable identifier of the guest clock source (e.g. `"x86-tsc-vcpu-0"`).
+        source: String,
+        /// Canonical clock model operation label (e.g. `"read"`, `"transform"`, `"source_state"`, `"timer_rearm"`).
+        op: String,
+        /// Unmodified base virtual-clock ticks at the observation boundary.
+        base_ticks: u64,
+        /// Effective guest-observed clock reading in nanoseconds after active transforms.
+        observed_nanos: u64,
+        /// Active clock monotonicity policy label (`"allow_backward"`, `"clamp_monotonic"`, `"fault_on_backward"`).
+        monotonicity: String,
+        /// Active clock source health state label (`"healthy"`, `"degraded"`, `"failed_stop"`, `"failed_read_error"`, `"fallback"`).
+        source_state: String,
+    },
 }
 
 impl FormalTraceEvent {
@@ -1028,6 +1066,7 @@ impl FormalTraceEvent {
             | Self::CnpEnvelopeDispatched { .. } => TraceChannel::BARRIER,
             Self::ShmemSlotSnapshot { .. }
             | Self::RrBoundaryTransition { .. }
+            | Self::RrMachineTransition { .. }
             | Self::ControlLifecycleTransition { .. } => TraceChannel::SHMEM_RR,
             Self::SchedulerPick { .. }
             | Self::SchedulerCommit { .. }
@@ -1047,7 +1086,8 @@ impl FormalTraceEvent {
             | Self::FaultMirrorActionSynced { .. }
             | Self::FaultEngineCommandTransition { .. }
             | Self::FaultEngineBoundaryBatch { .. }
-            | Self::FaultEngineVmStateEvent { .. } => TraceChannel::FAULT_SIGNAL,
+            | Self::FaultEngineVmStateEvent { .. }
+            | Self::ClockModelTransition { .. } => TraceChannel::FAULT_SIGNAL,
             Self::TriggerAssertionTransition { .. }
             | Self::EventuallyObligationTransition { .. } => TraceChannel::TRIGGERS,
             Self::SearchGraphFrontierEvent { .. } => TraceChannel::SEARCH_GRAPH,
@@ -1112,6 +1152,8 @@ impl FormalTraceEvent {
             Self::FaultEngineCommandTransition { .. } => "fault_engine_command_transition",
             Self::FaultEngineBoundaryBatch { .. } => "fault_engine_boundary_batch",
             Self::FaultEngineVmStateEvent { .. } => "fault_engine_vmstate_event",
+            Self::RrMachineTransition { .. } => "rr_machine_transition",
+            Self::ClockModelTransition { .. } => "clock_model_transition",
         }
     }
 }
@@ -2589,6 +2631,93 @@ mod tests {
         let lines: Vec<&str> = ndjson.lines().collect();
         assert_eq!(lines.len(), cases.len());
         for (line, (expected, _)) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rr_machine_and_clock_model_events_roundtrip_json_and_respect_masks() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 14);
+
+        let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
+            (
+                FormalTraceEvent::RrMachineTransition {
+                    node: String::from("node-0"),
+                    op: String::from("retire"),
+                    current_vcpu: 0,
+                    cursor_position: 64,
+                    switch_quantum: 256,
+                    raw_retired: 64,
+                    idle_bias: 0,
+                    sequence: None,
+                },
+                TraceChannel::SHMEM_RR,
+                "rr_machine_transition",
+            ),
+            (
+                FormalTraceEvent::RrMachineTransition {
+                    node: String::from("node-0"),
+                    op: String::from("publish_preemption"),
+                    current_vcpu: 1,
+                    cursor_position: 0,
+                    switch_quantum: 256,
+                    raw_retired: 256,
+                    idle_bias: 128,
+                    sequence: Some(1),
+                },
+                TraceChannel::SHMEM_RR,
+                "rr_machine_transition",
+            ),
+            (
+                FormalTraceEvent::ClockModelTransition {
+                    node: String::from("node-0"),
+                    source: String::from("x86-tsc-vcpu-0"),
+                    op: String::from("read"),
+                    base_ticks: 10_000,
+                    observed_nanos: 1_000_010,
+                    monotonicity: String::from("clamp_monotonic"),
+                    source_state: String::from("healthy"),
+                },
+                TraceChannel::FAULT_SIGNAL,
+                "clock_model_transition",
+            ),
+        ];
+
+        let rr_sink = VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask());
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let lifecycle_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+
+        for (event, expected_channel, expected_kind) in &cases {
+            assert_eq!(event.channel(), *expected_channel);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            rr_sink.record(event.clone());
+            fault_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+        }
+
+        assert_eq!(rr_sink.len(), 2);
+        assert_eq!(fault_sink.len(), 1);
+        assert!(lifecycle_sink.is_empty());
+        assert_eq!(engine_verify_sink.len(), 3);
+
+        let ndjson = engine_verify_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, (expected, _, _)) in lines.iter().zip(&cases) {
             let decoded: FormalTraceEvent = serde_json::from_str(line)?;
             assert_eq!(&decoded, expected);
         }
