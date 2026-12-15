@@ -124,7 +124,6 @@ fn read_cli_regular_bytes(path: &Path, max_bytes: usize) -> Result<Vec<u8>, io::
         .map_err(fs_error_to_io)
 }
 
-#[cfg(any(test, feature = "test-double"))]
 fn read_cli_regular_string(path: &Path, max_bytes: usize) -> Result<String, io::Error> {
     aos_fs::read_regular_to_string(path, aos_fs::RegularReadOptions::follow(max_bytes))
         .map_err(fs_error_to_io)
@@ -316,6 +315,8 @@ enum Commands {
     Campaign(CampaignArgs),
     /// Inspect or maintain a configured content store.
     Store(StoreArgs),
+    /// Seal and validate scenario TOML files.
+    Scenario(ScenarioArgs),
     /// Generate shell completions.
     Completions(CompletionsArgs),
 }
@@ -368,6 +369,8 @@ mod cli_report;
 mod cli_resume;
 #[path = "cli/run_save.rs"]
 mod cli_run_save;
+#[path = "cli/scenario.rs"]
+mod cli_scenario;
 #[path = "cli/campaign/gc.rs"]
 mod cli_store;
 #[path = "cli/campaign/maintenance.rs"]
@@ -393,6 +396,7 @@ use cli_replay::*;
 use cli_report::*;
 use cli_resume::*;
 use cli_run_save::*;
+use cli_scenario::*;
 use cli_store::*;
 use cli_triage_debug::*;
 use cli_verify_serve::*;

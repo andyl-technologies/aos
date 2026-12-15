@@ -702,3 +702,37 @@ pub(crate) struct CompletionsArgs {
     #[arg(value_enum)]
     pub(crate) shell: Shell,
 }
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct ScenarioArgs {
+    #[command(subcommand)]
+    pub(crate) command: ScenarioCommand,
+}
+
+#[derive(Subcommand, Debug, PartialEq, Eq)]
+pub(crate) enum ScenarioCommand {
+    /// Compute canonical content-hash IDs and emit sealed v9 scenario TOML.
+    Seal(ScenarioSealArgs),
+    /// Strictly verify a sealed v9 scenario TOML file and report its canonical IDs.
+    Validate(ScenarioValidateArgs),
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct ScenarioSealArgs {
+    /// Input scenario TOML file, or `-` to read from stdin.
+    #[arg(value_name = "INPUT")]
+    pub(crate) input: PathBuf,
+    /// Write sealed scenario TOML to this path instead of stdout.
+    #[arg(long, value_name = "PATH", conflicts_with = "in_place")]
+    pub(crate) out: Option<PathBuf>,
+    /// Atomically overwrite the input file in place.
+    #[arg(short = 'i', long, action = ArgAction::SetTrue, conflicts_with = "out")]
+    pub(crate) in_place: bool,
+}
+
+#[derive(Args, Debug, PartialEq, Eq)]
+pub(crate) struct ScenarioValidateArgs {
+    /// Sealed scenario TOML file, or `-` to read from stdin.
+    #[arg(value_name = "INPUT")]
+    pub(crate) input: PathBuf,
+}

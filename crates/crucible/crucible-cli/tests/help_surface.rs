@@ -36,6 +36,7 @@ fn cli_help_process_outputs_top_level_surface() -> Result<(), Box<dyn Error>> {
         "triage",
         "debug",
         "serve",
+        "scenario",
         "completions",
         "--seed <u64|hex>",
         "Root entropy. Overrides CRUCIBLE_SEED",
@@ -204,6 +205,7 @@ fn cli_help_process_outputs_every_normative_subcommand_surface() -> Result<(), B
         ("search", "--strategy <bfs|dfs|guided>"),
         ("fuzz", "<FAMILY|--family <path|hash>>"),
         ("serve", "--listen <addr>"),
+        ("scenario", "seal"),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_crucible"))
             .args([subcommand, "--help"])
@@ -405,6 +407,17 @@ fn cli_process_rejects_normative_conflicts_and_incomplete_alternatives()
         (
             "fuzz positional plus flag family",
             &["fuzz", "family.toml", "--family", "blake3:family"][..],
+        ),
+        (
+            "scenario seal out plus in-place",
+            &[
+                "scenario",
+                "seal",
+                "draft.toml",
+                "--out",
+                "sealed.toml",
+                "--in-place",
+            ][..],
         ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_crucible"))

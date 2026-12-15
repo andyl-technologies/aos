@@ -523,6 +523,7 @@ pub(crate) fn seed_resolution_mode(command: &Commands) -> SeedResolutionMode {
         | Commands::Serve(_)
         | Commands::Campaign(_)
         | Commands::Store(_)
+        | Commands::Scenario(_)
         | Commands::Completions(_) => SeedResolutionMode::NotApplicable,
     }
 }

@@ -8,9 +8,9 @@ pub(in crate::model) fn scenario_form_to_toml(
     Ok(ScenarioDefToml {
         schema: ScenarioSchemaV8,
         scenario: ScenarioHeaderToml {
-            id: format_content_hash_ref(form.id()),
+            id: Some(format_content_hash_ref(form.id())),
             seed: format_seed_ref(form.seed),
-            app_random_draw_cap: form.app_random_draw_cap,
+            app_random_draw_cap: Some(form.app_random_draw_cap),
             selectable_declarations_per_node: Some(
                 form.selectables.limits().declarations_per_node(),
             ),
@@ -37,45 +37,79 @@ pub(in crate::model) fn scenario_form_to_toml(
     })
 }
 
-pub(in crate::model) fn scenario_form_from_toml(
+pub(in crate::model) fn scenario_form_from_toml_with_policy(
     toml: ScenarioDefToml,
+    policy: TomlIdPolicy,
 ) -> Result<ScenarioDefForm, EngineError> {
-    let selectable_limits = ScenarioSelectableLimits::new(
-        toml.scenario
-            .selectable_declarations_per_node
-            .ok_or_else(|| {
-                scenario_serialization_error(
-                    "scenario v9 is missing selectable_declarations_per_node",
-                )
+    let selectable_limits = match policy {
+        TomlIdPolicy::VerifyExact => ScenarioSelectableLimits::new(
+            toml.scenario
+                .selectable_declarations_per_node
+                .ok_or_else(|| {
+                    scenario_serialization_error(
+                        "scenario v9 is missing selectable_declarations_per_node",
+                    )
+                })?,
+            toml.scenario
+                .selectable_declarations_per_world
+                .ok_or_else(|| {
+                    scenario_serialization_error(
+                        "scenario v9 is missing selectable_declarations_per_world",
+                    )
+                })?,
+            toml.scenario
+                .selectable_requests_per_selectable
+                .ok_or_else(|| {
+                    scenario_serialization_error(
+                        "scenario v9 is missing selectable_requests_per_selectable",
+                    )
+                })?,
+            toml.scenario.selectable_requests_per_node.ok_or_else(|| {
+                scenario_serialization_error("scenario v9 is missing selectable_requests_per_node")
             })?,
-        toml.scenario
-            .selectable_declarations_per_world
-            .ok_or_else(|| {
-                scenario_serialization_error(
-                    "scenario v9 is missing selectable_declarations_per_world",
-                )
-            })?,
-        toml.scenario
-            .selectable_requests_per_selectable
-            .ok_or_else(|| {
-                scenario_serialization_error(
-                    "scenario v9 is missing selectable_requests_per_selectable",
-                )
-            })?,
-        toml.scenario.selectable_requests_per_node.ok_or_else(|| {
-            scenario_serialization_error("scenario v9 is missing selectable_requests_per_node")
+        )?,
+        TomlIdPolicy::Recompute => {
+            let defaults = ScenarioSelectableLimits::default();
+            ScenarioSelectableLimits::new(
+                toml.scenario
+                    .selectable_declarations_per_node
+                    .unwrap_or_else(|| defaults.declarations_per_node()),
+                toml.scenario
+                    .selectable_declarations_per_world
+                    .unwrap_or_else(|| defaults.declarations_per_world()),
+                toml.scenario
+                    .selectable_requests_per_selectable
+                    .unwrap_or_else(|| defaults.requests_per_selectable()),
+                toml.scenario
+                    .selectable_requests_per_node
+                    .unwrap_or_else(|| defaults.requests_per_node()),
+            )?
+        }
+    };
+    let app_random_draw_cap = match policy {
+        TomlIdPolicy::VerifyExact => toml.scenario.app_random_draw_cap.ok_or_else(|| {
+            scenario_serialization_error("scenario v9 is missing app_random_draw_cap")
         })?,
-    )?;
-    let world = world_from_toml(toml.world)?;
-    let (properties_id, assertions) = properties_assertions_from_toml(toml.properties)?;
-    let plan = plan_from_toml_with_assertions(
+        TomlIdPolicy::Recompute => toml.scenario.app_random_draw_cap.unwrap_or(0),
+    };
+    let world = world_from_toml_with_policy(toml.world, policy)?;
+    let (properties_id, assertions) =
+        properties_assertions_from_toml_with_policy(toml.properties, policy)?;
+    let plan = plan_from_toml_with_assertions_and_policy(
         &world,
         assertions.iter().map(|assertion| assertion.id.clone()),
         toml.plan,
+        policy,
     )?;
     let raw_properties = Properties::from_assertions_for_world(&world, assertions)?;
     let properties = resolve_properties_dsl_for_context(&world, &plan, &raw_properties)?;
-    validate_serialized_id("properties", properties_id, properties.content_hash())?;
+    if let Some(expected_properties_id) = properties_id {
+        validate_serialized_id(
+            "properties",
+            expected_properties_id,
+            properties.content_hash(),
+        )?;
+    }
     let seed = parse_seed_ref(&toml.scenario.seed)?;
     let measurements = MeasurementDefinitions::from_decoded_definitions(
         &world,
@@ -105,18 +139,20 @@ pub(in crate::model) fn scenario_form_from_toml(
         &properties,
         &measurements,
         seed,
-        toml.scenario.app_random_draw_cap,
+        app_random_draw_cap,
     )?
     .with_selectables(selectables)?;
-    let expected = parse_content_hash_ref("scenario.id", &toml.scenario.id)?;
-    validate_serialized_id("scenario", expected, form.id())?;
+    if policy == TomlIdPolicy::VerifyExact {
+        let expected = require_toml_id("scenario.id", toml.scenario.id.as_deref())?;
+        validate_serialized_id("scenario", expected, form.id())?;
+    }
     Ok(form)
 }
 
 pub(in crate::model) fn world_to_toml(world: &World) -> Result<WorldToml, EngineError> {
     let fault_topology = world.fault_topology();
     Ok(WorldToml {
-        id: format_content_hash_ref(world.id()),
+        id: Some(format_content_hash_ref(world.id())),
         node: world
             .nodes()
             .iter()
@@ -147,6 +183,13 @@ pub(in crate::model) fn world_to_toml(world: &World) -> Result<WorldToml, Engine
 }
 
 pub(in crate::model) fn world_from_toml(toml: WorldToml) -> Result<World, EngineError> {
+    world_from_toml_with_policy(toml, TomlIdPolicy::VerifyExact)
+}
+
+pub(in crate::model) fn world_from_toml_with_policy(
+    toml: WorldToml,
+    policy: TomlIdPolicy,
+) -> Result<World, EngineError> {
     let fault_topology = WorldFaultTopology {
         fault_domains: toml.fault_domain,
         network_interfaces: toml.network_interface,
@@ -165,7 +208,6 @@ pub(in crate::model) fn world_from_toml(toml: WorldToml) -> Result<World, Engine
         storage_policy_artifacts: toml.storage_policy_artifact,
         node_capabilities: toml.node_fault_capabilities,
     };
-    let id = parse_content_hash_ref("world.id", &toml.id)?;
     let topology_nodes = toml
         .node
         .into_iter()
@@ -176,11 +218,19 @@ pub(in crate::model) fn world_from_toml(toml: WorldToml) -> Result<World, Engine
         .into_iter()
         .map(link_from_toml)
         .collect::<Result<Vec<_>, _>>()?;
-    let world = World::from_recorded_node_defs_and_links(id, topology_nodes, links)?
-        .with_fault_topology(fault_topology)
-        .map_err(|error| scenario_serialization_error(error.to_string()))?;
-    validate_serialized_id("world", id, serialized_world_identity(&world))?;
-    Ok(world)
+    match policy {
+        TomlIdPolicy::VerifyExact => {
+            let id = require_toml_id("world.id", toml.id.as_deref())?;
+            let world = World::from_recorded_node_defs_and_links(id, topology_nodes, links)?
+                .with_fault_topology(fault_topology)
+                .map_err(|error| scenario_serialization_error(error.to_string()))?;
+            validate_serialized_id("world", id, serialized_world_identity(&world))?;
+            Ok(world)
+        }
+        TomlIdPolicy::Recompute => World::from_node_defs_and_links(topology_nodes, links)?
+            .with_fault_topology(fault_topology)
+            .map_err(|error| scenario_serialization_error(error.to_string())),
+    }
 }
 
 pub(in crate::model) fn world_node_def_to_toml(

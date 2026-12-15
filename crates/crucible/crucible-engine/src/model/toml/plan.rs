@@ -6,7 +6,7 @@ pub(in crate::model) fn plan_to_toml(plan: &Plan) -> Result<PlanToml, EngineErro
     let fault_signals = FaultSignalAuthoringRows::from_plan(plan.fault_signals())
         .map_err(|error| scenario_serialization_error(error.to_string()))?;
     Ok(PlanToml {
-        id: format_content_hash_ref(plan.content_hash()),
+        id: Some(format_content_hash_ref(plan.content_hash())),
         fault_model: FaultModelToml::SignalBindingsV2,
         fault_signal_semantic_version: fault_signals.semantic_version,
         signal: fault_signals.signals,
@@ -30,7 +30,19 @@ pub(in crate::model) fn plan_from_toml_with_assertions(
     assertions: impl IntoIterator<Item = AssertionId>,
     toml: PlanToml,
 ) -> Result<Plan, EngineError> {
-    let id = parse_content_hash_ref("plan.id", &toml.id)?;
+    plan_from_toml_with_assertions_and_policy(world, assertions, toml, TomlIdPolicy::VerifyExact)
+}
+
+pub(in crate::model) fn plan_from_toml_with_assertions_and_policy(
+    world: &World,
+    assertions: impl IntoIterator<Item = AssertionId>,
+    toml: PlanToml,
+    policy: TomlIdPolicy,
+) -> Result<Plan, EngineError> {
+    let expected_id = match policy {
+        TomlIdPolicy::VerifyExact => Some(require_toml_id("plan.id", toml.id.as_deref())?),
+        TomlIdPolicy::Recompute => None,
+    };
     let fault_signals = FaultSignalAuthoringRows {
         semantic_version: toml.fault_signal_semantic_version,
         resource_limits: toml.resource_limits,
@@ -47,7 +59,9 @@ pub(in crate::model) fn plan_from_toml_with_assertions(
     let graph = EventGraph::from_unchecked_events_for_model(events);
     let plan = Plan::from_event_graph_with_assertions_for_world(world, assertions, graph)?
         .with_fault_signals(fault_signals);
-    validate_serialized_id("plan", id, plan.content_hash())?;
+    if let Some(id) = expected_id {
+        validate_serialized_id("plan", id, plan.content_hash())?;
+    }
     Ok(plan)
 }
 

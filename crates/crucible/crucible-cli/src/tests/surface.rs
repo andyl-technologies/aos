@@ -1023,6 +1023,7 @@ pub(super) fn cli_skeleton_exposes_closed_subcommand_set() {
             "resume",
             "run",
             "save",
+            "scenario",
             "search",
             "selftest",
             "serve",
