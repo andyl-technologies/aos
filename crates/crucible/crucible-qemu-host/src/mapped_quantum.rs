@@ -459,7 +459,16 @@ impl QemuMappedQuantumShmemHotPath {
             let consumed = bridge
                 .consume_plugin_observation(observation)
                 .map_err(|error| QemuNodeChannelError::new("drain coverage", error.to_string()))?;
-            events.push(consumed.into_event());
+            let mut event = consumed.into_event();
+            // The plugin stamps `CoverageEntry::current_icount` with exact
+            // TB-entry retired instructions, whereas scheduler observation
+            // projection expects the node's logical picosecond coordinate.
+            // Retain the retired instruction count on the payload and rebind
+            // the observation time to this completed quantum boundary.
+            event.set_observation_time(crucible_engine::VirtualTime {
+                ticks: boundary_icount,
+            });
+            events.push(event);
             *was_seen = true;
             self.last_coverage_icount = Some(entry.current_icount());
             self.next_coverage_sequence =

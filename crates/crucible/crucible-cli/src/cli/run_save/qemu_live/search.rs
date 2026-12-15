@@ -753,7 +753,8 @@ fn campaign_search_finding(
         None => {
             let failure_material = match timeout {
                 Some(timeout) => timeout_failure_material(
-                    timeout.execution_quanta_limit(),
+                    timeout.budget_kind(),
+                    timeout.budget_limit(),
                     timeout.observed_execution_quanta(),
                     timeout.frontier(),
                 ),
@@ -781,8 +782,8 @@ fn campaign_search_finding(
     );
     let evidence = if let Some(timeout) = timeout {
         let timeout = crucible_engine::FailureTimeoutRecord::new(
-            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
-            Some(timeout.execution_quanta_limit()),
+            timeout.budget_kind(),
+            Some(timeout.budget_limit()),
             timeout.observed_execution_quanta(),
             timeout.frontier(),
             None,
@@ -980,13 +981,18 @@ fn accepted_timeout_evidence(
 }
 
 fn timeout_failure_material(
-    execution_quanta_limit: u64,
+    budget_kind: crucible_engine::FailureTimeoutBudgetKind,
+    budget_limit: u64,
     observed_execution_quanta: u64,
     frontier: crucible_engine::VirtualTime,
 ) -> String {
+    let budget = match budget_kind {
+        crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta => "execution-quanta",
+        crucible_engine::FailureTimeoutBudgetKind::VirtualTime => "virtual-time",
+    };
     format!(
-        "kind=timeout\nbudget=execution-quanta\nlimit={}\nobserved_quanta={}\nfrontier_ticks={}",
-        execution_quanta_limit, observed_execution_quanta, frontier.ticks,
+        "kind=timeout\nbudget={budget}\nlimit={budget_limit}\nobserved_quanta={observed_execution_quanta}\nfrontier_ticks={}",
+        frontier.ticks,
     )
 }
 
@@ -1014,8 +1020,11 @@ fn campaign_search_error(operation: &str, error: impl std::error::Error + 'stati
 
     for _ in 0..12 {
         let Some(current) = cause else { break };
-        message.push_str(": ");
-        message.extend(current.to_string().chars().take(1024));
+        let rendered = current.to_string();
+        if !message.contains(&rendered) {
+            message.push_str(": ");
+            message.extend(rendered.chars().take(1024));
+        }
         cause = current.source();
     }
     if cause.is_some() {
@@ -1031,19 +1040,50 @@ mod tests {
 
     #[test]
     fn timeout_fingerprint_material_retains_budget_and_terminal_coordinate() {
-        let material = timeout_failure_material(16, 17, crucible_engine::VirtualTime { ticks: 42 });
+        let material = timeout_failure_material(
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
+            16,
+            17,
+            crucible_engine::VirtualTime { ticks: 42 },
+        );
         assert_eq!(
             material,
             "kind=timeout\nbudget=execution-quanta\nlimit=16\nobserved_quanta=17\nfrontier_ticks=42"
         );
 
-        let changed_budget =
-            timeout_failure_material(18, 17, crucible_engine::VirtualTime { ticks: 42 });
-        let changed_quanta =
-            timeout_failure_material(16, 18, crucible_engine::VirtualTime { ticks: 42 });
-        let changed_frontier =
-            timeout_failure_material(16, 17, crucible_engine::VirtualTime { ticks: 43 });
+        let virtual_time_material = timeout_failure_material(
+            crucible_engine::FailureTimeoutBudgetKind::VirtualTime,
+            2_000_000_000_000,
+            17,
+            crucible_engine::VirtualTime {
+                ticks: 2_000_000_000_000,
+            },
+        );
+        assert_eq!(
+            virtual_time_material,
+            "kind=timeout\nbudget=virtual-time\nlimit=2000000000000\nobserved_quanta=17\nfrontier_ticks=2000000000000"
+        );
 
+        let changed_budget = timeout_failure_material(
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
+            18,
+            17,
+            crucible_engine::VirtualTime { ticks: 42 },
+        );
+        let changed_quanta = timeout_failure_material(
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
+            16,
+            18,
+            crucible_engine::VirtualTime { ticks: 42 },
+        );
+        let changed_frontier = timeout_failure_material(
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta,
+            16,
+            17,
+            crucible_engine::VirtualTime { ticks: 43 },
+        );
+
+        assert_ne!(material, virtual_time_material);
         assert_ne!(material, changed_budget);
         assert_ne!(material, changed_quanta);
         assert_ne!(material, changed_frontier);

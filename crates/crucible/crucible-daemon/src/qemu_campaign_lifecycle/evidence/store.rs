@@ -49,6 +49,15 @@ impl QemuAttemptExecutionEvidenceSnapshot {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn with_terminal_fingerprints_for_test(
+        mut self,
+        fingerprints: Vec<FingerprintSample>,
+    ) -> Self {
+        self.terminal_fingerprints = Some(fingerprints);
+        self
+    }
+
     /// Returns the absolute scheduler-quantum coordinate at the latest retained boundary.
     #[must_use]
     pub const fn quanta(&self) -> u64 {

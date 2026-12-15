@@ -390,7 +390,8 @@ impl GuardedDefaultCampaignObservation {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GuardedCampaignTimeoutEvidence {
     pub(super) observation: ObservationId,
-    pub(super) execution_quanta_limit: u64,
+    pub(super) budget_kind: crucible_engine::FailureTimeoutBudgetKind,
+    pub(super) budget_limit: u64,
     pub(super) observed_execution_quanta: u64,
     pub(super) frontier: crucible_engine::VirtualTime,
 }
@@ -402,10 +403,34 @@ impl GuardedCampaignTimeoutEvidence {
         self.observation
     }
 
-    /// Returns the absolute scheduler-quantum timeout from the accepted attempt.
+    /// Returns the deterministic budget domain that stopped the attempt.
     #[must_use]
-    pub const fn execution_quanta_limit(self) -> u64 {
-        self.execution_quanta_limit
+    pub const fn budget_kind(self) -> crucible_engine::FailureTimeoutBudgetKind {
+        self.budget_kind
+    }
+
+    /// Returns the configured limit in the timeout's budget domain.
+    #[must_use]
+    pub const fn budget_limit(self) -> u64 {
+        self.budget_limit
+    }
+
+    /// Returns the absolute scheduler-quantum timeout when this is an execution-quanta timeout.
+    #[must_use]
+    pub const fn execution_quanta_limit(self) -> Option<u64> {
+        match self.budget_kind {
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta => Some(self.budget_limit),
+            crucible_engine::FailureTimeoutBudgetKind::VirtualTime => None,
+        }
+    }
+
+    /// Returns the configured virtual-time ceiling in ticks when this is a virtual-time timeout.
+    #[must_use]
+    pub const fn virtual_time_limit(self) -> Option<u64> {
+        match self.budget_kind {
+            crucible_engine::FailureTimeoutBudgetKind::VirtualTime => Some(self.budget_limit),
+            crucible_engine::FailureTimeoutBudgetKind::ExecutionQuanta => None,
+        }
     }
 
     /// Returns the scheduler quanta observed when the attempt stopped.

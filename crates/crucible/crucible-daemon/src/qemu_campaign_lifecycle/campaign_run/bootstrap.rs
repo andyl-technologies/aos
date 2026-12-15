@@ -420,6 +420,7 @@ where
         finding_export,
         request.capture_reached_stop.as_deref(),
         request.resume_source.as_ref(),
+        request.lifecycle.run_ceiling_ticks(),
     )
 }
 
