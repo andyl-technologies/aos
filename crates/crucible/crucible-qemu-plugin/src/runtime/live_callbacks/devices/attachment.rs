@@ -56,6 +56,7 @@ impl LiveDeviceCallbackState {
             block,
             block_rings,
             block_tokens: BTreeMap::new(),
+            block_completed: BTreeMap::new(),
             block_reissue_preserve: BTreeSet::new(),
             pending_block_event: None,
             ninep,

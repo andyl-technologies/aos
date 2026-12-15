@@ -23,12 +23,14 @@ use crate::{
 };
 
 mod completion;
+mod demux;
 mod errors;
 mod history;
 mod inbound_head;
 mod wire;
 
 pub use completion::*;
+pub(crate) use demux::{BlockInboundHeadPeek, BufferedBlockDequeue};
 pub use errors::*;
 pub use inbound_head::BlockInboundHead;
 pub use wire::*;

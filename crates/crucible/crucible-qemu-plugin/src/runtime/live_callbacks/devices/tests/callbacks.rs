@@ -667,3 +667,487 @@ fn live_device_ninep_continuation_restores_exact_request_id_and_rejects_in_fligh
         Err(LiveDeviceCallbackError::NinePContinuationBusy { ninep_tokens: 1 })
     );
 }
+
+#[test]
+fn live_block_poll_demultiplexes_out_of_order_responses_for_concurrent_requests() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let block = storage.block_pair();
+    let ninep = storage.ninep_pair();
+    let accelerator = storage.accelerator_rings();
+    let mut devices = LiveDeviceCallbackState::new(0, block, ninep, 1, accelerator)
+        .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    // Advance request IDs through 0..5 so the concurrent pair reproduces IDs 5 and 6.
+    for request_id in 0..5 {
+        let icount = u64::from(request_id) + 1;
+        devices
+            .submit_block(&slot, icount, 0, request_id, 0, 0, None, 4)
+            .unwrap_or_else(|error| panic!("setup request {request_id} should submit: {error}"));
+        let _ = storage
+            .block_out_header
+            .dequeue(&storage.block_out_entries)
+            .unwrap_or_else(|error| panic!("setup outbound should dequeue: {error}"));
+        let encoded = BlockResponse::new(BlockResponseStatus::Ok, request_id, b"init".to_vec())
+            .encode()
+            .unwrap_or_else(|error| panic!("setup response should encode: {error}"));
+        enqueue_response(
+            &storage.block_in_header,
+            &mut storage.block_in_entries,
+            icount,
+            SLOT_BLK_IO as u32,
+            request_id,
+            &encoded,
+        );
+        let mut output = [0_u8; 4];
+        assert_eq!(
+            devices
+                .poll_block(&slot, icount, 0, request_id, &mut output)
+                .unwrap_or_else(|error| panic!("setup request should complete: {error}")),
+            4
+        );
+    }
+
+    // Submit concurrent requests 5 and 6, then deliver response 6 first.
+    devices
+        .submit_block(&slot, 10, 0, 5, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 5 should submit: {error}"));
+    devices
+        .submit_block(&slot, 10, 0, 6, 0, 4096, None, 4)
+        .unwrap_or_else(|error| panic!("request 6 should submit: {error}"));
+    assert_eq!(devices.freeze.pending_requests(), 2);
+    assert_eq!(slot.snapshot().device_io_active, 1);
+
+    let response_6 = BlockResponse::new(BlockResponseStatus::Ok, 6, b"six!".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 6 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        12,
+        SLOT_BLK_IO as u32,
+        6,
+        &response_6,
+    );
+
+    // Coroutine 5 polls first: response 6 is buffered and coroutine 5 stays pending.
+    let mut output_5 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 12, 0, 5, &mut output_5)
+            .unwrap_or_else(|error| panic!(
+                "out-of-order head must buffer instead of failing: {error}"
+            )),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert!(
+        devices
+            .block_tokens
+            .contains_key(&BlockRequestIdentity::new(0, 5))
+    );
+    assert!(
+        devices
+            .block_completed
+            .contains_key(&BlockRequestIdentity::new(0, 6))
+    );
+    assert_eq!(devices.freeze.pending_requests(), 2);
+    assert_eq!(slot.snapshot().device_io_active, 1);
+
+    // Checkpoint save must still reject while a buffered response awaits its coroutine.
+    assert_eq!(
+        devices.save_block_transport(&mut []),
+        Err(LiveDeviceCallbackError::TransportContinuationBusy {
+            block_tokens: 2,
+            retry_authorizations: 0,
+            prepared_event: false,
+        })
+    );
+
+    // Small output buffer on buffered response 6 must stay pending without losing it.
+    let mut too_small = [0xaa_u8; 2];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 12, 0, 6, &mut too_small)
+            .unwrap_or_else(|error| panic!("small buffered output must stay pending: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(too_small, [0xaa_u8; 2]);
+    assert!(
+        devices
+            .block_completed
+            .contains_key(&BlockRequestIdentity::new(0, 6))
+    );
+
+    // Coroutine 6 polls with full buffer and receives response 6 immediately.
+    let mut output_6 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 12, 0, 6, &mut output_6)
+            .unwrap_or_else(|error| panic!("buffered response 6 should complete: {error}")),
+        4
+    );
+    assert_eq!(&output_6, b"six!");
+    assert!(devices.block_completed.is_empty());
+    assert_eq!(devices.freeze.pending_requests(), 1);
+    assert_eq!(slot.snapshot().device_io_active, 1);
+
+    // Once response 5 arrives, coroutine 5 receives its exact payload and releases freeze.
+    let response_5 = BlockResponse::new(BlockResponseStatus::Ok, 5, b"five".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 5 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        15,
+        SLOT_BLK_IO as u32,
+        5,
+        &response_5,
+    );
+    assert_eq!(
+        devices
+            .poll_block(&slot, 15, 0, 5, &mut output_5)
+            .unwrap_or_else(|error| panic!("response 5 should complete cleanly: {error}")),
+        4
+    );
+    assert_eq!(&output_5, b"five");
+    assert!(devices.block_tokens.is_empty());
+    assert!(devices.block_completed.is_empty());
+    assert_eq!(devices.freeze.pending_requests(), 0);
+    assert_eq!(slot.snapshot().device_io_active, 0);
+}
+
+#[test]
+fn live_block_poll_drains_other_ready_responses_to_deliver_target_in_same_poll() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let mut devices = LiveDeviceCallbackState::new(
+        0,
+        storage.block_pair(),
+        storage.ninep_pair(),
+        1,
+        storage.accelerator_rings(),
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    for request_id in 0..3 {
+        devices
+            .submit_block(
+                &slot,
+                5,
+                0,
+                request_id,
+                0,
+                u64::from(request_id) * 512,
+                None,
+                4,
+            )
+            .unwrap_or_else(|error| panic!("request {request_id} should submit: {error}"));
+    }
+
+    let resp_2 = BlockResponse::new(BlockResponseStatus::Ok, 2, b"two!".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 2 should encode: {error}"));
+    let resp_1 = BlockResponse::new(BlockResponseStatus::RetryPreserveId, 1, Vec::new())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 1 should encode: {error}"));
+    let resp_0 = BlockResponse::new(BlockResponseStatus::Ok, 0, b"zero".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 0 should encode: {error}"));
+    for (seq, encoded) in [(2, &resp_2), (1, &resp_1), (0, &resp_0)] {
+        enqueue_response(
+            &storage.block_in_header,
+            &mut storage.block_in_entries,
+            10,
+            SLOT_BLK_IO as u32,
+            seq,
+            encoded,
+        );
+    }
+
+    // Polling request 0 drains due responses 2 and 1 and delivers request 0 directly.
+    let mut output_0 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut output_0)
+            .unwrap_or_else(|error| panic!(
+                "request 0 should complete after draining 2 and 1: {error}"
+            )),
+        4
+    );
+    assert_eq!(&output_0, b"zero");
+    assert_eq!(storage.block_in_header.read_index(), 3);
+    assert_eq!(devices.freeze.pending_requests(), 2);
+    assert_eq!(slot.snapshot().device_io_active, 1);
+    assert!(
+        !devices
+            .block_reissue_preserve
+            .contains(&BlockRequestIdentity::new(0, 1))
+    );
+
+    // Buffered RetryPreserveId authorizes preserved retry only when coroutine 1 polls.
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 1, &mut [])
+            .unwrap_or_else(|error| panic!("buffered retry disposition should deliver: {error}")),
+        QEMU_PLUGIN_BLOCK_RETRY_PRESERVE_ID
+    );
+    assert!(
+        devices
+            .block_reissue_preserve
+            .contains(&BlockRequestIdentity::new(0, 1))
+    );
+    assert_eq!(devices.freeze.pending_requests(), 1);
+    assert_eq!(slot.snapshot().device_io_active, 1);
+
+    let mut output_2 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 2, &mut output_2)
+            .unwrap_or_else(|error| panic!("buffered response 2 should deliver: {error}")),
+        4
+    );
+    assert_eq!(&output_2, b"two!");
+    assert_eq!(devices.freeze.pending_requests(), 0);
+    assert_eq!(slot.snapshot().device_io_active, 0);
+}
+
+#[test]
+fn live_block_poll_fails_closed_on_untracked_or_wrong_epoch_response_id() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let mut devices = LiveDeviceCallbackState::new(
+        0,
+        storage.block_pair(),
+        storage.ninep_pair(),
+        1,
+        storage.accelerator_rings(),
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    devices
+        .submit_block(&slot, 5, 0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    devices
+        .submit_block(&slot, 5, 0, 1, 0, 512, None, 4)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+
+    let untracked = BlockResponse::new(BlockResponseStatus::Ok, 99, b"nope".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("untracked response should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        10,
+        SLOT_BLK_IO as u32,
+        99,
+        &untracked,
+    );
+    let mut output = [0_u8; 4];
+    assert!(matches!(
+        devices.poll_block(&slot, 10, 0, 0, &mut output),
+        Err(LiveDeviceCallbackError::Block {
+            source: BlockIoError::UnexpectedResponse {
+                expected_request_id: 0,
+                actual_request_id: 99,
+                ..
+            }
+        })
+    ));
+    assert_eq!(storage.block_in_header.read_index(), 0);
+
+    // Replace head with matching request_id=1 under the wrong epoch (1, 1).
+    let wrong_epoch = BlockResponse::with_identity(
+        BlockResponseStatus::Ok,
+        BlockRequestIdentity::new(1, 1),
+        b"epch".to_vec(),
+    )
+    .encode()
+    .unwrap_or_else(|error| panic!("wrong-epoch response should encode: {error}"));
+    storage.block_in_entries[0] = FrameEntry::new(10, SLOT_BLK_IO as u32, 1, &wrong_epoch)
+        .unwrap_or_else(|error| panic!("wrong-epoch frame should build: {error}"));
+    assert!(matches!(
+        devices.poll_block(&slot, 10, 0, 1, &mut output),
+        Err(LiveDeviceCallbackError::Block {
+            source: BlockIoError::UnexpectedResponse {
+                expected_request_id: 1,
+                actual_request_id: 1,
+                ..
+            }
+        })
+    ));
+    assert_eq!(storage.block_in_header.read_index(), 0);
+}
+
+#[test]
+fn live_block_poll_fails_closed_on_duplicate_response_for_in_flight_token() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let mut devices = LiveDeviceCallbackState::new(
+        0,
+        storage.block_pair(),
+        storage.ninep_pair(),
+        1,
+        storage.accelerator_rings(),
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    devices
+        .submit_block(&slot, 5, 0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    devices
+        .submit_block(&slot, 5, 0, 1, 0, 512, None, 4)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+
+    let first_dup = BlockResponse::new(BlockResponseStatus::Ok, 1, b"one1".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("first response 1 should encode: {error}"));
+    let second_dup = BlockResponse::new(BlockResponseStatus::Ok, 1, b"one2".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("duplicate response 1 should encode: {error}"));
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        10,
+        SLOT_BLK_IO as u32,
+        1,
+        &first_dup,
+    );
+    enqueue_response(
+        &storage.block_in_header,
+        &mut storage.block_in_entries,
+        10,
+        SLOT_BLK_IO as u32,
+        1,
+        &second_dup,
+    );
+
+    let mut output = [0_u8; 4];
+    assert_eq!(
+        devices.poll_block(&slot, 10, 0, 0, &mut output),
+        Err(LiveDeviceCallbackError::DuplicateBlockResponse {
+            epoch: 0,
+            request_id: 1,
+        })
+    );
+    assert_eq!(storage.block_in_header.read_index(), 1);
+    assert!(
+        devices
+            .block_completed
+            .contains_key(&BlockRequestIdentity::new(0, 1))
+    );
+    assert!(
+        devices
+            .block_tokens
+            .contains_key(&BlockRequestIdentity::new(0, 0))
+    );
+}
+
+#[test]
+fn live_block_poll_out_of_order_preserves_transport_event_and_history_ordering() {
+    let slot = NodeSlot::new(KIND_VM);
+    let ceiling = authorize_advance_ceiling(0, 100, None)
+        .unwrap_or_else(|error| panic!("test ceiling should authorize: {error}"));
+    slot.publish_scheduler_advance(ceiling, crucible_qemu_shmem::AdvanceStopCondition::Ceiling)
+        .unwrap_or_else(|error| panic!("test ceiling should publish: {error}"));
+    let mut storage = DeviceRingStorage::new();
+    let mut devices = LiveDeviceCallbackState::new(
+        0,
+        storage.block_pair(),
+        storage.ninep_pair(),
+        1,
+        storage.accelerator_rings(),
+    )
+    .unwrap_or_else(|error| panic!("live devices should bind fixed rings: {error}"));
+
+    devices
+        .submit_block(&slot, 5, 0, 0, 0, 0, None, 4)
+        .unwrap_or_else(|error| panic!("request 0 should submit: {error}"));
+    devices
+        .submit_block(&slot, 5, 0, 1, 0, 512, None, 4)
+        .unwrap_or_else(|error| panic!("request 1 should submit: {error}"));
+
+    let resp_1 = BlockResponse::new(BlockResponseStatus::Ok, 1, b"one!".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 1 should encode: {error}"));
+    let dup_event = BlockResponse::with_identity(
+        BlockResponseStatus::DuplicateIgnored,
+        BlockRequestIdentity::new(0, 1),
+        Vec::new(),
+    )
+    .encode()
+    .unwrap_or_else(|error| panic!("duplicate event should encode: {error}"));
+    let resp_0 = BlockResponse::new(BlockResponseStatus::Ok, 0, b"zero".to_vec())
+        .encode()
+        .unwrap_or_else(|error| panic!("response 0 should encode: {error}"));
+    for (seq, encoded) in [(1, &resp_1), (1, &dup_event), (0, &resp_0)] {
+        enqueue_response(
+            &storage.block_in_header,
+            &mut storage.block_in_entries,
+            10,
+            SLOT_BLK_IO as u32,
+            seq,
+            encoded,
+        );
+    }
+
+    // Request 0 drains response 1 and stops before the asynchronous event.
+    let mut output_0 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut output_0)
+            .unwrap_or_else(|error| panic!("poll should pause at transport event: {error}")),
+        QEMU_PLUGIN_BLOCK_POLL_PENDING
+    );
+    assert_eq!(storage.block_in_header.read_index(), 1);
+
+    // The transport event for request 1 validates because request 1 was recorded at dequeue.
+    let mut event_output = [0_u8; QEMU_PLUGIN_BLOCK_EVENT_CAPACITY];
+    assert!(
+        devices
+            .poll_block_event(&slot, 10, &mut event_output)
+            .unwrap_or_else(|error| panic!("duplicate event should prepare: {error}"))
+            > 0
+    );
+    devices
+        .commit_block_event()
+        .unwrap_or_else(|error| panic!("duplicate event should commit: {error}"));
+    assert_eq!(storage.block_in_header.read_index(), 2);
+
+    // Now request 0 and buffered request 1 both complete cleanly.
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 0, &mut output_0)
+            .unwrap_or_else(|error| panic!(
+                "request 0 should complete after event commit: {error}"
+            )),
+        4
+    );
+    assert_eq!(&output_0, b"zero");
+
+    let mut output_1 = [0_u8; 4];
+    assert_eq!(
+        devices
+            .poll_block(&slot, 10, 0, 1, &mut output_1)
+            .unwrap_or_else(|error| panic!("buffered request 1 should complete: {error}")),
+        4
+    );
+    assert_eq!(&output_1, b"one!");
+    assert_eq!(devices.freeze.pending_requests(), 0);
+    assert_eq!(slot.snapshot().device_io_active, 0);
+}
