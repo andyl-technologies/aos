@@ -9,6 +9,9 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crucible_engine::formal_trace::{
+    FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
+};
 use crucible_engine::model::{
     BindingActionKind, BindingEvaluation, BindingSearchChoice, ContentHash, EffectSpecification,
     FaultAdapterManifests, FaultCoordinate, FaultExecutionError, FaultObservation,
@@ -439,6 +442,7 @@ pub struct ProductionFaultRuntime {
     lifecycle_work_in_flight: Option<u64>,
     lifecycle_release_in_flight: Option<u64>,
     pending_search_choices: Vec<(FaultCoordinate, Vec<BindingSearchChoice>)>,
+    formal_sink: FormalSinkSlot,
 }
 
 static NEXT_LIFECYCLE_OWNER_INSTANCE: AtomicU64 = AtomicU64::new(1);

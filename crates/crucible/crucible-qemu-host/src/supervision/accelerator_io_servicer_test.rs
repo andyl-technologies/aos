@@ -298,3 +298,137 @@ fn accelerator_due_icount_is_invariant_to_host_poll_instant() {
     );
     assert_eq!(early_servicer.checkpoint(), late_servicer.checkpoint());
 }
+
+#[test]
+fn accelerator_servicer_formal_sink_emits_submit_complete_cancel_with_zero_perturbation() {
+    use crucible_engine::formal_trace::{
+        FormalEventSink, FormalTraceEvent, TraceChannel, TraceChannelMask, VecFormalEventSink,
+    };
+    use std::sync::Arc;
+
+    let (_file_plain, mut plugin_plain, mut servicer_plain) = accelerator_fixture();
+    let (_file_traced, mut plugin_traced, servicer_traced) = accelerator_fixture();
+    let trace = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let mut servicer_traced = servicer_traced
+        .with_node_id("accel-node")
+        .with_formal_sink(Arc::clone(&trace) as Arc<dyn FormalEventSink>);
+
+    let mut gpu_input = Vec::new();
+    gpu_input.extend_from_slice(&1_u32.to_le_bytes());
+    gpu_input.extend_from_slice(&10_i32.to_le_bytes());
+    gpu_input.extend_from_slice(&32_i32.to_le_bytes());
+
+    let job_1 = AcceleratorEntry::new(
+        1,
+        1,
+        [0x33; 32],
+        AcceleratorClass::Gpu,
+        1,
+        0,
+        0,
+        false,
+        5,
+        100,
+        4,
+        &gpu_input,
+    )
+    .unwrap_or_else(|error| panic!("valid job 1: {error}"));
+    let job_2 = AcceleratorEntry::new(
+        2,
+        1,
+        [0x33; 32],
+        AcceleratorClass::Gpu,
+        1,
+        0,
+        0,
+        false,
+        50,
+        110,
+        4,
+        &gpu_input,
+    )
+    .unwrap_or_else(|error| panic!("valid job 2: {error}"));
+    let cancel_2 =
+        AcceleratorEntry::cancellation(2, 1, [0x33; 32], AcceleratorClass::Gpu, 1, 0, 50, 120, 4)
+            .unwrap_or_else(|error| panic!("valid cancel 2: {error}"));
+
+    for (plugin, servicer) in [
+        (&mut plugin_plain, &mut servicer_plain),
+        (&mut plugin_traced, &mut servicer_traced),
+    ] {
+        plugin
+            .plugin_accelerator_rings_mut(0)
+            .unwrap_or_else(|error| panic!("plugin rings: {error}"))
+            .requests
+            .enqueue(job_1)
+            .unwrap_or_else(|error| panic!("enqueue job 1: {error}"));
+        servicer
+            .service(100)
+            .unwrap_or_else(|error| panic!("service submit 1: {error}"));
+        servicer
+            .service(105)
+            .unwrap_or_else(|error| panic!("service complete 1: {error}"));
+
+        plugin
+            .plugin_accelerator_rings_mut(0)
+            .unwrap_or_else(|error| panic!("plugin rings: {error}"))
+            .requests
+            .enqueue(job_2)
+            .unwrap_or_else(|error| panic!("enqueue job 2: {error}"));
+        servicer
+            .service(110)
+            .unwrap_or_else(|error| panic!("service submit 2: {error}"));
+
+        plugin
+            .plugin_accelerator_rings_mut(0)
+            .unwrap_or_else(|error| panic!("plugin rings: {error}"))
+            .requests
+            .enqueue(cancel_2)
+            .unwrap_or_else(|error| panic!("enqueue cancel 2: {error}"));
+        servicer
+            .service(115)
+            .unwrap_or_else(|error| panic!("service cancel 2: {error}"));
+    }
+
+    assert_eq!(servicer_plain.checkpoint(), servicer_traced.checkpoint());
+
+    let ops = trace
+        .snapshot()
+        .into_iter()
+        .map(|event| match event {
+            FormalTraceEvent::AcceleratorTransition {
+                node,
+                op,
+                sequence,
+                detail,
+                ..
+            } => {
+                assert_eq!(node, "accel-node");
+                assert!(serde_json::from_str::<serde_json::Value>(&detail).is_ok());
+                (op, sequence)
+            }
+            other => panic!("unexpected formal event: {other:?}"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ops,
+        vec![
+            (String::from("submit"), 1),
+            (String::from("complete"), 1),
+            (String::from("submit"), 2),
+            (String::from("cancel"), 2),
+        ]
+    );
+
+    // Clearing the sink suppresses further emissions cleanly.
+    servicer_traced.set_formal_sink(None);
+    servicer_traced
+        .service(120)
+        .unwrap_or_else(|error| panic!("service cancel delivery without sink: {error}"));
+    assert_eq!(trace.len(), 4);
+
+    // Disabled channel mask also emits zero events.
+    let unrelated = Arc::new(VecFormalEventSink::new(TraceChannelMask::EMPTY));
+    servicer_traced.set_formal_sink(Some(Arc::clone(&unrelated) as Arc<dyn FormalEventSink>));
+    assert!(unrelated.is_empty());
+}

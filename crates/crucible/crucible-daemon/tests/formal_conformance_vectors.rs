@@ -1442,4 +1442,739 @@ mod state_root_v0_conformance {
         );
         Ok(())
     }
+
+    #[test]
+    fn seal_live_guest_tape_with_tx_frames_console_and_state_root_v0_matches_lean_diff_run()
+    -> TestResult {
+        use crucible_daemon::vm_lifecycle::seal_live_guest_tape;
+        use crucible_engine::{
+            GuestTapeEdgeInit, GuestTapeHeader, GuestTapeLinkInit, GuestTapeNodeInit,
+            GuestTapePhysicalStop, GuestTapeStepRecord, GuestTapeTxFrame,
+            SIM_TICKS_PER_INSTRUCTION,
+        };
+
+        let header = GuestTapeHeader {
+            scenario_name: String::from("stage1-live-seal-tx-console-stateroot"),
+            root_seed: 42,
+            nodes: vec![
+                GuestTapeNodeInit {
+                    node_id: String::from("ground-rx"),
+                    initial_icount: 0,
+                    ticks_per_instruction: SIM_TICKS_PER_INSTRUCTION,
+                    activity: Some(String::from("runnable")),
+                    ..GuestTapeNodeInit::default()
+                },
+                GuestTapeNodeInit {
+                    node_id: String::from("sat-tx"),
+                    initial_icount: 0,
+                    ticks_per_instruction: SIM_TICKS_PER_INSTRUCTION,
+                    activity: Some(String::from("runnable")),
+                    ..GuestTapeNodeInit::default()
+                },
+            ],
+            edges: vec![
+                GuestTapeEdgeInit {
+                    from_node: String::from("sat-tx"),
+                    to_node: String::from("ground-rx"),
+                    min_latency_ticks: 1_000,
+                },
+                GuestTapeEdgeInit {
+                    from_node: String::from("ground-rx"),
+                    to_node: String::from("sat-tx"),
+                    min_latency_ticks: 1_000,
+                },
+            ],
+            links: vec![GuestTapeLinkInit {
+                link_id: String::from("ground-rx--sat-tx"),
+                src_node: String::from("sat-tx"),
+                dst_node: String::from("ground-rx"),
+                base_latency_ticks: 1_000,
+                floor_ticks: Some(1_000),
+                faults: None,
+            }],
+            ..GuestTapeHeader::default()
+        };
+
+        let recorded_steps = vec![
+            GuestTapeStepRecord {
+                quantum_index: 0,
+                node_id: String::from("sat-tx"),
+                run_seq: 1,
+                before_icount: 100,
+                published_ceiling_icount: 250,
+                reached_icount: 200,
+                physical_stop: GuestTapePhysicalStop::NetworkOutput,
+                tx_frames: vec![GuestTapeTxFrame {
+                    frame_id: 1,
+                    link_id: String::from("ground-rx--sat-tx"),
+                    payload_hex: String::from("deadbeef00112233"),
+                }],
+                console_hex: Some(String::from("626f6f740a")),
+                ..GuestTapeStepRecord::default()
+            },
+            GuestTapeStepRecord {
+                quantum_index: 1,
+                node_id: String::from("ground-rx"),
+                run_seq: 2,
+                before_icount: 50,
+                published_ceiling_icount: 300,
+                reached_icount: 220,
+                physical_stop: GuestTapePhysicalStop::Idle,
+                ..GuestTapeStepRecord::default()
+            },
+            GuestTapeStepRecord {
+                quantum_index: 2,
+                node_id: String::from("sat-tx"),
+                run_seq: 3,
+                before_icount: 200,
+                published_ceiling_icount: 400,
+                reached_icount: 350,
+                physical_stop: GuestTapePhysicalStop::Horizon,
+                tx_frames: vec![GuestTapeTxFrame {
+                    frame_id: 2,
+                    link_id: String::from("ground-rx--sat-tx"),
+                    payload_hex: String::from("cafebabe"),
+                }],
+                ..GuestTapeStepRecord::default()
+            },
+        ];
+
+        let tape = seal_live_guest_tape(header, &recorded_steps, 16)?;
+        assert_eq!(tape.steps.len(), 3);
+        assert!(tape.state_root_config.is_some());
+        assert_eq!(tape.steps[0].tx_frames.len(), 1);
+        assert_eq!(tape.steps[0].console_hex.as_deref(), Some("626f6f740a"));
+        assert_eq!(tape.steps[2].tx_frames.len(), 1);
+
+        for (idx, step) in tape.steps.iter().enumerate() {
+            let ckpt = step
+                .expected_checkpoint
+                .as_ref()
+                .ok_or("sealed step missing expected_checkpoint")?;
+            assert!(
+                ckpt.frontier_ticks.is_some(),
+                "step {idx} missing frontier_ticks"
+            );
+            assert_eq!(ckpt.offset_prefix_hex.len(), 64);
+            assert!(ckpt.offset_bytes.is_some());
+            assert!(ckpt.offset_events.is_some());
+            assert_eq!(ckpt.entry_prefix_digest_hex.len(), 64);
+            assert!(ckpt.entry_prefix_count.is_some());
+            assert_eq!(ckpt.causal_prefix_digest_hex.len(), 64);
+            assert!(ckpt.causal_prefix_count.is_some());
+            assert!(ckpt.elogseg_hex.is_some());
+            assert_eq!(
+                ckpt.segment_chain_digest_hex.as_deref().map(str::len),
+                Some(64)
+            );
+            assert_eq!(ckpt.state_root_v0_hex.as_deref().map(str::len), Some(64));
+        }
+
+        let final_ckpt = tape
+            .expected_final
+            .as_ref()
+            .ok_or("sealed tape missing expected_final")?;
+        assert_eq!(
+            final_ckpt.state_root_v0_hex,
+            tape.steps[2]
+                .expected_checkpoint
+                .as_ref()
+                .and_then(|c| c.state_root_v0_hex.clone())
+        );
+        // Step 0 emitted console_output (observational) + quantum boundary (causal);
+        // steps 1 and 2 each emitted 1 quantum boundary (causal).
+        assert_eq!(final_ckpt.offset_events, Some(4));
+        assert_eq!(final_ckpt.entry_prefix_count, Some(4));
+        assert_eq!(final_ckpt.causal_prefix_count, Some(3));
+
+        let Some(model_bin) = find_crucible_model_bin() else {
+            return Ok(());
+        };
+
+        let json = tape.to_json_string()?;
+        let mut child = Command::new(&model_bin)
+            .args(["diff-run", "--verify-every-quantum", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(json.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+            format!(
+                "diff-run invalid JSON ({err}): stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+        assert!(
+            output.status.success(),
+            "crucible-model diff-run --verify-every-quantum rejected sealed tape: {verdict}"
+        );
+        assert_eq!(verdict["ok"], json!(true));
+        assert_eq!(verdict["quanta"], json!(3));
+        assert_eq!(verdict["checkpoints_verified"], json!(4));
+        assert_eq!(
+            verdict["final"]["state_root_v0_hex"],
+            json!(final_ckpt.state_root_v0_hex)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seal_live_guest_tape_preserves_non_boundary_events_and_fails_closed_on_authored_properties()
+    -> Result<(), Box<dyn Error>> {
+        use crucible_daemon::vm_lifecycle::seal_live_guest_tape;
+        use crucible_engine::{
+            GuestTapeEventRecord, GuestTapeHeader, GuestTapeNodeInit, GuestTapePhysicalStop,
+            GuestTapeStepRecord, SIM_TICKS_PER_INSTRUCTION, SchedulerError,
+        };
+
+        let base_header = || GuestTapeHeader {
+            scenario_name: String::from("live-seal-diagnostic-and-observable-events"),
+            root_seed: 77,
+            nodes: vec![GuestTapeNodeInit {
+                node_id: String::from("node-a"),
+                initial_icount: 0,
+                ticks_per_instruction: SIM_TICKS_PER_INSTRUCTION,
+                activity: Some(String::from("runnable")),
+                ..GuestTapeNodeInit::default()
+            }],
+            ..GuestTapeHeader::default()
+        };
+
+        let diagnostic_event = GuestTapeEventRecord {
+            kind: String::from("diagnostic"),
+            class: String::from("observational"),
+            node: Some(String::from("node-a")),
+            virtual_time: 100 * SIM_TICKS_PER_INSTRUCTION,
+            body_kind: String::from("diagnostic"),
+            detail: String::from("boot_phase"),
+            source: Some(json!({ "kind": "node", "node": "node-a" })),
+            level: Some(String::from("info")),
+            attributes: vec![json!({
+                "key": "phase",
+                "type": "string",
+                "value": "init",
+            })],
+            body: Some(json!({
+                "kind": "diagnostic",
+                "name": "boot_phase",
+                "level": "info",
+                "details": [
+                    { "key": "phase", "type": "string", "value": "init" }
+                ],
+            })),
+            observable: None,
+        };
+
+        let assertion_observable_event = GuestTapeEventRecord {
+            kind: String::from("assertion_state_changed"),
+            class: String::from("observational"),
+            node: None,
+            virtual_time: 200 * SIM_TICKS_PER_INSTRUCTION,
+            body_kind: String::from("observable_assertion_state_changed"),
+            detail: String::from("liveness:satisfied"),
+            source: Some(json!({ "kind": "engine" })),
+            level: Some(String::from("info")),
+            attributes: vec![
+                json!({ "key": "id", "type": "string", "value": "liveness" }),
+                json!({ "key": "new_state", "type": "string", "value": "Satisfied" }),
+            ],
+            body: Some(json!({
+                "kind": "observable_assertion_state_changed",
+                "name": "liveness",
+                "state": "satisfied",
+            })),
+            observable: Some(json!({
+                "kind": "assertion_state_changed",
+                "name": "liveness",
+                "state": "satisfied",
+            })),
+        };
+
+        let recorded_steps = vec![
+            GuestTapeStepRecord {
+                quantum_index: 0,
+                node_id: String::from("node-a"),
+                run_seq: 1,
+                before_icount: 0,
+                published_ceiling_icount: 100,
+                reached_icount: 100,
+                physical_stop: GuestTapePhysicalStop::Horizon,
+                events: vec![diagnostic_event],
+                console_utf8: Some(String::from("ready\n")),
+                ..GuestTapeStepRecord::default()
+            },
+            GuestTapeStepRecord {
+                quantum_index: 1,
+                node_id: String::from("node-a"),
+                run_seq: 2,
+                before_icount: 100,
+                published_ceiling_icount: 200,
+                reached_icount: 200,
+                physical_stop: GuestTapePhysicalStop::Horizon,
+                events: vec![assertion_observable_event],
+                ..GuestTapeStepRecord::default()
+            },
+        ];
+
+        // 1. Non-empty `header.event_graph` and `header.assertions` fail closed.
+        let mut with_graph = base_header();
+        with_graph
+            .event_graph
+            .push(json!({ "name": "boot", "condition": { "kind": "at", "ticks": 100 } }));
+        assert!(matches!(
+            seal_live_guest_tape(with_graph, &recorded_steps, 16),
+            Err(SchedulerError::BoundaryViolation { .. })
+        ));
+
+        let mut with_assertions = base_header();
+        with_assertions
+            .assertions
+            .push(json!({ "id": "always_ok", "kind": "always" }));
+        assert!(matches!(
+            seal_live_guest_tape(with_assertions, &recorded_steps, 16),
+            Err(SchedulerError::BoundaryViolation { .. })
+        ));
+
+        // 2. Non-boundary diagnostic and observable events survive sealing and
+        //    enter the authoritative EventLog alongside the quantum boundary.
+        let tape = seal_live_guest_tape(base_header(), &recorded_steps, 16)?;
+        assert_eq!(tape.steps.len(), 2);
+        assert_eq!(tape.steps[0].events.len(), 2);
+        assert_eq!(tape.steps[0].events[0].kind, "diagnostic");
+        assert_eq!(tape.steps[0].events[0].body_kind, "diagnostic");
+        assert_eq!(tape.steps[0].events[1].kind, "evaluation_boundary");
+
+        assert_eq!(tape.steps[1].events.len(), 2);
+        assert_eq!(tape.steps[1].events[0].kind, "assertion_state_changed");
+        assert_eq!(tape.steps[1].events[0].body_kind, "observable");
+        assert_eq!(
+            tape.steps[1].events[0]
+                .body
+                .as_ref()
+                .and_then(|body| body.get("kind")),
+            Some(&json!("observable_assertion_state_changed"))
+        );
+        assert_eq!(tape.steps[1].events[1].kind, "evaluation_boundary");
+
+        // NodeState observable events also survive sealing cleanly in Rust's EventLog.
+        let node_state_step = vec![GuestTapeStepRecord {
+            quantum_index: 0,
+            node_id: String::from("node-a"),
+            run_seq: 1,
+            before_icount: 0,
+            published_ceiling_icount: 50,
+            reached_icount: 50,
+            physical_stop: GuestTapePhysicalStop::Horizon,
+            events: vec![GuestTapeEventRecord {
+                kind: String::from("node_state"),
+                class: String::from("observational"),
+                node: Some(String::from("node-a")),
+                virtual_time: 50 * SIM_TICKS_PER_INSTRUCTION,
+                body_kind: String::from("observable_node_state"),
+                detail: String::from("node-a:started"),
+                source: Some(json!({ "kind": "node", "node": "node-a" })),
+                level: Some(String::from("info")),
+                attributes: vec![
+                    json!({ "key": "node", "type": "node", "value": "node-a" }),
+                    json!({ "key": "state", "type": "string", "value": "Started" }),
+                ],
+                body: Some(json!({
+                    "kind": "observable_node_state",
+                    "node": "node-a",
+                    "state": "started",
+                })),
+                observable: Some(json!({
+                    "kind": "node_state",
+                    "node": "node-a",
+                    "state": "started",
+                })),
+            }],
+            ..GuestTapeStepRecord::default()
+        }];
+        let node_state_tape = seal_live_guest_tape(base_header(), &node_state_step, 16)?;
+        assert_eq!(node_state_tape.steps[0].events.len(), 2);
+        assert_eq!(node_state_tape.steps[0].events[0].kind, "node_state");
+
+        let final_ckpt = tape
+            .expected_final
+            .as_ref()
+            .ok_or("sealed tape missing expected_final")?;
+        // Step 0: diagnostic (observational) + console_output (observational) + quantum boundary (causal).
+        // Step 1: assertion_state_changed (causal) + quantum boundary (causal).
+        assert_eq!(final_ckpt.offset_events, Some(5));
+        assert_eq!(final_ckpt.entry_prefix_count, Some(5));
+        assert_eq!(final_ckpt.causal_prefix_count, Some(3));
+
+        // 3. Verify byte-for-byte agreement with Lean `crucible-model diff-run`
+        //    when the compiled Lean binary is available.
+        let Some(model_bin) = find_crucible_model_bin() else {
+            return Ok(());
+        };
+        let json = tape.to_json_string()?;
+        let mut child = Command::new(&model_bin)
+            .args(["diff-run", "--verify-every-quantum", "-"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(json.as_bytes())?;
+        }
+        let output = child.wait_with_output()?;
+        let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+            format!(
+                "diff-run invalid JSON ({err}): stdout={} stderr={}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            )
+        })?;
+        assert!(
+            output.status.success(),
+            "crucible-model diff-run rejected sealed tape with preserved live events: {verdict}"
+        );
+        assert_eq!(verdict["ok"], json!(true));
+        assert_eq!(verdict["quanta"], json!(2));
+        assert_eq!(verdict["checkpoints_verified"], json!(3));
+        assert_eq!(
+            verdict["final"]["state_root_v0_hex"],
+            json!(final_ckpt.state_root_v0_hex)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seal_live_closed_world_tape_verifies_submachines_and_ram_merkle_digests_against_lean()
+    -> Result<(), Box<dyn Error>> {
+        use crucible_daemon::vm_lifecycle::{
+            compute_ram_merkle_page_digests, seal_live_closed_world_tape,
+        };
+        use crucible_engine::scheduler::{
+            ExactLocalEvent, NetworkLookahead, QuantumLoop, QuantumRequest,
+            SchedulerLivenessScenario, SchedulerLookaheadEdge, SchedulerNodeActivity,
+            SchedulerScenarioNode, SingleScheduler,
+        };
+        use crucible_engine::{
+            CLOSED_WORLD_TAPE_SCHEMA, ClosedWorldSubmachinesConfig, FormalTraceEvent,
+            GuestTapeSink, NodeCounter, NodeId, SchedulerNodeId, SchedulingNodeKind, SimDuration,
+            SimInstant, VecGuestTapeSink,
+        };
+
+        fn is_valid_hex_64(value: &Value) -> bool {
+            value
+                .as_str()
+                .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        }
+
+        // 1. Run a live `SingleScheduler` multi-quantum session across two nodes
+        //    linked by conservative lookahead edges and record its base
+        //    `GuestTapeStepRecord`s via `VecGuestTapeSink`.
+        let node_0 = SchedulerNodeId {
+            node: NodeId {
+                name: String::from("node-0"),
+            },
+            kind: SchedulingNodeKind::Vm,
+        };
+        let node_1 = SchedulerNodeId {
+            node: NodeId {
+                name: String::from("node-1"),
+            },
+            kind: SchedulingNodeKind::Vm,
+        };
+        let scenario = SchedulerLivenessScenario::from_canonical_material(
+            "live-closed-world-seal-diff-run",
+            16,
+            SimInstant { ticks: 500 },
+            vec![
+                SchedulerScenarioNode {
+                    id: node_0.clone(),
+                    counter: NodeCounter { ticks: 0 },
+                    activity: SchedulerNodeActivity::Runnable,
+                    network_lookahead: NetworkLookahead::Infinite,
+                    exact_local_event: ExactLocalEvent::NoArmedTimer,
+                },
+                SchedulerScenarioNode {
+                    id: node_1.clone(),
+                    counter: NodeCounter { ticks: 0 },
+                    activity: SchedulerNodeActivity::Runnable,
+                    network_lookahead: NetworkLookahead::Infinite,
+                    exact_local_event: ExactLocalEvent::NoArmedTimer,
+                },
+            ],
+            Vec::new(),
+        )
+        .with_effective_topology_edges(vec![
+            SchedulerLookaheadEdge::new(node_0.clone(), node_1.clone(), SimDuration { ticks: 100 }),
+            SchedulerLookaheadEdge::new(node_1, node_0, SimDuration { ticks: 100 }),
+        ]);
+        let mut scheduler = SingleScheduler::new(scenario)?;
+        let header = scheduler.guest_tape_header("live-closed-world-seal-diff-run");
+        let sink = Arc::new(VecGuestTapeSink::new(header.clone()));
+        scheduler = scheduler.with_guest_tape_sink(Arc::clone(&sink) as Arc<dyn GuestTapeSink>);
+
+        while !scheduler.quiescence()?.is_quiescent()
+            && !scheduler.reached_time_limit()?
+            && scheduler.quanta() < 4
+        {
+            let _ = scheduler.drive_quantum(QuantumRequest {
+                configuration: scheduler.configuration().clone(),
+                control: Vec::new(),
+            })?;
+        }
+
+        let recorded_steps = sink.snapshot_steps();
+        assert!(
+            recorded_steps.len() >= 2,
+            "expected multi-quantum SingleScheduler run, got {}",
+            recorded_steps.len()
+        );
+        assert_eq!(recorded_steps[0].node_id, "node-0");
+
+        // 2. Capture real production `FormalTraceEvent`s for quantum 0 covering
+        //    FaultEngine lifecycle, RrMachine retirement, ClockModel reading,
+        //    MemoryFaultBus 4 KiB RAM bit-flip + Merkle sync, plus a sibling
+        //    scheduler event that must be skipped cleanly.
+        let q0_events = vec![
+            FormalTraceEvent::SchedulerPick {
+                quantum_index: 0,
+                floor_ticks: 0,
+                horizon_ticks: 5_000,
+                node_count: 1,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("reached"),
+                to_state: String::from("applying"),
+                status: None,
+                target_icount: 50,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applying"),
+                to_state: String::from("applied"),
+                status: Some(String::from("applied")),
+                target_icount: 50,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applied"),
+                to_state: String::from("acknowledged"),
+                status: Some(String::from("applied")),
+                target_icount: 50,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineBoundaryBatch {
+                node: String::from("node-0"),
+                boundary_icount: 50,
+                command_count: 1,
+                canonical_sequences: vec![1],
+                committed: true,
+            },
+            FormalTraceEvent::FaultEngineVmStateEvent {
+                node: String::from("node-0"),
+                op: String::from("save"),
+                active_applying_count: 0,
+                rule_count: 1,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("node-0"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 16,
+                switch_quantum: 16,
+                raw_retired: 16,
+                idle_bias: 0,
+                sequence: None,
+            },
+            FormalTraceEvent::ClockModelTransition {
+                node: String::from("node-0"),
+                source: String::from("x86_tsc"),
+                op: String::from("read_clock"),
+                base_ticks: 1_000,
+                observed_nanos: 1_000,
+                monotonicity: String::from("clamp_monotonic"),
+                source_state: String::from("healthy"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("commit_batch"),
+                vcpu: 0,
+                icount: 50,
+                detail: json!({
+                    "actions": [{
+                        "address": 0,
+                        "length": 4,
+                        "writable": true,
+                        "transform": { "kind": "bit_flip", "mask_hex": "deadbeef" }
+                    }]
+                })
+                .to_string(),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("sync_merkle"),
+                vcpu: 0,
+                icount: 50,
+                detail: String::from("{}"),
+            },
+        ];
+
+        // 3. Build the live post-mutation 4 KiB RAM page 0 and verify
+        //    `compute_ram_merkle_page_digests` matches `crucible_ram::PageDigest::hash`.
+        let mut live_page_0 = [0_u8; 4096];
+        live_page_0[..4].copy_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+        let direct_digest = crucible_ram::PageDigest::hash(&live_page_0)?.to_string();
+        let helper_digests = compute_ram_merkle_page_digests(&[(0, &live_page_0[..])])?;
+        assert_eq!(helper_digests.len(), 1);
+        assert_eq!(helper_digests[0].digest_hex, direct_digest);
+
+        let submachines = ClosedWorldSubmachinesConfig {
+            architecture: String::from("x86_64"),
+            vcpu_count: 2,
+            rr_switch_quantum: 16,
+            memory_pages: 2,
+            accelerator_devices: Vec::new(),
+            signal_program: None,
+            start_pc: Some(0x1000),
+        };
+        let q0_ram: &[(u64, &[u8])] = &[(0, &live_page_0[..])];
+        let mut per_step_events: Vec<&[FormalTraceEvent]> = vec![&[]; recorded_steps.len()];
+        per_step_events[0] = &q0_events[..];
+        let mut per_step_ram: Vec<&[(u64, &[u8])]> = vec![&[]; recorded_steps.len()];
+        per_step_ram[0] = q0_ram;
+
+        let tape = seal_live_closed_world_tape(
+            header,
+            &recorded_steps,
+            recorded_steps.len(),
+            submachines,
+            &per_step_events,
+            &per_step_ram,
+        )?;
+        assert_eq!(tape.schema, CLOSED_WORLD_TAPE_SCHEMA);
+        assert_eq!(tape.steps.len(), recorded_steps.len());
+        assert_eq!(
+            tape.steps[0]
+                .expected_ram_merkle_digests
+                .as_ref()
+                .map(|d| d[0].digest_hex.as_str()),
+            Some(direct_digest.as_str())
+        );
+
+        let final_ckpt = tape
+            .expected_final
+            .as_ref()
+            .ok_or("sealed closed-world tape missing expected_final")?;
+
+        let Some(model_bin) = find_crucible_model_bin() else {
+            return Ok(());
+        };
+
+        let run_closed_world_diff = |tape_json: &str| -> Result<(bool, Value), Box<dyn Error>> {
+            let mut child = Command::new(&model_bin)
+                .args([
+                    "diff-run",
+                    "--resolution",
+                    "fault-boundary",
+                    "--verify-every-quantum",
+                    "--bisect",
+                    "-",
+                ])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()?;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(tape_json.as_bytes())?;
+            }
+            let output = child.wait_with_output()?;
+            let verdict: Value = serde_json::from_slice(&output.stdout).map_err(|err| {
+                format!(
+                    "diff-run invalid JSON ({err}): stdout={} stderr={}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })?;
+            Ok((output.status.success(), verdict))
+        };
+
+        // 4. Positive control: sealed live `crucible.closed-world-tape.v1`
+        //    passes `crucible-model diff-run` with zero divergence.
+        let (ok, verdict) = run_closed_world_diff(&tape.to_json_string()?)?;
+        assert!(
+            ok,
+            "crucible-model diff-run rejected sealed closed-world tape: {verdict}"
+        );
+        assert_eq!(verdict["ok"], json!(true));
+        assert_eq!(verdict["schema"], json!(CLOSED_WORLD_TAPE_SCHEMA));
+        assert_eq!(verdict["resolution"], json!("fault_boundary"));
+        assert!(
+            is_valid_hex_64(&verdict["final"]["state_root_v0_hex"]),
+            "invalid state_root_v0_hex: {verdict}"
+        );
+        assert_eq!(
+            verdict["final"]["state_root_v0_hex"],
+            json!(final_ckpt.state_root_v0_hex)
+        );
+        assert!(
+            is_valid_hex_64(&verdict["final"]["submachine_digest_hex"]),
+            "invalid submachine_digest_hex: {verdict}"
+        );
+
+        // 5. Negative control: flip 1 nibble of `expected_ram_merkle_digests`
+        //    and assert Lean fails closed on `memory_fault_bus`.
+        let mut tampered_tape = tape;
+        let digests = tampered_tape.steps[0]
+            .expected_ram_merkle_digests
+            .as_mut()
+            .ok_or("missing expected_ram_merkle_digests on step 0")?;
+        let first_char = digests[0]
+            .digest_hex
+            .chars()
+            .next()
+            .ok_or("empty digest_hex")?;
+        let flipped = if first_char == '0' { '1' } else { '0' };
+        digests[0]
+            .digest_hex
+            .replace_range(..1, &flipped.to_string());
+
+        let (bad_ok, bad_verdict) = run_closed_world_diff(&tampered_tape.to_json_string()?)?;
+        assert!(
+            !bad_ok,
+            "tampered RAM Merkle digest must fail closed: {bad_verdict}"
+        );
+        assert_eq!(bad_verdict["ok"], json!(false));
+        assert_eq!(
+            bad_verdict["divergence"]["subsystem"],
+            json!("memory_fault_bus")
+        );
+        assert_eq!(
+            bad_verdict["divergence"]["field"],
+            json!("ram_merkle_page_0")
+        );
+        assert_eq!(bad_verdict["divergence"]["quantum_index"], json!(0));
+        assert_eq!(bad_verdict["divergence"]["bisected"], json!(true));
+
+        Ok(())
+    }
 }

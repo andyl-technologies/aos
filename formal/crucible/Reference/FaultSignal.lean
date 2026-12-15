@@ -340,7 +340,11 @@ private def stepLiveFaultEvent (s : LiveFaultState) (ev : Json) :
       | (none, committed) =>
         let nextSinks := setAssoc sinkId committed s.sinks
         return (true, none, { s with sinks := nextSinks, defaultSink := committed })
-  | other => .error s!"unknown live fault-signal event kind '{other}'"
+  | other =>
+    if Reference.Protocol.faultSignalSiblingKinds.contains other then
+      return (true, none, s)
+    else
+      .error s!"unknown live fault-signal event kind '{other}'"
 
 private def stepAbstractFaultEvent (s : LiveFaultState) (ev : Json) :
     Except String (Bool × Option String × LiveFaultState) := do

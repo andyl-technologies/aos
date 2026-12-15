@@ -2096,11 +2096,13 @@ fn live_guest_tape_sealing_and_spatial_trace_projection_verify_against_lean_mode
                 node_id: String::from(NODE_GROUND_RX),
                 initial_icount: 0,
                 ticks_per_instruction: crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+                ..crucible_engine::GuestTapeNodeInit::default()
             },
             crucible_engine::GuestTapeNodeInit {
                 node_id: String::from(NODE_SAT_TX),
                 initial_icount: 0,
                 ticks_per_instruction: crucible_engine::SIM_TICKS_PER_INSTRUCTION,
+                ..crucible_engine::GuestTapeNodeInit::default()
             },
         ],
         edges: vec![crucible_engine::GuestTapeEdgeInit {
@@ -2113,7 +2115,9 @@ fn live_guest_tape_sealing_and_spatial_trace_projection_verify_against_lean_mode
             src_node: String::from(NODE_SAT_TX),
             dst_node: String::from(NODE_GROUND_RX),
             base_latency_ticks: 5_000_000 * SIM_TICKS_PER_NS,
+            ..crucible_engine::GuestTapeLinkInit::default()
         }],
+        ..crucible_engine::GuestTapeHeader::default()
     };
     let recorded_steps = vec![
         crucible_engine::GuestTapeStepRecord {
@@ -2127,6 +2131,7 @@ fn live_guest_tape_sealing_and_spatial_trace_projection_verify_against_lean_mode
             tx_frames: Vec::new(),
             events: Vec::new(),
             expected_checkpoint: None,
+            ..crucible_engine::GuestTapeStepRecord::default()
         },
         crucible_engine::GuestTapeStepRecord {
             quantum_index: 1,
@@ -2139,6 +2144,7 @@ fn live_guest_tape_sealing_and_spatial_trace_projection_verify_against_lean_mode
             tx_frames: Vec::new(),
             events: Vec::new(),
             expected_checkpoint: None,
+            ..crucible_engine::GuestTapeStepRecord::default()
         },
         crucible_engine::GuestTapeStepRecord {
             quantum_index: 2,
@@ -2148,24 +2154,46 @@ fn live_guest_tape_sealing_and_spatial_trace_projection_verify_against_lean_mode
             published_ceiling_icount: 400,
             reached_icount: 350,
             physical_stop: crucible_engine::GuestTapePhysicalStop::NetworkOutput,
-            tx_frames: Vec::new(),
+            tx_frames: vec![crucible_engine::GuestTapeTxFrame {
+                frame_id: 1,
+                link_id: String::from("sat-ground-segment"),
+                payload_hex: String::from("deadbeef01020304"),
+            }],
+            console_hex: Some(String::from("7361742d7478206f6b0a")),
             events: Vec::new(),
             expected_checkpoint: None,
+            ..crucible_engine::GuestTapeStepRecord::default()
         },
     ];
 
     let tape = crucible_daemon::vm_lifecycle::seal_live_guest_tape(header, &recorded_steps, 64)?;
     assert_eq!(tape.steps.len(), 3);
+    assert!(tape.state_root_config.is_some());
+    assert_eq!(tape.steps[2].tx_frames.len(), 1);
+    assert_eq!(
+        tape.steps[2].console_hex.as_deref(),
+        Some("7361742d7478206f6b0a")
+    );
     assert!(tape.expected_final.is_some());
     for step in &tape.steps {
         let ckpt = step
             .expected_checkpoint
             .as_ref()
             .ok_or("sealed step missing expected_checkpoint")?;
+        assert!(ckpt.frontier_ticks.is_some());
         assert_eq!(ckpt.offset_prefix_hex.len(), 64);
+        assert!(ckpt.offset_bytes.is_some());
+        assert!(ckpt.offset_events.is_some());
         assert_eq!(ckpt.entry_prefix_digest_hex.len(), 64);
+        assert!(ckpt.entry_prefix_count.is_some());
         assert_eq!(ckpt.causal_prefix_digest_hex.len(), 64);
+        assert!(ckpt.causal_prefix_count.is_some());
         assert!(ckpt.elogseg_hex.is_some());
+        assert_eq!(
+            ckpt.segment_chain_digest_hex.as_deref().map(str::len),
+            Some(64)
+        );
+        assert_eq!(ckpt.state_root_v0_hex.as_deref().map(str::len), Some(64));
     }
 
     // Build a realistic SPATPC01 delivered-frame transcript and project it through

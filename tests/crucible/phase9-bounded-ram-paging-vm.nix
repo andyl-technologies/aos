@@ -248,19 +248,22 @@
 
     # verify-formal-diff-run: validate the live Rust-computed crucible.guest-tape.v1
     # tape captured directly from GuestTapeRecorder on the live 2-node QEMU run
-    # via `crucible-model diff-run --verify-every-quantum --bisect` (0-byte
-    # Rust-vs-Lean differential check + fail-closed mutated negative controls).
+    # via `crucible-model diff-run --verify-every-quantum --bisect` at BOTH
+    # `--resolution event` and `--resolution fault-boundary` (0-byte Rust-vs-Lean
+    # differential check + state_root_v0_hex + fail-closed mutated negative controls).
     ${pkgs.python3}/bin/python3 - \
       /tmp/live-ram-paging.guest-tape.v1.json \
       ${crucibleModel}/bin/crucible-model <<'PY'
     import copy
     import json
+    import re
     import subprocess
     import sys
     from pathlib import Path
 
     live_tape_path = Path(sys.argv[1])
     model_bin = sys.argv[2]
+    hex64 = re.compile(r"^[0-9a-f]{64}$")
 
     live_tape = json.loads(live_tape_path.read_text())
     assert live_tape.get("schema") == "crucible.guest-tape.v1", live_tape.get("schema")
@@ -272,7 +275,20 @@
         assert ckpt.get("offset_prefix_hex"), ckpt
         assert ckpt.get("entry_prefix_digest_hex"), ckpt
         assert ckpt.get("causal_prefix_digest_hex"), ckpt
-    assert live_tape.get("expected_final"), "missing Rust-computed expected_final"
+        sr_hex = ckpt.get("state_root_v0_hex")
+        assert isinstance(sr_hex, str) and hex64.match(sr_hex), (
+            f"expected 64-hex state_root_v0_hex on expected_checkpoint, got {sr_hex!r}"
+        )
+    expected_final = live_tape.get("expected_final")
+    assert expected_final, "missing Rust-computed expected_final"
+    final_sr_hex = expected_final.get("state_root_v0_hex")
+    assert isinstance(final_sr_hex, str) and hex64.match(final_sr_hex), (
+        f"expected 64-hex state_root_v0_hex on expected_final, got {final_sr_hex!r}"
+    )
+    assert final_sr_hex == steps[-1]["expected_checkpoint"]["state_root_v0_hex"], (
+        final_sr_hex,
+        steps[-1]["expected_checkpoint"]["state_root_v0_hex"],
+    )
 
     def flip_last_hex_nibble(digest_hex):
         replacement = "0" if digest_hex[-1] != "0" else "1"
@@ -286,12 +302,26 @@
             check=False,
         )
 
-    # 1. Positive 0-byte Rust-vs-Lean differential verification across every live quantum.
-    pos_proc = run_diff(["--verify-every-quantum", "--bisect"], live_tape_path)
-    assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
-    pos_verdict = json.loads(pos_proc.stdout)
-    assert pos_verdict["ok"] is True, pos_verdict
-    assert pos_verdict["checkpoints_verified"] == len(steps) + 1, pos_verdict
+    # 1. Positive 0-byte Rust-vs-Lean differential verification at BOTH event and
+    # fault-boundary resolutions across every live quantum.
+    for resolution in ("event", "fault-boundary"):
+        pos_proc = run_diff(
+            ["--verify-every-quantum", "--bisect", "--resolution", resolution],
+            live_tape_path,
+        )
+        assert pos_proc.returncode == 0, (
+            resolution,
+            pos_proc.returncode,
+            pos_proc.stdout,
+            pos_proc.stderr,
+        )
+        pos_verdict = json.loads(pos_proc.stdout)
+        assert pos_verdict["ok"] is True, (resolution, pos_verdict)
+        assert pos_verdict["checkpoints_verified"] == len(steps) + 1, (resolution, pos_verdict)
+        assert pos_verdict["final"]["state_root_v0_hex"] == final_sr_hex, (
+            resolution,
+            pos_verdict,
+        )
 
     # 2. Fail-closed negative control: corrupt 1 nibble of a live Rust digest and bisect.
     target_idx = min(1, len(steps) - 1)
@@ -305,7 +335,10 @@
     )
     bad_digest_path = Path("/tmp/bounded-ram-paging-bad-digest.guest-tape.v1.json")
     bad_digest_path.write_text(json.dumps(corrupted_digest_tape, indent=2) + "\n")
-    bad_digest_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_digest_path)
+    bad_digest_proc = run_diff(
+        ["--verify-every-quantum", "--bisect", "--resolution", "event"],
+        bad_digest_path,
+    )
     assert bad_digest_proc.returncode == 1, (
         bad_digest_proc.returncode,
         bad_digest_proc.stdout,
@@ -316,6 +349,30 @@
     assert bad_digest_verdict["divergence"]["bisected"] is True, bad_digest_verdict
     assert bad_digest_verdict["divergence"]["quantum_index"] == target_idx, bad_digest_verdict
     assert bad_digest_verdict["divergence"]["field"] == "offset_prefix_hex", bad_digest_verdict
+
+    # 2b. Fail-closed negative control: corrupt 1 nibble of live state_root_v0_hex.
+    corrupted_sr_tape = copy.deepcopy(live_tape)
+    corrupted_sr_tape["steps"][target_idx]["expected_checkpoint"][
+        "state_root_v0_hex"
+    ] = flip_last_hex_nibble(
+        corrupted_sr_tape["steps"][target_idx]["expected_checkpoint"][
+            "state_root_v0_hex"
+        ]
+    )
+    bad_sr_path = Path("/tmp/bounded-ram-paging-bad-state-root.guest-tape.v1.json")
+    bad_sr_path.write_text(json.dumps(corrupted_sr_tape, indent=2) + "\n")
+    bad_sr_proc = run_diff(
+        ["--verify-every-quantum", "--bisect", "--resolution", "fault-boundary"],
+        bad_sr_path,
+    )
+    assert bad_sr_proc.returncode == 1, (
+        bad_sr_proc.returncode,
+        bad_sr_proc.stdout,
+        bad_sr_proc.stderr,
+    )
+    bad_sr_verdict = json.loads(bad_sr_proc.stdout)
+    assert bad_sr_verdict["ok"] is False, bad_sr_verdict
+    assert bad_sr_verdict["divergence"]["field"] == "state_root_v0_hex", bad_sr_verdict
 
     # 3. Fail-closed negative control: append unknown EventKind to a copy of the live tape.
     unknown_event_tape = copy.deepcopy(live_tape)
@@ -332,7 +389,10 @@
     )
     bad_event_path = Path("/tmp/bounded-ram-paging-bad-event.guest-tape.v1.json")
     bad_event_path.write_text(json.dumps(unknown_event_tape, indent=2) + "\n")
-    bad_event_proc = run_diff(["--verify-every-quantum", "--bisect"], bad_event_path)
+    bad_event_proc = run_diff(
+        ["--verify-every-quantum", "--bisect", "--resolution", "event"],
+        bad_event_path,
+    )
     assert bad_event_proc.returncode == 1, (
         bad_event_proc.returncode,
         bad_event_proc.stdout,

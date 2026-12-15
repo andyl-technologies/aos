@@ -306,3 +306,102 @@ fn authenticated_typed_prepare_rejection_is_not_a_fatal_commit_error() {
         Ok(Some(expected))
     );
 }
+
+#[test]
+fn qemu_fault_action_sink_formal_trace_is_channel_gated_and_zero_perturbation() {
+    use crucible_engine::formal_trace::{TraceChannelMask, VecFormalEventSink};
+
+    struct PanickingFaultSink;
+    impl FormalEventSink for PanickingFaultSink {
+        fn channel_mask(&self) -> TraceChannelMask {
+            TraceChannel::FAULT_SIGNAL.mask()
+        }
+
+        fn record(&self, _event: FormalTraceEvent) {
+            panic!("observer panic must not escape QemuFaultActionSink");
+        }
+    }
+
+    let mut nodes = QemuNodeSet::new();
+    let trace = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let mut sink = QemuFaultActionSink::new(&mut nodes, FaultResourceLimits::default())
+        .with_formal_sink(Arc::clone(&trace) as Arc<dyn FormalEventSink>);
+
+    let node = NodeId {
+        name: String::from("node-0"),
+    };
+    let prepare_header = FaultCommandHeaderV1 {
+        abi_major: FAULT_COMMAND_ABI_MAJOR,
+        abi_minor: FAULT_COMMAND_ABI_MINOR,
+        command_kind: FaultCommandKind::MemoryMutation,
+        command_flags: FAULT_COMMAND_FLAG_PREPARE_ONLY,
+        phase: FaultBoundaryPhase::NodeBoundary,
+        semantic_version: FAULT_COMMAND_SEMANTIC_VERSION,
+        command_sequence: 11,
+        target_node_hash: [0x11; 32],
+        target_icount: 250,
+        authorization_ceiling_icount: 250,
+        binding_hash: [0x22; 32],
+        opportunity_hash: [0; 32],
+        expected_precondition_hash: [0; 32],
+        payload_hash: [0x33; 32],
+        payload_offset: 0,
+        payload_length: 0,
+    };
+
+    sink.emit_command_transition(&node, &prepare_header, "reached", "applying", None);
+    sink.emit_command_result_transitions(&node, &prepare_header, FaultResultStatus::Prepared);
+    sink.emit_boundary_batch(String::from("node-0"), 250, vec![13, 12], true);
+
+    let events = trace.snapshot();
+    assert_eq!(events.len(), 3);
+    assert_eq!(
+        events[0],
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 11,
+            command_kind: FaultCommandKind::MemoryMutation as u16,
+            phase: FaultBoundaryPhase::NodeBoundary as u16,
+            prepare_only: true,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 250,
+            ceiling_icount: 250,
+        }
+    );
+    assert_eq!(
+        events[1],
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 11,
+            command_kind: FaultCommandKind::MemoryMutation as u16,
+            phase: FaultBoundaryPhase::NodeBoundary as u16,
+            prepare_only: true,
+            from_state: String::from("applying"),
+            to_state: String::from("acknowledged"),
+            status: Some(String::from("prepared")),
+            target_icount: 250,
+            ceiling_icount: 250,
+        }
+    );
+    assert_eq!(
+        events[2],
+        FormalTraceEvent::FaultEngineBoundaryBatch {
+            node: String::from("node-0"),
+            boundary_icount: 250,
+            command_count: 2,
+            canonical_sequences: vec![12, 13],
+            committed: true,
+        }
+    );
+
+    // Clearing the sink suppresses further emissions; panicking sinks are isolated.
+    sink.set_formal_sink(None);
+    sink.emit_boundary_batch(String::from("node-0"), 250, vec![14], true);
+    assert_eq!(trace.len(), 3);
+
+    sink.set_formal_sink(Some(Arc::new(PanickingFaultSink)));
+    sink.emit_command_transition(&node, &prepare_header, "pending", "applying", None);
+    sink.emit_boundary_batch(String::from("node-0"), 250, vec![15], true);
+}

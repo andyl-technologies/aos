@@ -956,6 +956,129 @@ pub enum FormalTraceEvent {
         /// Configured budget ceiling in the same units.
         budget_limit: u64,
     },
+
+    /// One QEMU fault-engine command crossed a preparation, application, or acknowledgement state boundary.
+    FaultEngineCommandTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Monotonic per-node fault command sequence number.
+        sequence: u64,
+        /// Numeric `FaultCommandKind` tag carried by the command header.
+        command_kind: u16,
+        /// Numeric `FaultBoundaryPhase` tag carried by the command header.
+        phase: u16,
+        /// `true` for non-mutating `PREPARE_ONLY` commands; `false` for mutating `APPLY` commands.
+        prepare_only: bool,
+        /// Prior command lifecycle state label before this transition.
+        from_state: String,
+        /// Resulting command lifecycle state label after this transition.
+        to_state: String,
+        /// Canonical `FaultResultStatus` label once QEMU acknowledges the command, if any.
+        status: Option<String>,
+        /// Target retired-instruction boundary coordinate stamped on the command.
+        target_icount: u64,
+        /// Authorization ceiling retired-instruction coordinate stamped on the command.
+        ceiling_icount: u64,
+    },
+
+    /// One QEMU fault-engine boundary batch committed or rolled back in canonical sequence order.
+    FaultEngineBoundaryBatch {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Exact retired-instruction boundary coordinate for the dispatched batch.
+        boundary_icount: u64,
+        /// Number of commands included in this boundary batch.
+        command_count: usize,
+        /// Strictly ascending canonical QEMU command sequences in the batch.
+        canonical_sequences: Vec<u64>,
+        /// `true` when the boundary batch committed cleanly; `false` when rolled back or aborted.
+        committed: bool,
+    },
+
+    /// One QEMU fault-engine VMState snapshot or restore boundary was observed.
+    #[serde(rename = "fault_engine_vmstate_event")]
+    FaultEngineVmStateEvent {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Canonical VMState operation label (`"save"`, `"prepare"`, `"commit"`, `"restore"`, etc.).
+        op: String,
+        /// Number of fault commands currently in the `applying` state at this boundary.
+        active_applying_count: usize,
+        /// Number of installed persistent fault rules captured or restored by VMState.
+        rule_count: usize,
+    },
+
+    /// One multi-vCPU deterministic RR execution, preemption mailbox, IPI, or service-cap transition occurred.
+    RrMachineTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Canonical RR machine operation label (e.g. `"retire"`, `"switch_vcpu"`, `"publish_preemption"`, `"ack_preemption"`, `"deliver_ipi"`).
+        op: String,
+        /// Active vCPU index owning the deterministic RR execution cursor.
+        current_vcpu: u32,
+        /// Retired instructions within the current RR switch quantum (`0..switch_quantum`).
+        cursor_position: u64,
+        /// Configured deterministic RR switch quantum in retired instructions.
+        switch_quantum: u64,
+        /// Cumulative raw retired instruction count across all vCPUs on this node.
+        raw_retired: u64,
+        /// Cumulative idle-advance bias ticks added while all vCPUs were halted.
+        idle_bias: u64,
+        /// Optional monotonic preemption mailbox or IPI sequence number associated with the transition.
+        sequence: Option<u64>,
+    },
+
+    /// One guest virtual clock transform or clock source-state transition was observed.
+    ClockModelTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Stable identifier of the guest clock source (e.g. `"x86-tsc-vcpu-0"`).
+        source: String,
+        /// Canonical clock model operation label (e.g. `"read"`, `"transform"`, `"source_state"`, `"timer_rearm"`).
+        op: String,
+        /// Unmodified base virtual-clock ticks at the observation boundary.
+        base_ticks: u64,
+        /// Effective guest-observed clock reading in nanoseconds after active transforms.
+        observed_nanos: u64,
+        /// Active clock monotonicity policy label (`"allow_backward"`, `"clamp_monotonic"`, `"fault_on_backward"`).
+        monotonicity: String,
+        /// Active clock source health state label (`"healthy"`, `"degraded"`, `"failed_stop"`, `"failed_read_error"`, `"fallback"`).
+        source_state: String,
+    },
+
+    /// One fault-interacting CPU or memory slice transition was observed (`memory`, `register`, `interrupt`, or `instruction`).
+    CpuFaultSliceTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Target CPU/memory fault slice (`"memory"`, `"register"`, `"interrupt"`, or `"instruction"`).
+        slice: String,
+        /// Canonical operation label within `slice`.
+        op: String,
+        /// Target vCPU index associated with the transition.
+        vcpu: u32,
+        /// Monotonic retired-instruction coordinate at the transition boundary.
+        icount: u64,
+        /// Structured JSON object payload or detail string describing the slice parameters.
+        detail: String,
+    },
+
+    /// One co-simulated accelerator transport or fault-adapter transition was observed.
+    AcceleratorTransition {
+        /// Logical identifier of the target QEMU node.
+        node: String,
+        /// Stable identifier of the target accelerator device (e.g. `"accelerator-0"`).
+        device: String,
+        /// Canonical accelerator operation label (e.g. `"submit"`, `"complete"`, `"cancel"`, `"lifecycle"`, `"memory_event"`, `"service"`).
+        op: String,
+        /// Monotonic accelerator transport or fault command sequence number.
+        sequence: u64,
+        /// Class-specific accelerator job kind tag (`0` when not bound to a specific job).
+        job_kind: u16,
+        /// Accelerator completion or fault status code (`0` = OK).
+        status: u16,
+        /// Structured JSON object payload or detail string describing the accelerator transition.
+        detail: String,
+    },
 }
 
 impl FormalTraceEvent {
@@ -977,6 +1100,7 @@ impl FormalTraceEvent {
             | Self::CnpEnvelopeDispatched { .. } => TraceChannel::BARRIER,
             Self::ShmemSlotSnapshot { .. }
             | Self::RrBoundaryTransition { .. }
+            | Self::RrMachineTransition { .. }
             | Self::ControlLifecycleTransition { .. } => TraceChannel::SHMEM_RR,
             Self::SchedulerPick { .. }
             | Self::SchedulerCommit { .. }
@@ -993,7 +1117,13 @@ impl FormalTraceEvent {
             | Self::DebugGatewaySwap { .. } => TraceChannel::LIFECYCLE,
             Self::AppliedFaultObserved { .. }
             | Self::FaultBinding2pcTransition { .. }
-            | Self::FaultMirrorActionSynced { .. } => TraceChannel::FAULT_SIGNAL,
+            | Self::FaultMirrorActionSynced { .. }
+            | Self::FaultEngineCommandTransition { .. }
+            | Self::FaultEngineBoundaryBatch { .. }
+            | Self::FaultEngineVmStateEvent { .. }
+            | Self::ClockModelTransition { .. }
+            | Self::CpuFaultSliceTransition { .. }
+            | Self::AcceleratorTransition { .. } => TraceChannel::FAULT_SIGNAL,
             Self::TriggerAssertionTransition { .. }
             | Self::EventuallyObligationTransition { .. } => TraceChannel::TRIGGERS,
             Self::SearchGraphFrontierEvent { .. } => TraceChannel::SEARCH_GRAPH,
@@ -1055,6 +1185,13 @@ impl FormalTraceEvent {
             Self::SessionLifecycleTransition { .. } => "session_lifecycle_transition",
             Self::DebugGatewaySwap { .. } => "debug_gateway_swap",
             Self::CampaignFactCommitted { .. } => "campaign_fact_committed",
+            Self::FaultEngineCommandTransition { .. } => "fault_engine_command_transition",
+            Self::FaultEngineBoundaryBatch { .. } => "fault_engine_boundary_batch",
+            Self::FaultEngineVmStateEvent { .. } => "fault_engine_vmstate_event",
+            Self::RrMachineTransition { .. } => "rr_machine_transition",
+            Self::ClockModelTransition { .. } => "clock_model_transition",
+            Self::CpuFaultSliceTransition { .. } => "cpu_fault_slice_transition",
+            Self::AcceleratorTransition { .. } => "accelerator_transition",
         }
     }
 }
@@ -2458,6 +2595,319 @@ mod tests {
             )
             .is_none()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn fault_engine_events_roundtrip_json_and_map_to_fault_signal_channel() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 14);
+
+        let cases: Vec<(FormalTraceEvent, &str)> = vec![
+            (
+                FormalTraceEvent::FaultEngineCommandTransition {
+                    node: String::from("node-0"),
+                    sequence: 7,
+                    command_kind: 20,
+                    phase: 1,
+                    prepare_only: true,
+                    from_state: String::from("pending"),
+                    to_state: String::from("acknowledged"),
+                    status: Some(String::from("prepared")),
+                    target_icount: 500,
+                    ceiling_icount: 500,
+                },
+                "fault_engine_command_transition",
+            ),
+            (
+                FormalTraceEvent::FaultEngineBoundaryBatch {
+                    node: String::from("node-0"),
+                    boundary_icount: 500,
+                    command_count: 2,
+                    canonical_sequences: vec![8, 9],
+                    committed: true,
+                },
+                "fault_engine_boundary_batch",
+            ),
+            (
+                FormalTraceEvent::FaultEngineVmStateEvent {
+                    node: String::from("node-0"),
+                    op: String::from("save"),
+                    active_applying_count: 0,
+                    rule_count: 3,
+                },
+                "fault_engine_vmstate_event",
+            ),
+        ];
+
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let lifecycle_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+
+        for (event, expected_kind) in &cases {
+            assert_eq!(event.channel(), TraceChannel::FAULT_SIGNAL);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            fault_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+        }
+
+        assert_eq!(fault_sink.len(), 3);
+        assert!(lifecycle_sink.is_empty());
+        assert_eq!(engine_verify_sink.len(), 3);
+
+        let ndjson = fault_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, (expected, _)) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn rr_machine_and_clock_model_events_roundtrip_json_and_respect_masks() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 14);
+
+        let cases: Vec<(FormalTraceEvent, TraceChannel, &str)> = vec![
+            (
+                FormalTraceEvent::RrMachineTransition {
+                    node: String::from("node-0"),
+                    op: String::from("retire"),
+                    current_vcpu: 0,
+                    cursor_position: 64,
+                    switch_quantum: 256,
+                    raw_retired: 64,
+                    idle_bias: 0,
+                    sequence: None,
+                },
+                TraceChannel::SHMEM_RR,
+                "rr_machine_transition",
+            ),
+            (
+                FormalTraceEvent::RrMachineTransition {
+                    node: String::from("node-0"),
+                    op: String::from("publish_preemption"),
+                    current_vcpu: 1,
+                    cursor_position: 0,
+                    switch_quantum: 256,
+                    raw_retired: 256,
+                    idle_bias: 128,
+                    sequence: Some(1),
+                },
+                TraceChannel::SHMEM_RR,
+                "rr_machine_transition",
+            ),
+            (
+                FormalTraceEvent::ClockModelTransition {
+                    node: String::from("node-0"),
+                    source: String::from("x86-tsc-vcpu-0"),
+                    op: String::from("read"),
+                    base_ticks: 10_000,
+                    observed_nanos: 1_000_010,
+                    monotonicity: String::from("clamp_monotonic"),
+                    source_state: String::from("healthy"),
+                },
+                TraceChannel::FAULT_SIGNAL,
+                "clock_model_transition",
+            ),
+        ];
+
+        let rr_sink = VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask());
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let lifecycle_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+
+        for (event, expected_channel, expected_kind) in &cases {
+            assert_eq!(event.channel(), *expected_channel);
+            assert_eq!(event.kind_name(), *expected_kind);
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some(*expected_kind)
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            rr_sink.record(event.clone());
+            fault_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+        }
+
+        assert_eq!(rr_sink.len(), 2);
+        assert_eq!(fault_sink.len(), 1);
+        assert!(lifecycle_sink.is_empty());
+        assert_eq!(engine_verify_sink.len(), 3);
+
+        let ndjson = engine_verify_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, (expected, _, _)) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cpu_fault_slice_transition_roundtrips_json_and_maps_to_fault_signal() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 14);
+        assert_eq!(TraceChannel::COUNT, 14);
+
+        let cases: Vec<FormalTraceEvent> = vec![
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("sync_merkle"),
+                vcpu: 0,
+                icount: 100,
+                detail: String::from("{}"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("register"),
+                op: String::from("reapply_stuck_rules"),
+                vcpu: 1,
+                icount: 120,
+                detail: String::from("{}"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("interrupt"),
+                op: String::from("raise_irq"),
+                vcpu: 0,
+                icount: 140,
+                detail: String::from("{\"line_id\":1}"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("instruction"),
+                op: String::from("translate_tb"),
+                vcpu: 0,
+                icount: 160,
+                detail: String::from(
+                    "{\"start_pc\":4096,\"end_pc\":4112,\"enable_goto_tb\":false}",
+                ),
+            },
+        ];
+
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let lifecycle_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+
+        for event in &cases {
+            assert_eq!(event.channel(), TraceChannel::FAULT_SIGNAL);
+            assert_eq!(event.kind_name(), "cpu_fault_slice_transition");
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some("cpu_fault_slice_transition")
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            fault_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+        }
+
+        assert_eq!(fault_sink.len(), 4);
+        assert!(lifecycle_sink.is_empty());
+        assert_eq!(engine_verify_sink.len(), 4);
+
+        let ndjson = fault_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, expected) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn accelerator_transition_roundtrips_json_and_maps_to_fault_signal() -> TestResult {
+        assert_eq!(TraceChannel::ALL.len(), 14);
+        assert_eq!(TraceChannel::COUNT, 14);
+
+        let cases: Vec<FormalTraceEvent> = vec![
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("submit"),
+                sequence: 1,
+                job_kind: 1,
+                status: 0,
+                detail: String::from("{\"class\":\"gpu\",\"service_units\":16}"),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("complete"),
+                sequence: 1,
+                job_kind: 1,
+                status: 0,
+                detail: String::from("{\"output_len\":4}"),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("cancel"),
+                sequence: 2,
+                job_kind: 1,
+                status: 6,
+                detail: String::from("{}"),
+            },
+        ];
+
+        let fault_sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+        let lifecycle_sink = VecFormalEventSink::new(TraceChannel::LIFECYCLE.mask());
+        let engine_verify_sink = VecFormalEventSink::from_profile(TraceProfile::EngineVerify);
+
+        for event in &cases {
+            assert_eq!(event.channel(), TraceChannel::FAULT_SIGNAL);
+            assert_eq!(event.kind_name(), "accelerator_transition");
+
+            let value = serde_json::to_value(event)?;
+            assert_eq!(
+                value.get("kind").and_then(serde_json::Value::as_str),
+                Some("accelerator_transition")
+            );
+            let line = serde_json::to_string(event)?;
+            let decoded: FormalTraceEvent = serde_json::from_str(&line)?;
+            assert_eq!(&decoded, event);
+
+            fault_sink.record(event.clone());
+            lifecycle_sink.record(event.clone());
+            engine_verify_sink.record(event.clone());
+        }
+
+        assert_eq!(fault_sink.len(), 3);
+        assert!(lifecycle_sink.is_empty());
+        assert_eq!(engine_verify_sink.len(), 3);
+
+        let ndjson = fault_sink.to_ndjson()?;
+        let lines: Vec<&str> = ndjson.lines().collect();
+        assert_eq!(lines.len(), cases.len());
+        for (line, expected) in lines.iter().zip(&cases) {
+            let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+            assert_eq!(&decoded, expected);
+        }
         Ok(())
     }
 }

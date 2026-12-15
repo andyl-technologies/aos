@@ -66,6 +66,9 @@ b"crucible.state-root.v0\0"
 * `physicalStop_all_length`, `physicalStop_all_nodup`,
   `physicalStop_str_roundtrip`: exact 6-variant closed `PhysicalStop` catalog.
 * `diffRun_deterministic`: `diffRun` is strictly deterministic.
+* `evalTapeStep_uses_stateRootOverride`, `diffRun_stateRootOverride_deterministic`:
+  a per-step `stateRootOverride` deterministically replaces and carries forward
+  the active `StateRootWorldConfig` independent of the prior config.
 * `diffRun_rejects_unknown_schema`: any schema `≠ "crucible.guest-tape.v1"` is
   rejected fail-closed.
 * `diffRun_rejects_unknown_physical_stop`: any unregistered `physical_stop` is
@@ -439,6 +442,7 @@ structure ExpectedDigestSnapshot where
   segmentChainDigestHex : Option String := none
   elogsegHex : Option String := none
   stateRootV0Hex : Option String := none
+  submachineDigestHex : Option String := none
   deriving DecidableEq, Repr, BEq
 
 /-- Auxiliary `StateRootV0` context carried by a `GuestTape` header. -/
@@ -472,6 +476,7 @@ structure GuestStepRecord where
   faultEffects : List ProposedFaultEffect := []
   consoleOutput : Option ByteArray := none
   schedulerBytes : Option ByteArray := none
+  stateRootOverride : Option StateRootWorldConfig := none
   expectedCheckpoint : Option ExpectedDigestSnapshot := none
 
 /-- Complete closed-world `crucible.guest-tape.v1` differential replay tape. -/
@@ -514,9 +519,12 @@ structure QuantumDigestSnapshot where
   segmentChainDigestHex : String
   elogsegHex : String
   stateRootV0Hex : String
+  submachineDigestHex : Option String := none
+  signalOutputs : Option (List (String × String)) := none
   deriving DecidableEq, Repr, BEq
 
-/-- Structured divergence report pinpointing the exact first mismatched field. -/
+/-- Structured divergence report pinpointing the exact first mismatched field
+(and optional sub-quantum coordinates when a closed-world submachine fails). -/
 structure DivergenceReport where
   quantumIndex : UInt64
   subsystem : String
@@ -525,6 +533,9 @@ structure DivergenceReport where
   actual : String
   bisected : Bool := false
   lastMatchingQuantum : Option UInt64 := none
+  commandSequence : Option UInt64 := none
+  icount : Option UInt64 := none
+  phase : Option String := none
   deriving DecidableEq, Repr, BEq
 
 /-- Verdict returned by `diffRun`. -/
@@ -647,6 +658,7 @@ def checkExpectedSnapshot
     |>.orElse (fun _ => checkOptStr quantumIndex "run_journal" "segment_chain_digest_hex" exp.segmentChainDigestHex actual.segmentChainDigestHex)
     |>.orElse (fun _ => checkOptStr quantumIndex "event_log" "elogseg_hex" exp.elogsegHex actual.elogsegHex)
     |>.orElse (fun _ => checkOptStr quantumIndex "state_root_v0" "state_root_v0_hex" exp.stateRootV0Hex actual.stateRootV0Hex)
+    |>.orElse (fun _ => checkOptStr quantumIndex "closed_world" "submachine_digest_hex" exp.submachineDigestHex (actual.submachineDigestHex.getD ""))
 
 /-- Validates all block ops in a step against the closed `BLOCK_OP_KINDS` set. -/
 def validateBlockOps (quantumIndex : UInt64) : List GuestBlockOp → Option DivergenceReport
@@ -753,7 +765,8 @@ def evalTapeStep
         match applyGuestStep w reducerStep with
         | .error err => .error (reducerErrorToDivergence step.quantumIndex err)
         | .ok res =>
-          let snap := snapshotOfWorld cfg res.state step.quantumIndex step.schedulerBytes
+          let activeCfg := step.stateRootOverride.getD cfg
+          let snap := snapshotOfWorld activeCfg res.state step.quantumIndex step.schedulerBytes
           .ok (res.state, snap)
 
 /-- Prefix-closed matching predicate over per-step divergence outcomes,
@@ -774,6 +787,7 @@ private def simulateTapeSteps
       let tailDivs := List.replicate (rest.length + 1) (some div)
       (tailDivs, w, [], 0)
     | .ok (w', snap) =>
+      let activeCfg := s.stateRootOverride.getD cfg
       let (stepDiv, ckInc) :=
         match s.expectedCheckpoint with
         | none => (none, 0)
@@ -781,7 +795,7 @@ private def simulateTapeSteps
           match checkExpectedSnapshot s.quantumIndex snap exp with
           | none => (none, 1)
           | some div => (some div, 0)
-      let (restDivs, finalW, restSnaps, restCk) := simulateTapeSteps cfg w' rest
+      let (restDivs, finalW, restSnaps, restCk) := simulateTapeSteps activeCfg w' rest
       (stepDiv :: restDivs, finalW, snap :: restSnaps, ckInc + restCk)
 
 /-- Pure closed-world differential replay evaluator driving M11's `WorldReducer`
@@ -889,6 +903,15 @@ theorem diffRun_deterministic
     diffRun t₁ m₁ = diffRun t₂ m₂ := by
   subst ht; subst hm; rfl
 
+/-- When a step carries `stateRootOverride = some ov`, `evalTapeStep` uses `ov`
+deterministically and independently of the incoming `StateRootWorldConfig`. -/
+theorem evalTapeStep_uses_stateRootOverride
+    (cfg₁ cfg₂ ov : StateRootWorldConfig) (w : WorldState) (step : GuestStepRecord)
+    (hov : step.stateRootOverride = some ov) :
+    evalTapeStep cfg₁ w step = evalTapeStep cfg₂ w step := by
+  unfold evalTapeStep
+  simp only [hov, Option.getD_some]
+
 /-- **Fail-closed schema check**: any `GuestTape` whose `schema` is not
 `"crucible.guest-tape.v1"` is unconditionally rejected before running any step. -/
 theorem diffRun_rejects_unknown_schema (tape : GuestTape) (mode : DiffRunMode)
@@ -936,6 +959,36 @@ private theorem diffRun_of_first_step_error
   simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, simulateTapeSteps, heval,
     List.length_replicate, hpm, Bool.not_false, hbis, beq_self_eq_true]
   simp [List.replicate_succ]
+
+/-- **Deterministic `stateRootOverride` carry-forward**: when the first step of a
+tape specifies `stateRootOverride = some ov`, `diffRun` evaluates that step and
+all subsequent steps (including the final snapshot) under `ov`, independently of
+the header `stateRootConfig`. -/
+theorem diffRun_stateRootOverride_deterministic
+    (cfg₁ cfg₂ ov : StateRootWorldConfig) (w : WorldState)
+    (step : GuestStepRecord) (rest : List GuestStepRecord)
+    (expFinal : Option ExpectedDigestSnapshot) (mode : DiffRunMode)
+    (hov : step.stateRootOverride = some ov) :
+    diffRun
+      { schema := GUEST_TAPE_SCHEMA, world := w, stateRootConfig := cfg₁,
+        steps := step :: rest, expectedFinal := expFinal } mode =
+    diffRun
+      { schema := GUEST_TAPE_SCHEMA, world := w, stateRootConfig := cfg₂,
+        steps := step :: rest, expectedFinal := expFinal } mode := by
+  have heval : evalTapeStep cfg₁ w step = evalTapeStep cfg₂ w step :=
+    evalTapeStep_uses_stateRootOverride cfg₁ cfg₂ ov w step hov
+  cases hstep : evalTapeStep cfg₁ w step with
+  | error div =>
+    have hstep2 : evalTapeStep cfg₂ w step = .error div := by rw [← heval, hstep]
+    rw [diffRun_of_first_step_error w cfg₁ step rest expFinal mode div hstep,
+        diffRun_of_first_step_error w cfg₂ step rest expFinal mode div hstep2]
+  | ok pair =>
+    rcases pair with ⟨w', snap⟩
+    have hstep2 : evalTapeStep cfg₂ w step = .ok (w', snap) := by rw [← heval, hstep]
+    unfold diffRun
+    simp only [bne_self_eq_false, Bool.false_eq_true, ↓reduceIte, simulateTapeSteps,
+      hstep, hstep2, hov, Option.getD_some, List.reverse_cons]
+    cases hr : (simulateTapeSteps ov w' rest).2.2.1.reverse <;> rfl
 
 /-- **Fail-closed physical stop check**: a step with an unrecognized `physical_stop`
 is unconditionally rejected by `evalTapeStep` and `diffRun`. -/

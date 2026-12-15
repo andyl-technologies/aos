@@ -53,8 +53,10 @@ aos_rust_integration_test(
     env = {"CRUCIBLE_VECTORS_DIR": "formal/crucible/vectors"},
     deps = [
         ":crucible_qemu_shmem",
+        "//crates/crucible/crucible-qemu-protocol:crucible_qemu_protocol",
         "@aos_crates//:blake3",
         "@aos_crates//:serde_json",
+        "@aos_crates//:sha2",
     ],
 )
 

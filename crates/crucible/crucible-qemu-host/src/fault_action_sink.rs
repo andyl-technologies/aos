@@ -6,6 +6,9 @@
 //! never converted into an unchanged adapter rejection.
 
 use crate::{QemuNodeSet, qemu_fault_target_hash};
+use crucible_engine::formal_trace::{
+    FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
+};
 use crucible_engine::model::{
     BindingActionKind, ContentHash, EffectSpecification, FAULT_RUNTIME_STATE_VERSION,
     FaultActionCommitError, FaultActionSink, FaultObservation, FaultObservationKind, FaultPhase,
@@ -29,11 +32,14 @@ use crucible_qemu_shmem::{
 };
 use sha2::{Digest as _, Sha256};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[path = "fault_action_sink/event_staging.rs"]
 mod event_staging;
 #[path = "fault_action_sink/evidence.rs"]
 mod evidence;
+#[path = "fault_action_sink/formal_events.rs"]
+mod formal_events;
 #[path = "fault_action_sink/memory_payload.rs"]
 mod memory_payload;
 #[path = "fault_action_sink/node_payload.rs"]
@@ -125,6 +131,7 @@ pub struct QemuFaultActionSink<'a> {
     committed: Vec<(ContentHash, CommittedQemuActionEvidence)>,
     resource_limits: FaultResourceLimits,
     maximum_event_records: usize,
+    formal_sink: FormalSinkSlot,
 }
 
 impl<'a> QemuFaultActionSink<'a> {
@@ -149,7 +156,81 @@ impl<'a> QemuFaultActionSink<'a> {
             committed: Vec::new(),
             resource_limits,
             maximum_event_records,
+            formal_sink: FormalSinkSlot::none(),
         }
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to this transaction sink.
+    ///
+    /// Events are emitted lazily on [`TraceChannel::FAULT_SIGNAL`] and
+    /// [`TraceChannel::SHMEM_RR`] and never allocate or influence simulation
+    /// state when no sink is attached or the channel is disabled.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the attached formal-trace observer sink.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+    }
+
+    pub(super) fn emit_command_transition(
+        &self,
+        node: &NodeId,
+        header: &FaultCommandHeaderV1,
+        from_state: &'static str,
+        to_state: &'static str,
+        status: Option<FaultResultStatus>,
+    ) {
+        self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: node.name.clone(),
+                sequence: header.command_sequence,
+                command_kind: header.command_kind as u16,
+                phase: header.phase as u16,
+                prepare_only: (header.command_flags & FAULT_COMMAND_FLAG_PREPARE_ONLY) != 0,
+                from_state: from_state.to_owned(),
+                to_state: to_state.to_owned(),
+                status: status.map(|value| fault_result_status_name(value).to_owned()),
+                target_icount: header.target_icount,
+                ceiling_icount: header.authorization_ceiling_icount,
+            }
+        });
+    }
+
+    pub(super) fn emit_command_result_transitions(
+        &self,
+        node: &NodeId,
+        header: &FaultCommandHeaderV1,
+        status: FaultResultStatus,
+    ) {
+        let next_state = fault_result_terminal_state(status);
+        self.emit_command_transition(node, header, "applying", next_state, Some(status));
+        if status == FaultResultStatus::Applied {
+            self.emit_command_transition(node, header, "applied", "acknowledged", Some(status));
+        }
+    }
+
+    pub(super) fn emit_boundary_batch(
+        &self,
+        node: String,
+        boundary_icount: u64,
+        mut canonical_sequences: Vec<u64>,
+        committed: bool,
+    ) {
+        self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+            canonical_sequences.sort_unstable();
+            let command_count = canonical_sequences.len();
+            FormalTraceEvent::FaultEngineBoundaryBatch {
+                node,
+                boundary_icount,
+                command_count,
+                canonical_sequences,
+                committed,
+            }
+        });
     }
 
     /// Removes APPLY-result identities committed through this transaction sink.
@@ -273,6 +354,35 @@ impl<'a> QemuFaultActionSink<'a> {
             command_kind: encoded.command_kind,
             payload,
         })
+    }
+}
+
+fn fault_result_status_name(status: FaultResultStatus) -> &'static str {
+    match status {
+        FaultResultStatus::Applied => "applied",
+        FaultResultStatus::NotApplicable => "not_applicable",
+        FaultResultStatus::PreconditionMismatch => "precondition_mismatch",
+        FaultResultStatus::InvalidTarget => "invalid_target",
+        FaultResultStatus::InvalidPhase => "invalid_phase",
+        FaultResultStatus::UnsupportedCapability => "unsupported_capability",
+        FaultResultStatus::PastBoundary => "past_boundary",
+        FaultResultStatus::ResourceLimit => "resource_limit",
+        FaultResultStatus::GuestRejected => "guest_rejected",
+        FaultResultStatus::InternalError => "internal_error",
+        FaultResultStatus::MalformedCommand => "malformed_command",
+        FaultResultStatus::DuplicateSequence => "duplicate_sequence",
+        FaultResultStatus::AuthenticationFailed => "authentication_failed",
+        FaultResultStatus::Prepared => "prepared",
+    }
+}
+
+fn fault_result_terminal_state(status: FaultResultStatus) -> &'static str {
+    match status {
+        FaultResultStatus::Applied => "applied",
+        FaultResultStatus::Prepared => "acknowledged",
+        FaultResultStatus::NotApplicable => "not_applicable",
+        FaultResultStatus::PastBoundary => "past_boundary",
+        _ => "rejected",
     }
 }
 

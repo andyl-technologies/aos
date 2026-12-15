@@ -370,7 +370,7 @@ private def runOpportunityId (input : Json) : Except String Json := do
 
 /-! ## Mode 3: `network_adapter` -/
 
-private def parseNetworkSpec (k : EffectKind) (j : Json) : Except String NetworkEffectSpec := do
+def parseNetworkSpec (k : EffectKind) (j : Json) : Except String NetworkEffectSpec := do
   match k with
   | .networkAvailability =>
     let st := match fieldOr String j "state" "up" with
@@ -636,7 +636,7 @@ private def renderNinepDirective : NinepResultDirective → Json
   | .stale obj => Json.mkObj [("kind", toJson "stale"), ("path", toJson obj.path), ("version", toJson obj.version.toNat)]
   | .misdirected obj => Json.mkObj [("kind", toJson "misdirected"), ("path", toJson obj.path), ("version", toJson obj.version.toNat)]
 
-private def parseStorageSpec (k : EffectKind) (j : Json) : Except String StorageEffectSpec := do
+def parseStorageSpec (k : EffectKind) (j : Json) : Except String StorageEffectSpec := do
   match k with
   | .storageAvailability =>
     let st := match fieldOr String j "state" "online" with

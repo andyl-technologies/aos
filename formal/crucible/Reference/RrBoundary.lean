@@ -248,7 +248,11 @@ def stepLiveTraceEvent (rules : Rules) (st : State) (ev : Json) :
     match m.attempt st innerEvent with
     | (none, nextSt) => return (true, none, nextSt)
     | (some r, sameSt) => return (false, some (refusalName r), sameSt)
-  | other => .error s!"unknown live rr-boundary event kind '{other}'"
+  | other =>
+    if Reference.Protocol.shmemRrSiblingKinds.contains other then
+      return (true, none, st)
+    else
+      .error s!"unknown live rr-boundary event kind '{other}'"
 
 /-- Stateful oracle backend for `"rr-boundary"`. -/
 def oracleModel : Reference.Protocol.OracleModel where

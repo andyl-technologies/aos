@@ -848,7 +848,7 @@ where
                     .map_err(|error| self.poison_continuation(error))?;
             }
             let outcome = staged_scheduler
-                .commit_prepared_host_run_with_stop(
+                .commit_prepared_host_run_with_stop_and_observations(
                     run,
                     reached,
                     crate::guest_tape::GuestTapePhysicalStop::from(completed.step.physical_stop),
@@ -863,6 +863,8 @@ where
                     } else {
                         Vec::new()
                     },
+                    &completed.network_outputs,
+                    &completed.observations,
                 )
                 .map_err(|error| self.poison_continuation(error))?;
             staged_scheduler.update_attested_settled_gap(

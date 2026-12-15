@@ -503,6 +503,7 @@ pub(super) fn build_live_node_with_authority(
     if let Some(gdbstub) = &config.gdbstub {
         node = node.with_gdbstub(gdbstub.clone());
     }
+    node = node.with_rr_switch_quantum(config.rr_switch_quantum);
     if let Some(console_spool) = console_spool {
         node = node.with_console_observation(node_id(identity.node), console_spool);
     }

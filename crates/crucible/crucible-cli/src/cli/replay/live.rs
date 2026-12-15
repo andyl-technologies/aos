@@ -36,7 +36,7 @@ pub(crate) fn replay_reproduction_artifact(
         }
         if args.formal_oracle.has_attached_oracles() {
             return Err(backend_error(
-                "replay --formal-model and --workload-oracle require the local QEMU backend",
+                "replay --formal-model, --workload-oracle, and --formal-resolution require the local QEMU backend",
             ));
         }
         None

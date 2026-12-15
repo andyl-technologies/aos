@@ -3042,6 +3042,7 @@ fn live_single_scheduler_guest_tape_passes_crucible_model_diff_run_with_zero_div
             virtual_time: target_vt,
             body_kind: String::from("diagnostic"),
             detail: String::from("future-extension"),
+            ..GuestTapeEventRecord::default()
         });
     let unknown_event_json = unknown_event_tape.to_json_string()?;
     let (unknown_code, unknown_verdict) =
@@ -3065,6 +3066,428 @@ fn live_single_scheduler_guest_tape_passes_crucible_model_diff_run_with_zero_div
     assert_eq!(
         unknown_verdict["divergence"]["actual"],
         json!("unmodeled_future_event")
+    );
+
+    Ok(())
+}
+
+fn run_crucible_model_autonomous_cli(
+    model_bin: &Path,
+    extra_args: &[&str],
+    scenario_json: &str,
+) -> Result<(Option<i32>, String, String), Box<dyn Error>> {
+    let mut cmd = Command::new(model_bin);
+    cmd.arg("run-autonomous").args(extra_args).arg("-");
+    let mut child = cmd
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin.write_all(scenario_json.as_bytes())?;
+    }
+    let output = child.wait_with_output()?;
+    Ok((
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+#[test]
+fn autonomous_closed_world_vectors_and_cli_replay_equivalence() -> Result<(), Box<dyn Error>> {
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    let vectors_path = vectors_dir().join("autonomous-world.json");
+    let raw = fs::read_to_string(&vectors_path)?;
+    let cases: Vec<Value> = serde_json::from_str(&raw)?;
+    assert!(
+        cases.len() >= 8,
+        "expected >= 8 standalone autonomous closed-world vectors, got {}",
+        cases.len()
+    );
+
+    // 1. Replay every standalone autonomous vector through `crucible-model autonomous-world`
+    //    and verify exact agreement with the committed expected verdicts, including
+    //    `replay_verified == true` and bit-identical StateRootV0 / submachine digests.
+    for case in &cases {
+        let name = req_str(case, "name")?;
+        let temp = TempJsonFile::create("crucible-autonomous-world", &case["input"])?;
+        let output = Command::new(&model_bin)
+            .arg("autonomous-world")
+            .arg(&temp.path)
+            .output()?;
+        assert!(
+            output.status.success(),
+            "crucible-model autonomous-world failed on {name}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let actual: Value = serde_json::from_slice(&output.stdout)?;
+        assert_eq!(
+            actual, case["expected"],
+            "autonomous-world vector '{name}' diverged from expected verdict"
+        );
+    }
+
+    // 2. Drive the direct `crucible-model run-autonomous` CLI over stdin (`-`) on the
+    //    multi-node hardware fault feedback scenario in both `fault-boundary` and `event`
+    //    resolutions with `--verify-replay`, and verify fail-closed `--resolution instruction`.
+    let hw_case = cases
+        .iter()
+        .find(|c| c["name"] == json!("autonomous_hardware_fault_feedback_clock_memory_hang"))
+        .ok_or("missing autonomous_hardware_fault_feedback_clock_memory_hang vector")?;
+    let hw_json = serde_json::to_string(&hw_case["input"])?;
+
+    let (fb_code, fb_out, fb_err) = run_crucible_model_autonomous_cli(
+        &model_bin,
+        &["--formal-resolution", "fault-boundary", "--verify-replay"],
+        &hw_json,
+    )?;
+    assert_eq!(
+        fb_code,
+        Some(0),
+        "run-autonomous fault-boundary failed: {fb_err}"
+    );
+    let fb_verdict: Value = serde_json::from_str(&fb_out)?;
+    assert_eq!(fb_verdict["ok"], json!(true));
+    assert_eq!(fb_verdict["replay_verification"]["ok"], json!(true));
+    assert_eq!(
+        fb_verdict["final"]["state_root_v0_hex"],
+        hw_case["expected"]["final"]["state_root_v0_hex"]
+    );
+    assert_eq!(
+        fb_verdict["final"]["submachine_digest_hex"],
+        hw_case["expected"]["final"]["submachine_digest_hex"]
+    );
+
+    let (ev_code, ev_out, ev_err) = run_crucible_model_autonomous_cli(
+        &model_bin,
+        &["--resolution=event", "--verify-replay"],
+        &hw_json,
+    )?;
+    assert_eq!(ev_code, Some(0), "run-autonomous event failed: {ev_err}");
+    let ev_verdict: Value = serde_json::from_str(&ev_out)?;
+    assert_eq!(ev_verdict["ok"], json!(true));
+    assert_eq!(ev_verdict["resolution"], json!("event"));
+    assert_eq!(ev_verdict["replay_verification"]["ok"], json!(true));
+
+    let (insn_code, _insn_out, insn_err) =
+        run_crucible_model_autonomous_cli(&model_bin, &["--resolution", "instruction"], &hw_json)?;
+    assert_eq!(
+        insn_code,
+        Some(2),
+        "run-autonomous --resolution instruction must fail closed with exit 2"
+    );
+    assert!(
+        insn_err.contains("instruction"),
+        "expected instruction rejection diagnostic, got: {insn_err}"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn rust_autonomous_scenario_exporter_roundtrips_with_crucible_model_run_autonomous()
+-> Result<(), Box<dyn Error>> {
+    use crucible_engine::autonomous_export::{
+        AutonomousBindingTrigger, AutonomousExportError, AutonomousFaultBindingAction,
+        AutonomousFaultBindingExport, AutonomousGuestProgramExport, AutonomousGuestRuleExport,
+        AutonomousGuestTrigger, AutonomousScenarioExport, export_autonomous_world_scenario,
+    };
+    use crucible_engine::guest_tape::GuestTapeTxFrame;
+    use crucible_engine::model::{
+        LinkDef, LinkLossProbability, SignalBoundarySnapshot, SignalDomain, SignalId, SignalNode,
+        SignalNodeKind, SignalProgram, SignalResourceLimits, SignalShape,
+        SignalSourceSpecification, SignalTelemetryKey, SignalUnit, SignalValue, SignalValueType,
+    };
+    use std::collections::BTreeSet;
+
+    // 1. Construct a real multi-node Crucible `World` with a symmetric `LinkDef`.
+    let node_a = WorldNode {
+        id: node_id("node-a"),
+        arch: VmArchitecture::X86_64,
+        memory_mib: 64,
+        cmdline: String::new(),
+        ready_point: ReadyPoint::FixedIcount {
+            icount: Icount { retired: 0 },
+        },
+        white_box: WhiteBoxPolicy::Disabled,
+        smp_vcpus: 2,
+        kernel: None,
+        root_image: None,
+        initrd: None,
+    };
+    let node_b = WorldNode {
+        id: node_id("node-b"),
+        ..node_a.clone()
+    };
+    let link = LinkDef::with_transport(
+        node_a.id.clone(),
+        node_b.id.clone(),
+        SimDuration { ticks: 1_000 },
+        SimDuration { ticks: 0 },
+        LinkLossProbability::ZERO,
+        None,
+    )?;
+    let world = World::from_nodes_and_links(vec![node_a, node_b], vec![link])?;
+
+    // 2. Construct a validated Rust `SignalProgram` + initial `SignalBoundarySnapshot`.
+    let stress_sig = SignalId::parse("net-stress")?;
+    let signal_program = SignalProgram::new(
+        vec![SignalNode {
+            id: stress_sig.clone(),
+            domain: SignalDomain::VirtualTime,
+            output: SignalShape::new(SignalValueType::U64, SignalUnit::Dimensionless, 0)?,
+            inputs: Vec::new(),
+            kind: SignalNodeKind::Source(SignalSourceSpecification::Telemetry {
+                adapter: SignalId::parse("closed-world")?,
+                target: SignalId::parse("node-a")?,
+                field: SignalId::parse("tx-stress")?,
+                boundary_delay: 1,
+            }),
+        }],
+        vec![stress_sig],
+        SignalResourceLimits::default(),
+    )?;
+
+    let mut signal_boundary = SignalBoundarySnapshot::default();
+    signal_boundary.telemetry.insert(
+        SignalTelemetryKey {
+            adapter: SignalId::parse("closed-world")?,
+            target: SignalId::parse("node-a")?,
+            field: SignalId::parse("tx-stress")?,
+        },
+        SignalValue::U64(0),
+    );
+
+    // 3. Compose network + hardware (clock & memory) fault bindings and
+    //    deterministic `AutomatonGuest` programs on the exported world.
+    let mut scenario = AutonomousScenarioExport::from_world(&world, 909);
+    scenario.max_quanta = 4;
+    scenario.time_limit_ticks = 100_000;
+    scenario.verify_replay = true;
+    scenario.submachines.memory_pages = 2;
+    scenario.submachines.rr_switch_quantum = 16;
+    scenario.signal_program = Some(signal_program);
+    scenario.signal_boundary = Some(signal_boundary);
+    scenario.fault_bindings = vec![
+        AutonomousFaultBindingExport {
+            rule_id: String::from("corrupt_ping_payload"),
+            signal_output: String::from("net-stress"),
+            target_node: Some(String::from("node-a")),
+            trigger: AutonomousBindingTrigger::Uint64AtLeast { value: 5 },
+            action: AutonomousFaultBindingAction::network(
+                EffectKind::NetworkPayloadTransform,
+                json!({
+                    "mutation": "bit_flip",
+                    "offset_bytes": 0,
+                    "length_bytes": 1,
+                    "mask": 255
+                }),
+            ),
+            fire_once: false,
+        },
+        AutonomousFaultBindingExport {
+            rule_id: String::from("inject_clock_offset"),
+            signal_output: String::from("net-stress"),
+            target_node: Some(String::from("node-a")),
+            trigger: AutonomousBindingTrigger::Uint64AtLeast { value: 5 },
+            action: AutonomousFaultBindingAction::node(
+                EffectKind::ClockTransform,
+                1,
+                "clock",
+                json!({
+                    "op": "set_transform",
+                    "mutation": { "kind": "offset", "offset_nanos": 5000 },
+                    "monotonicity": "clamp_monotonic",
+                    "overdue_policy": "fire_at_boundary"
+                }),
+            ),
+            fire_once: true,
+        },
+        AutonomousFaultBindingExport {
+            rule_id: String::from("inject_ram_bitflip"),
+            signal_output: String::from("net-stress"),
+            target_node: Some(String::from("node-a")),
+            trigger: AutonomousBindingTrigger::Uint64AtLeast { value: 5 },
+            action: AutonomousFaultBindingAction::node(
+                EffectKind::MemoryMutation,
+                4,
+                "memory",
+                json!({
+                    "op": "commit_batch",
+                    "actions": [{
+                        "address": 0,
+                        "length": 4,
+                        "writable": true,
+                        "transform": { "kind": "bit_flip", "mask_hex": "deadbeef" }
+                    }]
+                }),
+            ),
+            fire_once: true,
+        },
+    ];
+    scenario.guest_programs = vec![
+        AutonomousGuestProgramExport {
+            node_id: String::from("node-a"),
+            default_advance_icount: None,
+            rules: vec![
+                AutonomousGuestRuleExport {
+                    rule_id: String::from("send_initial_ping"),
+                    trigger: AutonomousGuestTrigger::StepIndexEquals { step_index: 0 },
+                    advance_icount: 1,
+                    emitted_frames: vec![GuestTapeTxFrame {
+                        frame_id: 1,
+                        link_id: String::from("link-node-a-to-node-b"),
+                        payload_hex: encode_hex(b"PING"),
+                    }],
+                    telemetry: vec![(String::from("tx-stress"), SignalValue::U64(10))],
+                    ..AutonomousGuestRuleExport::default()
+                },
+                AutonomousGuestRuleExport {
+                    rule_id: String::from("reply_to_pong"),
+                    trigger: AutonomousGuestTrigger::HasRxFrame {
+                        link_id: Some(String::from("link-node-b-to-node-a")),
+                    },
+                    advance_icount: 2,
+                    emitted_frames: vec![GuestTapeTxFrame {
+                        frame_id: 2,
+                        link_id: String::from("link-node-a-to-node-b"),
+                        payload_hex: encode_hex(b"PING2"),
+                    }],
+                    telemetry: vec![(String::from("tx-stress"), SignalValue::U64(0))],
+                    ..AutonomousGuestRuleExport::default()
+                },
+            ],
+        },
+        AutonomousGuestProgramExport {
+            node_id: String::from("node-b"),
+            default_advance_icount: None,
+            rules: vec![AutonomousGuestRuleExport {
+                rule_id: String::from("reply_with_pong"),
+                trigger: AutonomousGuestTrigger::HasRxFrame {
+                    link_id: Some(String::from("link-node-a-to-node-b")),
+                },
+                advance_icount: 2,
+                emitted_frames: vec![GuestTapeTxFrame {
+                    frame_id: 3,
+                    link_id: String::from("link-node-b-to-node-a"),
+                    payload_hex: encode_hex(b"PONG"),
+                }],
+                console_utf8: Some(String::from("pong-sent")),
+                ..AutonomousGuestRuleExport::default()
+            }],
+        },
+    ];
+
+    // 4. Verify fail-closed export errors before piping valid JSON to Lean.
+    let mut bad_res = scenario.clone();
+    bad_res.resolution = String::from("instruction");
+    assert!(matches!(
+        export_autonomous_world_scenario(&bad_res),
+        Err(AutonomousExportError::UnsupportedResolution { .. })
+    ));
+
+    let mut bad_subsystem = scenario.clone();
+    bad_subsystem
+        .fault_bindings
+        .push(AutonomousFaultBindingExport {
+            rule_id: String::from("mismatched_clock_to_memory"),
+            signal_output: String::new(),
+            target_node: Some(String::from("node-a")),
+            trigger: AutonomousBindingTrigger::AlwaysActive,
+            action: AutonomousFaultBindingAction::node(
+                EffectKind::ClockTransform,
+                1,
+                "memory",
+                json!({ "op": "sync_merkle" }),
+            ),
+            fire_once: false,
+        });
+    assert!(matches!(
+        export_autonomous_world_scenario(&bad_subsystem),
+        Err(AutonomousExportError::AdapterSubsystemMismatch { .. })
+    ));
+
+    let mut bad_effect = scenario.clone();
+    bad_effect
+        .fault_bindings
+        .push(AutonomousFaultBindingExport {
+            rule_id: String::from("unknown_effect"),
+            signal_output: String::new(),
+            target_node: Some(String::from("node-a")),
+            trigger: AutonomousBindingTrigger::AlwaysActive,
+            action: AutonomousFaultBindingAction::Network {
+                effect_key: String::from("network.unmodeled_effect"),
+                target_kind: None,
+                phase: None,
+                params: json!({}),
+            },
+            fire_once: false,
+        });
+    assert!(matches!(
+        export_autonomous_world_scenario(&bad_effect),
+        Err(AutonomousExportError::UnknownEffectKind { .. })
+    ));
+
+    let mut bad_link = scenario.clone();
+    bad_link.links[0].dst_node = String::from("node-nonexistent");
+    assert!(matches!(
+        export_autonomous_world_scenario(&bad_link),
+        Err(AutonomousExportError::InvalidLink { .. })
+    ));
+
+    // 5. Export valid Rust scenario JSON and execute directly via
+    //    `crucible-model run-autonomous --resolution fault-boundary --verify-replay -`.
+    let exported = export_autonomous_world_scenario(&scenario)?;
+    let exported_json = serde_json::to_string(&exported)?;
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    let (code, stdout, stderr) = run_crucible_model_autonomous_cli(
+        &model_bin,
+        &["--resolution", "fault-boundary", "--verify-replay"],
+        &exported_json,
+    )?;
+    assert_eq!(
+        code,
+        Some(0),
+        "exported Rust scenario failed run-autonomous: stdout={stdout} stderr={stderr}"
+    );
+    let verdict: Value = serde_json::from_str(&stdout)?;
+    assert_eq!(verdict["ok"], json!(true));
+    assert_eq!(verdict["resolution"], json!("fault_boundary"));
+    assert_eq!(verdict["replay_verification"]["ok"], json!(true));
+    assert_eq!(
+        verdict["replay_verification"]["state_root_v0_matched"],
+        json!(true)
+    );
+    assert_eq!(
+        verdict["replay_verification"]["submachine_digest_matched"],
+        json!(true)
+    );
+
+    let fired: BTreeSet<&str> = verdict["fired_bindings"]
+        .as_array()
+        .ok_or("missing fired_bindings array")?
+        .iter()
+        .filter_map(|entry| entry.get("rule_id").and_then(Value::as_str))
+        .collect();
+    assert!(
+        fired.contains("corrupt_ping_payload"),
+        "expected network binding to fire: {verdict}"
+    );
+    assert!(
+        fired.contains("inject_clock_offset"),
+        "expected clock hardware binding to fire: {verdict}"
+    );
+    assert!(
+        fired.contains("inject_ram_bitflip"),
+        "expected memory hardware binding to fire: {verdict}"
     );
 
     Ok(())

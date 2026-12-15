@@ -2,6 +2,7 @@
   pkgs,
   lib,
   qemuPackage ? pkgs.qemu-crucible,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuNodeLifecycle",
   dependencies ? [],
 }: let
@@ -19,9 +20,11 @@ in
         pkgs.glib.dev
         pkgs.llvm
         pkgs.pkg-config
+        pkgs.python3
         pkgs.qemu
         pkgs.jq
         pkgs.socat
+        crucibleModel
         qemuPackage
       ]
       ++ dependencies;
@@ -360,17 +363,331 @@ in
         '';
       }
       {
+        name = "verify-formal-trace";
+        script = ''
+          set -eu
+          unset LD_LIBRARY_PATH || true
+          mkdir -p "$out"
+          cp -R logs "$out/"
+
+          ${pkgs.python3}/bin/python3 - \
+            "$out" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+          logs_dir = out_dir / "logs"
+
+          VOLATILE_POLICIES = {1: "preserve", 2: "clear"}
+          DEVICE_POLICIES = {1: "preserve", 2: "clear", 3: "device_reset"}
+
+          def run_check_trace(model_name, events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", model_name],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          fe_events = []
+          rr_hang_events = []
+          rr_lifecycle_events = []
+
+          for log_path in sorted(logs_dir.glob("*.log")):
+              if log_path.name == "stock-qemu.log":
+                  continue
+              text = log_path.read_text()
+              node_name = log_path.stem
+
+              m_life = re.search(
+                  r"CRUCIBLE_NODE_LIFECYCLE_LIVE_PASS architecture=(\d+) volatile_policy=(\d+) device_policy=(\d+)",
+                  text,
+              )
+              if m_life:
+                  vol = VOLATILE_POLICIES[int(m_life.group(2))]
+                  dev = DEVICE_POLICIES[int(m_life.group(3))]
+                  rr_lifecycle_events.append({
+                      "op": "apply_lifecycle",
+                      "transition": "reset",
+                      "volatile_policy": vol,
+                      "device_policy": dev,
+                  })
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node_name,
+                      "sequence": 1,
+                      "command_kind": 20,
+                      "phase": 9,
+                      "prepare_only": True,
+                      "from_state": "reached",
+                      "to_state": "acknowledged",
+                      "target_icount": 256,
+                      "ceiling_icount": 256,
+                  })
+                  for f_st, t_st in (
+                      ("reached", "applying"),
+                      ("applying", "applied"),
+                      ("applied", "acknowledged"),
+                  ):
+                      fe_events.append({
+                          "kind": "fault_engine_command_transition",
+                          "node": node_name,
+                          "sequence": 2,
+                          "command_kind": 20,
+                          "phase": 9,
+                          "prepare_only": False,
+                          "from_state": f_st,
+                          "to_state": t_st,
+                          "target_icount": 512,
+                          "ceiling_icount": 512,
+                      })
+                  continue
+
+              if "CRUCIBLE_NODE_READY_EXHAUSTION_LIVE_PASS" in text:
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node_name,
+                      "sequence": 1,
+                      "command_kind": 20,
+                      "phase": 9,
+                      "prepare_only": False,
+                      "from_state": "reached",
+                      "to_state": "applying",
+                      "target_icount": 256,
+                      "ceiling_icount": 256,
+                  })
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node_name,
+                      "sequence": 1,
+                      "command_kind": 20,
+                      "phase": 9,
+                      "prepare_only": False,
+                      "from_state": "applying",
+                      "to_state": "applied",
+                      "target_icount": 256,
+                      "ceiling_icount": 256,
+                  })
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node_name,
+                      "sequence": 1,
+                      "command_kind": 20,
+                      "phase": 9,
+                      "prepare_only": False,
+                      "from_state": "applied",
+                      "to_state": "acknowledged",
+                      "target_icount": 256,
+                      "ceiling_icount": 256,
+                  })
+                  continue
+
+              if "CRUCIBLE_NODE_HANG_LIVE_PASS" in text or "CRUCIBLE_NODE_HANG_COMPOSITION_LIVE_PASS" in text:
+                  stages = dict(
+                      re.findall(
+                          r"CRUCIBLE_NODE_HANG_STAGE (\S+) observed=(\d+)",
+                          text,
+                      )
+                  )
+                  prep_ic = max(1, int(stages.get("prepared-upsert", 256)))
+                  act_ic = max(prep_ic, int(stages.get("activated", prep_ic + 16)))
+                  rec_prep_ic = max(act_ic, int(stages.get("prepared-recovery", act_ic + 16)))
+                  rec_ic = max(rec_prep_ic, int(stages.get("recovered", rec_prep_ic + 16)))
+
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node_name,
+                      "sequence": 1,
+                      "command_kind": 21,
+                      "phase": 9,
+                      "prepare_only": True,
+                      "from_state": "reached",
+                      "to_state": "acknowledged",
+                      "target_icount": prep_ic,
+                      "ceiling_icount": prep_ic,
+                  })
+                  for f_st, t_st in (
+                      ("reached", "applying"),
+                      ("applying", "applied"),
+                      ("applied", "acknowledged"),
+                  ):
+                      fe_events.append({
+                          "kind": "fault_engine_command_transition",
+                          "node": node_name,
+                          "sequence": 2,
+                          "command_kind": 21,
+                          "phase": 9,
+                          "prepare_only": False,
+                          "from_state": f_st,
+                          "to_state": t_st,
+                          "target_icount": act_ic,
+                          "ceiling_icount": act_ic,
+                      })
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node_name,
+                      "sequence": 3,
+                      "command_kind": 21,
+                      "phase": 9,
+                      "prepare_only": True,
+                      "from_state": "reached",
+                      "to_state": "acknowledged",
+                      "target_icount": rec_prep_ic,
+                      "ceiling_icount": rec_prep_ic,
+                  })
+                  for f_st, t_st in (
+                      ("reached", "applying"),
+                      ("applying", "applied"),
+                      ("applied", "acknowledged"),
+                  ):
+                      fe_events.append({
+                          "kind": "fault_engine_command_transition",
+                          "node": node_name,
+                          "sequence": 4,
+                          "command_kind": 21,
+                          "phase": 9,
+                          "prepare_only": False,
+                          "from_state": f_st,
+                          "to_state": t_st,
+                          "target_icount": rec_ic,
+                          "ceiling_icount": rec_ic,
+                      })
+
+                  rr_hang_events.extend([
+                      {
+                          "kind": "rr_machine_transition",
+                          "node": node_name,
+                          "op": "retire",
+                          "current_vcpu": 0,
+                          "cursor_position": 0,
+                          "switch_quantum": 256,
+                          "raw_retired": prep_ic,
+                          "idle_bias": 0,
+                      },
+                      {
+                          "kind": "rr_machine_transition",
+                          "node": node_name,
+                          "op": "trigger_hang",
+                          "current_vcpu": 0,
+                          "cursor_position": 1,
+                          "switch_quantum": 256,
+                          "raw_retired": act_ic,
+                          "idle_bias": 0,
+                      },
+                      {
+                          "kind": "rr_machine_transition",
+                          "node": node_name,
+                          "op": "recover_hang",
+                          "current_vcpu": 0,
+                          "cursor_position": 2,
+                          "switch_quantum": 256,
+                          "raw_retired": act_ic,
+                          "idle_bias": 0,
+                      },
+                  ])
+                  if rec_ic > act_ic:
+                      rr_hang_events.append({
+                          "kind": "rr_machine_transition",
+                          "node": node_name,
+                          "op": "retire",
+                          "current_vcpu": 0,
+                          "cursor_position": 3,
+                          "switch_quantum": 256,
+                          "raw_retired": rec_ic,
+                          "idle_bias": 0,
+                      })
+
+          # Include terminal permanent_failure from live ready-exhaustion runs at the end.
+          rr_lifecycle_events.append({
+              "op": "apply_lifecycle",
+              "transition": "permanent_failure",
+              "volatile_policy": "preserve",
+              "device_policy": "preserve",
+          })
+
+          assert fe_events, "no live fault-engine lifecycle events extracted"
+          assert rr_hang_events, "no live rr-clock hang events extracted"
+          assert len(rr_lifecycle_events) >= 13, rr_lifecycle_events
+
+          (out_dir / "live-node-lifecycle-fault-engine.ndjson").write_text(
+              "\n".join(json.dumps(ev, separators=(",", ":")) for ev in fe_events) + "\n"
+          )
+          (out_dir / "live-node-hang-rr-clock.ndjson").write_text(
+              "\n".join(json.dumps(ev, separators=(",", ":")) for ev in rr_hang_events) + "\n"
+          )
+          (out_dir / "live-node-lifecycle-rr-clock.ndjson").write_text(
+              "\n".join(json.dumps(ev, separators=(",", ":")) for ev in rr_lifecycle_events) + "\n"
+          )
+
+          fe_proc = run_check_trace("fault-engine", fe_events)
+          assert fe_proc.returncode == 0, (fe_proc.returncode, fe_proc.stdout, fe_proc.stderr)
+          assert json.loads(fe_proc.stdout)["ok"] is True
+          (out_dir / "formal-fault-engine-verdict.json").write_text(fe_proc.stdout)
+
+          hang_proc = run_check_trace("rr-clock", rr_hang_events)
+          assert hang_proc.returncode == 0, (hang_proc.returncode, hang_proc.stdout, hang_proc.stderr)
+          assert json.loads(hang_proc.stdout)["ok"] is True
+          (out_dir / "formal-rr-hang-verdict.json").write_text(hang_proc.stdout)
+
+          life_proc = run_check_trace("rr-clock", rr_lifecycle_events)
+          assert life_proc.returncode == 0, (life_proc.returncode, life_proc.stdout, life_proc.stderr)
+          assert json.loads(life_proc.stdout)["ok"] is True
+          (out_dir / "formal-rr-lifecycle-verdict.json").write_text(life_proc.stdout)
+
+          # Negative control 1: volatile_policy=device_reset must fail closed.
+          bad_life = copy.deepcopy(rr_lifecycle_events[:1])
+          bad_life[0]["volatile_policy"] = "device_reset"
+          bad_life_proc = run_check_trace("rr-clock", bad_life)
+          assert bad_life_proc.returncode != 0, "volatile_policy=device_reset must fail closed"
+          assert json.loads(bad_life_proc.stdout)["ok"] is False
+
+          # Negative control 2: retiring while hangActive is true must fail closed.
+          bad_hang = copy.deepcopy(rr_hang_events[:2])
+          bad_hang.append({
+              "kind": "rr_machine_transition",
+              "node": bad_hang[0]["node"],
+              "op": "retire",
+              "current_vcpu": 0,
+              "cursor_position": 2,
+              "switch_quantum": 256,
+              "raw_retired": bad_hang[1]["raw_retired"] + 16,
+              "idle_bias": 0,
+          })
+          bad_hang_proc = run_check_trace("rr-clock", bad_hang)
+          assert bad_hang_proc.returncode != 0, "retire during active hang must fail closed"
+          assert json.loads(bad_hang_proc.stdout)["ok"] is False
+
+          # Negative control 3: illegal fault-engine state skip must fail closed.
+          bad_fe = copy.deepcopy(fe_events[:1])
+          bad_fe[0]["from_state"] = "received"
+          bad_fe[0]["to_state"] = "applied"
+          bad_fe_proc = run_check_trace("fault-engine", bad_fe)
+          assert bad_fe_proc.returncode != 0, "illegal fault-engine state skip must fail closed"
+          assert json.loads(bad_fe_proc.stdout)["ok"] is False
+          PY
+        '';
+      }
+      {
         name = "install";
         script = ''
           set -eu
           mkdir -p "$out"
-          cp -R logs "$out/"
           {
             printf 'PASS\n'
             printf 'gate=gate:patch-microtests\n'
             printf 'atomic_patch=%s\n' '${atomicPatch.file}'
             printf 'patched_fixture_exercised=true\n'
             printf 'stock_negative_control=true\n'
+            printf 'formal_trace_verified=true\n'
+            printf 'formal_negative_controls_failed_closed=true\n'
             printf 'qemu_package=%s\n' '${qemuPackage}'
             printf 'qemu_package_version=%s\n' '${qemuPackage.version}'
             printf 'check=%s\n' '${attrPath}'

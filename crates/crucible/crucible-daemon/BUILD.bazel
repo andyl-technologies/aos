@@ -113,6 +113,7 @@ aos_rust_integration_test(
         ":crucible_daemon_test_support",
         "//crates/crucible/crucible-campaign:crucible_campaign",
         "//crates/crucible/crucible-engine:crucible_engine_test_double_support",
+        "//crates/crucible/crucible-ram:crucible_ram",
         "//crates/crucible/crucible-store:crucible_store",
         "@aos_crates//:serde_json",
         "@aos_crates//:tempfile",

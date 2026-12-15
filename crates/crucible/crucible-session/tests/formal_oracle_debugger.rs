@@ -915,3 +915,187 @@ fn formal_oracle_client_parses_live_guidance_and_adversarial_seeds() -> TestResu
 
     Ok(())
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn multi_oracle_fault_boundary_shared_channel_engine_conformance() -> TestResult {
+    let model_bin = require_crucible_model();
+    let (_world, root, graph) = build_debug_world()?;
+
+    let quantum_events = vec![
+        // Quantum 1: mixed valid events across FAULT_SIGNAL and SHMEM_RR shared
+        // by all four fault-boundary oracles concurrently.
+        vec![
+            FormalTraceEvent::AppliedFaultObserved {
+                virtual_time_ticks: 10_000,
+                fault_id: String::from("bind-0"),
+                target: String::from("sat-tx"),
+                kind: String::from("memory.service"),
+                active: true,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("sat-tx"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("reached"),
+                to_state: String::from("applying"),
+                status: None,
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("sat-tx"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applying"),
+                to_state: String::from("applied"),
+                status: Some(String::from("applied")),
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("sat-tx"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applied"),
+                to_state: String::from("acknowledged"),
+                status: Some(String::from("applied")),
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineBoundaryBatch {
+                node: String::from("sat-tx"),
+                boundary_icount: 100,
+                command_count: 1,
+                canonical_sequences: vec![1],
+                committed: true,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("sat-tx"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 100,
+                switch_quantum: 4_096,
+                raw_retired: 100,
+                idle_bias: 0,
+                sequence: Some(1),
+            },
+            FormalTraceEvent::ClockModelTransition {
+                node: String::from("sat-tx"),
+                source: String::from("x86-tsc-vcpu-0"),
+                op: String::from("transform"),
+                base_ticks: 100,
+                observed_nanos: 100,
+                monotonicity: String::from("clamp_monotonic"),
+                source_state: String::from("healthy"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("sat-tx"),
+                slice: String::from("memory"),
+                op: String::from("configure_service"),
+                vcpu: 0,
+                icount: 100,
+                detail: String::from(r#"{"latency_ps":250,"scope":"node"}"#),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("sat-tx"),
+                device: String::from("accelerator-0"),
+                op: String::from("service"),
+                sequence: 1,
+                job_kind: 0,
+                status: 0,
+                detail: String::from(
+                    r#"{"capacity_numerator":1,"capacity_denominator":1,"temperature_millikelvin":300000,"power_milliwatts":150000}"#,
+                ),
+            },
+        ],
+        // Quantum 2: real fault-engine VMState invariant violation (snapshot while applying).
+        vec![FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("sat-tx"),
+            op: String::from("snapshot"),
+            active_applying_count: 1,
+            rule_count: 0,
+        }],
+        // Quantum 3: must not be reached in FailClosed mode.
+        vec![FormalTraceEvent::GuestMarkerObserved {
+            virtual_time_ticks: 30_000,
+            node_id: String::from("sat-tx"),
+            tag: String::from("must_not_execute_q3"),
+            value: 3,
+        }],
+    ];
+
+    let sink_slot = Arc::new(Mutex::new(None));
+    let driven_quanta = Arc::new(AtomicU64::new(0));
+    let mut engine = Engine::new(
+        root,
+        graph,
+        ScriptedFormalWorkloadLoop::new(
+            Arc::clone(&sink_slot),
+            quantum_events,
+            Arc::clone(&driven_quanta),
+        ),
+    );
+
+    let mut clients = Vec::with_capacity(4);
+    let mut capabilities = Vec::with_capacity(4);
+    for model in [
+        "fault-engine",
+        "rr-clock",
+        "cpu-fault-slices",
+        "accelerator",
+    ] {
+        let client = FormalOracleClient::spawn_command(
+            &model_bin,
+            ["serve", model],
+            FormalOracleMode::FailClosed,
+            OracleEncoding::Ndjson,
+        )?;
+        capabilities.push(client.capabilities().clone());
+        clients.push(client);
+    }
+    let auto_cfg = TraceConfig::for_auto_oracles(&capabilities);
+    assert!(auto_cfg.is_enabled(TraceChannel::FAULT_SIGNAL));
+    assert!(auto_cfg.is_enabled(TraceChannel::SHMEM_RR));
+    engine.set_formal_trace_config(auto_cfg);
+    for client in clients {
+        engine.attach_formal_oracle(Box::new(client))?;
+    }
+
+    if let Ok(mut guard) = sink_slot.lock() {
+        *guard = Some(engine.formal_trace_sink());
+    }
+
+    let (sender, receiver) = mpsc::channel(8);
+    let actor = SessionActor::new(engine, receiver);
+    let actor_task = tokio::spawn(async move { actor.run().await });
+
+    sender.send(SessionCommand::Start).await?;
+    sender.send(SessionCommand::Continue).await?;
+
+    let report = tokio::time::timeout(Duration::from_secs(10), actor_task).await???;
+    assert_eq!(report.quanta, 2);
+    assert_eq!(driven_quanta.load(Ordering::SeqCst), 2);
+    let EngineState::Stopped {
+        outcome: Outcome::Failed { violations },
+    } = report.final_snapshot.state
+    else {
+        return Err(format!(
+            "expected FailClosed Outcome::Failed at quantum 2, got {:?}",
+            report.final_snapshot.state
+        )
+        .into());
+    };
+    assert_eq!(violations.len(), 1);
+    assert!(
+        violations[0].contains("crucible-model/fault-engine") && violations[0].contains("@q2"),
+        "unexpected multi-oracle violation label: {}",
+        violations[0]
+    );
+    Ok(())
+}

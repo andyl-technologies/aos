@@ -114,6 +114,10 @@ pub(super) fn wire_scheduler_and_faults(
     let (signal_artifact_objects, signal_artifacts) =
         prepare_signal_artifacts(&signal_plan, config, basis, hot_fork_restore.is_some())?;
 
+    if let Some(sink) = config.formal_sink() {
+        assembled.backends.set_formal_sink(Some(Arc::clone(sink)));
+    }
+
     let storage_fault_observations = Arc::new(std::sync::Mutex::new(
         storage_faults::ProductionFaultObservationJournal::default(),
     ));
@@ -547,8 +551,16 @@ fn build_or_restore_fault_runtime(
                 "restore signal, network, and device continuation: {error}"
             ))
         })?;
+        let restored_runtime = interceptor.shared_runtime();
+        if let Some(sink) = config.formal_sink() {
+            let mut guard = restored_runtime
+                .lock()
+                .map_err(|_| loop_factory_error("production fault runtime lock is poisoned"))?;
+            guard.set_formal_sink(Some(Arc::clone(sink)));
+            guard.emit_vmstate_restore(backends);
+        }
         (
-            interceptor.shared_runtime(),
+            restored_runtime,
             interceptor.shared_cursor(),
             interceptor,
             pending_outputs,
@@ -565,6 +577,9 @@ fn build_or_restore_fault_runtime(
             fault_search_overrides,
         )
         .map_err(|error| loop_factory_error(format!("admit signal fault runtime: {error}")))?;
+        if let Some(sink) = config.formal_sink() {
+            runtime.set_formal_sink(Some(Arc::clone(sink)));
+        }
         if let Some(trace) = signal_effect_replay {
             runtime.install_replay(trace).map_err(|error| {
                 loop_factory_error(format!("install signal fault replay: {error}"))

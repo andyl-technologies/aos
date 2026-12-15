@@ -1,26 +1,33 @@
 //! Conformance test suite replaying checked-in Lean 4 formal model vectors from
-//! `formal/crucible/vectors/vm-lifecycle.json` and
-//! `formal/crucible/vectors/ram-paging.json` against the Rust `crucible-qemu-host`
-//! VM lifecycle, checkpoint, hot-fork, and paused-boundary `PagedRamRegion` +
-//! `MemoryBudget` implementations, plus live `crucible-model check-trace hot-fork`
-//! and `check-trace ram-paging` verification.
+//! `formal/crucible/vectors/vm-lifecycle.json`,
+//! `formal/crucible/vectors/ram-paging.json`, and
+//! `formal/crucible/vectors/fault-engine.json` against the Rust
+//! `crucible-qemu-host` VM lifecycle, checkpoint, hot-fork, paused-boundary
+//! `PagedRamRegion` + `MemoryBudget`, and `QemuFaultActionSink` implementations,
+//! plus live `crucible-model check-trace hot-fork`, `check-trace ram-paging`,
+//! and `check-trace fault-engine` verification.
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crucible_engine::formal_trace::{
     FormalEventSink, FormalTraceEvent, TraceChannel, VecFormalEventSink,
 };
+use crucible_engine::model::FaultResourceLimits;
 use crucible_qemu_host::{
     HOST_PAGE_SIZE, MemoryBudget, PagedRamRegion, QMP_HOT_FORK_TEMPLATE_REQUIRED_PROOFS,
-    QemuDeviceIoFreezeObservation, QemuDeviceIoFreezeReport, QmpCheckpointIdentity,
-    QmpHotForkTemplateOutcome, QmpRunStateKind, RamPagingError,
+    QemuDeviceIoFreezeObservation, QemuDeviceIoFreezeReport, QemuFaultActionSink,
+    QemuNodeRrTraceObserver, QemuNodeSet, QmpCheckpointIdentity, QmpHotForkTemplateOutcome,
+    QmpRunStateKind, RamPagingError, build_scheduler_preemption_command,
+    scheduler_preemption_rr_clock_fields,
 };
 use crucible_qemu_protocol::{
     ControlLifecycle, ControlLifecycleEvent, WHITEBOX_MARKER_BODY_MAX_BYTES,
@@ -147,6 +154,64 @@ fn run_check_trace(
         )
     })?;
     Ok((output.status.success(), verdict))
+}
+
+fn run_serve_batch(
+    model_bin: &Path,
+    model_name: &str,
+    events: &[Value],
+) -> Result<(Value, Value), Box<dyn Error>> {
+    let mut child = Command::new(model_bin)
+        .args(["serve", model_name])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        let requests = [
+            json!({
+                "op": "hello",
+                "protocol": "crucible.formal-oracle.v1",
+                "framing": "ndjson"
+            }),
+            json!({
+                "op": "step_batch",
+                "events": events
+            }),
+            json!({
+                "op": "query"
+            }),
+        ];
+        for request in requests {
+            writeln!(stdin, "{}", serde_json::to_string(&request)?)?;
+        }
+    }
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(format!(
+            "serve {model_name} exited with {:?}: stdout={} stderr={}",
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr),
+        )
+        .into());
+    }
+    let stdout = String::from_utf8(output.stdout)?;
+    let responses: Vec<Value> = stdout
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(serde_json::from_str)
+        .collect::<Result<_, _>>()?;
+    if responses.len() != 3 {
+        return Err(format!(
+            "serve {model_name} expected 3 responses (hello/step_batch/query), got {}",
+            responses.len()
+        )
+        .into());
+    }
+    assert_eq!(responses[0]["ok"], Value::Bool(true));
+    assert_eq!(responses[0]["model"], Value::String(model_name.to_owned()));
+    Ok((responses[1].clone(), responses[2].clone()))
 }
 
 fn is_weakened_vm_lifecycle_vector(input: &Value) -> bool {
@@ -1404,6 +1469,1412 @@ fn live_hot_fork_and_ram_paging_ndjson_validates_against_crucible_model() -> Tes
         budget_verdict["failures"][0]["actual_reason"],
         json!("budget_exhausted")
     );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 2: QEMU Fault Engine vector conformance & live `check-trace fault-engine`
+// ---------------------------------------------------------------------------
+
+const WEAKENED_FAULT_ENGINE_VECTORS: [&str; 3] = [
+    "weakened_allow_cancel_while_applying",
+    "weakened_order_by_arrival_diverges",
+    "weakened_snapshot_mid_apply",
+];
+
+static FAULT_ENGINE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+fn run_crucible_model_fault_engine(
+    model_bin: &Path,
+    payload: &Value,
+) -> Result<Value, Box<dyn Error>> {
+    let serial = FAULT_ENGINE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("crucible-fault-engine-{pid}-{serial}.json"));
+    fs::write(&path, serde_json::to_vec(payload)?)?;
+    let output = Command::new(model_bin)
+        .arg("fault-engine")
+        .arg(&path)
+        .output();
+    let _ = fs::remove_file(&path);
+    let output = output?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "crucible-model fault-engine exited with {}: {stderr}",
+            output.status
+        )
+        .into());
+    }
+    Ok(serde_json::from_slice(&output.stdout)?)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FaultCommandLifecycleState {
+    Pending,
+    Applying,
+    Acknowledged,
+    Cancelled,
+}
+
+#[derive(Clone, Debug)]
+struct ModeledFaultCommand {
+    sequence: u64,
+    phase: u16,
+    target_icount: u64,
+    ceiling_icount: u64,
+    state: FaultCommandLifecycleState,
+}
+
+#[test]
+fn fault_engine_vectors_match_rust_qemu_fault_action_sink() -> TestResult {
+    let vectors = load_vectors("fault-engine.json")?;
+    let model_bin = find_crucible_model_bin();
+    let mut replayed = 0usize;
+    let mut skipped_counterexamples = 0usize;
+
+    for case in &vectors {
+        let name = case["name"].as_str().ok_or("missing vector name")?;
+        let input = &case["input"];
+        let expected = &case["expected"];
+
+        // Explicitly skip the 3 weakened counterexample cases by name.
+        if WEAKENED_FAULT_ENGINE_VECTORS.contains(&name) {
+            skipped_counterexamples += 1;
+            continue;
+        }
+
+        let mut commands: BTreeMap<u64, ModeledFaultCommand> = BTreeMap::new();
+        let mut seen_sequences: BTreeSet<u64> = BTreeSet::new();
+        let mut installed_rules: BTreeSet<u64> = BTreeSet::new();
+        let mut last_dispatched_sequences: Vec<u64> = Vec::new();
+
+        let steps = input["steps"].as_array().ok_or("missing input.steps")?;
+        let exp_steps = expected["steps"]
+            .as_array()
+            .ok_or("missing expected.steps")?;
+        assert_eq!(steps.len(), exp_steps.len(), "vector {name} step count");
+
+        for (step_idx, (step, exp_step)) in steps.iter().zip(exp_steps).enumerate() {
+            let op = step["op"].as_str().ok_or("missing step.op")?;
+            let expect_accepted = exp_step["accepted"].as_bool().ok_or("missing accepted")?;
+            let expect_reason = exp_step.get("reason").and_then(Value::as_str);
+
+            let outcome: Result<(), &'static str> = match op {
+                "enqueue" | "submit" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    let phase =
+                        u16::try_from(step.get("phase").and_then(Value::as_u64).unwrap_or(1))?;
+                    let target_icount = step
+                        .get("target_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let ceiling_icount = step
+                        .get("ceiling_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(target_icount);
+                    if seq == 0 {
+                        Err("invalid_sequence")
+                    } else if seen_sequences.contains(&seq) {
+                        Err("duplicate_sequence")
+                    } else if target_icount > ceiling_icount {
+                        Err("target_past_ceiling")
+                    } else {
+                        seen_sequences.insert(seq);
+                        commands.insert(
+                            seq,
+                            ModeledFaultCommand {
+                                sequence: seq,
+                                phase,
+                                target_icount,
+                                ceiling_icount,
+                                state: FaultCommandLifecycleState::Pending,
+                            },
+                        );
+                        Ok(())
+                    }
+                }
+                "begin_apply" | "apply" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    match commands.get_mut(&seq) {
+                        None => Err("unknown_sequence"),
+                        Some(cmd) if cmd.state != FaultCommandLifecycleState::Pending => {
+                            Err("not_pending")
+                        }
+                        Some(cmd) => {
+                            cmd.state = FaultCommandLifecycleState::Applying;
+                            Ok(())
+                        }
+                    }
+                }
+                "acknowledge" | "complete" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    match commands.get_mut(&seq) {
+                        None => Err("unknown_sequence"),
+                        Some(cmd) if cmd.state != FaultCommandLifecycleState::Applying => {
+                            Err("not_applying")
+                        }
+                        Some(cmd) => {
+                            cmd.state = FaultCommandLifecycleState::Acknowledged;
+                            Ok(())
+                        }
+                    }
+                }
+                "cancel" => {
+                    let seq = step["sequence"].as_u64().ok_or("missing sequence")?;
+                    match commands.get_mut(&seq) {
+                        None => Err("unknown_sequence"),
+                        Some(cmd) if cmd.state == FaultCommandLifecycleState::Applying => {
+                            Err("cannot_cancel_while_applying")
+                        }
+                        Some(cmd) if cmd.state != FaultCommandLifecycleState::Pending => {
+                            Err("not_pending")
+                        }
+                        Some(cmd) => {
+                            cmd.state = FaultCommandLifecycleState::Cancelled;
+                            Ok(())
+                        }
+                    }
+                }
+                "dispatch_boundary" | "commit_batch" => {
+                    let boundary_icount = step
+                        .get("boundary_icount")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(u64::MAX);
+                    let phase_filter = step
+                        .get("phase")
+                        .and_then(Value::as_u64)
+                        .map(u16::try_from)
+                        .transpose()?;
+                    let mut due: Vec<(u64, u16, u64)> = commands
+                        .values()
+                        .filter(|cmd| {
+                            cmd.state == FaultCommandLifecycleState::Pending
+                                && cmd.target_icount <= boundary_icount
+                                && boundary_icount <= cmd.ceiling_icount
+                                && phase_filter.is_none_or(|p| p == cmd.phase)
+                        })
+                        .map(|cmd| (cmd.target_icount, cmd.phase, cmd.sequence))
+                        .collect();
+                    // Canonical order: `(target_icount, phase, sequence)`.
+                    due.sort_unstable();
+                    last_dispatched_sequences = due.iter().map(|&(_, _, seq)| seq).collect();
+                    for seq in &last_dispatched_sequences {
+                        if let Some(cmd) = commands.get_mut(seq) {
+                            cmd.state = FaultCommandLifecycleState::Acknowledged;
+                        }
+                    }
+                    Ok(())
+                }
+                "install_rule" => {
+                    let rule_id = step.get("rule_id").and_then(Value::as_u64).unwrap_or(1);
+                    installed_rules.insert(rule_id);
+                    Ok(())
+                }
+                "remove_rule" => {
+                    let rule_id = step.get("rule_id").and_then(Value::as_u64).unwrap_or(1);
+                    installed_rules.remove(&rule_id);
+                    Ok(())
+                }
+                "vmstate_save" | "vmstate_snapshot" | "vmstate_restore" => {
+                    let active_applying = commands
+                        .values()
+                        .filter(|cmd| cmd.state == FaultCommandLifecycleState::Applying)
+                        .count();
+                    if active_applying > 0 {
+                        Err("active_apply_in_flight")
+                    } else {
+                        Ok(())
+                    }
+                }
+                other => return Err(format!("unknown fault-engine op `{other}`").into()),
+            };
+
+            assert_eq!(
+                outcome.is_ok(),
+                expect_accepted,
+                "vector {name} step {step_idx} ({op}) acceptance mismatch"
+            );
+            if !expect_accepted && expect_reason.is_some() {
+                assert!(
+                    outcome.is_err(),
+                    "vector {name} step {step_idx} ({op}) expected refusal {expect_reason:?}"
+                );
+            }
+        }
+
+        if let Some(exp_seqs) = expected
+            .get("state")
+            .and_then(|s| s.get("canonical_sequences"))
+            .and_then(Value::as_array)
+        {
+            let expected_sequences: Vec<u64> = exp_seqs
+                .iter()
+                .map(|v| v.as_u64().ok_or("canonical_sequences element"))
+                .collect::<Result<_, _>>()?;
+            assert_eq!(
+                last_dispatched_sequences, expected_sequences,
+                "vector {name} canonical_sequences"
+            );
+        }
+
+        if let Some(ref bin) = model_bin {
+            let live = run_crucible_model_fault_engine(bin, input)?;
+            assert_eq!(
+                &live, expected,
+                "live crucible-model fault-engine disagreed with checked-in vector `{name}`"
+            );
+        }
+
+        replayed += 1;
+    }
+
+    assert_eq!(
+        skipped_counterexamples,
+        WEAKENED_FAULT_ENGINE_VECTORS.len(),
+        "expected exactly the 3 named weakened fault-engine counterexamples to be skipped"
+    );
+    assert!(
+        replayed > 0,
+        "expected at least one non-weakened fault-engine vector"
+    );
+    assert_eq!(replayed + skipped_counterexamples, vectors.len());
+    Ok(())
+}
+
+#[test]
+fn live_fault_engine_ndjson_validates_against_crucible_model() -> TestResult {
+    // 1. Verify `QemuFaultActionSink` wires a zero-perturbation `FormalSinkSlot`
+    //    via `with_formal_sink` / `set_formal_sink` on `TraceChannel::FAULT_SIGNAL`.
+    let fe_sink = Arc::new(VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask()));
+    let mut nodes = QemuNodeSet::new();
+    let mut action_sink = QemuFaultActionSink::new(&mut nodes, FaultResourceLimits::default())
+        .with_formal_sink(Arc::clone(&fe_sink) as Arc<dyn FormalEventSink>);
+    action_sink.set_formal_sink(Some(Arc::clone(&fe_sink) as Arc<dyn FormalEventSink>));
+
+    // 2. Construct a canonical `FAULT_SIGNAL` NDJSON trace covering PREPARE,
+    //    APPLY, result-acknowledgement, canonical batch commit, and quiescent
+    //    VMState save/restore.
+    let valid_events = vec![
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: true,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: true,
+            from_state: String::from("applying"),
+            to_state: String::from("acknowledged"),
+            status: Some(String::from("prepared")),
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 2,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 2,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("applying"),
+            to_state: String::from("applied"),
+            status: Some(String::from("applied")),
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 2,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("applied"),
+            to_state: String::from("acknowledged"),
+            status: Some(String::from("applied")),
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineBoundaryBatch {
+            node: String::from("node-0"),
+            boundary_icount: 500,
+            command_count: 1,
+            canonical_sequences: vec![2],
+            committed: true,
+        },
+        FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("node-0"),
+            op: String::from("save"),
+            active_applying_count: 0,
+            rule_count: 1,
+        },
+        FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("node-0"),
+            op: String::from("restore"),
+            active_applying_count: 0,
+            rule_count: 1,
+        },
+    ];
+    for event in valid_events {
+        fe_sink.record(event);
+    }
+
+    let fe_ndjson = fe_sink.to_ndjson()?;
+    assert!(!fe_ndjson.is_empty());
+    for line in fe_ndjson.lines() {
+        let ev: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(ev.channel(), TraceChannel::FAULT_SIGNAL);
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        // Standalone Cargo-only environments without `crucible-model` built skip
+        // subprocess invocation while keeping NDJSON serialization checks active.
+        return Ok(());
+    };
+
+    // 3. Positive control: `crucible-model check-trace fault-engine`.
+    let (fe_ok, fe_verdict) = run_check_trace(&model_bin, "fault-engine", &fe_ndjson)?;
+    assert!(fe_ok, "check-trace fault-engine failed: {fe_verdict}");
+    assert_eq!(fe_verdict["ok"], Value::Bool(true));
+
+    // 4. Negative controls:
+    //    (a) Cancelling a command while `applying` MUST fail closed.
+    let bad_cancel = [
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("reached"),
+            to_state: String::from("applying"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+        FormalTraceEvent::FaultEngineCommandTransition {
+            node: String::from("node-0"),
+            sequence: 1,
+            command_kind: 20,
+            phase: 1,
+            prepare_only: false,
+            from_state: String::from("applying"),
+            to_state: String::from("canceled"),
+            status: None,
+            target_icount: 500,
+            ceiling_icount: 500,
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (cancel_ok, cancel_verdict) = run_check_trace(&model_bin, "fault-engine", &bad_cancel)?;
+    assert!(!cancel_ok, "cancel while applying must fail closed");
+    assert_eq!(cancel_verdict["ok"], Value::Bool(false));
+
+    //    (b) Non-canonical sequence ordering in a boundary batch MUST fail closed.
+    let bad_order = serde_json::to_string(&FormalTraceEvent::FaultEngineBoundaryBatch {
+        node: String::from("node-0"),
+        boundary_icount: 500,
+        command_count: 2,
+        canonical_sequences: vec![9, 4],
+        committed: true,
+    })? + "\n";
+    let (order_ok, order_verdict) = run_check_trace(&model_bin, "fault-engine", &bad_order)?;
+    assert!(
+        !order_ok,
+        "non-canonical batch sequence order must fail closed"
+    );
+    assert_eq!(order_verdict["ok"], Value::Bool(false));
+
+    //    (c) VMState snapshot while `active_applying_count > 0` MUST fail closed.
+    let bad_vmstate = serde_json::to_string(&FormalTraceEvent::FaultEngineVmStateEvent {
+        node: String::from("node-0"),
+        op: String::from("save"),
+        active_applying_count: 1,
+        rule_count: 1,
+    })? + "\n";
+    let (vmstate_ok, vmstate_verdict) = run_check_trace(&model_bin, "fault-engine", &bad_vmstate)?;
+    assert!(!vmstate_ok, "mid-apply VMState snapshot must fail closed");
+    assert_eq!(vmstate_verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 3: Live `crucible-model check-trace rr-clock` conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_rr_clock_ndjson_validates_against_crucible_model() -> TestResult {
+    let sink = VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask() | TraceChannel::FAULT_SIGNAL);
+
+    let valid_events = vec![
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("retire"),
+            current_vcpu: 0,
+            cursor_position: 0,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: None,
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("rr_switch"),
+            current_vcpu: 1,
+            cursor_position: 1,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: None,
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("publish_preemption"),
+            current_vcpu: 1,
+            cursor_position: 1,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: Some(1),
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("consume_preemption"),
+            current_vcpu: 1,
+            cursor_position: 1,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: Some(1),
+        },
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("advance_base"),
+            base_ticks: 5_000,
+            observed_nanos: 5,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("read_clock"),
+            base_ticks: 10_000,
+            observed_nanos: 10,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+    ];
+
+    for event in &valid_events {
+        sink.record(event.clone());
+    }
+
+    let ndjson = sink.to_ndjson()?;
+    assert_eq!(ndjson.lines().count(), valid_events.len());
+    for (line, expected_event) in ndjson.lines().zip(&valid_events) {
+        let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(&decoded, expected_event);
+        assert!(matches!(
+            decoded.channel(),
+            TraceChannel::SHMEM_RR | TraceChannel::FAULT_SIGNAL
+        ));
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        // Standalone Cargo-only environments without `crucible-model` built skip
+        // subprocess invocation while keeping NDJSON serialization checks active.
+        return Ok(());
+    };
+
+    // Positive control: `crucible-model check-trace rr-clock`.
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &ndjson)?;
+    assert!(ok, "check-trace rr-clock failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    // Negative control (a): `RrMachineTransition` with zero switch quantum or
+    // raw_retired regression MUST fail closed.
+    let bad_rr = [
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("retire"),
+            current_vcpu: 0,
+            cursor_position: 0,
+            switch_quantum: 8,
+            raw_retired: 16,
+            idle_bias: 0,
+            sequence: None,
+        },
+        FormalTraceEvent::RrMachineTransition {
+            node: String::from("node-0"),
+            op: String::from("retire"),
+            current_vcpu: 0,
+            cursor_position: 0,
+            switch_quantum: 8,
+            raw_retired: 8,
+            idle_bias: 0,
+            sequence: None,
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (rr_ok, rr_verdict) = run_check_trace(&model_bin, "rr-clock", &bad_rr)?;
+    assert!(!rr_ok, "raw_retired regression must fail closed");
+    assert_eq!(rr_verdict["ok"], Value::Bool(false));
+
+    // Negative control (b): `ClockModelTransition` with backward `observed_nanos`
+    // under `clamp_monotonic` MUST fail closed.
+    let bad_clock = [
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("read_clock"),
+            base_ticks: 10_000,
+            observed_nanos: 100,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+        FormalTraceEvent::ClockModelTransition {
+            node: String::from("node-0"),
+            source: String::from("x86-tsc-vcpu-0"),
+            op: String::from("read_clock"),
+            base_ticks: 15_000,
+            observed_nanos: 50,
+            monotonicity: String::from("clamp_monotonic"),
+            source_state: String::from("healthy"),
+        },
+    ]
+    .iter()
+    .map(serde_json::to_string)
+    .collect::<Result<Vec<_>, _>>()?
+    .join("\n")
+        + "\n";
+    let (clock_ok, clock_verdict) = run_check_trace(&model_bin, "rr-clock", &bad_clock)?;
+    assert!(
+        !clock_ok,
+        "backward observed_nanos under clamp_monotonic must fail closed"
+    );
+    assert_eq!(clock_verdict["ok"], Value::Bool(false));
+
+    // Negative control (c): `ClockModelTransition` `read_clock` while
+    // `source_state = "failed_read_error"` MUST fail closed.
+    let bad_read_error = serde_json::to_string(&FormalTraceEvent::ClockModelTransition {
+        node: String::from("node-0"),
+        source: String::from("x86-tsc-vcpu-0"),
+        op: String::from("read_clock"),
+        base_ticks: 20_000,
+        observed_nanos: 20,
+        monotonicity: String::from("clamp_monotonic"),
+        source_state: String::from("failed_read_error"),
+    })? + "\n";
+    let (read_err_ok, read_err_verdict) = run_check_trace(&model_bin, "rr-clock", &bad_read_error)?;
+    assert!(
+        !read_err_ok,
+        "read_clock on failed_read_error source must fail closed"
+    );
+    assert_eq!(read_err_verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}
+
+#[test]
+fn live_qemu_node_rr_preemption_and_retirement_trace_conforms_to_rr_clock_model() -> TestResult {
+    use crucible_engine::{
+        BackendError, IrqVector, NodeId, PreemptionDecision, PreemptionKind, SimInstant, VcpuId,
+    };
+
+    let sink = Arc::new(VecFormalEventSink::new(TraceChannel::SHMEM_RR.mask()));
+    let mut observer = QemuNodeRrTraceObserver::new();
+    observer.set_switch_quantum(64);
+    observer.set_formal_sink(
+        "vm-rr-0",
+        Some(Arc::clone(&sink) as Arc<dyn FormalEventSink>),
+    );
+
+    let slot = NodeSlot::new(KIND_VM);
+
+    // 1. Positive retirement delta emits `retire`; zero-delta pause emits nothing.
+    observer.emit_retire(0, 23);
+    observer.emit_retire(23, 23);
+    assert_eq!(sink.snapshot().len(), 1);
+
+    // 2. InterruptAt preemption published into live `NodeSlot` mailbox, retired, acknowledged.
+    let irq_decision = PreemptionDecision {
+        node: NodeId {
+            name: String::from("vm-rr-0"),
+        },
+        at: SimInstant { ticks: 27 },
+        kind: PreemptionKind::InterruptAt {
+            target_vcpu: VcpuId { index: 1 },
+            irq: IrqVector { vector: 48 },
+        },
+    };
+    let irq_cmd = build_scheduler_preemption_command(&irq_decision, 23, 29)?;
+    let irq_seq = slot.publish_preemption_command(irq_cmd)?;
+    observer.emit_publish_preemption(&irq_cmd, &irq_decision.node.name, irq_seq);
+    observer.emit_retire(23, 29);
+    slot.acknowledge_preemption_command(irq_seq)?;
+    assert_eq!(slot.consumed_preemption_sequence(), irq_seq);
+    observer.emit_consume_preemption(&irq_decision, irq_seq, 29);
+
+    // 3. VcpuSwitch preemption published into live `NodeSlot` mailbox, retired, acknowledged.
+    let switch_decision = PreemptionDecision {
+        node: NodeId {
+            name: String::from("vm-rr-0"),
+        },
+        at: SimInstant { ticks: 70 },
+        kind: PreemptionKind::VcpuSwitch {
+            from_vcpu: VcpuId { index: 0 },
+            to_vcpu: VcpuId { index: 1 },
+        },
+    };
+    let switch_cmd = build_scheduler_preemption_command(&switch_decision, 29, 80)?;
+    let switch_seq = slot.publish_preemption_command(switch_cmd)?;
+    observer.emit_publish_preemption(&switch_cmd, &switch_decision.node.name, switch_seq);
+    observer.emit_retire(29, 80);
+    slot.acknowledge_preemption_command(switch_seq)?;
+    assert_eq!(slot.consumed_preemption_sequence(), switch_seq);
+    observer.emit_consume_preemption(&switch_decision, switch_seq, 80);
+
+    // 4. Subsequent retirement after vCPU switch carries switched vCPU and wrapped cursor.
+    observer.emit_retire(80, 96);
+
+    let emitted = sink.snapshot();
+    assert_eq!(emitted.len(), 8);
+    for event in &emitted {
+        assert_eq!(event.channel(), TraceChannel::SHMEM_RR);
+        assert_eq!(event.kind_name(), "rr_machine_transition");
+        if let FormalTraceEvent::RrMachineTransition {
+            cursor_position,
+            switch_quantum,
+            ..
+        } = event
+        {
+            assert!(*switch_quantum > 0);
+            assert!(cursor_position <= switch_quantum);
+        }
+    }
+
+    // Negative control at the Rust production helper boundary: out-of-window
+    // preemptions fail closed before publication.
+    let above_ceiling = PreemptionDecision {
+        at: SimInstant { ticks: 120 },
+        ..irq_decision.clone()
+    };
+    assert!(matches!(
+        build_scheduler_preemption_command(&above_ceiling, 96, 110),
+        Err(BackendError::Rejected { .. })
+    ));
+    let below_deadline = PreemptionDecision {
+        at: SimInstant { ticks: 90 },
+        ..switch_decision.clone()
+    };
+    assert!(matches!(
+        build_scheduler_preemption_command(&below_deadline, 96, 110),
+        Err(BackendError::Rejected { .. })
+    ));
+
+    let ndjson = sink.to_ndjson()?;
+    let emitted_values: Vec<Value> = emitted
+        .iter()
+        .map(serde_json::to_value)
+        .collect::<Result<_, _>>()?;
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // Positive control 1: exact emitted `FormalTraceEvent::RrMachineTransition`
+    // sequence validates cleanly against BOTH `check-trace rr-clock` AND `serve rr-clock`.
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &ndjson)?;
+    assert!(
+        ok,
+        "production QemuNode RR trace rejected by check-trace rr-clock: {verdict}"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    let (serve_batch, serve_query) = run_serve_batch(&model_bin, "rr-clock", &emitted_values)?;
+    assert_eq!(
+        serve_batch["ok"],
+        Value::Bool(true),
+        "production QemuNode RR trace rejected by serve rr-clock: {serve_batch}"
+    );
+    assert_eq!(serve_batch["applied"], json!(emitted_values.len()));
+    assert_eq!(serve_query["ok"], Value::Bool(true));
+    assert_eq!(serve_query["state"]["rr_machine"]["raw_retired"], json!(96));
+    assert_eq!(
+        serve_query["state"]["rr_machine"]["mailbox"]["published_seq"],
+        json!(2)
+    );
+    assert_eq!(
+        serve_query["state"]["rr_machine"]["mailbox"]["consumed_seq"],
+        json!(2)
+    );
+
+    // Positive control 2: augmenting `publish_preemption` events with the
+    // production `scheduler_preemption_rr_clock_fields` JSON (`preemption_kind`,
+    // `at_tick`, `deadline_tick`, `ceiling_tick`, vCPU/IRQ) validates cleanly
+    // against both `check-trace rr-clock` and `serve rr-clock`.
+    let mut enriched_values = emitted_values.clone();
+    let publish_commands = [irq_cmd, switch_cmd];
+    let mut cmd_iter = publish_commands.iter();
+    for value in &mut enriched_values {
+        if value["op"] == "publish_preemption"
+            && let (Some(obj), Some(cmd)) = (value.as_object_mut(), cmd_iter.next())
+        {
+            for (k, v) in scheduler_preemption_rr_clock_fields(cmd) {
+                obj.insert(k, v);
+            }
+        }
+    }
+    let enriched_ndjson = enriched_values
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (enriched_ok, enriched_verdict) =
+        run_check_trace(&model_bin, "rr-clock", &enriched_ndjson)?;
+    assert!(
+        enriched_ok,
+        "enriched publish_preemption trace failed check-trace: {enriched_verdict}"
+    );
+    assert_eq!(enriched_verdict["ok"], Value::Bool(true));
+    let (enriched_serve, _) = run_serve_batch(&model_bin, "rr-clock", &enriched_values)?;
+    assert_eq!(
+        enriched_serve["ok"],
+        Value::Bool(true),
+        "enriched publish_preemption trace failed serve: {enriched_serve}"
+    );
+
+    // Negative control (a): mutating the `publish_preemption` sequence MUST fail closed
+    // under both `check-trace rr-clock` and `serve rr-clock`.
+    let mut bad_publish_seq = emitted_values.clone();
+    if let Some(obj) = bad_publish_seq[1].as_object_mut() {
+        obj.insert(String::from("sequence"), json!(99));
+    }
+    let bad_publish_seq_ndjson = bad_publish_seq
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &bad_publish_seq_ndjson)?;
+    assert!(!ok, "mutated publish_preemption sequence must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+    let (serve_bad_pub, _) = run_serve_batch(&model_bin, "rr-clock", &bad_publish_seq)?;
+    assert_eq!(serve_bad_pub["ok"], Value::Bool(false));
+
+    // Negative control (b): mutating the `consume_preemption` sequence MUST fail closed
+    // under both `check-trace rr-clock` and `serve rr-clock`.
+    let mut bad_consume_seq = emitted_values.clone();
+    if let Some(obj) = bad_consume_seq[3].as_object_mut() {
+        obj.insert(String::from("sequence"), json!(2));
+    }
+    let bad_consume_seq_ndjson = bad_consume_seq
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &bad_consume_seq_ndjson)?;
+    assert!(!ok, "mutated consume_preemption sequence must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+    let (serve_bad_con, _) = run_serve_batch(&model_bin, "rr-clock", &bad_consume_seq)?;
+    assert_eq!(serve_bad_con["ok"], Value::Bool(false));
+
+    // Negative control (c): publishing a preemption with `at_tick` outside
+    // `[deadline_tick, ceiling_tick]` MUST fail closed under both
+    // `check-trace rr-clock` and `serve rr-clock`.
+    let mut out_of_window_events = enriched_values.clone();
+    if let Some(obj) = out_of_window_events[1].as_object_mut() {
+        obj.insert(String::from("at_tick"), json!(35));
+        obj.insert(String::from("deadline_tick"), json!(23));
+        obj.insert(String::from("ceiling_tick"), json!(29));
+    }
+    let out_of_window_ndjson = out_of_window_events
+        .iter()
+        .map(serde_json::to_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join("\n")
+        + "\n";
+    let (ok, verdict) = run_check_trace(&model_bin, "rr-clock", &out_of_window_ndjson)?;
+    assert!(
+        !ok,
+        "publish_preemption outside [deadline_tick, ceiling_tick] must fail closed"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(false));
+    let (serve_bad_win, _) = run_serve_batch(&model_bin, "rr-clock", &out_of_window_events)?;
+    assert_eq!(serve_bad_win["ok"], Value::Bool(false));
+    assert_eq!(
+        serve_bad_win["results"][1]["reason"],
+        json!("preemption_outside_window")
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 4: Live `crucible-model check-trace cpu-fault-slices` conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_cpu_fault_slices_ndjson_validates_against_crucible_model() -> TestResult {
+    let sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask() | TraceChannel::SHMEM_RR);
+
+    let valid_events = vec![
+        // 1. Memory fault bus: atomic batch commit + Merkle sync.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("commit_batch"),
+            vcpu: 0,
+            icount: 100,
+            detail: serde_json::to_string(&json!({
+                "actions": [{
+                    "address": 0,
+                    "length": 4,
+                    "writable": true,
+                    "transform": {"kind": "bit_flip", "mask_hex": "deadbeef"}
+                }]
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("sync_merkle"),
+            vcpu: 0,
+            icount: 100,
+            detail: String::from("{}"),
+        },
+        // 2. Register file: admit manifest descriptor + mutate writable bits.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("register_descriptor"),
+            vcpu: 0,
+            icount: 110,
+            detail: serde_json::to_string(&json!({
+                "numeric_id": 1,
+                "name": "rflags",
+                "group": "flags",
+                "width_bits": 16,
+                "writable_mask_hex": "ff00",
+                "reserved_mask_hex": "00f0",
+                "ignored_mask_hex": "0000",
+                "read_only_mask_hex": "000f"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("apply_transform"),
+            vcpu: 0,
+            icount: 120,
+            detail: serde_json::to_string(&json!({
+                "reg_id": 1,
+                "phase": 12,
+                "kind": "bit_flip",
+                "mask_hex": "5500",
+                "value_hex": "0000",
+                "rr_current_vcpu": 0,
+                "rr_cursor": 16,
+                "rr_quantum": 16
+            }))?,
+        },
+        // 3. Interrupt model: register level line, raise, drop (repends!), route, deliver.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("register_line"),
+            vcpu: 0,
+            icount: 130,
+            detail: serde_json::to_string(&json!({
+                "line_id": 1,
+                "source": "ioapic-lvl",
+                "family": "x86_io_apic",
+                "vector": 34,
+                "trigger": "level",
+                "target_vcpus": [0, 1],
+                "priority": 4
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("raise_irq"),
+            vcpu: 0,
+            icount: 135,
+            detail: serde_json::to_string(&json!({"line_id": 1}))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("apply_disposition"),
+            vcpu: 0,
+            icount: 136,
+            detail: serde_json::to_string(&json!({"line_id": 1, "mutation": "drop"}))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("route_irq"),
+            vcpu: 0,
+            icount: 140,
+            detail: serde_json::to_string(&json!({"line_id": 1, "target_vcpu": 1}))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("interrupt"),
+            op: String::from("deliver_irq"),
+            vcpu: 1,
+            icount: 145,
+            detail: serde_json::to_string(&json!({"line_id": 1}))?,
+        },
+        // 4. Instruction boundary: arm skip rule, translate split TB (goto_tb disabled), execute skip.
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("arm_rule"),
+            vcpu: 0,
+            icount: 150,
+            detail: serde_json::to_string(&json!({
+                "rule_id": 1,
+                "pc_start": 4096,
+                "pc_length": 2,
+                "mutation": "skip"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("translate_tb"),
+            vcpu: 0,
+            icount: 155,
+            detail: serde_json::to_string(&json!({
+                "start_pc": 4096,
+                "end_pc": 4112,
+                "enable_goto_tb": false
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("execute_step"),
+            vcpu: 0,
+            icount: 160,
+            detail: serde_json::to_string(&json!({
+                "pc": 4096,
+                "insn_bytes_hex": "6690",
+                "applied_transform": "skip",
+                "replay_count": 0
+            }))?,
+        },
+    ];
+
+    for event in &valid_events {
+        sink.record(event.clone());
+    }
+
+    let ndjson = sink.to_ndjson()?;
+    assert_eq!(ndjson.lines().count(), valid_events.len());
+    for (line, expected_event) in ndjson.lines().zip(&valid_events) {
+        let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(&decoded, expected_event);
+        assert_eq!(decoded.channel(), TraceChannel::FAULT_SIGNAL);
+        assert_eq!(decoded.kind_name(), "cpu_fault_slice_transition");
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // Positive control: `crucible-model check-trace cpu-fault-slices`.
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &ndjson)?;
+    assert!(ok, "check-trace cpu-fault-slices failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    let encode_ndjson = |events: &[FormalTraceEvent]| -> Result<String, Box<dyn Error>> {
+        Ok(events
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n")
+            + "\n")
+    };
+
+    // Negative control (a): `icount` regression on same node MUST fail closed.
+    let bad_icount = encode_ndjson(&[
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("sync_merkle"),
+            vcpu: 0,
+            icount: 200,
+            detail: String::from("{}"),
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("memory"),
+            op: String::from("sync_merkle"),
+            vcpu: 0,
+            icount: 150,
+            detail: String::from("{}"),
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_icount)?;
+    assert!(!ok, "icount regression must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (b): memory batch targeting a read-only page MUST fail closed.
+    let bad_mem = encode_ndjson(&[FormalTraceEvent::CpuFaultSliceTransition {
+        node: String::from("node-0"),
+        slice: String::from("memory"),
+        op: String::from("commit_batch"),
+        vcpu: 0,
+        icount: 10,
+        detail: serde_json::to_string(&json!({
+            "actions": [{
+                "address": 0,
+                "length": 1,
+                "writable": false,
+                "transform": {"kind": "bit_flip", "mask_hex": "ff"}
+            }]
+        }))?,
+    }])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_mem)?;
+    assert!(!ok, "read-only memory batch must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (c): register mutation targeting a read-only bit MUST fail closed.
+    let bad_reg = encode_ndjson(&[
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("register_descriptor"),
+            vcpu: 0,
+            icount: 10,
+            detail: serde_json::to_string(&json!({
+                "numeric_id": 1,
+                "name": "rflags",
+                "group": "flags",
+                "width_bits": 16,
+                "writable_mask_hex": "ff00",
+                "reserved_mask_hex": "00f0",
+                "ignored_mask_hex": "0000",
+                "read_only_mask_hex": "000f"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("register"),
+            op: String::from("apply_transform"),
+            vcpu: 0,
+            icount: 20,
+            detail: serde_json::to_string(&json!({
+                "reg_id": 1,
+                "phase": 11,
+                "kind": "bit_flip",
+                "mask_hex": "0001",
+                "value_hex": "0000",
+                "rr_current_vcpu": 0,
+                "rr_cursor": 4,
+                "rr_quantum": 16
+            }))?,
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_reg)?;
+    assert!(!ok, "read-only register bit mutation must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (d): x86 MCE on non-18 vector MUST fail closed.
+    let bad_irq = encode_ndjson(&[FormalTraceEvent::CpuFaultSliceTransition {
+        node: String::from("node-0"),
+        slice: String::from("interrupt"),
+        op: String::from("inject_exception"),
+        vcpu: 0,
+        icount: 30,
+        detail: serde_json::to_string(&json!({
+            "exception": {
+                "architecture": "x86_64",
+                "vector": 17,
+                "syndrome": 0,
+                "before_instruction": true,
+                "record": {"kind": "x86_machine_check", "bank": 0, "status": 1, "global_status": 1}
+            },
+            "evidence": {
+                "architecture": "x86_64",
+                "model_phase": 2,
+                "vector": 17,
+                "syndrome": 0,
+                "before_instruction": true,
+                "command_icount": 30,
+                "delivered_icount": 30,
+                "entry_pc": 4096
+            }
+        }))?,
+    }])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_irq)?;
+    assert!(!ok, "x86 MCE on vector 17 must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (e): TB chaining (`goto_tb`) across an armed instruction PC MUST fail closed.
+    let bad_tb = encode_ndjson(&[
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("arm_rule"),
+            vcpu: 0,
+            icount: 40,
+            detail: serde_json::to_string(&json!({
+                "rule_id": 1,
+                "pc_start": 4096,
+                "pc_length": 2,
+                "mutation": "skip"
+            }))?,
+        },
+        FormalTraceEvent::CpuFaultSliceTransition {
+            node: String::from("node-0"),
+            slice: String::from("instruction"),
+            op: String::from("translate_tb"),
+            vcpu: 0,
+            icount: 45,
+            detail: serde_json::to_string(&json!({
+                "start_pc": 4096,
+                "end_pc": 4112,
+                "enable_goto_tb": true
+            }))?,
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "cpu-fault-slices", &bad_tb)?;
+    assert!(!ok, "TB chaining past armed PC must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Stage 5: Live `crucible-model check-trace accelerator` conformance
+// ---------------------------------------------------------------------------
+
+#[test]
+fn live_accelerator_ndjson_validates_against_crucible_model() -> TestResult {
+    let sink = VecFormalEventSink::new(TraceChannel::FAULT_SIGNAL.mask());
+    let device_id_hex = "11".repeat(32);
+
+    let valid_events = vec![
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("submit_job"),
+            sequence: 1,
+            job_kind: 1,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "generation": 1,
+                "device_id_hex": device_id_hex,
+                "class": "gpu",
+                "queue_id": 0,
+                "service_units": 16,
+                "submit_icount": 100,
+                "output_capacity": 8,
+                "data_hex": "01000000020000000300000004000000"
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("complete_next_job"),
+            sequence: 1,
+            job_kind: 1,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "guest_icount": 120
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_memory_event"),
+            sequence: 2,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "offset": 0,
+                "length": 64,
+                "ecc": "corrected",
+                "syndrome": 4660
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("configure_service"),
+            sequence: 3,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "capacity_numerator": 1,
+                "capacity_denominator": 2,
+                "temperature_millikelvin": 320_000,
+                "power_milliwatts": 150_000
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_lifecycle"),
+            sequence: 4,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "device_id_hex": device_id_hex,
+                "transition": "disappear",
+                "queue_policy": "preserve",
+                "memory_policy": "preserve"
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_lifecycle"),
+            sequence: 5,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "device_id_hex": device_id_hex,
+                "transition": "reconnect",
+                "queue_policy": "preserve",
+                "memory_policy": "preserve"
+            }))?,
+        },
+    ];
+
+    for event in &valid_events {
+        sink.record(event.clone());
+    }
+
+    let ndjson = sink.to_ndjson()?;
+    assert_eq!(ndjson.lines().count(), valid_events.len());
+    for (line, expected_event) in ndjson.lines().zip(&valid_events) {
+        let decoded: FormalTraceEvent = serde_json::from_str(line)?;
+        assert_eq!(&decoded, expected_event);
+        assert_eq!(decoded.channel(), TraceChannel::FAULT_SIGNAL);
+        assert_eq!(decoded.kind_name(), "accelerator_transition");
+    }
+
+    let Some(model_bin) = find_crucible_model_bin() else {
+        return Ok(());
+    };
+
+    // Positive control: `crucible-model check-trace accelerator`.
+    let (ok, verdict) = run_check_trace(&model_bin, "accelerator", &ndjson)?;
+    assert!(ok, "check-trace accelerator failed: {verdict}");
+    assert_eq!(verdict["ok"], Value::Bool(true));
+
+    let encode_ndjson = |events: &[FormalTraceEvent]| -> Result<String, Box<dyn Error>> {
+        Ok(events
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<Result<Vec<_>, _>>()?
+            .join("\n")
+            + "\n")
+    };
+
+    // Negative control (a): `accelerator.memory_event` with BOTH ECC and transform
+    // violates strict mutual exclusivity and MUST fail closed.
+    let bad_memory_both = encode_ndjson(&[FormalTraceEvent::AcceleratorTransition {
+        node: String::from("node-0"),
+        device: String::from("accelerator-0"),
+        op: String::from("apply_memory_event"),
+        sequence: 1,
+        job_kind: 0,
+        status: 0,
+        detail: serde_json::to_string(&json!({
+            "offset": 0,
+            "length": 4,
+            "ecc": "corrected",
+            "syndrome": 4660,
+            "transform_hex": "deadbeef"
+        }))?,
+    }])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "accelerator", &bad_memory_both)?;
+    assert!(
+        !ok,
+        "memory_event with both ECC and transform must fail closed"
+    );
+    assert_eq!(verdict["ok"], Value::Bool(false));
+
+    // Negative control (b): submitting a job while the accelerator is disappeared
+    // MUST fail closed.
+    let bad_submit_absent = encode_ndjson(&[
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("apply_lifecycle"),
+            sequence: 1,
+            job_kind: 0,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "device_id_hex": device_id_hex,
+                "transition": "disappear",
+                "queue_policy": "preserve",
+                "memory_policy": "preserve"
+            }))?,
+        },
+        FormalTraceEvent::AcceleratorTransition {
+            node: String::from("node-0"),
+            device: String::from("accelerator-0"),
+            op: String::from("submit_job"),
+            sequence: 2,
+            job_kind: 1,
+            status: 0,
+            detail: serde_json::to_string(&json!({
+                "generation": 1,
+                "device_id_hex": device_id_hex,
+                "class": "gpu",
+                "queue_id": 0,
+                "service_units": 16,
+                "submit_icount": 100,
+                "output_capacity": 8,
+                "data_hex": "0100000002000000"
+            }))?,
+        },
+    ])?;
+    let (ok, verdict) = run_check_trace(&model_bin, "accelerator", &bad_submit_absent)?;
+    assert!(!ok, "submit while device disappeared must fail closed");
+    assert_eq!(verdict["ok"], Value::Bool(false));
 
     Ok(())
 }

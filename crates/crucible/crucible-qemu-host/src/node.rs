@@ -35,10 +35,12 @@ use crucible_engine::{
     SchedulerEventLogAppend, SimulationBackend, StepObservation, VirtualTime,
 };
 use crucible_qemu_protocol::guest_introspection::GuestIntrospectionRecord;
+#[cfg(test)]
+use crucible_qemu_shmem::SchedulerPreemptionKind as ShmemSchedulerPreemptionKind;
 use crucible_qemu_shmem::{
     DequeuedFaultEvent, DequeuedFaultResult, FAULT_COMMAND_FLAG_PREPARE_ONLY, FaultCapabilityRowV1,
     FaultCommandHeaderV1, FaultResultStatus, FingerprintSample as QemuFingerprintSample,
-    SchedulerPreemptionCommand, SchedulerPreemptionKind as ShmemSchedulerPreemptionKind,
+    SchedulerPreemptionCommand,
 };
 
 mod backend_impl;
@@ -46,7 +48,13 @@ mod channels;
 mod checkpoint_and_shutdown;
 mod child_handle;
 mod fault_commands;
+mod rr_trace;
 mod stepping;
+
+pub use rr_trace::{
+    DEFAULT_NODE_RR_SWITCH_QUANTUM, QemuNodeRrTraceObserver, build_scheduler_preemption_command,
+    scheduler_preemption_rr_clock_fields,
+};
 
 use backend_impl::virtual_time_from_advance_outcome;
 pub(crate) use channels::QemuQmpMachineControlChannel;
@@ -395,6 +403,8 @@ pub struct QemuNode {
     next_fault_event_sequence: u64,
     fault_event_terminal_failure: Option<String>,
     fault_coordinator_installed: bool,
+    // Observer-only formal-trace bridge; never enters checkpoints or hot-fork state.
+    rr_trace: QemuNodeRrTraceObserver,
 }
 
 impl QemuNode {
@@ -504,6 +514,26 @@ impl QemuNode {
             })?;
         self.fault_coordinator_installed = true;
         Ok(())
+    }
+
+    /// Replaces or clears the zero-perturbation formal-trace observer sink on
+    /// this node and its host-I/O servicers.
+    pub fn set_formal_sink(
+        &mut self,
+        node_id: &str,
+        sink: Option<std::sync::Arc<dyn crucible_engine::formal_trace::FormalEventSink>>,
+    ) {
+        self.rr_trace.set_formal_sink(node_id, sink.clone());
+        self.host_io_runtime.set_formal_sink(node_id, sink);
+    }
+
+    /// Pins the configured deterministic RR switch quantum reported in
+    /// [`crucible_engine::formal_trace::FormalTraceEvent::RrMachineTransition`]
+    /// observations emitted by this node.
+    #[must_use]
+    pub const fn with_rr_switch_quantum(mut self, rr_switch_quantum: u64) -> Self {
+        self.rr_trace.set_switch_quantum(rr_switch_quantum);
+        self
     }
 
     /// Returns whether a block or 9p fault coordinator is installed on this node.
@@ -663,6 +693,7 @@ impl QemuNode {
             next_fault_event_sequence: 1,
             fault_event_terminal_failure: None,
             fault_coordinator_installed: false,
+            rr_trace: QemuNodeRrTraceObserver::new(),
         }
     }
 

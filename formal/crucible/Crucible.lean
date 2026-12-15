@@ -13,9 +13,15 @@ import Crucible.Core.Rng
 import Crucible.Core.RngExec
 import Crucible.Core.Time
 import Crucible.Core.Trace
+import Crucible.Cpu.InstructionBoundary
+import Crucible.Cpu.InterruptModel
+import Crucible.Cpu.MemoryFaultBus
+import Crucible.Cpu.RegisterFile
 import Crucible.Crypto.Blake3
+import Crucible.Crypto.Sha256
 import Crucible.Crypto.StableHasher
 import Crucible.DebugGateway
+import Crucible.Device.AcceleratorExec
 import Crucible.Device.Block
 import Crucible.Device.BlockExec
 import Crucible.Device.IoCore
@@ -23,6 +29,8 @@ import Crucible.Device.NetLink
 import Crucible.Device.NetLinkExec
 import Crucible.Device.Ninep
 import Crucible.Device.NinepExec
+import Crucible.Engine.AutonomousWorld
+import Crucible.Engine.ClosedWorld
 import Crucible.Engine.FaultSignal.Binding2PC
 import Crucible.Engine.FaultSignal.Catalog
 import Crucible.Engine.FaultSignal.Evaluator
@@ -60,6 +68,7 @@ import Crucible.Protocol.Cnp
 import Crucible.Protocol.Control
 import Crucible.Protocol.FaultArena
 import Crucible.Protocol.FaultCommandAbi
+import Crucible.Protocol.NodeFaultCodec
 import Crucible.Protocol.Shmem
 import Crucible.Protocol.SpscRing
 import Crucible.Ram
@@ -67,12 +76,15 @@ import Crucible.Ram.MerkleExec
 import Crucible.Store
 import Crucible.Store.Exec
 import Crucible.Vm.Checkpoint
+import Crucible.Vm.ClockModel
+import Crucible.Vm.FaultEngine
 import Crucible.Vm.Guest
 import Crucible.Vm.HotFork
 import Crucible.Vm.IdlePlan
 import Crucible.Vm.RamPaging
 import Crucible.Vm.Registration
 import Crucible.Vm.RrBoundary
+import Crucible.Vm.RrMachine
 import Crucible.Workload
 import Crucible.Workload.Env
 import Crucible.Workload.Guidance
@@ -314,6 +326,52 @@ privilege and license boundaries.
 * `Crucible.Crypto.Blake3` — pure Lean 4.35 BLAKE3 (`hash`, `keyedHash`,
   `deriveKey`, full 1 KiB chunk Merkle tree and CV stack) with unboxed scalar
   7-round compression and structural digest-length/determinism theorems.
+* `Crucible.Crypto.Sha256` — pure Lean 4.35 FIPS 180-4 SHA-256 (`hash`,
+  `hashDomain`) for QEMU fault evidence and target-manifest authentication.
+* `Crucible.Protocol.NodeFaultCodec` — byte-exact codecs and roundtrip/rejection
+  proofs for `CRUCNOD1`, `CRUCNEV1`, `CRUCMEM1`, `CRUMBAT1`, `CRUCMER1`,
+  `CRUMBAV1`, `FaultEventHeaderV1`/`SlotV1`, `CRUCQFL1`/`CRUCLIM1` terminal
+  evidence, and all 6 target capability manifests (`CRUCRGM1`..`CRUCFSM1`).
+* `Crucible.Vm.FaultEngine` — QEMU deterministic fault-injection engine
+  lifecycle, canonical `BoundaryOrderKey` permutation confluence, non-cancelable
+  `applying`, quiescent VMState snapshot/restore, and weakened counterexamples.
+* `Crucible.Vm.RrMachine` — multi-vCPU deterministic RR execution, scheduler-to-plugin
+  preemption mailbox, deterministic IPI delivery boundary arithmetic, rational CPU
+  service capacity discipline, hangs/watchdogs, node lifecycle state policies, and
+  weakened counterexamples.
+* `Crucible.Vm.ClockModel` — architectural x86 TSC / AArch64 CNTVCT projections,
+  closed 9-source clock families, 6-mutation transforms, bounded wander, monotonicity
+  policies, overdue timer resolution, source transitions, and weakened counterexample.
+* `Crucible.Cpu.MemoryFaultBus` — sparse 4 KiB `PagedGuestRam`, atomic `AllOrNothing`
+  `memory.mutation` batch engine, 6-phase fault-aware memory access bus, retention decay,
+  deterministic DRAM rowhammer, `memory.service` ticket ledger, `memory.ecc_event`,
+  Merkle page digest sync, and weakened `partialBatchCommit_corrupts_atomicity`.
+* `Crucible.Cpu.RegisterFile` — bit-exact 256-byte `CRUCREG1` register-mutation evidence
+  codec, manifest-parameterized `ArchRegisterFile` 4-way bit partition enforcement,
+  non-target register non-interference, and weakened `mutateReadOnlyBit_violates_manifest`.
+* `Crucible.Cpu.InterruptModel` — bit-exact 192-byte `CRUCEEV1` exception-delivery evidence
+  codec, x86 MCE vector 18 & AArch64 RAS hardware-error validation, 13-family interrupt
+  delivery pipeline (`edge` consume vs `level` repend), bounded interrupt storms, and
+  weakened `dropLevelWithoutRepend_loses_level_irq`.
+* `Crucible.Cpu.InstructionBoundary` — bit-exact 608-byte `CRUCIEV1` instruction evidence
+  and 56-byte `CRUCIOP1` + 24-byte x86 port-I/O transcript codecs, `skip`/`replay`/
+  `resultCorrupt` transforms, `CRUCIBLE_FAULT_ACTIVE_INSTRUCTION` TB-split chaining
+  prohibition, and weakened `chainTbPastArmedPc_misses_transform`.
+* `Crucible.Device.AcceleratorExec` — bit-exact 4,736-byte `AcceleratorEntry`
+  wire codec, `"crucible.accelerator-entry.v1\0"` and
+  `"crucible.accelerator-job.v1\0"` BLAKE3 digests, deterministic integer-only
+  GPU/TPU/FPGA host servicer, all four `accelerator.*` fault effects, and
+  weakened `allowBothEccAndTransform_violates_exclusivity`.
+* `Crucible.Engine.ClosedWorld` — unified closed-world executable specification
+  above guest instruction execution composing all 71 canonical effects across
+  10 subsystems, dual `.event` / `.faultBoundary` resolution, inline
+  `SignalEvaluator`, live 4 KiB RAM Merkle verification, `ClosedWorldInv`, and
+  verified `Bisection.bisect` divergence localization.
+* `Crucible.Engine.AutonomousWorld` — autonomous closed-world executable
+  host+device simulator above guest CPU instruction execution with pluggable
+  `GuestModel`, built-in `AutomatonGuest`, fail-closed `FaultBindingRule`
+  routing & 7-step `FaultEngine` synthesis, hung-node scheduling exclusion,
+  `ClosedWorldInv` preservation, and exact `ClosedWorld` replay equivalence.
 * `Crucible.Crypto.StableHasher` — exact 4-lane SplitMix64 `StableHasher` and
   `MaterialHash` matching `crucible-determinism` and `crucible-engine`.
 * `Crucible.Codec.Jcs` — RFC 8785 (JCS) integer-only canonical JSON serializer

@@ -239,7 +239,7 @@ private def parseConditionFuel : Nat → Json → Except String Condition
 private def parseCondition (j : Json) : Except String Condition :=
   parseConditionFuel 64 j
 
-private def parseObservablePayload (j : Json) : Except String ObservableEventPayload := do
+def parseObservablePayload (j : Json) : Except String ObservableEventPayload := do
   let kind ← field String j "kind"
   match kind with
   | "network_delivered" =>
@@ -366,7 +366,7 @@ private def parseHostProperty (j : Json) : Except String HostProperty := do
     .ok (.reachable pred exp)
   | _ => .error s!"unknown HostProperty quantifier '{q}'"
 
-private def parseHostAssertionDef (j : Json) : Except String HostAssertionDef := do
+def parseHostAssertionDef (j : Json) : Except String HostAssertionDef := do
   .ok
     { id := ← field String j "id"
       message := fieldOr String j "message" ""
@@ -385,7 +385,7 @@ private def parseTriggerAction (j : Json) : Except String TriggerAction := do
   | "log" => .ok (.log .info (fieldOr String j "message" ""))
   | other => .error s!"unknown TriggerAction kind '{other}'"
 
-private def parseGraphEvent (j : Json) : Except String GraphEvent := do
+def parseGraphEvent (j : Json) : Except String GraphEvent := do
   let evId ← field String j "id"
   let trig ← match fieldOptObj j "trigger" with
     | some tj => .ok (some (← parseCondition tj))

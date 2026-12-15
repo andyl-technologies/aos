@@ -169,7 +169,8 @@ impl QemuNodeSet {
         debug_assert_eq!(plan.nodes.len(), replacements.len());
         for (node, replacement) in plan.nodes.into_iter().zip(replacements) {
             match replacement {
-                Some(replacement) => {
+                Some(mut replacement) => {
+                    replacement.set_formal_sink(&node.name, self.formal_sink.cloned_sink());
                     let current = self
                         .nodes
                         .get_mut(&node)

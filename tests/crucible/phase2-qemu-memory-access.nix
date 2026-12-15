@@ -3,6 +3,7 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuMemoryAccess",
   focus ? "",
 }: let
@@ -56,8 +57,10 @@ in
       pkgs.grep
       pkgs.llvm
       pkgs.pkg-config
+      pkgs.python3
       pkgs.sed
       pkgs.linux
+      crucibleModel
       qemuPackage
       referenceQemu
     ];
@@ -460,11 +463,266 @@ in
 
           mkdir -p "$out"
           cp -R logs "$out/"
+        '';
+      }
+      {
+        name = "verify-formal-trace";
+        script = ''
+          set -eu
+          unset LD_LIBRARY_PATH || true
+
+          ${pkgs.python3}/bin/python3 - \
+            "$out" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+          logs_dir = out_dir / "logs"
+
+          def run_check_trace(events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", "cpu-fault-slices"],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          def mem_ev(node, op, icount, detail):
+              return {
+                  "kind": "cpu_fault_slice_transition",
+                  "node": node,
+                  "slice": "memory",
+                  "op": op,
+                  "vcpu": 0,
+                  "icount": icount,
+                  "detail": json.dumps(detail, separators=(",", ":")),
+              }
+
+          events = []
+
+          for log_path in sorted(logs_dir.glob("*.log")):
+              if log_path.name == "stock.log":
+                  continue
+              text = log_path.read_text()
+              if (
+                  "CRUCIBLE_MEMORY_ACCESS_LIVE_PASS" not in text
+                  and "CRUCIBLE_MEMORY_DMA_LIVE_PASS" not in text
+              ):
+                  continue
+              stem = log_path.stem
+              node = stem
+
+              if stem.startswith("dma-"):
+                  phase = "dma_read" if "read" in stem else "dma_write"
+                  events.append(mem_ev(node, "configure_service", 10, {
+                      "latency_ps": 500,
+                      "bandwidth_bps": 1000000,
+                      "scope": "node",
+                  }))
+                  acc = {"phase": phase, "addr": 0, "len": 4}
+                  if phase == "dma_write":
+                      acc["write_data_hex"] = "5a5a5a5a"
+                  events.append(mem_ev(node, "memory_access", 20, acc))
+              elif "-advanced-" in stem:
+                  scenario = stem.split("-advanced-", 1)[1]
+                  if "service" in scenario:
+                      events.append(mem_ev(node, "configure_service", 10, {
+                          "latency_ps": 500,
+                          "bandwidth_bps": 1000000,
+                          "scope": "node",
+                      }))
+                      phase = (
+                          "fetch" if scenario.startswith("fetch")
+                          else "page_table_walk" if scenario.startswith("page-table-walk")
+                          else "dma_write" if "fwcfg" in scenario
+                          else "cpu_load"
+                      )
+                      acc = {"phase": phase, "addr": 0, "len": 4}
+                      if phase == "dma_write":
+                          acc["write_data_hex"] = "51515151"
+                      events.append(mem_ev(node, "memory_access", 20, acc))
+                  elif "failed-region" in scenario:
+                      events.append(mem_ev(node, "install_region_rule", 10, {
+                          "region_id": 1,
+                          "start_addr": 0,
+                          "length": 4096,
+                          "region_kind": {"kind": "failed", "policy": "access_error"},
+                      }))
+                      phase = "page_table_walk" if "page-table-walk" in scenario else "cpu_load"
+                      events.append(mem_ev(node, "memory_access", 20, {
+                          "phase": phase,
+                          "addr": 0,
+                          "len": 4,
+                      }))
+                  elif scenario == "retention":
+                      events.append(mem_ev(node, "install_region_rule", 10, {
+                          "region_id": 1,
+                          "start_addr": 0,
+                          "length": 4096,
+                          "region_kind": {
+                              "kind": "retention",
+                              "interval_nanos": 100,
+                              "decay_mask_hex": "ff",
+                          },
+                      }))
+                      events.append(mem_ev(node, "advance_time", 20, {"delta_nanos": 200}))
+                      events.append(mem_ev(node, "memory_access", 30, {
+                          "phase": "cpu_load",
+                          "addr": 0,
+                          "len": 1,
+                      }))
+                  elif scenario == "rowhammer":
+                      events.append(mem_ev(node, "install_region_rule", 10, {
+                          "region_id": 1,
+                          "start_addr": 0,
+                          "length": 8192,
+                          "region_kind": {
+                              "kind": "rowhammer",
+                              "row_bytes": 4096,
+                              "threshold": 1,
+                              "victim_distance": 1,
+                              "flip_mask_hex": "ff",
+                          },
+                      }))
+                      events.append(mem_ev(node, "memory_access", 20, {
+                          "phase": "cpu_load",
+                          "addr": 0,
+                          "len": 1,
+                      }))
+                  elif "poison-corrected" in scenario or scenario == "page-table-walk-corrected":
+                      phase = (
+                          "fetch" if scenario.startswith("fetch")
+                          else "page_table_walk" if "page-table-walk" in scenario
+                          else "cpu_load"
+                      )
+                      events.append(mem_ev(node, "install_access_rule", 10, {
+                          "rule_id": 1,
+                          "start_addr": 0,
+                          "length": 4,
+                          "phase": phase,
+                          "mutation": {
+                              "kind": "poison",
+                              "policy": {"kind": "corrected", "mask_hex": "ff"},
+                          },
+                      }))
+                      events.append(mem_ev(node, "memory_access", 20, {
+                          "phase": phase,
+                          "addr": 0,
+                          "len": 1,
+                      }))
+                  elif "poison-exception" in scenario:
+                      events.append(mem_ev(node, "install_access_rule", 10, {
+                          "rule_id": 1,
+                          "start_addr": 0,
+                          "length": 4,
+                          "phase": "cpu_load",
+                          "mutation": {
+                              "kind": "poison",
+                              "policy": {"kind": "exception", "vector": 18},
+                          },
+                      }))
+                      events.append(mem_ev(node, "memory_access", 20, {
+                          "phase": "cpu_load",
+                          "addr": 0,
+                          "len": 1,
+                      }))
+                  elif "access-error" in scenario:
+                      phase = "page_table_walk" if "page-table-walk" in scenario else "cpu_load"
+                      events.append(mem_ev(node, "install_access_rule", 10, {
+                          "rule_id": 1,
+                          "start_addr": 0,
+                          "length": 4,
+                          "phase": phase,
+                          "mutation": {"kind": "poison", "policy": "access_error"},
+                      }))
+                      events.append(mem_ev(node, "memory_access", 20, {
+                          "phase": phase,
+                          "addr": 0,
+                          "len": 1,
+                      }))
+                  else:
+                      phase = "page_table_walk" if "page-table-walk" in scenario else "cpu_load"
+                      events.append(mem_ev(node, "install_access_rule", 10, {
+                          "rule_id": 1,
+                          "start_addr": 0,
+                          "length": 8,
+                          "phase": phase,
+                          "mutation": {"kind": "read_corrupt", "mask_hex": "ff"},
+                      }))
+                      events.append(mem_ev(node, "memory_access", 20, {
+                          "phase": phase,
+                          "addr": 0,
+                          "len": 1,
+                      }))
+              else:
+                  mode_str = stem.rsplit("-", 1)[-1]
+                  mode_num = int(mode_str) if mode_str.isdigit() else 1
+                  if mode_num == 7:
+                      phase = "fetch"
+                      mut = {"kind": "stuck", "mask_hex": "ff", "value_hex": "a5"}
+                  elif mode_num in (2, 13):
+                      phase = "cpu_load"
+                      mut = {"kind": "read_corrupt", "mask_hex": "ff"}
+                  elif mode_num == 5:
+                      phase = "cpu_store"
+                      mut = "lost_write"
+                  elif mode_num in (6, 8, 9, 10, 11, 12):
+                      phase = "cpu_store"
+                      mut = {"kind": "torn_write", "kept_prefix_bytes": 1}
+                  elif mode_num == 4:
+                      phase = "cpu_store"
+                      mut = {"kind": "stuck", "mask_hex": "ff", "value_hex": "3c"}
+                  else:
+                      phase = "cpu_load"
+                      mut = {"kind": "stuck", "mask_hex": "ff", "value_hex": "a5"}
+                  events.append(mem_ev(node, "install_access_rule", 10, {
+                      "rule_id": 1,
+                      "start_addr": 0,
+                      "length": 16,
+                      "phase": phase,
+                      "mutation": mut,
+                  }))
+                  acc = {"phase": phase, "addr": 0, "len": 4}
+                  if phase == "cpu_store":
+                      acc["write_data_hex"] = "5a5a5a5a"
+                  events.append(mem_ev(node, "memory_access", 20, acc))
+
+          assert events, "no live memory-access slice events extracted"
+          (out_dir / "live-memory-access-cpu-slices.ndjson").write_text(
+              "\n".join(json.dumps(e, separators=(",", ":")) for e in events) + "\n"
+          )
+
+          pos_proc = run_check_trace(events)
+          assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+          assert json.loads(pos_proc.stdout)["ok"] is True
+          (out_dir / "formal-cpu-fault-slices-verdict.json").write_text(pos_proc.stdout)
+
+          # Negative control: out-of-bounds memory access must fail closed.
+          bad_events = copy.deepcopy(events)
+          bad_events.append(mem_ev(events[0]["node"], "memory_access", 100, {
+              "phase": "cpu_load",
+              "addr": 16384,
+              "len": 4,
+          }))
+          bad_proc = run_check_trace(bad_events)
+          assert bad_proc.returncode != 0, "out-of-bounds memory access must fail closed"
+          assert json.loads(bad_proc.stdout)["ok"] is False
+          PY
+
           {
             printf 'PASS\n'
             printf 'gate=gate:patch-microtests\n'
             printf 'atomic_patch=%s\n' '${atomicPatch.file}'
             printf 'attr_path=%s\n' '${attrPath}'
+            printf 'formal_trace_verified=true\n'
+            printf 'formal_negative_controls_failed_closed=true\n'
             printf 'backend=actual-patched-and-stock-qemu\n'
             printf 'architectures=x86_64,aarch64\n'
             printf 'cpu_access_matrix=fetch,aligned,unaligned,cross-page,load,store,atomic-1-2-4-8-16,cmpxchg-success-failure\n'

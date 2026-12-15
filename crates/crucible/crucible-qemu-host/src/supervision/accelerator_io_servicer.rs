@@ -8,11 +8,16 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::BorrowedFd;
+use std::sync::Arc;
 
+use crucible_engine::formal_trace::{
+    FormalEventSink, FormalSinkSlot, FormalTraceEvent, TraceChannel,
+};
 use crucible_qemu_shmem::{
     ACCELERATOR_STATUS_CANCELLED, AcceleratorClass, AcceleratorEntry, MappedSetupRegion,
     MappedSetupRegionAccessError, SetupRegionMapError, mmap_setup_region,
 };
+use serde_json::json;
 use thiserror::Error;
 
 const STATUS_MALFORMED_JOB: u16 = 1;
@@ -46,6 +51,8 @@ pub struct QemuLiveAcceleratorServicer {
     region: MappedSetupRegion,
     vm_slot: u32,
     pending: BTreeMap<(u64, u64), PendingAcceleratorCompletion>,
+    node_id: Option<String>,
+    formal_sink: FormalSinkSlot,
 }
 
 impl QemuLiveAcceleratorServicer {
@@ -63,6 +70,8 @@ impl QemuLiveAcceleratorServicer {
         let checkpoint = self.checkpoint();
         let mut continuation = Self::from_shmem_fd(shmem_fd, region_len, checkpoint.vm_slot)?;
         continuation.restore_checkpoint(&checkpoint)?;
+        continuation.node_id = self.node_id.clone();
+        continuation.formal_sink = self.formal_sink.clone();
         Ok(continuation)
     }
 
@@ -83,7 +92,89 @@ impl QemuLiveAcceleratorServicer {
             region,
             vm_slot,
             pending: BTreeMap::new(),
+            node_id: None,
+            formal_sink: FormalSinkSlot::none(),
         })
+    }
+
+    /// Attaches a zero-perturbation formal-trace observer sink to this servicer.
+    ///
+    /// [`FormalTraceEvent::AcceleratorTransition`] events (`submit`, `complete`,
+    /// `cancel`) are emitted lazily on [`TraceChannel::FAULT_SIGNAL`] and never
+    /// allocate, enter checkpoints, or influence simulation state when disabled.
+    #[must_use]
+    pub fn with_formal_sink(mut self, sink: Arc<dyn FormalEventSink>) -> Self {
+        self.set_formal_sink(Some(sink));
+        self
+    }
+
+    /// Replaces or clears the formal-trace observer sink attached to this servicer.
+    pub fn set_formal_sink(&mut self, sink: Option<Arc<dyn FormalEventSink>>) {
+        self.formal_sink.set(sink);
+    }
+
+    /// Sets the logical node identifier stamped on emitted formal trace events.
+    #[must_use]
+    pub fn with_node_id(mut self, node_id: impl Into<String>) -> Self {
+        self.set_node_id(node_id);
+        self
+    }
+
+    /// Replaces the logical node identifier stamped on emitted formal trace events.
+    pub fn set_node_id(&mut self, node_id: impl Into<String>) {
+        self.node_id = Some(node_id.into());
+    }
+
+    fn trace_node_id(&self) -> String {
+        self.node_id
+            .clone()
+            .unwrap_or_else(|| format!("vm-slot-{}", self.vm_slot))
+    }
+
+    fn emit_submit_or_cancel_trace(&self, request: AcceleratorEntry, op: &'static str) {
+        self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+            let device_hex = encode_lower_hex(&request.device_id());
+            let data_hex = request.data().map(encode_lower_hex).unwrap_or_default();
+            let detail = json!({
+                "generation": request.generation(),
+                "device_id_hex": device_hex,
+                "class": accelerator_class_name(request.class()),
+                "queue_id": request.queue_id(),
+                "service_units": request.service_units(),
+                "submit_icount": request.submit_icount(),
+                "output_capacity": request.output_capacity(),
+                "data_hex": data_hex,
+            });
+            FormalTraceEvent::AcceleratorTransition {
+                node: self.trace_node_id(),
+                device: device_hex,
+                op: op.to_owned(),
+                sequence: request.sequence(),
+                job_kind: request.job_kind(),
+                status: request.status(),
+                detail: detail.to_string(),
+            }
+        });
+    }
+
+    fn emit_complete_trace(&self, completion: AcceleratorEntry, guest_icount: u64) {
+        self.formal_sink.emit(TraceChannel::FAULT_SIGNAL, || {
+            let device_hex = encode_lower_hex(&completion.device_id());
+            let detail = json!({
+                "guest_icount": guest_icount,
+                "generation": completion.generation(),
+                "queue_id": completion.queue_id(),
+            });
+            FormalTraceEvent::AcceleratorTransition {
+                node: self.trace_node_id(),
+                device: device_hex,
+                op: String::from("complete"),
+                sequence: completion.sequence(),
+                job_kind: completion.job_kind(),
+                status: completion.status(),
+                detail: detail.to_string(),
+            }
+        });
     }
 
     /// Returns the earliest pending completion coordinate.
@@ -159,6 +250,7 @@ impl QemuLiveAcceleratorServicer {
                         completion,
                     },
                 );
+                self.emit_submit_or_cancel_trace(request, "cancel");
                 step.processed += 1;
                 continue;
             }
@@ -183,6 +275,7 @@ impl QemuLiveAcceleratorServicer {
                     completion,
                 },
             );
+            self.emit_submit_or_cancel_trace(request, "submit");
             step.processed += 1;
         }
 
@@ -209,6 +302,7 @@ impl QemuLiveAcceleratorServicer {
                     .map_err(|source| QemuLiveAcceleratorServicerError::Ring { source })?;
             }
             self.pending.remove(&identity);
+            self.emit_complete_trace(completion, guest_icount);
             step.delivered += 1;
         }
         Ok(step)
@@ -393,6 +487,25 @@ impl<'a> AcceleratorCheckpointReader<'a> {
             Err(QemuLiveAcceleratorServicerError::InvalidCheckpoint)
         }
     }
+}
+
+fn accelerator_class_name(class: u16) -> &'static str {
+    match class {
+        1 => "gpu",
+        2 => "tpu",
+        3 => "fpga",
+        _ => "unknown",
+    }
+}
+
+fn encode_lower_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(char::from(HEX[usize::from(byte >> 4)]));
+        out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+    }
+    out
 }
 
 fn same_job_envelope(request: AcceleratorEntry, completion: AcceleratorEntry) -> bool {

@@ -17,6 +17,7 @@ impl QemuNodeSet {
             parked_campaign_markers: BTreeMap::new(),
             retained_observable_events: Vec::new(),
             last_host_parallelism: None,
+            formal_sink: crucible_engine::formal_trace::FormalSinkSlot::none(),
         }
     }
 

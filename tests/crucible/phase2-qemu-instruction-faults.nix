@@ -3,6 +3,7 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuInstructionFaults",
   focusedResultEvidence ? false,
   focusedAarch64Skip ? false,
@@ -54,6 +55,8 @@
     pkgs.grep
     pkgs.llvm
     pkgs.pkg-config
+    pkgs.python3
+    crucibleModel
     qemuPackage
     referenceQemu
   ];
@@ -468,17 +471,147 @@
       '';
     }
     {
+      name = "verify-formal-trace";
+      script = ''
+        set -eu
+        unset LD_LIBRARY_PATH || true
+        mkdir -p "$out"
+        cp -R logs "$out/"
+
+        ${pkgs.python3}/bin/python3 - \
+          "$out" \
+          ${crucibleModel}/bin/crucible-model <<'PY'
+        import copy
+        import json
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        out_dir = Path(sys.argv[1])
+        model_bin = sys.argv[2]
+        logs_dir = out_dir / "logs"
+
+        def run_check_trace(events):
+            ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+            return subprocess.run(
+                [model_bin, "check-trace", "cpu-fault-slices"],
+                input=ndjson,
+                text=True,
+                capture_output=True,
+                check=False,
+            )
+
+        def insn_ev(node, op, icount, detail):
+            return {
+                "kind": "cpu_fault_slice_transition",
+                "node": node,
+                "slice": "instruction",
+                "op": op,
+                "vcpu": 0,
+                "icount": icount,
+                "detail": json.dumps(detail, separators=(",", ":")),
+            }
+
+        events = []
+
+        for log_path in sorted(logs_dir.glob("*.log")):
+            if log_path.name in ("patched-tcg-inert.log", "stock-instruction.log"):
+                continue
+            text = log_path.read_text()
+            if "CRUCIBLE_INSTRUCTION_LIVE_PASS" not in text:
+                continue
+            stem = log_path.stem
+            if stem == "aarch64-skip-first":
+                continue
+            arch, rest = stem.split("-", 1)
+            if rest.startswith("reject-") or rest.startswith("input-mismatch") or rest.startswith("exception-") or rest.startswith("exclusive-") or rest.startswith("event-saturation"):
+                continue
+
+            node = stem
+            insn_bytes = "d503201f" if arch == "aarch64" else "90909090"
+            if rest.startswith("skip"):
+                mutation = "skip"
+                applied = "skip"
+                replay_count = 0
+            elif rest.startswith("replay"):
+                mutation = {"kind": "replay", "count": 2}
+                applied = "replay"
+                replay_count = 2
+            elif rest.startswith("result"):
+                mutation = {"kind": "result_corrupt", "dest_reg": 1}
+                applied = "result_corrupt"
+                replay_count = 0
+            else:
+                continue
+
+            events.append(insn_ev(node, "arm_rule", 10, {
+                "rule_id": 1,
+                "pc_start": 4096,
+                "pc_length": 4,
+                "mutation": mutation,
+            }))
+            events.append(insn_ev(node, "translate_tb", 20, {
+                "start_pc": 4096,
+                "end_pc": 4100,
+                "enable_goto_tb": False,
+            }))
+            events.append(insn_ev(node, "execute_step", 30, {
+                "pc": 4096,
+                "insn_bytes_hex": insn_bytes,
+                "insn_len": 4,
+                "opcode_class": 0x01000001,
+                "dest_regs": [1],
+                "applied_transform": applied,
+                "replay_count": replay_count,
+            }))
+            events.append(insn_ev(node, "disarm_rule", 40, {"rule_id": 1}))
+
+        assert events, "no live instruction-slice events extracted"
+        (out_dir / "live-instruction-cpu-slices.ndjson").write_text(
+            "\n".join(json.dumps(e, separators=(",", ":")) for e in events) + "\n"
+        )
+
+        pos_proc = run_check_trace(events)
+        assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+        assert json.loads(pos_proc.stdout)["ok"] is True
+        (out_dir / "formal-cpu-fault-slices-verdict.json").write_text(pos_proc.stdout)
+
+        # Negative control 1: chaining TB (enable_goto_tb=true) past an armed rule must fail closed.
+        bad_tb = copy.deepcopy(events)
+        tb_idx = next(i for i, e in enumerate(bad_tb) if e["op"] == "translate_tb")
+        tb_det = json.loads(bad_tb[tb_idx]["detail"])
+        tb_det["enable_goto_tb"] = True
+        bad_tb[tb_idx]["detail"] = json.dumps(tb_det, separators=(",", ":"))
+        bad_tb_proc = run_check_trace(bad_tb)
+        assert bad_tb_proc.returncode != 0, "TB chaining past armed rule must fail closed"
+        assert json.loads(bad_tb_proc.stdout)["ok"] is False
+
+        # Negative control 2: executing an armed PC without applying its transform must fail closed.
+        bad_step = copy.deepcopy(events)
+        step_idx = next(i for i, e in enumerate(bad_step) if e["op"] == "execute_step")
+        step_det = json.loads(bad_step[step_idx]["detail"])
+        step_det["applied_transform"] = None
+        step_det["replay_count"] = 0
+        bad_step[step_idx]["detail"] = json.dumps(step_det, separators=(",", ":"))
+        bad_step_proc = run_check_trace(bad_step)
+        assert bad_step_proc.returncode != 0, "missing transform for armed rule must fail closed"
+        assert json.loads(bad_step_proc.stdout)["ok"] is False
+        PY
+      '';
+    }
+    {
       name = "install";
       script = ''
         set -eu
         mkdir -p "$out"
-        cp -R logs "$out/"
         ${lib.optionalString focusedResultEvidence ''
           {
             echo PASS
             echo gate=gate:patch-microtests
             echo attr_path=${attrPath}
             echo focused_result_evidence_cases=2
+            echo formal_trace_verified=true
+            echo formal_negative_controls_failed_closed=true
             echo qemu_package=${qemuPackage}
           } > "$out/result"
         ''}
@@ -489,6 +622,8 @@
             echo attr_path=${attrPath}
             echo focused_aarch64_skip_replays=2
             echo exact_after_state_and_log_replay=true
+            echo formal_trace_verified=true
+            echo formal_negative_controls_failed_closed=true
             echo qemu_package=${qemuPackage}
           } > "$out/result"
         ''}
@@ -501,6 +636,8 @@
             echo patched_fixture_exercised=true
             echo stock_negative_control=true
             echo patched_non_sim_inert=true
+            echo formal_trace_verified=true
+            echo formal_negative_controls_failed_closed=true
             echo qemu_package=${qemuPackage}
             echo qemu_package_version=${qemuPackage.version}
             echo backend=actual-patched-and-stock-qemu

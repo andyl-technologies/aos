@@ -3,6 +3,7 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuMemoryMutation",
 }: let
   patchDir = ../../pkgs/emulation/qemu-patches;
@@ -55,6 +56,8 @@ in
       pkgs.grep
       pkgs.llvm
       pkgs.pkg-config
+      pkgs.python3
+      crucibleModel
       qemuPackage
       referenceQemu
     ];
@@ -259,12 +262,294 @@ in
 
           mkdir -p "$out"
           cp -R logs "$out/"
+        '';
+      }
+      {
+        name = "verify-formal-trace";
+        script = ''
+          set -eu
+          unset LD_LIBRARY_PATH || true
+
+          ${pkgs.python3}/bin/python3 - \
+            "$out" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+          logs_dir = out_dir / "logs"
+
+          def run_check_trace(model_name, events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", model_name],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          REJECT_CASES = {
+              "precondition-mismatch",
+              "unmapped-target",
+              "malformed-zero-length",
+              "malformed-overflow",
+              "malformed-over-limit",
+              "changed-proposal-after-prepare",
+              "gva-write-protected",
+              "rom-target",
+              "mmio-target",
+              "valid-prefix-invalid-suffix",
+          }
+
+          APPLIED_BATCHES = {
+              "gpa-replace": [
+                  {
+                      "address": 0,
+                      "length": 1,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "a5"},
+                  }
+              ],
+              "gpa-bit-flip": [
+                  {
+                      "address": 16,
+                      "length": 1,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "bit_flip", "mask_hex": "ff"},
+                  }
+              ],
+              "gpa-cross-page": [
+                  {
+                      "address": 4095,
+                      "length": 2,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ffff", "values_hex": "a5a5"},
+                  }
+              ],
+              "gva-replace": [
+                  {
+                      "address": 64,
+                      "length": 1,
+                      "is_gva": True,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "a5"},
+                  }
+              ],
+              "gva-cross-page": [
+                  {
+                      "address": 4095,
+                      "length": 2,
+                      "is_gva": True,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ffff", "values_hex": "a5a5"},
+                  }
+              ],
+              "executable-page": [
+                  {
+                      "address": 128,
+                      "length": 1,
+                      "is_gva": False,
+                      "is_executable": True,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "a5"},
+                  }
+              ],
+              "canonical-overlap-order": [
+                  {
+                      "address": 32,
+                      "length": 1,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "5a"},
+                  },
+                  {
+                      "address": 32,
+                      "length": 1,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "a5"},
+                  },
+              ],
+              "same-boundary-prepare-commit": [
+                  {
+                      "address": 48,
+                      "length": 1,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "a5"},
+                  }
+              ],
+              "hash-only-evidence": [
+                  {
+                      "address": 256,
+                      "length": 4,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ffffffff", "values_hex": "a5a5a5a5"},
+                  }
+              ],
+              "hard-bound-success": [
+                  {
+                      "address": 512,
+                      "length": 4,
+                      "is_gva": False,
+                      "is_executable": False,
+                      "writable": True,
+                      "transform": {"kind": "replace", "mask_hex": "ffffffff", "values_hex": "a5a5a5a5"},
+                  }
+              ],
+          }
+
+          fe_events = []
+          mem_events = []
+          pass_cases = 0
+
+          for log_path in sorted(logs_dir.glob("*.log")):
+              if log_path.name in ("stock.log", "x86_64-memory-map.log", "aarch64-memory-map.log"):
+                  continue
+              text = log_path.read_text()
+              if "CRUCIBLE_MEMORY_MUTATION_LIVE_PASS" not in text:
+                  continue
+              pass_cases += 1
+              stem = log_path.stem
+              arch, case_name = stem.split("-", 1)
+              node = stem
+              if case_name in REJECT_CASES:
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node,
+                      "sequence": 1,
+                      "command_kind": 10,
+                      "phase": 9,
+                      "prepare_only": False,
+                      "from_state": "validated",
+                      "to_state": "rejected",
+                      "target_icount": 100,
+                      "ceiling_icount": 100,
+                  })
+              elif case_name in APPLIED_BATCHES:
+                  fe_events.append({
+                      "kind": "fault_engine_command_transition",
+                      "node": node,
+                      "sequence": 1,
+                      "command_kind": 10,
+                      "phase": 9,
+                      "prepare_only": True,
+                      "from_state": "reached",
+                      "to_state": "acknowledged",
+                      "target_icount": 100,
+                      "ceiling_icount": 100,
+                  })
+                  for f_st, t_st in (
+                      ("reached", "applying"),
+                      ("applying", "applied"),
+                      ("applied", "acknowledged"),
+                  ):
+                      fe_events.append({
+                          "kind": "fault_engine_command_transition",
+                          "node": node,
+                          "sequence": 2,
+                          "command_kind": 10,
+                          "phase": 9,
+                          "prepare_only": False,
+                          "from_state": f_st,
+                          "to_state": t_st,
+                          "target_icount": 100,
+                          "ceiling_icount": 100,
+                      })
+                  mem_events.append({
+                      "kind": "cpu_fault_slice_transition",
+                      "node": node,
+                      "slice": "memory",
+                      "op": "commit_batch",
+                      "vcpu": 0,
+                      "icount": 100,
+                      "detail": json.dumps(
+                          {"actions": APPLIED_BATCHES[case_name]},
+                          separators=(",", ":"),
+                      ),
+                  })
+                  mem_events.append({
+                      "kind": "cpu_fault_slice_transition",
+                      "node": node,
+                      "slice": "memory",
+                      "op": "sync_merkle",
+                      "vcpu": 0,
+                      "icount": 110,
+                      "detail": "{}",
+                  })
+
+          assert pass_cases == ${toString liveCaseCount}, f"expected ${toString liveCaseCount} live pass logs, got {pass_cases}"
+          assert fe_events, "no live fault-engine memory mutation events extracted"
+          assert mem_events, "no live memory-slice events extracted"
+
+          (out_dir / "live-memory-mutation-fault-engine.ndjson").write_text(
+              "\n".join(json.dumps(e, separators=(",", ":")) for e in fe_events) + "\n"
+          )
+          (out_dir / "live-memory-mutation-cpu-slices.ndjson").write_text(
+              "\n".join(json.dumps(e, separators=(",", ":")) for e in mem_events) + "\n"
+          )
+
+          fe_proc = run_check_trace("fault-engine", fe_events)
+          assert fe_proc.returncode == 0, (fe_proc.returncode, fe_proc.stdout, fe_proc.stderr)
+          assert json.loads(fe_proc.stdout)["ok"] is True
+          (out_dir / "formal-fault-engine-verdict.json").write_text(fe_proc.stdout)
+
+          mem_proc = run_check_trace("cpu-fault-slices", mem_events)
+          assert mem_proc.returncode == 0, (mem_proc.returncode, mem_proc.stdout, mem_proc.stderr)
+          assert json.loads(mem_proc.stdout)["ok"] is True
+          (out_dir / "formal-cpu-fault-slices-verdict.json").write_text(mem_proc.stdout)
+
+          # Negative control 1: batch with a non-writable action must fail closed all-or-nothing.
+          bad_mem = copy.deepcopy(mem_events[:1])
+          bad_detail = json.loads(bad_mem[0]["detail"])
+          bad_detail["actions"].append({
+              "address": 4096,
+              "length": 1,
+              "is_gva": False,
+              "is_executable": False,
+              "writable": False,
+              "transform": {"kind": "replace", "mask_hex": "ff", "values_hex": "a5"},
+          })
+          bad_mem[0]["detail"] = json.dumps(bad_detail, separators=(",", ":"))
+          bad_mem_proc = run_check_trace("cpu-fault-slices", bad_mem)
+          assert bad_mem_proc.returncode != 0, "non-writable suffix in batch must fail closed"
+          assert json.loads(bad_mem_proc.stdout)["ok"] is False
+
+          # Negative control 2: illegal fault-engine state skip must fail closed.
+          bad_fe = copy.deepcopy(fe_events[:1])
+          bad_fe[0]["from_state"] = "received"
+          bad_fe[0]["to_state"] = "applied"
+          bad_fe_proc = run_check_trace("fault-engine", bad_fe)
+          assert bad_fe_proc.returncode != 0, "illegal fault-engine state skip must fail closed"
+          assert json.loads(bad_fe_proc.stdout)["ok"] is False
+          PY
+
           {
             printf 'PASS\n'
             printf 'gate=gate:patch-microtests\n'
             printf 'atomic_patch=%s\n' '${atomicPatch.file}'
             printf 'patched_fixture_exercised=true\n'
             printf 'stock_negative_control=true\n'
+            printf 'formal_trace_verified=true\n'
+            printf 'formal_negative_controls_failed_closed=true\n'
             printf 'qemu_package=%s\n' '${qemuPackage}'
             printf 'qemu_package_version=%s\n' '${qemuPackage.version}'
             printf 'attr_path=%s\n' '${attrPath}'

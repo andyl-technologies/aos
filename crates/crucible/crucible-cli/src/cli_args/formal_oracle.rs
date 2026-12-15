@@ -16,6 +16,28 @@ use super::*;
 /// `--formal-model <MODEL>` sidecar spawning.
 pub(crate) const CRUCIBLE_MODEL_ENV: &str = "CRUCIBLE_MODEL";
 
+/// Sub-quantum formal oracle models automatically attached by
+/// `--formal-resolution fault-boundary`.
+pub(crate) const FAULT_BOUNDARY_FORMAL_MODELS: [&str; 4] = [
+    "fault-engine",
+    "rr-clock",
+    "cpu-fault-slices",
+    "accelerator",
+];
+
+/// Validation resolution level controlling which formal oracle layers are attached.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, clap::ValueEnum)]
+pub(crate) enum FormalResolution {
+    /// Validate event-level control, scheduler, and workload boundaries only.
+    #[default]
+    Event,
+    /// Automatically attach sub-quantum fault-boundary and co-simulated accelerator oracles.
+    #[value(name = "fault-boundary", alias = "fault_boundary")]
+    FaultBoundary,
+    /// Reserved for future instruction-level ISA-execution verification (Layers 4-5).
+    Instruction,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
 pub(crate) enum TraceProfileArg {
     /// Compute the minimal channel mask from attached oracles.
@@ -162,6 +184,14 @@ pub(crate) struct FormalOracleArgs {
         default_value_t = AbstractDedupArg::Soft
     )]
     pub(crate) abstract_dedup: AbstractDedupArg,
+    /// Formal validation resolution level. Default: event.
+    #[arg(
+        long,
+        value_enum,
+        value_name = "event|fault-boundary|instruction",
+        default_value_t = FormalResolution::Event
+    )]
+    pub(crate) formal_resolution: FormalResolution,
 }
 
 impl FormalOracleArgs {
@@ -211,6 +241,7 @@ impl FormalOracleArgs {
     /// Validates static CLI flag syntax and constructs the baseline trace config
     /// before launching any backend or oracle.
     pub(crate) fn validate_static(&self) -> Result<(), CliError> {
+        let _models = self.effective_formal_models()?;
         let _trace_config = self.resolve_trace_config(&[])?;
         let _mode = self.oracle_mode.oracle_mode();
         let _encoding = self.oracle_encoding.oracle_encoding();
@@ -218,7 +249,48 @@ impl FormalOracleArgs {
         Ok(())
     }
 
+    /// Resolves the ordered list of built-in `crucible-model` sidecars to spawn
+    /// for the configured `--formal-resolution` and `--formal-model` arguments.
+    ///
+    /// - [`FormalResolution::Event`] returns only explicitly configured
+    ///   `--formal-model` entries.
+    /// - [`FormalResolution::FaultBoundary`] appends the four sub-quantum
+    ///   fault-boundary models (`fault-engine`, `rr-clock`, `cpu-fault-slices`,
+    ///   `accelerator`) without duplicating user-supplied entries while
+    ///   preserving user order.
+    /// - [`FormalResolution::Instruction`] fails closed because instruction-level
+    ///   execution is reserved for future ISA-execution layers (Layers 4-5).
+    pub(crate) fn effective_formal_models(&self) -> Result<Vec<String>, CliError> {
+        match self.formal_resolution {
+            FormalResolution::Event => Ok(self.formal_model.clone()),
+            FormalResolution::FaultBoundary => {
+                let mut models = Vec::with_capacity(
+                    self.formal_model.len() + FAULT_BOUNDARY_FORMAL_MODELS.len(),
+                );
+                for model in &self.formal_model {
+                    if !models.iter().any(|existing| existing == model) {
+                        models.push(model.clone());
+                    }
+                }
+                for model in FAULT_BOUNDARY_FORMAL_MODELS {
+                    if !models.iter().any(|existing| existing == model) {
+                        models.push(model.to_owned());
+                    }
+                }
+                Ok(models)
+            }
+            FormalResolution::Instruction => Err(usage_error(
+                "--formal-resolution instruction is not yet supported: instruction-level \
+                 execution is reserved for future ISA-execution layers (Layers 4-5); \
+                 use `--formal-resolution event` or `--formal-resolution fault-boundary`",
+            )),
+        }
+    }
+
     fn validate_flag_syntax(&self) -> Result<(), CliError> {
+        if self.formal_resolution == FormalResolution::Instruction {
+            let _ = self.effective_formal_models()?;
+        }
         for model in &self.formal_model {
             if model.trim().is_empty() {
                 return Err(usage_error("--formal-model must not be empty"));
@@ -238,11 +310,13 @@ impl FormalOracleArgs {
         Ok(())
     }
 
-    /// Returns `true` when at least one `--formal-model` or `--workload-oracle`
-    /// sidecar was requested.
+    /// Returns `true` when at least one `--formal-model`, `--workload-oracle`,
+    /// or non-default `--formal-resolution` sidecar set was requested.
     #[must_use]
     pub(crate) fn has_attached_oracles(&self) -> bool {
-        !self.formal_model.is_empty() || !self.workload_oracle.is_empty()
+        !self.formal_model.is_empty()
+            || !self.workload_oracle.is_empty()
+            || self.formal_resolution != FormalResolution::Event
     }
 
     /// Returns `true` when any explicit trace profile or channel override flag
@@ -254,19 +328,21 @@ impl FormalOracleArgs {
             || !self.trace_disable.is_empty()
     }
 
-    /// Returns `true` when formal oracle attachment or explicit trace routing
-    /// must be wired into the session or lifecycle.
+    /// Returns `true` when formal oracle attachment, non-default formal
+    /// resolution, or explicit trace routing must be wired into the session or
+    /// lifecycle.
     #[must_use]
     pub(crate) fn is_active(&self) -> bool {
         self.has_attached_oracles() || self.has_explicit_trace_config()
     }
 
-    /// Fails closed when local sidecar flags (`--formal-model` or
-    /// `--workload-oracle`) are combined with a remote `--daemon` target.
+    /// Fails closed when local sidecar flags (`--formal-model`,
+    /// `--workload-oracle`, or non-default `--formal-resolution`) are combined
+    /// with a remote `--daemon` target.
     pub(crate) fn reject_for_remote_daemon(&self, subcommand: &str) -> Result<(), CliError> {
         if self.has_attached_oracles() {
             return Err(usage_error(format!(
-                "--formal-model and --workload-oracle spawn local formal oracle sidecars and cannot be used with remote --daemon in `{subcommand}`"
+                "--formal-model, --workload-oracle, and --formal-resolution spawn local formal oracle sidecars and cannot be used with remote --daemon in `{subcommand}`"
             )));
         }
         Ok(())
@@ -277,20 +353,27 @@ impl FormalOracleArgs {
     /// validates the resolved [`crucible_engine::TraceConfig`] fail-closed
     /// before any VM or session launches.
     pub(crate) fn spawn_and_resolve(&self) -> Result<ResolvedFormalOracles, CliError> {
+        let model_program = std::env::var_os(CRUCIBLE_MODEL_ENV)
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| OsString::from("crucible-model"));
+        self.spawn_and_resolve_with_model_program(&model_program)
+    }
+
+    pub(crate) fn spawn_and_resolve_with_model_program(
+        &self,
+        model_program: &std::ffi::OsStr,
+    ) -> Result<ResolvedFormalOracles, CliError> {
         self.validate_flag_syntax()?;
+        let effective_models = self.effective_formal_models()?;
 
         let mode = self.oracle_mode.oracle_mode();
         let encoding = self.oracle_encoding.oracle_encoding();
         let dedup_mode = self.abstract_dedup.abstract_dedup_mode();
 
-        let model_program = std::env::var_os(CRUCIBLE_MODEL_ENV)
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| OsString::from("crucible-model"));
-
-        let mut spawned = Vec::with_capacity(self.formal_model.len() + self.workload_oracle.len());
-        for model in &self.formal_model {
+        let mut spawned = Vec::with_capacity(effective_models.len() + self.workload_oracle.len());
+        for model in &effective_models {
             let client = crucible_session::FormalOracleClient::spawn_command(
-                &model_program,
+                model_program,
                 ["serve", model.as_str()],
                 mode,
                 encoding,
@@ -298,7 +381,7 @@ impl FormalOracleArgs {
             .map_err(|error| {
                 backend_error(format!(
                     "failed to spawn formal model oracle `{model}` via `{}`: {error}",
-                    Path::new(&model_program).display()
+                    Path::new(model_program).display()
                 ))
             })?;
             spawned.push(client);
@@ -781,6 +864,7 @@ mod tests {
             "--oracle-mode",
             "--oracle-encoding",
             "--abstract-dedup",
+            "--formal-resolution",
         ];
 
         for sub in ["replay", "debug"] {
@@ -983,6 +1067,348 @@ mod tests {
             let _ = client.reset(None)?;
             client.shutdown()?;
         }
+
+        Ok(())
+    }
+
+    #[test]
+    fn formal_resolution_modes_attach_sub_quantum_oracles_and_fail_closed_on_instruction()
+    -> Result<(), Box<dyn Error>> {
+        // 1. Default `Event` resolution preserves existing behavior.
+        let default_args = FormalOracleArgs::default();
+        assert_eq!(default_args.formal_resolution, FormalResolution::Event);
+        assert!(!default_args.is_active());
+        assert!(default_args.effective_formal_models()?.is_empty());
+
+        let event_cli = Cli::try_parse_from([
+            "crucible",
+            "run",
+            "builtin:happy-path.scn",
+            "--formal-resolution",
+            "event",
+            "--formal-model",
+            "scheduler",
+        ])?;
+        let Commands::Run(event_run) = event_cli.command else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(
+            event_run.formal_oracle.formal_resolution,
+            FormalResolution::Event
+        );
+        assert!(event_run.formal_oracle.is_active());
+        assert_eq!(
+            event_run.formal_oracle.effective_formal_models()?,
+            vec![String::from("scheduler")]
+        );
+
+        // 2. `FaultBoundary` activates without explicit `--formal-model`, appends
+        //    the 4 sub-quantum models without duplicating user entries, and
+        //    preserves user order.
+        let fb_bare = FormalOracleArgs {
+            formal_resolution: FormalResolution::FaultBoundary,
+            ..FormalOracleArgs::default()
+        };
+        assert!(fb_bare.is_active());
+        assert!(fb_bare.has_attached_oracles());
+        assert_eq!(
+            fb_bare.effective_formal_models()?,
+            vec![
+                String::from("fault-engine"),
+                String::from("rr-clock"),
+                String::from("cpu-fault-slices"),
+                String::from("accelerator"),
+            ]
+        );
+
+        let fb_cli = Cli::try_parse_from([
+            "crucible",
+            "run",
+            "builtin:happy-path.scn",
+            "--formal-resolution",
+            "fault-boundary",
+            "--formal-model",
+            "rr-clock",
+            "--formal-model",
+            "scheduler",
+            "--formal-model",
+            "rr-clock",
+        ])?;
+        let Commands::Run(fb_run) = fb_cli.command else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(
+            fb_run.formal_oracle.formal_resolution,
+            FormalResolution::FaultBoundary
+        );
+        assert!(fb_run.formal_oracle.is_active());
+        assert_eq!(
+            fb_run.formal_oracle.effective_formal_models()?,
+            vec![
+                String::from("rr-clock"),
+                String::from("scheduler"),
+                String::from("fault-engine"),
+                String::from("cpu-fault-slices"),
+                String::from("accelerator"),
+            ]
+        );
+
+        // `TraceProfile::Auto` across the 4 fault-boundary oracle capabilities
+        // activates both `fault_signal` and `shmem_rr` without enabling unrelated channels.
+        let mk_cap = |id: &str, channels: &[crucible_engine::TraceChannel]| {
+            crucible_engine::OracleHelloCapabilities {
+                oracle_id: id.to_owned(),
+                oracle_digest: String::from("blake3:0000"),
+                encoding: crucible_engine::OracleEncoding::Ndjson,
+                required_channels: channels
+                    .iter()
+                    .copied()
+                    .map(crucible_engine::ChannelRequirement::channel_only)
+                    .collect(),
+                optional_channels: Vec::new(),
+                supports_guidance: false,
+            }
+        };
+        let fb_caps = vec![
+            mk_cap(
+                "crucible-model/fault-engine",
+                &[crucible_engine::TraceChannel::FAULT_SIGNAL],
+            ),
+            mk_cap(
+                "crucible-model/rr-clock",
+                &[
+                    crucible_engine::TraceChannel::SHMEM_RR,
+                    crucible_engine::TraceChannel::FAULT_SIGNAL,
+                ],
+            ),
+            mk_cap(
+                "crucible-model/cpu-fault-slices",
+                &[
+                    crucible_engine::TraceChannel::FAULT_SIGNAL,
+                    crucible_engine::TraceChannel::SHMEM_RR,
+                ],
+            ),
+            mk_cap(
+                "crucible-model/accelerator",
+                &[crucible_engine::TraceChannel::FAULT_SIGNAL],
+            ),
+        ];
+        let auto_trace = fb_bare.resolve_trace_config(&fb_caps)?;
+        assert!(auto_trace.is_enabled(crucible_engine::TraceChannel::FAULT_SIGNAL));
+        assert!(auto_trace.is_enabled(crucible_engine::TraceChannel::SHMEM_RR));
+        assert!(!auto_trace.is_enabled(crucible_engine::TraceChannel::NET_FRAMES));
+        assert!(!auto_trace.is_enabled(crucible_engine::TraceChannel::DISK_IO));
+
+        // 3. `Instruction` fails closed with an actionable Layers 4-5 error.
+        let instr_cli = Cli::try_parse_from([
+            "crucible",
+            "run",
+            "builtin:happy-path.scn",
+            "--formal-resolution",
+            "instruction",
+        ])?;
+        let Commands::Run(instr_run) = instr_cli.command else {
+            panic!("expected run subcommand");
+        };
+        assert_eq!(
+            instr_run.formal_oracle.formal_resolution,
+            FormalResolution::Instruction
+        );
+        assert!(instr_run.formal_oracle.is_active());
+
+        let models_err = instr_run
+            .formal_oracle
+            .effective_formal_models()
+            .expect_err("instruction resolution must fail closed");
+        assert_eq!(models_err.exit_code(), 64);
+        assert!(models_err.to_string().contains("Layers 4-5"));
+
+        let static_err = instr_run
+            .formal_oracle
+            .validate_static()
+            .expect_err("validate_static must fail closed on instruction resolution");
+        assert_eq!(static_err.exit_code(), 64);
+
+        let spawn_err = match instr_run.formal_oracle.spawn_and_resolve() {
+            Ok(_) => panic!("spawn_and_resolve must fail closed on instruction resolution"),
+            Err(error) => error,
+        };
+        assert_eq!(spawn_err.exit_code(), 64);
+        assert!(spawn_err.to_string().contains("ISA-execution"));
+
+        // Invalid resolution value is rejected by clap.
+        assert!(
+            Cli::try_parse_from([
+                "crucible",
+                "run",
+                "builtin:happy-path.scn",
+                "--formal-resolution",
+                "micro-op",
+            ])
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn formal_resolution_fault_boundary_spawns_and_evaluates_mixed_channel_events()
+    -> Result<(), Box<dyn Error>> {
+        use ::crucible_engine::{FormalEventSink, FormalTraceEvent, TraceChannel};
+
+        let require_model =
+            std::env::var_os("CRUCIBLE_FORMAL_REQUIRE_MODEL").is_some_and(|value| value == "1");
+        let env_model = std::env::var_os(CRUCIBLE_MODEL_ENV)
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        let lake_model = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .and_then(Path::parent)
+            .map(|root| root.join("formal/crucible/.lake/build/bin/crucible-model"))
+            .filter(|path| path.is_file());
+
+        let Some(model_bin) = env_model.clone().or(lake_model) else {
+            if require_model {
+                return Err(
+                    "CRUCIBLE_FORMAL_REQUIRE_MODEL=1 set, but compiled `crucible-model` binary was not found"
+                        .into(),
+                );
+            }
+            return Ok(());
+        };
+
+        let args = FormalOracleArgs {
+            formal_resolution: FormalResolution::FaultBoundary,
+            oracle_mode: OracleModeArg::FailClosed,
+            ..FormalOracleArgs::default()
+        };
+        let resolved = if env_model.is_some() {
+            args.spawn_and_resolve()?
+        } else {
+            args.spawn_and_resolve_with_model_program(model_bin.as_os_str())?
+        };
+        assert_eq!(resolved.capabilities().len(), 4);
+        assert!(
+            resolved
+                .trace_config()
+                .is_enabled(TraceChannel::FAULT_SIGNAL)
+        );
+        assert!(resolved.trace_config().is_enabled(TraceChannel::SHMEM_RR));
+
+        let sink = resolved.new_shared_sink();
+        let valid_batch = [
+            FormalTraceEvent::AppliedFaultObserved {
+                virtual_time_ticks: 5_000,
+                fault_id: String::from("bind-0"),
+                target: String::from("node-0"),
+                kind: String::from("memory.service"),
+                active: true,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("reached"),
+                to_state: String::from("applying"),
+                status: None,
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applying"),
+                to_state: String::from("applied"),
+                status: Some(String::from("applied")),
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineCommandTransition {
+                node: String::from("node-0"),
+                sequence: 1,
+                command_kind: 20,
+                phase: 1,
+                prepare_only: false,
+                from_state: String::from("applied"),
+                to_state: String::from("acknowledged"),
+                status: Some(String::from("applied")),
+                target_icount: 100,
+                ceiling_icount: 100,
+            },
+            FormalTraceEvent::FaultEngineBoundaryBatch {
+                node: String::from("node-0"),
+                boundary_icount: 100,
+                command_count: 1,
+                canonical_sequences: vec![1],
+                committed: true,
+            },
+            FormalTraceEvent::RrMachineTransition {
+                node: String::from("node-0"),
+                op: String::from("retire"),
+                current_vcpu: 0,
+                cursor_position: 100,
+                switch_quantum: 4_096,
+                raw_retired: 100,
+                idle_bias: 0,
+                sequence: Some(1),
+            },
+            FormalTraceEvent::ClockModelTransition {
+                node: String::from("node-0"),
+                source: String::from("x86-tsc-vcpu-0"),
+                op: String::from("transform"),
+                base_ticks: 100,
+                observed_nanos: 100,
+                monotonicity: String::from("clamp_monotonic"),
+                source_state: String::from("healthy"),
+            },
+            FormalTraceEvent::CpuFaultSliceTransition {
+                node: String::from("node-0"),
+                slice: String::from("memory"),
+                op: String::from("configure_service"),
+                vcpu: 0,
+                icount: 100,
+                detail: String::from(r#"{"latency_ps":250,"scope":"node"}"#),
+            },
+            FormalTraceEvent::AcceleratorTransition {
+                node: String::from("node-0"),
+                device: String::from("accelerator-0"),
+                op: String::from("service"),
+                sequence: 1,
+                job_kind: 0,
+                status: 0,
+                detail: String::from(
+                    r#"{"capacity_numerator":1,"capacity_denominator":1,"temperature_millikelvin":300000,"power_milliwatts":150000}"#,
+                ),
+            },
+        ];
+        for event in &valid_batch {
+            sink.record(event.clone());
+        }
+
+        let eval = resolved.drain_and_evaluate(&sink, 1)?;
+        assert_eq!(eval.evaluated_events, valid_batch.len());
+        assert!(eval.violations.is_empty());
+
+        // A real invalid sub-quantum event must fail closed.
+        sink.record(FormalTraceEvent::FaultEngineVmStateEvent {
+            node: String::from("node-0"),
+            op: String::from("snapshot"),
+            active_applying_count: 1,
+            rule_count: 0,
+        });
+        let err = resolved
+            .drain_and_evaluate(&sink, 2)
+            .expect_err("snapshot while applying must fail closed");
+        assert!(
+            err.to_string().contains("failed closed"),
+            "unexpected fail-closed error: {err}"
+        );
 
         Ok(())
     }

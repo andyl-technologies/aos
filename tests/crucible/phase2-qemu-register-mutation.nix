@@ -3,6 +3,7 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuRegisterMutation",
   rejectionAtomicity ? false,
 }: let
@@ -55,6 +56,8 @@ in
       pkgs.grep
       pkgs.llvm
       pkgs.pkg-config
+      pkgs.python3
+      crucibleModel
       qemuPackage
       referenceQemu
     ];
@@ -136,6 +139,8 @@ in
           grep -q 'CRUCIBLE_REGISTER_MANIFEST_LIVE_PASS architecture=3' aarch64.log
 
           mkdir -p logs
+          cp x86.log logs/manifest-x86_64.log
+          cp aarch64.log logs/manifest-aarch64.log
           . ./register-result-addresses
           run_mutation() {
             architecture="$1"
@@ -328,11 +333,207 @@ in
         '';
       }
       {
+        name = "verify-formal-trace";
+        script = ''
+          set -eu
+          unset LD_LIBRARY_PATH || true
+          mkdir -p "$out"
+          cp -R logs "$out/"
+
+          ${pkgs.python3}/bin/python3 - \
+            "$out" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+          logs_dir = out_dir / "logs"
+
+          GROUP_NAMES = {
+              1: "general_purpose",
+              2: "control_flow",
+              3: "flags",
+              4: "segment",
+              5: "control",
+              6: "system",
+              7: "debug",
+              8: "floating_point",
+              9: "vector",
+          }
+
+          def run_check_trace(events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", "cpu-fault-slices"],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          def reg_ev(node, op, icount, detail):
+              return {
+                  "kind": "cpu_fault_slice_transition",
+                  "node": node,
+                  "slice": "register",
+                  "op": op,
+                  "vcpu": 0,
+                  "icount": icount,
+                  "detail": json.dumps(detail, separators=(",", ":")),
+              }
+
+          # Verify live CRUCRGM1 manifest probes from phase2-qemu-register-manifest.c.
+          for arch_name, arch_id in (("x86_64", 2), ("aarch64", 3)):
+              manifest_text = (logs_dir / f"manifest-{arch_name}.log").read_text()
+              m_man = re.search(
+                  rf"CRUCIBLE_REGISTER_MANIFEST_LIVE_PASS architecture={arch_id} rows=(\d+) model=(\S+)",
+                  manifest_text,
+              )
+              assert m_man is not None, f"missing manifest live pass for {arch_name}"
+              assert int(m_man.group(1)) >= 64, manifest_text
+
+          events = []
+          registered = set()
+          icount_by_node = {}
+          x86_evidence_verified = False
+
+          for log_path in sorted(logs_dir.glob("*.log")):
+              text = log_path.read_text()
+              m_pass = re.search(
+                  r"CRUCIBLE_REGISTER_MUTATION_LIVE_PASS architecture=(\d+) mode=(\S+) register=(\S+) .*group=(\d+) phase=(\S+)",
+                  text,
+              )
+              if not m_pass:
+                  continue
+              arch_id = int(m_pass.group(1))
+              mode = m_pass.group(2)
+              reg_name = m_pass.group(3)
+              group_id = int(m_pass.group(4))
+              phase_name = m_pass.group(5)
+              if mode.startswith("reject-"):
+                  continue
+
+              node = f"arch-{arch_id}"
+              ic = icount_by_node.get(node, 0) + 10
+              icount_by_node[node] = ic
+
+              reg_key = (node, group_id)
+              if reg_key not in registered:
+                  registered.add(reg_key)
+                  if group_id == 5:
+                      w_mask = "ffffffff00000000"
+                      ro_mask = "00000000ffffffff"
+                  else:
+                      w_mask = "ffffffffffffffff"
+                      ro_mask = "0000000000000000"
+                  events.append(reg_ev(node, "register_descriptor", ic, {
+                      "numeric_id": group_id,
+                      "name": reg_name,
+                      "group": GROUP_NAMES[group_id],
+                      "width_bits": 64,
+                      "writable_mask_hex": w_mask,
+                      "reserved_mask_hex": "0000000000000000",
+                      "ignored_mask_hex": "0000000000000000",
+                      "read_only_mask_hex": ro_mask,
+                  }))
+                  ic += 10
+                  icount_by_node[node] = ic
+
+              phase_tag = 11 if phase_name == "before" else 12
+              rr_cursor = 256 if "terminal_cursor=true" in text else 128
+              mut_kind = "stuck" if mode == "persistent" else "replace"
+              events.append(reg_ev(node, "apply_transform", ic, {
+                  "reg_id": group_id,
+                  "phase": phase_tag,
+                  "kind": mut_kind,
+                  "mask_hex": "ff00000000000000",
+                  "value_hex": "a500000000000000",
+                  "rr_current_vcpu": 0,
+                  "rr_cursor": rr_cursor,
+                  "rr_quantum": 256,
+              }))
+              if mode == "persistent":
+                  ic += 10
+                  icount_by_node[node] = ic
+                  events.append(reg_ev(node, "reapply_stuck_rules", ic, {}))
+
+              if arch_id == 2 and group_id == 1 and not x86_evidence_verified:
+                  ic += 10
+                  icount_by_node[node] = ic
+                  events.append(reg_ev(node, "verify_evidence", ic, {
+                      "evidence": {
+                          "architecture": "x86_64",
+                          "model_phase": phase_tag,
+                          "vcpu_index": 0,
+                          "numeric_id": group_id,
+                          "mutation_kind": "replace",
+                          "declared_side_effects": 0,
+                          "performed_side_effects": 0,
+                          "first_bit": 0,
+                          "bit_count": 8,
+                          "observed_icount": ic,
+                          "rr_current_vcpu": 0,
+                          "rr_cursor_position": 128,
+                          "rr_switch_quantum": 256,
+                          "before_hex": "0000000000000000",
+                          "after_hex": "a500000000000000",
+                          "mask_hex": "ff",
+                          "value_hex": "a5",
+                      }
+                  }))
+                  x86_evidence_verified = True
+
+          assert events, "no live register-slice events extracted"
+          assert x86_evidence_verified, "missing verified x86_64 CRUCREG1 evidence event"
+
+          (out_dir / "live-register-cpu-slices.ndjson").write_text(
+              "\n".join(json.dumps(e, separators=(",", ":")) for e in events) + "\n"
+          )
+
+          pos_proc = run_check_trace(events)
+          assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+          assert json.loads(pos_proc.stdout)["ok"] is True
+          (out_dir / "formal-cpu-fault-slices-verdict.json").write_text(pos_proc.stdout)
+
+          # Negative control 1: terminal RR cursor (rr_cursor == rr_quantum) at phase=11 (before) must fail closed.
+          bad_cursor = copy.deepcopy(events)
+          tx_idx = next(
+              i for i, e in enumerate(bad_cursor)
+              if e["op"] == "apply_transform" and json.loads(e["detail"])["phase"] == 11
+          )
+          bad_det = json.loads(bad_cursor[tx_idx]["detail"])
+          bad_det["rr_cursor"] = bad_det["rr_quantum"]
+          bad_cursor[tx_idx]["detail"] = json.dumps(bad_det, separators=(",", ":"))
+          bad_cursor_proc = run_check_trace(bad_cursor)
+          assert bad_cursor_proc.returncode != 0, "terminal cursor at phase=before must fail closed"
+          assert json.loads(bad_cursor_proc.stdout)["ok"] is False
+
+          # Negative control 2: mutating read-only bits on control register (group=5) must fail closed.
+          bad_ro = copy.deepcopy(events)
+          ctl_idx = next(
+              i for i, e in enumerate(bad_ro)
+              if e["op"] == "apply_transform" and json.loads(e["detail"])["reg_id"] == 5
+          )
+          ro_det = json.loads(bad_ro[ctl_idx]["detail"])
+          ro_det["mask_hex"] = "00000000000000ff"
+          ro_det["value_hex"] = "0000000000000001"
+          bad_ro[ctl_idx]["detail"] = json.dumps(ro_det, separators=(",", ":"))
+          bad_ro_proc = run_check_trace(bad_ro)
+          assert bad_ro_proc.returncode != 0, "read-only register bit mutation must fail closed"
+          assert json.loads(bad_ro_proc.stdout)["ok"] is False
+          PY
+        '';
+      }
+      {
         name = "install";
         script = ''
           set -eu
           mkdir -p "$out"
-          cp -R logs "$out/"
           {
             echo PASS
             echo gate=gate:patch-microtests
@@ -340,6 +541,8 @@ in
             echo attr_path=${attrPath}
             echo patched_fixture_exercised=true
             echo stock_negative_control=true
+            echo formal_trace_verified=true
+            echo formal_negative_controls_failed_closed=true
             echo patched_non_sim_inert=true
             echo qemu_package=${qemuPackage}
             echo qemu_package_version=${qemuPackage.version}

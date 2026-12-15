@@ -234,6 +234,40 @@ pub(crate) fn scheduler_event_log_entry_with_material(
     }
 }
 
+/// Returns the canonical `(payload_tag, material_lines)` pair hashed into
+/// [`SchedulerEventLogEntry`] content addresses for `payload`.
+pub(crate) fn scheduler_event_log_payload_raw_material(
+    payload: &SchedulerEventLogPayload,
+) -> (&'static str, String) {
+    match payload {
+        SchedulerEventLogPayload::ResolvedHappening(event) => {
+            ("resolved-happening", scheduled_event_material(event))
+        }
+        SchedulerEventLogPayload::Decision(decision) => {
+            ("decision", scheduler_decision_material(decision))
+        }
+        SchedulerEventLogPayload::Observable(observable) => {
+            ("observable", format!("observable={observable:?}"))
+        }
+        SchedulerEventLogPayload::EvaluationBoundary(kind) => {
+            ("evaluation-boundary", format!("kind={kind:?}"))
+        }
+        SchedulerEventLogPayload::TriggerFired(firing) => {
+            ("trigger_fired", trigger_firing_material(firing))
+        }
+        SchedulerEventLogPayload::TriggerActionApplied(application) => (
+            "trigger_action_applied",
+            trigger_action_application_material(application),
+        ),
+        SchedulerEventLogPayload::FaultObservation(observation) => {
+            ("fault_observation", fault_observation_material(observation))
+        }
+        SchedulerEventLogPayload::Diagnostic(diagnostic) => {
+            ("diagnostic", diagnostic_payload_material(diagnostic))
+        }
+    }
+}
+
 pub(super) fn scheduler_event_log_entry_material(
     sequence: u64,
     at: &EventLogTime,
@@ -263,40 +297,9 @@ pub(super) fn scheduler_event_log_entry_material(
     lines.push(format!("level={}", event_level_label(level)));
     lines.push(format!("class={}", event_class_label(class)));
     lines.push(event_payload_material("event_payload", event_payload));
-    match payload {
-        SchedulerEventLogPayload::ResolvedHappening(event) => {
-            lines.push(String::from("payload=resolved-happening"));
-            lines.push(scheduled_event_material(event));
-        }
-        SchedulerEventLogPayload::Decision(decision) => {
-            lines.push(String::from("payload=decision"));
-            lines.push(scheduler_decision_material(decision));
-        }
-        SchedulerEventLogPayload::Observable(observable) => {
-            lines.push(String::from("payload=observable"));
-            lines.push(format!("observable={observable:?}"));
-        }
-        SchedulerEventLogPayload::EvaluationBoundary(kind) => {
-            lines.push(String::from("payload=evaluation-boundary"));
-            lines.push(format!("kind={kind:?}"));
-        }
-        SchedulerEventLogPayload::TriggerFired(firing) => {
-            lines.push(String::from("payload=trigger_fired"));
-            lines.push(trigger_firing_material(firing));
-        }
-        SchedulerEventLogPayload::TriggerActionApplied(application) => {
-            lines.push(String::from("payload=trigger_action_applied"));
-            lines.push(trigger_action_application_material(application));
-        }
-        SchedulerEventLogPayload::FaultObservation(observation) => {
-            lines.push(String::from("payload=fault_observation"));
-            lines.push(fault_observation_material(observation));
-        }
-        SchedulerEventLogPayload::Diagnostic(diagnostic) => {
-            lines.push(String::from("payload=diagnostic"));
-            lines.push(diagnostic_payload_material(diagnostic));
-        }
-    }
+    let (payload_tag, payload_lines) = scheduler_event_log_payload_raw_material(payload);
+    lines.push(format!("payload={payload_tag}"));
+    lines.push(payload_lines);
     lines.join("\n")
 }
 

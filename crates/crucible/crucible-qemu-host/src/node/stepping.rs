@@ -27,34 +27,7 @@ pub(super) fn scheduler_preemption_command(
     deadline_tick: u64,
     ceiling_tick: u64,
 ) -> Result<SchedulerPreemptionCommand, BackendError> {
-    if decision.at.ticks < deadline_tick || decision.at.ticks > ceiling_tick {
-        return Err(BackendError::Rejected {
-            message: format!(
-                "scheduler preemption at {} is outside backend RUN window [{deadline_tick}, {ceiling_tick}]",
-                decision.at.ticks
-            ),
-        });
-    }
-    let kind = match decision.kind {
-        crucible_engine::PreemptionKind::VcpuSwitch { from_vcpu, to_vcpu } => {
-            ShmemSchedulerPreemptionKind::VcpuSwitch {
-                from_vcpu: from_vcpu.index,
-                to_vcpu: to_vcpu.index,
-            }
-        }
-        crucible_engine::PreemptionKind::InterruptAt { target_vcpu, irq } => {
-            ShmemSchedulerPreemptionKind::InterruptAt {
-                target_vcpu: target_vcpu.index,
-                irq: irq.vector,
-            }
-        }
-    };
-    Ok(SchedulerPreemptionCommand {
-        at_tick: decision.at.ticks,
-        deadline_tick,
-        ceiling_tick,
-        kind,
-    })
+    build_scheduler_preemption_command(decision, deadline_tick, ceiling_tick)
 }
 
 impl QemuNode {
@@ -80,6 +53,8 @@ impl QemuNode {
                 QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
             })?;
         let decision = decision.clone();
+        self.rr_trace
+            .emit_publish_preemption(&command, &decision.node.name, sequence);
         self.pending_preemption = Some(QemuScheduledPreemption::Published { decision, sequence });
         Ok(())
     }
@@ -103,8 +78,11 @@ impl QemuNode {
                 QemuNodeError::from_channel(QemuNodeChannelPlane::ShmemHotPath, source)
             })?;
         if consumed == *sequence && reached.ticks >= decision.at.ticks {
+            let applied_sequence = *sequence;
             let decision = decision.clone();
             self.pending_preemption = None;
+            self.rr_trace
+                .emit_consume_preemption(&decision, applied_sequence, reached.ticks);
             return Ok(vec![decision]);
         }
         Ok(Vec::new())
@@ -639,8 +617,11 @@ impl QemuNode {
             }),
         }?;
         let advance = output_boundary.map_or(advance, |at| AdvanceOutcome::Paused { at });
+        let before_icount = self.last_observed_time.ticks;
         self.last_observed_time =
             virtual_time_from_advance_outcome(ceiling, advance, self.last_step_final_state);
+        self.rr_trace
+            .emit_retire(before_icount, self.last_observed_time.ticks);
         Ok(advance)
     }
 

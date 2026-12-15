@@ -108,6 +108,9 @@ impl FaultTerminalEvidenceV1 {
         if u16_at(bytes, 66)? != 1 {
             return Err(FaultAbiError::Version);
         }
+        if !Self::has_magic(bytes) {
+            return Err(FaultAbiError::CapabilityInvariant);
+        }
         let reason = match u32_at(bytes, 8)? {
             1 => FaultTerminalReasonV1::EventCapacity,
             2 => FaultTerminalReasonV1::EvidenceLength,

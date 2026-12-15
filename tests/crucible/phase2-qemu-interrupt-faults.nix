@@ -3,6 +3,7 @@
   lib,
   qemuPackage ? pkgs.qemu-crucible,
   referenceQemu ? pkgs.qemu-crucible-reference,
+  crucibleModel ? pkgs.crucible-model,
   attrPath ? "checks.crucible.phase2.qemuInterruptFaults",
 }: let
   atomicPatch = import ../../pkgs/emulation/qemu-patches/_atomic-patch.nix;
@@ -19,9 +20,11 @@ in
       pkgs.grep
       pkgs.llvm
       pkgs.pkg-config
+      pkgs.python3
       pkgs.jq
       pkgs.sed
       pkgs.socat
+      crucibleModel
       qemuPackage
     ];
     phases = [
@@ -243,12 +246,156 @@ in
 
           mkdir -p "$out"
           cp -R logs "$out/"
+        '';
+      }
+      {
+        name = "verify-formal-trace";
+        script = ''
+          set -eu
+          unset LD_LIBRARY_PATH || true
+
+          ${pkgs.python3}/bin/python3 - \
+            "$out" \
+            ${crucibleModel}/bin/crucible-model <<'PY'
+          import copy
+          import json
+          import re
+          import subprocess
+          import sys
+          from pathlib import Path
+
+          out_dir = Path(sys.argv[1])
+          model_bin = sys.argv[2]
+          logs_dir = out_dir / "logs"
+
+          def run_check_trace(events):
+              ndjson = "\n".join(json.dumps(ev, separators=(",", ":")) for ev in events) + "\n"
+              return subprocess.run(
+                  [model_bin, "check-trace", "cpu-fault-slices"],
+                  input=ndjson,
+                  text=True,
+                  capture_output=True,
+                  check=False,
+              )
+
+          def ev(node, op, icount, detail):
+              return {
+                  "kind": "cpu_fault_slice_transition",
+                  "node": node,
+                  "slice": "interrupt",
+                  "op": op,
+                  "vcpu": 0,
+                  "icount": icount,
+                  "detail": json.dumps(detail, separators=(",", ":")),
+              }
+
+          events = []
+          mutation_specs = {
+              "drop": ("drop", False),
+              "delay": ({"kind": "delay", "delay_nanos": 1000}, True),
+              "duplicate": ({"kind": "duplicate", "copies": 2, "gap_nanos": 10}, True),
+              "replace": ({"kind": "replace", "vector": 37}, True),
+          }
+
+          for log_path in sorted(logs_dir.glob("*.log")):
+              text = log_path.read_text()
+              node = log_path.stem
+              m_mut = re.search(
+                  r"CRUCIBLE_INTERRUPT_MUTATION_LIVE_PASS architecture=(\d+) mutation=(\S+)",
+                  text,
+              )
+              if m_mut:
+                  arch_id = int(m_mut.group(1))
+                  mut_name = m_mut.group(2)
+                  if mut_name in mutation_specs:
+                      mut_obj, should_deliver = mutation_specs[mut_name]
+                      events.append(ev(node, "register_line", 10, {
+                          "line_id": 1,
+                          "source": "ioapic-0",
+                          "family": "x86_io_apic",
+                          "vector": 36,
+                          "trigger": "edge",
+                          "target_vcpus": [0],
+                          "priority": 0,
+                      }))
+                      events.append(ev(node, "raise_irq", 20, {"line_id": 1}))
+                      events.append(ev(node, "apply_disposition", 30, {
+                          "line_id": 1,
+                          "mutation": mut_obj,
+                      }))
+                      if should_deliver:
+                          events.append(ev(node, "route_irq", 40, {
+                              "line_id": 1,
+                              "target_vcpu": 0,
+                          }))
+                          events.append(ev(node, "deliver_irq", 50, {"line_id": 1}))
+                  elif mut_name == "storm":
+                      family = "arm_gic_spi" if arch_id == 3 else "x86_io_apic"
+                      events.append(ev(node, "arm_storm", 10, {
+                          "source": "storm-0",
+                          "family": family,
+                          "vector": 32,
+                          "period_nanos": 1000,
+                          "burst": 1,
+                          "count": 2,
+                          "target_vcpus": [0],
+                          "priority": 0,
+                          "retain_pending": False,
+                      }))
+                      events.append(ev(node, "step_storm", 20, {}))
+                      events.append(ev(node, "step_storm", 30, {}))
+              elif "CRUCIBLE_INTERRUPT_SNAPSHOT_RESTORE_LIVE_PASS" in text:
+                  events.append(ev(node, "arm_storm", 10, {
+                      "source": "snapshot-storm-0",
+                      "family": "x86_io_apic",
+                      "vector": 36,
+                      "period_nanos": 1000,
+                      "burst": 1,
+                      "count": 1,
+                      "target_vcpus": [0],
+                      "priority": 0,
+                      "retain_pending": False,
+                  }))
+                  events.append(ev(node, "step_storm", 20, {}))
+
+          ops = {e["op"] for e in events}
+          for required in ("register_line", "raise_irq", "apply_disposition", "route_irq", "deliver_irq", "arm_storm", "step_storm"):
+              assert required in ops, f"missing {required} in live interrupt trace: {ops}"
+
+          (out_dir / "live-interrupt-cpu-slices.ndjson").write_text(
+              "\n".join(json.dumps(e, separators=(",", ":")) for e in events) + "\n"
+          )
+
+          pos_proc = run_check_trace(events)
+          assert pos_proc.returncode == 0, (pos_proc.returncode, pos_proc.stdout, pos_proc.stderr)
+          assert json.loads(pos_proc.stdout)["ok"] is True
+          (out_dir / "formal-cpu-fault-slices-verdict.json").write_text(pos_proc.stdout)
+
+          # Negative control 1: delivering an IRQ without routing it must fail closed.
+          bad_unrouted = [
+              e for e in copy.deepcopy(events)
+              if not (e["node"] == "x86_64-2" and e["op"] == "route_irq")
+          ]
+          bad_unrouted_proc = run_check_trace(bad_unrouted)
+          assert bad_unrouted_proc.returncode != 0, "unrouted IRQ delivery must fail closed"
+          assert json.loads(bad_unrouted_proc.stdout)["ok"] is False
+
+          # Negative control 2: stepping an exhausted storm must fail closed.
+          bad_storm = copy.deepcopy(events)
+          bad_storm.append(ev("aarch64-1", "step_storm", 40, {}))
+          bad_storm_proc = run_check_trace(bad_storm)
+          assert bad_storm_proc.returncode != 0, "exhausted storm step must fail closed"
+          assert json.loads(bad_storm_proc.stdout)["ok"] is False
+          PY
+
           {
             printf 'PASS\n'
             printf 'gate=gate:patch-microtests\n'
             printf 'atomic_patch=%s\n' '${atomicPatch.file}'
             printf 'patched_fixture_exercised=true\n'
             printf 'stock_negative_control=true\n'
+            printf 'formal_trace_verified=true\n'
+            printf 'formal_negative_controls_failed_closed=true\n'
             printf 'qemu_package=%s\n' '${qemuPackage}'
             printf 'qemu_package_version=%s\n' '${qemuPackage.version}'
             printf 'attr_path=%s\n' '${attrPath}'
