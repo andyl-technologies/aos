@@ -1,66 +1,209 @@
 # Terrane Quickstart
 
-This quickstart runs an end-to-end local Terrane workflow in one temporary
-directory: initializing a `file://` store, minting Ed25519 keys and capability
-tokens, committing/branching/merging/tagging/checking out trees over a live
-`terraned` gateway, compacting L0 WAL segments into an L1 Prolly catalog with
-`terrane-compact`, endorsing and querying with `--selector`, recalling tainted
-content, and running `terrane-gc --once`.
+This guide has two parts:
 
-Every command below mirrors the live workflow qualified by
-`checks.vm.terrane-end-to-end-services`
-([`tests/vm/terrane-end-to-end-services.nix`](../../../tests/vm/terrane-end-to-end-services.nix)).
+- **Part 1 (2 minutes)** runs a complete local workflow against a plain
+  directory store — **no keys, no tokens, no config files, and no daemons**.
+- **Part 2 (5 minutes, optional)** sets up a signed store with capability
+  tokens, an HTTPS `terraned` gateway, compaction, QA endorsements, an
+  emergency recall, and garbage collection.
 
-## 1. Build the Terrane suite
+## Prerequisites
 
-From the repository root inside `nix develop`:
+From the repository root inside `nix develop` (or direnv), build the Terrane
+suite and put it on `PATH`:
 
 ```sh
 aos-dev build package terrane
 export PATH="$PWD/result/bin:$PATH"
 ```
 
-Create a clean working directory:
+Part 2 also uses `openssl`, `jq`, and `curl`.
+
+---
+
+## Part 1: Local quickstart (zero daemons, zero keys)
+
+Create a temporary workspace with a store folder and a sample directory to
+snapshot:
 
 ```sh
 WORK="$(mktemp -d)"
-mkdir -p "$WORK/store" "$WORK/keys" "$WORK/tree-v1" "$WORK/tree-v2" "$WORK/pack-cache"
-export TERRANE_PACK_CACHE="$WORK/pack-cache"
+mkdir -p "$WORK/store" "$WORK/app/bin"
+
+printf 'hello terrane\n' > "$WORK/app/README.md"
+printf '#!/bin/sh\necho ok\n' > "$WORK/app/bin/run.sh"
+chmod 0755 "$WORK/app/bin/run.sh"
+ln -s ../README.md "$WORK/app/bin/readme-link"
 ```
 
-## 2. Initialize the store and mint signing keys
+### 1. Initialize the store and commit a directory
 
-Initialize the local directory store (`init` runs the conditional-write startup
-probe and writes `STORE` containing the store UUID and 32-hex `catalogId`), and
-capture `CATALOG_ID`:
+`terrane init` prepares the directory (or S3/GCS bucket) as a Terrane store.
+`terrane commit` chunks and deduplicates the files and records a signed commit
+on `heads/main`:
 
 ```sh
+terrane init --store "file://$WORK/store"
+
+terrane commit \
+  --store "file://$WORK/store" \
+  --ref heads/main \
+  --message "initial snapshot" \
+  "$WORK/app"
+```
+
+Example output:
+
+```text
+initialized store file:///tmp/.../store (uuid=...)
+committed blake3:... on heads/main (wal_seq=1)
+```
+
+Inspect the current head and commit history:
+
+```sh
+terrane status --store "file://$WORK/store" --ref heads/main
+terrane log --store "file://$WORK/store" heads/main
+```
+
+### 2. Branch, edit, diff, and merge
+
+Fork a new branch, add a file, commit to the branch, diff against `heads/main`,
+and merge back:
+
+```sh
+terrane fork \
+  --store "file://$WORK/store" \
+  --from heads/main \
+  heads/experiment
+
+printf 'v2 notes\n' > "$WORK/app/notes.txt"
+
+terrane commit \
+  --store "file://$WORK/store" \
+  --ref heads/experiment \
+  --message "add notes" \
+  "$WORK/app"
+
+terrane diff --store "file://$WORK/store" heads/main heads/experiment
+# prints: A notes.txt
+
+terrane merge \
+  --store "file://$WORK/store" \
+  --ref heads/main \
+  --message "merge experiment" \
+  heads/experiment
+```
+
+Only the new `notes.txt` chunk and updated directory metadata are written; the
+existing files in `bin/` and `README.md` are reused without re-uploading.
+
+### 3. Tag and check out (full tree or a single subdirectory)
+
+Create an immutable tag (`terrane tag` adds the `tags/` prefix automatically)
+and check out either the entire tree or just the `bin/` subdirectory using
+`:subdir` view syntax:
+
+```sh
+terrane tag --store "file://$WORK/store" v1.0 heads/main
+
+# Check out the full release tree:
+terrane checkout --store "file://$WORK/store" tags/v1.0 "$WORK/out"
+ls -la "$WORK/out" "$WORK/out/bin"
+
+# Or check out only the bin/ subdirectory:
+terrane checkout --store "file://$WORK/store" tags/v1.0:bin "$WORK/out-bin"
+ls -la "$WORK/out-bin"
+```
+
+Notice that `bin/run.sh` keeps its executable bit (`0755`) and `bin/readme-link`
+stays a symlink.
+
+### 4. Sync to a second store
+
+Replicate your branches and tags to another store with `terrane push`. Here we
+push to a second local directory, and the exact same command works with an
+`s3://` or `gs://` bucket URL:
+
+```sh
+mkdir -p "$WORK/remote"
+terrane init --store "file://$WORK/remote"
+
+terrane push \
+  --store "file://$WORK/store" \
+  "file://$WORK/remote" \
+  heads/main tags/v1.0
+
+terrane status --store "file://$WORK/remote" --ref tags/v1.0
+```
+
+Clean up Part 1 if you are stopping here:
+
+```sh
+rm -rf "$WORK"
+```
+
+---
+
+## Part 2: Shared HTTPS gateway, tokens, compaction, approvals, recalls, and GC (optional)
+
+When multiple teams, CI runners, or hosts share a store, put `terraned` in front
+of the bucket and enable signed capability tokens, periodic compaction, and
+garbage collection.
+
+> **Why a fresh store directory?** Direct local writes in Part 1 use an
+> ephemeral self-signed key so you can start without setup. `terrane-compact`
+> and `terraned` only accept writes signed by tokens from a configured issuer
+> key, so Part 2 starts from a clean store with explicit keys.
+
+### 1. Initialize a store, signing keys, and local TLS certificates
+
+`terrane` enforces `https://` for gateways (plaintext `http://` is rejected).
+Create a fresh workspace, initialize the store, generate four distinct 32-byte
+Ed25519 signing seeds (issuer, Snapshot authority, Timestamp authority, and QA
+endorser), and mint a temporary local CA and leaf certificate (`CA:FALSE` with
+`SAN=IP:127.0.0.1,DNS:localhost`):
+
+```sh
+WORK="$(mktemp -d)"
+mkdir -p "$WORK/store" "$WORK/keys" "$WORK/tls" "$WORK/tree" "$WORK/pack-cache"
+export TERRANE_PACK_CACHE="$WORK/pack-cache"
+
 INIT_JSON="$(terrane init --store "file://$WORK/store" --json)"
 CATALOG_ID="$(printf '%s' "$INIT_JSON" | jq -r .catalogId)"
-printf '%s\n' "$INIT_JSON"
+
+for name in issuer snapshot timestamp qa-endorser; do
+  openssl rand -out "$WORK/keys/$name.key" 32
+  chmod 0600 "$WORK/keys/$name.key"
+done
+
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$WORK/tls/ca.key" -out "$WORK/tls/ca.pem" \
+  -days 1 -subj "/CN=Terrane Quickstart CA" 2>/dev/null
+
+openssl req -newkey rsa:2048 -nodes \
+  -keyout "$WORK/tls/server.key" -out "$WORK/tls/server.csr" \
+  -subj "/CN=localhost" 2>/dev/null
+
+cat > "$WORK/tls/ext.cnf" <<'EOF'
+basicConstraints=critical,CA:FALSE
+keyUsage=critical,digitalSignature,keyEncipherment
+extendedKeyUsage=serverAuth
+subjectAltName=IP:127.0.0.1,DNS:localhost
+EOF
+
+openssl x509 -req -in "$WORK/tls/server.csr" \
+  -CA "$WORK/tls/ca.pem" -CAkey "$WORK/tls/ca.key" -CAcreateserial \
+  -out "$WORK/tls/server.pem" -days 1 -extfile "$WORK/tls/ext.cnf" 2>/dev/null
+chmod 0600 "$WORK/tls/server.key"
 ```
 
-Generate four distinct 32-byte Ed25519 seed files (mode `0600`) for the
-issuer, Snapshot authority, Timestamp authority, and a QA endorser. Any tool
-that writes 32 random bytes (or 64 lowercase hex characters) works; here is a
-short Python snippet using standard `os.urandom`:
+### 2. Issue an admin token and derive a read-only token offline
 
-```sh
-python3 - "$WORK/keys" <<'PY'
-import os, pathlib, sys
-root = pathlib.Path(sys.argv[1])
-for name in ("issuer.key", "snapshot.key", "timestamp.key", "qa-endorser.key"):
-    p = root / name
-    p.write_bytes(os.urandom(32))
-    os.chmod(p, 0o600)
-PY
-```
-
-## 3. Issue and attenuate capability tokens
-
-Issue an admin token bundle with `origin` claims (`writer_id=admin`, `env=dev`)
-and an explicit `wal/admin=commit` grant. The output file is created mode
-`0600` (`terrane` refuses token bundles readable by group or others):
+Issue a root token with origin claims (`writer_id=admin`, `env=dev`) and
+attenuate it offline into a read-only token restricted to artifacts originating
+from `origin.env=dev`. Token files are always mode `0600`:
 
 ```sh
 NOW="$(date +%s)"
@@ -79,13 +222,7 @@ ADMIN_TOK_JSON="$(terrane token issue \
   --json)"
 
 ISSUER_PUB="$(printf '%s' "$ADMIN_TOK_JSON" | jq -r .issuer)"
-terrane token show "$WORK/keys/admin.tok" --json
-```
 
-Derive a read-only token offline with a shorter expiry and a provenance caveat
-requiring `origin.env=dev`:
-
-```sh
 terrane token attenuate "$WORK/keys/admin.tok" \
   --domain public \
   --grant '**=read' \
@@ -95,72 +232,8 @@ terrane token attenuate "$WORK/keys/admin.tok" \
   --json
 ```
 
-## 4. Commit, branch, merge, tag, and check out locally
-
-Populate a sample tree and commit it directly to the local `file://` store:
-
-```sh
-printf 'hello terrane\n' > "$WORK/tree-v1/hello.txt"
-mkdir -p "$WORK/tree-v1/bin"
-printf '#!/bin/sh\necho ok\n' > "$WORK/tree-v1/bin/run.sh"
-chmod 0755 "$WORK/tree-v1/bin/run.sh"
-ln -s ../hello.txt "$WORK/tree-v1/bin/link"
-
-C1="$(terrane commit \
-  --store "file://$WORK/store" \
-  --token "$WORK/keys/admin.tok" \
-  --ref heads/main \
-  --message 'initial commit' \
-  "$WORK/tree-v1" \
-  --json | jq -r .commit)"
-```
-
-Inspect status and history, fork a branch, make divergent edits, merge, tag,
-and check out:
-
-```sh
-terrane status --store "file://$WORK/store" --ref heads/main --json
-terrane log --store "file://$WORK/store" heads/main --json
-
-terrane fork \
-  --store "file://$WORK/store" \
-  --token "$WORK/keys/admin.tok" \
-  --from heads/main \
-  heads/feature --json
-
-cp -a "$WORK/tree-v1/." "$WORK/tree-v2/"
-printf 'feature addition\n' > "$WORK/tree-v2/feature.txt"
-terrane commit \
-  --store "file://$WORK/store" \
-  --token "$WORK/keys/admin.tok" \
-  --ref heads/feature \
-  --message 'add feature.txt' \
-  "$WORK/tree-v2" --json
-
-terrane merge \
-  --store "file://$WORK/store" \
-  --token "$WORK/keys/admin.tok" \
-  --ref heads/main \
-  --message 'merge feature into main' \
-  heads/feature --json
-
-terrane tag \
-  --store "file://$WORK/store" \
-  --token "$WORK/keys/admin.tok" \
-  v1.0 heads/main --json
-
-terrane checkout \
-  --store "file://$WORK/store" \
-  tags/v1.0 "$WORK/checked-out"
-ls -la "$WORK/checked-out" "$WORK/checked-out/bin"
-```
-
-## 5. Run L0-to-L1 compaction with `terrane-compact`
-
-Derive the public keys for `snapshot.key`, `timestamp.key`, and
-`qa-endorser.key` (using `terrane token issue` into a scratch file or any
-Ed25519 tool; the `.issuer` field of `terrane token issue --json` prints the
-64-hex public key of `--key`):
+Extract the 64-hex public keys of the snapshot, timestamp, and QA endorser
+seeds for the gateway configuration:
 
 ```sh
 pub_of() {
@@ -176,29 +249,10 @@ TS_PUB="$(pub_of "$WORK/keys/timestamp.key")"
 QA_PUB="$(pub_of "$WORK/keys/qa-endorser.key")"
 ```
 
-Compact the L0 WAL segments into L1 Prolly multimap shards, Hotcache, signed
-`Snapshot`, and signed `Timestamp`:
+### 3. Start the `terraned` HTTPS gateway
 
-```sh
-terrane-compact \
-  --store "file://$WORK/store" \
-  --domain public \
-  --issuer-key "$ISSUER_PUB" \
-  --snapshot-key-file "$WORK/keys/snapshot.key" \
-  --ts-key-file "$WORK/keys/timestamp.key" \
-  --once
-```
-
-`terrane-compact` opens the store strictly in `OpenMode::CreateSwap` (it never
-deletes objects) and installs `terrane_compact_profile()` `TSYNC` seccomp-bpf
-on Linux.
-
-## 6. Start `terraned` and query over HTTP
-
-Write a minimal `/etc/terrane/config.toml`-format configuration (camelCase keys
-with strict unknown-field rejection). For local experimentation without TLS,
-omit `tlsCert`/`tlsKey`; for production and HTTP/2 (`h2`), supply a CA-signed
-leaf certificate (`CA:FALSE` with `SAN=IP:127.0.0.1,DNS:localhost`):
+Write a minimal gateway configuration with one QA approval rule (`qa=passed`,
+threshold 1) and start `terraned`:
 
 ```sh
 cat > "$WORK/terraned.toml" <<EOF
@@ -211,6 +265,8 @@ home = true
 
 [gateway]
 address = "127.0.0.1:18443"
+tlsCert = "$WORK/tls/server.pem"
+tlsKey = "$WORK/tls/server.key"
 maxPack = 134217728
 
 [catalog]
@@ -227,81 +283,111 @@ authorizedEndorsers = ["$QA_PUB"]
 threshold = 1
 EOF
 
-TERRANE_REFRESH_INTERVAL_SECS=2 terraned --config "$WORK/terraned.toml" &
+TERRANE_REFRESH_INTERVAL_SECS=1 terraned --config "$WORK/terraned.toml" &
 TERRANED_PID=$!
+
+export SSL_CERT_FILE="$WORK/tls/ca.pem"
 ```
 
-Verify `/healthz`, `/metrics`, and existence-hiding `404` on unauthenticated
-domain routes:
+Verify health and confirm that unauthenticated domain routes return an
+existence-hiding `404`:
 
 ```sh
-curl -fsS http://127.0.0.1:18443/healthz
-curl -fsS http://127.0.0.1:18443/metrics | head -n 10
-curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:18443/v1/public/catalog/refs/heads/main
-# prints 404
+curl -fsS --cacert "$WORK/tls/ca.pem" https://127.0.0.1:18443/healthz
+curl -s --cacert "$WORK/tls/ca.pem" -o /dev/null -w '%{http_code}\n' \
+  https://127.0.0.1:18443/v1/public/catalog/refs/heads/main
+# prints: 404
 ```
 
-Read with the attenuated read-only token (which carries the `origin.env=dev`
-provenance caveat):
+### 4. Commit over HTTPS, compact, and read with the read-only token
+
+Commit a directory through `terraned`, run one `terrane-compact` pass to fold
+the write log into an indexed snapshot, and read back with `readonly.tok`:
 
 ```sh
-# Succeeds when --selector matches the caveat:
+printf 'hello terrane\n' > "$WORK/tree/README.md"
+
+C1="$(terrane commit \
+  --store https://127.0.0.1:18443 \
+  --token "$WORK/keys/admin.tok" \
+  --ref heads/main \
+  --message 'initial commit' \
+  "$WORK/tree" \
+  --json | jq -r .commit)"
+
+terrane-compact \
+  --store "file://$WORK/store" \
+  --domain public \
+  --issuer-key "$ISSUER_PUB" \
+  --snapshot-key-file "$WORK/keys/snapshot.key" \
+  --ts-key-file "$WORK/keys/timestamp.key" \
+  --once
+
+sleep 2
+
 terrane log \
-  --store http://127.0.0.1:18443 \
+  --store https://127.0.0.1:18443 \
   --token "$WORK/keys/readonly.tok" \
   --selector 'tier:1:origin.env=dev' \
   heads/main --json
+
+terrane checkout \
+  --store https://127.0.0.1:18443 \
+  --token "$WORK/keys/readonly.tok" \
+  --selector 'tier:1:origin.env=dev' \
+  heads/main "$WORK/checked-out"
 ```
 
-(When using TLS with a local CA, replace `http://` with `https://` and export
-`SSL_CERT_FILE=/path/to/ca.pem`.)
+### 5. Endorse, filter by approval, and recall
 
-## 7. Endorse, select by quorum, and recall
-
-Publish a QA endorsement bound to `heads/main` and query using an
-`endorsed.qa=passed` selector:
+Publish a QA endorsement on `heads/main`, verify that a selector requiring
+`endorsed.qa=passed` resolves the commit, then recall `$C1` and confirm reads
+immediately fail closed (`"target": null`):
 
 ```sh
 terrane endorse \
-  --store "file://$WORK/store" \
+  --store https://127.0.0.1:18443 \
   --token "$WORK/keys/admin.tok" \
   --label 'qa=passed' \
   --key "$WORK/keys/qa-endorser.key" \
   --expires "$EXPIRES" \
   heads/main --json
 
+sleep 2
+
 terrane status \
-  --store "file://$WORK/store" \
+  --store https://127.0.0.1:18443 \
+  --token "$WORK/keys/readonly.tok" \
   --ref heads/main \
-  --selector 'tier:1:endorsed.qa=passed' --json
-```
+  --selector 'tier:1:origin.env=dev,endorsed.qa=passed' --json
 
-Now publish a content recall against a commit digest and verify that reads
-immediately fail closed (`target: null`):
-
-```sh
 terrane recall content \
-  --store "file://$WORK/store" \
+  --store https://127.0.0.1:18443 \
   --token "$WORK/keys/admin.tok" \
   --reason 'quickstart-demo-recall' \
   "$C1" --json
+
+sleep 2
+
+terrane status \
+  --store https://127.0.0.1:18443 \
+  --token "$WORK/keys/readonly.tok" \
+  --ref heads/main \
+  --selector 'tier:1:origin.env=dev' --json
 ```
 
-## 8. Run one catalog garbage-collection pass
+### 6. Run a garbage-collection check and clean up
 
-Run a single `terrane-gc` cycle in `--dry-run` mode first, then live:
+Run one dry-run `terrane-gc` pass to inspect live and orphan counts (omit
+`--dry-run` in production; `terrane-gc` holds a short store lease while running
+and never deletes newly unreachable objects until after the configured grace
+period):
 
 ```sh
 terrane-gc --fs-root "$WORK/store" --dry-run --once
-terrane-gc --fs-root "$WORK/store" --once
 ```
 
-`terrane-gc` is the sole program that opens the store in `OpenMode::ReadWrite`
-with delete privileges. Newly unreachable objects are never deleted immediately:
-they are tombstoned after `timing.grace` (default `86400` s = 24 hours) and
-only removed after a second mark past grace.
-
-Stop the local gateway and clean up:
+Stop `terraned` and remove the temporary directory:
 
 ```sh
 kill "$TERRANED_PID"
@@ -311,11 +397,12 @@ rm -rf "$WORK"
 
 ## Next steps
 
-- Read [Trees and refs](trees-and-refs.md) for branching, three-way merge
-  policies, and `push`/`pull`.
-- Read [Tokens and provenance](tokens-and-provenance.md) for cross-domain
-  `promote`, token revocation, and freshness modes.
-- Read [Mounts and host cache](mounts-and-cache.md) to mount trees with FUSE
-  7.40 passthrough or composefs.
-- Read [Services and protocol surfaces](services-and-surfaces.md) to configure
-  Terrane declaratively on an AOS host with `modules/services/terrane.nix`.
+- **Work with trees daily**: [Trees and refs](trees-and-refs.md) covers
+  branching, three-way merge conflict policies, `diff`, `blame`, and `push`/`pull`.
+- **Mount trees instead of checking them out**: [Mounts and host cache](mounts-and-cache.md)
+  compares `checkout`, FUSE mounts, composefs images, and writable mounts.
+- **Set up team access and approvals**: [Tokens and provenance](tokens-and-provenance.md)
+  covers private domains, token attenuation, cross-domain `promote`, and recalls.
+- **Deploy on AOS or expose OCI/REAPI/Actions/Nix caches**:
+  [Services and protocol surfaces](services-and-surfaces.md) covers
+  `modules/services/terrane.nix` and `[[exposures]]`.

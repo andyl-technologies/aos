@@ -170,6 +170,17 @@ fresh-clause := "fresh:" freshness
   fallback on recall. Both flags may appear in either order (`miss:recall:` or
   `recall:miss:`).
 
+Examples:
+
+- `tier:0:*` — accept any live, non-recalled variant (the default).
+- `tier:1:origin.env=dev` — require variants signed with `origin.env=dev`.
+- `tier:1:origin.env=prod,endorsed.qa=passed;fresh:strict:60` — require both
+  production origin and a QA quorum endorsement, with a Timestamp at most 60 s
+  old.
+- `tier:10:miss:origin.env=prod,endorsed.qa=passed;tier:1:origin.env=prod` —
+  prefer QA-endorsed production builds, falling back to unendorsed production
+  builds only if no endorsed variant exists (never falling back on a recall).
+
 ### Freshness grammar
 
 ```text

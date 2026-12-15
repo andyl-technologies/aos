@@ -3,8 +3,14 @@
 Terrane includes a resumable, sharded map-and-fold runner (`terrane-job`, also
 accessible via `terrane job run` and `terrane job status`) for batch transforms
 and inspections over large directory trees. Progress checkpoints live directly
-in the unified catalog under `ns = "jobs"` as signed WAL segments — never as
-hidden `.terrane` files inside your tree.
+in the store's `jobs` catalog namespace — never as hidden `.terrane` files
+inside your tree.
+
+> **`terrane job run` vs. `terrane-job`:** Use `terrane job run` when you want
+> to pass a ref name (`heads/main`) directly and integrate with standard
+> `terrane` flags. Use the standalone `terrane-job` binary when you need
+> `--fold --into` to merge all completed shard commits back into a single
+> target branch, or explicit `--key` / `--key-file` lists.
 
 ## How sharded jobs work
 
