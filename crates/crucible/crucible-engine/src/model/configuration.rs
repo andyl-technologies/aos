@@ -255,11 +255,14 @@ impl ScenarioDefForm {
     /// Unlike [`Self::from_canonical_toml`], this constructor accepts omitted,
     /// empty, or stale `scenario.id`, `world.id`, `plan.id`, and
     /// `properties.id` fields, defaults omitted `selectable_*` ceilings to
-    /// [`ScenarioSelectableLimits::default`], and defaults an omitted
-    /// `scenario.app_random_draw_cap` to `0`. Every typed domain invariant for
-    /// [`World`], [`Plan`], [`Properties`], [`MeasurementDefinitions`],
-    /// [`ScenarioSelectables`], and [`WorldFaultTopology`] is still enforced
-    /// fail-closed before returning the canonically hashed form.
+    /// [`ScenarioSelectableLimits::default`], defaults an omitted
+    /// `scenario.app_random_draw_cap` to `0`, and compiles human-readable
+    /// `[[selectable]]` tables (`bool`, `u64`, `i64`, and `discrete`) into
+    /// canonical declarations alongside `canonical_hex` entries. Every typed
+    /// domain invariant for [`World`], [`Plan`], [`Properties`],
+    /// [`MeasurementDefinitions`], [`ScenarioSelectables`], and
+    /// [`WorldFaultTopology`] is still enforced fail-closed before returning
+    /// the canonically hashed form.
     ///
     /// # Errors
     ///

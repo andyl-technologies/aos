@@ -1,4 +1,13 @@
-//! Scenario header, world topology, node, and link TOML conversions.
+//! Scenario header, world topology, node, link, and selectable TOML conversions.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use crucible_campaign::{
+    AlternativeId, BooleanDomain, CampaignHash, ChoiceClassContext, ChoiceDomain, ChoiceSource,
+    ChoiceValue, DiscreteAlternative, DiscreteDomain, ExactRational, IntegerDomain,
+    IntegerRepresentation, IntegerValue,
+};
+use crucible_qemu_protocol::SELECTABLE_PROTOCOL_VERSION;
 
 use super::*;
 
@@ -30,8 +39,10 @@ pub(in crate::model) fn scenario_form_to_toml(
             .selectables
             .declarations()
             .values()
-            .map(|declaration| SelectableDeclarationToml {
-                canonical_hex: bytes_hex(&declaration.canonical_bytes()),
+            .map(|declaration| {
+                SelectableDeclarationToml::from_canonical_hex(bytes_hex(
+                    &declaration.canonical_bytes(),
+                ))
             })
             .collect(),
     })
@@ -120,17 +131,7 @@ pub(in crate::model) fn scenario_form_from_toml_with_policy(
     let declarations = toml
         .selectable
         .into_iter()
-        .map(|declaration| {
-            let bytes = parse_hex_bytes(
-                "scenario selectable canonical bytes",
-                &declaration.canonical_hex,
-            )?;
-            SelectableDeclaration::from_canonical_bytes(&bytes).map_err(|error| {
-                scenario_serialization_error(format!(
-                    "decode scenario selectable declaration: {error}"
-                ))
-            })
-        })
+        .map(|declaration| selectable_declaration_from_toml(declaration, policy))
         .collect::<Result<Vec<_>, EngineError>>()?;
     let selectables = ScenarioSelectables::new(&world, selectable_limits, declarations)?;
     let form = ScenarioDefForm::from_components_with_measurements_and_app_random_draw_cap(
@@ -452,4 +453,381 @@ pub(in crate::model) fn link_from_toml(toml: LinkToml) -> Result<LinkDef, Engine
         LinkLossProbability::from_millionths(toml.loss_millionths)?,
         toml.bandwidth_bps,
     )
+}
+
+fn selectable_declaration_from_toml(
+    declaration: SelectableDeclarationToml,
+    policy: TomlIdPolicy,
+) -> Result<SelectableDeclaration, EngineError> {
+    if let Some(canonical_hex) = declaration.canonical_hex.as_deref() {
+        if declaration.has_authored_fields() {
+            return Err(scenario_serialization_error(
+                "scenario selectable entry cannot mix `canonical_hex` with human-readable fields",
+            ));
+        }
+        let bytes = parse_hex_bytes("scenario selectable canonical bytes", canonical_hex)?;
+        return SelectableDeclaration::from_canonical_bytes(&bytes).map_err(|error| {
+            scenario_serialization_error(format!("decode scenario selectable declaration: {error}"))
+        });
+    }
+
+    if policy == TomlIdPolicy::VerifyExact {
+        return Err(scenario_serialization_error(
+            "canonical scenario v9 selectable entry requires `canonical_hex` (seal human-readable selectables with `crucible scenario seal`)",
+        ));
+    }
+
+    if !declaration.has_authored_fields() {
+        return Err(scenario_serialization_error(
+            "scenario selectable entry must specify `canonical_hex` or human-readable fields (`node`, `name`, `kind`, `default`)",
+        ));
+    }
+
+    authored_selectable_declaration_from_toml(declaration)
+}
+
+fn authored_selectable_declaration_from_toml(
+    declaration: SelectableDeclarationToml,
+) -> Result<SelectableDeclaration, EngineError> {
+    let node = declaration.node.ok_or_else(|| {
+        scenario_serialization_error("human-readable selectable entry is missing `node`")
+    })?;
+    let name = declaration.name.ok_or_else(|| {
+        scenario_serialization_error("human-readable selectable entry is missing `name`")
+    })?;
+    let kind = declaration.kind.ok_or_else(|| {
+        scenario_serialization_error(format!(
+            "human-readable selectable `{name}` is missing `kind`"
+        ))
+    })?;
+    let default_raw = declaration.default.ok_or_else(|| {
+        scenario_serialization_error(format!(
+            "human-readable selectable `{name}` is missing `default`"
+        ))
+    })?;
+    let required = declaration.required.unwrap_or(false);
+
+    let (domain, default) = match kind {
+        SelectableKindToml::Bool => build_bool_selectable_domain(
+            &name,
+            &default_raw,
+            declaration.min.is_some(),
+            declaration.max.is_some(),
+            declaration.step.is_some(),
+            declaration.unit.is_some(),
+            declaration.alternatives.is_some(),
+        )?,
+        SelectableKindToml::U64 => build_u64_selectable_domain(
+            &name,
+            &default_raw,
+            declaration.min.as_ref(),
+            declaration.max.as_ref(),
+            declaration.step,
+            declaration.unit,
+            declaration.alternatives.is_some(),
+        )?,
+        SelectableKindToml::I64 => build_i64_selectable_domain(
+            &name,
+            &default_raw,
+            declaration.min.as_ref(),
+            declaration.max.as_ref(),
+            declaration.step,
+            declaration.unit,
+            declaration.alternatives.is_some(),
+        )?,
+        SelectableKindToml::Discrete => build_discrete_selectable_domain(
+            &name,
+            &default_raw,
+            declaration.alternatives,
+            declaration.min.is_some(),
+            declaration.max.is_some(),
+            declaration.step.is_some(),
+            declaration.unit.is_some(),
+        )?,
+    };
+
+    let class_context = ChoiceClassContext::new(BTreeSet::new()).map_err(|error| {
+        scenario_serialization_error(format!("build selectable `{name}` class context: {error}"))
+    })?;
+    let source = ChoiceSource::Guest {
+        node,
+        protocol_version: u32::from(SELECTABLE_PROTOCOL_VERSION),
+    };
+    SelectableDeclaration::new(
+        name.clone(),
+        source,
+        domain,
+        default,
+        class_context,
+        BTreeSet::new(),
+        required,
+    )
+    .map_err(|error| {
+        scenario_serialization_error(format!(
+            "invalid human-readable selectable `{name}`: {error}"
+        ))
+    })
+}
+
+fn build_bool_selectable_domain(
+    name: &str,
+    default_raw: &toml::Value,
+    has_min: bool,
+    has_max: bool,
+    has_step: bool,
+    has_unit: bool,
+    has_alternatives: bool,
+) -> Result<(ChoiceDomain, ChoiceValue), EngineError> {
+    if has_min || has_max || has_step || has_unit || has_alternatives {
+        return Err(scenario_serialization_error(format!(
+            "bool selectable `{name}` does not accept `min`, `max`, `step`, `unit`, or `alternatives`"
+        )));
+    }
+
+    let default = parse_bool_toml_value(&format!("selectable `{name}` default"), default_raw)?;
+    let domain = BooleanDomain::new(1).map_err(|error| {
+        scenario_serialization_error(format!("build bool selectable `{name}` domain: {error}"))
+    })?;
+    Ok((ChoiceDomain::Boolean(domain), ChoiceValue::Boolean(default)))
+}
+
+fn build_u64_selectable_domain(
+    name: &str,
+    default_raw: &toml::Value,
+    min_raw: Option<&toml::Value>,
+    max_raw: Option<&toml::Value>,
+    step: Option<u64>,
+    unit: Option<String>,
+    has_alternatives: bool,
+) -> Result<(ChoiceDomain, ChoiceValue), EngineError> {
+    if has_alternatives {
+        return Err(scenario_serialization_error(format!(
+            "u64 selectable `{name}` does not accept `alternatives`"
+        )));
+    }
+
+    let min_value = min_raw.ok_or_else(|| {
+        scenario_serialization_error(format!("u64 selectable `{name}` is missing `min`"))
+    })?;
+    let max_value = max_raw.ok_or_else(|| {
+        scenario_serialization_error(format!("u64 selectable `{name}` is missing `max`"))
+    })?;
+    let min = parse_u64_toml_value(&format!("selectable `{name}` min"), min_value)?;
+    let max = parse_u64_toml_value(&format!("selectable `{name}` max"), max_value)?;
+    let default = parse_u64_toml_value(&format!("selectable `{name}` default"), default_raw)?;
+    let step = step.unwrap_or(1);
+    let scale = ExactRational::new(1, 1).map_err(|error| {
+        scenario_serialization_error(format!("build u64 selectable `{name}` scale: {error}"))
+    })?;
+
+    let domain = IntegerDomain::new(
+        1,
+        IntegerRepresentation::Unsigned64,
+        IntegerValue::Unsigned(min),
+        IntegerValue::Unsigned(max),
+        step,
+        unit,
+        scale,
+        Vec::new(),
+    )
+    .map_err(|error| {
+        scenario_serialization_error(format!("invalid u64 selectable `{name}` domain: {error}"))
+    })?;
+    Ok((
+        ChoiceDomain::Integer(domain),
+        ChoiceValue::Integer(IntegerValue::Unsigned(default)),
+    ))
+}
+
+fn build_i64_selectable_domain(
+    name: &str,
+    default_raw: &toml::Value,
+    min_raw: Option<&toml::Value>,
+    max_raw: Option<&toml::Value>,
+    step: Option<u64>,
+    unit: Option<String>,
+    has_alternatives: bool,
+) -> Result<(ChoiceDomain, ChoiceValue), EngineError> {
+    if has_alternatives {
+        return Err(scenario_serialization_error(format!(
+            "i64 selectable `{name}` does not accept `alternatives`"
+        )));
+    }
+
+    let min_value = min_raw.ok_or_else(|| {
+        scenario_serialization_error(format!("i64 selectable `{name}` is missing `min`"))
+    })?;
+    let max_value = max_raw.ok_or_else(|| {
+        scenario_serialization_error(format!("i64 selectable `{name}` is missing `max`"))
+    })?;
+    let min = parse_i64_toml_value(&format!("selectable `{name}` min"), min_value)?;
+    let max = parse_i64_toml_value(&format!("selectable `{name}` max"), max_value)?;
+    let default = parse_i64_toml_value(&format!("selectable `{name}` default"), default_raw)?;
+    let step = step.unwrap_or(1);
+    let scale = ExactRational::new(1, 1).map_err(|error| {
+        scenario_serialization_error(format!("build i64 selectable `{name}` scale: {error}"))
+    })?;
+
+    let domain = IntegerDomain::new(
+        1,
+        IntegerRepresentation::Signed64,
+        IntegerValue::Signed(min),
+        IntegerValue::Signed(max),
+        step,
+        unit,
+        scale,
+        Vec::new(),
+    )
+    .map_err(|error| {
+        scenario_serialization_error(format!("invalid i64 selectable `{name}` domain: {error}"))
+    })?;
+    Ok((
+        ChoiceDomain::Integer(domain),
+        ChoiceValue::Integer(IntegerValue::Signed(default)),
+    ))
+}
+
+fn build_discrete_selectable_domain(
+    name: &str,
+    default_raw: &toml::Value,
+    alternatives_raw: Option<Vec<SelectableAlternativeToml>>,
+    has_min: bool,
+    has_max: bool,
+    has_step: bool,
+    has_unit: bool,
+) -> Result<(ChoiceDomain, ChoiceValue), EngineError> {
+    if has_min || has_max || has_step || has_unit {
+        return Err(scenario_serialization_error(format!(
+            "discrete selectable `{name}` does not accept `min`, `max`, `step`, or `unit`"
+        )));
+    }
+
+    let raw_alternatives = alternatives_raw.ok_or_else(|| {
+        scenario_serialization_error(format!(
+            "discrete selectable `{name}` is missing `alternatives`"
+        ))
+    })?;
+    let default_str =
+        parse_string_toml_value(&format!("selectable `{name}` default"), default_raw)?;
+
+    let mut alternatives = BTreeMap::new();
+    for entry in raw_alternatives {
+        let (id, label, description) = match entry {
+            SelectableAlternativeToml::Label(label) => {
+                let id = authored_discrete_alternative_id(name, &label);
+                (id, label, None)
+            }
+            SelectableAlternativeToml::Detailed(detail) => {
+                let id = match detail.id {
+                    Some(raw_id) => AlternativeId::parse(&raw_id).map_err(|error| {
+                        scenario_serialization_error(format!(
+                            "discrete selectable `{name}` alternative `{}` has invalid `id`: {error}",
+                            detail.label
+                        ))
+                    })?,
+                    None => authored_discrete_alternative_id(name, &detail.label),
+                };
+                (id, detail.label, detail.description)
+            }
+        };
+        let alternative =
+            DiscreteAlternative::new(id, label.clone(), description).map_err(|error| {
+                scenario_serialization_error(format!(
+                    "discrete selectable `{name}` alternative `{label}` is invalid: {error}"
+                ))
+            })?;
+        if alternatives.insert(id, alternative).is_some() {
+            return Err(scenario_serialization_error(format!(
+                "discrete selectable `{name}` contains duplicate alternative `{label}` (id `{}`)",
+                id.to_hex()
+            )));
+        }
+    }
+
+    let domain = DiscreteDomain::new(1, alternatives).map_err(|error| {
+        scenario_serialization_error(format!(
+            "invalid discrete selectable `{name}` domain: {error}"
+        ))
+    })?;
+
+    let default_id = resolve_discrete_default(name, default_str, domain.alternatives())?;
+    Ok((
+        ChoiceDomain::Discrete(domain),
+        ChoiceValue::Discrete(default_id),
+    ))
+}
+
+fn resolve_discrete_default(
+    name: &str,
+    default_str: &str,
+    alternatives: &BTreeMap<AlternativeId, DiscreteAlternative>,
+) -> Result<AlternativeId, EngineError> {
+    if let Ok(parsed_id) = AlternativeId::parse(default_str)
+        && alternatives.contains_key(&parsed_id)
+    {
+        return Ok(parsed_id);
+    }
+
+    let mut matching_ids = alternatives
+        .iter()
+        .filter_map(|(id, alternative)| (alternative.label() == default_str).then_some(*id));
+    let Some(first_match) = matching_ids.next() else {
+        return Err(scenario_serialization_error(format!(
+            "discrete selectable `{name}` default `{default_str}` does not match any declared alternative"
+        )));
+    };
+    if matching_ids.next().is_some() {
+        return Err(scenario_serialization_error(format!(
+            "discrete selectable `{name}` default label `{default_str}` is ambiguous; specify its 64-character hex alternative `id`"
+        )));
+    }
+    Ok(first_match)
+}
+
+fn authored_discrete_alternative_id(selectable_name: &str, label: &str) -> AlternativeId {
+    // Length-prefix both components so distinct `(name, label)` pairs cannot collide.
+    let mut material = Vec::with_capacity(16 + selectable_name.len() + label.len());
+    material.extend_from_slice(&(selectable_name.len() as u64).to_be_bytes());
+    material.extend_from_slice(selectable_name.as_bytes());
+    material.extend_from_slice(&(label.len() as u64).to_be_bytes());
+    material.extend_from_slice(label.as_bytes());
+    AlternativeId::from_hash(CampaignHash::derive(
+        "crucible.scenario.selectable.discrete-alternative.v1",
+        &material,
+    ))
+}
+
+fn parse_bool_toml_value(field: &str, value: &toml::Value) -> Result<bool, EngineError> {
+    value
+        .as_bool()
+        .ok_or_else(|| scenario_serialization_error(format!("{field} must be a boolean")))
+}
+
+fn parse_u64_toml_value(field: &str, value: &toml::Value) -> Result<u64, EngineError> {
+    match value {
+        toml::Value::Integer(integer) => u64::try_from(*integer).map_err(|_| {
+            scenario_serialization_error(format!("{field} must be a non-negative u64 integer"))
+        }),
+        toml::Value::String(text) => parse_wide_u64_string(text).map_err(|error| {
+            scenario_serialization_error(format!("{field} has invalid u64 value: {error}"))
+        }),
+        _ => Err(scenario_serialization_error(format!(
+            "{field} must be a non-negative integer or canonical `u64:<decimal>` string"
+        ))),
+    }
+}
+
+fn parse_i64_toml_value(field: &str, value: &toml::Value) -> Result<i64, EngineError> {
+    value.as_integer().ok_or_else(|| {
+        scenario_serialization_error(format!("{field} must be a signed 64-bit integer"))
+    })
+}
+
+fn parse_string_toml_value<'a>(
+    field: &str,
+    value: &'a toml::Value,
+) -> Result<&'a str, EngineError> {
+    value
+        .as_str()
+        .ok_or_else(|| scenario_serialization_error(format!("{field} must be a string")))
 }

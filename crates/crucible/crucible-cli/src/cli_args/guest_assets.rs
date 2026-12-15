@@ -502,7 +502,7 @@ pub(crate) fn apply_stage_to_scenario(
             form.app_random_draw_cap(),
         )
         .map_err(|error| invalid_scenario(format!("stage 9p scenario rebuild failed: {error}")))?;
-    if !form.selectables().is_empty() {
+    if form.selectables() != &crucible_engine::ScenarioSelectables::empty() {
         rebuilt_form = rebuilt_form
             .with_selectables(form.selectables().clone())
             .map_err(|error| {

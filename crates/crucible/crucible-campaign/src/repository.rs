@@ -67,7 +67,10 @@ const MAX_ISSUE_GENERATOR_VALIDATION_OBJECTS: usize = 1_000_000;
 pub const MAX_PLANNER_SCAN_PAGE_ITEMS: u32 = 10_000;
 const MAX_VALIDATED_HEADS: usize = 1_024;
 const MAX_CHOICE_VALIDATION_CACHE_ENTRIES: usize = 65_536;
-const MAX_SELECTION_RESOLUTION_RECORDS: usize = 4_096;
+// Keep the per-batch record count high enough for large multi-VM network runs
+// while `MAX_SELECTION_RESOLUTION_BYTES` enforces the authoritative 128 MiB
+// canonical decoding budget.
+const MAX_SELECTION_RESOLUTION_RECORDS: usize = 1_048_576;
 const MAX_SELECTION_RESOLUTION_BYTES: usize = 128 * 1024 * 1024;
 const _: () =
     assert!(MAX_CHOICE_VALIDATION_CACHE_ENTRIES >= crate::observation::MAX_DISCOVERED_CHOICES);

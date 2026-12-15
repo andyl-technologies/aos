@@ -67,10 +67,87 @@ pub(in crate::model) struct ScenarioHeaderToml {
     pub(in crate::model) selectable_requests_per_node: Option<u64>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(in crate::model) struct SelectableDeclarationToml {
-    pub(in crate::model) canonical_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) canonical_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) node: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) kind: Option<SelectableKindToml>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) required: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) default: Option<toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) min: Option<toml::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) max: Option<toml::Value>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_u64_toml_number_or_string",
+        serialize_with = "serialize_optional_u64_toml_number_or_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub(in crate::model) step: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) alternatives: Option<Vec<SelectableAlternativeToml>>,
+}
+
+impl SelectableDeclarationToml {
+    pub(in crate::model) fn from_canonical_hex(canonical_hex: String) -> Self {
+        Self {
+            canonical_hex: Some(canonical_hex),
+            ..Self::default()
+        }
+    }
+
+    pub(in crate::model) fn has_authored_fields(&self) -> bool {
+        self.node.is_some()
+            || self.name.is_some()
+            || self.kind.is_some()
+            || self.required.is_some()
+            || self.default.is_some()
+            || self.min.is_some()
+            || self.max.is_some()
+            || self.step.is_some()
+            || self.unit.is_some()
+            || self.alternatives.is_some()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(in crate::model) enum SelectableKindToml {
+    #[serde(rename = "bool")]
+    Bool,
+    #[serde(rename = "u64")]
+    U64,
+    #[serde(rename = "i64")]
+    I64,
+    #[serde(rename = "discrete")]
+    Discrete,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(in crate::model) enum SelectableAlternativeToml {
+    Label(String),
+    Detailed(SelectableAlternativeDetailToml),
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::model) struct SelectableAlternativeDetailToml {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) id: Option<String>,
+    pub(in crate::model) label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(in crate::model) description: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -602,28 +679,32 @@ where
         where
             E: de::Error,
         {
-            let decimal = value
-                .strip_prefix("u64:")
-                .ok_or_else(|| E::custom("wide u64 string must use the `u64:` prefix"))?;
-            if decimal.is_empty()
-                || decimal.starts_with('0')
-                || !decimal.bytes().all(|byte| byte.is_ascii_digit())
-            {
-                return Err(E::custom(
-                    "wide u64 string is not canonical unsigned decimal",
-                ));
-            }
-            let parsed = decimal
-                .parse::<u64>()
-                .map_err(|error| E::custom(format!("invalid wide u64 `{value}`: {error}")))?;
-            if parsed <= i64::MAX as u64 {
-                return Err(E::custom(
-                    "u64: string is reserved for values greater than i64::MAX",
-                ));
-            }
-            Ok(parsed)
+            parse_wide_u64_string(value).map_err(E::custom)
         }
     }
 
     deserializer.deserialize_any(NumberOrStringVisitor)
+}
+
+pub(in crate::model) fn parse_wide_u64_string(value: &str) -> Result<u64, String> {
+    let decimal = value
+        .strip_prefix("u64:")
+        .ok_or_else(|| String::from("wide u64 string must use the `u64:` prefix"))?;
+    if decimal.is_empty()
+        || decimal.starts_with('0')
+        || !decimal.bytes().all(|byte| byte.is_ascii_digit())
+    {
+        return Err(String::from(
+            "wide u64 string is not canonical unsigned decimal",
+        ));
+    }
+    let parsed = decimal
+        .parse::<u64>()
+        .map_err(|error| format!("invalid wide u64 `{value}`: {error}"))?;
+    if parsed <= i64::MAX as u64 {
+        return Err(String::from(
+            "u64: string is reserved for values greater than i64::MAX",
+        ));
+    }
+    Ok(parsed)
 }

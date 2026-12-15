@@ -1064,9 +1064,23 @@ fn selection_batch_resolution_shares_dependencies_and_bounds_records() {
     ));
     assert_eq!(open_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
 
+    let above_legacy_limit = vec![ids[0]; 5_000];
+    let resolved_large = repository
+        .resolve_selections(&above_legacy_limit)
+        .expect("batches beyond 4,096 selections must resolve within the byte budget");
+    assert_eq!(resolved_large.len(), above_legacy_limit.len());
+
     let oversized = vec![ids[0]; MAX_SELECTION_RESOLUTION_RECORDS + 1];
     assert!(matches!(
         repository.resolve_selections(&oversized),
+        Err(CampaignRepositoryError::Codec(
+            CampaignCodecError::InvalidValue {
+                reason: "selection resolution batch exceeds record limit"
+            }
+        ))
+    ));
+    assert!(matches!(
+        repository.resolve_distinct_selections(&oversized),
         Err(CampaignRepositoryError::Codec(
             CampaignCodecError::InvalidValue {
                 reason: "selection resolution batch exceeds record limit"

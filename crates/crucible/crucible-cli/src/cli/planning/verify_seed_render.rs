@@ -285,7 +285,10 @@ pub(crate) fn parse_run_scenario_bytes(
     })
 }
 
-/// Rebuilds a resolved scenario with a pinned verification seed.
+/// Rebuilds a resolved scenario with a pinned execution seed.
+///
+/// Preserves the scenario's world, plan, properties, measurement definitions,
+/// selectable declarations and ceilings, and app-random draw cap.
 ///
 /// # Errors
 ///
@@ -295,37 +298,23 @@ pub(crate) fn reseed_run_scenario_ref(
     seed: crucible_engine::Seed,
 ) -> Result<RunScenarioRef, CliError> {
     let form = scenario.scenario_form();
-    let seeded_form = crucible_engine::ScenarioDefForm::from_components_with_app_random_draw_cap(
-        form.world(),
-        form.plan(),
-        form.properties(),
-        seed,
-        form.app_random_draw_cap(),
-    )
-    .map_err(|error| {
-        backend_error(format!(
-            "verify could not rematerialize scenario for seed {}: {error}",
-            seed.to_hex()
-        ))
-    })?;
-    let seeded_scenario = seeded_form.scenario_def();
-    Ok(match scenario {
-        RunScenarioRef::BuiltInExample { name, .. } => RunScenarioRef::BuiltInExample {
-            name: name.clone(),
-            form: seeded_form,
-            scenario: seeded_scenario,
-        },
-        RunScenarioRef::File { path, .. } => RunScenarioRef::File {
-            path: path.clone(),
-            form: seeded_form,
-            scenario: seeded_scenario,
-        },
-        RunScenarioRef::Stored { reference, .. } => RunScenarioRef::Stored {
-            reference: *reference,
-            form: seeded_form,
-            scenario: seeded_scenario,
-        },
-    })
+    let seeded_form =
+        crucible_engine::ScenarioDefForm::from_components_with_measurements_and_app_random_draw_cap(
+            form.world(),
+            form.plan(),
+            form.properties(),
+            form.measurements(),
+            seed,
+            form.app_random_draw_cap(),
+        )
+        .and_then(|rebuilt| rebuilt.with_selectables(form.selectables().clone()))
+        .map_err(|error| {
+            backend_error(format!(
+                "verify could not rematerialize scenario for seed {}: {error}",
+                seed.to_hex()
+            ))
+        })?;
+    Ok(scenario.with_form(seeded_form))
 }
 
 /// Parses a positive run duration into exact picosecond simulation ticks.
@@ -871,4 +860,149 @@ pub(crate) fn is_shell_safe_unquoted_byte(byte: u8) -> bool {
             | b'/'
             | b'-'
     )
+}
+
+#[cfg(test)]
+mod reseed_tests {
+    use std::collections::BTreeSet;
+    use std::error::Error;
+
+    use crucible_campaign::{
+        BooleanDomain, ChoiceClassContext, ChoiceDomain, ChoiceSource, ChoiceValue,
+        SelectableDeclaration,
+    };
+
+    use super::*;
+
+    fn scenario_with_measurements_and_selectables(
+        seed: crucible_engine::Seed,
+    ) -> Result<crucible_engine::ScenarioDefForm, Box<dyn Error>> {
+        let node = crucible_engine::WorldNode {
+            id: crucible_engine::NodeId {
+                name: String::from("node-a"),
+            },
+            arch: crucible_engine::VmArchitecture::X86_64,
+            memory_mib: 256,
+            cmdline: String::from("console=ttyS0"),
+            ready_point: crucible_engine::ReadyPoint::FixedIcount {
+                icount: crucible_engine::Icount { retired: 1 },
+            },
+            white_box: crucible_engine::WhiteBoxPolicy::Enabled,
+            smp_vcpus: 1,
+            kernel: None,
+            root_image: None,
+            initrd: None,
+        };
+        let world = crucible_engine::World::from_nodes(vec![node])?;
+        let plan = crucible_engine::Plan::empty();
+        let properties = crucible_engine::Properties::empty();
+
+        let measurement = crucible_engine::MeasurementDefinition {
+            id: crucible_engine::MeasurementId::parse("recovery_latency")?,
+            begin: crucible_engine::BoundarySelector::GuestMarker {
+                marker: crucible_engine::MarkerId::from_name("fault.begin"),
+                instance: None,
+            },
+            end: crucible_engine::BoundarySelector::GuestMarker {
+                marker: crucible_engine::MarkerId::from_name("fault.end"),
+                instance: None,
+            },
+            timeout: Some(crucible_engine::ModeledMeasurementTimeout::VirtualTime {
+                nanos: 1_000_000_000,
+            }),
+            cohort: crucible_engine::CohortPolicy::Any(vec![crucible_engine::NodeId {
+                name: String::from("node-a"),
+            }]),
+            metrics: vec![crucible_engine::MetricDefinition {
+                id: crucible_engine::MetricId::parse("elapsed_ticks")?,
+                value_type: crucible_engine::MetricValueType::UnsignedInteger,
+                unit: crucible_engine::UnitId::parse("virtual_ticks")?,
+                source: crucible_engine::MetricSource::VirtualTime,
+                aggregation: crucible_engine::Aggregation::EventDelta,
+            }],
+        };
+        let measurements = crucible_engine::MeasurementDefinitions::new(
+            &world,
+            &plan,
+            &properties,
+            vec![measurement],
+        )?;
+
+        let declaration = SelectableDeclaration::new(
+            "node_a.fast_path",
+            ChoiceSource::Guest {
+                node: String::from("node-a"),
+                protocol_version: u32::from(crucible_control_api::SELECTABLE_PROTOCOL_VERSION),
+            },
+            ChoiceDomain::Boolean(BooleanDomain::new(1)?),
+            ChoiceValue::Boolean(true),
+            ChoiceClassContext::new(BTreeSet::new())?,
+            BTreeSet::new(),
+            true,
+        )?;
+        let selectables = crucible_engine::ScenarioSelectables::new(
+            &world,
+            crucible_engine::ScenarioSelectableLimits::new(4, 8, 32, 64)?,
+            vec![declaration],
+        )?;
+
+        Ok(
+            crucible_engine::ScenarioDefForm::from_components_with_measurements_and_app_random_draw_cap(
+                &world,
+                &plan,
+                &properties,
+                &measurements,
+                seed,
+                16,
+            )?
+            .with_selectables(selectables)?,
+        )
+    }
+
+    #[test]
+    fn reseed_preserves_measurements_and_selectables_for_same_and_overridden_seed()
+    -> Result<(), Box<dyn Error>> {
+        let initial_seed = crucible_engine::Seed::from_u64(42);
+        let form = scenario_with_measurements_and_selectables(initial_seed)?;
+        let scenario = RunScenarioRef::File {
+            path: PathBuf::from("scenario.toml"),
+            scenario: form.scenario_def(),
+            form: form.clone(),
+        };
+
+        // Keeping the file's seed must preserve every component and yield bit-identical identity.
+        let same_seed = reseed_run_scenario_ref(&scenario, initial_seed)?;
+        assert_eq!(same_seed.scenario_form(), &form);
+        assert_eq!(same_seed.scenario_def().id(), form.id());
+        assert_eq!(
+            same_seed.scenario_form().measurements(),
+            form.measurements()
+        );
+        assert_eq!(same_seed.scenario_form().selectables(), form.selectables());
+
+        // Overriding `--seed` must update only the seed and derived identity while retaining
+        // measurements, selectable declarations, selectable ceilings, and draw cap.
+        let override_seed = crucible_engine::Seed::from_u64(99);
+        let reseeded = reseed_run_scenario_ref(&scenario, override_seed)?;
+        let reseeded_form = reseeded.scenario_form();
+        assert_eq!(reseeded_form.seed(), override_seed);
+        assert_ne!(reseeded_form.id(), form.id());
+        assert_eq!(reseeded.scenario_def().id(), reseeded_form.id());
+        assert_eq!(reseeded_form.measurements(), form.measurements());
+        assert_eq!(reseeded_form.selectables(), form.selectables());
+        assert_eq!(
+            reseeded_form.selectables().limits(),
+            form.selectables().limits()
+        );
+        assert_eq!(
+            reseeded_form.app_random_draw_cap(),
+            form.app_random_draw_cap()
+        );
+        assert!(matches!(
+            reseeded,
+            RunScenarioRef::File { ref path, .. } if path == Path::new("scenario.toml")
+        ));
+
+        Ok(())
+    }
 }
